@@ -33,6 +33,8 @@ Conventions for the engineering fleet working this repo. The PM agent maintains 
    Behavior changes update the matching spec **in the same PR**, plus a
    new entry file under `docs/specs/changelog/`. If a spec section moves from _target_ to _current_,
    add `verified:` references and retire the roadmap item per `docs/specs/roadmap.md`.
+   `pnpm specs:changelog` concatenates entries into the ignored
+   `docs/specs/changelog/HISTORY.generated.md` view; do not edit or commit that output.
 8. **Changesets:** required for any published-package behavior or public-type change
    (`@agentmonitors/*`); not for docs, specs, CI, or plugin-marketplace content. Never a
    `major` bump without an issue explicitly authorizing it.

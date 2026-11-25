@@ -35,6 +35,8 @@ unrelated work. Relevance map:
 
 When a change alters behavior, expect the matching numbered doc to be updated and a
 new entry file added under `docs/specs/changelog/`.
+`pnpm specs:changelog` creates the ignored `docs/specs/changelog/HISTORY.generated.md`
+view by concatenating entry bytes. Edit entries, never the generated view.
 
 ## Architectural Rules
 

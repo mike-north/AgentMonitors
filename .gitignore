@@ -188,5 +188,5 @@ friction-log.md
 .Codex/
 .codex/
 
-# Local assembled spec history needs the specs directory as its relative-link base.
-/docs/specs/spec-history.generated.md
+# Generated history shares the entry directory so all relative links keep their base.
+/docs/specs/changelog/HISTORY.generated.md

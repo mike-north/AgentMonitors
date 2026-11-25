@@ -376,3 +376,5 @@ Gap ids and the marker convention are defined in [004 §3.0](./004-validation-te
 When an item ships: move the normative statement in its governing doc from _current_ to
 _target-achieved_ (drop the "not yet" framing), add the proving test, add one new entry file under
 [changelog/](./changelog/), then delete the item here.
+`pnpm specs:changelog` concatenates entries into the ignored
+`docs/specs/changelog/HISTORY.generated.md` view. Edit entries, never that output.

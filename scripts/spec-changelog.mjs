@@ -4,17 +4,17 @@
  * retained in that title only when supplied by the author. The remaining bytes are the body.
  * Assembly sorts dates newest first, then filenames in ascending code-unit order. Migrated
  * names carry their original ordinal, preserving same-date order without a shared counter
- * for future contributions. Output goes only to stdout; the tracked index is never rewritten.
- * Inline Markdown file links are stored relative to each entry, then rebased to docs/specs/
- * during assembly. For migrated links this reverses the relocation (../doc becomes ./doc,
- * ../../product becomes ../product), preserving the original assembled bytes while keeping
- * individual entries navigable. Other Markdown bytes, URI links and anchors are unchanged.
- * Shared CommonMark tokenization locates real link/image destinations outside code and
- * rejects reference definitions, whose label scope cannot safely span independent entries.
+ * for future contributions. Assembly concatenates the validated file bytes without interpreting
+ * or rewriting Markdown. `pnpm specs:changelog` saves stdout to the ignored view
+ * docs/specs/changelog/HISTORY.generated.md, beside its inputs so links retain their base.
+ * That reserved generated file is never an entry. The tracked index is never rewritten.
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { inlineFileLinks } from './lib/spec-changelog-links.mjs';
+import { nonCodeLines } from './lib/spec-changelog-code.mjs';
+
+/** Reserved local output; excluding it prevents generated history from consuming itself. */
+const HISTORY_FILE = 'HISTORY.generated.md';
 
 /** Reject old-branch insertions before reading entries, so they cannot disappear from history. */
 function readEntries(root) {
@@ -31,6 +31,7 @@ function readEntries(root) {
   const directory = path.join(specs, 'changelog');
   const identities = new Set();
   return readdirSync(directory)
+    .filter((name) => name !== HISTORY_FILE)
     .sort()
     .map((name) => {
       if (!name.endsWith('.md')) {
@@ -54,7 +55,11 @@ function readEntries(root) {
           `${name}: expected a nonempty title after the date and em dash`,
         );
       }
-      if (/^## /m.test(text.slice(rawHeading.length + 1))) {
+      if (
+        nonCodeLines(text.slice(rawHeading.length + 1)).some((line) =>
+          /^## /u.test(line),
+        )
+      ) {
         throw new Error(
           `${name}: only one second-level entry heading is allowed`,
         );
@@ -68,39 +73,9 @@ function readEntries(root) {
       if (!text.endsWith('\n')) {
         throw new Error(`${name}: entry must end with a newline`);
       }
-      let links;
-      try {
-        links = inlineFileLinks(text);
-      } catch (error) {
-        throw new Error(
-          `${name}: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        );
-      }
-      return { date, text, links };
+      return { date, text };
     })
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
-}
-
-/** Express entry-relative file destinations from the assembled document's specs directory. */
-function assembleEntry({ text, links }) {
-  let assembled = text;
-  // Edit right to left using original spans; later replacements cannot shift earlier offsets.
-  for (const { start, end } of links.toSorted((a, b) => b.start - a.start)) {
-    const target = text.slice(start, end);
-    // Change only the base prefix: URL queries/fragments must never be path-normalized.
-    const parentRelative = target.startsWith('../');
-    const tail = parentRelative
-      ? target.slice(3)
-      : target.replace(/^\.\//u, '');
-    const destination = parentRelative
-      ? tail.startsWith('../')
-        ? tail
-        : `./${tail}`
-      : `./changelog/${tail}`;
-    assembled = assembled.slice(0, start) + destination + assembled.slice(end);
-  }
-  return assembled;
 }
 
 /** Both modes validate the complete input; assembly cannot silently omit an invalid entry. */
@@ -113,10 +88,7 @@ function main() {
   }
   const entries = readEntries(process.cwd());
   if (mode === '--assemble') {
-    process.stdout.write(
-      '# Spec Changelog\n\n' +
-        entries.map((entry) => assembleEntry(entry)).join(''),
-    );
+    process.stdout.write(entries.map((entry) => entry.text).join(''));
   } else {
     console.log(`Spec changelog: ${entries.length} valid entries`);
   }

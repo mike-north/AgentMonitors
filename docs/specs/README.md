@@ -45,6 +45,9 @@ checklist in [004 §6](./004-validation-testing.md). In short:
 3. Add or update tests so the decision is enforced ([004 §3](./004-validation-testing.md)).
 4. Only then adjust public website summaries if needed.
 
+`pnpm specs:changelog` concatenates entries into the ignored
+`docs/specs/changelog/HISTORY.generated.md` view. Edit entry files, never that output.
+
 Every substantive normative change must be able to answer all five acceptance-checklist
 questions in [004 §6](./004-validation-testing.md). If any answer is "no", it is underspecified.
 

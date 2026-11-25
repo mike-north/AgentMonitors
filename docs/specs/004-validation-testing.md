@@ -1389,21 +1389,25 @@ references included in the title when applicable. Its body extends to the end
 of the file and may contain third-level subsections. The date must be a valid
 calendar date, the title nonempty, and the date/title pair unique.
 
-`pnpm specs:changelog` validates and assembles history to stdout, descending by
-date, then ascending by filename for equal dates. Generated history is never
-committed. Inline file links are relative to each entry; assembly rebases them to
-`docs/specs/`, restoring migrated destinations to their original text. The ignored
-`docs/specs/spec-history.generated.md` view keeps that base for navigation.
-CommonMark source spans identify inline link and image destinations, including titled
-and angle-delimited forms. Assembly edits only destination base prefixes; code spans,
-code blocks, titles, delimiters and line endings retain their original bytes. Navigation
-tests use the same recognizer and decoded destinations. Reference-style definitions
-outside code are rejected with inline-link guidance because their document-wide label
-scope would couple independent records.
+`pnpm specs:changelog` validates and concatenates entry files into the ignored
+`docs/specs/changelog/HISTORY.generated.md` view, descending by date, then ascending
+by filename for equal dates. Assembly copies the stored bytes without interpreting
+or rewriting any Markdown. Links in entries and the generated view share the same
+directory base, including relative HTML destinations. Reference definitions are
+ordinary recorded content. The reserved output file is excluded from entry input.
+Generated history is never edited or committed.
+
+The single-entry heading check ignores fenced and indented code while rejecting
+another column-zero `## ` heading outside code. The one-time migration adjusted only
+relative link prefixes for relocated historical files. Tests compare the historical
+fixture with exactly that prefix substitution, and separately assert that assembly
+equals the ordered entry file bytes. A conservative, check-only navigation extractor
+reports unsupported link-like syntax instead of silently skipping it; it never
+participates in assembly.
 `pnpm check:spec-changelog`, included in `pnpm check` through
 `check:workspace`, rejects invalid entries, duplicate identities, and dated entry
 headings reintroduced into the stable `spec-changelog.md` index.
-`scripts/spec-changelog.test.ts` checks byte preservation of migrated entries,
+`scripts/spec-changelog.test.ts` checks preservation of migrated entries,
 ordering, rejection cases, and conflict-free merging of independent entry files.
 
 ### 6.1 External-envelope admission coverage (_current_)

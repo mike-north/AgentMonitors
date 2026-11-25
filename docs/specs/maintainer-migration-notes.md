@@ -73,3 +73,6 @@ Do not smooth over these in explanatory docs. Each is tracked with a proof oblig
    alters an earlier statement.
 3. Update or add tests that prove the changed rule ([004 §3](./004-validation-testing.md)).
 4. Only then adjust public website summaries if needed.
+
+`pnpm specs:changelog` concatenates entries into the ignored
+`docs/specs/changelog/HISTORY.generated.md` view. Edit entry files, never that output.

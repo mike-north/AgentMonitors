@@ -14,16 +14,14 @@ Choose a distinct descriptive name; no shared file or sequence number needs edit
 Use a real calendar date and a nonempty title, and end the file with a newline.
 The date and full title together must be unique. The heading records any referenced
 issues and spec sections without adding references that were never specified.
-Use inline Markdown links relative to the entry file, such as `../004-validation-testing.md`.
-Assembly rebases file links to `docs/specs/`, retaining the original historical link text.
-Inline links and images may use titles and angle-delimited destinations, such as
-`[Contract](<../004-validation-testing.md> "Validation")`. Code examples remain literal.
-Reference-style definitions outside code are rejected by both validation and assembly:
-their labels would share a document-wide scope when independent entries are combined.
-Use inline links and images instead.
+Write links relative to the entry file, such as `../004-validation-testing.md`.
+Fenced and indented code may contain literal entry-heading examples. Outside code,
+another column-zero `## ` heading is rejected as a second entry.
 
-Run `pnpm check:spec-changelog` to validate entries. Run `pnpm specs:changelog` to view
-all entries, newest date first, with equal dates ordered by filename. The command writes
-Markdown to stdout; for a local file with working relative links, use
-`pnpm --silent specs:changelog > docs/specs/spec-history.generated.md`.
-That generated view is ignored by Git and is never committed.
+Run `pnpm check:spec-changelog` to validate entries. Run `pnpm specs:changelog` to create
+`docs/specs/changelog/HISTORY.generated.md`, then open that file locally. It concatenates
+entry files byte for byte, newest date first, with equal dates ordered by filename.
+The view lives beside its inputs, so every relative link has the same base. Assembly
+does not parse or rewrite Markdown, HTML, reference definitions, or code examples.
+The reserved generated filename is ignored by Git and excluded from entry validation.
+Never edit or commit the generated view; change an entry file instead.

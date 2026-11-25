@@ -39,6 +39,8 @@ Use this map to decide relevance:
 When you change behavior, update the matching numbered doc and add one new entry file under
 [`docs/specs/changelog/`](docs/specs/spec-changelog.md) (process in
 [`004`](docs/specs/004-validation-testing.md) §5–6).
+`pnpm specs:changelog` creates the ignored `docs/specs/changelog/HISTORY.generated.md`
+view by concatenating entry bytes. Edit entries, never the generated view.
 
 ## Commands
 
