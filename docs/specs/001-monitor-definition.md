@@ -111,17 +111,17 @@ All discovered paths are resolved to absolute paths before parsing.
 
 Each monitor frontmatter object **MUST** contain:
 
-| Field               | Type     | Required | Meaning                                                                                                                           |
-| ------------------- | -------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `name`              | string   | no       | Human-readable display name; defaults to the monitor id (filename or directory name) when omitted                                 |
-| `watch`             | object   | yes      | Intent-first observation config: `type` names the source; remaining keys are per-source config                                    |
-| `urgency`           | string   | no       | A level (`low`/`normal`/`high`) **or** an authored band `lo..hi` (see [§3.2](#32-urgency)); **defaults to `normal`** when omitted |
-| `notify`            | object   | no       | Explicit debounce/throttle policy                                                                                                 |
-| `shape`             | object   | no       | Deterministic Shape declaration: derived facts + render (see [§5.1](#51-shape-declaration-current))                               |
-| `payload`           | object   | no       | Author-declared payload form + transform (see [§5.2](#52-payload-form-current))                                                   |
-| `baseline-strategy` | string   | no       | How the per-recipient Diff spans a catch-up span — `net` (default) or `incremental` (see [§3.7](#37-baseline-strategy-current))   |
-| `wake-on-delivery`  | boolean  | no       | _Target_ — permit an idle turn to start for delivery; defaults to `false` (see [§3.8](#38-wake-on-delivery-target))               |
-| `tags`              | string[] | no       | Tags for later filtering                                                                                                          |
+| Field               | Type     | Required | Meaning                                                                                                                                  |
+| ------------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`              | string   | no       | Human-readable display name; defaults to the monitor id (filename or directory name) when omitted                                        |
+| `watch`             | object   | yes      | Intent-first observation config: `type` names the source; remaining keys are per-source config                                           |
+| `urgency`           | string   | no       | A level (`low`/`normal`/`high`) **or** an authored band `lo..hi` (see [§3.2](#32-urgency)); **defaults to `normal`** when omitted        |
+| `notify`            | object   | no       | Explicit debounce/throttle policy                                                                                                        |
+| `shape`             | object   | no       | Deterministic Shape declaration: derived facts + render (see [§5.1](#51-shape-declaration-current))                                      |
+| `payload`           | object   | no       | Author-declared payload form + transform (see [§5.2](#52-payload-form-current))                                                          |
+| `baseline-strategy` | string   | no       | How the per-recipient Diff spans a catch-up span — `net` (default) or `incremental` (see [§3.7](#37-baseline-strategy-current))          |
+| `wake-on-delivery`  | boolean  | no       | Current authoring and event permission; defaults to `false`. Idle wake behavior remains target (see [§3.8](#38-wake-on-delivery-target)) |
+| `tags`              | string[] | no       | Tags for later filtering                                                                                                                 |
 
 > Verified: `libs/core/src/schema/monitor-schema.ts` — the `monitorFrontmatterSchema` Zod object requires only `watch`; `urgency`, `name`, `notify`, `tags`, `shape`, and `payload` are optional. An omitted `urgency` flattens to the degenerate band `normal..normal` (i.e. `urgency: 'normal'`, `urgencyMax: 'normal'`) in the frontmatter transform, so the minimal valid monitor is a `watch:` block plus a body (`libs/core/src/schema/monitor-schema.test.ts` — "defaults a missing urgency to normal"). The `shape` and `payload` fields are **current** (G15): `shapeSchema`/`payloadSchema` accept the §5.1/§5.2 authoring surface and reject malformed CEL/jq transforms (`libs/core/src/schema/monitor-schema.test.ts`). `baseline-strategy` is also **current** (G13) — an optional `z.enum(['incremental', 'net'])` defaulting to `net` (see [§3.7](#37-baseline-strategy-current)).
 
@@ -329,6 +329,9 @@ decision, Refs #110).
 > per-recipient in the first place.
 
 ### 3.8 `wake-on-delivery` (_target_)
+
+**Status: current** for frontmatter validation and event-level persistence. The
+reservation-wide wake decision and transport behavior remain target.
 
 `wake-on-delivery` is an optional, host-neutral boolean authorizing a transport to start an idle
 session's turn to deliver this monitor's events. It defaults to `false`; validation **MUST** reject

@@ -28,7 +28,19 @@ export type AgentSessionStatus = 'active' | 'dormant';
 export type DeliveryMode = 'delivery' | 'recap';
 export type UrgencyCounts = Record<Urgency, number>;
 
+/**
+ * A transport endpoint and its verified target for one session and workspace.
+ *
+ * @public
+ */
+export interface TransportBinding {
+  controlSocketPath: string;
+  threadId: string;
+}
+
 export interface OpenSessionInput {
+  /** Set a verified binding, clear it with null, or omit it to preserve an unchanged workspace binding. */
+  transportBinding?: TransportBinding | null;
   adapter: string;
   hostSessionId: string;
   workspacePath?: string;
@@ -38,6 +50,8 @@ export interface OpenSessionInput {
 }
 
 export interface AgentSessionRecord {
+  /** Verified endpoint and target; absence leaves delivery to other surfaces. */
+  transportBinding?: TransportBinding;
   id: string;
   adapter: string;
   hostSessionId: string;
@@ -151,6 +165,8 @@ export interface PostMessageInput {
 }
 
 export interface MonitorEventRecord {
+  /** Permission captured from the monitor revision; absent permission is false. */
+  wakeOnDelivery?: boolean;
   /** Present on posted messages in a session-scoped event list. */
   messageState?: MessageState;
   id: string;
@@ -211,6 +227,8 @@ export interface MonitorEventRecord {
 }
 
 export interface DeliveryEventSummary {
+  /** Event permission only; a reservation must account for every row before waking. */
+  wakeOnDelivery?: boolean;
   eventId: string;
   monitorId: string;
   title: string;

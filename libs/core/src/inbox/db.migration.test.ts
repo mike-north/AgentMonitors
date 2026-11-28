@@ -758,10 +758,12 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
               sequence: _sequence,
               admission_sequence: admissionSequence,
               definition_fingerprint: fingerprint,
+              wake_on_delivery: wakeOnDelivery,
               ...publicRow
             } = row;
             expect(admissionSequence ?? null).toBeNull();
             expect(fingerprint ?? null).toBeNull();
+            if (table === 'monitor_events') expect(wakeOnDelivery).toBe(0);
             return publicRow;
           }),
         ).toEqual(
@@ -772,6 +774,7 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
               sequence: _sequence,
               admission_sequence: _admissionSequence,
               definition_fingerprint: _fingerprint,
+              wake_on_delivery: _wakeOnDelivery,
               ...publicRow
             } = row;
             return publicRow;
