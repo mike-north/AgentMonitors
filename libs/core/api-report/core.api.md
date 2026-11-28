@@ -157,6 +157,9 @@ export function buildDiff(previous: string, current: string, strategy?: ChangeDe
 export function buildTextDiff(previous: string, current: string): string;
 
 // @public
+export function canonicalizeJson(value: unknown): string;
+
+// @public
 export function changeDetectionCollectionError(watchConfig: Record<string, unknown>): string | undefined;
 
 // @public
