@@ -113,6 +113,7 @@ const sessionCloseParamsSchema = z.object({
 const eventsListParamsSchema = z.object({
   sessionId: z.string().optional(),
   monitorId: z.string().optional(),
+  workspacePath: z.string().optional(),
   urgency: urgencySchema.optional(),
   tags: z.array(z.string()).optional(),
   scope: z.record(z.string(), z.string()).optional(),
@@ -789,6 +790,9 @@ function handleRequest(
         runtime.listEvents({
           ...(params.sessionId ? { sessionId: params.sessionId } : {}),
           ...(params.monitorId ? { monitorId: params.monitorId } : {}),
+          ...(params.workspacePath !== undefined
+            ? { workspacePath: params.workspacePath }
+            : {}),
           ...(params.urgency ? { urgency: params.urgency } : {}),
           ...(params.tags ? { tags: params.tags } : {}),
           ...(params.scope ? { scope: params.scope } : {}),

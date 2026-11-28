@@ -9,6 +9,12 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-28 — Daemon event queries honor workspace scope (002 §10.5)
+
+`events.list` forwards the optional workspace path to the runtime. A scoped query
+includes matching workspace and global events. Omitting the path allows matching
+events from every workspace.
+
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 
 A truncated post keeps its remaining resurfacing schedule if the hook write or channel push fails.
