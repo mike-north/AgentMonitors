@@ -294,9 +294,21 @@
       "identityCorrelation": "project hooks fired after folder trust; hook session_id equals the loaded threadId (identity.defaultSocketRun)"
     },
     "desktop": {
-      "observed": "not established",
-      "reason": "A loaded vscode source does not identify the desktop surface.",
-      "requiredAction": "Open a new desktop chat in a unique empty <tmp-workspace>, send a short prompt, and leave it open; then recheck the default socket loaded list and compare thread/read cwd to that workspace."
+      "observed": false,
+      "date": "2026-11-28",
+      "session": "a new Codex desktop chat opened in an empty <tmp-workspace> and left open",
+      "rollout": {
+        "originator": "Codex Desktop",
+        "source": "vscode",
+        "cliVersion": "0.171.0-alpha.13.2",
+        "cwd": "<tmp-workspace>"
+      },
+      "threadId": "sha256:d40ce3433bd79e77",
+      "loadedThreadCount": 5,
+      "workspaceMatches": [],
+      "threadIdLoaded": false,
+      "method": "read-only thread/loaded/list on the default control socket, then thread/read per id comparing cwd; also checked the desktop thread id directly against the loaded list",
+      "result": "the open desktop chat is not loaded on the default control socket; the desktop app runs its own bundled app-server"
     }
   },
   "environment": {

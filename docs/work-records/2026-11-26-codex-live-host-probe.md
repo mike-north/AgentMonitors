@@ -33,10 +33,13 @@ app-server `threadId` for the same session. The second thread sharing the worksp
 identified further. The user config was restored byte for byte after the run. Details are under
 `identity.defaultSocketRun` in the artifact.
 
-A desktop session was not identified; a `vscode`
-source alone is insufficient. To complete that check, open a new desktop chat in a unique empty
-`<tmp-workspace>`, send a short prompt, and leave it open for a read-only loaded-list and
-`thread/read` workspace comparison.
+The desktop check ran on the same day. A new Codex desktop chat was opened in an empty
+`<tmp-workspace>` and left open; its rollout metadata names the `Codex Desktop` originator, source
+`vscode` and the desktop's bundled Codex 0.171.0-alpha.13.2. A read-only listing of the default
+control socket found five loaded threads, none with that workspace as `cwd`, and the chat's thread
+id was not among them. So a desktop-app session does not appear on the default control socket; the
+desktop app runs its own app-server and is reachable only through hooks. Details are under
+`defaultSocket.desktop` in the artifact.
 
 On a newly created idle thread, an unsteered `turn/start` completed with 32,468 total tokens
 (32,462 input, including 30,848 cached, and 6 output). On a separate newly created thread, the turn
@@ -52,7 +55,8 @@ Against the November 24 survey, the hook lifecycle observations support the list
 steer and inject results support the expected delivery behaviors within this run's bounds. The
 PreToolUse context echo is an additional observed context surface. The ordinary TUI's absence from
 the default loaded list limits the expected shared-daemon route to sessions started with
-`--remote`, and project hooks for such a session load only after the folder is trusted. Desktop and IDE reachability remain unestablished, not confirmed absent.
+`--remote`, and project hooks for such a session load only after the folder is trusted. The survey's expectation that the desktop app is not reachable through the app-server holds for the
+default control socket; IDE-extension reachability was not tested.
 
 The generated experimental schemas are pinned to the installed version. The standalone suite is
 the validation surface for this experiment; it does not establish desktop or production behavior.
