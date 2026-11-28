@@ -3249,6 +3249,28 @@ Verified: `libs/core/src/adapter/claude.ts` — `safeSessionPathSegment()` (line
 
 Verified: `libs/core/src/adapter/claude.ts` — `materializeHookState()` (lines 71–81).
 
+### 11.5 Codex adapter (_target_)
+
+A second, Codex adapter serves CLI and desktop with the lifecycle and fallback contract in
+[006 §11.3](./006-agent-integration.md#113-the-matrix) and
+[§11.4](./006-agent-integration.md#114-cli-vs-desktop-surfaces). Its app-server transport is
+specified in [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+The runtime supplies each live reservation's wake decision under the canonical permission and
+revision rules in [001 §3.8](./001-monitor-definition.md#38-wake-on-delivery-target); the decision
+does not change urgency or settling.
+
+At an idle boundary the transport requests `turn-interruptible` through the shared reservation path
+first, so the runtime decides settled high and normal work using §9.1, §9.2 and
+[§9.1.1](#911-cross-monitor-coalescing-window-issue-441), including withholding normal while high
+settles and combining a due normal reminder with settled high. After that reservation is resolved,
+it requests `turn-idle` through the same path for low work (§9.3), rechecking idle state before
+each surface. A null decision does not authorize inventing a claim. During an active turn, a
+normal-only reservation MUST be released immediately and MUST NOT be re-attempted for push until
+idle, leaving its rows available to hooks. Only settled high and its coalesced normal reminder may
+push mid-turn. Standalone normal and low push only at an
+idle boundary; Claude can surface standalone normal mid-turn. The hosts share urgency, settling,
+coalescing and claim-state semantics, while this push timing differs. Idle injection does not wake.
+
 ## 12. Relationship to the Legacy Inbox Model
 
 The repository still implements an inbox item state machine:
