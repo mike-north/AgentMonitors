@@ -9,7 +9,7 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
-## 2026-11-28 — Codex adapter and app-server transport target (#683)
+## 2026-11-28 — Codex adapter and app-server transport target (001 §3.8, 002 §11.5, 006 §11) — Refs #683
 
 Specified the Codex matrix and launcher-bound app-server delivery with hook fallback (006 §11),
 and a default-off per-monitor wake permission (001 §3.8, 002 §11.5). The adapter and transport
