@@ -6,6 +6,11 @@
 import type { Database } from 'better-sqlite3';
 import type { InboxDb } from '../inbox/db.js';
 import { runRuntimeTransaction } from './runtime-transaction.js';
+import type { PolicyNotifyState } from './notify-policy.js';
+import {
+  InvalidNotifyStateError,
+  readNotifyState,
+} from './notify-state-reader.js';
 
 /** Store lifetime owns the binding; transaction support never retains a dead store. */
 const connections = new WeakMap<object, Database>();
@@ -57,15 +62,42 @@ export function withStoreWriter<T>(store: object, action: () => T): T {
   );
 }
 
-/** Enumerate only this workspace's persisted holds, including missing definitions. @internal */
-export function heldMonitorIds(store: object, workspacePath: string): string[] {
-  // Row shape is fixed by the selected SQLite columns, rather than user input.
+/** Decode each route independently, including routes with no authored definition. @internal */
+export function* workspaceNotifyStates(
+  store: object,
+  workspacePath: string,
+): IterableIterator<{
+  monitorId: string;
+  state: PolicyNotifyState | InvalidNotifyStateError;
+  lastObservationAt?: Date;
+}> {
   const rows = storeWriter(store)
     .prepare(
-      "SELECT monitor_id FROM monitor_state WHERE workspace_path = ? AND (json_array_length(notify_state, '$.pendingDebounce.observations') > 0 OR json_array_length(notify_state, '$.pendingRollup.observations') > 0)",
+      'SELECT monitor_id, notify_state, last_observation_at FROM monitor_state WHERE workspace_path = ? ORDER BY monitor_id',
     )
-    .all(workspacePath) as { monitor_id: string }[];
-  return rows.map((row) => row.monitor_id);
+    .iterate(workspacePath) as Iterable<{
+    monitor_id: string;
+    notify_state: string;
+    last_observation_at: number | null;
+  }>;
+  for (const row of rows) {
+    let state: PolicyNotifyState | InvalidNotifyStateError;
+    try {
+      state = readNotifyState(row.notify_state, row.monitor_id, workspacePath);
+    } catch (error) {
+      if (!(error instanceof InvalidNotifyStateError)) throw error;
+      state = error;
+    }
+    yield {
+      monitorId: row.monitor_id,
+      state,
+      ...(row.last_observation_at === null
+        ? {}
+        : {
+            lastObservationAt: new Date(row.last_observation_at * 1000),
+          }),
+    };
+  }
 }
 
 /** Enumerate every persisted route for a declaration, including global owners' workspaces. @internal */
@@ -78,19 +110,6 @@ export function monitorStateRoutes(
     .prepare('SELECT workspace_path FROM monitor_state WHERE monitor_id = ?')
     .all(monitorId) as { workspace_path: string | null }[];
   return rows.map((row) => row.workspace_path);
-}
-
-/** Receipts remain discoverable after their declarations stop being active. @internal */
-export function dispositionMonitorIds(
-  store: object,
-  workspacePath: string,
-): string[] {
-  const rows = storeWriter(store)
-    .prepare(
-      "SELECT monitor_id FROM monitor_state WHERE workspace_path = ? AND json_type(notify_state, '$.disposition') = 'object' ORDER BY monitor_id",
-    )
-    .all(workspacePath) as { monitor_id: string }[];
-  return rows.map((row) => row.monitor_id);
 }
 
 /**

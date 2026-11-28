@@ -965,6 +965,11 @@ export interface MonitorDoctorReport {
     // (undocumented)
     monitorsDir: string;
     monitorsDirExists: boolean;
+    notifyStateErrors?: {
+        monitorId: string;
+        workspacePath: string;
+        error: string;
+    }[];
     orphanedMonitorWork?: OrphanedMonitorWork[];
     parseErrors: DoctorParseError[];
     workspacePath: string;

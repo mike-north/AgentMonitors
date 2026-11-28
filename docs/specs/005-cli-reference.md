@@ -2411,6 +2411,12 @@ id, then debounce before rollup. Each batch appears once, even for duplicate
 definitions. The runtime's existing hold-discovery and scoped state queries
 provide these entries; no separate diagnostic inventory is maintained.
 
+**Malformed notify state (current).** `doctor` reports a failed `notify-state` check naming each
+affected monitor and workspace. JSON includes `notifyStateErrors` with `monitorId`, `workspacePath`,
+and `error` for each malformed row. Readable sibling holds remain in `heldNotifyWork`.
+`monitor explain` reports a failure at the notify stage for the affected monitor. Both commands
+leave the persisted rows intact (002 §3).
+
 Held work is accepted but not yet materialized; it is separate from events,
 delivery counts, retries and dropped observations. An ordinary pacing hold does
 not fail a health check or change the exit-code contract. A rejected definition

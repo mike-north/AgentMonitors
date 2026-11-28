@@ -1537,6 +1537,17 @@ NULL-safe uniqueness, and the one-time re-baseline migration.
 
 **Restart-safety / upgrade backfill (issue #109):** When a persisted `notifyState.pendingDebounce` or `notifyState.pendingRollup` batch is hydrated on daemon restart, envelopes written before the range-urgency upgrade may lack an `effectiveUrgency` field. The runtime **MUST** backfill it on hydration using `effectiveObservationUrgency(monitor, observation)` so that the materialized `monitor_events.urgency` row is never written with an undefined value. `effectiveObservationUrgency` degrades cleanly when the hydrated monitor snapshot itself lacks `urgencyMax` (old monitor): the `URGENCY_BY_RANK[NaN] ?? lo` fallback returns the monitor's base urgency. The `pendingRollup` batch survives daemon restarts and flushes on the next window opening (BP1; [§4.4](#44-scheduled-rollup-pace-mode-current)).
 
+**Malformed notify state (_current_).** A state read **MUST** validate the persisted runtime-owned
+fields, including the structure of held batches. Invalid JSON, JSON `null`, and an invalid state
+shape **MUST** produce a diagnostic naming the monitor and workspace and leave the row intact.
+`doctor` **MUST** continue to report readable holds in the same workspace, including after reopening
+the database. `monitor explain` reports malformed state as a notify-stage failure. For example, if
+`broken` has a truncated JSON cell and `held` has a valid debounce batch, `doctor` reports the
+diagnostic for `broken` alongside the accepted observations for `held`. The runtime continues to
+treat plugin-owned `sourceState` as opaque JSON.
+
+Verified by `libs/core/src/runtime/persisted-json-columns.test.ts`.
+
 Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/inbox/schema.ts` — `monitorState` table (lines 98–105).
 
 ### 3.1 Local data permission model — the local trust boundary (_current_)
@@ -2143,6 +2154,12 @@ JSON.
 ## 5. Event Materialization
 
 Each emitted observation becomes one row in the `monitor_events` table. The runtime **MUST** persist at least: `id`, `workspacePath`, `monitorId`, `sourceName`, `urgency`, `title`, `body`, `summary`, `payload`, `snapshotMetadata`, `snapshotText`, `diffText`, `objectKey`, `queryScope`, `tags`, `createdAt`.
+
+**Event tags (_current_).** The reader **MUST** accept JSON arrays of strings, including the
+legacy `[]` default. An event tag filter **MUST** match whole array elements. For example, a malformed
+cell containing the JSON string `"alpha"` cannot match a filter for `alp`. A read that would otherwise
+return an event with malformed tags **MUST** report its event ID.
+Verified by `libs/core/src/runtime/persisted-json-columns.test.ts`.
 
 The event row, every matching lead-session projection, any first-recipient cursor seed, and the
 event's snapshot form one synchronous durable materialization unit. They **MUST** commit in one

@@ -366,3 +366,34 @@ it('keeps downstream stages pending for held work despite a quiet latest tick', 
     await f.stop();
   }
 });
+
+it('reports a malformed notify row in doctor text and JSON', async () => {
+  const f = await fixture('debounce');
+  try {
+    const db = createDb(f.databasePath);
+    try {
+      db.$client
+        .prepare(
+          `
+        INSERT INTO monitor_state (id, monitor_id, workspace_path, notify_state, updated_at)
+        VALUES ('broken-row', 'broken', ?, 'null', 1)
+      `,
+        )
+        .run(f.workspace);
+    } finally {
+      db.$client.close();
+    }
+
+    expect(JSON.parse(f.run(['doctor']))).toMatchObject({
+      checks: expect.arrayContaining([
+        expect.objectContaining({ name: 'notify-state', status: 'fail' }),
+      ]),
+      notifyStateErrors: [{ monitorId: 'broken', workspacePath: f.workspace }],
+    });
+    const text = f.run(['doctor'], 'text');
+    expect(text).toContain('Invalid notify state for monitor "broken"');
+    expect(text).toContain(f.workspace);
+  } finally {
+    await f.stop();
+  }
+});

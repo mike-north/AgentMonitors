@@ -652,6 +652,12 @@ export interface MonitorDoctorReport {
   heldNotifyWork?: HeldNotifyWork[];
   /** Terminal discards, including declarations no longer discovered as active. */
   heldNotifyDispositions?: HeldNotifyDisposition[];
+  /** Malformed persisted notify rows in this workspace. */
+  notifyStateErrors?: {
+    monitorId: string;
+    workspacePath: string;
+    error: string;
+  }[];
   generatedAt: Date;
   monitorsDir: string;
   /**

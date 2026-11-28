@@ -54,13 +54,16 @@ import {
   netCollapseGroupKey,
 } from './store.js';
 import {
-  heldMonitorIds,
+  workspaceNotifyStates,
   monitorStateRoutes,
-  dispositionMonitorIds,
   withStoreWriter,
   learnNotifyPolicyIdentity,
   commitNotifyPolicyEdit,
 } from './store-writer.js';
+import {
+  hasNotifyHold,
+  InvalidNotifyStateError,
+} from './notify-state-reader.js';
 import {
   notifyPolicyKey,
   storedNotifyPolicyMatches,
@@ -96,6 +99,7 @@ import type {
   AgentSessionRecord,
   HeldNotifyBarrier,
   HeldNotifyDisposition,
+  HeldNotifyWork,
   DeclareEphemeralMonitorInput,
   DeliveryClaim,
   DeliveryEventSummary,
@@ -2349,10 +2353,29 @@ export class AgentMonitorRuntime {
     // Discovery failures do not determine eligibility: held work has its own
     // captured/admitted definition authority and remains diagnosable.
     // Read through the same scoped state query used by notify reconciliation.
-    const runtimeState = this.store.getMonitorState(
-      input.monitorId,
-      workspacePath,
-    );
+    let runtimeState;
+    try {
+      runtimeState = this.store.getMonitorState(input.monitorId, workspacePath);
+    } catch (error) {
+      if (!(error instanceof InvalidNotifyStateError)) throw error;
+      stages.push(
+        explainStage('notify', 'failure', error.message, {
+          monitorId: error.monitorId,
+          workspacePath: error.workspacePath,
+        }),
+      );
+      return {
+        monitorId: input.monitorId,
+        generatedAt: now,
+        stages,
+        verdict: explainVerdict(stages),
+        observations: [],
+        events: [],
+        projections: [],
+        leadSessions: [],
+        materializationRetries,
+      };
+    }
     const receipt = runtimeState.notifyState.disposition;
     // A receipt accounts for past discards. Persisted holds are present work
     // even beside an older receipt, and must agree with doctor's diagnosis.
@@ -2997,6 +3020,42 @@ export class AgentMonitorRuntime {
       error: error.error,
     }));
 
+    // Include state whose definition is missing, rejected or retired. A bad
+    // row must leave other routes' holds and receipts diagnosable.
+    const invalidNotifyIds = new Set<string>();
+    const lastObservations = new Map<string, Date>();
+    const notifyStateErrors: NonNullable<
+      MonitorDoctorReport['notifyStateErrors']
+    > = [];
+    const heldNotifyWork: HeldNotifyWork[] = [];
+    const heldNotifyDispositions: HeldNotifyDisposition[] = [];
+    for (const { monitorId, state, lastObservationAt } of workspaceNotifyStates(
+      this.store,
+      workspacePath,
+    )) {
+      if (lastObservationAt) lastObservations.set(monitorId, lastObservationAt);
+      if (state instanceof InvalidNotifyStateError) {
+        invalidNotifyIds.add(monitorId);
+        notifyStateErrors.push({
+          monitorId,
+          workspacePath,
+          error: state.message,
+        });
+        continue;
+      }
+      if (hasNotifyHold(state)) {
+        heldNotifyWork.push(
+          ...describeHeldNotifyWork(
+            monitorId,
+            state,
+            this.heldReleaseBarrier(monitorId, workspacePath, scan, now),
+            now,
+          ),
+        );
+      }
+      if (state.disposition) heldNotifyDispositions.push(state.disposition);
+    }
+
     const leadSessions = this.store
       .sessionsForWorkspace(workspacePath)
       .filter((session) => session.role === 'lead');
@@ -3017,17 +3076,13 @@ export class AgentMonitorRuntime {
           )
         : [`Unknown source "${sourceName}".`];
 
-      const runtimeState = this.store.getMonitorState(
-        monitor.id,
-        workspacePath,
-      );
       // A rejected scope is not safe input to scheduling (for example, an
       // invalid interval would throw from parseDuration). Preserve the shared
       // validation diagnostic and leave its due time unknown until correction.
       // Valid scopes retain the existing scheduler and its timezone diagnostic;
       // unrelated scheduling failures are not swallowed by this boundary.
       const schedule =
-        scopeErrors.length === 0
+        scopeErrors.length === 0 && !invalidNotifyIds.has(monitor.id)
           ? this.scheduleForMonitor(monitor, now, workspacePath)
           : undefined;
       const validationErrors = schedule?.error ? [schedule.error] : scopeErrors;
@@ -3048,9 +3103,8 @@ export class AgentMonitorRuntime {
       // and its `lastObservedAt` falls back to the newest history row's
       // timestamp so the rollup never prints "never" for a monitor that ran.
       const lastObservedAt =
-        runtimeState.lastObservationAt ?? history[0]?.createdAt;
-      const neverObserved =
-        runtimeState.lastObservationAt === undefined && history.length === 0;
+        lastObservations.get(monitor.id) ?? history[0]?.createdAt;
+      const neverObserved = lastObservedAt === undefined;
 
       const nextDueAt =
         !valid || schedule === undefined
@@ -3208,33 +3262,11 @@ export class AgentMonitorRuntime {
       }
     }
 
-    // Release discovery includes parse-failed, missing and duplicated ids. Use
-    // that same query, then the same scoped state read as runtime release, so a
-    // rejected definition cannot make its accepted batches disappear here.
-    const heldNotifyWork = [
-      ...new Set(heldMonitorIds(this.store, workspacePath)),
-    ]
-      .sort()
-      .flatMap((monitorId) =>
-        describeHeldNotifyWork(
-          monitorId,
-          this.store.getMonitorState(monitorId, workspacePath).notifyState,
-          this.heldReleaseBarrier(monitorId, workspacePath, scan, now),
-          now,
-        ),
-      );
-
     return {
       generatedAt: now,
       heldNotifyWork,
-      heldNotifyDispositions: dispositionMonitorIds(
-        this.store,
-        workspacePath,
-      ).flatMap((monitorId) => {
-        const receipt = this.store.getMonitorState(monitorId, workspacePath)
-          .notifyState.disposition;
-        return receipt ? [receipt] : [];
-      }),
+      heldNotifyDispositions,
+      ...(notifyStateErrors.length > 0 ? { notifyStateErrors } : {}),
       monitorsDir,
       workspacePath,
       monitorsDirExists,
@@ -4171,11 +4203,16 @@ export class AgentMonitorRuntime {
     // before any observation or held work is admitted (002 §2.8, issue #562).
     this.reconcileVerifyArtifacts(now, workspacePath);
 
-    this.reportMissingHeldDefinitions(result, workspacePath, acc);
+    const invalidNotifyIds = this.reportBlockedNotifyStates(
+      result,
+      workspacePath,
+      acc,
+    );
 
     // Persistent monitors (directory-authored). An unknown source is a hard tick
     // failure — the author can fix the file.
     for (const parsed of result.monitors) {
+      if (invalidNotifyIds.has(parsed.monitor.id)) continue;
       const monitor = this.revalidateDiscoveredMonitor(
         parsed.monitor,
         workspacePath,
@@ -4219,6 +4256,7 @@ export class AgentMonitorRuntime {
     for (const record of this.store.listActiveEphemeralMonitors(
       workspacePath,
     )) {
+      if (invalidNotifyIds.has(record.id)) continue;
       // A single bad ephemeral record must never abort the tick for every other
       // session's monitors. Unlike a scanned monitor (whose unknown source /
       // parse failure is an author-fixable, tick-aborting error), an ephemeral
@@ -4269,10 +4307,8 @@ export class AgentMonitorRuntime {
 
   /** Hold membership can change across source/Interpret awaits; only this scope's live state counts. */
   private hasCurrentNotifyHold(id: string, workspacePath: string): boolean {
-    const notify = this.store.getMonitorState(id, workspacePath).notifyState;
-    return (
-      (notify.pendingDebounce?.observations.length ?? 0) > 0 ||
-      (notify.pendingRollup?.observations.length ?? 0) > 0
+    return hasNotifyHold(
+      this.store.getMonitorState(id, workspacePath).notifyState,
     );
   }
 
@@ -4422,18 +4458,30 @@ export class AgentMonitorRuntime {
     return { captured, current };
   }
 
-  /** Diagnose operational holds whose authored definition cannot be admitted. */
-  private reportMissingHeldDefinitions(
+  /** Diagnose unreadable state and accepted holds whose definition cannot be admitted. */
+  private reportBlockedNotifyStates(
     result: Awaited<ReturnType<typeof scanMonitors>>,
     workspacePath: string,
     acc: TickAccumulator,
-  ): void {
+  ): Set<string> {
     const knownIds = new Set(
       result.monitors.map((parsed) => parsed.monitor.id),
     );
-    // Missing/invalid definitions cannot cancel operational holds. Diagnose only
-    // held ids here; ordinary definition preflight remains a separate concern.
-    const heldIds = new Set(heldMonitorIds(this.store, workspacePath));
+    const invalidNotifyIds = new Set<string>();
+    const heldIds: string[] = [];
+    for (const { monitorId, state } of workspaceNotifyStates(
+      this.store,
+      workspacePath,
+    )) {
+      if (state instanceof InvalidNotifyStateError) {
+        invalidNotifyIds.add(monitorId);
+        acc.erroredObservations.push({ monitorId, message: state.message });
+      } else if (hasNotifyHold(state)) {
+        heldIds.push(monitorId);
+      }
+    }
+    // Missing/invalid definitions cannot cancel operational holds. Ordinary
+    // definition preflight still runs for monitors with readable state.
     for (const id of heldIds) {
       // Ephemeral definitions live in SQLite, not in the scanned directory.
       // Their independent declaration/reap lifecycle does not imply a file edit.
@@ -4477,6 +4525,7 @@ export class AgentMonitorRuntime {
         acc,
       );
     }
+    return invalidNotifyIds;
   }
 
   /**
@@ -6404,7 +6453,11 @@ export class AgentMonitorRuntime {
       erroredObservations: [],
       skippedMonitors: [],
     };
-    this.reportMissingHeldDefinitions(result, workspacePath, startup);
+    const invalidNotifyIds = this.reportBlockedNotifyStates(
+      result,
+      workspacePath,
+      startup,
+    );
     for (const error of startup.erroredObservations) {
       options.onError?.(error.monitorId, new Error(error.message));
     }
@@ -6413,6 +6466,7 @@ export class AgentMonitorRuntime {
     const tasks: Promise<void>[] = [];
 
     for (const parsed of result.monitors) {
+      if (invalidNotifyIds.has(parsed.monitor.id)) continue;
       const errorStart = startup.erroredObservations.length;
       const monitor = this.revalidateDiscoveredMonitor(
         parsed.monitor,

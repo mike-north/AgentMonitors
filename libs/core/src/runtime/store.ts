@@ -111,6 +111,7 @@ import {
 } from './message-policy.js';
 import { registerStoreWriter } from './store-writer.js';
 import { isVerifyScratchObjectKey } from './verify-scratch-key.js';
+import { readNotifyState } from './notify-state-reader.js';
 
 type InternalInboxDb = BetterSQLite3Database<
   typeof import('../inbox/schema.js')
@@ -125,6 +126,15 @@ function parseJson<T>(value: string, fallback: T): T {
     return JSON.parse(value) as T;
   } catch {
     return fallback;
+  }
+}
+
+// The original event writer serialized string arrays (including explicit
+// empty arrays). Rows with omitted tags used SQLite's JSON `[]` default.
+function readEventTags(raw: string): string[] | undefined {
+  const tags = parseJson<unknown>(raw, undefined);
+  if (Array.isArray(tags) && tags.every((tag) => typeof tag === 'string')) {
+    return tags;
   }
 }
 
@@ -152,6 +162,12 @@ function rowToSession(
 function rowToEvent(
   row: typeof monitorEvents.$inferSelect,
 ): MonitorEventRecord {
+  const tags = readEventTags(row.tags);
+  if (!tags) {
+    throw new Error(
+      `Invalid tags for event ${JSON.stringify(row.id)}: expected a JSON array of strings.`,
+    );
+  }
   return {
     id: row.id,
     workspacePath: row.workspacePath ?? null,
@@ -168,7 +184,7 @@ function rowToEvent(
     objectKey: row.objectKey ?? null,
     baselineStrategy: row.baselineStrategy ?? null,
     queryScope: parseJson(row.queryScope, {}),
-    tags: parseJson(row.tags, []),
+    tags,
     createdAt: row.createdAt,
     definitionFingerprint: row.definitionFingerprint ?? null,
   };
@@ -914,7 +930,7 @@ export class RuntimeStore {
         ? { lastObservationAt: row.lastObservationAt }
         : {}),
       sourceState: parseJson(row.sourceState, {}),
-      notifyState: parseJson(row.notifyState, {}),
+      notifyState: readNotifyState(row.notifyState, monitorId, workspacePath),
     };
   }
 
@@ -2159,6 +2175,14 @@ export class RuntimeStore {
     }
 
     const nowMs = Date.now();
+    const requestedTags = query.tags;
+    const matchesTags = (row: typeof monitorEvents.$inferSelect): boolean => {
+      if (!requestedTags?.length) return true;
+      const tags = readEventTags(row.tags);
+      return (
+        tags !== undefined && requestedTags.every((tag) => tags.includes(tag))
+      );
+    };
     let rows = query.sessionId
       ? asInternalDb(this.db)
           .select({
@@ -2183,6 +2207,7 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
+          .filter(({ event }) => matchesTags(event))
           .map((row) => {
             const messageState = messageStateForProjection(row.state, nowMs);
             return {
@@ -2226,13 +2251,8 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
+          .filter(matchesTags)
           .map(rowToEvent);
-
-    if (query.tags?.length) {
-      rows = rows.filter((row) =>
-        query.tags?.every((tag) => row.tags.includes(tag)),
-      );
-    }
 
     if (query.scope) {
       rows = rows.filter((row) => scopeMatches(row.queryScope, query.scope));

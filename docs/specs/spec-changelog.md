@@ -9,6 +9,12 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-28 — Persisted notify-state and event-tag validation (002 §3 and §5, 005 §15)
+
+Malformed notify state previously decoded as empty or entered the runtime unchecked. It now produces
+a monitor and workspace diagnostic while keeping the row and sibling holds intact. Event tag
+filters match whole elements of valid string arrays.
+
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 
 A truncated post keeps its remaining resurfacing schedule if the hook write or channel push fails.
