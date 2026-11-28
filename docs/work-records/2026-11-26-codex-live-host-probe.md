@@ -20,7 +20,9 @@ after exit. Those errors do not establish delivery behavior.
 The isolated hook session ID and its rollout `session_meta.id` have the same hash. That is not a
 default-control-socket identity comparison. A plain TUI with the ordinary home did not appear in
 the default socket's loaded list, even though a managed daemon with `tui_multi_backend` was
-running. The full redacted invocation and environment limits are in the artifact. A TUI explicitly
+running. The 2026-11-28 surface check below found the cause: that invocation passed `-c` hook
+overrides, which run the TUI in embedded mode. The full redacted invocation and environment limits
+are in the artifact. A TUI explicitly
 connected to the socket did appear, but its hook overrides were not observed.
 
 A follow-up run on 2026-11-28 settled the default-socket comparison. A `codex --remote unix://`
@@ -53,9 +55,9 @@ the proxy forwards a raw stream and did not translate newline JSON into that fra
 
 Against the November 24 survey, the hook lifecycle observations support the listed events, and the
 steer and inject results support the expected delivery behaviors within this run's bounds. The
-PreToolUse context echo is an additional observed context surface. The ordinary TUI's absence from
-the default loaded list limits the expected shared-daemon route to sessions started with
-`--remote`, and project hooks for such a session load only after the folder is trusted. The survey's expectation that the desktop app is not reachable through the app-server holds for the
+PreToolUse context echo is an additional observed context surface. The first run's ordinary TUI was
+absent from the default loaded list only because of its `-c` overrides (see the surface check
+below), and project hooks for a `--remote` session load only after the folder is trusted. The survey's expectation that the desktop app is not reachable through the app-server holds for the
 default control socket; IDE-extension reachability was not tested.
 
 The generated experimental schemas are pinned to the installed version. The standalone suite is
@@ -66,3 +68,30 @@ creates its own thread, restricts delivery calls to its own created IDs, and wri
 receipts. It consumes model usage. Hook recording uses `node codex-live.mjs OUTPUT MODE NONCE` as
 the command for each event and output mode; its output is best-effort and its sightings retain
 field names and hashed identities, not stdin values.
+
+## Surface check (2026-11-28)
+
+Each surface was started fresh in an empty `<tmp-workspace>` and inspected with `ps`, `lsof`,
+`/status` and a read-only listing of the default control socket. Details, with each entry marked
+measured or inferred, are under `surfaces` in the artifact.
+
+- **Plain TUI (measured).** `codex -m gpt-6.1-terra` with the ordinary home and no `CODEX_*`
+  variables used the shared managed daemon. `/status` showed `Server: Local background server`,
+  the process had one Unix socket connected to the daemon's control socket and no MCP children,
+  and the default socket listed a loaded thread in its workspace whose id hashes the same as the
+  TUI's session id. Adding a single `-c` override, or `--no-daemon`, ran it embedded instead: no
+  `Server:` line, MCP servers as its own children, no daemon connection, and absent from the
+  default socket. The `-c` start printed `Running without the shared background server:
+command-line configuration overrides (-c, --enable, --disable, or --search) requires embedded
+mode.` That explains the first run's absence. `--enable`, `--disable` and `--search` were not
+  started separately; the rule for them comes from that message.
+- **Desktop (measured for the running app, inferred for the switch).** The desktop app runs one
+  bundled app-server (0.171.0-alpha.13.2) with no `--listen`. Its stdin and stdout are Unix
+  socket pairs to the app's own Electron process, and it has no named socket, no TCP listener and
+  no connection to the daemon. No external endpoint is reachable, so desktop sessions are
+  reachable only through hooks. The app bundle connects to the shared control socket instead
+  only when `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` is set at app start (with no CLI path override,
+  no config overrides, a local non-Windows host and a compatible `app-server daemon version`,
+  which the bundled binary reports). No documented or `config.toml` setting was found, and this
+  switch was not exercised. A new desktop chat was not opened in this check.
+- **IDE extension (measured).** Not installed on this host.

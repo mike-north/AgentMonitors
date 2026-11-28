@@ -286,7 +286,12 @@
         "hooks.SessionEnd=[{hooks=[{type=\"command\",command=\"node <tmp-hook> SessionEnd context\"},{type=\"command\",command=\"node <tmp-hook> SessionEnd plain\"}]}]"
       ],
       "priorSightings": "codex-cli-682-partial-sightings.jsonl",
-      "enabledMultiBackendAlsoAbsent": true
+      "enabledMultiBackendAlsoAbsent": true,
+      "cause": {
+        "basis": "measured",
+        "summary": "The recorded invocation passed -c hook overrides, which put the TUI in embedded mode; it was not using the shared daemon, so it could not appear on the default socket.",
+        "evidence": "surfaces.plainTui.variants.configOverride"
+      }
     },
     "explicitRemoteTui": {
       "observed": true,
@@ -744,5 +749,113 @@
       "modelContextWindow": 475000
     },
     "usageScope": "turn with steering; not standalone wake usage"
+  },
+  "surfaces": {
+    "observedOn": "2026-11-28",
+    "host": "macOS, Codex CLI 0.172.0 (nodenv npm package); a Homebrew 0.139.0 binary is second on PATH",
+    "managedDaemon": {
+      "basis": "measured",
+      "command": [
+        "codex",
+        "app-server",
+        "--listen",
+        "unix://",
+        "--analytics-default-enabled",
+        "-c",
+        "features.tui_multi_backend=true",
+        "--managed-daemon"
+      ],
+      "binary": "<codex-home>/packages/app-server-daemon/releases/0.172.0-aarch64-apple-darwin/bin/codex",
+      "controlSocket": "<codex-home>/app-server-control/app-server-control.sock (symlink to a socket in a per-user temp directory)",
+      "featureFlags": {
+        "daemon_auto_start": "stable, true",
+        "tui_multi_backend": "under development, false in user config; set by the daemon's own -c"
+      },
+      "userConfigDaemonKeys": "none in [tui] or top level; [features] has tui_app_server = true (listed as removed)"
+    },
+    "plainTui": {
+      "basis": "measured",
+      "launch": [
+        "codex",
+        "-m",
+        "gpt-6.1-terra"
+      ],
+      "launchedBinary": "<nodenv>/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex (0.172.0)",
+      "environment": "ordinary home; no CODEX_* variables set",
+      "server": "shared managed daemon",
+      "evidence": {
+        "statusLine": "/status shows `Server: Local background server`",
+        "process": "no child processes; MCP servers run under the daemon, not the TUI",
+        "sockets": "one Unix socket connected to the daemon's control socket path; the TUI also listens on a loopback TCP port that the daemon connects back to",
+        "defaultSocketListing": "thread/loaded/list on the default socket included one thread whose cwd is the TUI workspace",
+        "identity": "the /status Session id and that loaded threadId have the same hash (sha256:bd3e9c949759c82c); thread/read succeeded"
+      },
+      "variants": {
+        "configOverride": {
+          "launch": [
+            "codex",
+            "-m",
+            "gpt-6.1-terra",
+            "-c",
+            "model_reasoning_effort=\"low\""
+          ],
+          "server": "embedded",
+          "evidence": "startup warning `Running without the shared background server: command-line configuration overrides (-c, --enable, --disable, or --search) requires embedded mode.`; no `Server:` line in /status; MCP servers are its children; no daemon socket connection; workspace absent from the default socket"
+        },
+        "hookOverride": {
+          "launch": [
+            "codex",
+            "-m",
+            "gpt-6.1-terra",
+            "-c",
+            "hooks.SessionStart=[...]"
+          ],
+          "server": "embedded (same -c rule); it also stopped at the hook review prompt, which was skipped"
+        },
+        "noDaemon": {
+          "launch": [
+            "codex",
+            "--no-daemon",
+            "-m",
+            "gpt-6.1-terra"
+          ],
+          "server": "embedded",
+          "evidence": "no `Server:` line in /status; MCP servers are its children; workspace absent from the default socket"
+        },
+        "explicitRemote": {
+          "launch": [
+            "codex",
+            "--remote",
+            "unix://"
+          ],
+          "server": "shared managed daemon",
+          "evidence": "identity.defaultSocketRun"
+        }
+      },
+      "attachRule": {
+        "basis": "measured for no flags, -c and --no-daemon; product warning text for --enable, --disable and --search",
+        "rule": "A plain TUI uses the shared daemon by default when one is running. It runs embedded with --no-daemon or any command-line configuration override (-c, --enable, --disable, --search). The product's remedy text is `remove configuration overrides or use --remote`.",
+        "inferredOtherFallbacks": "binary strings also name explicit_no_daemon, bypass_hook_trust, strict_config, oss, exec_server_url and custom_config_loader as reasons; not exercised"
+      }
+    },
+    "desktop": {
+      "basis": "measured for the running app; selection logic inferred from the app bundle",
+      "app": "ChatGPT.app desktop Codex, bundled codex 0.171.0-alpha.13.2",
+      "server": "own app-server child: `codex -c features.code_mode_host=true app-server --analytics-default-enabled ...` with no --listen",
+      "transport": "stdin and stdout are Unix socket pairs to the app's Electron node utility process; no named socket, no TCP listener, no connection to the daemon socket",
+      "reachable": "no external endpoint; hooks only",
+      "sharedDaemonOption": {
+        "basis": "inferred from the app bundle, not exercised",
+        "rule": "the app connects to <codex-home>/app-server-control/app-server-control.sock instead of spawning its own server only when CODEX_APP_SERVER_USE_LOCAL_DAEMON=1, CODEX_APP_SERVER_FORCE_CLI is not 1, CODEX_CLI_PATH and a configured codex_cli_command are unset, the host is local and non-Windows, there are no config overrides, and `codex app-server daemon version` reports a compatible server",
+        "daemonVersionCheck": "measured: the bundled binary's `app-server daemon version` reports status running, appServerVersion 0.172.0",
+        "currentEnvironment": "no CODEX_* variables were visible in the running app's environment",
+        "documented": "no documented or config.toml setting was found; the switch is an environment variable read at app start"
+      },
+      "newChatInEmptyFolder": "not opened in this run: the app-access approval was not answered. The running app has one app-server process shared by its chats; the earlier desktop chat (defaultSocket.desktop) used it."
+    },
+    "ideExtension": {
+      "basis": "measured",
+      "result": "not installed: no OpenAI or Codex extension under the VS Code or Cursor extension directories and no extension process"
+    }
   }
 }
