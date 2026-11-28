@@ -3255,6 +3255,8 @@ A second, Codex adapter serves CLI and desktop with the lifecycle and fallback c
 [006 §11.3](./006-agent-integration.md#113-the-matrix) and
 [§11.4](./006-agent-integration.md#114-cli-vs-desktop-surfaces). Its app-server transport is
 specified in [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+Push requires a lead session's hook ID and workspace to be verified against a loaded thread on the
+shared control socket at session open and revalidated on reconnect; other sessions retain hooks.
 The runtime supplies each live reservation's wake decision under the canonical permission and
 revision rules in [001 §3.8](./001-monitor-definition.md#38-wake-on-delivery-target); the decision
 does not change urgency or settling.

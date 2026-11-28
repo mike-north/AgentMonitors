@@ -277,7 +277,7 @@ Interpret → Deliver → [React]`:
 - **Current:** `claudeCodeAdapter` is the only `AgentRuntimeAdapter`.
 - **Target:** a Codex adapter satisfying the multi-host contract of
   [006 §11](./006-agent-integration.md) — lifecycle mapping, session identity, workspace binding,
-  hook fallback and app-server push for launcher sessions ([§11.8](./006-agent-integration.md#118-codex-app-server-transport-target)),
+  hook fallback and app-server push for verified shared-daemon lead sessions ([§11.8](./006-agent-integration.md#118-codex-app-server-transport-target)),
   with shared delivery semantics ([§11.5](./006-agent-integration.md#115-delivery-semantics-are-invariant-across-hosts))
   and the default-off monitor wake permission ([001 §3.8](./001-monitor-definition.md#38-wake-on-delivery-target)).
   Hook-to-thread identity is established for the observed remote session; the observed desktop chat

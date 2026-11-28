@@ -93,5 +93,6 @@ mode.` That explains the first run's absence. `--enable`, `--disable` and `--sea
   only when `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` is set at app start (with no CLI path override,
   no config overrides, a local non-Windows host and a compatible `app-server daemon version`,
   which the bundled binary reports). No documented or `config.toml` setting was found, and this
-  switch was not exercised. A new desktop chat was not opened in this check.
+  switch was not exercised: testing it means relaunching the desktop app, so it remains an
+  untested, undocumented possibility and desktop sessions are treated as hooks-only. A new desktop chat was not opened in this check.
 - **IDE extension (measured).** Not installed on this host.
