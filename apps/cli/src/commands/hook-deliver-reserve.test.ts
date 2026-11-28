@@ -276,8 +276,14 @@ describe('reserveSizedHookDelivery substitution race (issue #442)', () => {
     );
 
     expect(result?.reservation.reservationId).toBe('r-recap');
+    expect(result?.moreDeferred).toBe(false);
+    expect(result?.previewCount).toBeUndefined();
+    expect(reserveMock.mock.calls).toEqual([
+      ['session-1', 'post-compact', '/sock', undefined],
+    ]);
     // No settled-high preview is taken for a non-turn-interruptible claim.
     expect(previewMock).not.toHaveBeenCalled();
+    expect(previewReminderMock).not.toHaveBeenCalled();
     expect(releaseMock).not.toHaveBeenCalled();
   });
 

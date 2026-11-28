@@ -9,15 +9,14 @@
  * inspects channel.ts's SOURCE TEXT via `readFileSync` — it never imports or
  * executes channel.ts, so no `@modelcontextprotocol/sdk` is loaded and no MCP
  * server is started anywhere in this file — to confirm that the `agentmon_ack`
- * tool handler and the channel's outbound push are wired to the exact same
- * daemon-IPC client functions (`acknowledgeEventsClient` /
- * `claimDeliveryClient` in `runtime-client.ts`) that the hooks-only
- * `events ack` / `hook deliver` CLI commands call.
+ * tool handler and the channel's outbound push share daemon IPC with the
+ * hooks-only `events ack` and `hook deliver` CLI commands.
  *
  * That shared plumbing is what makes the hooks-only lifecycle proven in
  * `cli.integration.test.ts` a genuine substitute for the MCP tool's
  * capability — not just a superficially similar command: both transports
- * drive the identical daemon IPC methods (`events.ack`, `hook.claim`),
+ * drive the identical daemon IPC methods (`events.ack`, `hook.reserve`,
+ * `hook.commit`, and `hook.release`),
  * exactly as 006 §2's "realization" note describes ("the transport boundary
  * is the daemon IPC surface, not a new core type").
  *
@@ -44,11 +43,41 @@ const HOOK_SOURCE = readFileSync(path.resolve(__dirname, 'hook.ts'), 'utf-8');
 /** True if `source` imports `name` from the shared runtime-client module. */
 function importsFromRuntimeClient(source: string, name: string): boolean {
   return new RegExp(
-    `import\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*from\\s*'\\.\\./runtime-client\\.js'`,
+    `import\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*from\\s*'\\.\\.?/runtime-client\\.js'`,
   ).test(source);
 }
 
 describe('agentmon_ack MCP tool vs. hooks-only CLI: shared daemon-IPC plumbing (static, issue #270)', () => {
+  it('both transports delegate sized reservations to the same function', () => {
+    for (const [file, source] of [
+      ['hook.ts', HOOK_SOURCE],
+      ['channel.ts', CHANNEL_SOURCE],
+    ]) {
+      expect(source, file).toMatch(
+        /import\s*\{[^}]*\breserveSizedDelivery\b[^}]*\}\s*from\s*'\.\.\/reserve-sized-delivery\.js'/,
+      );
+      expect(source, file).toMatch(/\breturn\s+reserveSizedDelivery\s*\(/);
+      expect(source, file).not.toMatch(
+        /preview(?:SettledHighDelivery|CoalescedReminder)Client/,
+      );
+    }
+    const reservationSource = readFileSync(
+      path.resolve(__dirname, '../reserve-sized-delivery.ts'),
+      'utf-8',
+    );
+    for (const name of [
+      'previewSettledHighDeliveryClient',
+      'previewCoalescedReminderClient',
+      'reserveDeliveryClient',
+      'releaseDeliveryClient',
+    ]) {
+      expect(importsFromRuntimeClient(reservationSource, name), name).toBe(
+        true,
+      );
+      expect(reservationSource).toMatch(new RegExp(`\\b${name}\\s*\\(`));
+    }
+  });
+
   it('the agentmon_ack tool handler (channel.ts) and `events ack` (events.ts) both call acknowledgeEventsClient from the same module', () => {
     expect(
       importsFromRuntimeClient(CHANNEL_SOURCE, 'acknowledgeEventsClient'),
@@ -70,15 +99,12 @@ describe('agentmon_ack MCP tool vs. hooks-only CLI: shared daemon-IPC plumbing (
     // capability parity (006 §6.1) still holds: same daemon, same delivery
     // decision, different surface.
     expect(
-      importsFromRuntimeClient(CHANNEL_SOURCE, 'reserveDeliveryClient'),
-    ).toBe(true);
-    expect(
       importsFromRuntimeClient(CHANNEL_SOURCE, 'commitDeliveryClient'),
     ).toBe(true);
     expect(
       importsFromRuntimeClient(CHANNEL_SOURCE, 'releaseDeliveryClient'),
     ).toBe(true);
-    expect(CHANNEL_SOURCE).toMatch(/await\s+reserveDeliveryClient\s*\(/);
+    expect(CHANNEL_SOURCE).not.toMatch(/reserveDeliveryClient/);
     expect(CHANNEL_SOURCE).toMatch(/await\s+commitDeliveryClient\s*\(/);
     expect(CHANNEL_SOURCE).toMatch(/releaseDeliveryClient\s*\(/);
 
@@ -92,6 +118,7 @@ describe('agentmon_ack MCP tool vs. hooks-only CLI: shared daemon-IPC plumbing (
     // reserve → push → commit ordering so a render/write failure can still be
     // recovered by releasing (nothing durably claimed) instead of losing a
     // delivery behind an already-applied commit.
+    // The hook reserves directly for unsized lifecycle deliveries.
     expect(importsFromRuntimeClient(HOOK_SOURCE, 'reserveDeliveryClient')).toBe(
       true,
     );
