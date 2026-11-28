@@ -234,7 +234,29 @@
     "hookSessionId": "sha256:251dba499576663b",
     "rolloutSessionMetaId": "sha256:251dba499576663b",
     "rolloutEquality": true,
-    "defaultSocketEquality": "not established: isolated run used a separate Codex home, and the earlier plain TUI was absent from the default socket loaded list"
+    "defaultSocketEquality": true,
+    "defaultSocketRun": {
+      "date": "2026-11-28",
+      "invocation": [
+        "codex",
+        "--remote",
+        "unix://",
+        "-m",
+        "gpt-6.1-terra"
+      ],
+      "workspace": "<tmp-workspace>",
+      "hooks": "project .codex/hooks.json (SessionStart, UserPromptSubmit), loaded after the one-time folder trust prompt",
+      "hookSessionId": "sha256:b6fb4e4cfdfcf2ec",
+      "loadedThreadsMatchingWorkspace": [
+        "sha256:b6fb4e4cfdfcf2ec",
+        "sha256:e3f7cace1752c387"
+      ],
+      "loadedThreadCount": 7,
+      "method": "thread/loaded/list on the default control socket, then read-only thread/read per id, keeping ids whose cwd equals the workspace",
+      "result": "the hook session_id equals one loaded threadId for the same session; a second loaded thread shared the workspace cwd and was not identified further",
+      "trust": "accepting the prompt added a project trust entry and two hook trusted_hash entries to the user config; the file was restored byte for byte afterwards",
+      "sightings": "codex-cli-0.172.0-remote-identity-sightings.jsonl"
+    }
   },
   "defaultSocket": {
     "managedDaemon": "codex app-server --listen unix:// --analytics-default-enabled -c features.tui_multi_backend=true --managed-daemon",
@@ -269,7 +291,7 @@
     "explicitRemoteTui": {
       "observed": true,
       "source": "vscode",
-      "identityCorrelation": "hook overrides did not reach the remote backend"
+      "identityCorrelation": "project hooks fired after folder trust; hook session_id equals the loaded threadId (identity.defaultSocketRun)"
     },
     "desktop": {
       "observed": "not established",

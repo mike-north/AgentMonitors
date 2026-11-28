@@ -21,8 +21,19 @@ The isolated hook session ID and its rollout `session_meta.id` have the same has
 default-control-socket identity comparison. A plain TUI with the ordinary home did not appear in
 the default socket's loaded list, even though a managed daemon with `tui_multi_backend` was
 running. The full redacted invocation and environment limits are in the artifact. A TUI explicitly
-connected to the socket did appear, but its hook overrides were not observed. The default-socket
-same-session comparison remains unestablished. A desktop session was not identified; a `vscode`
+connected to the socket did appear, but its hook overrides were not observed.
+
+A follow-up run on 2026-11-28 settled the default-socket comparison. A `codex --remote unix://`
+TUI started in an empty `<tmp-workspace>` whose project `.codex/hooks.json` wired SessionStart and
+UserPromptSubmit. On first start the TUI asked to trust the folder; accepting added a project trust
+entry and per-hook trusted hashes to the user config, after which both hooks fired. Listing loaded
+threads on the default control socket and reading each one's `cwd` found two threads in that
+workspace; one has the same hash as the hook `session_id`. So the hook `session_id` is the
+app-server `threadId` for the same session. The second thread sharing the workspace was not
+identified further. The user config was restored byte for byte after the run. Details are under
+`identity.defaultSocketRun` in the artifact.
+
+A desktop session was not identified; a `vscode`
 source alone is insufficient. To complete that check, open a new desktop chat in a unique empty
 `<tmp-workspace>`, send a short prompt, and leave it open for a read-only loaded-list and
 `thread/read` workspace comparison.
@@ -40,8 +51,8 @@ the proxy forwards a raw stream and did not translate newline JSON into that fra
 Against the November 24 survey, the hook lifecycle observations support the listed events, and the
 steer and inject results support the expected delivery behaviors within this run's bounds. The
 PreToolUse context echo is an additional observed context surface. The ordinary TUI's absence from
-the default loaded list limits the expected shared-daemon route; it does not establish that every
-TUI is unreachable. Desktop and IDE reachability remain unestablished, not confirmed absent.
+the default loaded list limits the expected shared-daemon route to sessions started with
+`--remote`, and project hooks for such a session load only after the folder is trusted. Desktop and IDE reachability remain unestablished, not confirmed absent.
 
 The generated experimental schemas are pinned to the installed version. The standalone suite is
 the validation surface for this experiment; it does not establish desktop or production behavior.
