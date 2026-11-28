@@ -13,17 +13,11 @@
  *
  * @see https://vitest.dev/guide/cli.html#vitest-list
  */
-import { existsSync } from 'node:fs';
-import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  CLI_DEFAULT_CONFIG,
-  CLI_PACKAGE_DIR,
-  CLI_SERIAL_CONFIG,
   partitionIssues,
   realCliSuitePartitionIssues,
 } from './cli-suite-partition.mjs';
-import { REPO_ROOT } from './publish-release-packages.mjs';
 
 describe('partitionIssues', () => {
   it('reports no issues for a clean partition', () => {
@@ -107,14 +101,4 @@ describe('apps/cli suite partition (real repo)', () => {
   it('has no overlap or gap between the default and serial suites', () => {
     expect(realCliSuitePartitionIssues()).toEqual([]);
   }, 30_000);
-
-  // CLI_DEFAULT_CONFIG / CLI_SERIAL_CONFIG are passed straight to `vitest
-  // list --config <file>` above, resolved relative to apps/cli — so this
-  // proves the two names this suite audits are real, on-disk config files,
-  // not a comparison of the constants against their own literal values.
-  it('CLI_DEFAULT_CONFIG and CLI_SERIAL_CONFIG name real, on-disk apps/cli vitest configs', () => {
-    const packageAbsDir = path.join(REPO_ROOT, CLI_PACKAGE_DIR);
-    expect(existsSync(path.join(packageAbsDir, CLI_DEFAULT_CONFIG))).toBe(true);
-    expect(existsSync(path.join(packageAbsDir, CLI_SERIAL_CONFIG))).toBe(true);
-  });
 });

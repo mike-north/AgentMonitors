@@ -19,6 +19,7 @@
       "dependsOn": ["^build", "build"],
       "inputs": [
         "default",
+        "{projectRoot}/serial-test-files.ts",
         "^production",
         "testIsolation",
         "testEnvironment",
@@ -29,6 +30,7 @@
       "dependsOn": ["^build", "build"],
       "inputs": [
         "default",
+        "{projectRoot}/serial-test-files.ts",
         "^production",
         "testIsolation",
         "dockerEnvironment",
