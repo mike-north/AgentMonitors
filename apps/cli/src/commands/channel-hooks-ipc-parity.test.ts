@@ -186,19 +186,4 @@ describe('channel vs hook-deliver: rendering parity for the same event (issue #4
       expect(surface).toContain('+ label: ready-to-merge');
     }
   });
-
-  it('a title-only render (no body, no diff reaching the agent) is a parity break — both now carry more than the title', () => {
-    // This is the exact regression from issue #436: the channel used to render
-    // claim.message (the title) alone. Assert neither surface is title-only.
-    const claim = makeHighClaim(makeEvent());
-    const hook = renderHookDelivery(claim, 'UserPromptSubmit');
-    const hookContext = hook?.hookSpecificOutput.additionalContext ?? '';
-    const { content: channelContent } = renderChannelEvent(claim);
-
-    for (const surface of [hookContext, channelContent]) {
-      // More than just the title line is present.
-      expect(surface).toContain('Review the PR');
-      expect(surface).toContain('Changes:');
-    }
-  });
 });

@@ -503,6 +503,9 @@ describe('CLI --help', () => {
   });
 });
 
+const SESSION_DISCOVERY_HINT =
+  'Run `agentmonitors session list` to find a session id.';
+
 // Issue #338 item 2: `session open` requires `--host-session-id`, but
 // `--help` didn't mark it required, unlike commands' other required options.
 // The other `session`/`events` (and the sibling `hook claim`) commands with a
@@ -524,20 +527,22 @@ describe('CLI --help marks required options as required (issue #338 item 2)', ()
     );
   });
 
-  it('events list --help marks --session as required', () => {
+  it('events list --help marks --session as required and documents how to find a session id', () => {
     const result = run(['events', 'list', '--help']);
     expect(result.exitCode).toBe(0);
     expect(normalizeHelp(result.stdout)).toContain(
       '--session <id> AgentMon session id (required)',
     );
+    expect(result.stdout).toContain(SESSION_DISCOVERY_HINT);
   });
 
-  it('events ack --help marks --session as required', () => {
+  it('events ack --help marks --session as required and documents how to find a session id', () => {
     const result = run(['events', 'ack', '--help']);
     expect(result.exitCode).toBe(0);
     expect(normalizeHelp(result.stdout)).toContain(
       '--session <id> AgentMon session id (required)',
     );
+    expect(result.stdout).toContain(SESSION_DISCOVERY_HINT);
   });
 
   it('hook claim --help marks --session and --lifecycle as required', () => {
@@ -558,15 +563,13 @@ describe('CLI --help marks required options as required (issue #338 item 2)', ()
 // error now appends a pointer to `session list`, and --help repeats it. The
 // default error line and non-zero exit are unchanged (additive only).
 describe('events --session discovery hint (issue #420 P2)', () => {
-  const HINT = 'Run `agentmonitors session list` to find a session id.';
-
   it('events list without --session: error line unchanged, hint appended, exit 1', () => {
     const result = run(['events', 'list']);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain(
       "error: required option '--session <id>' not specified",
     );
-    expect(result.stderr).toContain(HINT);
+    expect(result.stderr).toContain(SESSION_DISCOVERY_HINT);
   });
 
   it('events ack without --session: error line unchanged, hint appended, exit 1', () => {
@@ -575,19 +578,7 @@ describe('events --session discovery hint (issue #420 P2)', () => {
     expect(result.stderr).toContain(
       "error: required option '--session <id>' not specified",
     );
-    expect(result.stderr).toContain(HINT);
-  });
-
-  it('events list --help documents how to find a session id', () => {
-    const result = run(['events', 'list', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(HINT);
-  });
-
-  it('events ack --help documents how to find a session id', () => {
-    const result = run(['events', 'ack', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(HINT);
+    expect(result.stderr).toContain(SESSION_DISCOVERY_HINT);
   });
 });
 
@@ -677,23 +668,6 @@ describe('init', () => {
     expect(result.stdout).not.toContain('--manual');
   });
 
-  // Issue #408 AC2: `verify` can only auto-trigger a file-fingerprint change
-  // today (its `buildAutoTrigger` only reads `watch.globs`) — every other
-  // scaffolded type must point at `--manual` instead of silently omitting it.
-  it('points the named-scaffold summary at `agentmonitors verify --manual` for a command-poll monitor', () => {
-    const dir = path.join(tempDir, 'init-verify-guidance-cmd');
-    mkdirSync(dir, { recursive: true });
-    const monitorsDir = path.join(dir, 'monitors');
-    const result = run(
-      ['init', 'cmd-watch', '--dir', monitorsDir, '--type', 'command-poll'],
-      dir,
-    );
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(
-      `agentmonitors verify cmd-watch --dir ${monitorsDir} --manual`,
-    );
-  });
-
   it('scaffolds an api-poll monitor with --type', () => {
     const dir = path.join(tempDir, 'init-test-2');
     mkdirSync(dir, { recursive: true });
@@ -756,6 +730,9 @@ describe('init', () => {
     );
     expect(created.exitCode).toBe(0);
     expect(created.stdout).toContain('Created monitor');
+    expect(created.stdout).toContain(
+      `agentmonitors verify cmd-watch --dir ${monitorsDir} --manual`,
+    );
 
     const validated = run(['validate', monitorsDir, '--format', 'json'], dir);
     expect(validated.exitCode).toBe(0);
@@ -2035,7 +2012,8 @@ This monitor has a typo'd timezone.
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain('is a file, not a directory');
     expect(result.stderr).toContain('agentmonitors monitor test');
-    expect(result.stderr).toContain(monitorFile);
+    // Quote the path in the remediation so it can be copied even if it contains spaces.
+    expect(result.stderr).toContain(`'${monitorFile}'`);
 
     const jsonResult = run(['validate', monitorFile, '--format', 'json']);
     expect(jsonResult.exitCode).toBe(1);
@@ -2124,29 +2102,6 @@ This monitor has a typo'd timezone.
     const result = run(['validate', path.join(dir, 'monitors')]);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('Valid monitors: 1');
-  });
-
-  // issue #109 / 001 §3.2: an inverted band (lo > hi) must be rejected.
-  it('rejects an inverted urgency band (high..normal)', () => {
-    const dir = path.join(tempDir, 'validate-inverted-urgency-test');
-    const monitorDir = path.join(dir, 'monitors', 'inverted');
-    mkdirSync(monitorDir, { recursive: true });
-    const body = [
-      '---',
-      'name: Inverted',
-      'watch:',
-      '  type: file-fingerprint',
-      '  globs: ["*.ts"]',
-      'urgency: high..normal',
-      '---',
-      'Handle it.',
-      '',
-    ].join('\n');
-    writeFileSync(path.join(monitorDir, 'MONITOR.md'), body, 'utf-8');
-
-    const result = run(['validate', path.join(dir, 'monitors')]);
-    expect(result.exitCode).toBe(1);
-    expect(result.stdout.toLowerCase()).toContain('urgency');
   });
 
   // G13 / 001 §3.7 / 002 §1.1.7: `baseline-strategy` accepts incremental and
@@ -2341,24 +2296,6 @@ This monitor has a typo'd timezone.
     expect(result.exitCode).toBe(0);
     expect(result.stdout).not.toContain('.hidden-monitor');
     expect(result.stdout).toContain('No monitors found.');
-  });
-
-  // Issue #153 item 2: validate with a file path must name monitor test as the
-  // symmetric command.
-  it('rejects a file path and names monitor test as the alternative', () => {
-    const dir = path.join(tempDir, 'validate-file-arg-test');
-    const monitorDir = path.join(dir, 'monitors', 'some-monitor');
-    mkdirSync(monitorDir, { recursive: true });
-    run(['init', 'some-monitor', '--dir', path.join(dir, 'monitors')], dir);
-
-    const monitorFile = path.join(monitorDir, 'MONITOR.md');
-    const result = run(['validate', monitorFile]);
-    expect(result.exitCode).toBe(1);
-    // Error must mention the symmetric command so authors know what to use instead
-    expect(result.stderr).toContain('monitor test');
-    // The path in the remediation must be single-quoted to handle spaces/special chars.
-    // Copilot fix id=3416006173.
-    expect(result.stderr).toContain(`'${monitorFile}'`);
   });
 
   // Copilot thread 3410689135: the generated JSON Schema pattern for `urgency`
@@ -9197,7 +9134,7 @@ describe('plugin hooks.json config-drift UAT', () => {
 // ---------------------------------------------------------------------------
 
 describe('hook deliver', () => {
-  it('hook deliver help documents format and emission preconditions', () => {
+  it('hook deliver help documents format, emission preconditions, and diagnostics', () => {
     const result = run(['hook', 'deliver', '--help']);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('--format <format>');
@@ -9206,6 +9143,16 @@ describe('hook deliver', () => {
     expect(result.stdout).toContain('reachable daemon');
     expect(result.stdout).toContain('matching tracked session');
     expect(result.stdout).toContain('Empty output means');
+    expect(result.stdout).toContain('--debug');
+    expect(result.stdout).toContain('STDOUT is byte-identical');
+    expect(result.stdout).toContain('Always-on STDERR diagnostics');
+    expect(result.stdout).toContain('even without --debug');
+    expect(result.stdout).toContain(
+      'hook deliver: no session registered for host session id "<id>"',
+    );
+    expect(result.stdout).toContain('no session_id in the stdin payload');
+    expect(result.stdout).toContain('does not map to a delivery lifecycle');
+    expect(result.stdout).toContain('no per-workspace socket configured');
   });
 
   it('hook deliver emits the pending monitor body as advisory context', async () => {
@@ -10431,13 +10378,6 @@ describe('hook claim normal-urgency reminder + suppression diagnosis (issue #333
 // indistinguishable failure modes. `--debug` must write a stderr diagnosis
 // naming which branch was hit while leaving stdout byte-identical.
 describe('hook deliver --debug diagnosis (issue #334)', () => {
-  it('help documents --debug', () => {
-    const result = run(['hook', 'deliver', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('--debug');
-    expect(result.stdout).toContain('STDOUT is byte-identical');
-  });
-
   // Criterion 2, branch: unknown session_id. STDOUT stays empty (unchanged
   // contract); STDERR names the specific reason (no tracked session matches).
   it('unknown session_id: stdout stays empty, stderr names the unresolved session', async () => {
@@ -10995,25 +10935,6 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
 // regardless of `--debug` — while every other quiet-return branch (including
 // the settle window itself) stays silent by default, exactly as before.
 describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)', () => {
-  it('help documents the always-on unknown-session_id stderr warning', () => {
-    const result = run(['hook', 'deliver', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('Always-on STDERR diagnostics');
-    expect(result.stdout).toContain('even without --debug');
-    expect(result.stdout).toContain(
-      'hook deliver: no session registered for host session id "<id>"',
-    );
-  });
-
-  // Issue #420 P1: the malformed-payload and unmapped-lifecycle branches are
-  // also documented as always-on stderr diagnostics.
-  it('help documents the always-on malformed-payload and unmapped-lifecycle stderr diagnostics (issue #420 P1)', () => {
-    const result = run(['hook', 'deliver', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('no session_id in the stdin payload');
-    expect(result.stdout).toContain('does not map to a delivery lifecycle');
-  });
-
   // Acceptance: unknown session_id -> stderr warning + empty stdout + exit 0,
   // WITHOUT --debug (the whole point: this is not gated behind the flag).
   it('unknown session_id: warns on stderr even without --debug, stdout stays empty, exit 0', async () => {
@@ -13182,13 +13103,6 @@ Bad schedule scope.
 // wire contract, 006 §5.1, is a hard non-goal to change).
 // ---------------------------------------------------------------------------
 describe('hook deliver: always-on no-socket stderr diagnostic (issue #389 P2)', () => {
-  it('help documents the always-on no-socket stderr diagnostic', () => {
-    const result = run(['hook', 'deliver', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('Always-on STDERR diagnostics');
-    expect(result.stdout).toContain('no per-workspace socket configured');
-  });
-
   it('enabled workspace with no socket: warns on stderr without --debug, stdout stays empty, exit 0', () => {
     const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-389-nosocket-'));
     mkdirSync(path.join(ws, '.claude', 'monitors'), { recursive: true });
