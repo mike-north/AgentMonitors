@@ -299,8 +299,8 @@ describe('Codex workspace hook installation', () => {
       expect(output.mock.calls.flat().join('\n')).toContain(
         'Codex SessionStart registers the session',
       );
-      expect(output.mock.calls.flat().join('\n')).toContain(
-        'folder-trust prompt',
+      expect(output).toHaveBeenCalledWith(
+        'Accept the folder-trust prompt in the Codex TUI for this workspace so project hooks can load.',
       );
       expect(output.mock.calls.flat().join('\n')).toMatch(/approve.*hooks/i);
     } finally {

@@ -6,6 +6,7 @@ import {
   doctorReportClient,
 } from '../runtime-client.js';
 import { doctorCommand, gatherDeliveryDiagnoses } from './doctor.js';
+import { hostModeForRoute } from '../codex-host-mode.js';
 
 /**
  * `gatherDeliveryDiagnoses` — issue #425 review, round 4.
@@ -49,6 +50,89 @@ afterEach(() => {
 });
 
 describe('Codex delivery route output', () => {
+  it('reports embedded Desktop and override causes and remedies in text and JSON', async () => {
+    const workspace = tmpdir();
+    const desktop = { ...leadSession('desktop'), adapter: 'codex' as const };
+    const override = { ...leadSession('override'), adapter: 'codex' as const };
+    const reason =
+      'The hook session ID was not listed on the shared control socket.';
+    const desktopFix =
+      'Open a CLI session with codex without override flags, or use codex --remote unix://.';
+    const overrideFix =
+      'Start codex without override flags, or use codex --remote unix://.';
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [desktop, override],
+      hasLeadSession: true,
+      codexDelivery: [
+        {
+          hostSessionId: desktop.hostSessionId,
+          attachment: 'unknown',
+          delivery: 'hooks only',
+          reason,
+          hostMode: hostModeForRoute({ kind: 'desktop', flags: [] }, reason),
+        },
+        {
+          hostSessionId: override.hostSessionId,
+          attachment: 'unknown',
+          delivery: 'hooks only',
+          reason,
+          hostMode: hostModeForRoute(
+            { kind: 'tui', flags: ['-c', '--enable'] },
+            reason,
+          ),
+        },
+      ],
+    });
+    mockedDiagnose.mockRejectedValue(new Error('Hook diagnosis unavailable'));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const exitCode = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'text'],
+        { from: 'user' },
+      );
+      const text = String(log.mock.lastCall?.[0]);
+      expect(text).toContain(
+        `Codex "host-desktop": unknown, hooks only.\n  Host mode: embedded (Desktop).\n  ${desktopFix}`,
+      );
+      expect(text).toContain(
+        `Codex "host-override": unknown, hooks only.\n  Host mode: embedded (-c, --enable).\n  ${overrideFix}`,
+      );
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+        { from: 'user' },
+      );
+      expect(JSON.parse(String(log.mock.lastCall?.[0])).codexDelivery).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            hostSessionId: 'host-desktop',
+            delivery: 'hooks only',
+            hostMode: { mode: 'embedded', cause: 'Desktop', fix: desktopFix },
+          }),
+          expect.objectContaining({
+            hostSessionId: 'host-override',
+            delivery: 'hooks only',
+            hostMode: {
+              mode: 'embedded',
+              cause: '-c, --enable',
+              fix: overrideFix,
+            },
+          }),
+        ]),
+      );
+    } finally {
+      process.exitCode = exitCode;
+      log.mockRestore();
+    }
+  });
   it.each(['push available', 'hooks only', 'unverified'] as const)(
     'reports idle and wake availability when the daemon route is %s',
     async (route) => {
