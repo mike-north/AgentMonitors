@@ -367,7 +367,7 @@ it('keeps downstream stages pending for held work despite a quiet latest tick', 
   }
 });
 
-it('reports a malformed notify row in doctor text and JSON', async () => {
+it('reports malformed notify state and event tags in doctor text and JSON', async () => {
   const f = await fixture('debounce');
   try {
     const db = createDb(f.databasePath);
@@ -380,6 +380,14 @@ it('reports a malformed notify row in doctor text and JSON', async () => {
       `,
         )
         .run(f.workspace);
+      db.$client
+        .prepare(
+          `
+        INSERT INTO monitor_events (id, monitor_id, workspace_path, source_name, urgency, title, tags, created_at)
+        VALUES ('broken-tags', 'held', ?, 'file-fingerprint', 'normal', 'Malformed tags', ' {', 1)
+      `,
+        )
+        .run(f.workspace);
     } finally {
       db.$client.close();
     }
@@ -387,11 +395,20 @@ it('reports a malformed notify row in doctor text and JSON', async () => {
     expect(JSON.parse(f.run(['doctor']))).toMatchObject({
       checks: expect.arrayContaining([
         expect.objectContaining({ name: 'notify-state', status: 'fail' }),
+        expect.objectContaining({ name: 'event-tags', status: 'fail' }),
       ]),
       notifyStateErrors: [{ monitorId: 'broken', workspacePath: f.workspace }],
+      eventTagErrors: [
+        {
+          eventId: 'broken-tags',
+          monitorId: 'held',
+          workspacePath: f.workspace,
+        },
+      ],
     });
     const text = f.run(['doctor'], 'text');
     expect(text).toContain('Invalid notify state for monitor "broken"');
+    expect(text).toContain('Invalid tags for event "broken-tags"');
     expect(text).toContain(f.workspace);
   } finally {
     await f.stop();

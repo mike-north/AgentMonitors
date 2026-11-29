@@ -2417,6 +2417,10 @@ and `error` for each malformed row. Readable sibling holds remain in `heldNotify
 `monitor explain` reports a failure at the notify stage for the affected monitor. Both commands
 leave the persisted rows intact (002 §3).
 
+Malformed tags in workspace-visible events produce a failed `event-tags` check identifying the
+events. JSON includes `eventTagErrors` with `eventId`, `monitorId`, `workspacePath`, and `error`.
+The rest of the report remains available (002 §5).
+
 Held work is accepted but not yet materialized; it is separate from events,
 delivery counts, retries and dropped observations. An ordinary pacing hold does
 not fail a health check or change the exit-code contract. A rejected definition

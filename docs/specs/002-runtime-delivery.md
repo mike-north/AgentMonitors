@@ -2159,6 +2159,10 @@ Each emitted observation becomes one row in the `monitor_events` table. The runt
 legacy `[]` default. An event tag filter **MUST** match whole array elements. For example, a malformed
 cell containing the JSON string `"alpha"` cannot match a filter for `alp`. A read that would otherwise
 return an event with malformed tags **MUST** report its event ID.
+Delivery selection **MUST** leave events with unreadable tags pending and continue to select readable
+siblings, including when the delivery has space for only one event. `doctor` reports damaged tags
+on events visible to workspace-level history and retains its monitor rollups. These reads leave the
+stored event and its tags intact.
 Verified by `libs/core/src/runtime/persisted-json-columns.test.ts`.
 
 The event row, every matching lead-session projection, any first-recipient cursor seed, and the
@@ -2456,6 +2460,11 @@ dormancy trigger by inactivity**:
   explicit close. This releases the session's session-scoped resources — notably its **ephemeral
   monitors**, which are reaped ([007 §4.4](./007-agent-facing-interaction.md)) — so a vanished
   session cannot keep firing watches indefinitely.
+- If retirement encounters malformed notify state, the tick **MUST** report the affected monitor and
+  workspace, roll back that owner's retirement, and skip its ephemeral evaluations for that tick.
+  Other owners can retire and other monitors can proceed. For example, a stale owner with an invalid
+  suppression timestamp cannot prevent a second stale owner from retiring or a persistent monitor
+  from releasing its due debounce batch. Verified by `persisted-json-columns.test.ts`.
 - This is a **per-session** transition and **MUST NOT** be conflated with the daemon-wide idle
   self-termination of [§10.2](#102-daemon-run--continuous-loop--unix-socket-server), which stops the
   whole daemon only after **all** of a workspace's sessions are inactive for `--reap-after-ms`. One

@@ -5,6 +5,12 @@
  */
 import type { Database } from 'better-sqlite3';
 import type { InboxDb } from '../inbox/db.js';
+import { eventTagsError, readEventTags } from './event-tags.js';
+import { POST_MONITOR_ID } from './message-policy.js';
+import {
+  EPHEMERAL_MONITOR_ID_PREFIX,
+  type MonitorDoctorReport,
+} from './types.js';
 import { runRuntimeTransaction } from './runtime-transaction.js';
 import type { PolicyNotifyState } from './notify-policy.js';
 import {
@@ -98,6 +104,54 @@ export function* workspaceNotifyStates(
           }),
     };
   }
+}
+
+/** Read timestamps and tag diagnostics using the session-less event scope. @internal */
+export function workspaceEventDiagnostics(
+  store: object,
+  workspacePath: string,
+): {
+  lastEvents: Map<string, Date>;
+  eventTagErrors: NonNullable<MonitorDoctorReport['eventTagErrors']>;
+} {
+  const rows = storeWriter(store)
+    .prepare(
+      `
+    SELECT id, monitor_id, workspace_path, created_at, tags FROM monitor_events
+    WHERE (workspace_path = ? OR workspace_path IS NULL)
+      AND monitor_id NOT LIKE ? AND monitor_id != ?
+    ORDER BY sequence
+  `,
+    )
+    .iterate(
+      workspacePath,
+      `${EPHEMERAL_MONITOR_ID_PREFIX}%`,
+      POST_MONITOR_ID,
+    ) as Iterable<{
+    id: string;
+    monitor_id: string;
+    workspace_path: string | null;
+    created_at: number;
+    tags: string;
+  }>;
+  const lastEvents = new Map<string, Date>();
+  const eventTagErrors: NonNullable<MonitorDoctorReport['eventTagErrors']> = [];
+  for (const row of rows) {
+    const timestamp = row.created_at * 1000;
+    const lastEventAt = lastEvents.get(row.monitor_id);
+    if (!lastEventAt || timestamp > lastEventAt.getTime()) {
+      lastEvents.set(row.monitor_id, new Date(timestamp));
+    }
+    if (readEventTags(row.tags) === undefined) {
+      eventTagErrors.push({
+        eventId: row.id,
+        monitorId: row.monitor_id,
+        workspacePath: row.workspace_path,
+        error: eventTagsError(row.id),
+      });
+    }
+  }
+  return { lastEvents, eventTagErrors };
 }
 
 /** Enumerate every persisted route for a declaration, including global owners' workspaces. @internal */

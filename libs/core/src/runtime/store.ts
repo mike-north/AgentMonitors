@@ -112,6 +112,7 @@ import {
 import { registerStoreWriter } from './store-writer.js';
 import { isVerifyScratchObjectKey } from './verify-scratch-key.js';
 import { readNotifyState } from './notify-state-reader.js';
+import { eventTagsError, readEventTags } from './event-tags.js';
 
 type InternalInboxDb = BetterSQLite3Database<
   typeof import('../inbox/schema.js')
@@ -126,15 +127,6 @@ function parseJson<T>(value: string, fallback: T): T {
     return JSON.parse(value) as T;
   } catch {
     return fallback;
-  }
-}
-
-// The original event writer serialized string arrays (including explicit
-// empty arrays). Rows with omitted tags used SQLite's JSON `[]` default.
-function readEventTags(raw: string): string[] | undefined {
-  const tags = parseJson<unknown>(raw, undefined);
-  if (Array.isArray(tags) && tags.every((tag) => typeof tag === 'string')) {
-    return tags;
   }
 }
 
@@ -161,12 +153,10 @@ function rowToSession(
 
 function rowToEvent(
   row: typeof monitorEvents.$inferSelect,
+  tags = readEventTags(row.tags),
 ): MonitorEventRecord {
-  const tags = readEventTags(row.tags);
   if (!tags) {
-    throw new Error(
-      `Invalid tags for event ${JSON.stringify(row.id)}: expected a JSON array of strings.`,
-    );
+    throw new Error(eventTagsError(row.id));
   }
   return {
     id: row.id,
@@ -188,6 +178,14 @@ function rowToEvent(
     createdAt: row.createdAt,
     definitionFingerprint: row.definitionFingerprint ?? null,
   };
+}
+
+/** A damaged event stays pending while readable siblings can be selected. */
+function readDeliveryEvent(
+  row: typeof monitorEvents.$inferSelect,
+): MonitorEventRecord | undefined {
+  const tags = readEventTags(row.tags);
+  return tags === undefined ? undefined : rowToEvent(row, tags);
 }
 
 function rowToEphemeralMonitor(
@@ -2252,7 +2250,7 @@ export class RuntimeStore {
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
           .filter(matchesTags)
-          .map(rowToEvent);
+          .map((row) => rowToEvent(row));
 
     if (query.scope) {
       rows = rows.filter((row) => scopeMatches(row.queryScope, query.scope));
@@ -3036,7 +3034,9 @@ export class RuntimeStore {
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
-    return rows.map((row) => rowToEvent(row.event));
+    return rows
+      .map(({ event }) => readDeliveryEvent(event))
+      .filter((event) => event !== undefined);
   }
 
   pendingEventsForSession(
@@ -3076,15 +3076,16 @@ export class RuntimeStore {
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
-    return rows.map(({ event, state }) => {
-      const record = rowToEvent(event);
+    return rows.flatMap(({ event, state }) => {
+      const record = readDeliveryEvent(event);
+      if (!record) return [];
       const messageState = messageStateForProjection(state, nowMs);
       if (messageState === 'needs-attention') {
         record.title = 'Message needs-attention (acknowledgement required)';
       } else if (state.messageDueAtMs !== null) {
         record.title = 'Message resurfaced (acknowledgement required)';
       }
-      return record;
+      return [record];
     });
   }
 
@@ -3612,7 +3613,9 @@ export class RuntimeStore {
       );
     }
     const nowMs = Date.now();
-    return rows.map((row) => {
+    return rows.flatMap((row) => {
+      const event = readDeliveryEvent(row.event);
+      if (!event) return [];
       const supplied = suppliedById.get(row.event.id);
       const projectionDiff = row.state?.diffText;
       const requestsRecipientDiff =
@@ -3623,21 +3626,23 @@ export class RuntimeStore {
       // including when a prior claim has re-anchored it since the caller's read.
       // Supplied text is never authoritative; stale, forged or foreign overlays
       // cannot replace persisted artifacts or the requested recipient's state.
-      return {
-        ...rowToEvent(row.event),
-        ...(projectionDiff != null && requestsRecipientDiff
-          ? { diffText: projectionDiff }
-          : {}),
-        ...(row.state && supplied?.deliveryState !== undefined
-          ? {
-              deliveryState: deliveryStateForRow(
-                row.state,
-                this.claimTtlMs,
-                nowMs,
-              ),
-            }
-          : {}),
-      };
+      return [
+        {
+          ...event,
+          ...(projectionDiff != null && requestsRecipientDiff
+            ? { diffText: projectionDiff }
+            : {}),
+          ...(row.state && supplied?.deliveryState !== undefined
+            ? {
+                deliveryState: deliveryStateForRow(
+                  row.state,
+                  this.claimTtlMs,
+                  nowMs,
+                ),
+              }
+            : {}),
+        },
+      ];
     });
   }
 

@@ -954,6 +954,12 @@ export type MonitorDeliveryState = 'unread' | 'claimed' | 'acknowledged';
 export interface MonitorDoctorReport {
     duplicateIds: DuplicateMonitorId[];
     ephemeralMonitorWork?: EphemeralMonitorWork[];
+    eventTagErrors?: {
+        eventId: string;
+        monitorId: string;
+        workspacePath: string | null;
+        error: string;
+    }[];
     // (undocumented)
     generatedAt: Date;
     hasLeadSession: boolean;

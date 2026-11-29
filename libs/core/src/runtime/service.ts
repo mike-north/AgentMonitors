@@ -54,6 +54,7 @@ import {
   netCollapseGroupKey,
 } from './store.js';
 import {
+  workspaceEventDiagnostics,
   workspaceNotifyStates,
   monitorStateRoutes,
   withStoreWriter,
@@ -1922,13 +1923,25 @@ export class AgentMonitorRuntime {
    * inactive. A stale verify session is ended through the same close, which
    * gives its registered artifacts cleanup authority (issue #562).
    */
-  private reapDormantSessions(now: Date, workspacePath: string): void {
+  private reapDormantSessions(
+    now: Date,
+    workspacePath: string,
+  ): Map<string, InvalidNotifyStateError> {
+    const blockedOwners = new Map<string, InvalidNotifyStateError>();
     for (const session of this.sessionsDueForDormancy(now, workspacePath)) {
       // Reuse closeSession so the dormancy transition and an explicit close
       // share ONE path (status → dormant, ephemeral monitors reaped, verify
       // artifacts handed cleanup authority, hook state refreshed).
-      this.closeSession(session.id, now);
+      try {
+        this.closeSession(session.id, now);
+      } catch (error) {
+        if (!(error instanceof InvalidNotifyStateError)) throw error;
+        // The close transaction rolled back for this owner. Its watches must
+        // stay unevaluated on this tick while independent owners can retire.
+        blockedOwners.set(session.id, error);
+      }
     }
+    return blockedOwners;
   }
 
   /** Read tick's dormancy decision, including recent declarations, without closing owners. */
@@ -3064,6 +3077,10 @@ export class AgentMonitorRuntime {
     // work in the orphaned group exactly once, rather than attributing it to
     // each conflicting definition and multiplying the reported obligations.
     const duplicateMonitorIds = new Set(scan.duplicateIds.map(({ id }) => id));
+    const { lastEvents, eventTagErrors } = workspaceEventDiagnostics(
+      this.store,
+      workspacePath,
+    );
     const monitors: DoctorMonitorRollup[] = [];
     let invalidCount = 0;
     for (const { monitor } of scan.monitors) {
@@ -3116,19 +3133,7 @@ export class AgentMonitorRuntime {
                   schedule.nextPollMs,
               );
 
-      const events = this.store.listEvents({
-        monitorId: monitor.id,
-        // Scope to this workspace (plus workspace-agnostic events) so a same-id
-        // monitor in another workspace cannot leak (mirrors explainMonitor).
-        workspacePath,
-      });
-      const lastEventAt = events.reduce<Date | undefined>(
-        (latest, event) =>
-          latest === undefined || event.createdAt > latest
-            ? event.createdAt
-            : latest,
-        undefined,
-      );
+      const lastEventAt = lastEvents.get(monitor.id);
 
       const delivery: DoctorDeliveryCounts = {
         unread: 0,
@@ -3267,6 +3272,7 @@ export class AgentMonitorRuntime {
       heldNotifyWork,
       heldNotifyDispositions,
       ...(notifyStateErrors.length > 0 ? { notifyStateErrors } : {}),
+      ...(eventTagErrors.length > 0 ? { eventTagErrors } : {}),
       monitorsDir,
       workspacePath,
       monitorsDirExists,
@@ -4198,7 +4204,7 @@ export class AgentMonitorRuntime {
     // transition stale active sessions to dormant and reap their ephemeral
     // monitors, so a session that vanished without an explicit close still
     // releases its session-scoped watches this tick (and they never fire below).
-    this.reapDormantSessions(now, workspacePath);
+    const blockedOwners = this.reapDormantSessions(now, workspacePath);
     // Verify artifacts whose owner ended without a recorded cleanup gain it
     // before any observation or held work is admitted (002 §2.8, issue #562).
     this.reconcileVerifyArtifacts(now, workspacePath);
@@ -4208,6 +4214,17 @@ export class AgentMonitorRuntime {
       workspacePath,
       acc,
     );
+    // The workspace scan already reports local corruption. A global owner can
+    // also have a damaged row in another scope, which blocked its retirement here.
+    for (const { monitorId, message } of blockedOwners.values()) {
+      if (
+        !acc.erroredObservations.some(
+          (error) => error.monitorId === monitorId && error.message === message,
+        )
+      ) {
+        acc.erroredObservations.push({ monitorId, message });
+      }
+    }
 
     // Persistent monitors (directory-authored). An unknown source is a hard tick
     // failure — the author can fix the file.
@@ -4256,7 +4273,11 @@ export class AgentMonitorRuntime {
     for (const record of this.store.listActiveEphemeralMonitors(
       workspacePath,
     )) {
-      if (invalidNotifyIds.has(record.id)) continue;
+      if (
+        invalidNotifyIds.has(record.id) ||
+        blockedOwners.has(record.sessionId)
+      )
+        continue;
       // A single bad ephemeral record must never abort the tick for every other
       // session's monitors. Unlike a scanned monitor (whose unknown source /
       // parse failure is an author-fixable, tick-aborting error), an ephemeral

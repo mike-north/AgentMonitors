@@ -658,6 +658,13 @@ export interface MonitorDoctorReport {
     workspacePath: string;
     error: string;
   }[];
+  /** Malformed tags on events visible to a workspace-level read. */
+  eventTagErrors?: {
+    eventId: string;
+    monitorId: string;
+    workspacePath: string | null;
+    error: string;
+  }[];
   generatedAt: Date;
   monitorsDir: string;
   /**

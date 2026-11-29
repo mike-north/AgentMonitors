@@ -338,6 +338,13 @@ function buildChecks(
       detail: report.notifyStateErrors.map(({ error }) => error).join(' '),
     });
   }
+  if (report.eventTagErrors?.length) {
+    checks.push({
+      name: 'event-tags',
+      status: 'fail',
+      detail: report.eventTagErrors.map(({ error }) => error).join(' '),
+    });
+  }
 
   // 4. daemon reachable (with socket path). A down daemon is `idle`, not
   // `fail` (issue #373): the doc comment on DAEMON_REMEDIATION's detail text
@@ -997,6 +1004,7 @@ function toJson(
     ...(report.notifyStateErrors
       ? { notifyStateErrors: report.notifyStateErrors }
       : {}),
+    ...(report.eventTagErrors ? { eventTagErrors: report.eventTagErrors } : {}),
     orphanedMonitorWork: report.orphanedMonitorWork ?? [],
     ephemeralMonitorWork: report.ephemeralMonitorWork ?? [],
     parseErrors: report.parseErrors,
