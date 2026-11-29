@@ -9,6 +9,18 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-29 — Delivery eligibility clock (002 §9, 006 §11.5) — Refs #689
+
+Delivery eligibility may use a supplied decision clock for claims, previews and diagnosis, while
+reservation expiry remains on wall time. The default preserves the current-time behavior.
+
+## 2026-11-29 — Codex CLI delivery evidence (006 §11) — Refs #689
+
+The Codex CLI TUI uses workspace hooks and, when connected to the shared daemon, active-turn push.
+Desktop hook delivery remains unverified. The live record verifies remote TUI push and explicit
+acknowledgement; the CLI hook probe supplies the hook evidence. Remote TUI setup records the
+Daybreak compatibility and hook trust requirements.
+
 ## 2026-11-28 — Codex workspace setup and host mode (005 §2, 006 §11.8) — Refs #688
 
 Codex bootstrap merges workspace hooks and prints the folder-trust step. Doctor checks workspace

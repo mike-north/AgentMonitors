@@ -2677,6 +2677,10 @@ The runtime supports three delivery lifecycles as the `DeliveryLifecycle` union 
 
 Verified: `libs/core/src/runtime/types.ts` — `DeliveryLifecycle` (lines 18–22).
 
+The runtime may receive a delivery-decision clock for deterministic evaluation. It applies to
+eligibility previews, claims, reservations and diagnosis; reservation expiry still uses wall time.
+When no clock is supplied, delivery eligibility uses the current time.
+
 `AgentLifecycleEvent` is a broader union that also includes `session-opened`, `session-dormant`, `turn-ended`, and `pre-compact`. These additional events are used by the adapter hook map but do not correspond to delivery claim points.
 
 Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent` (lines 9–16).

@@ -158,9 +158,13 @@ For a linked worktree, first run `agentmonitors init --host codex` in the main c
 For manual wiring in an ordinary checkout, run `agentmonitors init --enable-only` in that workspace.
 
 The [complete JSON example](https://agentmonitors.io/docs/agent-integration#codex-workspace-hooks)
-shows the file shape. Plain TUIs without overrides and remote
-TUIs can use the shared server when verified; embedded sessions rely on hooks. Desktop hook
-delivery remains unverified. Cursor automatic delivery remains target work.
+shows the file shape. The CLI TUI receives hook delivery, and a `--remote` TUI on the shared
+daemon can receive active-turn push when its binding is verified. Desktop hook delivery remains
+unverified.
+
+If Daybreak is enabled and a remote TUI cannot confirm server support, use
+`codex --remote unix://<codex-control-socket> -c daybreak=false`, naming the Codex app-server
+control socket. In the observed run, that override did not select an embedded server.
 
 ---
 
