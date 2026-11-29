@@ -1,5 +1,6 @@
 /** Codex wire acceptance against the real runtime and its shared hook lease. */
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -8,6 +9,7 @@ import {
   RuntimeStore,
   SourceRegistry,
   codexAdapter,
+  claudeCodeAdapter,
   createDb,
 } from '@agentmonitors/core';
 import type { Urgency } from '@agentmonitors/core';
@@ -17,14 +19,22 @@ import { z } from 'zod';
 import { CodexControl } from './codex-control.js';
 import { CodexDelivery } from './codex-delivery.js';
 import { writeHostObservation } from './codex-host-mode.js';
+import { checkCodexHooks } from './codex-hook-check.js';
+import { installCodexHooks } from './commands/codex-install.js';
 import { doctorCommand } from './commands/doctor.js';
 import { eventsCommand } from './commands/events.js';
 import {
   reserveRenderAndCommitHookDelivery,
   writeAndCommitHookDelivery,
 } from './commands/hook.js';
-import { createDaemonServer } from './daemon-ipc.js';
+import { createDaemonServer, DaemonConnectionError } from './daemon-ipc.js';
 import { doctorReportClient, listEventsClient } from './runtime-client.js';
+import * as runtimeClient from './runtime-client.js';
+import {
+  readTransportHeartbeats,
+  writeTransportHeartbeat,
+} from './transport-heartbeat.js';
+import { writeLocalState } from './local-state.js';
 import {
   FakeCodex,
   validateCodexRequestParams,
@@ -126,6 +136,41 @@ function fakeSocketPath(root: string): string {
   return join(root, `x${String(nextFakeSocket++)}`);
 }
 
+/** Model an opted-in workspace whose installed hooks and folder are trusted. */
+function installTrustedFixtureHooks(
+  workspace: string,
+  codexHome: string,
+): void {
+  installCodexHooks(workspace, codexHome);
+  // These are the pinned normalized approvals exercised by codex-hook-check.test.ts.
+  const hashes: Record<string, string> = {
+    session_start:
+      '2f9e55fe80a141496e768da29f7a904ae03dcc5fd23ce693d96259b418c40c88',
+    user_prompt_submit:
+      '5a87574879215d2044f9d157ebe87795b3fde3fa0734c18d99b5dcffe1b4b58b',
+    pre_tool_use:
+      '5845c06092bbf8c296ce0ca146692a7c220ae29a55d67c22fbefdbd528c83b98',
+    post_tool_use:
+      '965ce80ad34ffb2fed60c1517f6c11321f1aa12cff48412f3f8ef637244b07bf',
+    pre_compact:
+      '28b4e9d3192ed1a8172a6fae23019e44adc15b066ca9e9050d22d81e98ebdb49',
+    post_compact:
+      'fe8377a21b3e89f69671f8d78a596c5633e8be0daae8ae3d0812c2e5d2087f58',
+    session_end:
+      'd398ba2b2828df749382b2f1b3663e6b3a71290e1273cc02f0bfc6870d205888',
+  };
+  const hookFile = join(workspace, '.codex', 'hooks.json');
+  const config = [
+    `[projects.${JSON.stringify(workspace)}]`,
+    'trust_level = "trusted"',
+    ...Object.entries(hashes).flatMap(([event, hash]) => [
+      `[hooks.state.${JSON.stringify(`${hookFile}:${event}:0:0`)}]`,
+      `trusted_hash = "sha256:${hash}"`,
+    ]),
+  ];
+  writeFileSync(join(codexHome, 'config.toml'), config.join('\n'));
+}
+
 /** Materialize workspace observations or observations scoped to one lead. */
 function fixtureEmitter(store: RuntimeStore, root: string) {
   return (
@@ -199,7 +244,7 @@ async function fixture(leaseMs = 30_000) {
   const runtime = new AgentMonitorRuntime(
     store,
     new SourceRegistry(),
-    [codexAdapter],
+    [codexAdapter, claudeCodeAdapter],
     undefined,
     { deliveryReservationTtlMs: leaseMs },
   );
@@ -299,6 +344,499 @@ async function fixture(leaseMs = 30_000) {
 }
 
 describe('Codex delivery on the shared control socket', () => {
+  it('stops counting a prior hook heartbeat after workspace disable while preserving push', async () => {
+    const f = await fixture();
+    const id = f.open('disabled', false);
+    const delivery = f.transport();
+    writeLocalState(f.root, { enabled: true, socket: f.socketPath });
+    writeTransportHeartbeat({
+      transport: 'hook',
+      adapter: 'codex',
+      workspacePath: f.root,
+      socketPath: f.socketPath,
+      hostSessionId: 'disabled',
+      sessionId: id,
+    });
+    await delivery.poll();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    const doctor = async () => {
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      return JSON.parse(String(log.mock.lastCall?.[0]));
+    };
+    try {
+      expect(await doctor()).toMatchObject({
+        deliverable: true,
+        codexDelivery: [{ route: 'hook fallback' }],
+      });
+      writeLocalState(f.root, { enabled: true });
+      const missingSocket = await doctor();
+      expect(missingSocket).toMatchObject({
+        deliverable: false,
+        codexDelivery: [
+          {
+            route: 'nothing delivering',
+            reason: expect.stringContaining('missing'),
+          },
+        ],
+      });
+      expect(missingSocket.codexDelivery[0].remediation).toContain('socket');
+      writeLocalState(f.root, { enabled: true, socket: '/other/daemon.sock' });
+      expect(await doctor()).toMatchObject({
+        deliverable: false,
+        codexDelivery: [
+          {
+            route: 'nothing delivering',
+            reason: expect.stringContaining('different'),
+          },
+        ],
+      });
+      writeLocalState(f.root, { enabled: true, socket: f.socketPath });
+      expect(await doctor()).toMatchObject({
+        deliverable: true,
+        codexDelivery: [{ route: 'hook fallback' }],
+      });
+      writeLocalState(f.root, { enabled: false, socket: f.socketPath });
+      const disabled = await doctor();
+      expect(disabled).toMatchObject({
+        deliverable: false,
+        codexDelivery: [{ route: 'nothing delivering' }],
+      });
+      expect(
+        disabled.checks.find(
+          (entry: { name: string }) => entry.name === 'delivery-verdict',
+        ).status,
+      ).toBe('fail');
+      f.fake.threads.set('disabled', { cwd: f.root, turnId: 'turn-disabled' });
+      await delivery.poll();
+      expect(await doctor()).toMatchObject({
+        deliverable: true,
+        codexDelivery: [{ route: 'app-server push' }],
+      });
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+    }
+  });
+  it('uses the final daemon report when a diagnosis connection fails as the lead closes', async () => {
+    const f = await fixture();
+    const id = f.open();
+    const delivery = f.transport();
+    await delivery.poll();
+    const original = runtimeClient.diagnoseHookDeliveryClient;
+    let closed = false;
+    vi.spyOn(runtimeClient, 'diagnoseHookDeliveryClient').mockImplementation(
+      async (...args) => {
+        if (!closed) {
+          closed = true;
+          f.runtime.closeSession(id);
+          throw new DaemonConnectionError('diagnosis connection closed');
+        }
+        return await original(...args);
+      },
+    );
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      const result = JSON.parse(String(log.mock.lastCall?.[0]));
+      expect(result.daemon.running).toBe(true);
+      expect(result.leadSession).toBe(false);
+      expect(
+        result.pipelineProblems.map((entry: { code: string }) => entry.code),
+      ).not.toContain('delivery-diagnosis-unavailable');
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+    }
+  });
+  it('reports binding rejection when both thread reads are rejected', async () => {
+    const f = await fixture();
+    const id = f.open();
+    f.fake.rejectThreadRead = true;
+    const delivery = f.transport();
+    await delivery.poll();
+    const session = f.runtime.listSessions().find((entry) => entry.id === id);
+    if (!session) throw new Error('missing session');
+    expect(
+      f.fake.wire.filter((request) => request.method === 'thread/read'),
+    ).toHaveLength(2);
+    expect(delivery.status(session).reason).toContain('binding rejected');
+  });
+  it('does not reuse push state when the app-server disconnects during diagnosis', async () => {
+    const f = await fixture();
+    const id = f.open();
+    const delivery = f.transport();
+    await delivery.poll();
+    const session = f.runtime.listSessions().find((entry) => entry.id === id);
+    if (!session) throw new Error('missing session');
+    expect(delivery.status(session).delivery).toBe('push available');
+    const original = runtimeClient.diagnoseHookDeliveryClient;
+    let closed = false;
+    vi.spyOn(runtimeClient, 'diagnoseHookDeliveryClient').mockImplementation(
+      async (...args) => {
+        const result = await original(...args);
+        if (!closed) {
+          closed = true;
+          await f.fake.close();
+          await vi.waitFor(() =>
+            expect(delivery.status(session).delivery).toBe('push unavailable'),
+          );
+        }
+        return result;
+      },
+    );
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
+        deliverable: false,
+        codexDelivery: [{ route: 'nothing delivering' }],
+      });
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+    }
+  });
+  it('requires a hook route when a verified Codex thread is idle', async () => {
+    const f = await fixture();
+    writeLocalState(f.root, { enabled: true, socket: f.socketPath });
+    const id = f.open();
+    f.fake.threads.set('shared', { cwd: f.root });
+    const delivery = f.transport();
+    await delivery.poll();
+    const session = f.runtime.listSessions().find((entry) => entry.id === id);
+    if (!session) throw new Error('missing session');
+    expect(delivery.status(session)).toMatchObject({
+      delivery: 'push available',
+      turnState: 'idle',
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
+        deliverable: false,
+        codexDelivery: [
+          { route: 'nothing delivering', pushScope: 'active-turn-only' },
+        ],
+      });
+      writeTransportHeartbeat({
+        transport: 'hook',
+        adapter: 'codex',
+        workspacePath: f.root,
+        socketPath: f.socketPath,
+        hostSessionId: 'shared',
+        sessionId: id,
+      });
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
+        deliverable: true,
+        codexDelivery: [
+          { route: 'hook fallback', pushScope: 'active-turn-only' },
+        ],
+      });
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+    }
+  });
+  it.each(['error', 'wrong-turn'] as const)(
+    'revalidates after a %s steer without claiming the socket is down',
+    async (failure) => {
+      const f = await fixture();
+      writeLocalState(f.root, { enabled: true, socket: f.socketPath });
+      const id = f.open();
+      f.emit('high', 'turn-race');
+      f.fake.failure = failure;
+      f.fake.beforeDelivery = () => {
+        f.fake.threads.set('shared', { cwd: f.root });
+      };
+      const delivery = f.transport();
+      await delivery.poll();
+      const session = f.runtime.listSessions().find((entry) => entry.id === id);
+      if (!session) throw new Error('missing session');
+      expect(delivery.status(session)).toMatchObject({
+        delivery: 'push available',
+        turnState: 'idle',
+      });
+      // Successful revalidation has no failure reason; doctor explains the
+      // idle route rather than diagnosing the endpoint as unreachable.
+      expect(delivery.status(session).reason).toBeUndefined();
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const prior = process.exitCode;
+      try {
+        await doctorCommand.parseAsync(
+          [
+            '--workspace',
+            f.root,
+            '--dir',
+            f.root,
+            '--socket',
+            f.socketPath,
+            '--format',
+            'json',
+          ],
+          { from: 'user' },
+        );
+        const route = JSON.parse(String(log.mock.lastCall?.[0]))
+          .codexDelivery[0];
+        expect(route).toMatchObject({
+          route: 'nothing delivering',
+          reason: expect.stringContaining('thread is idle'),
+        });
+        expect(route.reason).not.toContain('socket unreachable');
+      } finally {
+        process.exitCode = prior;
+        log.mockRestore();
+      }
+      expect(await f.hook(id)).toContain('turn-race');
+    },
+  );
+
+  it('reports a removed endpoint immediately when the control connection closes', async () => {
+    const f = await fixture();
+    const id = f.open();
+    const delivery = f.transport();
+    await delivery.poll();
+    rmSync(f.controlSocketPath, { force: true });
+    await f.fake.close();
+    const session = f.runtime.listSessions().find((entry) => entry.id === id);
+    if (!session) throw new Error('missing session');
+    await vi.waitFor(() =>
+      expect(delivery.status(session).reason).toContain('no endpoint'),
+    );
+  });
+  it('reports push, all fallback reasons, and absence through the built doctor CLI', async () => {
+    const f = await fixture();
+    const id = f.open();
+    writeLocalState(f.root, { enabled: true, socket: f.socketPath });
+    // An isolated Codex home keeps HOME shared with the hook transport, so doctor
+    // and the transport resolve the same data root (005 environment-mismatch).
+    const codexHome = join(f.root, 'codex-home');
+    mkdirSync(codexHome, { recursive: true });
+    expect(checkCodexHooks(f.root, codexHome, undefined, true)).toMatchObject({
+      name: 'codex-workspace-hooks',
+      status: 'fail',
+    });
+    installTrustedFixtureHooks(f.root, codexHome);
+    expect(checkCodexHooks(f.root, codexHome, undefined, true)).toMatchObject({
+      name: 'codex-workspace-hooks',
+      status: 'pass',
+    });
+    const childEnv = { ...process.env, CODEX_HOME: codexHome };
+    const delivery = f.transport({ timeoutMs: 100 });
+    const doctor = async (format: 'text' | 'json') => {
+      const child = spawn(
+        process.execPath,
+        [
+          join(import.meta.dirname, '../dist/index.cjs'),
+          'doctor',
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          format,
+        ],
+        { cwd: f.root, env: childEnv },
+      );
+      let stdout = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString();
+      });
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', resolve);
+      });
+      return { stdout, code };
+    };
+    await delivery.poll();
+    expect((await doctor('text')).stdout).toContain(
+      'Codex "shared": app-server push.',
+    );
+    const push = await doctor('json');
+    expect(JSON.parse(push.stdout)).toMatchObject({
+      deliverable: true,
+      codexDelivery: [{ route: 'app-server push', degraded: false }],
+      checks: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'codex-workspace-hooks',
+          status: 'pass',
+        }),
+      ]),
+    });
+    expect(push.code).toBe(0);
+    f.fake.threads.delete('shared');
+    await delivery.poll();
+    const none = await doctor('json');
+    expect(JSON.parse(none.stdout)).toMatchObject({
+      deliverable: false,
+      codexDelivery: [
+        {
+          route: 'nothing delivering',
+          reason: expect.stringContaining('thread not loaded'),
+        },
+      ],
+    });
+    expect(none.code).toBe(1);
+    writeTransportHeartbeat({
+      transport: 'hook',
+      adapter: 'codex',
+      workspacePath: f.root,
+      socketPath: f.socketPath,
+      hostSessionId: 'shared',
+      sessionId: id,
+    });
+    const fallback = await doctor('text');
+    expect(fallback.stdout).toContain('hook fallback (degraded)');
+    expect(fallback.stdout).toContain('thread not loaded');
+    expect(fallback.code).toBe(0);
+    await f.fake.close();
+    rmSync(f.controlSocketPath, { force: true });
+    await delivery.poll();
+    expect((await doctor('text')).stdout).toContain('no endpoint');
+    writeFileSync(f.controlSocketPath, 'not a socket');
+    await delivery.poll();
+    expect((await doctor('text')).stdout).toContain('socket unreachable');
+    rmSync(f.controlSocketPath, { force: true });
+  }, 15000);
+
+  it('does not let a Claude channel cover a Codex lead without a route', async () => {
+    const f = await fixture();
+    f.open('codex', false);
+    const claude = f.runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'claude',
+        workspacePath: f.root,
+        hookStatePath: join(f.root, 'claude.json'),
+      }),
+    ).id;
+    writeTransportHeartbeat({
+      transport: 'channel',
+      workspacePath: f.root,
+      socketPath: f.socketPath,
+      hostSessionId: 'claude',
+      sessionId: claude,
+    });
+    await f.transport().poll();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
+        deliverable: false,
+        codexDelivery: [{ route: 'nothing delivering' }],
+      });
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+    }
+  });
+  it('refreshes a verified push heartbeat and preserves its last delivery', async () => {
+    const f = await fixture();
+    const id = f.open();
+    const delivery = f.transport();
+    await delivery.poll();
+    expect(readTransportHeartbeats()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          transport: 'codex',
+          sessionId: id,
+          hostSessionId: 'shared',
+        }),
+      ]),
+    );
+    f.emit('high', 'heartbeat');
+    await delivery.poll();
+    const delivered = readTransportHeartbeats().find(
+      (entry) => entry.transport === 'codex' && entry.sessionId === id,
+    )?.lastDeliveryAt;
+    expect(delivered).toBeDefined();
+    await delivery.poll();
+    expect(
+      readTransportHeartbeats().find(
+        (entry) => entry.transport === 'codex' && entry.sessionId === id,
+      )?.lastDeliveryAt,
+    ).toBe(delivered);
+  });
   it('rejects a loaded-list request whose limit exceeds the pinned uint32 range', () => {
     expect(
       validateCodexRequestParams('thread/loaded/list', { limit: 0xffff_ffff })
@@ -621,11 +1159,11 @@ describe('Codex delivery on the shared control socket', () => {
         expect.objectContaining({
           hostSessionId: 'embedded',
           attachment: 'unknown',
-          delivery: 'hooks only',
           hostMode: expect.objectContaining({
             mode: 'embedded',
             cause: '--no-daemon',
           }),
+          delivery: 'push unavailable',
         }),
       ]),
     );
@@ -665,7 +1203,9 @@ describe('Codex delivery on the shared control socket', () => {
         expect.arrayContaining([
           expect.objectContaining({
             hostSessionId: 'embedded',
-            delivery: 'hooks only',
+            route: 'nothing delivering',
+            reason: expect.stringContaining('thread not loaded:'),
+            pushScope: 'active-turn-only',
             hostMode: expect.objectContaining({
               mode: 'embedded',
               cause: '--no-daemon',
@@ -824,28 +1364,26 @@ describe('Codex delivery on the shared control socket', () => {
     };
     try {
       expect(await doctor('text')).toContain(
-        'Codex "shared": shared daemon, push available.',
+        'Codex "shared": app-server push.',
       );
       expect(JSON.parse(await doctor('json'))).toMatchObject({
         codexDelivery: [
           {
             hostSessionId: 'shared',
-            attachment: 'shared daemon',
-            delivery: 'push available',
+            route: 'app-server push',
           },
         ],
       });
       f.fake.threads.delete('shared');
       await delivery.poll();
       expect(await doctor('text')).toContain(
-        'Codex "shared": shared daemon, hooks only.',
+        'Codex "shared": nothing delivering.',
       );
       expect(JSON.parse(await doctor('json'))).toMatchObject({
         codexDelivery: [
           {
             hostSessionId: 'shared',
-            attachment: 'shared daemon',
-            delivery: 'hooks only',
+            route: 'nothing delivering',
             reason: expect.stringContaining('not listed'),
           },
         ],

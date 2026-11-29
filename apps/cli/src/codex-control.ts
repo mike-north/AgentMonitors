@@ -18,6 +18,14 @@ const response = z.object({
   jsonrpc: z.literal('2.0').optional(),
   result: z.unknown(),
 });
+const rejection = z.object({
+  id: z.number().int(),
+  jsonrpc: z.literal('2.0').optional(),
+  error: z.object({ code: z.number().int(), message: z.string() }),
+});
+
+/** @internal A valid RPC rejection leaves the control connection usable for revalidation. */
+export class CodexRequestRejectedError extends Error {}
 const initializeResult = z.object({
   codexHome: z.string(),
   platformFamily: z.string(),
@@ -160,6 +168,19 @@ export class CodexControl {
         notification.safeParse(message).success
       )
         return;
+      const rejected = rejection.safeParse(message);
+      if (
+        rejected.success &&
+        rejected.data.id === this.pending?.id &&
+        !Object.hasOwn(message, 'result') &&
+        !Object.hasOwn(message, 'method')
+      ) {
+        this.pending = undefined;
+        this.rejectWait?.(
+          new CodexRequestRejectedError('Codex rejected the request'),
+        );
+        return;
+      }
       const result = response.safeParse(message);
       if (
         !result.success ||

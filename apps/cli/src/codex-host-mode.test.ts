@@ -174,7 +174,7 @@ describe('Codex host ancestry', () => {
     expect(
       hostModeForRoute(
         observation,
-        'The hook session ID was not listed on the shared control socket.',
+        'thread not loaded: the hook session ID was not listed on the shared control socket.',
       ),
     ).toMatchObject({ mode: 'embedded' });
   });

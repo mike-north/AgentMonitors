@@ -1,5 +1,6 @@
 /** Verify Codex session ownership and surface runtime reservations on its control socket. */
 import { homedir } from 'node:os';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type {
@@ -11,7 +12,7 @@ import type {
 import { POST_MONITOR_ID } from '@agentmonitors/core';
 import { z } from 'zod';
 
-import { CodexControl } from './codex-control.js';
+import { CodexControl, CodexRequestRejectedError } from './codex-control.js';
 import {
   hostModeForRoute,
   readHostObservation,
@@ -19,6 +20,7 @@ import {
 } from './codex-host-mode.js';
 import { readCodexSessionEndMarker } from './codex-session-end-marker.js';
 import { buildEventBlock, escapeShellPath } from './delivery-event-render.js';
+import { writeTransportHeartbeat } from './transport-heartbeat.js';
 
 /** @internal Resolve the default control address without reading Codex configuration. */
 export function codexControlSocketPath(): string {
@@ -72,7 +74,11 @@ type TurnState =
 export interface CodexSessionDeliveryStatus {
   readonly hostSessionId: string;
   readonly attachment: 'shared daemon' | 'unknown';
-  readonly delivery: 'push available' | 'hooks only';
+  readonly delivery: 'push available' | 'push unavailable';
+  /** The last verified turn state limits what the push route can currently accept. */
+  readonly turnState?: 'active' | 'idle';
+  /** The observation time bounds how long the cached turn state can prove reach. */
+  readonly verifiedAt?: string;
   readonly reason?: string;
   readonly hostMode?: ICodexHostMode;
 }
@@ -82,11 +88,16 @@ class BindingFailure extends Error {}
 
 /** @internal Drive the runtime's durable delivery lifecycle without assigning work or urgency. */
 export class CodexDelivery {
+  /** The daemon lifetime bounds the identity of its push heartbeat. */
+  private readonly startedAt = new Date();
   private connection: CodexControl | undefined;
   private polling: Promise<void> | undefined;
   private closed = false;
   /** Tracks workspace bindings invalidated together when this connection fails. */
   private readonly verified = new Set<string>();
+  /** Turn state belongs to the verified connection and is discarded with it. */
+  private readonly turnStates = new Map<string, 'active' | 'idle'>();
+  private readonly verificationTimes = new Map<string, string>();
   private readonly knownShared = new Set<string>();
   private readonly failures = new Map<string, string>();
   /** A normal-only decision waits for idle; settled high can still make progress. */
@@ -122,19 +133,25 @@ export class CodexDelivery {
                   'Control binding has not been verified.'),
           )
         : { mode: 'unknown' as const };
+    const turnState = this.turnStates.get(session.id);
+    const verifiedAt = this.verificationTimes.get(session.id);
+    const failure = this.failures.get(session.id);
     return {
       hostSessionId: session.hostSessionId,
       attachment: this.knownShared.has(session.id)
         ? 'shared daemon'
         : 'unknown',
-      delivery: verified ? 'push available' : 'hooks only',
       hostMode,
+      delivery: verified ? 'push available' : 'push unavailable',
+      ...(verified && turnState ? { turnState } : {}),
+      ...(verified && verifiedAt ? { verifiedAt } : {}),
       ...(verified
         ? {}
         : {
             reason:
-              this.failures.get(session.id) ??
-              'Control binding has not been verified.',
+              (failure === 'socket unreachable'
+                ? this.endpointFailure()
+                : failure) ?? 'Control binding has not been verified.',
           }),
     };
   }
@@ -174,7 +191,11 @@ export class CodexDelivery {
       if (!active.has(id)) this.deferredNormal.delete(id);
     }
     for (const id of this.verified) {
-      if (!active.has(id)) this.verified.delete(id);
+      if (!active.has(id)) {
+        this.verified.delete(id);
+        this.turnStates.delete(id);
+        this.verificationTimes.delete(id);
+      }
     }
     for (const id of this.knownShared) {
       if (!active.has(id)) this.knownShared.delete(id);
@@ -209,11 +230,22 @@ export class CodexDelivery {
           }
         }
       } catch (error) {
+        let cause: unknown = error;
+        if (error instanceof CodexRequestRejectedError && this.connection) {
+          try {
+            await this.verify(this.connection, session);
+            continue;
+          } catch (verificationError) {
+            cause = verificationError;
+          }
+        }
         this.clearBinding(
           session.id,
-          error instanceof BindingFailure
-            ? error.message
-            : 'Control connection or request failed. The binding must be verified again.',
+          cause instanceof BindingFailure
+            ? cause.message
+            : cause instanceof CodexRequestRejectedError
+              ? 'binding rejected: the Codex app-server rejected thread verification.'
+              : this.endpointFailure(),
         );
       }
     }
@@ -233,10 +265,7 @@ export class CodexDelivery {
         this.connection = undefined;
         for (const id of this.verified) {
           try {
-            this.clearBinding(
-              id,
-              'Control connection closed. The binding must be verified again.',
-            );
+            this.clearBinding(id, this.endpointFailure());
           } catch {
             // In-memory reach is already revoked. A later poll will reverify
             // persisted state even if SQLite could not clear it on disconnect.
@@ -253,6 +282,17 @@ export class CodexDelivery {
       connection.close();
       throw error;
     }
+  }
+
+  /** Distinguish a missing endpoint from an existing endpoint that cannot be reached. */
+  private endpointFailure(): string {
+    try {
+      lstatSync(this.options.controlSocketPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+        return 'no endpoint';
+    }
+    return 'socket unreachable';
   }
 
   /** Find an exact loaded ID, including on paginated hosts, without loading history as fallback. */
@@ -275,7 +315,7 @@ export class CodexDelivery {
       cursors.add(cursor);
     }
     throw new BindingFailure(
-      'The hook session ID was not listed on the shared control socket.',
+      'thread not loaded: the hook session ID was not listed on the shared control socket.',
     );
   }
 
@@ -292,7 +332,7 @@ export class CodexDelivery {
     );
     if (thread.id !== threadId || thread.status.type === 'notLoaded') {
       throw new BindingFailure(
-        'The loaded thread did not confirm the hook session ID.',
+        'thread not loaded: the loaded thread did not confirm the hook session ID.',
       );
     }
     if (thread.cwd !== workspacePath) {
@@ -329,14 +369,32 @@ export class CodexDelivery {
       return { kind: 'unknown' };
     }
     this.verified.add(id);
+    this.turnStates.set(id, state.kind);
+    this.verificationTimes.set(id, new Date().toISOString());
     this.knownShared.add(id);
     this.failures.delete(id);
+    this.heartbeat(session);
     return state;
+  }
+
+  /** Record a verified push binding without treating a refresh as a delivery. */
+  private heartbeat(session: AgentSessionRecord, delivered = false): void {
+    writeTransportHeartbeat({
+      transport: 'codex',
+      workspacePath: this.options.workspacePath,
+      socketPath: this.options.daemonSocketPath,
+      hostSessionId: session.hostSessionId,
+      sessionId: session.id,
+      startedAt: this.startedAt,
+      ...(delivered ? { lastDeliveryAt: new Date() } : {}),
+    });
   }
 
   /** Failure returns ownership to hooks without opening a session or extending its lifetime. */
   private clearBinding(id: string, reason: string): void {
     this.verified.delete(id);
+    this.turnStates.delete(id);
+    this.verificationTimes.delete(id);
     this.failures.set(id, reason);
     this.runtime.setSessionTransportBinding(
       id,
@@ -394,7 +452,9 @@ export class CodexDelivery {
           ),
         );
         if (result.turnId !== state.turnId)
-          throw new Error('Codex responded for a different turn');
+          throw new CodexRequestRejectedError(
+            'Codex responded for a different turn',
+          );
       } else {
         injectResult.parse(
           await connection.request(
@@ -413,7 +473,10 @@ export class CodexDelivery {
           ),
         );
       }
-      if (!this.closed) this.runtime.commitDelivery(reservationId);
+      if (!this.closed) {
+        this.runtime.commitDelivery(reservationId);
+        this.heartbeat(session, true);
+      }
     } finally {
       // A committed lease is already gone. Errors and shutdown leave monitor rows pending.
       this.runtime.releaseDelivery(reservationId);
