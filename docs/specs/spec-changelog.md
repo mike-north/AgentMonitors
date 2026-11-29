@@ -18,7 +18,9 @@ reservation expiry remains on wall time. The default preserves the current-time 
 
 The Codex CLI TUI uses workspace hooks and, when connected to the shared daemon, active-turn push.
 Desktop hook delivery remains unverified. The live record verifies remote TUI push and explicit
-acknowledgement; the CLI hook probe supplies the hook evidence. Remote TUI setup records the
+acknowledgement. Its hook-driven run verifies that Codex runs the installed SessionStart,
+UserPromptSubmit and SessionEnd hooks in a trusted workspace and that an idle thread receives
+normal-urgency work at UserPromptSubmit; the CLI hook probe supplies the remaining hook evidence. Remote TUI setup records the
 Daybreak compatibility and hook trust requirements.
 
 ## 2026-11-28 — Codex workspace setup and host mode (005 §2, 006 §11.8) — Refs #688
