@@ -9,6 +9,7 @@ import {
   desc,
   eq,
   gt,
+  gte,
   inArray,
   isNotNull,
   isNull,
@@ -155,9 +156,6 @@ function rowToEvent(
   row: typeof monitorEvents.$inferSelect,
   tags = readEventTags(row.tags),
 ): MonitorEventRecord {
-  if (!tags) {
-    throw new Error(eventTagsError(row.id));
-  }
   return {
     id: row.id,
     workspacePath: row.workspacePath ?? null,
@@ -174,7 +172,9 @@ function rowToEvent(
     objectKey: row.objectKey ?? null,
     baselineStrategy: row.baselineStrategy ?? null,
     queryScope: parseJson(row.queryScope, {}),
-    tags,
+    ...(tags === undefined
+      ? { tags: [], tagsError: eventTagsError(row.id) }
+      : { tags }),
     createdAt: row.createdAt,
     definitionFingerprint: row.definitionFingerprint ?? null,
   };
@@ -503,6 +503,15 @@ function notInterpretSuppressed() {
  */
 function notNetSuppressed() {
   return isNull(sessionEventState.netSuppressedAt);
+}
+
+function unreadProjection(sessionId: string) {
+  return and(
+    eq(sessionEventState.sessionId, sessionId),
+    isNull(sessionEventState.acknowledgedAt),
+    notInterpretSuppressed(),
+    notNetSuppressed(),
+  );
 }
 
 function scopeMatches(
@@ -2148,7 +2157,9 @@ export class RuntimeStore {
     if (!row) {
       throw new Error(`Event not found: ${id}`);
     }
-    return rowToEvent(row);
+    const tags = readEventTags(row.tags);
+    if (tags === undefined) throw new Error(eventTagsError(id));
+    return rowToEvent(row, tags);
   }
 
   listEvents(query: EventQuery = {}): MonitorEventRecord[] {
@@ -2174,14 +2185,29 @@ export class RuntimeStore {
 
     const nowMs = Date.now();
     const requestedTags = query.tags;
-    const matchesTags = (row: typeof monitorEvents.$inferSelect): boolean => {
+    const requestedScope = query.scope;
+    const matchesEvent = (row: typeof monitorEvents.$inferSelect): boolean => {
+      if (
+        requestedScope &&
+        !scopeMatches(parseJson(row.queryScope, {}), requestedScope)
+      )
+        return false;
       if (!requestedTags?.length) return true;
       const tags = readEventTags(row.tags);
       return (
         tags !== undefined && requestedTags.every((tag) => tags.includes(tag))
       );
     };
-    let rows = query.sessionId
+    if (query.sessionId && query.sinceBaseline) {
+      conditions.push(
+        gte(
+          monitorEvents.createdAt,
+          this.getSessionById(query.sessionId).baselineAt,
+        ),
+      );
+    }
+
+    return query.sessionId
       ? asInternalDb(this.db)
           .select({
             event: monitorEvents,
@@ -2205,7 +2231,7 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
-          .filter(({ event }) => matchesTags(event))
+          .filter(({ event }) => matchesEvent(event))
           .map((row) => {
             const messageState = messageStateForProjection(row.state, nowMs);
             return {
@@ -2249,19 +2275,8 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
-          .filter(matchesTags)
+          .filter(matchesEvent)
           .map((row) => rowToEvent(row));
-
-    if (query.scope) {
-      rows = rows.filter((row) => scopeMatches(row.queryScope, query.scope));
-    }
-
-    if (query.sessionId && query.sinceBaseline) {
-      const session = this.getSessionById(query.sessionId);
-      rows = rows.filter((row) => row.createdAt >= session.baselineAt);
-    }
-
-    return rows;
   }
 
   saveSnapshot(input: {
@@ -3015,8 +3030,6 @@ export class RuntimeStore {
     sessionId: string,
     urgency?: 'low' | 'normal' | 'high',
   ): MonitorEventRecord[] {
-    const conditions = [eq(sessionEventState.sessionId, sessionId)];
-    if (urgency) conditions.push(eq(monitorEvents.urgency, urgency));
     const rows = asInternalDb(this.db)
       .select({
         event: monitorEvents,
@@ -3026,10 +3039,8 @@ export class RuntimeStore {
       .innerJoin(monitorEvents, eq(sessionEventState.eventId, monitorEvents.id))
       .where(
         and(
-          ...conditions,
-          isNull(sessionEventState.acknowledgedAt),
-          notInterpretSuppressed(),
-          notNetSuppressed(),
+          unreadProjection(sessionId),
+          urgency ? eq(monitorEvents.urgency, urgency) : undefined,
         ),
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
@@ -3037,6 +3048,16 @@ export class RuntimeStore {
     return rows
       .map(({ event }) => readDeliveryEvent(event))
       .filter((event) => event !== undefined);
+  }
+
+  /** Select acknowledgement candidates using only the recipient's projections. @internal */
+  unreadEventIdsForSession(sessionId: string): string[] {
+    return asInternalDb(this.db)
+      .select({ eventId: sessionEventState.eventId })
+      .from(sessionEventState)
+      .where(unreadProjection(sessionId))
+      .all()
+      .map(({ eventId }) => eventId);
   }
 
   pendingEventsForSession(
@@ -3613,9 +3634,7 @@ export class RuntimeStore {
       );
     }
     const nowMs = Date.now();
-    return rows.flatMap((row) => {
-      const event = readDeliveryEvent(row.event);
-      if (!event) return [];
+    return rows.map((row) => {
       const supplied = suppliedById.get(row.event.id);
       const projectionDiff = row.state?.diffText;
       const requestsRecipientDiff =
@@ -3626,23 +3645,23 @@ export class RuntimeStore {
       // including when a prior claim has re-anchored it since the caller's read.
       // Supplied text is never authoritative; stale, forged or foreign overlays
       // cannot replace persisted artifacts or the requested recipient's state.
-      return [
-        {
-          ...event,
-          ...(projectionDiff != null && requestsRecipientDiff
-            ? { diffText: projectionDiff }
-            : {}),
-          ...(row.state && supplied?.deliveryState !== undefined
-            ? {
-                deliveryState: deliveryStateForRow(
-                  row.state,
-                  this.claimTtlMs,
-                  nowMs,
-                ),
-              }
-            : {}),
-        },
-      ];
+      // A reservation already selected these identities. Tags can become
+      // unreadable before commit without changing which endpoint was rendered.
+      return {
+        ...rowToEvent(row.event),
+        ...(projectionDiff != null && requestsRecipientDiff
+          ? { diffText: projectionDiff }
+          : {}),
+        ...(row.state && supplied?.deliveryState !== undefined
+          ? {
+              deliveryState: deliveryStateForRow(
+                row.state,
+                this.claimTtlMs,
+                nowMs,
+              ),
+            }
+          : {}),
+      };
     });
   }
 

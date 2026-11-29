@@ -174,7 +174,10 @@ export interface MonitorEventRecord {
    */
   baselineStrategy: 'incremental' | 'net' | null;
   queryScope: Record<string, string | string[]>;
+  /** Empty when `tagsError` reports an unreadable persisted cell. */
   tags: string[];
+  /** Diagnostic for a malformed tags cell on an event returned in history. */
+  tagsError?: string;
   createdAt: Date;
   /**
    * A short content fingerprint of the parts of the monitor's definition that

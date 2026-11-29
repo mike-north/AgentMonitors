@@ -247,7 +247,18 @@ it('matches event tags by exact array membership and keeps the legacy empty defa
     expect(store.listEvents({ tags: ['alpha'] }).map(({ id }) => id)).toEqual([
       'json-array',
     ]);
-    expect(() => store.listEvents()).toThrow(/tags.*mixed-array/u);
+    expect(store.listEvents()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'mixed-array',
+          tagsError: expect.stringMatching(/tags.*mixed-array/u),
+        }),
+        expect.objectContaining({ id: 'json-array', tags: ['alpha'] }),
+      ]),
+    );
+    expect(() => store.getEventById('mixed-array')).toThrow(
+      /tags.*mixed-array/u,
+    );
     db.$client
       .prepare(
         `

@@ -1531,7 +1531,7 @@ This split is important: source plugins own change-detection state, while the ru
 `(monitorId, workspacePath)`, never `monitorId` alone. The global database can
 hold the same monitor id in unrelated workspaces, so every runtime read/write of
 monitor state names its workspace scope (the tick loop, `ingest()`,
-`scheduleForMonitor()`, the watch path, and `explain`/`doctor` all thread it
+the watch path, and `explain`/`doctor` all thread it
 through). See the [`monitor_state` schema](#monitor_state) for the key, the
 NULL-safe uniqueness, and the one-time re-baseline migration.
 
@@ -1543,8 +1543,10 @@ shape **MUST** produce a diagnostic naming the monitor and workspace and leave t
 `doctor` **MUST** continue to report readable holds in the same workspace, including after reopening
 the database. `monitor explain` reports malformed state as a notify-stage failure. For example, if
 `broken` has a truncated JSON cell and `held` has a valid debounce batch, `doctor` reports the
-diagnostic for `broken` alongside the accepted observations for `held`. The runtime continues to
-treat plugin-owned `sourceState` as opaque JSON.
+diagnostic for `broken` alongside the accepted observations for `held`. Explain retains the
+monitor's persisted observations, events, and projections. Tick and watch startup isolate a
+malformed read to its route even if the workspace scan saw readable state. The runtime continues
+to treat plugin-owned `sourceState` as opaque JSON.
 
 Verified by `libs/core/src/runtime/persisted-json-columns.test.ts`.
 
@@ -2157,13 +2159,18 @@ Each emitted observation becomes one row in the `monitor_events` table. The runt
 
 **Event tags (_current_).** The reader **MUST** accept JSON arrays of strings, including the
 legacy `[]` default. An event tag filter **MUST** match whole array elements. For example, a malformed
-cell containing the JSON string `"alpha"` cannot match a filter for `alp`. A read that would otherwise
-return an event with malformed tags **MUST** report its event ID.
+cell containing the JSON string `"alpha"` cannot match a filter for `alp`. Scope and session-baseline
+predicates run before reading tags. History **MUST** return all matching rows and identify any
+included event with damaged tags via `tagsError`. The `tags` array is empty on a diagnostic record
+for compatibility with consumers of the event type. A direct lookup of that single event reports
+its ID in an error.
 Delivery selection **MUST** leave events with unreadable tags pending and continue to select readable
-siblings, including when the delivery has space for only one event. `doctor` reports damaged tags
-on events visible to workspace-level history and retains its monitor rollups. These reads leave the
-stored event and its tags intact.
-Verified by `libs/core/src/runtime/persisted-json-columns.test.ts`.
+siblings, including when the delivery has space for only one event. If a cell is damaged after a
+reservation, commit still accounts for the event identities already selected, including the net
+endpoint and its suppressed siblings. `doctor` reports damaged tags on events visible to
+workspace-level history and retains its monitor rollups. These reads leave the stored event and its
+tags intact.
+Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and `persisted-json-isolation.test.ts`.
 
 The event row, every matching lead-session projection, any first-recipient cursor seed, and the
 event's snapshot form one synchronous durable materialization unit. They **MUST** commit in one
@@ -2584,6 +2591,10 @@ For each projected event, the runtime tracks session-specific delivery state via
 - **Acknowledged:** `acknowledgedAt IS NOT NULL`. The session explicitly marked the event read.
 
 This distinction matters because a claimed event may still need user or agent attention later.
+
+Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
+It therefore acknowledges projections for malformed tags as well as readable siblings, while
+preserving the existing exclusions for active reservations and suppressed projections.
 
 Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/inbox/schema.ts` — `sessionEventState` columns (lines 86–96).
 

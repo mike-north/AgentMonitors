@@ -1701,6 +1701,10 @@ The text format uses that value in the delivery-state column for a post.
 
 **Note on `--tag`:** this flag is repeatable (using a custom `collectTag` accumulator). Example: `--tag foo --tag bar` filters for events tagged with both `foo` and `bar`.
 
+If a matching event has malformed persisted tags, its text line includes a diagnostic. JSON and
+TOON include `tagsError` and an empty `tags` array on that row. Other matching events remain in the
+list. Malformed cells never match `--tag`.
+
 ### §11.2 `events ack`
 
 ```
@@ -1714,6 +1718,8 @@ agentmonitors events ack --session <id> [options]
 | `--event-ids <ids>` | string            | —                | Comma-separated event ids; omit to ack all unread |
 
 Prints `Acknowledged events.` on success. No `--format` flag; error output goes to stderr.
+
+Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
 
 **Exception — rows leased by an in-flight delivery reservation:** omitting `--event-ids`
 acknowledges every unread row for the session **except** any currently held by outstanding

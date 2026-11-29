@@ -1011,8 +1011,8 @@ export interface MonitorEventRecord {
     sourceName: string;
     // (undocumented)
     summary: string;
-    // (undocumented)
     tags: string[];
+    tagsError?: string;
     // (undocumented)
     title: string;
     // (undocumented)
@@ -1818,6 +1818,8 @@ export class RuntimeStore {
     status(): RuntimeStatus;
     // (undocumented)
     touchSession(sessionId: string): void;
+    // @internal
+    unreadEventIdsForSession(sessionId: string): string[];
     // (undocumented)
     unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high'): MonitorEventRecord[];
     // @internal
