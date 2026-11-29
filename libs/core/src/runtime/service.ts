@@ -3514,7 +3514,13 @@ export class AgentMonitorRuntime {
     // reserved rows are now hidden from `pendingForClaim`, so the file stops
     // advertising them as claimable while the push is in flight (issue #300).
     // This writes only the derived hook-state cache — it does NOT claim the rows.
-    this.refreshHookState(decision.sessionId);
+    try {
+      this.refreshHookState(decision.sessionId);
+    } catch (error) {
+      // The caller has not received the reservation ID and cannot release it.
+      this.reservations.remove(reservationId);
+      throw error;
+    }
     return { reservationId, claim: decision.claim };
   }
 
