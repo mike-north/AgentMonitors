@@ -276,6 +276,12 @@ export interface TransportHealthInput {
   daemonErrorMessage?: string;
   /** Host session ids of lead sessions registered for this workspace. */
   leadHostSessionIds: readonly string[];
+  /** Runtime identities distinguish leads from different host adapters. */
+  leadSessions?: readonly {
+    id: string;
+    hostSessionId: string;
+    adapter: string;
+  }[];
   /** Every heartbeat in the machine-wide registry. */
   heartbeats: readonly TransportHeartbeat[];
   /** Per-lead-session delivery diagnoses, when the daemon was reachable. */
@@ -650,6 +656,41 @@ function representativeFreshness(
  *   full set of ACTIVE lead ids that have fired hook here, not one
  *   representative).
  */
+/** Match evidence to its recipient, retaining legacy Claude records without a session id. */
+function heartbeatCoversLead(
+  heartbeat: TransportHeartbeat,
+  lead: { id: string; hostSessionId: string; adapter: string },
+): boolean {
+  if (heartbeat.hostSessionId !== lead.hostSessionId) return false;
+  if (heartbeat.transport === 'channel') return lead.adapter === 'claude-code';
+  return heartbeat.sessionId !== undefined
+    ? heartbeat.sessionId === lead.id
+    : lead.adapter === 'claude-code';
+}
+
+/** Runtime rows are authoritative when available; old callers supply only host ids. */
+function leadRecipients(
+  input: TransportHealthInput,
+): readonly { id: string; hostSessionId: string; adapter: string }[] {
+  return (
+    input.leadSessions ??
+    input.leadHostSessionIds.map((id) => ({
+      id,
+      hostSessionId: id,
+      adapter: 'legacy',
+    }))
+  );
+}
+
+function matchesLead(
+  heartbeat: TransportHeartbeat,
+  lead: { id: string; hostSessionId: string; adapter: string },
+): boolean {
+  return lead.adapter === 'legacy'
+    ? heartbeat.hostSessionId === lead.hostSessionId
+    : heartbeatCoversLead(heartbeat, lead);
+}
+
 function selectHeartbeats(
   transport: TransportName,
   input: TransportHealthInput,
@@ -663,10 +704,8 @@ function selectHeartbeats(
       path.resolve(input.workspacePath),
   );
   if (transport !== 'channel') {
-    const activeLeadMatches = sameWorkspace.filter(
-      (heartbeat) =>
-        heartbeat.hostSessionId !== undefined &&
-        input.leadHostSessionIds.includes(heartbeat.hostSessionId),
+    const activeLeadMatches = sameWorkspace.filter((heartbeat) =>
+      leadRecipients(input).some((lead) => matchesLead(heartbeat, lead)),
     );
     const pool =
       activeLeadMatches.length > 0 ? activeLeadMatches : sameWorkspace;
@@ -677,10 +716,8 @@ function selectHeartbeats(
     );
   }
 
-  const sessionMatches = candidates.filter(
-    (heartbeat) =>
-      heartbeat.hostSessionId !== undefined &&
-      input.leadHostSessionIds.includes(heartbeat.hostSessionId),
+  const sessionMatches = candidates.filter((heartbeat) =>
+    leadRecipients(input).some((lead) => matchesLead(heartbeat, lead)),
   );
   // No session match: still SHOW any same-workspace channel record — a reader
   // diagnosing silence needs to know a server is running — but mark it
@@ -724,8 +761,7 @@ function heartbeatProblems(
 
   if (
     transport === 'channel' &&
-    (heartbeat.hostSessionId === undefined ||
-      !input.leadHostSessionIds.includes(heartbeat.hostSessionId))
+    !leadRecipients(input).some((lead) => matchesLead(heartbeat, lead))
   ) {
     problems.push({
       code: 'channel-session-unmatched',
@@ -861,21 +897,27 @@ function buildTransport(
   // explicitly rather than issuing a workspace-wide clean bill of health that
   // only one of several recipients actually earned.
   //
-  // Both transports are keyed per host session (see `heartbeatKey`), so
-  // `matches` can hold one record per active lead and "uncovered" means the
+  // Each active lead can leave its own record, so `matches` can hold one
+  // record per active lead and "uncovered" means the
   // same thing for each: an active lead with no evidence this transport has
   // ever fired for it. Hook records were previously workspace-keyed, which
   // capped `matches` at one and made a healthy multi-session workspace
   // indistinguishable from a genuine gap.
-  const matchedLeadIds = new Set(
-    matches
-      .map((candidate) => candidate.hostSessionId)
-      .filter((id): id is string => id !== undefined),
+  const relevantLeads = leadRecipients(input).filter(
+    (lead) => transport !== 'channel' || lead.adapter !== 'codex',
   );
-  const uncoveredLeadIds = input.leadHostSessionIds.filter(
-    (id) => !matchedLeadIds.has(id),
+  const uncoveredLeads = relevantLeads.filter(
+    (lead) => !matches.some((candidate) => matchesLead(candidate, lead)),
   );
-  if (uncoveredLeadIds.length > 0) {
+  const showHosts = leadRecipients(input).some(
+    (lead) => lead.adapter === 'codex',
+  );
+  const uncoveredLeadIds = uncoveredLeads.map((lead) =>
+    showHosts
+      ? `${lead.hostSessionId} (${lead.adapter === 'codex' ? 'Codex' : 'Claude Code'})`
+      : lead.hostSessionId,
+  );
+  if (uncoveredLeads.length > 0) {
     problems.push(
       transport === 'channel'
         ? {
@@ -899,8 +941,18 @@ function buildTransport(
               `workspace, but there is no evidence it has ever fired for these — ` +
               `so a workspace-wide "hooks are healthy" verdict would be true for ` +
               `one recipient and silently false for the others.`,
-            remediation:
-              'Submit a prompt in each of those Claude Code sessions so `UserPromptSubmit` runs `agentmonitors hook deliver` and records its heartbeat. If it does not, the plugin hooks are not installed for that session.',
+            remediation: [
+              ...(uncoveredLeads.some((lead) => lead.adapter !== 'codex')
+                ? [
+                    'Submit a prompt in each of those Claude Code sessions so `UserPromptSubmit` runs `agentmonitors hook deliver` and records its heartbeat. If it does not, the plugin hooks are not installed for that session.',
+                  ]
+                : []),
+              ...(uncoveredLeads.some((lead) => lead.adapter === 'codex')
+                ? [
+                    'Submit a prompt in each of those Codex sessions so `UserPromptSubmit` runs `agentmonitors hook deliver --host codex` and records its heartbeat. Check that the Codex hook is installed if it does not.',
+                  ]
+                : []),
+            ].join(' '),
           },
     );
   }
@@ -954,22 +1006,19 @@ export function computeTransportHealth(
   const hook = buildTransport('hook', input, sharedProblems);
   // A channel gap is advisory only with fresh, correctly bound hook evidence
   // for that exact recipient. Other sessions' hook activity is insufficient.
-  const channelSessionIds = new Set(
-    selectHeartbeats('channel', input).map((record) => record.hostSessionId),
+  const channelRecords = selectHeartbeats('channel', input);
+  const hookRecords = selectHeartbeats('hook', input).filter(
+    (record) =>
+      !heartbeatProblems(record, 'hook', input).some((problem) =>
+        disqualifiesFromListening(problem.code),
+      ),
   );
-  const hookSessionIds = new Set(
-    selectHeartbeats('hook', input)
-      .filter(
-        (record) =>
-          !heartbeatProblems(record, 'hook', input).some((problem) =>
-            disqualifiesFromListening(problem.code),
-          ),
-      )
-      .map((record) => record.hostSessionId),
-  );
-  const channelGapsCoveredByHooks = input.leadHostSessionIds
-    .filter((id) => !channelSessionIds.has(id))
-    .every((id) => hookSessionIds.has(id));
+  const channelGapsCoveredByHooks = leadRecipients(input)
+    .filter((lead) => lead.adapter !== 'codex')
+    .filter(
+      (lead) => !channelRecords.some((record) => matchesLead(record, lead)),
+    )
+    .every((lead) => hookRecords.some((record) => matchesLead(record, lead)));
   const channel = buildTransport(
     'channel',
     input,
@@ -1018,7 +1067,9 @@ export function computeTransportHealth(
           transport.running &&
           // An advisory leftover record establishes no active channel listener.
           (transport.name !== 'channel' ||
-            input.leadHostSessionIds.some((id) => channelSessionIds.has(id))) &&
+            leadRecipients(input).some((lead) =>
+              channelRecords.some((record) => matchesLead(record, lead)),
+            )) &&
           !transport.problems.some((problem) =>
             disqualifiesFromListening(problem.code, channelGapsCoveredByHooks),
           ),

@@ -1727,6 +1727,47 @@ reservation resolves. `monitor explain`/`hook deliver --debug` report this state
 
 ## §12 `hook` — Claim hook-delivery payloads
 
+`hook session-start`, `hook session-end`, `hook pre-compact`, `hook post-compact`,
+and `hook deliver` accept `--host claude|codex` (default `claude`). Codex hook
+stdin supplies `session_id`, `cwd`, and `hook_event_name`. Session start opens a
+lead session with the `codex` adapter, without a transport binding; verification
+against the shared control socket belongs to the daemon-side transport (§006 11.8).
+Compaction commands are no-ops. Codex delivery uses hook-specific JSON only at
+SessionStart, UserPromptSubmit, PreToolUse, and PostToolUse; other events do not
+reserve work, even with a lifecycle override. See 006 §11.3 for probe evidence.
+When the daemon is cold, Codex session registration continues in a detached
+background process without claiming a SessionStart recap; subsequent hooks can
+deliver once registration succeeds. SessionStart checks the last end timestamp
+and opens under a per-workspace, per-host-session lock; SessionEnd records the
+maximum end timestamp and closes under the same lock. Daemon readiness for a
+start is awaited before taking the lock. Overlapping mutations serialize in
+lock-acquisition order; the end marker filters starts whose entry time is not
+after an already recorded end. Lock acquisition is bounded. An orphaned lock is
+never removed automatically and degrades that session to best-effort ordering.
+If locking or marker I/O fails, the hook falls back to best-effort marker and
+session handling.
+
+Each foreground Codex hook has a 2-second absolute budget, matching the existing
+daemon RPC timeout in `apps/cli/src/daemon-ipc.ts`. It stops foreground work
+early enough to use the last 200 ms for best-effort release of known reservations.
+This bounds waits on external parties (daemon IPC, stdout and release); local
+synchronous work such as state-file reads and rendering is not bounded by it.
+Foreground Codex hook processes exit after their action completes, with a
+watchdog at the budget's end; pending stderr diagnostics may be dropped and
+cannot keep the process alive. The action waits for an advisory stdout write
+to complete or time out and joins known reservation releases until they settle
+or the cleanup cutoff passes before exiting.
+A reservation whose response was lost, or whose release cannot be confirmed,
+returns through the daemon's reservation lease expiry (006 §4.5.1). Output is
+written in one call before commit. If that write stalls past the deadline,
+stdout may contain a partial JSON object; the hook does not start a commit after
+the deadline. A commit request sent before expiry may still have an uncertain
+outcome if its response is lost, as described in 006 §4.5.1; a known
+reservation whose commit was not handed to the socket is released best effort.
+Direct-post offers retain the existing preparation rules in that section: a
+prepared offer can be consumed even if the write later fails or stalls, while
+the post remains in session-scoped unread history.
+
 **Source:** `apps/cli/src/commands/hook.ts`
 **Status:** Fully implemented. Routes through the daemon socket.
 
@@ -1801,17 +1842,18 @@ independent. See [002 §7.1](./002-runtime-delivery.md#71-claim-expiry-current).
 ### §12.2 `hook deliver`
 
 ```
-agentmonitors hook deliver [--lifecycle <lifecycle>] [--format <format>] [--socket <path>] [--debug]
+agentmonitors hook deliver [--host <host>] [--lifecycle <lifecycle>] [--format <format>] [--socket <path>] [--debug]
 ```
 
 | Flag                      | Type    | Default          | Description                                                                                                                                |
 | ------------------------- | ------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--host <host>`           | choices | `claude`         | Hook host: `claude` or `codex`                                                                                                             |
 | `--lifecycle <lifecycle>` | choices | derived          | Optional override (`turn-interruptible`, `turn-idle`, `post-compact`); normally derived from the firing event                              |
-| `--format <format>`       | choices | hook wire JSON   | `json` emits the compact Claude Code hook object; `text` emits only the rendered `additionalContext` for manual inspection                 |
+| `--format <format>`       | choices | hook wire JSON   | Claude `text` emits rendered context for inspection; Codex always emits the measured hook JSON envelope                                    |
 | `--socket <path>`         | string  | from `.local.md` | Override daemon socket path                                                                                                                |
 | `--debug`                 | boolean | `false`          | Write a step-by-step diagnosis to **stderr** (issue #334); **stdout is byte-identical to a non-`--debug` run in every mode** — see §12.2.1 |
 
-**Designed to run as a Claude Code lifecycle hook.** Reads the hook payload as **JSON on stdin**
+**Designed to run as a Claude Code or Codex lifecycle hook.** Reads the hook payload as **JSON on stdin**
 (Claude Code delivers hook input via stdin, **not** env vars — there is no `CLAUDE_CODE_SESSION_ID`
 env var). It uses `session_id`, `hook_event_name`, and `cwd` from the payload, claims pending
 deliveries for that session, and emits them as **advisory, non-blocking `additionalContext`** at the
@@ -1825,21 +1867,21 @@ or the workspace/session is not configured.
 
 **Behavior:**
 
-1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; never hangs). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr**, unconditionally (issue #420 P1; see §12.2.1).
-2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). If it maps to no delivery lifecycle (e.g. `PreToolUse`, `Stop`, a missing/unknown event) → exit 0, print nothing on stdout; ALSO write a one-line unmapped-lifecycle diagnostic to **stderr**, unconditionally (issue #420 P1; see §12.2.1).
-3. Read `.claude/agentmonitors.local.md` via `payload.cwd ?? CLAUDE_PROJECT_DIR ?? cwd`. If `!enabled` → exit 0, print nothing (silent on both streams — a workspace that opted out must not warn on every hook). If enabled but there is no explicit socket (neither `--socket` nor a `socket:` entry) → exit 0, print nothing on stdout; ALSO write a one-line no-socket diagnostic to **stderr**, unconditionally (issue #389 P2; see §12.2.1).
+1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; Codex also bounds incomplete input). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr** (see §12.2.1).
+2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). Claude treats `PreToolUse` and `Stop` as unmapped and warns on stderr. Codex silently returns on any event outside its four measured context events, even with an override.
+3. Read `.claude/agentmonitors.local.md` from payload `cwd`, then `CLAUDE_PROJECT_DIR` for Claude only, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
 4. Check daemon availability. If unreachable → exit 0, print nothing.
-5. List sessions, find the one matching `session_id`. If not found → exit 0, print nothing on
+5. List sessions, find the one matching `session_id` and the selected adapter. If not found → exit 0, print nothing on
    stdout; ALSO write `hook deliver: no session registered for host session id "<id>"` to
    **stderr**, unconditionally — not gated behind `--debug` (issue #329; see §12.2.1).
-6. Call `claimDelivery(sessionId, lifecycle)`. If null → exit 0, print nothing.
-7. Render via `renderHookDelivery(claim, hookEventName)`. It returns `null` (→ exit 0, print nothing) **only** when the claim is `null` or carries neither event bodies nor a reminder message. A `normal`/`low` claim with `events: []` but a populated `message` renders that message as a reminder line (see Note below) — it is **not** silent.
-8. Print the selected output format to stdout and exit 0.
+6. Reserve a delivery through daemon IPC; if none is available, exit 0 without output.
+7. Render the reserved claim, preserving coverage of the reserved events. A `normal`/`low` claim with `events: []` and a populated `message` renders a reminder line (see Note below).
+8. Write the selected host output and then commit the reservation. A write failure releases it instead; a lost or expired lease follows 006 §4.5.1.
 
 **ALWAYS exits 0.** Any internal error is swallowed to avoid interrupting the user's session. A hook
 that exits non-zero can block tool calls.
 
-**Default output and `--format json` (when there is something pending):** compact Claude Code hook
+**Claude default output and `--format json` (when there is something pending):** compact Claude Code hook
 wire JSON. The example below is pretty-printed for readability; the command emits the compact
 `JSON.stringify(output)` form on stdout.
 
@@ -1853,7 +1895,7 @@ wire JSON. The example below is pretty-printed for readability; the command emit
 }
 ```
 
-**Wire output (reminder only — a pending `normal`/`low` change, no body injection):**
+**Claude wire output (reminder only — a pending `normal`/`low` change, no body injection):**
 
 ```json
 {
@@ -1888,14 +1930,17 @@ before, and running the identical payload with and without `--debug` produces by
 **Four branches also write to stderr WITHOUT `--debug`.** Every other quiet-return branch resolves
 itself (the ~15s high-urgency claim-settle window) or is a genuinely idle, non-actionable state.
 These four cannot: they can never resolve on their own, and their silent empty output is
-indistinguishable from "nothing pending." So each writes exactly one line to stderr, unconditionally
-— **stdout and the exit code are unaffected in all four**:
+indistinguishable from "nothing pending." Claude writes exactly one line to stderr in each case;
+Codex attempts diagnostics on the applicable branches but may drop them on exit. **Stdout and the
+exit code are unaffected**:
 
 - **Malformed / non-hook payload** (step 1 — no `session_id`; issue #420 P1):
 
   ```text
   hook deliver: no session_id in the stdin payload — expected a Claude Code hook JSON payload on stdin; nothing delivered.
   ```
+
+  Codex names a `Codex` hook payload instead of a `Claude Code` payload.
 
 - **Unmapped lifecycle** (step 2 — `hook_event_name` maps to no delivery lifecycle; issue #420 P1):
 
