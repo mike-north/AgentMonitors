@@ -25,3 +25,6 @@ agent-plugins/
 
 # Integrity-checked upstream native payloads must retain their recorded bytes.
 **/vendor/koffi/
+
+# Recorded host-probe receipts are evidence; reformatting would change the recorded bytes.
+experiments/host-probe/results/
