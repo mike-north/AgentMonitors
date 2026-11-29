@@ -852,7 +852,13 @@ function transportLine(transport: TransportStatus): string {
   return `${transport.name}: ${state}  ${transportSummary(transport)}`;
 }
 
-/** Codex attachment cannot be inferred from the absence of a binding. */
+/** Idle delivery on the pinned Codex host uses hooks regardless of active push availability. */
+const CODEX_IDLE_ROUTE = {
+  idleDelivery: 'hooks',
+  wakeOnDelivery: 'no effect on Codex 0.172.0',
+} as const;
+
+/** Report the idle route even when a live binding could not be verified. */
 function codexSessions(report: CliDoctorReport) {
   return (
     report.codexDelivery ??
@@ -866,7 +872,7 @@ function codexSessions(report: CliDoctorReport) {
         delivery: 'hooks only',
         reason: 'Live control binding verification is unavailable.',
       }))
-  );
+  ).map((session) => ({ ...session, ...CODEX_IDLE_ROUTE }));
 }
 
 function renderText(
@@ -893,6 +899,9 @@ function renderText(
   for (const session of codexSessions(report)) {
     lines.push(
       `Codex ${JSON.stringify(session.hostSessionId)}: ${session.attachment}, ${session.delivery}.`,
+    );
+    lines.push(
+      `  Idle delivery goes through ${session.idleDelivery}. wake-on-delivery has ${session.wakeOnDelivery}.`,
     );
     if (session.reason) lines.push(`  ${session.reason}`);
   }

@@ -337,6 +337,8 @@ idle precondition.
 `wake-on-delivery` is an optional, host-neutral boolean authorizing a transport to start an idle
 session's turn to deliver this monitor's events. It defaults to `false`; validation **MUST** reject
 non-boolean values, including null. It does not change effective urgency, settling, or eligibility.
+`wake-on-delivery` has no effect on Codex 0.172.0. Idle Codex delivery goes through hooks
+regardless of this setting. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
 For each monitor event, the governing permission is the validated monitor revision used when the
 event was materialized; the runtime MUST preserve that value with the event, so later edits do not
 retroactively grant or revoke permission for queued work. Missing or unavailable permission is false.
