@@ -4,9 +4,9 @@ const { EventEmitter } = require('node:events');
 const { appendFileSync } = require('node:fs');
 
 // Instantiate standard streams before replacing the socket constructor.
-process.stdin;
-process.stderr;
-process.stdout;
+void process.stdin;
+void process.stderr;
+void process.stdout;
 if (!process.env.CODEX_TEST_COMMIT_MODE) process.stdout.write = () => true;
 let connections = 0;
 net.Socket = class extends EventEmitter {
