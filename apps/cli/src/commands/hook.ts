@@ -1,4 +1,16 @@
+/** Hook commands resolve host sessions and surface reserved work through host wire formats. */
 import { Command, Option } from 'commander';
+import {
+  guardCodexStderr,
+  writeCodexDiagnostic,
+} from '../codex-hook-diagnostics.js';
+import {
+  deadlineWait,
+  hookDeadlineSignal,
+  releaseWithinHookDeadline,
+  runCodexHook,
+  trackHookReservation,
+} from '../codex-hook-deadline.js';
 import type {
   DeliveryClaim,
   DeliveryEventSummary,
@@ -140,6 +152,99 @@ function lifecycleForEvent(
 }
 
 /**
+ * Only measured Codex context events can safely consume a reservation.
+ * The 0.172.0 host-probe results record which events echoed the envelope
+ * emitted by experiments/host-probe/codex-live.mjs.
+ */
+export function codexLifecycleForEvent(
+  event: string | undefined,
+): DeliveryLifecycle | undefined {
+  switch (event) {
+    case 'SessionStart':
+      return 'post-compact';
+    case 'UserPromptSubmit':
+    case 'PreToolUse':
+    case 'PostToolUse':
+      return 'turn-interruptible';
+    default:
+      return undefined;
+  }
+}
+
+/** Serialize only the envelope measured for the selected host. */
+export function serializeHookOutput(
+  output: HookDeliveryOutput,
+  host: 'claude' | 'codex',
+): string {
+  return JSON.stringify(
+    host === 'codex'
+      ? { hookSpecificOutput: output.hookSpecificOutput }
+      : output,
+  );
+}
+
+/** Match the host namespace as well as its session identity. */
+export function matchesHookSession(
+  session: { hostSessionId: string; adapter: string },
+  hostSessionId: string,
+  host: 'claude' | 'codex',
+): boolean {
+  return (
+    session.hostSessionId === hostSessionId &&
+    session.adapter === (host === 'codex' ? 'codex' : 'claude-code')
+  );
+}
+
+// Session hooks share the established session plumbing and always contain errors.
+for (const [name, action] of [
+  ['session-start', 'start'],
+  ['session-end', 'end'],
+] as const) {
+  hookCommand
+    .command(name)
+    .addOption(
+      new Option('--host <host>', 'Hook host')
+        .choices(['claude', 'codex'])
+        .default('claude'),
+    )
+    .action(async (options: { host: 'claude' | 'codex' }) => {
+      if (options.host === 'codex') guardCodexStderr();
+      try {
+        const invoke = async (): Promise<void> => {
+          const session = await deadlineWait(import('./session.js'));
+          if (action === 'start')
+            await session.runSessionStartAction(options.host);
+          else await session.runSessionEndAction(options.host);
+        };
+        if (
+          options.host === 'codex' &&
+          process.env['AGENTMONITORS_CODEX_REGISTER_BACKGROUND'] !== '1'
+        )
+          await runCodexHook(invoke);
+        else await invoke();
+      } catch {
+        /* Hook failures must not interrupt the host. */
+      } finally {
+        process.exitCode = 0;
+      }
+    });
+}
+
+// Compaction hooks do not expose an advisory surface in the measured contract.
+for (const name of ['pre-compact', 'post-compact']) {
+  hookCommand
+    .command(name)
+    .addOption(
+      new Option('--host <host>', 'Hook host')
+        .choices(['claude', 'codex'])
+        .default('claude'),
+    )
+    .action(() => {
+      /* These events have no measured advisory surface. */
+    });
+}
+
+/**
  * Upper bound on how many times {@link reserveSizedHookDelivery} will
  * reserve → discover an actual-claim size mismatch → release → retry before
  * forcing a single-event reservation (issue #442, PR #442 round-8 review).
@@ -167,6 +272,10 @@ function reminderFooterLength(reminder: string | undefined): number {
 /** The result of a successful {@link reserveSizedHookDelivery} call. */
 export interface SizedHookDelivery {
   reservation: DeliveryReservation;
+  /** Release the lease at most once across timeout and failure handling. */
+  release: () => Promise<void>;
+  /** Remove the reservation from deadline cleanup after commit or release. */
+  untrack: () => void;
   moreDeferred: boolean;
   /**
    * The settled high-urgency preview count at the moment this reservation was
@@ -274,10 +383,12 @@ export async function reserveSizedHookDelivery(
     let previewCount: number | undefined;
 
     if (lifecycle === 'turn-interruptible') {
-      const [highPreview, coalescedReminder] = await Promise.all([
-        previewSettledHighDeliveryClient(sessionId, socketPath),
-        previewCoalescedReminderClient(sessionId, socketPath),
-      ]);
+      const [highPreview, coalescedReminder] = await deadlineWait(
+        Promise.all([
+          previewSettledHighDeliveryClient(sessionId, socketPath),
+          previewCoalescedReminderClient(sessionId, socketPath),
+        ]),
+      );
       previewCount = highPreview.length;
       const reminderReserve = reminderFooterLength(coalescedReminder);
       if (isLastAttempt) {
@@ -312,116 +423,147 @@ export async function reserveSizedHookDelivery(
       maxEvents,
     );
     if (!reservation) return null;
-
-    // A reminder claim carries no event bodies to size against, so a
-    // `moreDeferred` computed from the settled-high PREVIEW describes that
-    // stale preview, not this claim: the preview↔reserve race let another
-    // transport lease/claim those previewed rows first, and `reserveDelivery`
-    // legitimately falls back to a reminder even though the preview saw
-    // settled-high rows and set `moreDeferred` from them. `renderHookDelivery`
-    // never consults `moreDeferred` for an eventless claim either way (its
-    // `claim.events.length === 0` branch renders the reminder `message`
-    // as-is) — but `--debug`'s `describeCapDeferral` line DOES read it (see
-    // `hook.ts`'s `deliver` action), so a stale `true` here would emit a
-    // "cap deferral" diagnostic for a claim that carries no cap-truncated
-    // events at all. Clear it, mirroring the channel transport's identical
-    // fix (`reserveSizedChannelDelivery`, `channel.ts`) (issue #442, PR #442
-    // round-10 review).
-    if (reservation.claim.events.length === 0) {
-      return { reservation, moreDeferred: false, previewCount };
+    let releaseAttempt: Promise<void> | undefined;
+    const release = (): Promise<void> =>
+      (releaseAttempt ??= releaseDeliveryClient(
+        reservation.reservationId,
+        socketPath,
+      ));
+    // The IPC socket obeys the hook deadline. If a response still arrives
+    // after expiry, it must not lead to a write or commit; try to release the
+    // now-known reservation within the remaining cleanup budget.
+    if (hookDeadlineSignal()?.aborted) {
+      await releaseWithinHookDeadline(release);
+      return null;
     }
+    const untrack = trackHookReservation(release);
 
-    // Any non-`turn-interruptible` lifecycle carries no per-event sizing risk
-    // either (see doc comment above) — accept directly, `moreDeferred` as
-    // computed (always `false` for these lifecycles; see the `if
-    // (lifecycle === 'turn-interruptible')` guard above).
-    if (lifecycle !== 'turn-interruptible') {
-      return { reservation, moreDeferred, previewCount };
-    }
+    try {
+      // A reminder claim carries no event bodies to size against, so a
+      // `moreDeferred` computed from the settled-high PREVIEW describes that
+      // stale preview, not this claim: the preview↔reserve race let another
+      // transport lease/claim those previewed rows first, and `reserveDelivery`
+      // legitimately falls back to a reminder even though the preview saw
+      // settled-high rows and set `moreDeferred` from them. `renderHookDelivery`
+      // never consults `moreDeferred` for an eventless claim either way (its
+      // `claim.events.length === 0` branch renders the reminder `message`
+      // as-is) — but `--debug`'s `describeCapDeferral` line DOES read it (see
+      // `hook.ts`'s `deliver` action), so a stale `true` here would emit a
+      // "cap deferral" diagnostic for a claim that carries no cap-truncated
+      // events at all. Clear it, mirroring the channel transport's identical
+      // fix (`reserveSizedChannelDelivery`, `channel.ts`) (issue #442, PR #442
+      // round-10 review).
+      if (reservation.claim.events.length === 0) {
+        return {
+          reservation,
+          moreDeferred: false,
+          previewCount,
+          untrack,
+          release,
+        };
+      }
 
-    // Trust only the ACTUAL reserved events from here — never the preview
-    // that produced `maxEvents`, which can already be stale (substitution).
-    // Validated against `resolveHookClaimFit` — the SAME predicate
-    // `renderHookDelivery` uses — so a claim that would still be shrunk by
-    // the renderer's marker-reserving repack is caught here too, before any
-    // durable claim is made.
-    // Reserve room for the ACTUAL claim's own coalesced reminder (issue #441,
-    // PR #456 review finding 4) — reading it off `reservation.claim` (not the
-    // earlier preview) is exact: it is the real, already-decided field this
-    // render will use, immune to the preview↔reserve substitution race the
-    // rest of this function guards against for event blocks.
-    const claimCap =
-      MAX_ADDITIONAL_CONTEXT -
-      reminderFooterLength(reservation.claim.coalescedReminder);
-    const fit = resolveHookClaimFit(
-      reservation.claim.events,
-      sessionId,
-      socketPath,
-      moreDeferred,
-      claimCap,
-    );
-    if (fit.fits) {
-      // Re-check for the candidate-set-growth race (issue #442, PR #442
-      // round-9 review): a settled event that arrived AFTER the preview that
-      // sized this reservation, and is therefore not part of the reservation,
-      // still needs `moreDeferred: true` so the render signposts it — even
-      // though this reservation, taken on its own, fits and needed no
-      // shrinking. Skipped once `moreDeferred` is already `true` (short
-      // circuit) — a second preview would be redundant.
-      let revalidatedMoreDeferred = moreDeferred;
-      if (!moreDeferred) {
-        try {
-          revalidatedMoreDeferred = await settledWorkRemainsBeyondClaim(
-            sessionId,
-            socketPath,
-            reservation.claim.events,
-          );
-        } catch (error) {
-          // The post-reservation preview itself failed (daemon hiccup
-          // mid-poll, mirroring channel.ts's round-7 review fix): release the
-          // reservation BEFORE propagating, or the leased rows stay
-          // claimed-in-limbo until the reservation TTL even though this
-          // reservation was never committed — no other transport (channel
-          // path, next context event) could see them either.
-          await releaseDeliveryClient(reservation.reservationId, socketPath);
-          throw error;
-        }
+      // Any non-`turn-interruptible` lifecycle carries no per-event sizing risk
+      // either (see doc comment above) — accept directly, `moreDeferred` as
+      // computed (always `false` for these lifecycles; see the `if
+      // (lifecycle === 'turn-interruptible')` guard above).
+      if (lifecycle !== 'turn-interruptible') {
+        return { reservation, moreDeferred, previewCount, untrack, release };
       }
-      if (!revalidatedMoreDeferred) {
-        return { reservation, moreDeferred, previewCount };
-      }
-      // `moreDeferred` flipped to `true` AFTER this reservation was already
-      // accepted against the ORIGINAL (pre-flip) value: `resolveHookClaimFit`
-      // sizes against `cap` when `moreDeferred` is `false` but against
-      // `cap − <deferred marker length>` once it's `true` (marker room must
-      // be reserved) — the SAME predicate `renderHookDelivery` uses. A claim
-      // that fit under the wider `false` budget can therefore no longer fit
-      // once marker room is reserved for the newly-`true` value: recompute
-      // the fit against the FINAL `moreDeferred` before trusting it, exactly
-      // as the initial fit check above did for the original value.
-      const finalFit = resolveHookClaimFit(
+
+      // Trust only the ACTUAL reserved events from here — never the preview
+      // that produced `maxEvents`, which can already be stale (substitution).
+      // Validated against `resolveHookClaimFit` — the SAME predicate
+      // `renderHookDelivery` uses — so a claim that would still be shrunk by
+      // the renderer's marker-reserving repack is caught here too, before any
+      // durable claim is made.
+      // Reserve room for the ACTUAL claim's own coalesced reminder (issue #441,
+      // PR #456 review finding 4) — reading it off `reservation.claim` (not the
+      // earlier preview) is exact: it is the real, already-decided field this
+      // render will use, immune to the preview↔reserve substitution race the
+      // rest of this function guards against for event blocks.
+      const claimCap =
+        MAX_ADDITIONAL_CONTEXT -
+        reminderFooterLength(reservation.claim.coalescedReminder);
+      const fit = resolveHookClaimFit(
         reservation.claim.events,
         sessionId,
         socketPath,
-        true,
+        moreDeferred,
         claimCap,
       );
-      if (finalFit.fits) {
-        return { reservation, moreDeferred: true, previewCount };
+      if (fit.fits) {
+        // Re-check for the candidate-set-growth race (issue #442, PR #442
+        // round-9 review): a settled event that arrived AFTER the preview that
+        // sized this reservation, and is therefore not part of the reservation,
+        // still needs `moreDeferred: true` so the render signposts it — even
+        // though this reservation, taken on its own, fits and needed no
+        // shrinking. Skipped once `moreDeferred` is already `true` (short
+        // circuit) — a second preview would be redundant.
+        let revalidatedMoreDeferred = moreDeferred;
+        if (!moreDeferred) {
+          revalidatedMoreDeferred = await deadlineWait(
+            settledWorkRemainsBeyondClaim(
+              sessionId,
+              socketPath,
+              reservation.claim.events,
+            ),
+          );
+        }
+        if (!revalidatedMoreDeferred) {
+          return { reservation, moreDeferred, previewCount, untrack, release };
+        }
+        // `moreDeferred` flipped to `true` AFTER this reservation was already
+        // accepted against the ORIGINAL (pre-flip) value: `resolveHookClaimFit`
+        // sizes against `cap` when `moreDeferred` is `false` but against
+        // `cap − <deferred marker length>` once it's `true` (marker room must
+        // be reserved) — the SAME predicate `renderHookDelivery` uses. A claim
+        // that fit under the wider `false` budget can therefore no longer fit
+        // once marker room is reserved for the newly-`true` value: recompute
+        // the fit against the FINAL `moreDeferred` before trusting it, exactly
+        // as the initial fit check above did for the original value.
+        const finalFit = resolveHookClaimFit(
+          reservation.claim.events,
+          sessionId,
+          socketPath,
+          true,
+          claimCap,
+        );
+        if (finalFit.fits) {
+          return {
+            reservation,
+            moreDeferred: true,
+            previewCount,
+            untrack,
+            release,
+          };
+        }
+        // No longer fits under the marker-reserving budget: release (rows
+        // return to pending — nothing lost) and retry through the SAME
+        // mismatch path below, tightening the cap to what was just measured.
+        await releaseWithinHookDeadline(release);
+        untrack();
+        forcedCap = Math.max(1, finalFit.includedCount);
+        continue;
       }
-      // No longer fits under the marker-reserving budget: release (rows
-      // return to pending — nothing lost) and retry through the SAME
-      // mismatch path below, tightening the cap to what was just measured.
-      await releaseDeliveryClient(reservation.reservationId, socketPath);
-      forcedCap = Math.max(1, finalFit.includedCount);
-      continue;
-    }
 
-    // Mismatch: the actually-reserved set does not fit. Release it (the rows
-    // return to pending — nothing is lost, since nothing was ever claimed)
-    // and retry, tightening the cap to what was just measured.
-    await releaseDeliveryClient(reservation.reservationId, socketPath);
-    forcedCap = Math.max(1, fit.includedCount);
+      // Mismatch: the actually-reserved set does not fit. Release it (the rows
+      // return to pending — nothing is lost, since nothing was ever claimed)
+      // and retry, tightening the cap to what was just measured.
+      await releaseWithinHookDeadline(release);
+      untrack();
+      forcedCap = Math.max(1, fit.includedCount);
+    } catch (error) {
+      // Any failure after reserve must return the lease when the daemon is reachable.
+      try {
+        await releaseWithinHookDeadline(release);
+      } catch {
+        /* The reservation lease remains the fallback. */
+      } finally {
+        untrack();
+      }
+      throw error;
+    }
   }
   // Unreachable: the final (isLastAttempt) iteration above always returns,
   // since a single-event claim's fit is always whole. Kept only to satisfy
@@ -517,41 +659,90 @@ export async function reserveRenderAndCommitHookDelivery(
   );
   if (!sized) return null;
   const { claim, reservationId } = sized.reservation;
-  const rendered = renderHookDeliveryWithCoverage(claim, hookEventName, {
-    moreDeferred: sized.moreDeferred,
-    socketPath,
-  });
-  const presentedEvents = claim.events.slice(0, rendered?.presentedCount ?? 0);
-  const presentedEventIds =
-    claim.mode === 'recap' && presentedEvents.length < claim.events.length
-      ? presentedEvents.map((event) => event.eventId)
-      : undefined;
-  const postIds = presentedEvents
-    .filter((event) => event.monitorId === POST_MONITOR_ID)
-    .map((event) => event.eventId);
-  return {
-    output: rendered?.output ?? null,
-    moreDeferred: sized.moreDeferred,
-    previewCount: sized.previewCount,
-    reservedClaim: sized.reservation.claim,
-    ...(postIds.length > 0
-      ? {
-          preparePosts: () =>
-            preparePostDeliveryClient(
-              reservationId,
-              socketPath,
-              postIds,
-              rendered?.truncatedEventId,
-            ),
+  let commitSent = false;
+  try {
+    const rendered = renderHookDeliveryWithCoverage(claim, hookEventName, {
+      moreDeferred: sized.moreDeferred,
+      socketPath,
+    });
+    const presentedEvents = claim.events.slice(
+      0,
+      rendered?.presentedCount ?? 0,
+    );
+    const presentedEventIds =
+      claim.mode === 'recap' && presentedEvents.length < claim.events.length
+        ? presentedEvents.map((event) => event.eventId)
+        : undefined;
+    const postIds = presentedEvents
+      .filter((event) => event.monitorId === POST_MONITOR_ID)
+      .map((event) => event.eventId);
+    return {
+      output: rendered?.output ?? null,
+      moreDeferred: sized.moreDeferred,
+      previewCount: sized.previewCount,
+      reservedClaim: sized.reservation.claim,
+      ...(postIds.length > 0
+        ? {
+            preparePosts: () =>
+              preparePostDeliveryClient(
+                reservationId,
+                socketPath,
+                postIds,
+                rendered?.truncatedEventId,
+              ),
+          }
+        : {}),
+      commit: async () => {
+        // A sent commit may have taken effect even if its reply is lost.
+        // Before handoff, the reservation still needs best-effort release.
+        const codex = hookDeadlineSignal() !== undefined;
+        const onSent = (): void => {
+          commitSent = true;
+          sized.untrack();
+        };
+        try {
+          const result = codex
+            ? await commitDeliveryClient(
+                reservationId,
+                socketPath,
+                presentedEventIds,
+                onSent,
+              )
+            : presentedEventIds
+              ? await commitDeliveryClient(
+                  reservationId,
+                  socketPath,
+                  presentedEventIds,
+                )
+              : await commitDeliveryClient(reservationId, socketPath);
+          sized.untrack();
+          return result;
+        } catch (error) {
+          if (codex && !commitSent)
+            await releaseWithinHookDeadline(sized.release);
+          sized.untrack();
+          throw error;
         }
-      : {}),
-    commit: () =>
-      presentedEventIds
-        ? commitDeliveryClient(reservationId, socketPath, presentedEventIds)
-        : commitDeliveryClient(reservationId, socketPath),
-    release: () =>
-      releaseDeliveryClient(sized.reservation.reservationId, socketPath),
-  };
+      },
+      release: async () => {
+        if (commitSent) return;
+        try {
+          await releaseWithinHookDeadline(sized.release);
+        } finally {
+          sized.untrack();
+        }
+      },
+    };
+  } catch (error) {
+    try {
+      await releaseWithinHookDeadline(sized.release);
+    } catch {
+      /* The reservation lease remains the fallback. */
+    } finally {
+      sized.untrack();
+    }
+    throw error;
+  }
 }
 
 /**
@@ -562,8 +753,9 @@ export async function reserveRenderAndCommitHookDelivery(
  * {@link reserveRenderAndCommitHookDelivery}'s ordering contract: a failed
  * write means nothing was durably surfaced, so nothing gets durably claimed
  * either — the rows return to pending and redeliver normally. A
- * failed/uncertain `commit` (the write already succeeded) is NOT caught
- * here: it propagates to the caller. A rejected/uncertain commit CAN
+ * failed `commit` propagates to the caller. Codex releases on a definite
+ * pre-send failure; after socket handoff the outcome is uncertain and is not
+ * released. A rejected/uncertain commit CAN
  * produce a later duplicate delivery, if the commit in fact never applied —
  * but it cannot lose this surface, because the write already completed
  * before commit was attempted (the output already reached the user).
@@ -595,18 +787,20 @@ export async function writeAndCommitHookDelivery(
   if (flow.output !== null) {
     try {
       // Direct-post offers must be consumed before the host can see them.
-      if (flow.preparePosts && !(await flow.preparePosts())) {
+      if (flow.preparePosts && !(await deadlineWait(flow.preparePosts()))) {
         throw new Error(
           'The reservation no longer permits presentation of these posts.',
         );
       }
-      await write(flow.output);
+      await deadlineWait(Promise.resolve());
+      await deadlineWait(Promise.resolve(write(flow.output)));
     } catch (writeError) {
-      await flow.release();
+      await releaseWithinHookDeadline(flow.release);
       throw writeError;
     }
   }
-  return flow.commit();
+  await deadlineWait(Promise.resolve());
+  return await deadlineWait(flow.commit());
 }
 
 /**
@@ -654,6 +848,11 @@ export function writeStreamChunk(
   chunk: string,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
+    const signal = hookDeadlineSignal();
+    if (signal?.aborted) {
+      reject(new Error('Hook deadline exceeded'));
+      return;
+    }
     // A plain `boolean` local would get narrowed to the literal `false` by
     // the time the `catch` block below runs (TS/eslint cannot prove the
     // write callback — which mutates it — ever runs synchronously before
@@ -661,6 +860,20 @@ export function writeStreamChunk(
     // necessary once a real stream is involved. Boxing it in an object
     // sidesteps that false-positive narrowing.
     const state = { settled: false };
+    const onAbort = (): void => {
+      if (state.settled) return;
+      state.settled = true;
+      // A stalled write may already have exposed a prefix; closing cannot retract it.
+      const destroyable = stream as NodeJS.WritableStream & {
+        destroy?: () => void;
+      };
+      try {
+        destroyable.destroy?.();
+      } catch {
+        /* The deadline still ends this write. */
+      }
+      reject(new Error('Hook deadline exceeded'));
+    };
     const onStreamError = (error: Error): void => {
       if (state.settled) {
         // The write callback already settled this promise with the SAME
@@ -670,12 +883,15 @@ export function writeStreamChunk(
         return;
       }
       state.settled = true;
+      signal?.removeEventListener('abort', onAbort);
       reject(error);
     };
     stream.once('error', onStreamError);
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
       stream.write(chunk, (writeError?: Error | null) => {
         if (writeError) {
+          signal?.removeEventListener('abort', onAbort);
           if (!state.settled) {
             state.settled = true;
             reject(writeError);
@@ -685,8 +901,12 @@ export function writeStreamChunk(
           // a later tick (see doc comment above).
           return;
         }
-        if (state.settled) return;
+        if (state.settled) {
+          stream.removeListener('error', onStreamError);
+          return;
+        }
         state.settled = true;
+        signal?.removeEventListener('abort', onAbort);
         // No error was reported, so no paired 'error' event will follow —
         // detach now rather than leaking the listener onto later writes.
         stream.removeListener('error', onStreamError);
@@ -698,6 +918,7 @@ export function writeStreamChunk(
       // listener forever.
       if (!state.settled) {
         state.settled = true;
+        signal?.removeEventListener('abort', onAbort);
         stream.removeListener('error', onStreamError);
         reject(syncError as Error);
       }
@@ -707,6 +928,11 @@ export function writeStreamChunk(
 
 hookCommand
   .command('deliver')
+  .addOption(
+    new Option('--host <host>', 'Hook host')
+      .choices(['claude', 'codex'])
+      .default('claude'),
+  )
   .description(
     'Claim pending events and emit advisory hook context at a turn boundary',
   )
@@ -719,7 +945,7 @@ hookCommand
   .addOption(
     new Option(
       '--format <format>',
-      'Output format; default/json emit hook wire JSON, text emits advisory context only',
+      'Output format; Codex always emits hook JSON, Claude text emits advisory context only',
     ).choices(['text', 'json']),
   )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
@@ -737,8 +963,8 @@ Emission preconditions:
   Empty output means nothing is pending or this workspace/session is not configured.
 
 Output formats:
-  default/json  Compact Claude Code hook wire JSON when something is pending.
-  text          Rendered additionalContext only, for manual inspection.
+  default/json  Compact host hook wire JSON when something is pending.
+  text          Claude: rendered additionalContext only. Codex: hook JSON.
 
 Always-on STDERR diagnostics (issues #329, #420, #389):
   Four failure branches whose empty STDOUT is otherwise indistinguishable from
@@ -746,7 +972,7 @@ Always-on STDERR diagnostics (issues #329, #420, #389):
   STDERR, even without --debug. STDOUT and the exit code are unaffected:
     - malformed / non-hook payload (no session_id):
         hook deliver: no session_id in the stdin payload — ...
-    - hook_event_name that maps to no delivery lifecycle:
+    - Claude hook_event_name that maps to no delivery lifecycle:
         hook deliver: hook_event_name "<name>" does not map to a delivery lifecycle ...
     - no per-workspace socket configured (no --socket, no socket: in .local.md):
         hook deliver: no per-workspace socket configured ...
@@ -767,270 +993,304 @@ Diagnosis:
       socket?: string;
       format?: 'text' | 'json';
       debug?: boolean;
+      host: 'claude' | 'codex';
     }) => {
-      const debugEnabled = options.debug === true;
-      const debug = (msg: string): void => {
-        if (debugEnabled) process.stderr.write(`${msg}\n`);
-      };
+      if (options.host === 'codex') guardCodexStderr();
+      const execute = async (): Promise<void> => {
+        const diagnostic = (text: string): void => {
+          if (options.host === 'codex') writeCodexDiagnostic(text);
+          else process.stderr.write(text);
+        };
+        const debugEnabled = options.debug === true;
+        const debug = (msg: string): void => {
+          if (debugEnabled) diagnostic(`${msg}\n`);
+        };
 
-      // This command is invoked by Claude Code hooks.  ANY failure MUST be
-      // silent on STDOUT (print nothing, exit 0) — surfacing an error there
-      // would disrupt the user's session.  All IPC / resolution work is
-      // wrapped in try/catch so no unhandled rejection can propagate. Debug
-      // diagnosis writes ONLY to stderr and never alters this contract.
-      try {
-        // Claude Code delivers hook input as JSON on STDIN (not env vars).
-        const payload = await readHookPayload();
-        debug(describePayload(payload));
-
-        // No session_id in the payload means this is not a real Claude Code
-        // hook call, or the payload is malformed/empty. Emit a one-line stderr
-        // diagnostic ALWAYS (issue #420 P1) — like the unknown-session branch
-        // below (#329), the empty stdout is otherwise indistinguishable from
-        // "nothing pending," and this failure never self-resolves. STDOUT and
-        // the exit code are untouched. The plugin only wires this command into
-        // events that carry a session_id, so this fires only on the manual path.
-        const hostSessionId = payload.session_id;
-        if (!hostSessionId) {
-          process.stderr.write(`${describeMalformedPayloadWarning()}\n`);
-          debug(describeNoSessionId());
-          return;
-        }
-
-        // Derive the lifecycle from the firing event unless explicitly
-        // overridden. Events that do not honor additionalContext map to
-        // `undefined` → quiet no-op (emitting context there is useless).
-        const hookEventName = payload.hook_event_name;
-        const lifecycle = options.lifecycle ?? lifecycleForEvent(hookEventName);
-        if (!lifecycle) {
-          // additionalContext at an unmapped event would be silently ignored by
-          // the host, so empty stdout is mistaken for "nothing pending." Emit a
-          // one-line stderr diagnostic ALWAYS (issue #420 P1); STDOUT and the
-          // exit code are untouched. Only reachable on the manual path — the
-          // plugin wires this into UserPromptSubmit, which maps.
-          process.stderr.write(
-            `${describeUnmappedLifecycleWarning(hookEventName)}\n`,
+        // Hook failures must be
+        // silent on STDOUT (print nothing, exit 0) — surfacing an error there
+        // would disrupt the user's session.  All IPC / resolution work is
+        // wrapped in try/catch so no unhandled rejection can propagate. Debug
+        // diagnosis writes ONLY to stderr and never alters this contract.
+        try {
+          // Both hosts deliver hook input as JSON on stdin.
+          const payload = await deadlineWait(
+            readHookPayload(options.host === 'codex' ? 500 : undefined),
           );
-          debug(describeUnmappedLifecycle(hookEventName));
-          return;
-        }
-        debug(
-          describeLifecycle(
-            lifecycle,
-            options.lifecycle !== undefined,
-            hookEventName,
-          ),
-        );
+          debug(describePayload(payload));
 
-        // Resolve the socket: explicit flag → .local.md socket → give up.
-        // The workspace comes from the payload's cwd, then CLAUDE_PROJECT_DIR,
-        // then the process cwd.
-        const workspacePath =
-          payload.cwd ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd();
-        const state = readLocalState(workspacePath);
-        debug(describeWorkspace(workspacePath, state.enabled, state.socket));
-        if (!state.enabled) {
-          debug(describeWorkspaceDisabled(workspacePath));
-          return;
-        }
-
-        // Require an EXPLICIT per-workspace socket (flag or `.local.md`). If
-        // neither is present, bail rather than letting resolveSocketPath fall
-        // back to AGENTMONITORS_SOCKET / the global default — that could connect
-        // this workspace's hook to a different workspace's daemon, breaking
-        // per-workspace isolation.
-        const explicitSocket = options.socket ?? state.socket;
-        if (!explicitSocket) {
-          // Enabled workspace, but nothing points at a socket. Like the
-          // branches above (#329, #420 P1), the empty stdout here is
-          // indistinguishable from "nothing pending" and never self-resolves
-          // until a socket is persisted — so warn on stderr ALWAYS, not only
-          // under --debug (issue #389 P2). STDOUT and the exit code are
-          // untouched.
-          //
-          // Two distinct ways to reach this state (issue #389 review finding
-          // 6): `state.lastBootFailureAt` distinguishes THIS session's own
-          // SessionStart-hook boot having failed (automated path — retries on
-          // its own) from no session ever having started here at all
-          // (genuinely manual/no-docs path — "run daemon run --detach
-          // yourself" is the actual fix there).
-          process.stderr.write(
-            `${
-              state.lastBootFailureAt !== undefined
-                ? describeBootFailedNoSocketWarning()
-                : describeNoSocketWarning()
-            }\n`,
-          );
-          debug(describeNoSocket());
-          return;
-        }
-        // Only a literal --socket flag is "explicit" for the substitution
-        // warning (issue #337) — a socket read from .local.md is a derived
-        // value the daemon itself chose at boot, not a user-typed request.
-        const socketPath = resolveSocketPath(explicitSocket, {
-          explicit: options.socket !== undefined,
-        });
-
-        if (!(await daemonAvailable(socketPath))) {
-          debug(describeDaemonUnreachable(socketPath));
-          return;
-        }
-
-        // Resolve the host session id to an AgentMon session record. Unlike
-        // every other quiet-return branch above, an unresolvable session_id
-        // is otherwise indistinguishable from the expected high-urgency
-        // claim-settle window (up to ~15s of legitimately empty output,
-        // 002 §9.1) — so this ONE branch always writes a one-line stderr
-        // diagnostic, regardless of --debug (issue #329). STDOUT is
-        // untouched either way.
-        const sessions = await listSessionsClient(socketPath);
-        const match = sessions.find((s) => s.hostSessionId === hostSessionId);
-        if (!match) {
-          process.stderr.write(
-            `${describeUnknownHostSessionWarning(hostSessionId)}\n`,
-          );
-          debug(describeNoSessionMatch(hostSessionId, sessions));
-          return;
-        }
-        debug(describeSessionMatch(match));
-
-        // Record that the hook transport reached this point for this workspace
-        // (issue #425). This is the ONLY durable evidence that the hook path is
-        // wired up at all: `hook deliver` spawns fresh per prompt and leaves no
-        // other trace, so without it `doctor` cannot distinguish "hooks are
-        // installed and simply had nothing to deliver" from "the plugin's hooks
-        // were never installed" — both are silence. Written here, after session
-        // resolution, so the record only exists once the transport has actually
-        // proven it can resolve a workspace, socket, and session. Never throws.
-        writeTransportHeartbeat({
-          transport: 'hook',
-          workspacePath,
-          socketPath,
-          hostSessionId,
-          sessionId: match.id,
-        });
-
-        // Pending-by-urgency counts + per-band hold reasons (issue #334). Pure
-        // read (never claims/mutates); computed ONLY when --debug is set, so
-        // the non-debug path makes no extra daemon round trip.
-        if (debugEnabled) {
-          try {
-            const diagnosis = await diagnoseHookDeliveryClient(
-              match.id,
-              lifecycle,
-              socketPath,
-            );
-            debug(describeUnreadCounts(diagnosis));
-            for (const holdLine of describeHolds(diagnosis)) debug(holdLine);
-          } catch (diagnosisError) {
-            debug(describeDiagnosisFailure(diagnosisError));
+          // No session_id in the payload means this is not a valid host
+          // hook call, or the payload is malformed/empty. Emit a one-line stderr
+          // diagnostic ALWAYS (issue #420 P1) — like the unknown-session branch
+          // below (#329), the empty stdout is otherwise indistinguishable from
+          // "nothing pending," and this failure never self-resolves. STDOUT and
+          // the exit code are untouched. The plugin only wires this command into
+          // events that carry a session_id, so this fires only on the manual path.
+          const hostSessionId = payload.session_id;
+          if (!hostSessionId) {
+            diagnostic(`${describeMalformedPayloadWarning(options.host)}\n`);
+            debug(describeNoSessionId(options.host));
+            return;
           }
+
+          // Derive the lifecycle from the firing event unless explicitly
+          // overridden. Events that do not honor additionalContext map to
+          // `undefined` → quiet no-op (emitting context there is useless).
+          const hookEventName = payload.hook_event_name;
+          const mappedLifecycle =
+            options.host === 'codex'
+              ? codexLifecycleForEvent(hookEventName)
+              : lifecycleForEvent(hookEventName);
+          // An override cannot turn a non-context Codex hook into a delivery surface.
+          const lifecycle =
+            options.host === 'codex' && !mappedLifecycle
+              ? undefined
+              : (options.lifecycle ?? mappedLifecycle);
+          if (!lifecycle) {
+            if (options.host === 'codex') return;
+            // additionalContext at an unmapped event would be silently ignored by
+            // the host, so empty stdout is mistaken for "nothing pending." Emit a
+            // one-line stderr diagnostic ALWAYS (issue #420 P1); STDOUT and the
+            // exit code are untouched. Only reachable on the manual path — the
+            // plugin wires this into UserPromptSubmit, which maps.
+            diagnostic(`${describeUnmappedLifecycleWarning(hookEventName)}\n`);
+            debug(describeUnmappedLifecycle(hookEventName));
+            return;
+          }
+          debug(
+            describeLifecycle(
+              lifecycle,
+              options.lifecycle !== undefined,
+              hookEventName,
+            ),
+          );
+
+          // Resolve the socket: explicit flag → .local.md socket → give up.
+          // The workspace comes from the payload's cwd, then CLAUDE_PROJECT_DIR,
+          // then the process cwd.
+          const workspacePath =
+            payload.cwd ??
+            (options.host === 'claude'
+              ? process.env['CLAUDE_PROJECT_DIR']
+              : undefined) ??
+            process.cwd();
+          const state = readLocalState(workspacePath);
+          debug(describeWorkspace(workspacePath, state.enabled, state.socket));
+          if (!state.enabled) {
+            debug(describeWorkspaceDisabled(workspacePath));
+            return;
+          }
+
+          // Require an EXPLICIT per-workspace socket (flag or `.local.md`). If
+          // neither is present, bail rather than letting resolveSocketPath fall
+          // back to AGENTMONITORS_SOCKET / the global default — that could connect
+          // this workspace's hook to a different workspace's daemon, breaking
+          // per-workspace isolation.
+          const explicitSocket = options.socket ?? state.socket;
+          if (!explicitSocket) {
+            // Enabled workspace, but nothing points at a socket. Like the
+            // branches above (#329, #420 P1), the empty stdout here is
+            // indistinguishable from "nothing pending" and never self-resolves
+            // until a socket is persisted — so warn on stderr ALWAYS, not only
+            // under --debug (issue #389 P2). STDOUT and the exit code are
+            // untouched.
+            //
+            // Two distinct ways to reach this state (issue #389 review finding
+            // 6): `state.lastBootFailureAt` distinguishes THIS session's own
+            // SessionStart-hook boot having failed (automated path — retries on
+            // its own) from no session ever having started here at all
+            // (genuinely manual/no-docs path — "run daemon run --detach
+            // yourself" is the actual fix there).
+            diagnostic(
+              `${
+                state.lastBootFailureAt !== undefined
+                  ? describeBootFailedNoSocketWarning()
+                  : describeNoSocketWarning()
+              }\n`,
+            );
+            debug(describeNoSocket());
+            return;
+          }
+          // Only a literal --socket flag is "explicit" for the substitution
+          // warning (issue #337) — a socket read from .local.md is a derived
+          // value the daemon itself chose at boot, not a user-typed request.
+          const socketPath = resolveSocketPath(explicitSocket, {
+            explicit: options.socket !== undefined,
+          });
+
+          if (!(await deadlineWait(daemonAvailable(socketPath)))) {
+            debug(describeDaemonUnreachable(socketPath));
+            return;
+          }
+
+          // Resolve the host session id to an AgentMon session record. Unlike
+          // every other quiet-return branch above, an unresolvable session_id
+          // is otherwise indistinguishable from the expected high-urgency
+          // claim-settle window (up to ~15s of legitimately empty output,
+          // 002 §9.1) — so this ONE branch always writes a one-line stderr
+          // diagnostic, regardless of --debug (issue #329). STDOUT is
+          // untouched either way.
+          const sessions = await deadlineWait(listSessionsClient(socketPath));
+          const match = sessions.find((s) =>
+            matchesHookSession(s, hostSessionId, options.host),
+          );
+          if (!match) {
+            diagnostic(`${describeUnknownHostSessionWarning(hostSessionId)}\n`);
+            debug(describeNoSessionMatch(hostSessionId, sessions));
+            return;
+          }
+          debug(describeSessionMatch(match));
+
+          // Record that the hook transport reached this point for this workspace
+          // (issue #425). This is the ONLY durable evidence that the hook path is
+          // wired up at all: `hook deliver` spawns fresh per prompt and leaves no
+          // other trace, so without it `doctor` cannot distinguish "hooks are
+          // installed and simply had nothing to deliver" from "the plugin's hooks
+          // were never installed" — both are silence. Written here, after session
+          // resolution, so the record only exists once the transport has actually
+          // proven it can resolve a workspace, socket, and session. Never throws.
+          writeTransportHeartbeat({
+            transport: 'hook',
+            ...(options.host === 'codex' ? { adapter: 'codex' } : {}),
+            workspacePath,
+            socketPath,
+            hostSessionId,
+            sessionId: match.id,
+          });
+
+          // Pending-by-urgency counts + per-band hold reasons (issue #334). Pure
+          // read (never claims/mutates); computed ONLY when --debug is set, so
+          // the non-debug path makes no extra daemon round trip.
+          if (debugEnabled) {
+            try {
+              const diagnosis = await diagnoseHookDeliveryClient(
+                match.id,
+                lifecycle,
+                socketPath,
+              );
+              debug(describeUnreadCounts(diagnosis));
+              for (const holdLine of describeHolds(diagnosis)) debug(holdLine);
+            } catch (diagnosisError) {
+              debug(describeDiagnosisFailure(diagnosisError));
+            }
+          }
+
+          // Claim any pending deliveries for this session at this lifecycle
+          // point.
+          //
+          // For a `turn-interruptible` high-urgency delivery the visible surface
+          // is length-bounded (the 4000-char additionalContext, 006 §5.1), so we
+          // must claim ONLY the events that actually fit — otherwise events
+          // truncated out of the render would be marked claimed and never
+          // re-delivered (issue #299). This is a RESERVE → validate-fit →
+          // RENDER → WRITE → COMMIT sequence, not a direct sized claim (issue
+          // #442, PR #442 rounds 8-9). `previewSettledHighDeliveryClient`
+          // (sizing) and the eventual reservation are two separate IPC
+          // round-trips, so the events actually returned can differ from the
+          // ones the preview measured (a concurrent caller substitutes
+          // different, larger pending events into the same requested count).
+          // Claiming directly on an unvalidated count would let a substituted,
+          // oversized set pass the count check but then fail
+          // `renderHookDelivery`'s own repack — and a synchronously-claimed
+          // row's truncated-away tail can never redeliver.
+          // `reserveSizedHookDelivery` re-validates the fit (and the
+          // `moreDeferred` candidate-growth race) of the ACTUAL reserved claim
+          // (never the stale preview) before anything here commits, releasing
+          // and retrying on a mismatch (mirroring the channel transport's
+          // `reserveSizedChannelDelivery`/`resolveChannelClaimFit`).
+          //
+          // Monitor claim timing starts after a successful write. Direct-post
+          // offers are recorded before writing so a lost commit cannot cause
+          // another presentation of the same offer.
+          const flow = await reserveRenderAndCommitHookDelivery(
+            match.id,
+            lifecycle,
+            socketPath,
+            hookEventName ?? '',
+          );
+
+          if (!flow) {
+            debug(describeClaim(null));
+            debug(describeOutput(null, options.format));
+            return;
+          }
+
+          try {
+            const { output, moreDeferred, previewCount, reservedClaim } = flow;
+            if (moreDeferred && previewCount !== undefined) {
+              debug(
+                describeCapDeferral(previewCount, reservedClaim.events.length),
+              );
+            }
+            debug(describeOutput(output, options.format));
+
+            // Write (if there is anything to write) THEN commit — never the
+            // reverse (issue #442, PR #442 round-9 review). The write itself is
+            // awaited through its ACTUAL completion callback, not `stdout.write`'s
+            // synchronous return value — a `true` return is only a backpressure
+            // signal, and an `EPIPE` can still arrive asynchronously afterward
+            // (issue #442, PR #442 round-10 review; see `writeStreamChunk`). A
+            // write failure — synchronous OR the awaited async rejection — releases
+            // the reservation instead of committing (nothing durably claimed; rows
+            // stay pending) — see `writeAndCommitHookDelivery`.
+            const claim = await writeAndCommitHookDelivery(flow, (toWrite) =>
+              writeStreamChunk(
+                process.stdout,
+                options.format === 'text' && options.host === 'claude'
+                  ? toWrite.hookSpecificOutput.additionalContext
+                  : serializeHookOutput(toWrite, options.host),
+              ),
+            );
+            if (!claim) {
+              // `commit()` resolved null: the reservation's lease expired before
+              // commit could land (or the daemon restarted and dropped its
+              // in-memory lease) — this is the definitely-uncommitted outcome,
+              // not an uncertain one (a rejected/lost commit RPC instead
+              // propagates as a thrown error to the outer catch below, since
+              // whether that row is claimed is genuinely unknown, not resolvable
+              // here). The output — if any — was already written, so this is a
+              // possible duplicate for monitors: their rows return to pending
+              // and can re-deliver. Prepared direct-post offers stay consumed.
+              debug(describeCommitLapsed());
+            }
+            debug(describeClaim(claim ?? reservedClaim));
+
+            // Refresh the heartbeat, recording a delivery timestamp ONLY when
+            // `output` was non-null (issue #425 review). `lastDelivery` is what
+            // separates "the transport runs" from "the transport delivers": a
+            // hook that fires every prompt but has never surfaced anything is the
+            // signature of a workspace whose events are going elsewhere. If we
+            // reach this line, `writeAndCommitHookDelivery` did not throw, so a
+            // non-null `output` DID reach the host (a write failure always
+            // releases and re-throws, skipping straight to the outer catch below)
+            // — but `flow.output` can itself be `null` ("genuinely nothing to
+            // surface", see `HookDeliveryFlowResult`), in which case nothing was
+            // written and this call must NOT claim a delivery happened.
+            // `writeTransportHeartbeat` preserves whatever `lastDeliveryAt` the
+            // prior write already recorded when this call omits it, so an empty
+            // prompt no longer resets `last-delivery` back to `never`.
+            writeTransportHeartbeat({
+              transport: 'hook',
+              ...(options.host === 'codex' ? { adapter: 'codex' } : {}),
+              workspacePath,
+              socketPath,
+              hostSessionId,
+              sessionId: match.id,
+              ...(output !== null ? { lastDeliveryAt: new Date() } : {}),
+            });
+          } catch (error) {
+            // Any failure after reservation but before commit handoff still
+            // owes a release; sent commits retain their uncertain outcome.
+            if (options.host === 'codex') await flow.release();
+            throw error;
+          }
+        } catch (error) {
+          // Any internal error is swallowed: a hook that throws would interrupt
+          // the user's session (BP2 / always-exit-0 contract). Debug mode still
+          // names it on stderr — stdout stays untouched either way.
+          debug(describeInternalError(error));
         }
-
-        // Claim any pending deliveries for this session at this lifecycle
-        // point.
-        //
-        // For a `turn-interruptible` high-urgency delivery the visible surface
-        // is length-bounded (the 4000-char additionalContext, 006 §5.1), so we
-        // must claim ONLY the events that actually fit — otherwise events
-        // truncated out of the render would be marked claimed and never
-        // re-delivered (issue #299). This is a RESERVE → validate-fit →
-        // RENDER → WRITE → COMMIT sequence, not a direct sized claim (issue
-        // #442, PR #442 rounds 8-9). `previewSettledHighDeliveryClient`
-        // (sizing) and the eventual reservation are two separate IPC
-        // round-trips, so the events actually returned can differ from the
-        // ones the preview measured (a concurrent caller substitutes
-        // different, larger pending events into the same requested count).
-        // Claiming directly on an unvalidated count would let a substituted,
-        // oversized set pass the count check but then fail
-        // `renderHookDelivery`'s own repack — and a synchronously-claimed
-        // row's truncated-away tail can never redeliver.
-        // `reserveSizedHookDelivery` re-validates the fit (and the
-        // `moreDeferred` candidate-growth race) of the ACTUAL reserved claim
-        // (never the stale preview) before anything here commits, releasing
-        // and retrying on a mismatch (mirroring the channel transport's
-        // `reserveSizedChannelDelivery`/`resolveChannelClaimFit`).
-        //
-        // Monitor claim timing starts after a successful write. Direct-post
-        // offers are recorded before writing so a lost commit cannot cause
-        // another presentation of the same offer.
-        const flow = await reserveRenderAndCommitHookDelivery(
-          match.id,
-          lifecycle,
-          socketPath,
-          hookEventName ?? '',
-        );
-
-        if (!flow) {
-          debug(describeClaim(null));
-          debug(describeOutput(null, options.format));
-          return;
-        }
-
-        const { output, moreDeferred, previewCount, reservedClaim } = flow;
-        if (moreDeferred && previewCount !== undefined) {
-          debug(describeCapDeferral(previewCount, reservedClaim.events.length));
-        }
-        debug(describeOutput(output, options.format));
-
-        // Write (if there is anything to write) THEN commit — never the
-        // reverse (issue #442, PR #442 round-9 review). The write itself is
-        // awaited through its ACTUAL completion callback, not `stdout.write`'s
-        // synchronous return value — a `true` return is only a backpressure
-        // signal, and an `EPIPE` can still arrive asynchronously afterward
-        // (issue #442, PR #442 round-10 review; see `writeStreamChunk`). A
-        // write failure — synchronous OR the awaited async rejection — releases
-        // the reservation instead of committing (nothing durably claimed; rows
-        // stay pending) — see `writeAndCommitHookDelivery`.
-        const claim = await writeAndCommitHookDelivery(flow, (toWrite) =>
-          writeStreamChunk(
-            process.stdout,
-            options.format === 'text'
-              ? toWrite.hookSpecificOutput.additionalContext
-              : JSON.stringify(toWrite),
-          ),
-        );
-        if (!claim) {
-          // `commit()` resolved null: the reservation's lease expired before
-          // commit could land (or the daemon restarted and dropped its
-          // in-memory lease) — this is the definitely-uncommitted outcome,
-          // not an uncertain one (a rejected/lost commit RPC instead
-          // propagates as a thrown error to the outer catch below, since
-          // whether that row is claimed is genuinely unknown, not resolvable
-          // here). The output — if any — was already written, so this is a
-          // possible duplicate for monitors: their rows return to pending
-          // and can re-deliver. Prepared direct-post offers stay consumed.
-          debug(describeCommitLapsed());
-        }
-        debug(describeClaim(claim ?? reservedClaim));
-
-        // Refresh the heartbeat, recording a delivery timestamp ONLY when
-        // `output` was non-null (issue #425 review). `lastDelivery` is what
-        // separates "the transport runs" from "the transport delivers": a
-        // hook that fires every prompt but has never surfaced anything is the
-        // signature of a workspace whose events are going elsewhere. If we
-        // reach this line, `writeAndCommitHookDelivery` did not throw, so a
-        // non-null `output` DID reach the host (a write failure always
-        // releases and re-throws, skipping straight to the outer catch below)
-        // — but `flow.output` can itself be `null` ("genuinely nothing to
-        // surface", see `HookDeliveryFlowResult`), in which case nothing was
-        // written and this call must NOT claim a delivery happened.
-        // `writeTransportHeartbeat` preserves whatever `lastDeliveryAt` the
-        // prior write already recorded when this call omits it, so an empty
-        // prompt no longer resets `last-delivery` back to `never`.
-        writeTransportHeartbeat({
-          transport: 'hook',
-          workspacePath,
-          socketPath,
-          hostSessionId,
-          sessionId: match.id,
-          ...(output !== null ? { lastDeliveryAt: new Date() } : {}),
-        });
-      } catch (error) {
-        // Any internal error is swallowed: a hook that throws would interrupt
-        // the user's session (BP2 / always-exit-0 contract). Debug mode still
-        // names it on stderr — stdout stays untouched either way.
-        debug(describeInternalError(error));
-      }
+      };
+      if (options.host === 'codex') await runCodexHook(execute);
+      else await execute();
     },
   );

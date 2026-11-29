@@ -1223,6 +1223,7 @@ export const doctorCommand = new Command('doctor')
           leadHostSessionIds: activeLeadSessions.map(
             (session) => session.hostSessionId,
           ),
+          leadSessions: activeLeadSessions,
           // A PURE read (issue #425 review): `doctor` never reaps. Reaping
           // here let the diagnostic erase its own evidence — a second run
           // found no record and exited 0 with nothing actually recovered —

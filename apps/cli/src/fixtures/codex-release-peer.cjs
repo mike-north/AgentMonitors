@@ -1,0 +1,80 @@
+/** Model delayed daemon connections and an stdout consumer that never completes. */
+const net = require('node:net');
+const { EventEmitter } = require('node:events');
+const { appendFileSync } = require('node:fs');
+
+// Instantiate standard streams before replacing the socket constructor.
+process.stdin;
+process.stderr;
+process.stdout;
+if (!process.env.CODEX_TEST_COMMIT_MODE) process.stdout.write = () => true;
+let connections = 0;
+net.Socket = class extends EventEmitter {
+  setTimeout() {
+    return this;
+  }
+  setEncoding() {
+    return this;
+  }
+  connect() {
+    connections += 1;
+    if (connections === 4 && process.env.CODEX_TEST_COMMIT_MODE === 'unsent')
+      return this;
+    if (
+      connections === 4 &&
+      process.env.CODEX_TEST_COMMIT_MODE === 'connect-error'
+    ) {
+      queueMicrotask(() => this.emit('error', new Error('connection refused')));
+      return this;
+    }
+    setTimeout(() => this.emit('connect'), 45);
+    return this;
+  }
+  write(data) {
+    const request = JSON.parse(data);
+    appendFileSync(process.env.CODEX_TEST_REQUESTS, `${request.method}\n`);
+    if (
+      request.method === 'hook.commit' &&
+      process.env.CODEX_TEST_COMMIT_MODE === 'reply-lost'
+    )
+      return true;
+    if (
+      request.method === 'hook.release' &&
+      process.env.CODEX_TEST_STALL_RELEASE === '1'
+    )
+      return true;
+    const result = {
+      ping: true,
+      'session.list': [
+        { id: 'runtime-session', hostSessionId: 'host', adapter: 'codex' },
+      ],
+      'hook.reserve': {
+        reservationId: 'reservation',
+        claim: {
+          sessionId: 'runtime-session',
+          mode: 'recap',
+          urgency: 'normal',
+          lifecycle: 'post-compact',
+          message: 'work',
+          unreadCounts: { low: 0, normal: 1, high: 0, total: 1 },
+          events: [],
+        },
+      },
+      'hook.release': true,
+    }[request.method];
+    const respond = () => {
+      if (request.method === 'hook.release')
+        appendFileSync(process.env.CODEX_TEST_REQUESTS, 'release.reply\n');
+      this.emit('data', `${JSON.stringify({ id: request.id, result })}\n`);
+    };
+    if (request.method === 'hook.release') setTimeout(respond, 40);
+    else queueMicrotask(respond);
+    return true;
+  }
+  destroy() {
+    return this;
+  }
+  end() {
+    return this;
+  }
+};
