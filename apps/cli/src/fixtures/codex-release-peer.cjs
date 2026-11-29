@@ -18,10 +18,10 @@ net.Socket = class extends EventEmitter {
   }
   connect() {
     connections += 1;
-    if (connections === 4 && process.env.CODEX_TEST_COMMIT_MODE === 'unsent')
+    if (connections === 5 && process.env.CODEX_TEST_COMMIT_MODE === 'unsent')
       return this;
     if (
-      connections === 4 &&
+      connections === 5 &&
       process.env.CODEX_TEST_COMMIT_MODE === 'connect-error'
     ) {
       queueMicrotask(() => this.emit('error', new Error('connection refused')));
@@ -48,6 +48,12 @@ net.Socket = class extends EventEmitter {
       'session.list': [
         { id: 'runtime-session', hostSessionId: 'host', adapter: 'codex' },
       ],
+      'hook.diagnose': {
+        sessionId: 'runtime-session',
+        lifecycle: 'post-compact',
+        unreadCounts: { low: 0, normal: 1, high: 0, total: 1 },
+        holds: [],
+      },
       'hook.reserve': {
         reservationId: 'reservation',
         claim: {

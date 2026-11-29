@@ -1,16 +1,25 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, rmSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { writePrivateFileAtomic } from '@agentmonitors/core';
+import { ensurePrivateDir, writePrivateFileAtomic } from '@agentmonitors/core';
 import { getCliVersion } from './cli-version.js';
 import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
 
 /**
- * Durable liveness records for the two delivery transports (006 §3/§4/§5).
+ * Durable liveness records for hooks, Claude channels, and Codex push (006 §12).
  *
  * A transport that is *up* is not the same as a transport that is *delivering
- * to this workspace*. The two transports fail in opposite ways:
+ * to this workspace*. The transports have distinct lifetimes:
  *
  * - `hook deliver` spawns a fresh CLI per prompt, so it re-resolves its
  *   workspace, socket, and binary every time — it self-heals, but it leaves no
@@ -20,8 +29,11 @@ import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
  *   session start. It keeps looking healthy after the daemon or workspace it
  *   resolved is gone, or after it resolved a *different* workspace than the one
  *   whose monitors the agent is waiting on.
+ * - Codex push is hosted by the workspace daemon and refreshes a per-lead
+ *   record after verifying the thread. The record alone does not prove reach;
+ *   current route classification also needs the daemon's live state.
  *
- * Both therefore write the same record: a heartbeat naming the process, the
+ * Each writes the same record: a heartbeat naming the process, the
  * exact binary/version serving it, the environment it resolved, the socket and
  * workspace it is bound to, and when it last actually delivered something.
  * `doctor` reads them back and compares each against its *own* resolution of
@@ -66,8 +78,8 @@ import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
 /** Record schema version — bumped only on an incompatible field change. */
 export const TRANSPORT_HEARTBEAT_SCHEMA_VERSION = 1;
 
-/** The two delivery transports that report liveness (006 §3, §4). */
-export type TransportName = 'hook' | 'channel';
+/** Registry namespaces distinguish Codex push from both host hook and Claude channel. */
+export type TransportName = 'hook' | 'channel' | 'codex';
 
 /**
  * One transport's self-reported liveness. Every field answers a question that
@@ -126,6 +138,9 @@ export interface TransportHeartbeat {
  */
 export const CHANNEL_HEARTBEAT_TTL_MS = 30_000;
 
+/** A Codex turn observation cannot outlive its push heartbeat lease. */
+export const CODEX_PUSH_VERIFICATION_TTL_MS = CHANNEL_HEARTBEAT_TTL_MS;
+
 /**
  * Default lease for a `hook deliver` heartbeat. The hook transport fires only
  * when the user submits a prompt, so its record is expected to sit untouched
@@ -180,7 +195,7 @@ function heartbeatPath(
 /**
  * The registry key for a transport's record.
  *
- * Both transports are keyed by host session id when one is known: `channel
+ * All transports are keyed by host session id when one is known: `channel
  * serve` is one long-lived process per host session, and `hook deliver` — a
  * fresh short-lived process per prompt — is keyed per SESSION rather than
  * per process, so a session's own record survives across prompts and is
@@ -189,13 +204,14 @@ function heartbeatPath(
  * session's transport bound to *my* workspace?" and "has *every* active lead
  * left its own evidence?" — see {@link heartbeatKey}'s body for why hook was
  * changed from per-workspace to per-session keying. Codex hooks use a separate
- * filename namespace so equal host IDs cannot overwrite Claude records.
+ * filename namespace so equal host IDs cannot overwrite Claude records. Codex
+ * push has its own namespace and per-lead key, independent of hook records.
  */
 export function heartbeatKey(
   transport: TransportName,
   input: { workspacePath: string; hostSessionId?: string },
 ): string {
-  // BOTH transports key per host session when one is known (issue #425 review,
+  // Transports key per host session when one is known (issue #425 review,
   // round 6 follow-up). Keying `hook` per WORKSPACE meant each prompt
   // overwrote the last, so only ONE active lead could ever have a record —
   // which made the workspace-wide coverage check unable to tell a genuine gap
@@ -249,19 +265,70 @@ export interface WriteHeartbeatInput {
  */
 function readExistingLastDeliveryAt(target: string): string | undefined {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(target, 'utf-8'));
+    const parsed: unknown = JSON.parse(readRegularRecord(target));
     return isTransportHeartbeat(parsed) ? parsed.lastDeliveryAt : undefined;
   } catch {
     return undefined;
   }
 }
 
+/** Open without following links or waiting on special files, then trust only regular files. */
+function readRegularRecord(filePath: string): string {
+  const fd = openSync(
+    filePath,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    if (!fstatSync(fd).isFile())
+      throw new Error('Heartbeat is not a regular file');
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Readers do not change permissions; an untrusted registry cannot supply evidence. */
+function requirePrivateRegistry(): void {
+  const info = lstatSync(transportRegistryDir());
+  if (
+    !info.isDirectory() ||
+    (process.platform !== 'win32' &&
+      ((info.mode & 0o077) !== 0 ||
+        (process.getuid && info.uid !== process.getuid())))
+  )
+    throw new Error('Transport registry is not private');
+}
+
+/** @internal Tighten an owned registry before a daemon reads its leases. */
+export function initializeTransportRegistry(): boolean {
+  const registry = transportRegistryDir();
+  try {
+    try {
+      const info = lstatSync(registry);
+      if (
+        !info.isDirectory() ||
+        (process.platform !== 'win32' &&
+          process.getuid &&
+          info.uid !== process.getuid())
+      )
+        return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+    ensurePrivateDir(registry);
+    requirePrivateRegistry();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Write (or refresh) a transport heartbeat.
  *
- * **Never throws.** Both writers are on delivery-critical paths — `hook
+ * **Never throws.** All writers are on delivery-critical paths — `hook
  * deliver` runs inside a host hook whose failure degrades the user's session,
- * and `channel serve` is mid-poll — so a health-observability record must not
+ * and the channel and daemon-side Codex transports poll — so a health record must not
  * be able to break the thing it observes. A failed write degrades to "no
  * heartbeat", which the health surface already reports honestly as an absence.
  *
@@ -283,6 +350,12 @@ function readExistingLastDeliveryAt(target: string): string | undefined {
 export function writeTransportHeartbeat(
   input: WriteHeartbeatInput,
 ): TransportHeartbeat | undefined {
+  try {
+    ensurePrivateDir(transportRegistryDir());
+    requirePrivateRegistry();
+  } catch {
+    return undefined;
+  }
   const now = input.now ?? new Date();
   const workspacePath = path.resolve(input.workspacePath);
   const target = heartbeatPath(
@@ -313,9 +386,11 @@ export function writeTransportHeartbeat(
     updatedAt: now.toISOString(),
     ttlMs:
       input.ttlMs ??
-      (input.transport === 'channel'
-        ? CHANNEL_HEARTBEAT_TTL_MS
-        : HOOK_HEARTBEAT_TTL_MS),
+      (input.transport === 'codex'
+        ? CODEX_PUSH_VERIFICATION_TTL_MS
+        : input.transport === 'channel'
+          ? CHANNEL_HEARTBEAT_TTL_MS
+          : HOOK_HEARTBEAT_TTL_MS),
     ...(lastDeliveryAt ? { lastDeliveryAt } : {}),
   };
 
@@ -418,7 +493,11 @@ export function isTransportHeartbeat(
   if (!Number.isInteger(pid)) return false;
   const schemaVersion = record['schemaVersion'];
   if (!Number.isInteger(schemaVersion)) return false;
-  if (record['transport'] !== 'hook' && record['transport'] !== 'channel') {
+  if (
+    record['transport'] !== 'hook' &&
+    record['transport'] !== 'channel' &&
+    record['transport'] !== 'codex'
+  ) {
     return false;
   }
   const optionalStrings = [
@@ -439,10 +518,8 @@ export interface ReadTransportHeartbeatsResult {
    * `EMFILE`/`EACCES`) — as opposed to the directory reading fine but
    * containing zero, malformed, or future-schema files, none of which are a
    * read failure. A caller that must not mistake "I couldn't prove there's no
-   * live transport" for "there is no live transport" (the daemon's reap check)
-   * needs this distinction; a caller that is content treating either case as
-   * "no transports" (`doctor`, `transport-health`) can ignore it and keep
-   * using {@link readTransportHeartbeats}.
+   * live transport" for "there is no live transport" (the daemon's reap check
+   * and doctor) must preserve this distinction.
    */
   readFailed: boolean;
 }
@@ -475,6 +552,7 @@ export interface ReadTransportHeartbeatsResult {
 export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
   let names: string[];
   try {
+    requirePrivateRegistry();
     names = readdirSync(transportRegistryDir());
   } catch (error) {
     // A missing directory (ENOENT) is the ordinary state before any transport
@@ -490,7 +568,7 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
     if (!name.endsWith('.json')) continue;
     try {
       const parsed: unknown = JSON.parse(
-        readFileSync(path.join(transportRegistryDir(), name), 'utf-8'),
+        readRegularRecord(path.join(transportRegistryDir(), name)),
       );
       if (
         isTransportHeartbeat(parsed) &&
@@ -509,11 +587,8 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
 /**
  * Read every heartbeat in the machine-wide registry.
  *
- * A thin, contract-unchanged wrapper over
- * {@link readTransportHeartbeatsResult} for callers that are fine treating a
- * registry-level read failure the same as "no transports" (`doctor`,
- * `transport-health`). The reaper needs the finer-grained result and calls
- * {@link readTransportHeartbeatsResult} directly instead.
+ * A wrapper for callers that intentionally treat a registry-level read failure
+ * as no records. Doctor and the reaper need the finer-grained result.
  */
 export function readTransportHeartbeats(): TransportHeartbeat[] {
   return readTransportHeartbeatsResult().records;
@@ -542,6 +617,7 @@ export function readTransportHeartbeats(): TransportHeartbeat[] {
 export function reapExpiredHeartbeats(now: Date): void {
   let names: string[];
   try {
+    requirePrivateRegistry();
     names = readdirSync(transportRegistryDir());
   } catch {
     return;
@@ -550,7 +626,7 @@ export function reapExpiredHeartbeats(now: Date): void {
     if (!name.endsWith('.json')) continue;
     const filePath = path.join(transportRegistryDir(), name);
     try {
-      const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf-8'));
+      const parsed: unknown = JSON.parse(readRegularRecord(filePath));
       if (
         isTransportHeartbeat(parsed) &&
         parsed.schemaVersion === TRANSPORT_HEARTBEAT_SCHEMA_VERSION &&
@@ -571,6 +647,11 @@ export function reapExpiredHeartbeats(now: Date): void {
  * skew, it is a corrupt or forged record.
  */
 export const HEARTBEAT_FUTURE_TOLERANCE_MS = 5_000;
+
+/** Compare socket spellings using the same lexical identity as heartbeat binding. */
+export function socketPathsMatch(left: string, right: string): boolean {
+  return path.resolve(left) === path.resolve(right);
+}
 
 /**
  * Whether `heartbeat` is bound to the given workspace AND daemon socket.
@@ -593,7 +674,7 @@ export function heartbeatMatchesBinding(
   return (
     path.resolve(heartbeat.workspacePath) ===
       path.resolve(binding.workspacePath) &&
-    path.resolve(heartbeat.socketPath) === path.resolve(binding.socketPath)
+    socketPathsMatch(heartbeat.socketPath, binding.socketPath)
   );
 }
 

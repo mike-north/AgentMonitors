@@ -1712,9 +1712,9 @@ The observed remote TUI loaded project hooks only after folder trust (artifact
 `identity.defaultSocketRun.hooks`). Project hooks require folder trust in the target setup.
 `init --host codex` MUST print the exact setup step: accept the folder-trust prompt in the Codex
 TUI for the workspace so its project hooks can load. `doctor` MUST detect missing trust for
-installed workspace hooks. For each Codex session, `doctor` MUST report attachment separately from
-delivery availability: shared daemon, embedded, or unknown attachment, and push available only
-when the binding is verified, otherwise hooks only. For a shared-daemon session with a failed
+installed workspace hooks. For each Codex session, `doctor` reports the current route separately from
+the target attachment mode: push is active-turn-only, verified idle threads need a fresh hook route,
+and without a usable hook the route is nothing delivering. For a shared-daemon session with a failed
 binding it MUST report the detectable verification failure, including ID, workspace or reconnect
 failure. For each reported session, `doctor` MUST also state that idle delivery goes through hooks
 and `wake-on-delivery` has no effect on Codex 0.172.0. It MUST retain a known attachment mode when
@@ -1797,8 +1797,8 @@ request, sent request of unknown acceptance (including acceptance after restart)
 uncommitted request as distinct cases; and a hook/push race during a live reservation through successful
 commit. Tests MUST check the wake request is absent when the precondition or permission is missing.
 An integration test MUST also show a shared-daemon session listed in `thread/loaded/list` receiving
-push while an embedded session in the same workspace receives hook fallback and doctor reports it
-as hooks only. Binding validation MUST cover mismatched IDs or workspaces and failed revalidation.
+push while an embedded session in the same workspace receives hook fallback when a fresh hook has
+reported, or nothing delivering otherwise. Binding validation MUST cover mismatched IDs or workspaces and failed revalidation.
 
 ## 12. Transport Health & Heartbeats (_current_ — issue #425)
 
@@ -1813,7 +1813,7 @@ configured, and the agent was still never told its PR's CI had broken.
 
 ### 12.1 Why each transport needs a heartbeat
 
-The two transports fail in opposite ways, and neither is observable without a record:
+The transports have different lifetimes and need records to expose their bindings:
 
 - **`hook deliver`** spawns a fresh CLI per prompt, re-resolving its workspace, socket, and binary
   every time. It self-heals, but leaves no trace — so "are the hooks installed at all?" is
@@ -1821,6 +1821,9 @@ The two transports fail in opposite ways, and neither is observable without a re
 - **`channel serve`** is a long-lived MCP subprocess that **freezes** its environment (`HOME`,
   `CLAUDE_PROJECT_DIR`, resolved socket, CLI binary) at session start. It keeps looking connected
   long after any of those stops matching reality.
+- **Codex push** runs in the workspace daemon and records each verified lead binding separately.
+  Its short lease records transport activity, while the daemon's live verification determines
+  whether push is currently available to that lead.
 
 Each therefore writes a **transport heartbeat** naming the process, the exact binary and version
 serving it, the environment it resolved, the workspace and socket it bound to, and when it last
@@ -1971,6 +1974,33 @@ hook remediation. Channel coverage applies to Claude leads, not Codex leads.
    round 4 found.
 6. "One active lead is covered" is not "every active lead is covered", and "the representative record
    is fine" is not "every matching record is fine" (issue #425 review, round 5) — see §12.5.
+7. A stale hook record matched to a Codex lead recommends refreshing the Codex hook, including
+   `agentmonitors hook deliver --host codex`, rather than Claude-specific setup.
+8. The Codex app-server transport writes per-session `codex` records with the shared atomic,
+   symlink-safe registry writer and short lease. It refreshes after verifying a live binding and
+   records `lastDeliveryAt` after a surface; later refreshes preserve that timestamp. A record
+   alone does not prove a current binding: doctor uses the daemon's live verification.
+9. Doctor classifies each active Codex lead as app-server push, hook fallback, or nothing delivering.
+   Push is active-turn-only, so an idle thread also needs a hook route. Hook fallback requires a fresh, correctly bound heartbeat for that lead; an unavailable push with
+   a working hook is degraded and names the reason. The verdict requires a usable route for every
+   active lead across hosts. Idle delivery remains subject to the limitation in §11.8.
+   An uninspectable registry makes hook evidence `unverified`, not absent; doctor reports the registry
+   path, its mode when known, and how a writer or `chmod 700` can restore private access. The verdict
+   fails until inspection succeeds. Codex push state is refreshed after the delivery diagnoses.
+   A push observation is valid only while its age is less than `CODEX_PUSH_VERIFICATION_TTL_MS`,
+   the same 30-second bound as the Codex push heartbeat lease; older or missing observations cannot
+   establish push reach and require a fresh hook route. At startup the daemon tightens an owned legacy
+   registry before reading leases; an inaccessible or unsafe registry remains a failed inspection.
+   A diagnosis connection failure does not prevent the final report attempt. If it succeeds, only
+   failures for leads still active in that report remain; if the final report fails, the recipient
+   snapshot is unverified even when the earlier live report had no leads.
+   A fresh hook heartbeat does not establish hook reach when workspace monitoring is disabled:
+   hook invocations stop before contacting the daemon. Independently verified push or channel
+   routes are judged separately.
+   A prior hook heartbeat also cannot prove current reach if the standard hook's current workspace
+   socket is missing or resolves differently from doctor's daemon socket. Doctor resolves these
+   separately and reports the mismatch; a separately supplied hook `--socket` override is not
+   established by workspace state.
 
 ### 12.5 Every active lead, not just one — and never a corrupt record (issue #425 review, round 5)
 

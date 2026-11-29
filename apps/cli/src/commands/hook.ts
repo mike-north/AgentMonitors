@@ -30,7 +30,8 @@ import {
   releaseDeliveryClient,
   reserveDeliveryClient,
 } from '../runtime-client.js';
-import { daemonAvailable, resolveSocketPath } from '../daemon-ipc.js';
+import { daemonAvailable } from '../daemon-ipc.js';
+import { resolveHookSocket } from '../hook-socket.js';
 import { readLocalState } from '../local-state.js';
 import {
   MAX_ADDITIONAL_CONTEXT,
@@ -596,6 +597,8 @@ export interface HookDeliveryFlowResult {
    * flow, and duplicate delivery — not loss — is the safe direction here).
    */
   commit: () => Promise<DeliveryClaim | null>;
+  /** Whether the commit crossed the socket handoff, even if its reply is lost. */
+  commitSent?: () => boolean;
   /** Acquire permission to write the rendered direct-post offers. */
   preparePosts?: () => Promise<boolean>;
   /**
@@ -681,6 +684,7 @@ export async function reserveRenderAndCommitHookDelivery(
       moreDeferred: sized.moreDeferred,
       previewCount: sized.previewCount,
       reservedClaim: sized.reservation.claim,
+      commitSent: () => commitSent,
       ...(postIds.length > 0
         ? {
             preparePosts: () =>
@@ -1085,8 +1089,8 @@ Diagnosis:
           // back to AGENTMONITORS_SOCKET / the global default — that could connect
           // this workspace's hook to a different workspace's daemon, breaking
           // per-workspace isolation.
-          const explicitSocket = options.socket ?? state.socket;
-          if (!explicitSocket) {
+          const socketPath = resolveHookSocket(state, options.socket);
+          if (!socketPath) {
             // Enabled workspace, but nothing points at a socket. Like the
             // branches above (#329, #420 P1), the empty stdout here is
             // indistinguishable from "nothing pending" and never self-resolves
@@ -1110,13 +1114,6 @@ Diagnosis:
             debug(describeNoSocket());
             return;
           }
-          // Only a literal --socket flag is "explicit" for the substitution
-          // warning (issue #337) — a socket read from .local.md is a derived
-          // value the daemon itself chose at boot, not a user-typed request.
-          const socketPath = resolveSocketPath(explicitSocket, {
-            explicit: options.socket !== undefined,
-          });
-
           if (!(await deadlineWait(daemonAvailable(socketPath)))) {
             debug(describeDaemonUnreachable(socketPath));
             return;
@@ -1280,7 +1277,14 @@ Diagnosis:
           } catch (error) {
             // Any failure after reservation but before commit handoff still
             // owes a release; sent commits retain their uncertain outcome.
-            if (options.host === 'codex') await flow.release();
+            if (options.host === 'codex') {
+              debug(
+                flow.commitSent?.()
+                  ? 'commit was sent; no successful reply was confirmed, so the daemon may have claimed the work.'
+                  : 'commit was not sent; the reservation remains eligible for release.',
+              );
+              await flow.release();
+            }
             throw error;
           }
         } catch (error) {

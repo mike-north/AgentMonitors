@@ -2241,11 +2241,11 @@ agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--fo
 
 ### Transport and data source
 
-For active Codex leads, text output reports each session's control attachment and push availability.
+For active Codex leads, text output reports each session's current delivery route and its reason.
 It also states that idle delivery goes through hooks and `wake-on-delivery` has no effect on
-Codex 0.172.0. JSON output includes `codexDelivery` entries with `hostSessionId`, `attachment`,
-`delivery`, an optional verification failure `reason`, `idleDelivery` (`hooks`), and
-`wakeOnDelivery` (`no effect on Codex 0.172.0`). A missing live verification yields `hooks only`.
+Codex 0.172.0. JSON output includes `codexDelivery` entries with `hostSessionId`, `route`, `degraded`, `pushScope` (`active-turn-only`),
+optional `reason` and `remediation`, `idleDelivery` (`hooks`), and
+`wakeOnDelivery` (`no effect on Codex 0.172.0`). A missing live verification does not prove a hook route.
 See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
 
 `doctor` prefers the **live daemon's own connection** when one is reachable: it calls `doctor.report`
@@ -2276,9 +2276,8 @@ the global defaults. As of issue #335, this is enforced symmetrically: `daemon r
 including a directly-invoked one with no flags beyond `[monitorsDir]`, exactly as the Getting Started
 guide instructs — apply the identical resolution when binding, so `doctor`'s guess is never a _guess_
 against a workspace-enabled project; it is guaranteed to be the daemon's actual db/socket. The
-`daemon-reachable` check's pass/fail is now derived from whether the `doctor.report` call itself
-reached the daemon (not a separate ping), so the check and the report source can never disagree about
-whether the daemon was actually live.
+`daemon-reachable` check uses `doctor.report` rather than a separate ping, but a later diagnosis connection failure
+or a failed refresh connection revokes the earlier reachability result.
 
 ### Checks
 
@@ -2290,13 +2289,18 @@ whether the daemon was actually live.
 | `project-enabled`    | `.claude/agentmonitors.local.md` has `enabled: true`                                                  | Run `agentmonitors init --enable-only`, or create `.claude/agentmonitors.local.md` with `enabled: true` yourself — the **same** enable step the `SessionStart` monitors-found-but-disabled advisory names (006 §5.6, §2), so all three surfaces agree                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `monitors-directory` | the monitors directory exists                                                                         | Create the directory and scaffold a monitor with `agentmonitors init`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `monitors-valid`     | every discovered monitor validates (no scope/parse/dup errors)                                        | Run `agentmonitors validate <dir>` and fix the reported errors (`skip` when there are no monitors)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `daemon-reachable`   | the `doctor.report` call reached a live daemon                                                        | Start it with `agentmonitors daemon run`, or let a Claude Code session start it automatically — `idle` when it doesn't and no lead session is registered (nothing is actually broken); **`fail`** when it doesn't but a lead session IS registered (issue #382 — an agent session is open with no daemon serving it, almost certainly a mid-session crash), see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `daemon-reachable`   | the daemon answered the report and subsequent required requests                                       | Start it with `agentmonitors daemon run`, or let a Claude Code session start it automatically — `idle` when it doesn't and no lead session is registered (nothing is actually broken); **`fail`** when it doesn't but a lead session IS registered (issue #382 — an agent session is open with no daemon serving it, almost certainly a mid-session crash), see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `lead-session`       | a lead session is registered for this workspace                                                       | Open a Claude Code session (the `SessionStart` hook runs `agentmonitors session start`, which lazy-boots the daemon and registers a lead session automatically); to do it by hand with no plugin, pipe a hook payload to that same command — `echo '{"session_id":"manual-cli-session","cwd":"<path>"}' \| agentmonitors session start`. It recommends `session start`, **not** `session open`, because `session open`'s `--host-session-id` is a required option with no meaningful value for a manual CLI user — a copy-pasted `session open` fails with `error: required option '--host-session-id' not specified` (issue #387). The failure `detail` and remediation both **name the exact workspace path searched** (issue #335), so a future db/socket-derivation mismatch is self-diagnosing: compare it directly against `agentmonitors session list`'s workspace column; `idle` (not `fail`) when no lead session is registered, see below |
 | `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12): re-resolve the workspace / respawn the transport; `idle` when it has never reported in with a lead session open, `skip` when it has never reported in and no lead session is open, and `idle` even when it HAS reported in (possibly with problems) if no lead session is currently open — nothing needs delivery right now, so a stale/misbound record from a past session is not a live failure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `delivery-verdict`   | some transport is listening AND delivery is not currently blocked                                     | Names the specific blocker — a down daemon, a misbound transport, or reminders suppressed by `coalesced-until-ack`. The suppression remediation is scoped, never a blanket ack (issue #425 review, round 6): it names the exact claimed event ids holding the reminder back and the socket THIS `doctor` run resolved — `agentmonitors events ack --session <id> --event-ids <id1,id2,...> --socket <path>` — never a bare `--session <id>` with no `--event-ids`, which would acknowledge every unread row on the session, including events the agent never claimed or saw; `idle` when no lead session or no transport has reported in                                                                                                                                                                                                                                                                                                            |
+| `delivery-verdict`   | every active lead has a usable route and delivery is not currently blocked                            | Names the blocker and affected host. Suppression remediation names exact claimed event IDs and the resolved socket, never an ack-all command. It is `idle` when no lead is active or for a Claude-only workspace with no transport record, provided the registry is inspectable and there is no pipeline problem; an active Codex lead with no usable route fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 Each `monitor:<id>` line embeds the per-monitor rollup (below).
+
+With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. In a
+Claude-only workspace with no transport record and no pipeline problem, the delivery verdict remains
+`idle`, so it does not by itself cause a nonzero exit. A registry inspection failure is different:
+the route is unverified and the verdict fails even when no lead is active.
 
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
 `skip`, or `idle`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
@@ -2332,20 +2336,53 @@ arrives — with completely different causes and fixes. `doctor` therefore print
 transports** section above the checks, built from the transport heartbeats each transport writes
 (006 §12), and reports each cause **distinctly**; a generic "unhealthy" is explicitly not acceptable:
 
-| Problem code                      | Means                                                                                                                                      |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `daemon-unreachable`              | No daemon for this workspace: nothing can deliver, however healthy the transports                                                          |
-| `workspace-mismatch`              | This session's transport is bound to a **different workspace** than the monitors                                                           |
-| `socket-mismatch`                 | Same workspace, but bound to a different (usually dead) daemon socket                                                                      |
-| `environment-mismatch`            | The transport resolved a different `HOME` / data root, so it reads a different db                                                          |
-| `reminders-suppressed`            | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                                                     |
-| `heartbeat-stale`                 | A transport registered but its lease lapsed — presumed killed without cleanup                                                              |
-| `channel-session-unmatched`       | A channel server is running for this workspace but serves no ACTIVE lead session here — somebody else's listener                           |
-| `channel-lead-uncovered`          | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does                                 |
-| `hook-lead-uncovered`             | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does                             |
-| `version-skew`                    | Advisory: a long-lived transport is still serving an older CLI build than this one                                                         |
-| `channel-registration-unverified` | Advisory: the host never confirms channel registration; prove delivery end to end                                                          |
-| `delivery-diagnosis-unavailable`  | The daemon's suppression check itself failed for one or more lead sessions — **not** the same as "checked, nothing suppressed" (see below) |
+For a stale hook heartbeat matched to a Codex lead, the refresh advice names the Codex hook and
+`agentmonitors hook deliver --host codex`.
+
+For every active Codex lead, text and `codexDelivery` JSON report `route` as `app-server push`,
+`hook fallback`, `nothing delivering`, or `unverified`, with `degraded`, a reason and remediation when push is
+unavailable. A matching fresh hook heartbeat is required for fallback. A fallback remains deliverable;
+it is degraded when push is down, while an idle verified thread using its hook is not degraded. Every active Claude and Codex lead needs a usable route for the delivery verdict to
+pass. `deliveryWillReachThisSession` may also be `codex` or `mixed`. The existing exit contract applies.
+Push is active-turn-only: a verified idle thread needs a fresh hook to have a usable route.
+When workspace monitoring is disabled, hook invocations stop before contacting the daemon, so a
+fresh earlier hook heartbeat does not establish a usable route. Independently verified push and
+channel routes remain eligible; the project-enabled check still reports the disabled workspace.
+Doctor also resolves the standard hook command's socket from current workspace state, independently
+of its own daemon socket. A missing hook socket or one resolving to a different daemon disqualifies
+the earlier heartbeat and identifies the socket and repair. Doctor cannot verify a separately supplied
+hook `--socket` override from workspace state; when the standard hook's socket is missing, its route
+explanation says so and identifies that override as unverified. Equivalent lexical socket paths such
+as paths containing `./` are treated as the same binding, as for heartbeat matching.
+An `unverified` per-lead route means the registry could not be inspected and no push was confirmed,
+the diagnosis for that lead was not obtained, or the final recipient snapshot could not be obtained
+while the daemon remained reachable. If a diagnosis connection fails, doctor still attempts the final
+report: success removes any closed lead's failed diagnosis, while failure leaves recipients unverified.
+Doctor refreshes its Codex push snapshot after delivery diagnoses and reports a failed registry
+inspection separately from an empty registry, including its path, mode when known, and repair action.
+When inspection fails, unobserved transport `configured`, `running`, and `healthy` JSON values are
+`null`, and reach is `unverified` when no live push was independently confirmed.
+
+Codex `hook deliver --debug` distinguishes a commit not sent from one sent without a reply; the latter
+may already have claimed work. These diagnostics remain on stderr and do not change stdout or exit.
+
+| Problem code                      | Means                                                                                                             |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `daemon-unreachable`              | No daemon for this workspace: nothing can deliver, however healthy the transports                                 |
+| `workspace-mismatch`              | This session's transport is bound to a **different workspace** than the monitors                                  |
+| `socket-mismatch`                 | Same workspace, but bound to a different (usually dead) daemon socket                                             |
+| `environment-mismatch`            | The transport resolved a different `HOME` / data root, so it reads a different db                                 |
+| `reminders-suppressed`            | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                            |
+| `heartbeat-stale`                 | A transport registered but its lease lapsed — presumed killed without cleanup                                     |
+| `hook-workspace-disabled`         | A hook heartbeat exists, but disabled workspace monitoring prevents hook delivery                                 |
+| `hook-socket-unavailable`         | The current standard hook socket is missing or differs from the daemon doctor queried                             |
+| `registry-unverified`             | The registry could not be inspected; hook and channel evidence is unknown, not absent                             |
+| `channel-session-unmatched`       | A channel server is running for this workspace but serves no ACTIVE lead session here — somebody else's listener  |
+| `channel-lead-uncovered`          | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does        |
+| `hook-lead-uncovered`             | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does    |
+| `version-skew`                    | Advisory: a long-lived transport is still serving an older CLI build than this one                                |
+| `channel-registration-unverified` | Advisory: the host never confirms channel registration; prove delivery end to end                                 |
+| `delivery-diagnosis-unavailable`  | A suppression check failed, a lead became active after diagnosis, or the final recipient snapshot was unavailable |
 
 **`pipelineProblems[]` (issue #425 review, round 4).** Pipeline-wide problems appear in **two**
 places in `--json`, deliberately: once in the top-level `pipelineProblems[]`, and again inside
@@ -2356,10 +2393,13 @@ cannot deliver, while a caller reading the verdict sees each pipeline problem ex
 which is precisely the case where the per-transport copies do not exist and a muted or daemon-less
 workspace would otherwise look merely idle. Text output renders them once, below the transport rows.
 
-`daemon-unreachable`, `reminders-suppressed`, and `delivery-diagnosis-unavailable` are
+`daemon-unreachable`, `reminders-suppressed`, `delivery-diagnosis-unavailable`, and `registry-unverified` are
 **pipeline-wide** — they block the hook and channel paths alike — so they are recorded on every
 configured transport in `--json` but rendered **once**, at the verdict, rather than repeated per row
 as if they were independent failures.
+
+When the registry cannot be inspected, verified push remains visible per lead and in the reach
+field, but the workspace verdict fails because hook and channel evidence is unverified.
 
 **`delivery-diagnosis-unavailable` (issue #425 review, round 4).** `doctor` asks the daemon's
 `hook.diagnose` RPC, per lead session, whether reminders are currently suppressed
@@ -2669,7 +2709,7 @@ remediation on failures), and a closing `Summary: <n> passed, <n> failed, <n> sk
       "remediation": "<string>"
     }
   ],
-  "deliveryWillReachThisSession": "hook|channel|both|none",
+  "deliveryWillReachThisSession": "hook|channel|both|codex|mixed|unverified|none",
   "deliverable": false,
   "verdict": "<string>",
   "remediation": ["<string>"],

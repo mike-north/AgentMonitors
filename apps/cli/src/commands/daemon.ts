@@ -31,6 +31,7 @@ import { daemonStatusClient, daemonTickClient } from '../runtime-client.js';
 import { shouldReap, BOOT_GRACE_MS } from '../reap-decision.js';
 import {
   heartbeatMatchesBinding,
+  initializeTransportRegistry,
   isHeartbeatStale,
   readTransportHeartbeatsResult,
 } from '../transport-heartbeat.js';
@@ -399,6 +400,8 @@ async function runOwnedLoop(
   dbPath: string,
   journal: CommandProcessJournal,
 ): Promise<void> {
+  // The daemon reads the registry for idle leases, so it initializes owned legacy directories before scanning.
+  initializeTransportRegistry();
   // Source cancellation is independent of the tick await: shutdown must end
   // in-flight command groups before the observation can hold the loop open.
   const shutdown = new AbortController();

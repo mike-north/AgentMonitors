@@ -4,8 +4,1023 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   diagnoseHookDeliveryClient,
   doctorReportClient,
+  doctorReportInProcess,
 } from '../runtime-client.js';
 import { doctorCommand, gatherDeliveryDiagnoses } from './doctor.js';
+import {
+  DaemonConnectionError,
+  DaemonUnsupportedRequestError,
+} from '../daemon-ipc.js';
+import * as heartbeatRegistry from '../transport-heartbeat.js';
+import os from 'node:os';
+import { resolveDataRoot } from '../workspace-paths.js';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
+import path from 'node:path';
+import { writeLocalState } from '../local-state.js';
+
+it.each(['codex-hook', 'claude-hook', 'codex-push'] as const)(
+  'classifies %s after disabling a workspace with a fresh hook heartbeat',
+  async (scenario) => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-disabled-'));
+    const dataRoot = mkdtempSync(path.join(tmpdir(), 'doctor-disabled-data-'));
+    const previous = process.env['XDG_DATA_HOME'];
+    process.env['XDG_DATA_HOME'] = dataRoot;
+    const codex = scenario !== 'claude-hook';
+    const session = {
+      ...leadSession('disabled'),
+      adapter: codex ? 'codex' : 'claude-code',
+    };
+    writeLocalState(workspace, { enabled: true, socket: SOCKET });
+    const heartbeat = heartbeatRegistry.writeTransportHeartbeat({
+      transport: 'hook',
+      workspacePath: workspace,
+      socketPath: SOCKET,
+      hostSessionId: session.hostSessionId,
+      sessionId: session.id,
+      ...(codex ? { adapter: 'codex' } : {}),
+    });
+    expect(heartbeat).toBeDefined();
+    expect(heartbeatRegistry.readTransportHeartbeats()).toHaveLength(1);
+    const report = {
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [session],
+      hasLeadSession: true,
+      ...(codex
+        ? {
+            codexDelivery: [
+              {
+                hostSessionId: session.hostSessionId,
+                attachment: 'unknown' as const,
+                delivery:
+                  scenario === 'codex-push'
+                    ? ('push available' as const)
+                    : ('push unavailable' as const),
+                ...(scenario === 'codex-push'
+                  ? {
+                      turnState: 'active' as const,
+                      verifiedAt: new Date().toISOString(),
+                    }
+                  : {}),
+              },
+            ],
+          }
+        : {}),
+    };
+    vi.mocked(doctorReportClient).mockResolvedValue(report);
+    mockedDiagnose.mockImplementation(async (id, lifecycle) => ({
+      sessionId: id,
+      lifecycle,
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    }));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      if (scenario === 'codex-hook') {
+        const runDoctor = async (socket = SOCKET) => {
+          await doctorCommand.parseAsync(
+            [
+              '--workspace',
+              workspace,
+              '--dir',
+              workspace,
+              '--socket',
+              socket,
+              '--format',
+              'json',
+            ],
+            { from: 'user' },
+          );
+          return JSON.parse(String(log.mock.lastCall?.[0]));
+        };
+        expect(await runDoctor()).toMatchObject({
+          deliverable: true,
+          codexDelivery: [{ route: 'hook fallback' }],
+        });
+        expect(
+          await runDoctor(`${path.dirname(SOCKET)}/./${path.basename(SOCKET)}`),
+        ).toMatchObject({
+          deliverable: true,
+          codexDelivery: [{ route: 'hook fallback' }],
+        });
+        writeLocalState(workspace, { enabled: true });
+        expect(await runDoctor()).toMatchObject({
+          deliverable: false,
+          codexDelivery: [
+            {
+              route: 'nothing delivering',
+              reason: expect.stringMatching(
+                /standard hook.*missing.*cannot verify.*--socket/i,
+              ),
+              remediation: expect.stringContaining('socket'),
+            },
+          ],
+        });
+        writeLocalState(workspace, {
+          enabled: true,
+          socket: '/other/daemon.sock',
+        });
+        expect(await runDoctor()).toMatchObject({
+          deliverable: false,
+          codexDelivery: [
+            {
+              route: 'nothing delivering',
+              reason: expect.stringContaining('different'),
+            },
+          ],
+        });
+        writeLocalState(workspace, { enabled: true, socket: SOCKET });
+        expect(await runDoctor()).toMatchObject({
+          deliverable: true,
+          codexDelivery: [{ route: 'hook fallback' }],
+        });
+      }
+      writeLocalState(workspace, { enabled: false, socket: SOCKET });
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          workspace,
+          '--dir',
+          workspace,
+          '--socket',
+          SOCKET,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      const result = JSON.parse(String(log.mock.lastCall?.[0]));
+      const verdict = result.checks.find(
+        (entry: { name: string }) => entry.name === 'delivery-verdict',
+      );
+      expect(result.deliverable).toBe(scenario === 'codex-push');
+      expect(verdict.status).toBe(scenario === 'codex-push' ? 'pass' : 'fail');
+      expect(result.deliveryWillReachThisSession).toBe(
+        scenario === 'codex-push' ? 'codex' : 'none',
+      );
+      if (codex)
+        expect(result.codexDelivery[0].route).toBe(
+          scenario === 'codex-push' ? 'app-server push' : 'nothing delivering',
+        );
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+      if (previous === undefined) delete process.env['XDG_DATA_HOME'];
+      else process.env['XDG_DATA_HOME'] = previous;
+      rmSync(workspace, { recursive: true, force: true });
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+it('retains a failed diagnosis for a lead still active after the final report', async () => {
+  const workspace = tmpdir();
+  const session = { ...leadSession('still-active'), adapter: 'codex' };
+  const report = {
+    generatedAt: new Date(),
+    monitorsDir: workspace,
+    workspacePath: workspace,
+    monitorsDirExists: true,
+    monitors: [],
+    invalidCount: 0,
+    duplicateIds: [],
+    parseErrors: [],
+    leadSessions: [session],
+    hasLeadSession: true,
+    codexDelivery: [
+      {
+        hostSessionId: session.hostSessionId,
+        attachment: 'shared daemon' as const,
+        delivery: 'push available' as const,
+        turnState: 'active' as const,
+        verifiedAt: new Date().toISOString(),
+      },
+    ],
+  };
+  vi.mocked(doctorReportClient).mockResolvedValue(report);
+  mockedDiagnose.mockRejectedValue(
+    new DaemonConnectionError('one diagnosis failed'),
+  );
+  vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
+    records: [],
+    readFailed: false,
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const prior = process.exitCode;
+  try {
+    await doctorCommand.parseAsync(
+      ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+      { from: 'user' },
+    );
+    const result = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(result.daemon.running).toBe(true);
+    expect(result.codexDelivery[0].route).toBe('unverified');
+    expect(result.deliveryWillReachThisSession).toBe('unverified');
+    expect(result.deliverable).toBe(false);
+    expect(
+      result.pipelineProblems.map((entry: { code: string }) => entry.code),
+    ).toContain('delivery-diagnosis-unavailable');
+  } finally {
+    process.exitCode = prior;
+    log.mockRestore();
+    vi.restoreAllMocks();
+  }
+});
+
+it('refreshes after a diagnosis connection failure and drops the closed lead', async () => {
+  const workspace = tmpdir();
+  const session = { ...leadSession('closing'), adapter: 'codex' };
+  const report = {
+    generatedAt: new Date(),
+    monitorsDir: workspace,
+    workspacePath: workspace,
+    monitorsDirExists: true,
+    monitors: [],
+    invalidCount: 0,
+    duplicateIds: [],
+    parseErrors: [],
+    hasLeadSession: true,
+  };
+  vi.mocked(doctorReportClient)
+    .mockResolvedValueOnce({ ...report, leadSessions: [session] })
+    .mockResolvedValueOnce({
+      ...report,
+      leadSessions: [{ ...session, status: 'dormant' }],
+    });
+  mockedDiagnose.mockRejectedValue(
+    new DaemonConnectionError('diagnosis connection closed'),
+  );
+  vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
+    records: [],
+    readFailed: false,
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const prior = process.exitCode;
+  try {
+    await doctorCommand.parseAsync(
+      ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+      { from: 'user' },
+    );
+    const result = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(vi.mocked(doctorReportClient)).toHaveBeenCalledTimes(2);
+    expect(result.daemon.running).toBe(true);
+    expect(result.leadSession).toBe(false);
+    expect(result.pipelineProblems).toEqual([]);
+    expect(
+      result.checks.find(
+        (entry: { name: string }) => entry.name === 'delivery-verdict',
+      ).status,
+    ).toBe('idle');
+  } finally {
+    process.exitCode = prior;
+    log.mockRestore();
+    vi.restoreAllMocks();
+  }
+});
+
+it.each([
+  'connection lost',
+  'timeout',
+  'unsupported',
+  'unexpected error',
+] as const)(
+  'fails when the final snapshot %s after an empty live report',
+  async (failure) => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-empty-'));
+    writeLocalState(workspace, { enabled: true, socket: SOCKET });
+    const report = {
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [],
+      hasLeadSession: false,
+    };
+    vi.mocked(doctorReportClient)
+      .mockResolvedValueOnce(report)
+      .mockRejectedValueOnce(
+        failure === 'unsupported'
+          ? new DaemonUnsupportedRequestError(failure)
+          : failure === 'unexpected error'
+            ? new Error(failure)
+            : new DaemonConnectionError(failure),
+      );
+    vi.spyOn(
+      heartbeatRegistry,
+      'readTransportHeartbeatsResult',
+    ).mockReturnValue({ records: [], readFailed: false });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    process.exitCode = 0;
+    try {
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          workspace,
+          '--dir',
+          workspace,
+          '--socket',
+          SOCKET,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      const result = JSON.parse(String(log.mock.lastCall?.[0]));
+      expect(result.ok).toBe(false);
+      expect(result.verdict).toContain('final recipient snapshot');
+      expect(
+        result.checks.find(
+          (entry: { name: string }) => entry.name === 'delivery-verdict',
+        ).status,
+      ).toBe('fail');
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+      vi.restoreAllMocks();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  },
+);
+
+it('keeps the no-daemon-at-start empty workspace idle', async () => {
+  const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-offline-'));
+  writeLocalState(workspace, { enabled: true, socket: SOCKET });
+  const report = {
+    generatedAt: new Date(),
+    monitorsDir: workspace,
+    workspacePath: workspace,
+    monitorsDirExists: true,
+    monitors: [],
+    invalidCount: 0,
+    duplicateIds: [],
+    parseErrors: [],
+    leadSessions: [],
+    hasLeadSession: false,
+  };
+  vi.mocked(doctorReportClient).mockRejectedValueOnce(
+    new DaemonConnectionError('not running'),
+  );
+  vi.mocked(doctorReportInProcess).mockResolvedValueOnce(report);
+  vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
+    records: [],
+    readFailed: false,
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const prior = process.exitCode;
+  process.exitCode = 0;
+  try {
+    await doctorCommand.parseAsync(
+      [
+        '--workspace',
+        workspace,
+        '--dir',
+        workspace,
+        '--socket',
+        SOCKET,
+        '--format',
+        'json',
+      ],
+      { from: 'user' },
+    );
+    const result = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(result.ok).toBe(true);
+    expect(
+      result.checks.find(
+        (entry: { name: string }) => entry.name === 'delivery-verdict',
+      ).status,
+    ).toBe('idle');
+    expect(process.exitCode).toBe(0);
+  } finally {
+    process.exitCode = prior;
+    log.mockRestore();
+    vi.restoreAllMocks();
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+it('drops a closed lead and its old failed diagnosis from the final verdict', async () => {
+  const workspace = tmpdir();
+  const session = { ...leadSession('closed'), adapter: 'codex' };
+  const report = {
+    generatedAt: new Date(),
+    monitorsDir: workspace,
+    workspacePath: workspace,
+    monitorsDirExists: true,
+    monitors: [],
+    invalidCount: 0,
+    duplicateIds: [],
+    parseErrors: [],
+    hasLeadSession: true,
+  };
+  vi.mocked(doctorReportClient)
+    .mockResolvedValueOnce({ ...report, leadSessions: [session] })
+    .mockResolvedValueOnce({
+      ...report,
+      leadSessions: [{ ...session, status: 'dormant' }],
+    });
+  mockedDiagnose.mockRejectedValue(new Error('old lead diagnosis failed'));
+  vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
+    records: [],
+    readFailed: false,
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const prior = process.exitCode;
+  try {
+    await doctorCommand.parseAsync(
+      ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+      { from: 'user' },
+    );
+    const result = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(result.leadSession).toBe(false);
+    expect(result.codexDelivery).toBeUndefined();
+    expect(
+      result.pipelineProblems.map((entry: { code: string }) => entry.code),
+    ).not.toContain('delivery-diagnosis-unavailable');
+    expect(
+      result.checks.find(
+        (entry: { name: string }) => entry.name === 'delivery-verdict',
+      ).status,
+    ).toBe('idle');
+  } finally {
+    process.exitCode = prior;
+    log.mockRestore();
+    vi.restoreAllMocks();
+  }
+});
+
+it('fails closed if the final recipient snapshot cannot be obtained', async () => {
+  const workspace = tmpdir();
+  const session = leadSession('claude');
+  const report = {
+    generatedAt: new Date(),
+    monitorsDir: workspace,
+    workspacePath: workspace,
+    monitorsDirExists: true,
+    monitors: [],
+    invalidCount: 0,
+    duplicateIds: [],
+    parseErrors: [],
+    leadSessions: [session],
+    hasLeadSession: true,
+  };
+  vi.mocked(doctorReportClient)
+    .mockResolvedValueOnce(report)
+    .mockRejectedValueOnce(new DaemonUnsupportedRequestError('unsupported'));
+  mockedDiagnose.mockResolvedValue({
+    sessionId: session.id,
+    lifecycle: 'turn-idle',
+    unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+    holds: [],
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const prior = process.exitCode;
+  try {
+    await doctorCommand.parseAsync(
+      ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+      { from: 'user' },
+    );
+    const result = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(result.verdict).toContain('recipient');
+    expect(
+      result.checks.find(
+        (entry: { name: string }) => entry.name === 'delivery-verdict',
+      ).status,
+    ).toBe('fail');
+  } finally {
+    process.exitCode = prior;
+    log.mockRestore();
+  }
+});
+
+it.skipIf(process.platform === 'win32')(
+  'does not suggest chmod for a symlinked registry',
+  async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'doctor-symlink-'));
+    const previous = process.env['XDG_DATA_HOME'];
+    process.env['XDG_DATA_HOME'] = root;
+    const workspace = tmpdir();
+    const session = leadSession('claude');
+    mkdirSync(path.join(root, 'agentmonitors'), {
+      recursive: true,
+      mode: 0o700,
+    });
+    mkdirSync(path.join(root, 'target'), { mode: 0o700 });
+    symlinkSync(
+      path.join(root, 'target'),
+      heartbeatRegistry.transportRegistryDir(),
+    );
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [session],
+      hasLeadSession: true,
+    });
+    mockedDiagnose.mockResolvedValue({
+      sessionId: session.id,
+      lifecycle: 'turn-idle',
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+        { from: 'user' },
+      );
+      const result = JSON.parse(String(log.mock.lastCall?.[0]));
+      const problem = result.pipelineProblems.find(
+        (entry: { code: string }) => entry.code === 'registry-unverified',
+      );
+      expect(problem.remediation).toContain('symlink');
+      expect(problem.remediation).not.toContain('chmod');
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+      if (previous === undefined) delete process.env['XDG_DATA_HOME'];
+      else process.env['XDG_DATA_HOME'] = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(['opened', 'closed'] as const)(
+  'uses final recipients when a lead %s during diagnosis',
+  async (change) => {
+    const workspace = tmpdir();
+    const a = { ...leadSession('a'), adapter: 'codex' };
+    const b = { ...leadSession('b'), adapter: 'codex' };
+    const report = {
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      hasLeadSession: true,
+    };
+    const aStatus = {
+      hostSessionId: a.hostSessionId,
+      attachment: 'shared daemon' as const,
+      delivery: 'push available' as const,
+      turnState: 'active' as const,
+      verifiedAt: new Date().toISOString(),
+    };
+    const bStatus = {
+      hostSessionId: b.hostSessionId,
+      attachment: 'unknown' as const,
+      delivery: 'push available' as const,
+      turnState: 'active' as const,
+      verifiedAt: new Date().toISOString(),
+    };
+    vi.mocked(doctorReportClient)
+      .mockResolvedValueOnce({
+        ...report,
+        leadSessions: [a],
+        codexDelivery: [aStatus],
+      })
+      .mockResolvedValueOnce({
+        ...report,
+        leadSessions:
+          change === 'opened' ? [a, b] : [{ ...a, status: 'dormant' }, b],
+        codexDelivery: change === 'opened' ? [aStatus, bStatus] : [bStatus],
+      });
+    mockedDiagnose.mockImplementation(async (id, lifecycle) => ({
+      sessionId: id,
+      lifecycle,
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    }));
+    vi.spyOn(
+      heartbeatRegistry,
+      'readTransportHeartbeatsResult',
+    ).mockReturnValue({ records: [], readFailed: false });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+        { from: 'user' },
+      );
+      const result = JSON.parse(String(log.mock.lastCall?.[0]));
+      expect(
+        result.codexDelivery.map(
+          (row: { hostSessionId: string }) => row.hostSessionId,
+        ),
+      ).toEqual(
+        change === 'opened'
+          ? [a.hostSessionId, b.hostSessionId]
+          : [b.hostSessionId],
+      );
+      expect(
+        result.codexDelivery.find(
+          (row: { hostSessionId: string }) =>
+            row.hostSessionId === b.hostSessionId,
+        ).route,
+      ).toBe('unverified');
+      expect(result.deliverable).toBe(false);
+      if (change === 'closed') {
+        expect(result.deliveryWillReachThisSession).toBe('unverified');
+        expect(result.verdict).toContain('diagnosis');
+        expect(result.verdict).not.toContain('no delivery transport');
+        expect(
+          result.pipelineProblems.find(
+            (entry: { code: string }) =>
+              entry.code === 'delivery-diagnosis-unavailable',
+          ).detail,
+        ).toContain('became active');
+        expect(
+          result.checks.find(
+            (entry: { name: string }) => entry.name === 'delivery-verdict',
+          ).remediation,
+        ).toContain('Re-run');
+      }
+      expect(JSON.stringify(result)).toContain(
+        'delivery-diagnosis-unavailable',
+      );
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+      vi.restoreAllMocks();
+    }
+  },
+);
+
+it('refreshes Codex push status after the diagnosis calls complete', async () => {
+  const workspace = tmpdir();
+  writeLocalState(workspace, { enabled: true, socket: SOCKET });
+  const session = { ...leadSession('codex'), adapter: 'codex' };
+  const report = {
+    generatedAt: new Date(),
+    monitorsDir: workspace,
+    workspacePath: workspace,
+    monitorsDirExists: true,
+    monitors: [],
+    invalidCount: 0,
+    duplicateIds: [],
+    parseErrors: [],
+    leadSessions: [session],
+    hasLeadSession: true,
+  };
+  vi.mocked(doctorReportClient)
+    .mockResolvedValueOnce({
+      ...report,
+      codexDelivery: [
+        {
+          hostSessionId: session.hostSessionId,
+          attachment: 'shared daemon',
+          delivery: 'push available',
+          turnState: 'active',
+          verifiedAt: new Date().toISOString(),
+        },
+      ],
+    })
+    .mockResolvedValueOnce({
+      ...report,
+      codexDelivery: [
+        {
+          hostSessionId: session.hostSessionId,
+          attachment: 'shared daemon',
+          delivery: 'push unavailable',
+          reason: 'socket unreachable',
+        },
+      ],
+    });
+  mockedDiagnose.mockResolvedValue({
+    sessionId: session.id,
+    lifecycle: 'turn-idle',
+    unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+    holds: [],
+  });
+  vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
+    records: [],
+    readFailed: false,
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const prior = process.exitCode;
+  try {
+    await doctorCommand.parseAsync(
+      ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+      { from: 'user' },
+    );
+    const result = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(vi.mocked(doctorReportClient)).toHaveBeenCalledTimes(2);
+    expect(result.codexDelivery[0]).toMatchObject({
+      route: 'nothing delivering',
+      reason: 'socket unreachable',
+    });
+    expect(result.deliverable).toBe(false);
+  } finally {
+    process.exitCode = prior;
+    log.mockRestore();
+    vi.restoreAllMocks();
+  }
+});
+
+it.skipIf(process.platform === 'win32').each(['codex', 'claude-code'])(
+  'reports an uninspectable registry rather than an absent %s hook',
+  async (adapter) => {
+    const workspace = tmpdir();
+    const dataRoot = mkdtempSync(path.join(tmpdir(), 'doctor-registry-'));
+    const previous = process.env['XDG_DATA_HOME'];
+    process.env['XDG_DATA_HOME'] = dataRoot;
+    const session = { ...leadSession(adapter), adapter };
+    heartbeatRegistry.writeTransportHeartbeat({
+      transport: 'hook',
+      workspacePath: workspace,
+      socketPath: SOCKET,
+      hostSessionId: session.hostSessionId,
+      sessionId: session.id,
+      ...(adapter === 'codex' ? { adapter: 'codex' } : {}),
+    });
+    const registry = heartbeatRegistry.transportRegistryDir();
+    chmodSync(registry, 0o755);
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [session],
+      hasLeadSession: true,
+    });
+    mockedDiagnose.mockResolvedValue({
+      sessionId: session.id,
+      lifecycle: 'turn-idle',
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+        { from: 'user' },
+      );
+      const result = JSON.parse(String(log.mock.lastCall?.[0]));
+      expect(result.verdict).toContain('unverified');
+      expect(result.deliveryWillReachThisSession).toBe('unverified');
+      expect(
+        result.transports.find(
+          (entry: { name: string }) => entry.name === 'hook',
+        ).configured,
+      ).toBeNull();
+      expect(result.verdict).not.toContain('no delivery transport');
+      expect(
+        result.checks.find(
+          (check: { name: string }) => check.name === 'delivery-verdict',
+        ).status,
+      ).toBe('fail');
+      expect(JSON.stringify(result)).toContain(registry);
+      expect(JSON.stringify(result)).toContain('0755');
+      expect(JSON.stringify(result)).toContain('chmod 700');
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prior;
+      log.mockRestore();
+      if (previous === undefined) delete process.env['XDG_DATA_HOME'];
+      else process.env['XDG_DATA_HOME'] = previous;
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+it('directs the failed mixed-workspace verdict to the uncovered Claude lead', async () => {
+  const workspace = tmpdir();
+  writeLocalState(workspace, { enabled: true, socket: SOCKET });
+  const codex = { ...leadSession('codex'), adapter: 'codex' };
+  const claude = leadSession('claude');
+  vi.mocked(doctorReportClient).mockResolvedValue({
+    generatedAt: new Date(),
+    monitorsDir: workspace,
+    workspacePath: workspace,
+    monitorsDirExists: true,
+    monitors: [],
+    invalidCount: 0,
+    duplicateIds: [],
+    parseErrors: [],
+    leadSessions: [codex, claude],
+    hasLeadSession: true,
+    codexDelivery: [
+      {
+        hostSessionId: codex.hostSessionId,
+        attachment: 'shared daemon',
+        delivery: 'push available',
+        turnState: 'active',
+        verifiedAt: new Date().toISOString(),
+      },
+    ],
+  });
+  vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
+    records: [],
+    readFailed: false,
+  });
+  mockedDiagnose.mockResolvedValue({
+    sessionId: codex.id,
+    lifecycle: 'turn-idle',
+    unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+    holds: [],
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const exitCode = process.exitCode;
+  try {
+    await doctorCommand.parseAsync(
+      ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+      { from: 'user' },
+    );
+    const result = JSON.parse(String(log.mock.lastCall?.[0]));
+    const verdict = result.checks.find(
+      (check: { name: string }) => check.name === 'delivery-verdict',
+    );
+    expect(verdict.status).toBe('fail');
+    expect(verdict.remediation).toContain('Claude');
+    expect(verdict.remediation).toContain(claude.hostSessionId);
+    expect(verdict.remediation).not.toContain('Codex');
+  } finally {
+    process.exitCode = exitCode;
+    log.mockRestore();
+    vi.restoreAllMocks();
+  }
+});
+
+it('judges a hook lease when the registry is read, not at the report time', async () => {
+  const workspace = tmpdir();
+  const session = { ...leadSession('codex'), adapter: 'codex' };
+  const now = Date.now();
+  vi.mocked(doctorReportClient).mockResolvedValue({
+    generatedAt: new Date(now - 5000),
+    monitorsDir: workspace,
+    workspacePath: workspace,
+    monitorsDirExists: true,
+    monitors: [],
+    invalidCount: 0,
+    duplicateIds: [],
+    parseErrors: [],
+    leadSessions: [session],
+    hasLeadSession: true,
+    codexDelivery: [
+      {
+        hostSessionId: session.hostSessionId,
+        attachment: 'unknown',
+        delivery: 'push unavailable',
+      },
+    ],
+  });
+  vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
+    readFailed: false,
+    records: [
+      {
+        schemaVersion: 1,
+        transport: 'hook',
+        pid: 1,
+        cliPath: '',
+        execPath: '',
+        version: 'test',
+        home: os.homedir(),
+        dataRoot: resolveDataRoot(),
+        workspacePath: workspace,
+        socketPath: SOCKET,
+        hostSessionId: session.hostSessionId,
+        sessionId: session.id,
+        startedAt: new Date(now - 5000).toISOString(),
+        updatedAt: new Date(now - 5000).toISOString(),
+        ttlMs: 2000,
+      },
+    ],
+  });
+  mockedDiagnose.mockResolvedValue({
+    sessionId: session.id,
+    lifecycle: 'turn-idle',
+    unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+    holds: [],
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const exitCode = process.exitCode;
+  try {
+    await doctorCommand.parseAsync(
+      ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+      { from: 'user' },
+    );
+    const result = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(result.codexDelivery[0].route).toBe('nothing delivering');
+    expect(result.deliverable).toBe(false);
+  } finally {
+    process.exitCode = exitCode;
+    log.mockRestore();
+    vi.restoreAllMocks();
+  }
+});
+
+it.each(['push', 'hook'] as const)(
+  'revokes a live %s route when the daemon disconnects during diagnosis',
+  async (route) => {
+    const workspace = tmpdir();
+    const session = { ...leadSession('codex'), adapter: 'codex' };
+    vi.mocked(doctorReportClient)
+      .mockResolvedValueOnce({
+        generatedAt: new Date(),
+        monitorsDir: workspace,
+        workspacePath: workspace,
+        monitorsDirExists: true,
+        monitors: [],
+        invalidCount: 0,
+        duplicateIds: [],
+        parseErrors: [],
+        leadSessions: [session],
+        hasLeadSession: true,
+        codexDelivery: [
+          {
+            hostSessionId: session.hostSessionId,
+            attachment: 'shared daemon',
+            delivery: route === 'push' ? 'push available' : 'push unavailable',
+            turnState: 'active',
+            verifiedAt: new Date().toISOString(),
+          },
+        ],
+      })
+      .mockRejectedValueOnce(new DaemonConnectionError('daemon disconnected'));
+    const now = new Date().toISOString();
+    vi.spyOn(
+      heartbeatRegistry,
+      'readTransportHeartbeatsResult',
+    ).mockReturnValue({
+      readFailed: false,
+      records:
+        route === 'hook'
+          ? [
+              {
+                schemaVersion: 1,
+                transport: 'hook',
+                pid: 1,
+                cliPath: '',
+                execPath: '',
+                version: 'test',
+                home: os.homedir(),
+                dataRoot: resolveDataRoot(),
+                workspacePath: workspace,
+                socketPath: SOCKET,
+                hostSessionId: session.hostSessionId,
+                sessionId: session.id,
+                startedAt: now,
+                updatedAt: now,
+                ttlMs: 60000,
+              },
+            ]
+          : [],
+    });
+    mockedDiagnose.mockRejectedValue(new DaemonConnectionError('disconnected'));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const exitCode = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+        { from: 'user' },
+      );
+      const result = JSON.parse(String(log.mock.lastCall?.[0]));
+      expect(result.daemon.running).toBe(false);
+      expect(result.codexDelivery[0].route).toBe('nothing delivering');
+      expect(
+        result.checks.find(
+          (check: { name: string }) => check.name === 'daemon-reachable',
+        ).status,
+      ).toBe('fail');
+    } finally {
+      process.exitCode = exitCode;
+      log.mockRestore();
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 /**
  * `gatherDeliveryDiagnoses` — issue #425 review, round 4.
@@ -38,6 +1053,7 @@ vi.mock('../runtime-client.js', async (importOriginal) => {
     ...actual,
     diagnoseHookDeliveryClient: vi.fn(),
     doctorReportClient: vi.fn(),
+    doctorReportInProcess: vi.fn(),
   };
 });
 
@@ -46,25 +1062,27 @@ const mockedDiagnose = vi.mocked(diagnoseHookDeliveryClient);
 afterEach(() => {
   mockedDiagnose.mockReset();
   vi.mocked(doctorReportClient).mockReset();
+  vi.mocked(doctorReportInProcess).mockReset();
 });
 
 describe('Codex delivery route output', () => {
-  it.each(['push available', 'hooks only', 'unverified'] as const)(
+  it.each(['push available', 'push unavailable', 'unverified'] as const)(
     'reports idle and wake availability when the daemon route is %s',
     async (route) => {
       const workspace = tmpdir();
+      writeLocalState(workspace, { enabled: true, socket: SOCKET });
       const session: AgentSessionRecord = {
         ...leadSession('codex'),
         adapter: 'codex',
       };
-      const delivery = route === 'unverified' ? 'hooks only' : route;
+      const delivery = route === 'unverified' ? 'push unavailable' : route;
       const attachment = route === 'unverified' ? 'unknown' : 'shared daemon';
       const verificationFailure =
         'The loaded thread workspace did not match the session workspace.';
       const reason =
         route === 'unverified'
           ? 'Live control binding verification is unavailable.'
-          : route === 'hooks only'
+          : route === 'push unavailable'
             ? verificationFailure
             : undefined;
       vi.mocked(doctorReportClient).mockResolvedValue({
@@ -86,12 +1104,19 @@ describe('Codex delivery route output', () => {
                   hostSessionId: session.hostSessionId,
                   attachment,
                   delivery,
+                  turnState: 'active',
+                  verifiedAt: new Date().toISOString(),
                   ...(reason ? { reason } : {}),
                 },
               ],
             }),
       });
-      mockedDiagnose.mockRejectedValue(new Error('Hook diagnosis unavailable'));
+      mockedDiagnose.mockResolvedValue({
+        sessionId: session.id,
+        lifecycle: 'turn-idle',
+        unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+        holds: [],
+      });
       const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
       const exitCode = process.exitCode;
       try {
@@ -101,13 +1126,16 @@ describe('Codex delivery route output', () => {
         );
         expect(log).toHaveBeenLastCalledWith(
           expect.stringContaining(
-            `Codex "host-codex": ${attachment}, ${delivery}.`,
+            `Codex "host-codex": ${delivery === 'push available' ? 'app-server push' : 'nothing delivering'}.`,
           ),
         );
         expect(log).toHaveBeenLastCalledWith(
           expect.stringContaining(
             'Idle delivery goes through hooks. wake-on-delivery has no effect on Codex 0.172.0.',
           ),
+        );
+        expect(log).toHaveBeenLastCalledWith(
+          expect.stringContaining('Push is active-turn-only.'),
         );
         if (reason) {
           expect(log).toHaveBeenLastCalledWith(
@@ -123,8 +1151,11 @@ describe('Codex delivery route output', () => {
           codexDelivery: [
             {
               hostSessionId: 'host-codex',
-              attachment,
-              delivery,
+              pushScope: 'active-turn-only',
+              route:
+                delivery === 'push available'
+                  ? 'app-server push'
+                  : 'nothing delivering',
               idleDelivery: 'hooks',
               wakeOnDelivery: 'no effect on Codex 0.172.0',
               ...(reason ? { reason } : {}),

@@ -108,6 +108,7 @@ it.each(['unsent', 'connect-error', 'reply-lost'] as const)(
           'deliver',
           '--host',
           'codex',
+          '--debug',
         ],
         {
           cwd: root,
@@ -121,8 +122,12 @@ it.each(['unsent', 'connect-error', 'reply-lost'] as const)(
         },
       );
       let stdout = '';
+      let stderr = '';
       child.stdout.on('data', (chunk: Buffer) => {
         stdout += chunk.toString();
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString();
       });
       const result = new Promise<number | null>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -150,10 +155,14 @@ it.each(['unsent', 'connect-error', 'reply-lost'] as const)(
       const methods = readFileSync(requests, 'utf8').trim().split('\n');
       expect(methods).toContain('hook.reserve');
       if (mode !== 'reply-lost') {
+        expect(stderr).toContain('commit was not sent');
         expect(methods).not.toContain('hook.commit');
         expect(methods).toContain('hook.release');
         expect(methods).toContain('release.reply');
       } else {
+        expect(stderr).toContain(
+          'commit was sent; no successful reply was confirmed',
+        );
         expect(methods).toContain('hook.commit');
         expect(methods).not.toContain('hook.release');
       }
