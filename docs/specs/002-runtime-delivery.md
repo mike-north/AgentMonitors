@@ -1205,6 +1205,13 @@ rollup window flush (§4.4), the due check or `observe()`, the runtime drains th
    and the drain stops: a younger row never completes ahead of an older one.
 4. A `pending` row that is not yet due, or a `terminal` row, stops the drain without an attempt.
 
+Malformed notify state **MUST NOT** prevent an otherwise eligible drain. For example, a due
+retry still materializes from its stored envelope after reopening a database with an invalid
+suppression timestamp on that monitor. Tick and watch startup then leave the malformed row
+intact and refuse newer notify processing or source input for that route. Startup publishes
+the committed retry in hook state even if the watcher cannot start.
+Verified by `libs/core/src/runtime/retry-drain.test.ts`.
+
 Before steps 2–4 apply to a row, a row whose observation is a verify artifact with cleanup
 authority in effect (§2.8) is dropped rather than drained: it is removed from the outbox, whatever
 its status, and the drain continues with the next row. A dropped row is never materialized, never
@@ -1538,7 +1545,8 @@ NULL-safe uniqueness, and the one-time re-baseline migration.
 **Restart-safety / upgrade backfill (issue #109):** When a persisted `notifyState.pendingDebounce` or `notifyState.pendingRollup` batch is hydrated on daemon restart, envelopes written before the range-urgency upgrade may lack an `effectiveUrgency` field. The runtime **MUST** backfill it on hydration using `effectiveObservationUrgency(monitor, observation)` so that the materialized `monitor_events.urgency` row is never written with an undefined value. `effectiveObservationUrgency` degrades cleanly when the hydrated monitor snapshot itself lacks `urgencyMax` (old monitor): the `URGENCY_BY_RANK[NaN] ?? lo` fallback returns the monitor's base urgency. The `pendingRollup` batch survives daemon restarts and flushes on the next window opening (BP1; [§4.4](#44-scheduled-rollup-pace-mode-current)).
 
 **Malformed notify state (_current_).** A state read **MUST** validate the persisted runtime-owned
-fields, including the structure of held batches. Invalid JSON, JSON `null`, and an invalid state
+fields, including the structure of held batches and each held observation's title and timestamp.
+Invalid JSON, JSON `null`, and an invalid state
 shape **MUST** produce a diagnostic naming the monitor and workspace and leave the row intact.
 `doctor` **MUST** continue to report readable holds in the same workspace, including after reopening
 the database. `monitor explain` reports malformed state as a notify-stage failure. For example, if
@@ -2565,6 +2573,11 @@ write preserves the active declaration and its accepted work. Every stored works
 accounted for, including routes observed for a global owner. Already materialized events remain.
 Repeated retirement preserves the first receipt. Receipts survive database reopen and are listed
 independently of active declarations; they do not depend on observation-history retention.
+
+Before replacing a hold with a receipt, retirement **MUST** validate its captured monitor, route,
+pacing semantics, and effective urgency when present. An unreadable timestamp or incomplete capture rolls back retirement and
+keeps the original row for diagnosis. Legacy envelopes that lack optional range-urgency fields
+remain valid. Verified by `libs/core/src/runtime/held-notify-report.test.ts`.
 
 Admission re-reads the ephemeral declaration and its declaring session under the immediate SQLite
 writer transaction, before changing notify state, the source checkpoint or observation clock, or

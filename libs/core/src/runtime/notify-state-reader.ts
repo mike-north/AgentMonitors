@@ -1,17 +1,15 @@
 import { z } from 'zod';
-import type { PolicyNotifyState } from './notify-policy.js';
+import {
+  heldObservationSchema,
+  type PolicyNotifyState,
+} from './notify-policy.js';
 
 const timestamp = z
   .string()
   .refine((value) => Number.isFinite(Date.parse(value)));
-// Older captures can lack delivery metadata. Release validates captured
-// semantics separately, and diagnosis can still count incomplete envelopes.
-const observations = z.array(
-  z.custom<object>(
-    (value) =>
-      typeof value === 'object' && value !== null && !Array.isArray(value),
-  ),
-);
+// Diagnostics can count older envelopes with incomplete monitor capture.
+// Release and retirement validate the captured monitor before replacing a hold.
+const observations = z.array(heldObservationSchema);
 const notifyStateSchema = z.strictObject({
   policyKey: z.string().optional(),
   suppressedUntil: timestamp.optional(),

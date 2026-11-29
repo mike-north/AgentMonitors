@@ -13,7 +13,13 @@
  * @see ../../../../docs/specs/002-runtime-delivery.md §2.7, §15 `materialization_retry_outbox`
  * @see https://www.sqlite.org/lang_createtrigger.html#raise
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
@@ -140,6 +146,7 @@ interface SetupOptions {
   sourceName?: string;
   /** `watch:` lines besides `type` and `label` (default `interval: 1s`). */
   watchLines?: WatchLines;
+  watch?: ObservationSource['watch'];
 }
 
 /**
@@ -172,6 +179,7 @@ function setup(specs: MonitorSpec[], options: SetupOptions = {}) {
     registry.register({
       ...cursor,
       name: sourceName,
+      ...(options.watch ? { watch: options.watch } : {}),
       async observe(config, context) {
         if (source.fails) {
           calls.push({ monitor: 'm', eventsBefore: eventSummaries(client) });
@@ -245,6 +253,69 @@ describe('poll intake waits for retained work', () => {
     clock = stubClock(T0);
   });
   let clock: ReturnType<typeof stubClock>;
+
+  it.each(['tick', 'watch startup'] as const)(
+    'drains a due retry before refusing malformed notify state during %s after reopen',
+    async (entryPoint) => {
+      const watch = vi.fn(async function* () {
+        yield { observations: [] };
+      });
+      const f = setup([{ id: 'm', spans: [['A'], ['B']] }], { watch });
+      const first = f.open();
+      const session = openSession(first.runtime, f.root, 'retry-recipient');
+      failSummary(first.client, 'A');
+      expect(
+        (await first.runtime.tick(f.monitorsDir, f.root)).emittedEventIds,
+      ).toEqual([]);
+      expect(retrySummaries(first.client)).toEqual(['A']);
+      repair(first.client, 'A');
+      first.client
+        .prepare(
+          'UPDATE monitor_state SET notify_state = ? WHERE monitor_id = ?',
+        )
+        .run(' {"suppressedUntil": false}', 'm');
+      const sql = 'SELECT * FROM monitor_state WHERE monitor_id = ?';
+      const before = first.client.prepare(sql).get('m');
+      first.client.close();
+      clock.advance(2_000);
+
+      const reopened = f.open();
+      const diagnostic = {
+        monitorId: 'm',
+        message: expect.stringContaining(f.root),
+      };
+      if (entryPoint === 'tick') {
+        const result = await reopened.runtime.tick(f.monitorsDir, f.root);
+        expect(result.emittedEventIds).toHaveLength(1);
+        expect(result.erroredObservations).toEqual([diagnostic]);
+      } else {
+        const errors: { monitorId: string; message: string }[] = [];
+        const handle = await reopened.runtime.watchMonitors(
+          f.monitorsDir,
+          f.root,
+          {
+            onError: (monitorId, error) =>
+              errors.push({ monitorId, message: error.message }),
+          },
+        );
+        try {
+          expect(handle.monitorIds).toEqual([]);
+          expect(errors).toEqual([diagnostic]);
+        } finally {
+          await handle.stop();
+        }
+      }
+
+      expect(eventSummaries(reopened.client)).toEqual(['A']);
+      expect(retrySummaries(reopened.client)).toEqual([]);
+      expect(f.calls).toHaveLength(1);
+      expect(watch).not.toHaveBeenCalled();
+      expect(reopened.client.prepare(sql).get('m')).toEqual(before);
+      expect(
+        JSON.parse(readFileSync(session.hookStatePath, 'utf8')),
+      ).toMatchObject({ unread: { normal: 1, total: 1 } });
+    },
+  );
 
   it('drains a due retry before observing newer input', async () => {
     const f = setup([{ id: 'm', spans: [['A'], ['B']] }]);

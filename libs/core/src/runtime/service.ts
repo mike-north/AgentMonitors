@@ -1854,10 +1854,25 @@ export class AgentMonitorRuntime {
       const state = this.store.getMonitorState(monitorId, workspacePath);
       const { pendingDebounce, pendingRollup, ...notifyState } =
         state.notifyState;
-      const observations =
-        (pendingDebounce?.observations.length ?? 0) +
-        (pendingRollup?.observations.length ?? 0);
-      if (observations === 0) continue;
+      const held = [
+        ...(pendingDebounce?.observations ?? []),
+        ...(pendingRollup?.observations ?? []),
+      ];
+      if (held.length === 0) continue;
+      // A receipt accounts only for holds whose captured route and pacing can
+      // be verified. Preserve incomplete captures for diagnosis and recovery.
+      try {
+        for (const envelope of held) {
+          validateCapturedNotifyEnvelope(envelope, monitorId);
+          notifyPolicyKey(envelope.monitor);
+        }
+      } catch {
+        throw new InvalidNotifyStateError(
+          monitorId,
+          workspacePath,
+          'held observation has incomplete captured semantics',
+        );
+      }
       this.store.setMonitorState(monitorId, workspacePath, {
         ...state,
         notifyState: {
@@ -1866,7 +1881,7 @@ export class AgentMonitorRuntime {
             monitorId,
             disposition,
             recordedAt: now.toISOString(),
-            observations,
+            observations: held.length,
           },
         },
       });
@@ -4212,27 +4227,16 @@ export class AgentMonitorRuntime {
     // before any observation or held work is admitted (002 §2.8, issue #562).
     this.reconcileVerifyArtifacts(now, workspacePath);
 
-    const invalidNotifyIds = this.reportBlockedNotifyStates(
-      result,
-      workspacePath,
-      acc,
-    );
+    this.reportBlockedNotifyStates(result, workspacePath, acc);
     // The workspace scan already reports local corruption. A global owner can
     // also have a damaged row in another scope, which blocked its retirement here.
-    for (const { monitorId, message } of blockedOwners.values()) {
-      if (
-        !acc.erroredObservations.some(
-          (error) => error.monitorId === monitorId && error.message === message,
-        )
-      ) {
-        acc.erroredObservations.push({ monitorId, message });
-      }
+    for (const error of blockedOwners.values()) {
+      this.recordInvalidNotifyState(acc, error);
     }
 
     // Persistent monitors (directory-authored). An unknown source is a hard tick
     // failure — the author can fix the file.
     for (const parsed of result.monitors) {
-      if (invalidNotifyIds.has(parsed.monitor.id)) continue;
       try {
         const monitor = this.revalidateDiscoveredMonitor(
           parsed.monitor,
@@ -4274,10 +4278,7 @@ export class AgentMonitorRuntime {
         );
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
-        acc.erroredObservations.push({
-          monitorId: error.monitorId,
-          message: error.message,
-        });
+        this.recordInvalidNotifyState(acc, error);
       }
     }
 
@@ -4289,11 +4290,7 @@ export class AgentMonitorRuntime {
     for (const record of this.store.listActiveEphemeralMonitors(
       workspacePath,
     )) {
-      if (
-        invalidNotifyIds.has(record.id) ||
-        blockedOwners.has(record.sessionId)
-      )
-        continue;
+      if (blockedOwners.has(record.sessionId)) continue;
       // A single bad ephemeral record must never abort the tick for every other
       // session's monitors. Unlike a scanned monitor (whose unknown source /
       // parse failure is an author-fixable, tick-aborting error), an ephemeral
@@ -4318,6 +4315,10 @@ export class AgentMonitorRuntime {
           record.sessionId,
         );
       } catch (error) {
+        if (error instanceof InvalidNotifyStateError) {
+          this.recordInvalidNotifyState(acc, error);
+          continue;
+        }
         acc.erroredObservations.push({
           monitorId: record.id,
           message: error instanceof Error ? error.message : String(error),
@@ -4495,6 +4496,21 @@ export class AgentMonitorRuntime {
     return { captured, current };
   }
 
+  /** Report a failed read once even when both discovery and admission see the same cell. */
+  private recordInvalidNotifyState(
+    acc: TickAccumulator,
+    { monitorId, message }: InvalidNotifyStateError,
+  ): boolean {
+    if (
+      acc.erroredObservations.some(
+        (error) => error.monitorId === monitorId && error.message === message,
+      )
+    )
+      return false;
+    acc.erroredObservations.push({ monitorId, message });
+    return true;
+  }
+
   /** Diagnose unreadable state and accepted holds whose definition cannot be admitted. */
   private reportBlockedNotifyStates(
     result: Awaited<ReturnType<typeof scanMonitors>>,
@@ -4512,7 +4528,7 @@ export class AgentMonitorRuntime {
     )) {
       if (state instanceof InvalidNotifyStateError) {
         invalidNotifyIds.add(monitorId);
-        acc.erroredObservations.push({ monitorId, message: state.message });
+        this.recordInvalidNotifyState(acc, state);
       } else if (
         !knownIds.has(monitorId) &&
         !monitorId.startsWith(EPHEMERAL_MONITOR_ID_PREFIX) &&
@@ -6511,7 +6527,6 @@ export class AgentMonitorRuntime {
     const tasks: Promise<void>[] = [];
 
     for (const parsed of result.monitors) {
-      if (invalidNotifyIds.has(parsed.monitor.id)) continue;
       try {
         const errorStart = startup.erroredObservations.length;
         const monitor = this.revalidateDiscoveredMonitor(
@@ -6614,21 +6629,24 @@ export class AgentMonitorRuntime {
                 return drained.blocked;
               })
             : undefined;
-          if (blocked) {
-            this.setWatchPolicy(
-              monitor.id,
-              workspacePath,
-              null,
-              monitor.filePath,
-            );
-            this.reportBlockedDrain(monitor, workspacePath, blocked, startup);
-          } else {
-            await this.prepareNotifyPolicy(monitor, workspacePath, startup);
-          }
-          // Startup may never receive a yield or tick. Publish committed projections
-          // to the workspace's hook files even for an idle or completed source.
-          if (startup.emittedEventIds.length > emittedStart) {
-            this.refreshWorkspaceSessions(workspacePath);
+          try {
+            if (blocked) {
+              this.setWatchPolicy(
+                monitor.id,
+                workspacePath,
+                null,
+                monitor.filePath,
+              );
+              this.reportBlockedDrain(monitor, workspacePath, blocked, startup);
+            } else {
+              await this.prepareNotifyPolicy(monitor, workspacePath, startup);
+            }
+          } finally {
+            // Publish committed retries even if the subsequent notify read
+            // fails and this source's watcher cannot start.
+            if (startup.emittedEventIds.length > emittedStart) {
+              this.refreshWorkspaceSessions(workspacePath);
+            }
           }
           for (const error of startup.erroredObservations.slice(errorStart)) {
             options.onError?.(error.monitorId, new Error(error.message));
@@ -6656,7 +6674,9 @@ export class AgentMonitorRuntime {
         }
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
-        reportInvalidState(error.monitorId, error);
+        if (this.recordInvalidNotifyState(startup, error)) {
+          reportInvalidState(error.monitorId, error);
+        }
       }
     }
 

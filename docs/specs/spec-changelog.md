@@ -9,6 +9,11 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-29 — Due retry drainage and held-envelope preservation (002 §2.7, §3 and §6.4)
+
+Eligible retries drain from their own persisted envelopes before notify validation. Retirement
+validates held observations and their captured semantics before writing discard receipts.
+
 ## 2026-11-29 — Malformed-row diagnostics preserve independent history and projection operations (002 §3, §5 and §7, 005 §11)
 
 Event history returns row-level tag diagnostics after applying scope and baseline filters. Bulk
