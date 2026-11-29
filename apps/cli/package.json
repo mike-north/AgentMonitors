@@ -38,11 +38,13 @@
     "commander": "^14.0.3",
     "glob": "^14.0.6",
     "is-agentic-tui": "^0.2.0",
+    "undici": "^7.28.0",
     "zod": "^4.6.7"
   },
   "license": "MIT",
   "devDependencies": {
-    "@types/node": "^22.15.0"
+    "@types/node": "^22.15.0",
+    "ajv": "^8.18.0"
   },
   "repository": {
     "type": "git",

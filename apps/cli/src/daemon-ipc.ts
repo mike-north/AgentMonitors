@@ -288,6 +288,10 @@ export interface DaemonServerOptions {
   runtime: AgentMonitorRuntime;
   socketPath: string;
   onStop?: () => void;
+  /** Read daemon-local Codex verification state for the report's active lead sessions. */
+  codexDeliveryStatus?: (
+    session: import('@agentmonitors/core').AgentSessionRecord,
+  ) => import('./codex-delivery.js').CodexSessionDeliveryStatus;
   /**
    * The `--reap-after-ms` value THIS daemon process is actually running with
    * (0 = disabled). Echoed back on `status` (see {@link DaemonStatusResult})
@@ -745,6 +749,7 @@ function handleRequest(
    * (disabled) rather than guessing a nonzero value nothing configured.
    */
   reapAfterMs?: number,
+  codexDeliveryStatus?: DaemonServerOptions['codexDeliveryStatus'],
 ): Promise<unknown> {
   switch (request.method) {
     case 'ping':
@@ -983,11 +988,21 @@ function handleRequest(
     }
     case 'doctor.report': {
       const params = doctorReportParamsSchema.parse(request.params);
-      return runtime.doctorReport({
+      const report = runtime.doctorReport({
         monitorsDir: params.monitorsDir,
         workspacePath: params.workspacePath,
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
       });
+      if (!codexDeliveryStatus) return report;
+      return report.then((result) => ({
+        ...result,
+        codexDelivery: result.leadSessions
+          .filter(
+            (session) =>
+              session.adapter === 'codex' && session.status === 'active',
+          )
+          .map(codexDeliveryStatus),
+      }));
     }
   }
 }
@@ -1081,6 +1096,7 @@ export function createDaemonServer({
   socketPath,
   onStop,
   reapAfterMs,
+  codexDeliveryStatus,
 }: DaemonServerOptions): {
   listen(): Promise<void>;
   close(): Promise<void>;
@@ -1188,7 +1204,15 @@ export function createDaemonServer({
       // daemon process (issue #292 review). One bad request must never take the
       // daemon down.
       void Promise.resolve()
-        .then(() => handleRequest(runtime, request, stop, reapAfterMs))
+        .then(() =>
+          handleRequest(
+            runtime,
+            request,
+            stop,
+            reapAfterMs,
+            codexDeliveryStatus,
+          ),
+        )
         .then((result) => {
           respond({ id: request.id, result });
         })
