@@ -50,26 +50,32 @@ function fixture() {
       `---\nwatch:\n  type: ${source}\n---\nInspect.\n`,
     );
   }
-  function insert(overrides: Partial<Omit<MonitorEventRecord, 'id'>> = {}) {
-    return store.insertEvent({
-      monitorId: 'history',
-      workspacePath,
-      sourceName: 'fixture',
-      urgency: 'high',
-      title: 'Fixture event',
-      body: '',
-      summary: '',
-      payload: {},
-      snapshotMetadata: {},
-      snapshotText: null,
-      diffText: null,
-      objectKey: null,
-      baselineStrategy: null,
-      tags: ['alpha'],
-      queryScope: { branch: 'main' },
-      createdAt: baseline,
-      ...overrides,
-    });
+  function insert(
+    overrides: Partial<Omit<MonitorEventRecord, 'id'>> = {},
+    previousContent?: string,
+  ) {
+    return store.insertEvent(
+      {
+        monitorId: 'history',
+        workspacePath,
+        sourceName: 'fixture',
+        urgency: 'high',
+        title: 'Fixture event',
+        body: '',
+        summary: '',
+        payload: {},
+        snapshotMetadata: {},
+        snapshotText: null,
+        diffText: null,
+        objectKey: null,
+        baselineStrategy: null,
+        tags: ['alpha'],
+        queryScope: { branch: 'main' },
+        createdAt: baseline,
+        ...overrides,
+      },
+      previousContent === undefined ? undefined : { previousContent },
+    );
   }
   function corruptTags(eventId: string) {
     db.$client
@@ -251,6 +257,105 @@ it.each(['notify state', 'event tags'] as const)(
           ),
         }),
       ]),
+    );
+    expect(f.db.$client.serialize()).toEqual(before);
+  },
+);
+
+it.each([
+  'missing definition with malformed notify state',
+  'valid definition',
+] as const)(
+  'scopes explain projection diffs to the event workspace for a %s',
+  async (definition) => {
+    const f = fixture();
+    const globalSession = f.runtime.openSession(
+      claudeCodeAdapter.createSessionInput({ hostSessionId: 'global-lead' }),
+    );
+    if (definition === 'valid definition') {
+      f.monitor('history');
+    } else {
+      f.db.$client
+        .prepare(
+          `INSERT INTO monitor_state (id, monitor_id, workspace_path, notify_state, updated_at)
+        VALUES ('broken', 'history', ?, ' {', 1)`,
+        )
+        .run(f.workspacePath);
+    }
+
+    const local = f.insert(
+      { objectKey: 'shared', snapshotText: 'local change' },
+      'before',
+    );
+    const foreign = f.insert(
+      {
+        workspacePath: `${f.workspacePath}-foreign`,
+        objectKey: 'shared',
+        snapshotText: 'foreign change',
+      },
+      'before',
+    );
+    const global = f.insert(
+      {
+        workspacePath: null,
+        objectKey: 'shared',
+        snapshotText: 'global change',
+      },
+      'before',
+    );
+    expect(f.projection.get(globalSession.id, foreign.id)).toMatchObject({
+      diff_text: expect.stringContaining('foreign change'),
+    });
+    const before = f.db.$client.serialize();
+
+    const report = await f.runtime.explainMonitor({
+      monitorId: 'history',
+      workspacePath: f.workspacePath,
+      monitorsDir: f.monitorsDir,
+      now,
+    });
+
+    expect(report.stages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'definition',
+          status: definition === 'valid definition' ? 'ok' : 'failure',
+        }),
+      ]),
+    );
+    if (definition !== 'valid definition') {
+      expect(report.stages).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'notify',
+            status: 'failure',
+            reason: expect.stringContaining(f.workspacePath),
+          }),
+        ]),
+      );
+    }
+    expect(report.events.map(({ id }) => id)).toEqual([global.id, local.id]);
+    expect(report.projections).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          eventId: local.id,
+          sessionId: f.session.id,
+          diffText: expect.stringContaining('local change'),
+        }),
+        expect.objectContaining({
+          eventId: local.id,
+          sessionId: globalSession.id,
+          diffText: expect.stringContaining('local change'),
+        }),
+        expect.objectContaining({
+          eventId: global.id,
+          sessionId: globalSession.id,
+          diffText: expect.stringContaining('global change'),
+        }),
+      ]),
+    );
+    expect(report.projections.map(({ eventId }) => eventId).sort()).toEqual(
+      [global.id, local.id, local.id].sort(),
     );
     expect(f.db.$client.serialize()).toEqual(before);
   },

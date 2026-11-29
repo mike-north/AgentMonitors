@@ -2939,14 +2939,19 @@ export class RuntimeStore {
     workspacePath?: string,
   ): MonitorDeliveryProjection[] {
     const conditions = [eq(monitorEvents.monitorId, monitorId)];
-    // Scope to the requested workspace's sessions plus workspace-agnostic
-    // (global) sessions. The inbox DB is global and the same monitorId can exist
-    // in multiple workspaces, so an unscoped query overcounts projections from
-    // other workspaces' sessions (issue #94 review, comment 3408123736).
+    // A global recipient can have projections for several workspaces under
+    // the same monitor ID. Scope both sides of the projection to this workspace
+    // or global scope.
     if (workspacePath !== undefined) {
-      const workspaceCondition = or(
-        eq(agentSessions.workspacePath, workspacePath),
-        isNull(agentSessions.workspacePath),
+      const workspaceCondition = and(
+        or(
+          eq(agentSessions.workspacePath, workspacePath),
+          isNull(agentSessions.workspacePath),
+        ),
+        or(
+          eq(monitorEvents.workspacePath, workspacePath),
+          isNull(monitorEvents.workspacePath),
+        ),
       );
       if (workspaceCondition) conditions.push(workspaceCondition);
     }

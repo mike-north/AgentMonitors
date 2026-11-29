@@ -9,6 +9,11 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-29 — Delivery projection diagnostics scope events and recipients (002 §10.7)
+
+Workspace diagnostics filter the joined event and recipient so a global session's projections from
+another workspace cannot appear in the report.
+
 ## 2026-11-29 — Due retry drainage and held-envelope preservation (002 §2.7, §3 and §6.4)
 
 Eligible retries drain from their own persisted envelopes before notify validation. Retirement

@@ -3218,10 +3218,11 @@ outcomes (Refs #574).
 The method MUST NOT mutate runtime state. **It MUST scope to the requested workspace.** The inbox DB
 is global (not per-workspace), so the same `monitorId` can exist in multiple workspaces; the
 materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events)
-and the delivery stage filters projections to that workspace's sessions (plus global sessions), so
-one workspace's report never counts another workspace's events or projections. If events exist but
-there is no lead session matching the workspace (including global sessions), the delivery stage
-reports that no lead session is registered. If the daemon socket is unavailable, the CLI does **not**
+and the delivery stage applies workspace scope to both the event and its recipient, including
+workspace-agnostic events and global sessions. A global session's projection of a foreign event
+is excluded from the report, including when malformed notify state accompanies a missing definition.
+If events exist but there is no lead session matching the workspace (including global sessions),
+the delivery stage reports that no lead session is registered. If the daemon socket is unavailable, the CLI does **not**
 fabricate a scheduling failure: because `explainMonitor` is a pure read over the persisted store, the
 CLI runs the **same** method in-process against the local SQLite DB (`explainMonitorInProcess`) and
 returns the real per-stage diagnosis built from the last persisted tick (#150). A monitor that fired
