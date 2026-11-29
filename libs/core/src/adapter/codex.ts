@@ -25,7 +25,10 @@ export const codexAdapter: AgentRuntimeAdapter = {
     // experiments/host-probe/results/codex-cli-0.172.0.json: hooks.PostCompact.fired
     'post-compact': 'PostCompact',
   },
-  defaultHookStatePath,
+  // A separate directory prevents equal host IDs from sharing Claude projections.
+  defaultHookStatePath(input) {
+    return defaultHookStatePath(input, 'codex-sessions');
+  },
   createSessionInput(input) {
     return {
       adapter: 'codex',
@@ -33,7 +36,7 @@ export const codexAdapter: AgentRuntimeAdapter = {
       agentIdentity: input.agentIdentity ?? input.hostSessionId,
       role: input.role ?? 'lead',
       ...(input.workspacePath ? { workspacePath: input.workspacePath } : {}),
-      hookStatePath: input.hookStatePath ?? defaultHookStatePath(input),
+      hookStatePath: input.hookStatePath ?? this.defaultHookStatePath(input),
     };
   },
   materializeHookState(state) {

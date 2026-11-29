@@ -36,6 +36,89 @@ const SOCKET = '/data/agentmonitors/workspaces/abc123/agentmonitors.sock';
 const CLI_VERSION = '1.4.0';
 const HOST_SESSION = 'host-session-1';
 
+it('requires separate hook evidence for equal host ids across adapters', () => {
+  const leads = [
+    { id: 'claude', hostSessionId: 'same', adapter: 'claude-code' },
+    { id: 'codex', hostSessionId: 'same', adapter: 'codex' },
+  ];
+  const base = {
+    leadHostSessionIds: ['same', 'same'],
+    leadSessions: leads,
+    heartbeats: [
+      heartbeat('hook', { hostSessionId: 'same', sessionId: 'codex' }),
+    ],
+  };
+  const first = computeTransportHealth(input(base)).transports.find(
+    (transport) => transport.name === 'hook',
+  );
+  expect(
+    first?.problems.some((problem) => problem.code === 'hook-lead-uncovered'),
+  ).toBe(true);
+  const both = computeTransportHealth(
+    input({
+      ...base,
+      heartbeats: [
+        ...base.heartbeats,
+        heartbeat('hook', { hostSessionId: 'same', sessionId: 'claude' }),
+      ],
+    }),
+  ).transports.find((transport) => transport.name === 'hook');
+  expect(
+    both?.problems.some((problem) => problem.code === 'hook-lead-uncovered'),
+  ).toBe(false);
+});
+
+it('identifies an uncovered Codex lead and recommends its hook', () => {
+  const leads = [
+    { id: 'claude', hostSessionId: 'same', adapter: 'claude-code' },
+    { id: 'codex', hostSessionId: 'same', adapter: 'codex' },
+  ];
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['same', 'same'],
+      leadSessions: leads,
+      heartbeats: [
+        heartbeat('hook', { hostSessionId: 'same', sessionId: 'claude' }),
+      ],
+    }),
+  );
+  const problem = health.transports
+    .find((transport) => transport.name === 'hook')
+    ?.problems.find((entry) => entry.code === 'hook-lead-uncovered');
+  expect(problem?.detail).toContain('same (Codex)');
+  expect(problem?.remediation).toContain('UserPromptSubmit');
+  expect(problem?.remediation).toContain(
+    'agentmonitors hook deliver --host codex',
+  );
+  expect(problem?.remediation).not.toContain('Claude');
+});
+
+it('does not require a Claude channel for a Codex lead covered by its hook', () => {
+  const leads = [
+    { id: 'claude', hostSessionId: 'same', adapter: 'claude-code' },
+    { id: 'codex', hostSessionId: 'same', adapter: 'codex' },
+  ];
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['same', 'same'],
+      leadSessions: leads,
+      heartbeats: [
+        heartbeat('channel', { hostSessionId: 'same', sessionId: 'claude' }),
+        heartbeat('hook', { hostSessionId: 'same', sessionId: 'codex' }),
+      ],
+    }),
+  );
+  const channel = health.transports.find(
+    (transport) => transport.name === 'channel',
+  );
+  expect(
+    channel?.problems.some(
+      (problem) => problem.code === 'channel-lead-uncovered',
+    ),
+  ).toBe(false);
+  expect(channel?.healthy).toBe(true);
+});
+
 function heartbeat(
   transport: TransportName,
   overrides: Partial<TransportHeartbeat> = {},

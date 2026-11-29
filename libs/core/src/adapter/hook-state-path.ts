@@ -6,10 +6,13 @@ import path from 'node:path';
  *
  * @internal
  */
-export function defaultHookStatePath(input: {
-  workspacePath?: string;
-  hostSessionId: string;
-}): string {
+export function defaultHookStatePath(
+  input: {
+    workspacePath?: string;
+    hostSessionId: string;
+  },
+  namespace: 'sessions' | 'codex-sessions' = 'sessions',
+): string {
   const encoded = Array.from(input.hostSessionId, (char) => {
     if (/^[A-Za-z0-9_-]$/.test(char)) return char;
     const codePoint = char.codePointAt(0);
@@ -21,7 +24,7 @@ export function defaultHookStatePath(input: {
   return path.join(
     input.workspacePath ?? process.cwd(),
     '.agentmonitors',
-    'sessions',
+    namespace,
     sessionDir,
     'hook-state.json',
   );

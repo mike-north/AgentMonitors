@@ -52,7 +52,7 @@ import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
  * failure mode undetectable: a channel server bound to workspace X cannot be
  * seen by a `doctor` run in workspace Y, because it wrote into X's directory.
  * A flat, data-root-wide registry lets `doctor` enumerate every transport on
- * the machine and match them by host session id, so "your session's channel is
+ * the machine and match them to sessions, so "your session's channel is
  * bound to a different workspace" is a finding rather than an absence.
  *
  * (A transport running under a genuinely different `HOME`/`XDG_DATA_HOME`
@@ -166,10 +166,14 @@ function sanitizeKey(key: string): string {
   return `${base}-${suffix}`;
 }
 
-function heartbeatPath(transport: TransportName, key: string): string {
+function heartbeatPath(
+  transport: TransportName,
+  key: string,
+  adapter?: string,
+): string {
   return path.join(
     transportRegistryDir(),
-    `${transport}-${sanitizeKey(key)}.json`,
+    `${transport}${transport === 'hook' && adapter === 'codex' ? '@codex' : ''}-${sanitizeKey(key)}.json`,
   );
 }
 
@@ -184,7 +188,8 @@ function heartbeatPath(transport: TransportName, key: string): string {
  * session's. Per-session keying is exactly what lets `doctor` ask "is *my*
  * session's transport bound to *my* workspace?" and "has *every* active lead
  * left its own evidence?" — see {@link heartbeatKey}'s body for why hook was
- * changed from per-workspace to per-session keying.
+ * changed from per-workspace to per-session keying. Codex hooks use a separate
+ * filename namespace so equal host IDs cannot overwrite Claude records.
  */
 export function heartbeatKey(
   transport: TransportName,
@@ -225,6 +230,8 @@ export interface WriteHeartbeatInput {
   socketPath: string;
   hostSessionId?: string;
   sessionId?: string;
+  /** Codex hook records occupy a distinct namespace from legacy Claude records. */
+  adapter?: string;
   startedAt?: Date;
   ttlMs?: number;
   lastDeliveryAt?: Date;
@@ -284,6 +291,7 @@ export function writeTransportHeartbeat(
       workspacePath,
       ...(input.hostSessionId ? { hostSessionId: input.hostSessionId } : {}),
     }),
+    input.adapter,
   );
   const lastDeliveryAt =
     input.lastDeliveryAt?.toISOString() ?? readExistingLastDeliveryAt(target);

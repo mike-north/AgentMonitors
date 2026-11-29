@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { codexAdapter } from './codex.js';
+import { claudeCodeAdapter } from './claude.js';
 
 describe('codexAdapter', () => {
   it('maps supported lifecycle hooks without an idle hook', () => {
@@ -14,7 +15,7 @@ describe('codexAdapter', () => {
       'post-compact': 'PostCompact',
     });
   });
-  it('uses the shared safe path and identifies its sessions', () => {
+  it('uses an isolated safe path and identifies its sessions', () => {
     const input = codexAdapter.createSessionInput({
       workspacePath: '/workspace',
       hostSessionId: '../x',
@@ -24,7 +25,7 @@ describe('codexAdapter', () => {
       path.join(
         '/workspace',
         '.agentmonitors',
-        'sessions',
+        'codex-sessions',
         '~2e~2e~2fx',
         'hook-state.json',
       ),
@@ -40,7 +41,7 @@ describe('codexAdapter', () => {
       path.join(
         '/workspace',
         '.agentmonitors',
-        'sessions',
+        'codex-sessions',
         'session_123-abc',
         'hook-state.json',
       ),
@@ -54,10 +55,19 @@ describe('codexAdapter', () => {
       path.join(
         '/workspace',
         '.agentmonitors',
-        'sessions',
+        'codex-sessions',
         '~2fvar~2ftmp~2fescape',
         'hook-state.json',
       ),
+    );
+  });
+  it('does not share the Claude projection path for the same host id', () => {
+    const input = { workspacePath: '/workspace', hostSessionId: 'same' };
+    expect(codexAdapter.defaultHookStatePath(input)).not.toBe(
+      claudeCodeAdapter.defaultHookStatePath(input),
+    );
+    expect(codexAdapter.createSessionInput(input).hookStatePath).toBe(
+      codexAdapter.defaultHookStatePath(input),
     );
   });
   it('honors explicit session settings and projects hook state', () => {
