@@ -86,6 +86,7 @@ describe('Codex delivery route output', () => {
                   hostSessionId: session.hostSessionId,
                   attachment,
                   delivery,
+                  hostMode: { mode: 'shared-daemon' },
                   ...(reason ? { reason } : {}),
                 },
               ],
@@ -103,6 +104,14 @@ describe('Codex delivery route output', () => {
           expect.stringContaining(
             `Codex "host-codex": ${attachment}, ${delivery}.`,
           ),
+        );
+        expect(log).toHaveBeenLastCalledWith(
+          expect.stringContaining(
+            `  Host mode: ${route === 'unverified' ? 'unknown' : 'shared-daemon'}`,
+          ),
+        );
+        expect(log).toHaveBeenLastCalledWith(
+          expect.stringContaining('codex-workspace-hooks'),
         );
         expect(log).toHaveBeenLastCalledWith(
           expect.stringContaining(
@@ -125,6 +134,9 @@ describe('Codex delivery route output', () => {
               hostSessionId: 'host-codex',
               attachment,
               delivery,
+              hostMode: {
+                mode: route === 'unverified' ? 'unknown' : 'shared-daemon',
+              },
               idleDelivery: 'hooks',
               wakeOnDelivery: 'no effect on Codex 0.172.0',
               ...(reason ? { reason } : {}),

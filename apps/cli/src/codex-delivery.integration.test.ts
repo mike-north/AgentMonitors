@@ -16,6 +16,7 @@ import { z } from 'zod';
 
 import { CodexControl } from './codex-control.js';
 import { CodexDelivery } from './codex-delivery.js';
+import { writeHostObservation } from './codex-host-mode.js';
 import { doctorCommand } from './commands/doctor.js';
 import { eventsCommand } from './commands/events.js';
 import {
@@ -565,6 +566,14 @@ describe('Codex delivery on the shared control socket', () => {
     const a = f.open('a');
     const b = f.open('b');
     const embedded = f.open('embedded', false);
+    writeHostObservation(f.root, 'a', Date.now(), {
+      kind: 'daemon',
+      flags: [],
+    });
+    writeHostObservation(f.root, 'embedded', Date.now(), {
+      kind: 'tui',
+      flags: ['--no-daemon'],
+    });
     f.open('wrong-workspace', false);
     f.fake.threads.set('wrong-workspace', { cwd: '/', turnId: 'other' });
     f.open('wrong-id', false);
@@ -578,6 +587,9 @@ describe('Codex delivery on the shared control socket', () => {
     f.emit('high', 'private-embedded', false, 60_000, undefined, embedded);
     const delivery = f.transport();
     await delivery.poll();
+    expect(
+      f.fake.wire.some(({ method }) => method === 'thread/loaded/list'),
+    ).toBe(true);
     expect(
       f.fake.surfaces.map(({ params }) => params['threadId']).sort(),
     ).toEqual(['a', 'b']);
@@ -604,14 +616,67 @@ describe('Codex delivery on the shared control socket', () => {
           hostSessionId: 'a',
           attachment: 'shared daemon',
           delivery: 'push available',
+          hostMode: { mode: 'shared-daemon' },
         }),
         expect.objectContaining({
           hostSessionId: 'embedded',
           attachment: 'unknown',
           delivery: 'hooks only',
+          hostMode: expect.objectContaining({
+            mode: 'embedded',
+            cause: '--no-daemon',
+          }),
         }),
       ]),
     );
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const previousExitCode = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'text',
+        ],
+        { from: 'user' },
+      );
+      expect(String(log.mock.lastCall?.[0])).toContain(
+        'Host mode: embedded (--no-daemon)',
+      );
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      expect(JSON.parse(String(log.mock.lastCall?.[0])).codexDelivery).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            hostSessionId: 'embedded',
+            delivery: 'hooks only',
+            hostMode: expect.objectContaining({
+              mode: 'embedded',
+              cause: '--no-daemon',
+            }),
+          }),
+        ]),
+      );
+    } finally {
+      process.exitCode = previousExitCode;
+      log.mockRestore();
+    }
     expect(
       f.runtime
         .listSessions()
