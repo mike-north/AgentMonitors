@@ -9,6 +9,12 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-30 — Run serial daemon and build script tests on separate CI runners (004 §2.10) — Refs #731
+
+The unconditional workspace, serial daemon, and build script jobs each have a 30-minute
+timeout and run in parallel. Main's required `Check And Test` status now reports success
+only when all three jobs succeed. Local `pnpm verify` keeps its sequential order.
+
 ## 2026-11-30 — Delivery projection diagnostics scope events and recipients (002 §10.7) — Refs #725
 
 Explain and doctor previously filtered projections by recipient workspace alone. They now scope

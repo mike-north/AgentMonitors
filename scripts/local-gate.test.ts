@@ -5,6 +5,7 @@
  * These tests deliberately reject unfamiliar shell syntax rather than infer
  * that a command hidden in a conditional or an echo will actually execute.
  */
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -22,11 +23,14 @@ interface IStep {
 
 /** Jobs are classified explicitly; a new job must not disappear from the audit. */
 interface IWorkflow {
+  readonly on?: { readonly pull_request?: unknown };
   readonly jobs: Record<
     string,
     {
       readonly steps: readonly IStep[];
+      readonly name?: string;
       readonly 'runs-on'?: string;
+      readonly 'timeout-minutes'?: number;
       readonly if?: unknown;
       readonly 'continue-on-error'?: unknown;
     }
@@ -67,6 +71,31 @@ const ciOnly: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+const perPrJobs: Readonly<Record<string, readonly string[]>> = {
+  test: [
+    'pnpm check',
+    'pnpm check:api-report',
+    'pnpm test',
+    'pnpm test:standalone-consumer',
+    'pnpm test:e2e-fresh-install-hooks',
+  ],
+  'serial-tests': ['pnpm test:serial'],
+  'script-tests': ['pnpm build', 'pnpm test:scripts'],
+};
+
+// Local jobs share a checkout. Keep the suite order and build first.
+const localOrder = [
+  'pnpm build',
+  'pnpm check',
+  'pnpm check:api-report',
+  'pnpm test',
+  'pnpm test:serial',
+  'pnpm test:scripts',
+  'pnpm test:standalone-consumer',
+  'pnpm test:e2e-fresh-install-hooks',
+  'pnpm publish:packages:dry-run',
+];
+
 /** Compare fail-closed command chains, preserving the serial suite's isolation. */
 function assertLocalGate(
   candidate: IWorkflow,
@@ -78,13 +107,16 @@ function assertLocalGate(
   for (const key of Object.keys(candidate)) {
     expect(['name', 'on', 'jobs']).toContain(key);
   }
+  const validationJobs = [
+    ...Object.keys(perPrJobs),
+    'publish-dry-run',
+    ...Object.keys(ciOnly),
+  ];
   expect(Object.keys(candidate.jobs).sort()).toEqual(
-    ['test', 'publish-dry-run', ...Object.keys(ciOnly)].sort(),
+    [...validationJobs, 'required-checks'].sort(),
   );
   const commands: string[] = [];
-  // CI job mappings are unordered. Derive the local sequence from the test
-  // job before release validation, while preserving step order within each.
-  for (const id of ['test', 'publish-dry-run', ...Object.keys(ciOnly)]) {
+  for (const id of validationJobs) {
     const job = candidate.jobs[id];
     if (!(id in ciOnly)) {
       // Portable commands assume the root checkout on CI's Ubuntu host.
@@ -133,10 +165,11 @@ function assertLocalGate(
       ).toEqual(ciOnly[id]);
       continue;
     }
-    if (id === 'test') {
+    if (id in perPrJobs) {
       expect(job).not.toHaveProperty('if');
       // A skipped prerequisite skips this job even without an explicit if.
       expect(job).not.toHaveProperty('needs');
+      expect(runs.map((step) => step.run)).toEqual(perPrJobs[id]);
     }
     expect(job).not.toHaveProperty('continue-on-error');
     for (const step of runs) {
@@ -146,39 +179,19 @@ function assertLocalGate(
       commands.push(step.run ?? '');
     }
   }
-  // The issue's required outcomes cannot vanish from both sides together.
-  for (const name of [
-    'check',
-    'check:api-report',
-    'test',
-    'test:serial',
-    'test:scripts',
-    'test:standalone-consumer',
-    'test:e2e-fresh-install-hooks',
-  ]) {
-    expect(
-      candidate.jobs.test.steps.some((step) => step.run === `pnpm ${name}`),
-    ).toBe(true);
-  }
-  expect(commands).toContain('pnpm build');
-  expect(commands).toContain('pnpm publish:packages:dry-run');
-  // Build first, then CI's test sequence, then the publish guard. CI repeats
-  // test:scripts in its separate job; one execution covers both obligations.
-  const expected = [
-    'pnpm build',
-    ...new Set(commands.filter((command) => command !== 'pnpm build')),
-  ];
-  expect(scripts.verify?.split(/\s*&&\s*/)).toEqual(expected);
-  for (const command of expected) {
+  // CI repeats test:scripts in the publish guard. One local run covers both.
+  const verify = scripts.verify?.split(/\s*&&\s*/) ?? [];
+  expect(verify).toEqual(localOrder);
+  expect([...new Set(commands)].sort()).toEqual([...localOrder].sort());
+  for (const command of localOrder) {
     expect(scripts[command.slice('pnpm '.length)]).toBeTruthy();
   }
 }
 
-/** A complete fixture derived from CI, independent of whether verify exists yet. */
+/** A complete fixture independent of the package's actual verify command. */
 const completeScripts = {
   ...pkg.scripts,
-  verify:
-    'pnpm build && pnpm check && pnpm check:api-report && pnpm test && pnpm test:serial && pnpm test:scripts && pnpm test:standalone-consumer && pnpm test:e2e-fresh-install-hooks && pnpm publish:packages:dry-run',
+  verify: localOrder.join(' && '),
 };
 
 describe('local verification gate (issue #458)', () => {
@@ -237,12 +250,14 @@ describe('local verification gate (issue #458)', () => {
     );
   });
 
-  it('rejects prerequisites that can skip the mandatory test job', () => {
-    const changed = structuredClone(workflow);
-    const job = { ...changed.jobs.test, needs: 'website-link-check' };
-    changed.jobs.test = job;
-    expect(() => assertLocalGate(changed, completeScripts)).toThrow();
-  });
+  it.each(Object.keys(perPrJobs))(
+    'rejects prerequisites that can skip the mandatory %s job',
+    (id) => {
+      const changed = structuredClone(workflow);
+      changed.jobs[id] = { ...changed.jobs[id], needs: 'website-link-check' };
+      expect(() => assertLocalGate(changed, completeScripts)).toThrow();
+    },
+  );
 
   it('rejects the old build/check/test gate', () => {
     expect(() =>
@@ -317,9 +332,9 @@ describe('local verification gate (issue #458)', () => {
     'rejects weakened CI steps: %j',
     (weakening) => {
       const changed = structuredClone(workflow);
-      changed.jobs.test = {
-        ...changed.jobs.test,
-        steps: changed.jobs.test.steps.map((step) =>
+      changed.jobs['serial-tests'] = {
+        ...changed.jobs['serial-tests'],
+        steps: changed.jobs['serial-tests'].steps.map((step) =>
           step.run === 'pnpm test:serial' ? { ...step, ...weakening } : step,
         ),
       };
@@ -355,6 +370,70 @@ describe('local verification gate (issue #458)', () => {
       'NX_TUI=false nx run-many --target=test --exclude=agentmonitors-workspace',
     );
   });
+});
+
+describe('required Check And Test status (issue #731)', () => {
+  const gate = workflow.jobs['required-checks'];
+  const resultExpressions = {
+    WORKSPACE_RESULT: '${{ needs.test.result }}',
+    SERIAL_RESULT: '${{ needs.serial-tests.result }}',
+    SCRIPT_RESULT: '${{ needs.script-tests.result }}',
+  };
+  const success = Object.fromEntries(
+    Object.keys(resultExpressions).map((key) => [key, 'success']),
+  );
+
+  it('depends on all three independent validation jobs', () => {
+    expect(gate).toMatchObject({
+      name: 'Check And Test',
+      needs: Object.keys(perPrJobs),
+      if: '${{ always() }}',
+      'runs-on': 'ubuntu-latest',
+      'timeout-minutes': 5,
+    });
+    expect(gate).not.toHaveProperty('continue-on-error');
+    expect(
+      Object.values(workflow.jobs).filter(
+        (job) => job.name === 'Check And Test',
+      ),
+    ).toEqual([gate]);
+    expect(workflow.on?.pull_request).toBeNull();
+    expect(gate.steps).toEqual([
+      {
+        name: 'Require all validation jobs to pass',
+        env: resultExpressions,
+        run: expect.any(String),
+      },
+    ]);
+  });
+
+  it.each(Object.keys(perPrJobs))(
+    'keeps %s within the original 30-minute limit',
+    (id) => {
+      expect(workflow.jobs[id]['timeout-minutes']).toBe(30);
+    },
+  );
+
+  it('passes when all validation jobs succeed', () => {
+    const result = spawnSync('bash', ['-ec', gate.steps[0].run ?? ''], {
+      env: success,
+      timeout: 2_000,
+    });
+    expect(result.status).toBe(0);
+  });
+
+  it.each(['failure', 'cancelled', 'skipped', ''])(
+    'blocks merge when any validation job reports %j',
+    (outcome) => {
+      for (const key of Object.keys(resultExpressions)) {
+        const result = spawnSync('bash', ['-ec', gate.steps[0].run ?? ''], {
+          env: { ...success, [key]: outcome },
+          timeout: 2_000,
+        });
+        expect(result.status, key).toBe(1);
+      }
+    },
+  );
 });
 
 /** The advisory gate has its own security cadence, separate from ci.yml parity. */
