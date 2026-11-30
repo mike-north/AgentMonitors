@@ -9,6 +9,7 @@ import {
   desc,
   eq,
   gt,
+  gte,
   inArray,
   isNotNull,
   isNull,
@@ -111,6 +112,8 @@ import {
 } from './message-policy.js';
 import { registerStoreWriter } from './store-writer.js';
 import { isVerifyScratchObjectKey } from './verify-scratch-key.js';
+import { readNotifyState } from './notify-state-reader.js';
+import { eventTagsError, readEventTags } from './event-tags.js';
 
 type InternalInboxDb = BetterSQLite3Database<
   typeof import('../inbox/schema.js')
@@ -159,6 +162,7 @@ function rowToSession(
 
 function rowToEvent(
   row: typeof monitorEvents.$inferSelect,
+  tags = readEventTags(row.tags),
 ): MonitorEventRecord {
   return {
     id: row.id,
@@ -177,10 +181,21 @@ function rowToEvent(
     baselineStrategy: row.baselineStrategy ?? null,
     wakeOnDelivery: row.wakeOnDelivery,
     queryScope: parseJson(row.queryScope, {}),
-    tags: parseJson(row.tags, []),
+    ...(tags === undefined
+      ? { tags: [], tagsError: eventTagsError(row.id) }
+      : { tags }),
     createdAt: row.createdAt,
     definitionFingerprint: row.definitionFingerprint ?? null,
+    acquiredAt: row.acquiredAt ?? null,
   };
+}
+
+/** A damaged event stays pending while readable siblings can be selected. */
+function readDeliveryEvent(
+  row: typeof monitorEvents.$inferSelect,
+): MonitorEventRecord | undefined {
+  const tags = readEventTags(row.tags);
+  return tags === undefined ? undefined : rowToEvent(row, tags);
 }
 
 function rowToEphemeralMonitor(
@@ -507,6 +522,15 @@ function notInterpretSuppressed() {
  */
 function notNetSuppressed() {
   return isNull(sessionEventState.netSuppressedAt);
+}
+
+function unreadProjection(sessionId: string) {
+  return and(
+    eq(sessionEventState.sessionId, sessionId),
+    isNull(sessionEventState.acknowledgedAt),
+    notInterpretSuppressed(),
+    notNetSuppressed(),
+  );
 }
 
 function scopeMatches(
@@ -988,7 +1012,7 @@ export class RuntimeStore {
         ? { lastObservationAt: row.lastObservationAt }
         : {}),
       sourceState: parseJson(row.sourceState, {}),
-      notifyState: parseJson(row.notifyState, {}),
+      notifyState: readNotifyState(row.notifyState, monitorId, workspacePath),
     };
   }
 
@@ -1906,6 +1930,7 @@ export class RuntimeStore {
             queryScope: JSON.stringify(input.queryScope),
             tags: JSON.stringify(input.tags),
             createdAt: input.createdAt,
+            acquiredAt: input.acquiredAt ?? null,
             definitionFingerprint: input.definitionFingerprint,
           })
           .run();
@@ -2209,7 +2234,9 @@ export class RuntimeStore {
     if (!row) {
       throw new Error(`Event not found: ${id}`);
     }
-    return rowToEvent(row);
+    const tags = readEventTags(row.tags);
+    if (tags === undefined) throw new Error(eventTagsError(id));
+    return rowToEvent(row, tags);
   }
 
   listEvents(query: EventQuery = {}): MonitorEventRecord[] {
@@ -2229,7 +2256,30 @@ export class RuntimeStore {
     if (workspaceCondition) conditions.push(workspaceCondition);
 
     const nowMs = Date.now();
-    let rows = query.sessionId
+    const requestedTags = query.tags;
+    const requestedScope = query.scope;
+    const matchesEvent = (row: typeof monitorEvents.$inferSelect): boolean => {
+      if (
+        requestedScope &&
+        !scopeMatches(parseJson(row.queryScope, {}), requestedScope)
+      )
+        return false;
+      if (!requestedTags?.length) return true;
+      const tags = readEventTags(row.tags);
+      return (
+        tags !== undefined && requestedTags.every((tag) => tags.includes(tag))
+      );
+    };
+    if (query.sessionId && query.sinceBaseline) {
+      conditions.push(
+        gte(
+          monitorEvents.createdAt,
+          this.getSessionById(query.sessionId).baselineAt,
+        ),
+      );
+    }
+
+    return query.sessionId
       ? asInternalDb(this.db)
           .select({
             event: monitorEvents,
@@ -2253,6 +2303,7 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
+          .filter(({ event }) => matchesEvent(event))
           .map((row) => {
             const messageState = messageStateForProjection(row.state, nowMs);
             return {
@@ -2296,24 +2347,8 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
-          .map(rowToEvent);
-
-    if (query.tags?.length) {
-      rows = rows.filter((row) =>
-        query.tags?.every((tag) => row.tags.includes(tag)),
-      );
-    }
-
-    if (query.scope) {
-      rows = rows.filter((row) => scopeMatches(row.queryScope, query.scope));
-    }
-
-    if (query.sessionId && query.sinceBaseline) {
-      const session = this.getSessionById(query.sessionId);
-      rows = rows.filter((row) => row.createdAt >= session.baselineAt);
-    }
-
-    return rows;
+          .filter(matchesEvent)
+          .map((row) => rowToEvent(row));
   }
 
   saveSnapshot(input: {
@@ -3067,8 +3102,6 @@ export class RuntimeStore {
     sessionId: string,
     urgency?: 'low' | 'normal' | 'high',
   ): MonitorEventRecord[] {
-    const conditions = [eq(sessionEventState.sessionId, sessionId)];
-    if (urgency) conditions.push(eq(monitorEvents.urgency, urgency));
     const rows = asInternalDb(this.db)
       .select({
         event: monitorEvents,
@@ -3078,15 +3111,25 @@ export class RuntimeStore {
       .innerJoin(monitorEvents, eq(sessionEventState.eventId, monitorEvents.id))
       .where(
         and(
-          ...conditions,
-          isNull(sessionEventState.acknowledgedAt),
-          notInterpretSuppressed(),
-          notNetSuppressed(),
+          unreadProjection(sessionId),
+          urgency ? eq(monitorEvents.urgency, urgency) : undefined,
         ),
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
-    return rows.map((row) => rowToEvent(row.event));
+    return rows
+      .map(({ event }) => readDeliveryEvent(event))
+      .filter((event) => event !== undefined);
+  }
+
+  /** Select acknowledgement candidates using only the recipient's projections. @internal */
+  unreadEventIdsForSession(sessionId: string): string[] {
+    return asInternalDb(this.db)
+      .select({ eventId: sessionEventState.eventId })
+      .from(sessionEventState)
+      .where(unreadProjection(sessionId))
+      .all()
+      .map(({ eventId }) => eventId);
   }
 
   pendingEventsForSession(
@@ -3126,15 +3169,16 @@ export class RuntimeStore {
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
-    return rows.map(({ event, state }) => {
-      const record = rowToEvent(event);
+    return rows.flatMap(({ event, state }) => {
+      const record = readDeliveryEvent(event);
+      if (!record) return [];
       const messageState = messageStateForProjection(state, nowMs);
       if (messageState === 'needs-attention') {
         record.title = 'Message needs-attention (acknowledgement required)';
       } else if (state.messageDueAtMs !== null) {
         record.title = 'Message resurfaced (acknowledgement required)';
       }
-      return record;
+      return [record];
     });
   }
 
@@ -3672,6 +3716,8 @@ export class RuntimeStore {
       // including when a prior claim has re-anchored it since the caller's read.
       // Supplied text is never authoritative; stale, forged or foreign overlays
       // cannot replace persisted artifacts or the requested recipient's state.
+      // A reservation already selected these identities. Tags can become
+      // unreadable before commit without changing which endpoint was rendered.
       return {
         ...rowToEvent(row.event),
         ...(projectionDiff != null && requestsRecipientDiff

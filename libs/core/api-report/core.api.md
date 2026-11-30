@@ -969,6 +969,12 @@ export type MonitorDeliveryState = 'unread' | 'claimed' | 'acknowledged';
 export interface MonitorDoctorReport {
     duplicateIds: DuplicateMonitorId[];
     ephemeralMonitorWork?: EphemeralMonitorWork[];
+    eventTagErrors?: {
+        eventId: string;
+        monitorId: string;
+        workspacePath: string | null;
+        error: string;
+    }[];
     // (undocumented)
     generatedAt: Date;
     hasLeadSession: boolean;
@@ -980,6 +986,11 @@ export interface MonitorDoctorReport {
     // (undocumented)
     monitorsDir: string;
     monitorsDirExists: boolean;
+    notifyStateErrors?: {
+        monitorId: string;
+        workspacePath: string;
+        error: string;
+    }[];
     orphanedMonitorWork?: OrphanedMonitorWork[];
     parseErrors: DoctorParseError[];
     workspacePath: string;
@@ -987,6 +998,7 @@ export interface MonitorDoctorReport {
 
 // @public (undocumented)
 export interface MonitorEventRecord {
+    acquiredAt?: Date | null;
     baselineStrategy: 'incremental' | 'net' | null;
     // (undocumented)
     body: string;
@@ -1015,8 +1027,8 @@ export interface MonitorEventRecord {
     sourceName: string;
     // (undocumented)
     summary: string;
-    // (undocumented)
     tags: string[];
+    tagsError?: string;
     // (undocumented)
     title: string;
     // (undocumented)
@@ -1828,6 +1840,8 @@ export class RuntimeStore {
     status(): RuntimeStatus;
     // (undocumented)
     touchSession(sessionId: string): void;
+    // @internal
+    unreadEventIdsForSession(sessionId: string): string[];
     // (undocumented)
     unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high'): MonitorEventRecord[];
     // @internal
@@ -2067,6 +2081,7 @@ export interface SpawnedProcessTarget {
 
 // @public (undocumented)
 export interface StoredObservationEnvelope {
+    acquiredAtMs?: number | undefined;
     effectiveUrgency: Urgency;
     // (undocumented)
     monitor: MonitorDefinition;

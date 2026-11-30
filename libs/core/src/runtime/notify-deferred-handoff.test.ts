@@ -470,3 +470,129 @@ it('refuses a retained poll result whose source baseline another connection adva
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("retains the later deadline when an older deferred poll joins another runtime's batch", async () => {
+  vi.useFakeTimers();
+  const start = Date.parse('2026-03-20T08:00:00Z');
+  vi.setSystemTime(start);
+  const root = mkdtempSync(path.join(tmpdir(), 'notify-deferred-deadline-'));
+  const dir = path.join(root, 'monitors');
+  mkdirSync(dir);
+  const file = path.join(dir, 'held.md');
+  const dbPath = path.join(root, 'state.sqlite');
+  const db = createDb(dbPath);
+  const client = (db as unknown as { $client: Database }).$client;
+  const store = new RuntimeStore(db);
+  const started = deferred<undefined>();
+  const result = deferred<ObservationResult>();
+  let calls = 0;
+  const registry = new SourceRegistry();
+  registry.register({
+    name: 'handoff-source',
+    stateful: true,
+    scopeSchema: { type: 'object' },
+    async observe() {
+      calls++;
+      if (calls === 1)
+        return {
+          observations: [{ title: 'initial' }],
+          nextState: { cursor: 1 },
+        };
+      if (calls === 2) {
+        started.resolve(undefined);
+        return result.promise;
+      }
+      return { observations: [] };
+    },
+  });
+  const runtime = new AgentMonitorRuntime(store, registry, [claudeCodeAdapter]);
+  const edit = (seconds: number) =>
+    writeFileSync(
+      file,
+      `---\nwatch:\n  type: handoff-source\n  interval: 1s\nurgency: normal\nnotify:\n  strategy: debounce\n  settle-for: ${seconds}s\n---\nInspect\n`,
+    );
+  let otherClient: Database | undefined;
+  let reopenedClient: Database | undefined;
+  let slow: Promise<unknown> | undefined;
+  try {
+    edit(30);
+    await runtime.tick(dir, root);
+    vi.setSystemTime(start + 1_000);
+    slow = runtime.tick(dir, root);
+    await started.promise;
+    edit(15);
+    client.exec(
+      "CREATE TRIGGER fault BEFORE INSERT ON monitor_events BEGIN SELECT RAISE(FAIL, 'drain fault'); END",
+    );
+    await runtime.tick(dir, root);
+    vi.setSystemTime(start + 5_000);
+    result.resolve({ observations: [{ title: 'older' }] });
+    await slow;
+    client.exec('DROP TRIGGER fault');
+    const otherDb = createDb(dbPath);
+    otherClient = (otherDb as unknown as { $client: Database }).$client;
+    const otherStore = new RuntimeStore(otherDb);
+    const otherRegistry = new SourceRegistry();
+    otherRegistry.register({
+      name: 'handoff-source',
+      stateful: true,
+      scopeSchema: { type: 'object' },
+      async observe() {
+        return { observations: [{ title: 'newer' }] };
+      },
+    });
+    const otherRuntime = new AgentMonitorRuntime(otherStore, otherRegistry, [
+      claudeCodeAdapter,
+    ]);
+    vi.setSystemTime(start + 10_000);
+    await otherRuntime.tick(dir, root);
+    expect(otherStore.getMonitorState('held', root).sourceState).toEqual({
+      cursor: 1,
+    });
+    expect(
+      otherStore.getMonitorState('held', root).notifyState.pendingDebounce
+        ?.dueAt,
+    ).toBe(new Date(start + 25_000).toISOString());
+    vi.setSystemTime(start + 11_000);
+    await runtime.tick(dir, root);
+    expect(
+      store
+        .getMonitorState('held', root)
+        .notifyState.pendingDebounce?.observations.map(
+          (e) => e.observation.title,
+        ),
+    ).toEqual(['newer', 'older']);
+    expect(
+      store.getMonitorState('held', root).notifyState.pendingDebounce?.dueAt,
+    ).toBe(new Date(start + 25_000).toISOString());
+    client.close();
+    otherClient.close();
+    const reopened = createDb(dbPath);
+    reopenedClient = (reopened as unknown as { $client: Database }).$client;
+    const reopenedStore = new RuntimeStore(reopened);
+    const reopenedRuntime = new AgentMonitorRuntime(reopenedStore, registry, [
+      claudeCodeAdapter,
+    ]);
+    vi.setSystemTime(start + 24_999);
+    await reopenedRuntime.tick(dir, root);
+    expect(
+      reopenedStore.getMonitorState('held', root).notifyState.pendingDebounce
+        ?.observations,
+    ).toHaveLength(2);
+    vi.setSystemTime(start + 25_000);
+    await reopenedRuntime.tick(dir, root);
+    expect(
+      reopenedStore.getMonitorState('held', root).notifyState.pendingDebounce,
+    ).toBeUndefined();
+    expect(reopenedStore.listEvents().map((event) => event.summary)).toEqual(
+      expect.arrayContaining(['older', 'newer']),
+    );
+  } finally {
+    result.resolve({ observations: [] });
+    if (slow) await slow;
+    if (client.open) client.close();
+    if (otherClient?.open) otherClient.close();
+    if (reopenedClient?.open) reopenedClient.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
