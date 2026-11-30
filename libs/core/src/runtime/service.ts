@@ -2099,6 +2099,22 @@ export class AgentMonitorRuntime {
     return this.store.listSessions();
   }
 
+  /**
+   * Record the endpoint verified for an active lead in the observed workspace.
+   * A verification result must not reopen a closed or moved session or refresh its liveness.
+   */
+  setSessionTransportBinding(
+    sessionId: string,
+    workspacePath: string,
+    binding: AgentSessionRecord['transportBinding'] | null,
+  ): boolean {
+    return this.store.setSessionTransportBinding(
+      sessionId,
+      workspacePath,
+      binding,
+    );
+  }
+
   listEvents(query: EventQuery = {}) {
     return this.store.listEvents(query);
   }
@@ -3498,12 +3514,16 @@ export class AgentMonitorRuntime {
     sessionId: string,
     lifecycle: DeliveryLifecycle,
     maxEvents?: number,
+    options?: {
+      /** Background transport polling is not evidence of session activity. */
+      passive?: boolean;
+    },
   ): DeliveryReservation | null {
-    this.store.touchSession(sessionId);
+    if (!options?.passive) this.store.touchSession(sessionId);
     const now = new Date();
     const decision = this.decideDelivery(sessionId, lifecycle, maxEvents, now);
     if (!decision) return null;
-    const reservationId = this.reservations.add({
+    const { reservationId, expiresAt } = this.reservations.add({
       sessionId: decision.sessionId,
       candidates: decision.candidates,
       isRecap: decision.isRecap,
@@ -3515,7 +3535,18 @@ export class AgentMonitorRuntime {
     // advertising them as claimable while the push is in flight (issue #300).
     // This writes only the derived hook-state cache — it does NOT claim the rows.
     this.refreshHookState(decision.sessionId);
-    return { reservationId, claim: decision.claim };
+    return {
+      reservationId,
+      claim: decision.claim,
+      expiresAt,
+      canWake:
+        decision.candidates.length > 0 &&
+        decision.candidates.every(
+          (event) =>
+            event.monitorId !== POST_MONITOR_ID &&
+            event.wakeOnDelivery === true,
+        ),
+    };
   }
 
   /**

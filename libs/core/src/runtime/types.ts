@@ -349,6 +349,10 @@ export interface DeliveryClaim {
 export interface DeliveryReservation {
   reservationId: string;
   claim: DeliveryClaim;
+  /** Wake consent for the entire leased row set, including rows represented by reminders. */
+  canWake: boolean;
+  /** Epoch milliseconds when the reservation ceases to exclude competing surfaces. */
+  expiresAt: number;
 }
 
 export interface SessionEventFilter {

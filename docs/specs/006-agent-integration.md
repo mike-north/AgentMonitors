@@ -1670,6 +1670,12 @@ Codex matrix cell to _current_. The remaining §11.6 gates and #316 remain open.
 
 ### 11.8 Codex app-server transport (_target_)
 
+**Status: current** for daemon binding verification, settled-high active steering,
+reservation settlement, and doctor reporting of live binding and verification failure.
+The pinned host lacks the idle-safety evidence required below, so idle reservations
+are released for hooks. Idle wake, supported-host acceptance for idle injection,
+and attachment discovery beyond control binding evidence remain target.
+
 The daemon-side Codex transport, outside the host-agnostic runtime, consumes `DeliveryClaim`s
 through §2 and §4.5.1. At session open it records a binding only for a Codex lead session whose
 hook `session_id` is verified as a loaded thread on the shared control socket and whose thread
@@ -1748,11 +1754,14 @@ by successful commit still prevents a racing hook from surfacing the same claim.
 
 The in-flight lease and committed claimed state are the shared dedup boundary with hook fallback
 (§4.5); neither surfacing nor commit acknowledges any row (BP2). A hook racing a live reservation
-cannot surface the same claim. Explicit acknowledgement remains separate. Direct-post offers retain
-their distinct preparation and consumption rules in §4.5.1.
+cannot surface the same claim. Explicit acknowledgement remains separate. The Codex app-server
+transport MUST release any reservation containing a direct post before preparation or send,
+including batches that also contain monitor events. The hook path can then prepare and present
+the offer under §4.5.1, which defines no restoration after a rejected push.
 
-Transport integration tests MUST use a fake app-server that validates requests against the pinned
-schema and cover successful active steer, successful safe idle injection, app-server unavailable at
+Transport integration tests MUST verify that a final direct-post offer remains available to hooks
+exactly once when the verified client closes before writing. They MUST use a fake app-server that
+validates requests against the pinned schema and cover successful active steer, successful safe idle injection, app-server unavailable at
 send, Codex restart and reconnect mid-session, and isolation between two independently bound push
 sessions. Transport validation MUST cover a user turn starting between idle observation and send and assert
 that no idle-only claim surfaces in that intervening turn. Acceptance for safe idle injection MUST

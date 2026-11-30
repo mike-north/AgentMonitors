@@ -56,13 +56,16 @@ export class AgentMonitorRuntime {
         runId: string;
         now?: Date;
     }): VerifyArtifactCleanupResult;
-    reserveDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number): DeliveryReservation | null;
+    reserveDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number, options?: {
+        passive?: boolean;
+    }): DeliveryReservation | null;
     retractObjectEvents(input: {
         workspacePath?: string | null;
         monitorId: string;
         objectKey: string;
         eventIds: string[];
     }): number;
+    setSessionTransportBinding(sessionId: string, workspacePath: string, binding: AgentSessionRecord['transportBinding'] | null): boolean;
     skipMaterializationRetry(input: MaterializationRetrySkipInput): MaterializationRetryRepairResult;
     // (undocumented)
     status(): RuntimeStatus;
@@ -310,8 +313,10 @@ export type DeliveryMode = 'delivery' | 'recap';
 
 // @public
 export interface DeliveryReservation {
+    canWake: boolean;
     // (undocumented)
     claim: DeliveryClaim;
+    expiresAt: number;
     // (undocumented)
     reservationId: string;
 }
@@ -1802,6 +1807,7 @@ export class RuntimeStore {
         notifyState?: unknown;
         lastObservationAt?: Date | null;
     }): void;
+    setSessionTransportBinding(sessionId: string, workspacePath: string, binding: AgentSessionRecord['transportBinding'] | null): boolean;
     // @internal
     skipMaterializationRetry(id: string, route: {
         monitorId: string;

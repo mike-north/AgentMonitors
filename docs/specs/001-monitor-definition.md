@@ -330,8 +330,9 @@ decision, Refs #110).
 
 ### 3.8 `wake-on-delivery` (_target_)
 
-**Status: current** for frontmatter validation and event-level persistence. The
-reservation-wide wake decision and transport behavior remain target.
+**Status: current** for frontmatter validation, event-level persistence, and the
+reservation-wide wake decision. Starting an idle turn remains target pending a host-enforced
+idle precondition.
 
 `wake-on-delivery` is an optional, host-neutral boolean authorizing a transport to start an idle
 session's turn to deliver this monitor's events. It defaults to `false`; validation **MUST** reject

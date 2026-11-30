@@ -2196,6 +2196,11 @@ agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--fo
 
 ### Transport and data source
 
+For active Codex leads, text output reports each session's control attachment and push availability.
+JSON output includes the same information in `codexDelivery`, with `hostSessionId`, `attachment`,
+`delivery`, and an optional verification failure `reason`. A missing live verification yields
+`hooks only`. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+
 `doctor` prefers the **live daemon's own connection** when one is reachable: it calls `doctor.report`
 over the daemon socket (the same transport `monitor explain`/`monitor history` use), falling back to
 an **in-process** read of the persisted SQLite store when the daemon is unreachable
