@@ -155,10 +155,22 @@ agentmonitors init [name] [options]
 
 `--enable-only` and `--yes` are only meaningful for the bootstrap form; when a `<name>` is given, `init` takes the scaffold path and those two flags are ignored. `--type` applies to both forms: it selects the scaffolded monitor's source type in the scaffold path, and (when `--yes` scaffolds a starter monitor) overrides the bootstrap form's default source type. `--glob`/`--command`/`--name`/`--urgency` are consumed only by the scaffold form; the bootstrap form accepts but ignores them (non-goal — bootstrap behavior is unchanged, issues #330, #388).
 
-`init --host codex` merges the Codex commands in `.codex/hooks.json` without replacing existing
-groups, and leaves an already-installed configuration unchanged. It refuses invalid JSON or invalid
-event arrays. It prints the required step to accept the folder-trust prompt in the Codex TUI for
-the workspace. `--host` is rejected in the named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+`init --host codex` writes absolute paths to the Node executable and the CLI entry, quoted for
+Codex's default POSIX hook shell (`$SHELL -lc`, falling back to `/bin/sh`), so hooks use that
+installation even when Codex supplies a different `PATH`. An
+invocation through the launcher records the resolved CLI entry.
+Each command ends with the reserved shell comment `# agentmonitors:codex-hook:v1`, which identifies it as an AgentMon
+hook even if its installation is later removed. The comment does not change the arguments.
+The installer refuses known
+temporary package-runner locations or entries without the `@agentmonitors/cli` package manifest before changing the workspace; install the CLI persistently
+and run init from that installation instead. Paths containing backslashes, and Node or CLI paths
+inside the Codex home, are refused; use an installation outside that home without backslashes in
+its paths. Codex workspace hooks are POSIX-only for now; on Windows, set them up in a supported
+POSIX workspace. Existing equivalent bare AgentMon hooks are updated in place. If removing a
+duplicate would shift a user hook's approval position, init refuses and asks for manual resolution.
+Other hooks and metadata are preserved. Changing a command requires approving the hooks again in the Codex TUI. Init also
+refuses invalid JSON or event arrays and prints the folder-trust step. `--host` is rejected in the
+named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
 
 ### Scaffold form (`init <name>`)
 
@@ -1709,6 +1721,10 @@ The text format uses that value in the delivery-state column for a post.
 
 **Note on `--tag`:** this flag is repeatable (using a custom `collectTag` accumulator). Example: `--tag foo --tag bar` filters for events tagged with both `foo` and `bar`.
 
+If a matching event has malformed persisted tags, its text line includes a diagnostic. JSON and
+TOON include `tagsError` and an empty `tags` array on that row. Other matching events remain in the
+list. Malformed cells never match `--tag`.
+
 ### §11.2 `events ack`
 
 ```
@@ -1722,6 +1738,8 @@ agentmonitors events ack --session <id> [options]
 | `--event-ids <ids>` | string            | —                | Comma-separated event ids; omit to ack all unread |
 
 Prints `Acknowledged events.` on success. No `--format` flag; error output goes to stderr.
+
+Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
 
 **Exception — rows leased by an in-flight delivery reservation:** omitting `--event-ids`
 acknowledges every unread row for the session **except** any currently held by outstanding
@@ -2306,6 +2324,19 @@ or a failed refresh connection revokes the earlier reachability result.
 
 After the monitor checks, `codex-workspace-hooks` checks installation and trust for the hook source. A failed `codex-workspace-hooks` check yields a non-zero exit even when a delivery route is usable. Transport and delivery checks follow it.
 
+The check identifies legacy PATH-based commands and, for entries identified as AgentMon's, a
+missing or non-executable Node, a missing CLI entry, backslashes, and unsupported versions. It
+does not count similarly shaped unmarked user commands. It checks the marked entry's package
+identity; it applies the version floor only when the entry's real path differs from the CLI running
+doctor. The running CLI itself proves support, including in an unreleased development build. It directs the
+user to run `agentmonitors init --host codex` from the desired installation. A supported CLI entry
+different from the one running doctor is reported as information; hook trust is still checked.
+Invalid JSON in the selected hooks file or linked-worktree local hooks file is reported with the
+error category, location when available, and a path-specific instruction to fix the JSON and rerun
+doctor; it does not reproduce source excerpts. It is `fail` when
+Codex setup is required by the same evidence used for a missing hook, and otherwise `skip` with
+the fix in its detail. Valid JSON continues through schema validation.
+
 Each `monitor:<id>` line embeds the per-monitor rollup (below).
 
 With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. In a
@@ -2513,6 +2544,16 @@ rollup), matching explain's notify details above. Entries are ordered by monitor
 id, then debounce before rollup. Each batch appears once, even for duplicate
 definitions. The runtime's existing hold-discovery and scoped state queries
 provide these entries; no separate diagnostic inventory is maintained.
+
+**Malformed notify state (current).** `doctor` reports a failed `notify-state` check naming each
+affected monitor and workspace. JSON includes `notifyStateErrors` with `monitorId`, `workspacePath`,
+and `error` for each malformed row. Readable sibling holds remain in `heldNotifyWork`.
+`monitor explain` reports a failure at the notify stage for the affected monitor. Both commands
+leave the persisted rows intact (002 §3).
+
+Malformed tags in workspace-visible events produce a failed `event-tags` check identifying the
+events. JSON includes `eventTagErrors` with `eventId`, `monitorId`, `workspacePath`, and `error`.
+The rest of the report remains available (002 §5).
 
 Held work is accepted but not yet materialized; it is separate from events,
 delivery counts, retries and dropped observations. An ordinary pacing hold does

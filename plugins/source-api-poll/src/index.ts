@@ -8,6 +8,7 @@ import type {
 } from '@agentmonitors/core';
 import {
   OPERATION_TIMEOUT_PATTERN,
+  canonicalizeJson,
   diffKeyedCollection,
   displayObjectKey,
   parseKeyedCollectionConfig,
@@ -241,19 +242,6 @@ interface CachedResponse {
   keyedSnapshot?: KeyedSnapshot;
 }
 
-/** Recursively sort object keys for order-insensitive JSON comparison. */
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value !== null && typeof value === 'object') {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      sorted[key] = sortKeys((value as Record<string, unknown>)[key]);
-    }
-    return sorted;
-  }
-  return value;
-}
-
 function hasChanged(
   strategy: ChangeStrategy,
   prev: CachedResponse,
@@ -264,8 +252,8 @@ function hasChanged(
       return prev.status !== curr.status;
     case 'json-diff':
       try {
-        const prevJson = JSON.stringify(sortKeys(JSON.parse(prev.body)));
-        const currJson = JSON.stringify(sortKeys(JSON.parse(curr.body)));
+        const prevJson = canonicalizeJson(JSON.parse(prev.body));
+        const currJson = canonicalizeJson(JSON.parse(curr.body));
         return prevJson !== currJson;
       } catch {
         // Fall back to text comparison if JSON parsing fails

@@ -1072,4 +1072,31 @@ describe('reserveSizedChannelDelivery post-reservation preview failure (issue #4
     expect(commitMock).not.toHaveBeenCalled();
     expect(releaseMock).toHaveBeenCalledWith('r-1', '/sock');
   });
+
+  it('propagates the recheck failure when releasing the reservation also fails', async () => {
+    const onlyEvent = makeEvent();
+    const recheckError = new Error('settled-event recheck timed out');
+    const releaseError = new Error('release connection refused');
+    previewMock
+      .mockResolvedValueOnce([onlyEvent])
+      .mockRejectedValueOnce(recheckError);
+    reserveMock.mockResolvedValueOnce({
+      reservationId: 'r-1',
+      claim: claimWith([onlyEvent]),
+    });
+    releaseMock.mockRejectedValueOnce(releaseError);
+    const push = vi.fn(okPush);
+
+    await expect(
+      runChannelDeliveryCycle('session-1', '/sock', push),
+    ).rejects.toMatchObject({
+      message: recheckError.message,
+      cause: recheckError,
+      errors: [recheckError, releaseError],
+    });
+    expect(releaseMock.mock.calls).toEqual([['r-1', '/sock']]);
+    expect(reserveMock).toHaveBeenCalledTimes(1);
+    expect(push).not.toHaveBeenCalled();
+    expect(commitMock).not.toHaveBeenCalled();
+  });
 });

@@ -17,6 +17,7 @@ import type {
 } from '@agentmonitors/core';
 import {
   OPERATION_TIMEOUT_PATTERN,
+  canonicalizeJson,
   diffKeyedCollection,
   displayObjectKey,
   parseKeyedCollectionConfig,
@@ -926,19 +927,6 @@ function updatePidBookkeeping(update: () => void): void {
   }
 }
 
-/** Recursively sort object keys for order-insensitive JSON comparison (mirrors api-poll). */
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value !== null && typeof value === 'object') {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      sorted[key] = sortKeys((value as Record<string, unknown>)[key]);
-    }
-    return sorted;
-  }
-  return value;
-}
-
 function parseTopLevelIgnorePaths(
   changeDetection: { 'ignore-paths'?: unknown } | undefined,
 ): string[] {
@@ -1030,10 +1018,8 @@ function hasChanged(
         return prev.stdout !== curr.stdout;
       }
       return (
-        JSON.stringify(
-          sortKeys(stripIgnoredJsonPaths(prevParsed, ignorePaths)),
-        ) !==
-        JSON.stringify(sortKeys(stripIgnoredJsonPaths(currParsed, ignorePaths)))
+        canonicalizeJson(stripIgnoredJsonPaths(prevParsed, ignorePaths)) !==
+        canonicalizeJson(stripIgnoredJsonPaths(currParsed, ignorePaths))
       );
     }
     case 'text-diff':

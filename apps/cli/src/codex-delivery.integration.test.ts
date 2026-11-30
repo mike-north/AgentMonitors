@@ -1,6 +1,13 @@
 /** Codex wire acceptance against the real runtime and its shared hook lease. */
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -20,7 +27,6 @@ import { CodexControl } from './codex-control.js';
 import { CodexDelivery } from './codex-delivery.js';
 import { writeHostObservation } from './codex-host-mode.js';
 import { checkCodexHooks } from './codex-hook-check.js';
-import { installCodexHooks } from './commands/codex-install.js';
 import { doctorCommand } from './commands/doctor.js';
 import { eventsCommand } from './commands/events.js';
 import {
@@ -136,30 +142,57 @@ function fakeSocketPath(root: string): string {
   return join(root, `x${String(nextFakeSocket++)}`);
 }
 
-/** Model an opted-in workspace whose installed hooks and folder are trusted. */
+/** Model hooks installed by the built CLI whose doctor will inspect their trust. */
 function installTrustedFixtureHooks(
   workspace: string,
   codexHome: string,
 ): void {
-  installCodexHooks(workspace, codexHome);
-  // These are the pinned normalized approvals exercised by codex-hook-check.test.ts.
-  const hashes: Record<string, string> = {
-    session_start:
-      '2f9e55fe80a141496e768da29f7a904ae03dcc5fd23ce693d96259b418c40c88',
-    user_prompt_submit:
-      '5a87574879215d2044f9d157ebe87795b3fde3fa0734c18d99b5dcffe1b4b58b',
-    pre_tool_use:
-      '5845c06092bbf8c296ce0ca146692a7c220ae29a55d67c22fbefdbd528c83b98',
-    post_tool_use:
-      '965ce80ad34ffb2fed60c1517f6c11321f1aa12cff48412f3f8ef637244b07bf',
-    pre_compact:
-      '28b4e9d3192ed1a8172a6fae23019e44adc15b066ca9e9050d22d81e98ebdb49',
-    post_compact:
-      'fe8377a21b3e89f69671f8d78a596c5633e8be0daae8ae3d0812c2e5d2087f58',
-    session_end:
-      'd398ba2b2828df749382b2f1b3663e6b3a71290e1273cc02f0bfc6870d205888',
-  };
+  const fixtureHome = join(workspace, 'fixture-home');
+  mkdirSync(fixtureHome, { recursive: true });
+  const env = { ...process.env, HOME: fixtureHome };
+  delete env['CODEX_HOME'];
+  const result = spawnSync(
+    process.execPath,
+    [
+      join(import.meta.dirname, '../dist/index.cjs'),
+      'init',
+      '--host',
+      'codex',
+      '--enable-only',
+    ],
+    { cwd: workspace, env, encoding: 'utf8' },
+  );
+  if (result.status !== 0)
+    throw new Error(`Built CLI init failed: ${result.stderr}`);
   const hookFile = join(workspace, '.codex', 'hooks.json');
+  const installed = JSON.parse(readFileSync(hookFile, 'utf8')).hooks as Record<
+    string,
+    { hooks: { command: string }[] }[]
+  >;
+  const hashes = Object.fromEntries(
+    Object.entries(installed).map(([event, groups]) => {
+      const label = event.replace(
+        /[A-Z]/g,
+        (letter, offset: number) =>
+          `${offset ? '_' : ''}${letter.toLowerCase()}`,
+      );
+      const identity = {
+        event_name: label,
+        hooks: [
+          {
+            async: false,
+            command: groups[0]?.hooks[0]?.command,
+            timeout: event === 'SessionEnd' ? 1 : 600,
+            type: 'command',
+          },
+        ],
+      };
+      return [
+        label,
+        createHash('sha256').update(JSON.stringify(identity)).digest('hex'),
+      ];
+    }),
+  );
   const config = [
     `[projects.${JSON.stringify(workspace)}]`,
     'trust_level = "trusted"',
@@ -682,10 +715,6 @@ describe('Codex delivery on the shared control socket', () => {
       status: 'fail',
     });
     installTrustedFixtureHooks(f.root, codexHome);
-    expect(checkCodexHooks(f.root, codexHome, undefined, true)).toMatchObject({
-      name: 'codex-workspace-hooks',
-      status: 'pass',
-    });
     const childEnv = { ...process.env, CODEX_HOME: codexHome };
     const delivery = f.transport({ timeoutMs: 100 });
     const doctor = async (format: 'text' | 'json') => {

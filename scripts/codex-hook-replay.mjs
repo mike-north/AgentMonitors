@@ -23,7 +23,11 @@ export function assertCompactCommands(commands) {
     ['PreCompact', 'pre-compact'],
     ['PostCompact', 'post-compact'],
   ]) {
-    if (commands.get(event) !== `agentmonitors hook ${action} --host codex`)
+    if (
+      !commands
+        .get(event)
+        ?.endsWith(` hook ${action} --host codex # agentmonitors:codex-hook:v1`)
+    )
       throw new Error(`Unexpected ${event} command`);
   }
 }

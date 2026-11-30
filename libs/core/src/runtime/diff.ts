@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { sortKeys } from '../observation/keyed-collection.js';
+import { canonicalizeJson } from '../observation/json-comparison.js';
 import {
   computeDerivedFacts,
   renderArtifact,
@@ -600,18 +600,6 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
     );
   }
   return false;
-}
-
-/**
- * Canonicalize one value to a key-order-insensitive string, for use as a
- * multiset hash key ({@link diffJsonArrayByDeepEquality}) — computed exactly
- * ONCE per element rather than per pairwise probe. Reuses `sortKeys` from
- * `observation/keyed-collection.ts` (the same key-order-insensitive
- * canonicalization keyed-collection diffing already implements) instead of a
- * duplicate copy (issue #437 review).
- */
-function canonicalizeJson(value: unknown): string {
-  return JSON.stringify(sortKeys(value));
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

@@ -161,6 +161,9 @@ export function buildDiff(previous: string, current: string, strategy?: ChangeDe
 export function buildTextDiff(previous: string, current: string): string;
 
 // @public
+export function canonicalizeJson(value: unknown): string;
+
+// @public
 export function changeDetectionCollectionError(watchConfig: Record<string, unknown>): string | undefined;
 
 // @public
@@ -966,6 +969,12 @@ export type MonitorDeliveryState = 'unread' | 'claimed' | 'acknowledged';
 export interface MonitorDoctorReport {
     duplicateIds: DuplicateMonitorId[];
     ephemeralMonitorWork?: EphemeralMonitorWork[];
+    eventTagErrors?: {
+        eventId: string;
+        monitorId: string;
+        workspacePath: string | null;
+        error: string;
+    }[];
     // (undocumented)
     generatedAt: Date;
     hasLeadSession: boolean;
@@ -977,6 +986,11 @@ export interface MonitorDoctorReport {
     // (undocumented)
     monitorsDir: string;
     monitorsDirExists: boolean;
+    notifyStateErrors?: {
+        monitorId: string;
+        workspacePath: string;
+        error: string;
+    }[];
     orphanedMonitorWork?: OrphanedMonitorWork[];
     parseErrors: DoctorParseError[];
     workspacePath: string;
@@ -1012,8 +1026,8 @@ export interface MonitorEventRecord {
     sourceName: string;
     // (undocumented)
     summary: string;
-    // (undocumented)
     tags: string[];
+    tagsError?: string;
     // (undocumented)
     title: string;
     // (undocumented)
@@ -1825,6 +1839,8 @@ export class RuntimeStore {
     status(): RuntimeStatus;
     // (undocumented)
     touchSession(sessionId: string): void;
+    // @internal
+    unreadEventIdsForSession(sessionId: string): string[];
     // (undocumented)
     unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high'): MonitorEventRecord[];
     // @internal

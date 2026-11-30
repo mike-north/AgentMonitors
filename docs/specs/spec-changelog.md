@@ -15,6 +15,46 @@ Explain and doctor previously filtered projections by recipient workspace alone.
 both the recipient and the event, excluding global recipients' projections of events from other
 workspaces.
 
+## 2026-11-30 — Conservative delivery age (002 §9.1) — Refs #699
+
+High-urgency delivery measures its window from the recorded observation time (the producing tick for a poll). It uses the end of the stored timestamp's second as its age origin, including for existing rows, so second-precision storage cannot make eligibility early relative to that recorded time. Hook state and diagnosis share the bound.
+
+## 2026-11-29 — Due retry drainage and held-envelope preservation (002 §2.7, §3 and §6.4)
+
+Eligible retries drain from their own persisted envelopes before notify validation. Retirement
+validates held observations and their captured semantics before writing discard receipts.
+
+## 2026-11-29 — Malformed-row diagnostics preserve independent history and projection operations (002 §3, §5 and §7, 005 §11)
+
+Event history returns row-level tag diagnostics after applying scope and baseline filters. Bulk
+acknowledgement uses persisted projections, and reservation commits retain their selected endpoints.
+Explain keeps history beside an unreadable notify state. When the definition is missing or
+rejected, the fallback includes projections of workspace-local and workspace-agnostic events.
+Tick and watcher startup isolate late notify read failures to their affected monitors.
+
+## 2026-11-29 — Malformed rows are isolated during retirement and delivery (002 §5 and §6.2, 005 §15)
+
+Malformed notify state rolls back retirement for its owner while other owners and monitors proceed.
+Delivery bypasses unreadable event tags, and doctor identifies affected workspace-visible events
+alongside the monitor rollups.
+
+## 2026-11-29 — Stable Codex hook command identity (005 §2 and §15, 006 §11.8) — Refs #700
+
+Codex bootstrap records the installing Node and CLI entry as absolute shell arguments, migrates
+legacy commands, and asks for renewed hook approval. Doctor checks the referenced installation.
+Temporary runner locations and Windows are refused rather than persisting an unreliable command.
+The runner check includes Bunx cache layouts; commands target Codex's default login-shell invocation.
+Migrations preserve unrelated approval indices.
+Backslash and Codex-home paths are refused, Bunx matching is bounded, and versions use SemVer precedence.
+Canonical hook commands now carry a stable shell-comment ownership marker, allowing diagnosis and
+rebinding after their original CLI package is removed. Package identity remains a doctor check.
+The marker is reserved and versioned; init and doctor share package eligibility. Invalid hook JSON
+reports a path-specific repair as a failure when setup is required and otherwise as a skip. `.zip`
+directories remain eligible for persistent installs while Yarn archive paths are refused.
+Doctor omits JSON source excerpts from parse diagnostics, and the archive check examines every
+archive-shaped component, including paths containing newlines.
+The version floor applies only to a CLI entry whose real path differs from the running doctor.
+
 ## 2026-11-29 — Delivery eligibility clock (002 §9, 006 §11.5) — Refs #689
 
 Delivery eligibility may use a supplied decision clock for claims, previews and diagnosis, while
@@ -28,6 +68,12 @@ acknowledgement. Its hook-driven run verifies that Codex runs the installed Sess
 UserPromptSubmit and SessionEnd hooks in a trusted workspace and that an idle thread receives
 normal-urgency work at UserPromptSubmit; the CLI hook probe supplies the remaining hook evidence. Remote TUI setup records the
 Daybreak compatibility and hook trust requirements.
+
+## 2026-11-28 — Persisted notify-state and event-tag validation (002 §3 and §5, 005 §15)
+
+Malformed notify state previously decoded as empty or entered the runtime unchecked. It now produces
+a monitor and workspace diagnostic while keeping the row and sibling holds intact. Event tag
+filters match whole elements of valid string arrays.
 
 ## 2026-11-28 — Codex workspace setup and host mode (005 §2, 006 §11.8) — Refs #688
 
@@ -140,6 +186,11 @@ push entry above.
 `events.list` forwards the optional workspace path to the runtime. A scoped query
 includes matching workspace and global events. Omitting the path allows matching
 events from every workspace.
+
+## 2026-11-28 — Shared polling JSON comparison (003 §4.2 and §11.3)
+
+`api-poll` and `command-poll` use core's `canonicalizeJson` to compare parsed JSON.
+Object key order is ignored recursively, and array order remains significant.
 
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 
