@@ -60,12 +60,15 @@ import { Buffer } from 'node:buffer';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -835,6 +838,25 @@ async function main() {
           'SessionEnd',
         ];
         const commands = codexHookCommands(config, events);
+        const installedEntry = realpathSync(
+          path.join(
+            path.dirname(
+              createRequire(launcherEntryPoint).resolve(
+                '@agentmonitors/cli/package.json',
+              ),
+            ),
+            'dist',
+            'index.cjs',
+          ),
+        );
+        const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+        const expectedPrefix = `${quote(realpathSync(process.execPath))} ${quote(installedEntry)} hook `;
+        for (const { event, command } of commands) {
+          if (!command.startsWith(expectedPrefix))
+            throw new Error(
+              `${event} does not invoke the CLI resolved by the installed launcher: ${command}`,
+            );
+        }
         const byEvent = new Map(
           commands.map(({ event, command }) => [event, command]),
         );
@@ -863,18 +885,108 @@ async function main() {
             );
         const env = {
           ...cliEnv,
-          PATH: `${path.join(npmPrefixDir, 'bin')}${path.delimiter}${cliEnv.PATH ?? ''}`,
+          PATH: path.join(tmpRoot, 'no-agentmonitors-on-path'),
+          HOME: path.join(tmpRoot, 'shell-home'),
+          ZDOTDIR: path.join(tmpRoot, 'shell-home'),
+          XDG_CONFIG_HOME: path.join(tmpRoot, 'shell-home'),
+          ENV: undefined,
+          BASH_ENV: undefined,
         };
-        const invoke = (event) => {
+        mkdirSync(env.HOME, { recursive: true });
+        const shell = env.SHELL || '/bin/sh';
+        const actionByEvent = {
+          SessionStart: 'session-start',
+          UserPromptSubmit: 'deliver',
+          PreToolUse: 'deliver',
+          PostToolUse: 'deliver',
+          PreCompact: 'pre-compact',
+          PostCompact: 'post-compact',
+          SessionEnd: 'session-end',
+        };
+        const traceFile = path.join(tmpRoot, 'codex-hook-argv.jsonl');
+        const tracePreload = path.join(tmpRoot, 'codex-hook-trace.mjs');
+        writeFileSync(
+          tracePreload,
+          "import fs from 'node:fs'; import net from 'node:net'; fs.appendFileSync(process.env.HOOK_TRACE, JSON.stringify({args: process.argv.slice(1), path: process.env.PATH, options: process.env.NODE_OPTIONS, guard: String(net.Server.prototype.listen).includes('check(')}) + '\\n');\n",
+        );
+        const inheritedOptions = env.NODE_OPTIONS ?? '';
+        if (!inheritedOptions.includes('socket-preload.mjs'))
+          throw new Error('Missing test namespace guard');
+        env.NODE_OPTIONS = `${inheritedOptions} --import=${pathToFileURL(tracePreload).href}`;
+        env.HOOK_TRACE = traceFile;
+        const replay = (event, mode, hookEnv, input) => {
           const command = byEvent.get(event);
           if (!command)
             throw new Error(`Missing generated command for ${event}`);
-          return run('/bin/sh', ['-c', command], {
+          const prefix =
+            mode === '-c'
+              ? path.basename(shell) === 'fish'
+                ? `set -gx PATH ${quote(hookEnv.PATH)}; `
+                : `PATH=${quote(hookEnv.PATH)}; export PATH; `
+              : '';
+          const lookup = spawnSync(
+            shell,
+            [mode, `${prefix}command -v agentmonitors`],
+            {
+              cwd: projectDir,
+              env: hookEnv,
+              encoding: 'utf8',
+            },
+          );
+          writeFileSync(traceFile, '');
+          const output = run(shell, [mode, `${prefix}${command}`], {
             cwd: projectDir,
-            env,
-            input: payload(event),
+            env: hookEnv,
+            input,
           }).stdout;
+          const trace = JSON.parse(
+            readFileSync(traceFile, 'utf8').split('\n')[0],
+          );
+          const expected = [
+            installedEntry,
+            'hook',
+            actionByEvent[event],
+            '--host',
+            'codex',
+          ];
+          if (
+            JSON.stringify(trace.args) !== JSON.stringify(expected) ||
+            !trace.options.includes(inheritedOptions) ||
+            trace.guard !== true
+          )
+            throw new Error(
+              `Unexpected ${event} hook argv or missing namespace guard: ${JSON.stringify(trace)}`,
+            );
+          const resolution = lookup.status === 0 ? lookup.stdout.trim() : '';
+          console.log(
+            `${event} ${mode}: PATH=${trace.path}; command -v agentmonitors=${resolution || '(missing)'}`,
+          );
+          if (mode === '-c') {
+            if (trace.path !== hookEnv.PATH)
+              throw new Error(`Non-login PATH changed: ${trace.path}`);
+            const expectedResolution =
+              hookEnv.PATH === fakeBin
+                ? path.join(fakeBin, 'agentmonitors')
+                : '';
+            if (resolution !== expectedResolution)
+              throw new Error(
+                `Unexpected non-login PATH resolution: ${resolution}`,
+              );
+          }
+          return output;
         };
+        const fakeBin = path.join(tmpRoot, 'old-agentmonitors');
+        mkdirSync(fakeBin);
+        writeFileSync(
+          path.join(fakeBin, 'agentmonitors'),
+          '#!/bin/sh\nexit 65\n',
+        );
+        chmodSync(path.join(fakeBin, 'agentmonitors'), 0o700);
+        for (const event of events) {
+          replay(event, '-c', env, '{}');
+          replay(event, '-c', { ...env, PATH: fakeBin }, '{}');
+        }
+        const invoke = (event) => replay(event, '-lc', env, payload(event));
         const hostId = JSON.parse(payload('SessionStart')).session_id;
         invoke('SessionStart');
         const codexId = await waitFor(
