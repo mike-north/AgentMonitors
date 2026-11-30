@@ -3093,6 +3093,7 @@ The daemon socket exposes the following commands (the `DaemonMethod` enum):
 | `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                 |
 | `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                |
 | `events.ack`                     | Acknowledges events for a session                                                                                  |
+| `events.retractObject`           | Retracts explicit event IDs for a monitor and returns the number of rows removed                                   |
 | `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`                      |
 | `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                           |
 | `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                      |
@@ -3111,6 +3112,17 @@ returns all three.
 Verified: `apps/cli/src/daemon-ipc.ts` — `daemonMethodSchema` (lines 51–78); `handleRequest()` (lines 698–916).
 The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
 and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
+
+**Explicit-ID retraction (_current_).** `events.retractObject` MUST apply the same
+event workspace predicate as `events.list` to the supplied IDs for the requested
+monitor. A supplied `workspacePath` string matches rows in that workspace and
+global (`NULL`) rows. Omitting `workspacePath` applies no workspace predicate.
+For example, given IDs for workspace A, workspace B, and a global row for the
+same monitor, a request scoped to A removes the A and global rows, returns
+`{ removed: 2 }`, and leaves the B row intact.
+
+Verified: `libs/core/src/runtime/store.ts` (`retractObjectEvents`) and the socket
+regression test in `apps/cli/src/daemon-ipc.test.ts`.
 
 ### 10.6 CLI commands that round-trip through the socket
 

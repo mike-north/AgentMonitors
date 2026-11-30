@@ -128,7 +128,7 @@ it('explain includes exactly the local and workspace-agnostic projections and ex
   const output = JSON.stringify(report);
   expect(output).not.toContain(f.foreign.id);
   expect(output).not.toContain(foreignChange);
-  expect(db.$client.serialize()).toEqual(before);
+  expect(db.$client.serialize().equals(before)).toBe(true);
 });
 
 it('doctor counts only the three in-scope unread projections', async ({
@@ -150,7 +150,7 @@ it('doctor counts only the three in-scope unread projections', async ({
       delivery: { unread: 3, claimed: 0, acknowledged: 0 },
     },
   ]);
-  expect(db.$client.serialize()).toEqual(before);
+  expect(db.$client.serialize().equals(before)).toBe(true);
 });
 
 it('the scoped query excludes a retained projection when its recipient moves to another workspace', ({

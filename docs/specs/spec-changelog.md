@@ -15,6 +15,12 @@ Explain and doctor previously filtered projections by recipient workspace alone.
 both the recipient and the event, excluding global recipients' projections of events from other
 workspaces.
 
+## 2026-11-30 — Workspace-scoped event retraction (002 §10.5) — Refs #718
+
+Explicit-ID retraction applies the event-list workspace predicate before deleting
+rows. A workspace-scoped request counts and removes only the requested monitor's
+events in that workspace or the global scope.
+
 ## 2026-11-30 — Acquisition-based pacing (002 §§4.3, 9.1) — Refs #728
 
 Poll debounce deadlines and high-urgency settling use source-return time when available,
