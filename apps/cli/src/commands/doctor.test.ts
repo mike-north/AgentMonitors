@@ -1,7 +1,11 @@
+import { tmpdir } from 'node:os';
 import type { AgentSessionRecord } from '@agentmonitors/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { diagnoseHookDeliveryClient } from '../runtime-client.js';
-import { gatherDeliveryDiagnoses } from './doctor.js';
+import {
+  diagnoseHookDeliveryClient,
+  doctorReportClient,
+} from '../runtime-client.js';
+import { doctorCommand, gatherDeliveryDiagnoses } from './doctor.js';
 
 /**
  * `gatherDeliveryDiagnoses` — issue #425 review, round 4.
@@ -33,6 +37,7 @@ vi.mock('../runtime-client.js', async (importOriginal) => {
   return {
     ...actual,
     diagnoseHookDeliveryClient: vi.fn(),
+    doctorReportClient: vi.fn(),
   };
 });
 
@@ -40,6 +45,98 @@ const mockedDiagnose = vi.mocked(diagnoseHookDeliveryClient);
 
 afterEach(() => {
   mockedDiagnose.mockReset();
+  vi.mocked(doctorReportClient).mockReset();
+});
+
+describe('Codex delivery route output', () => {
+  it.each(['push available', 'hooks only', 'unverified'] as const)(
+    'reports idle and wake availability when the daemon route is %s',
+    async (route) => {
+      const workspace = tmpdir();
+      const session: AgentSessionRecord = {
+        ...leadSession('codex'),
+        adapter: 'codex',
+      };
+      const delivery = route === 'unverified' ? 'hooks only' : route;
+      const attachment = route === 'unverified' ? 'unknown' : 'shared daemon';
+      const verificationFailure =
+        'The loaded thread workspace did not match the session workspace.';
+      const reason =
+        route === 'unverified'
+          ? 'Live control binding verification is unavailable.'
+          : route === 'hooks only'
+            ? verificationFailure
+            : undefined;
+      vi.mocked(doctorReportClient).mockResolvedValue({
+        generatedAt: new Date(),
+        monitorsDir: workspace,
+        workspacePath: workspace,
+        monitorsDirExists: true,
+        monitors: [],
+        invalidCount: 0,
+        duplicateIds: [],
+        parseErrors: [],
+        leadSessions: [session],
+        hasLeadSession: true,
+        ...(route === 'unverified'
+          ? {}
+          : {
+              codexDelivery: [
+                {
+                  hostSessionId: session.hostSessionId,
+                  attachment,
+                  delivery,
+                  ...(reason ? { reason } : {}),
+                },
+              ],
+            }),
+      });
+      mockedDiagnose.mockRejectedValue(new Error('Hook diagnosis unavailable'));
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const exitCode = process.exitCode;
+      try {
+        await doctorCommand.parseAsync(
+          ['--workspace', workspace, '--socket', SOCKET, '--format', 'text'],
+          { from: 'user' },
+        );
+        expect(log).toHaveBeenLastCalledWith(
+          expect.stringContaining(
+            `Codex "host-codex": ${attachment}, ${delivery}.`,
+          ),
+        );
+        expect(log).toHaveBeenLastCalledWith(
+          expect.stringContaining(
+            'Idle delivery goes through hooks. wake-on-delivery has no effect on Codex 0.172.0.',
+          ),
+        );
+        if (reason) {
+          expect(log).toHaveBeenLastCalledWith(
+            expect.stringContaining(`\n  ${reason}`),
+          );
+        }
+
+        await doctorCommand.parseAsync(
+          ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+          { from: 'user' },
+        );
+        expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
+          codexDelivery: [
+            {
+              hostSessionId: 'host-codex',
+              attachment,
+              delivery,
+              idleDelivery: 'hooks',
+              wakeOnDelivery: 'no effect on Codex 0.172.0',
+              ...(reason ? { reason } : {}),
+            },
+          ],
+        });
+      } finally {
+        process.exitCode = exitCode;
+        log.mockRestore();
+      }
+    },
+  );
 });
 
 function leadSession(id: string): AgentSessionRecord {

@@ -3257,8 +3257,10 @@ Verified: `libs/core/src/adapter/claude.ts` and `libs/core/src/adapter/codex.ts`
 
 The lifecycle mapping and hook-state projection are implemented in
 `libs/core/src/adapter/codex.ts`. Active steering, reservation-wide wake decisions,
-and control binding verification are current. Safe idle injection and waking remain
-target pending host acceptance. Session records can persist a verified control socket
+and control binding verification are current. On Codex 0.172.0, the transport MUST release idle
+work to hooks. `wake-on-delivery` has no effect on that version. Safe idle injection and waking
+remain target for a host that enforces idle acceptance.
+Session records can persist a verified control socket
 path and thread identity as a complete binding. Omission preserves a binding on
 same-workspace refresh; a workspace change without a fresh binding or an explicit
 null clears it. Materialized monitor events retain their revision's
@@ -3277,13 +3279,15 @@ does not change urgency or settling.
 At an idle boundary the transport requests `turn-interruptible` through the shared reservation path
 first, so the runtime decides settled high and normal work using §9.1, §9.2 and
 [§9.1.1](#911-cross-monitor-coalescing-window-issue-441), including withholding normal while high
-settles and combining a due normal reminder with settled high. After that reservation is resolved,
-it requests `turn-idle` through the same path for low work (§9.3), rechecking idle state before
-each surface. A null decision does not authorize inventing a claim. During an active turn, a
+settles and combining a due normal reminder with settled high. After resolving that reservation, a
+transport with host-enforced idle injection MUST recheck that the thread is idle before requesting
+`turn-idle` through the same path for low work (§9.3). On Codex 0.172.0 the transport uses the
+original idle observation to request `turn-idle` and releases any resulting reservation to hooks.
+A null decision does not authorize inventing a claim. During an active turn, a
 normal-only reservation MUST be released immediately and MUST NOT be re-attempted for push until
 idle, leaving its rows available to hooks. Only settled high and its coalesced normal reminder may
-push mid-turn. Standalone normal and low push only at an
-idle boundary; Claude can surface standalone normal mid-turn. The hosts share urgency, settling,
+push mid-turn. Standalone normal and low may push on Codex only when the host enforces idle
+acceptance. Claude can surface standalone normal mid-turn. The hosts share urgency, settling,
 coalescing and claim-state semantics, while this push timing differs. Idle injection does not wake.
 
 ## 12. Relationship to the Legacy Inbox Model

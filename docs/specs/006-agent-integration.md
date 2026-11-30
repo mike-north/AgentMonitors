@@ -1672,9 +1672,13 @@ Codex matrix cell to _current_. The remaining §11.6 gates and #316 remain open.
 
 **Status: current** for daemon binding verification, settled-high active steering,
 reservation settlement, and doctor reporting of live binding and verification failure.
-The pinned host lacks the idle-safety evidence required below, so idle reservations
-are released for hooks. Idle wake, supported-host acceptance for idle injection,
-and attachment discovery beyond control binding evidence remain target.
+Codex 0.172.0 exposes no idle precondition for `thread/inject_items` or `turn/start`.
+Idle Codex delivery goes through hooks. `wake-on-delivery` has no effect on Codex 0.172.0.
+The transport MUST release idle reservations to hooks, even for `wake-on-delivery: true`.
+For example, a normal reservation observed while idle could reach a user turn that starts
+before the host accepts an injection. The [source analysis and live race receipts](../work-records/2026-11-29-codex-idle-guarantee.md)
+show both active injection and wake steering. Idle wake, supported-host acceptance for idle
+injection, and attachment discovery beyond control binding evidence remain target.
 
 The Codex hook opens a lead session without a transport binding and does not
 access the shared control socket. Binding verification belongs to this daemon-side
@@ -1712,9 +1716,10 @@ installed workspace hooks. For each Codex session, `doctor` MUST report attachme
 delivery availability: shared daemon, embedded, or unknown attachment, and push available only
 when the binding is verified, otherwise hooks only. For a shared-daemon session with a failed
 binding it MUST report the detectable verification failure, including ID, workspace or reconnect
-failure. It MUST retain a known attachment mode when only the cause is unknown, and name any
-detectable cause of hooks-only operation, including command-line override flags, `--no-daemon`,
-or desktop. For an embedded CLI session it MUST give the remedy: start `codex` without override
+failure. For each reported session, `doctor` MUST also state that idle delivery goes through hooks
+and `wake-on-delivery` has no effect on Codex 0.172.0. It MUST retain a known attachment mode when
+only the cause is unknown, and name any detectable cause of hooks-only operation, including
+command-line override flags, `--no-daemon`, or desktop. For an embedded CLI session it MUST give the remedy: start `codex` without override
 flags, or use `codex --remote unix://`. For desktop it MUST describe these as ways to open a CLI
 session. An unknown attachment or unverified mapping MUST NOT be reported as push available.
 Neither init nor doctor may pass or recommend `--dangerously-bypass-hook-trust`; they

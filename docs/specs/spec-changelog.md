@@ -9,6 +9,13 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-29 — Codex idle delivery through hooks (001 §3.8, 002 §11.5, 005 §15, 006 §11.8) — Refs #693
+
+Codex 0.172.0 can accept idle-intended injection and wake into a user turn. The live race
+confirms that the app-server exposes neither an idle guard nor a status notification fence.
+Idle delivery goes through hooks, and `wake-on-delivery` has no effect on this host version.
+Doctor reports both facts for active Codex leads.
+
 ## 2026-11-28 — Verified Codex active-turn delivery (001 §3.8, 002 §11.5, 005 §15, 006 §11.8) — Refs #686
 
 The daemon verifies loaded Codex lead sessions and pushes settled high claims with the
