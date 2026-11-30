@@ -16,6 +16,7 @@ export class AgentMonitorRuntime {
     options?: {
         sessionDormancyMs?: number;
         deliveryReservationTtlMs?: number;
+        deliveryDecisionNow?: () => Date;
     });
     acknowledgeSession(sessionId: string, eventIds?: string[]): void;
     // (undocumented)

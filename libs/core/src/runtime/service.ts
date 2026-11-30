@@ -1598,6 +1598,9 @@ export class AgentMonitorRuntime {
    */
   private readonly reservations: DeliveryReservationRegistry;
 
+  /** Clock for delivery eligibility; reservation leases continue to use wall time. */
+  private readonly deliveryDecisionNow: () => Date;
+
   constructor(
     private readonly store: RuntimeStore,
     private readonly registry: SourceRegistry,
@@ -1623,6 +1626,8 @@ export class AgentMonitorRuntime {
     options: {
       sessionDormancyMs?: number;
       deliveryReservationTtlMs?: number;
+      /** Supplies delivery eligibility time for previews, diagnosis and claims. */
+      deliveryDecisionNow?: () => Date;
     } = {},
   ) {
     this.sessionDormancyMs =
@@ -1630,6 +1635,8 @@ export class AgentMonitorRuntime {
     this.reservations = new DeliveryReservationRegistry(
       options.deliveryReservationTtlMs,
     );
+    this.deliveryDecisionNow =
+      options.deliveryDecisionNow ?? (() => new Date());
   }
 
   adapter(name: string): AgentRuntimeAdapter {
@@ -3489,7 +3496,12 @@ export class AgentMonitorRuntime {
     maxEvents?: number,
   ): DeliveryClaim | null {
     this.store.touchSession(sessionId);
-    const decision = this.decideDelivery(sessionId, lifecycle, maxEvents);
+    const decision = this.decideDelivery(
+      sessionId,
+      lifecycle,
+      maxEvents,
+      this.deliveryDecisionNow(),
+    );
     if (!decision) return null;
     this.applyDelivery(decision);
     return decision.claim;
@@ -3521,7 +3533,12 @@ export class AgentMonitorRuntime {
   ): DeliveryReservation | null {
     if (!options?.passive) this.store.touchSession(sessionId);
     const now = new Date();
-    const decision = this.decideDelivery(sessionId, lifecycle, maxEvents, now);
+    const decision = this.decideDelivery(
+      sessionId,
+      lifecycle,
+      maxEvents,
+      this.deliveryDecisionNow(),
+    );
     if (!decision) return null;
     const { reservationId, expiresAt } = this.reservations.add({
       sessionId: decision.sessionId,
@@ -4007,7 +4024,7 @@ export class AgentMonitorRuntime {
    * {@link claimDelivery}), so previewing does not consume a delivery.
    */
   previewSettledHighDelivery(sessionId: string): DeliveryEventSummary[] {
-    const now = new Date();
+    const now = this.deliveryDecisionNow();
     // Exclude rows leased by an outstanding reservation (issue #300) so the
     // hook transport sizes and claims exactly what a real claim would decide —
     // never an event the channel is mid-surfacing.
@@ -4054,7 +4071,7 @@ export class AgentMonitorRuntime {
    * suppresses, or refreshes hook state.
    */
   previewCoalescedReminder(sessionId: string): string | undefined {
-    const now = new Date();
+    const now = this.deliveryDecisionNow();
     const highUnread = this.pendingForClaim(sessionId, 'high');
     const settledHigh = highUnread.filter((event) =>
       isSettledHigh(event, now.getTime()),
@@ -4084,7 +4101,7 @@ export class AgentMonitorRuntime {
     sessionId: string,
     lifecycle: DeliveryLifecycle,
   ): HookDeliveryDiagnosis {
-    const now = new Date();
+    const now = this.deliveryDecisionNow();
     const unreadLow = this.store.unreadEventsForSession(sessionId, 'low');
     const unreadNormal = this.store.unreadEventsForSession(sessionId, 'normal');
     const unreadCounts = {
@@ -6795,7 +6812,7 @@ export class AgentMonitorRuntime {
     // `reserveDelivery`/`releaseDelivery` re-run this so the file tracks the
     // lease as it is taken and dropped.
     const highUnread = this.pendingForClaim(sessionId, 'high');
-    const nowMs = Date.now();
+    const nowMs = this.deliveryDecisionNow().getTime();
     const pendingHigh = highUnread.some((event) => isSettledHigh(event, nowMs));
     const pendingNormal = this.pendingForClaim(sessionId, 'normal').length > 0;
     const pendingLow = this.pendingForClaim(sessionId, 'low').length > 0;

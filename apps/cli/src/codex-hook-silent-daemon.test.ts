@@ -157,4 +157,31 @@ describe('Codex hook with a silent daemon socket', () => {
       process.exitCode = previousExitCode;
     }
   }, 5000);
+
+  it('names a hook deadline in debug diagnostics when daemon IPC stalls', async () => {
+    let stderr = '';
+    const previousExitCode = process.exitCode;
+    const spy = vi
+      .spyOn(process.stderr, 'write')
+      .mockImplementation((chunk: string | Uint8Array) => {
+        stderr += String(chunk);
+        return true;
+      });
+    try {
+      await hookCommand.parseAsync([
+        'node',
+        'test',
+        'deliver',
+        '--host',
+        'codex',
+        '--debug',
+      ]);
+      expect(stderr).toMatch(
+        /(?:Codex hook|Hook) deadline (?:exceeded|reached)/i,
+      );
+    } finally {
+      spy.mockRestore();
+      process.exitCode = previousExitCode;
+    }
+  }, 5000);
 });

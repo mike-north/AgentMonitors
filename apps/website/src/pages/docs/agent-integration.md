@@ -128,10 +128,13 @@ For manual wiring in an ordinary checkout, run `agentmonitors init --enable-only
 }
 ```
 
-Plain Codex TUIs without configuration overrides and `codex --remote unix://` can use the shared
-app-server when their binding is verified. Embedded sessions use hooks; remove configuration
-overrides or open a remote TUI to use the shared server. Idle delivery uses hooks, and
+A `codex --remote unix://<shared socket>` TUI can use the shared app-server when its binding is
+verified. The CLI TUI also receives hook delivery. Idle delivery uses hooks, and
 `wake-on-delivery` has no effect on Codex 0.172.0. Desktop hook delivery remains unverified.
+
+If Daybreak is enabled and a remote TUI cannot confirm support from the connected server, use
+`codex --remote unix://<codex-control-socket> -c daybreak=false`, where the socket is the Codex
+app-server control socket. In the observed run, this override did not select an embedded server.
 
 ## What the optional MCP channel adds
 
@@ -213,18 +216,16 @@ re-deriving delivery decisions), §6 (availability & fallback, NP-CH)._
 | Host                        | Authoring, validation, daemon, CLI (`events`, `hook`, `session`) | Automatic in-session delivery (hooks / channel) |
 | ---------------------------- | -------------------------------------------------------------------- | -------------------------------------------------- |
 | **Claude Code** (CLI/desktop) | Shipped                                                              | **Shipped** — this page                            |
-| **Codex** (CLI)              | Works today                                                           | Workspace hooks; verified shared-server push for active turns |
-| **Codex Desktop**            | Works today                                                           | Hook delivery requires separate validation        |
-| **Cursor** (CLI/IDE)         | Works today — same reason                                            | On the roadmap — not yet wired                    |
+| **Codex** (CLI TUI)          | Works today                                                           | Workspace hooks; shared-server push for active turns in a `--remote` TUI |
+| **Codex Desktop**            | Not yet verified                                                      | Hook delivery requires separate validation        |
 
 AgentMonitors' core — `MONITOR.md` authoring, `agentmonitors validate`, the daemon, and the
 `events`/`hook`/`session` CLI surface — has no Claude-specific dependency, so you can author and
 verify monitors under any host today. What's host-specific is the **adapter** that maps a host's
 own lifecycle events to AgentMon's delivery lifecycles (and, optionally, a native push surface like
-the Claude Code channel). Claude Code and Codex CLI adapters are implemented; Cursor remains target
-work.
+the Claude Code channel). Claude Code and Codex CLI adapters are implemented.
 
-_Governing spec: 006 §11 (the multi-host adapter matrix, target status; see §11.1 for the contract
+_Governing spec: 006 §11 (the multi-host adapter matrix, current and target; see §11.1 for the contract
 every future host adapter must satisfy)._
 
 ## Learn more
