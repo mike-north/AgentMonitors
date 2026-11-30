@@ -798,6 +798,7 @@ it('edit writer refuses an externally owned transaction and rolls back an async 
   }
   const before = f.state();
   expect(() =>
+    // @ts-expect-error: Exercise the runtime guard with an untyped caller's callback.
     withStoreWriter(f.current.store, () => {
       f.current.store.setMonitorState('held', f.root, { notifyState: {} });
       return Promise.resolve();

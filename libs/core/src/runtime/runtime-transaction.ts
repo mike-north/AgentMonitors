@@ -12,6 +12,10 @@
 /** An implementation-owned SQLite boundary; its store also restores caches on rollback. */
 type RuntimeTransaction = <T>(operation: () => T) => T;
 
+/** An implementation-owned callback with no promise-like return branch. @internal */
+export type SynchronousWriterCallback<T> = () => T &
+  (Extract<T, PromiseLike<unknown>> extends never ? unknown : never);
+
 /**
  * Weak registration keeps the database private. Each runner and native liveness
  * predicate belong to the same store-owned SQLite connection; a separate flag
@@ -42,14 +46,12 @@ export function registerRuntimeTransaction(
 }
 
 /**
- * Compose one synchronous admission span. The type excludes an accidentally
- * returned Promise; it does not enforce behavior of hostile JavaScript or undo
- * asynchronous work. Only the service's deterministic closure belongs here.
+ * Compose one synchronous admission span using the runtime's deterministic work.
  * @internal
  */
 export function runRuntimeTransaction<T>(
   store: object,
-  operation: (() => T) & (T extends PromiseLike<unknown> ? never : unknown),
+  operation: SynchronousWriterCallback<T>,
 ): T {
   const transaction = transactions.get(store);
   if (!transaction)
