@@ -149,7 +149,16 @@ export async function reserveSizedDelivery(
         if (moreDeferred) claimFit = fit(events, moreDeferred, claimCap);
       }
     } catch (error) {
-      await discard();
+      try {
+        await discard();
+      } catch (releaseError) {
+        // Keep the validation diagnostic and retain the cleanup failure.
+        throw new AggregateError(
+          [error, releaseError],
+          error instanceof Error ? error.message : String(error),
+          { cause: error },
+        );
+      }
       throw error;
     }
     if (claimFit.fits) return { ...lease, moreDeferred, previewCount };

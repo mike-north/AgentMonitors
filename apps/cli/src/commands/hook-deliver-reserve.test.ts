@@ -47,6 +47,7 @@ import {
   MAX_ADDITIONAL_CONTEXT,
   resolveHookClaimFit,
 } from '../hook-deliver-render.js';
+import { describeInternalError } from '../hook-deliver-debug.js';
 
 const previewMock = vi.mocked(previewSettledHighDeliveryClient);
 const previewReminderMock = vi.mocked(previewCoalescedReminderClient);
@@ -388,6 +389,36 @@ describe('reserveSizedHookDelivery candidate-set growth race (issue #442, round-
     expect(releaseMock).toHaveBeenCalledTimes(1);
     // No retry: the reservation is released and the error propagates
     // immediately.
+    expect(reserveMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports the recheck failure in debug output when the release also fails', async () => {
+    const onlyEvent = makeEvent();
+    const recheckError = new Error('settled-event recheck timed out');
+    const releaseError = new Error('release connection refused');
+    previewMock
+      .mockResolvedValueOnce([onlyEvent])
+      .mockRejectedValueOnce(recheckError);
+    reserveMock.mockResolvedValueOnce({
+      reservationId: 'r-1',
+      claim: claimWith([onlyEvent]),
+    });
+    releaseMock.mockRejectedValueOnce(releaseError);
+
+    const result = reserveSizedHookDelivery(
+      'session-1',
+      'turn-interruptible',
+      '/sock',
+    );
+
+    await expect(result.catch(describeInternalError)).resolves.toContain(
+      recheckError.message,
+    );
+    await expect(result).rejects.toMatchObject({
+      cause: recheckError,
+      errors: [recheckError, releaseError],
+    });
+    expect(releaseMock.mock.calls).toEqual([['r-1', '/sock']]);
     expect(reserveMock).toHaveBeenCalledTimes(1);
   });
 
