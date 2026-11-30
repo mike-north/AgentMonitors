@@ -327,10 +327,10 @@ function setHighEventSettleState(
   state: 'held' | 'settled',
 ): void {
   // Spec 002 §9.1 counts 15s from the final millisecond of the stored second.
-  // Backdate settled fixtures by 16s. Put held fixtures on a future timestamp
-  // so a pause between the fixture write and the hook cannot age them out.
+  // Use a recent past observation for the held side so disabling the settle
+  // window would make it deliver immediately. Backdate by 16s for eligibility.
   const createdAt =
-    Math.floor(Date.now() / 1_000) + (state === 'held' ? 60 : -16);
+    Math.floor(Date.now() / 1_000) - (state === 'held' ? 3 : 16);
   const db = new Database(dbPath, { fileMustExist: true });
   try {
     const update = db.prepare(
