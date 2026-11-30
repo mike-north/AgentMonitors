@@ -3218,7 +3218,7 @@ The delivery lifecycles (`turn-interruptible` → `PreToolUse`, `turn-idle` → 
 
 ### 11.3 Hook-state path derivation
 
-The default hook-state path is derived by `defaultHookStatePath()`:
+The Claude default hook-state path is derived by `defaultHookStatePath()`:
 
 ```text
 <workspace-or-cwd>/.agentmonitors/sessions/<encoded-host-session-id>/hook-state.json
@@ -3226,9 +3226,13 @@ The default hook-state path is derived by `defaultHookStatePath()`:
 
 `<workspace-or-cwd>` is `input.workspacePath` if provided, otherwise `process.cwd()`.
 
+Codex uses the separate `.agentmonitors/codex-sessions/` directory with the
+same encoded ID and filename. The directories keep projections isolated when
+both hosts use the same session ID. Explicit hook-state paths remain caller-owned.
+
 `<encoded-host-session-id>` is the `hostSessionId` with each character that is not in `[A-Za-z0-9_-]` replaced by `~<hex-codepoint>` (zero-padded to 2 digits). The strings `.` and `..` are additionally escaped to prevent path traversal. An empty encoded result becomes `_empty`.
 
-Verified: `libs/core/src/adapter/hook-state-path.ts` — `defaultHookStatePath()`, shared by the host adapters.
+Verified: `libs/core/src/adapter/hook-state-path.ts` and the host adapters.
 
 > **Status: current** (Refs #336). `.agentmonitors/` is host-agnostic runtime state, not
 > source-controlled project content: `defaultHookStatePath()` derives its location, and `refreshHookState()` creates it (via `writeJsonAtomic()`'s parent-`mkdir`) the moment a session

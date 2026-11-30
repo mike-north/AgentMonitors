@@ -17,6 +17,24 @@ leased row. Codex releases post-bearing batches before consuming any offer so ho
 present them. Doctor reports live binding status per Codex lead. Idle delivery falls back
 to hooks on the pinned host pending acceptance of the idle guard.
 
+## 2026-11-28 — Codex hook delivery (005 §12, 006 §11.8) — Refs #685
+
+Codex hooks register lead sessions without a transport binding and surface advisory context only at measured context events. Daemon-side binding verification remains target.
+
+Codex foreground hooks share a 2-second deadline across daemon operations and output, with a bounded best-effort release window. A stalled output may already have exposed a prefix; lost reservation or commit responses follow the lease and uncertainty rules in 006 §4.5.1.
+
+Codex projections use a separate default directory from Claude projections, so equal host IDs cannot overwrite each other's hook state. Claude's existing path is unchanged.
+
+Codex lifecycle operations serialize the end-marker check or update and session mutation under a per-session lock, so stale starts skip opening and later resumes remain eligible. Failed locking falls back to best-effort handling. The hook deadline bounds external waits, while local synchronous work is not interruptible by that deadline.
+
+Codex hook diagnostics tolerate closed stderr pipes. Lifecycle locks are never automatically removed after abandonment; an orphaned lock causes best-effort ordering rather than concurrent lock ownership.
+
+Codex foreground hook processes also exit when stderr remains full and undrained; diagnostics are best effort, while advisory output is awaited before exit. Malformed-input diagnostics identify the selected host.
+
+Foreground exit joins known reservation releases until the cleanup cutoff. Codex hook heartbeats use an adapter-scoped key and doctor matches hook coverage to the runtime session, preserving existing Claude keys and records.
+
+An unsent Codex commit retains the release obligation; a commit handed to the socket remains uncertain if its reply is lost. Doctor gives host-specific hook remediation and requires channel coverage only for Claude leads.
+
 ## 2026-11-28 — Host adapter and event wake permission (001 §3.8, 002 §11, 006 §11) — Refs #684
 
 Frontmatter validation and revision-bound event permission are current. The shared path helper,

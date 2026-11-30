@@ -259,11 +259,15 @@ export async function commitDeliveryClient(
   reservationId: string,
   socketPath?: string,
   presentedEventIds?: string[],
+  onRequestSent?: () => void,
 ): Promise<DeliveryClaim | null> {
   return await callDaemon<DeliveryClaim | null>(
     'hook.commit',
     { reservationId, presentedEventIds },
-    socketPath ? { socketPath } : {},
+    {
+      ...(socketPath ? { socketPath } : {}),
+      ...(onRequestSent ? { onRequestSent } : {}),
+    },
   );
 }
 
