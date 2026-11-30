@@ -9,6 +9,12 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-30 — Workspace-scoped event retraction (002 §10.5) — Refs #718
+
+Explicit-ID retraction applies the event-list workspace predicate before deleting
+rows. A workspace-scoped request counts and removes only the requested monitor's
+events in that workspace or the global scope.
+
 ## 2026-11-30 — Conservative delivery age (002 §9.1) — Refs #699
 
 High-urgency delivery measures its window from the recorded observation time (the producing tick for a poll). It uses the end of the stored timestamp's second as its age origin, including for existing rows, so second-precision storage cannot make eligibility early relative to that recorded time. Hook state and diagnosis share the bound.
