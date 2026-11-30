@@ -3039,7 +3039,17 @@ The daemon socket exposes the following commands (the `DaemonMethod` enum):
 | `verifyArtifacts.register`       | Registers exact ownership of a verify scratch artifact before it is created (§2.8); returns `VerifyArtifactRecord` |
 | `verifyArtifacts.requestCleanup` | The owner's cleanup request after its proof (§2.8); returns `VerifyArtifactCleanupResult`                          |
 
+**Event workspace filtering (_current_).** Like in-process `runtime.listEvents`,
+`events.list` with a `workspacePath` string MUST return only matching rows whose
+workspace path equals that string or is `NULL` (global). Omitting `workspacePath`
+applies no workspace predicate. For example, if rows in workspaces A and B and a
+global row all match the monitor ID and object key, a sessionless query scoped to
+A returns the A row and the global row. The same query without a workspace
+returns all three.
+
 Verified: `apps/cli/src/daemon-ipc.ts` — `daemonMethodSchema` (lines 51–78); `handleRequest()` (lines 698–916).
+The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
+and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
 
 ### 10.6 CLI commands that round-trip through the socket
 

@@ -6,6 +6,22 @@ import {
 } from './codex-hook-replay.mjs';
 
 describe('Codex hook configuration replay', () => {
+  it('accepts compact commands with an absolute installation prefix', () => {
+    expect(() =>
+      assertCompactCommands(
+        new Map([
+          [
+            'PreCompact',
+            "'/node' '/cli' hook pre-compact --host codex # agentmonitors:codex-hook:v1",
+          ],
+          [
+            'PostCompact',
+            "'/node' '/cli' hook post-compact --host codex # agentmonitors:codex-hook:v1",
+          ],
+        ]),
+      ),
+    ).not.toThrow();
+  });
   it('rejects swapped compact event commands', () => {
     expect(typeof assertCompactCommands).toBe('function');
     expect(() =>
