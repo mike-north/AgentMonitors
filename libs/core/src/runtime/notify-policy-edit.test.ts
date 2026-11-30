@@ -826,11 +826,13 @@ function writerGuardFixture() {
     },
     expectRollbacks(edit: () => unknown, transaction: () => unknown) {
       expect(edit).toThrow('writer callback must be synchronous');
+      expect(f.current.client.inTransaction).toBe(false);
       f.restart();
       expect(f.state()).toEqual(before);
       expect(transaction).toThrow(
         'Transaction function cannot return a promise',
       );
+      expect(f.current.client.inTransaction).toBe(false);
       f.restart();
       expect(f.state()).toEqual(before);
     },
