@@ -524,11 +524,13 @@ function serializeObservation(
   monitor: MonitorDefinition,
   observation: Observation,
   observedAt: Date,
+  acquiredAtMs?: number,
 ): StoredObservationEnvelope {
   return {
     monitor,
     observation,
     observedAt,
+    ...(acquiredAtMs !== undefined ? { acquiredAtMs } : {}),
     effectiveUrgency: effectiveObservationUrgency(monitor, observation),
   };
 }
@@ -604,6 +606,9 @@ function hydrateStoredObservationEnvelope(
       envelope.observedAt instanceof Date
         ? envelope.observedAt
         : new Date(envelope.observedAt),
+    ...(envelope.acquiredAtMs !== undefined
+      ? { acquiredAtMs: envelope.acquiredAtMs }
+      : {}),
     // Restart-safety / upgrade backfill (002 §3, issue #109): a debounce batch
     // persisted BEFORE the range-urgency upgrade will have no `effectiveUrgency`
     // field on its envelopes. Recompute it from the envelope's `monitor` +
@@ -705,17 +710,16 @@ function matchCronField(field: string, value: number): boolean {
   return Number.isFinite(parsed) && parsed === value;
 }
 
-/** Latest possible observation time for an event persisted at second precision. */
-function latestEventObservationMs(createdAt: Date): number {
-  return createdAt.getTime() + 999;
+/** Pacing origin: precise source return, or the end of the legacy recorded second. */
+function latestEventObservationMs(event: MonitorEventRecord): number {
+  return event.acquiredAt?.getTime() ?? event.createdAt.getTime() + 999;
 }
 
 /** A direct post is eligible as soon as it is pending; monitor events wait from the conservative timestamp. */
 function isSettledHigh(event: MonitorEventRecord, nowMs: number): boolean {
   return (
     event.monitorId === POST_MONITOR_ID ||
-    nowMs - latestEventObservationMs(event.createdAt) >=
-      DEFAULT_HIGH_URGENCY_SETTLE_MS
+    nowMs - latestEventObservationMs(event) >= DEFAULT_HIGH_URGENCY_SETTLE_MS
   );
 }
 
@@ -1551,6 +1555,8 @@ interface PollAdmission {
   readonly workspacePath: string;
   readonly ephemeralSessionId?: string;
   result?: ObservationResult;
+  /** Preserved with a returned result while a policy edit delays admission. */
+  acquiredAtMs?: number;
   /**
    * The persisted source baseline `result` was observed from. Its later
    * admission is refused if that baseline has changed in the meantime.
@@ -4146,9 +4152,7 @@ export class AgentMonitorRuntime {
       ).length;
       if (settledHighCount === 0) {
         const settleHold = classifySettleWindowHold(
-          pendingHigh.map(
-            (event) => new Date(latestEventObservationMs(event.createdAt)),
-          ),
+          pendingHigh.map((event) => new Date(latestEventObservationMs(event))),
           unreadCounts.high,
           now,
           DEFAULT_HIGH_URGENCY_SETTLE_MS,
@@ -4869,6 +4873,7 @@ export class AgentMonitorRuntime {
             sourceName: envelope.monitor.frontmatter.watch.type,
             observation: envelope.observation,
             observedAt: envelope.observedAt,
+            acquiredAtMs: envelope.acquiredAtMs,
             workspacePath,
             effectiveUrgency: envelope.effectiveUrgency,
             ...(restrictToSessionId !== undefined
@@ -4955,6 +4960,7 @@ export class AgentMonitorRuntime {
               pending.now,
               {
                 workspacePath,
+                acquiredAtMs: pending.acquiredAtMs,
                 expectedSourceState: retainedBaseline(pending),
                 ...(pending.result.nextState !== undefined
                   ? { nextSourceState: { value: pending.result.nextState } }
@@ -5279,6 +5285,8 @@ export class AgentMonitorRuntime {
           workspacePath,
         },
       );
+      // Capture source return separately from the tick's provenance clock.
+      admission.acquiredAtMs = Date.now();
     } catch (observeError) {
       // observe() failed: ingest() is NOT called, which preserves sourceState
       // as described above, and the scheduling timestamp stays where the last
@@ -5373,6 +5381,7 @@ export class AgentMonitorRuntime {
         now,
         {
           workspacePath,
+          acquiredAtMs: admission.acquiredAtMs,
           expectedSourceState,
           ...(observationResult.nextState !== undefined
             ? { nextSourceState: { value: observationResult.nextState } }
@@ -5503,6 +5512,7 @@ export class AgentMonitorRuntime {
           sourceName: envelope.monitor.frontmatter.watch.type,
           observation: envelope.observation,
           observedAt: envelope.observedAt,
+          acquiredAtMs: envelope.acquiredAtMs,
           workspacePath,
           effectiveUrgency: envelope.effectiveUrgency,
         });
@@ -5824,6 +5834,8 @@ export class AgentMonitorRuntime {
     now: Date,
     options: {
       workspacePath: string;
+      /** Source-return time for a poll; other producers retain their own clocks. */
+      acquiredAtMs?: number | undefined;
       /** Immutable baseline captured before source code acquires the batch. */
       expectedSourceState: string;
       nextSourceState?: { value: unknown };
@@ -5898,6 +5910,7 @@ export class AgentMonitorRuntime {
         admittedObservations,
         now,
         monitorState.notifyState,
+        options.acquiredAtMs,
       );
       const spanOptions: MaterializationSpanOptions = {
         // A filtered verify artifact is not an observation of the workspace.
@@ -6209,6 +6222,7 @@ export class AgentMonitorRuntime {
           sourceName: envelope.monitor.frontmatter.watch.type,
           observation: envelope.observation,
           observedAt: envelope.observedAt,
+          acquiredAtMs: envelope.acquiredAtMs,
           workspacePath: options.workspacePath,
           effectiveUrgency: envelope.effectiveUrgency,
           ...(options.ephemeralSessionId !== undefined
@@ -6901,6 +6915,7 @@ export class AgentMonitorRuntime {
     observations: Observation[],
     observedAt: Date,
     state: NotifyRuntimeState,
+    acquiredAtMs?: number,
   ): NotifyDispatchResult {
     const emitted: StoredObservationEnvelope[] = [];
     const notHeld: NotHeldObservation[] = [];
@@ -6920,7 +6935,13 @@ export class AgentMonitorRuntime {
     // Effective edits drain captured holds atomically before this dispatcher
     // runs. Dispatch never owns cancellation of a different strategy's work.
     if (monitor.frontmatter.notify?.strategy === 'rollup') {
-      return this.dispatchRollup(monitor, observations, observedAt, nextState);
+      return this.dispatchRollup(
+        monitor,
+        observations,
+        observedAt,
+        nextState,
+        acquiredAtMs,
+      );
     }
 
     if (nextState.pendingDebounce) {
@@ -6936,7 +6957,12 @@ export class AgentMonitorRuntime {
     }
 
     for (const observation of observations) {
-      const envelope = serializeObservation(monitor, observation, observedAt);
+      const envelope = serializeObservation(
+        monitor,
+        observation,
+        observedAt,
+        acquiredAtMs,
+      );
       // Notify timing is evaluated against the observation's *effective*
       // urgency (salience clamped into the monitor's band), not the monitor's
       // base urgency — so a source can escalate a single observation onto the
@@ -7030,7 +7056,11 @@ export class AgentMonitorRuntime {
             envelope,
           ],
           dueAt: new Date(
-            observedAt.getTime() + parseDuration(notify['settle-for']),
+            Math.max(
+              new Date(nextState.pendingDebounce.dueAt).getTime(),
+              (acquiredAtMs ?? observedAt.getTime()) +
+                parseDuration(notify['settle-for']),
+            ),
           ).toISOString(),
         };
         continue;
@@ -7039,7 +7069,8 @@ export class AgentMonitorRuntime {
       nextState.pendingDebounce = {
         observations: [envelope],
         dueAt: new Date(
-          observedAt.getTime() + parseDuration(notify['settle-for']),
+          (acquiredAtMs ?? observedAt.getTime()) +
+            parseDuration(notify['settle-for']),
         ).toISOString(),
       };
     }
@@ -7074,6 +7105,7 @@ export class AgentMonitorRuntime {
     observations: Observation[],
     observedAt: Date,
     nextState: NotifyRuntimeState,
+    acquiredAtMs?: number,
   ): NotifyDispatchResult {
     const notify = monitor.frontmatter.notify;
     // Defensive: this method is only reached for rollup monitors, but narrow
@@ -7090,7 +7122,7 @@ export class AgentMonitorRuntime {
       hydrateStoredObservationEnvelope,
     );
     const arrived = observations.map((observation) =>
-      serializeObservation(monitor, observation, observedAt),
+      serializeObservation(monitor, observation, observedAt, acquiredAtMs),
     );
 
     // 2. Evaluate the delivery window with a once-per-minute deduplication
@@ -7270,6 +7302,10 @@ export class AgentMonitorRuntime {
         },
         tags: input.monitor.frontmatter.tags ?? [],
         createdAt: input.observedAt,
+        acquiredAt:
+          input.acquiredAtMs === undefined
+            ? null
+            : new Date(input.acquiredAtMs),
       },
       // The object's snapshot state immediately BEFORE this event — used to seed
       // a first-time recipient's cursor so it hears only changes AFTER it
