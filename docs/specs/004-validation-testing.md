@@ -902,9 +902,12 @@ Retry CLI/IPC diagnostics are covered by `apps/cli/src/retry-diagnostics.test.ts
 roundtrips revive distinct created/updated/next-attempt Dates for explain, doctor attached summaries
 and orphan groups; older-daemon omissions work in both commands and formats. Its CLI subprocesses run the shared Nx-built
 `apps/cli/dist/index.cjs` (built by `nx test`'s dependency, never rebuilt by the test, per §2.9).
-No retries or timing delays mask artifact ownership. Built CLI text/JSON
-preserve missing/invalid/duplicate definition errors and retained IDs exactly once, normalize legacy
-unsafe errors, exclude private metadata fields and other workspaces, and leave durable state unchanged.
+No retries or timing delays mask artifact ownership. The offline retained-work cases run both
+formats through the built CLI and compare each command's own SQLite fixture after its process
+exits. Both formats keep retained IDs visible for missing, invalid, duplicate, unknown-source,
+unschedulable, and valid definitions, normalize legacy unsafe errors, exclude private metadata
+and other workspaces, and leave durable state unchanged. Doctor JSON reports each retained ID
+exactly once.
 
 ### Snapshot materialization order
 

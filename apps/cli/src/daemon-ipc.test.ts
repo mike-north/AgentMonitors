@@ -31,7 +31,10 @@ import {
   resolveSocketPath,
 } from './daemon-ipc.js';
 import type { DaemonMethod, DaemonParams } from './daemon-methods.js';
-import { listEventsClient } from './runtime-client.js';
+import {
+  listEventsClient,
+  retractObjectEventsClient,
+} from './runtime-client.js';
 import { createRuntime } from './runtime.js';
 
 // Shared test setup relocates the fixed fallback namespace, so these real IPC
@@ -127,7 +130,12 @@ describe('events.list', () => {
       tags: [],
       createdAt: new Date(),
     };
-    const eventA = store.insertEvent({ ...event, workspacePath: workspaceA });
+    const acquiredAt = new Date('2026-01-02T03:04:05.123Z');
+    const eventA = store.insertEvent({
+      ...event,
+      workspacePath: workspaceA,
+      acquiredAt,
+    });
     const eventB = store.insertEvent({ ...event, workspacePath: workspaceB });
     const globalEvent = store.insertEvent({ ...event, workspacePath: null });
 
@@ -146,6 +154,82 @@ describe('events.list', () => {
       expect(scoped.map(({ id }) => id).sort()).toEqual(
         [eventA.id, globalEvent.id].sort(),
       );
+      expect(scoped.find(({ id }) => id === eventA.id)?.acquiredAt).toEqual(
+        acquiredAt,
+      );
+      expect(
+        scoped.find(({ id }) => id === globalEvent.id)?.acquiredAt,
+      ).toBeNull();
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('events.retractObject', () => {
+  it('retracts only requested IDs in the workspace or global scope over the socket', async () => {
+    const socketPath = tempSocketPath('events-retract-object');
+    const root = path.dirname(socketPath);
+    const workspaceA = path.join(root, 'workspace-a');
+    const workspaceB = path.join(root, 'workspace-b');
+    const store = new RuntimeStore(createDb(':memory:'));
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry());
+    const server = createDaemonServer({ runtime, socketPath });
+    const object = { monitorId: 'shared-monitor', objectKey: 'shared-object' };
+    const event = {
+      ...object,
+      sourceName: 'file-fingerprint',
+      urgency: 'normal' as const,
+      title: 'Change',
+      summary: '',
+      body: '',
+      payload: {},
+      snapshotMetadata: {},
+      snapshotText: null,
+      diffText: null,
+      queryScope: {},
+      tags: [],
+      createdAt: new Date(),
+    };
+    const eventA = store.insertEvent({ ...event, workspacePath: workspaceA });
+    const eventB = store.insertEvent({ ...event, workspacePath: workspaceB });
+    const globalEvent = store.insertEvent({ ...event, workspacePath: null });
+
+    try {
+      await server.listen();
+
+      const foreignEvent = { ...object, eventIds: [eventB.id] };
+      await expect(
+        retractObjectEventsClient(
+          { ...foreignEvent, workspacePath: workspaceA },
+          socketPath,
+        ),
+      ).resolves.toBe(0);
+      expect(store.getEventById(eventB.id)).toEqual(eventB);
+
+      await expect(
+        retractObjectEventsClient(
+          { ...foreignEvent, workspacePath: '' },
+          socketPath,
+        ),
+      ).resolves.toBe(0);
+
+      await expect(
+        retractObjectEventsClient(
+          {
+            ...object,
+            workspacePath: workspaceA,
+            eventIds: [eventA.id, eventB.id, globalEvent.id],
+          },
+          socketPath,
+        ),
+      ).resolves.toBe(2);
+      expect(store.listEvents(object)).toEqual([eventB]);
+
+      await expect(
+        retractObjectEventsClient(foreignEvent, socketPath),
+      ).resolves.toBe(1);
+      expect(store.listEvents(object)).toEqual([]);
     } finally {
       await server.close();
     }

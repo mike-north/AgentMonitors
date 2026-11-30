@@ -19,7 +19,7 @@ Structured-output commands — `events list`, `scan`, `monitor history`, `monito
 | Value  | Description                                                                                                                                                                                                                                                   |
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `toon` | TOON (Token-Oriented Object Notation) — a compact, human-readable encoding optimised for agent context windows. Losslessly encodes the same data model as JSON with ~40% fewer tokens for typical monitor output shapes. Uses `@toon-format/toon` `encode()`. |
-| `json` | JSON (`JSON.stringify(value, null, 2)`). **Byte-for-byte unchanged** — always produces identical output to the pre-toon behaviour. All existing JSON consumers and tests are unaffected.                                                                      |
+| `json` | JSON (`JSON.stringify(value, null, 2)`). Adding TOON did not change JSON rendering; later additions to individual command data models are documented with those commands.                                                                                     |
 | `text` | Human-readable plain text (columnar tables, one record per line). Intended for interactive terminal use by authors.                                                                                                                                           |
 
 **Default (auto-detect):** when `--format` is omitted, the CLI detects whether it is running inside an agentic TUI (agent context) or an interactive human terminal, and selects the appropriate format automatically:
@@ -31,7 +31,7 @@ Structured-output commands — `events list`, `scan`, `monitor history`, `monito
 **Design invariants:**
 
 - TOON is a **terminal rendering transform only** — durable storage (SQLite `monitor_events`, snapshots, source state, hook-state files) and the daemon IPC wire remain JSON everywhere.
-- `--format json` is never changed. TOON support is purely additive from a JSON consumer's perspective.
+- TOON support itself does not change `--format json`; individual command data models can evolve.
 - TOON round-trips losslessly: `decode(encode(value))` equals the original JSON value. Tests assert this property for every structured-output command.
 
 ### In-process vs. socket commands
@@ -725,6 +725,9 @@ agentmonitors monitor explain <monitorId> [--dir <path>] [--workspace <path>] [-
 | `--history-limit <n>` | `10`                | Observation history rows included in structured output                                            |
 | `--event-limit <n>`   | `10`                | Materialized event rows included in structured output                                             |
 | `--format`            | auto (see §1)       | `toon`, `text` (stage summary), or `json` (full report)                                           |
+
+JSON/toon `events[]` are `MonitorEventRecord`s and carry the same `acquiredAt` field as
+`events list` (ISO-8601 source-return time for a poll with recorded acquisition, otherwise `null`).
 
 Text output prints one line per stage with a status glyph, followed by a verdict:
 
@@ -1715,6 +1718,12 @@ is already a field on the returned `MonitorEventRecord`, and those formats do no
 in the same way.
 
 **JSON output (`--format json`):** `MonitorEventRecord[]` array. Each element carries a
+`acquiredAt` field: an ISO-8601 source-return timestamp for a poll with recorded acquisition,
+or `null` for legacy and non-poll events. TOON carries the same value. For a poll event,
+`createdAt` remains the observation's tick provenance; other producers keep their own
+`createdAt` rules.
+
+Each element also carries a
 `deliveryState?: 'unread' | 'claimed' | 'acknowledged'` field reporting the **requesting session's**
 delivery state for that event (002 §7). Present only because this query is always session-scoped
 (`--session` is required); a hypothetical unscoped `listEvents()` call in core has no single
@@ -1725,6 +1734,10 @@ The text format uses that value in the delivery-state column for a post.
 **Scope parsing:** the `--scope` value is split on `,`, then each segment is split on `=` to build a `Record<string, string>`. Segments that cannot be parsed as `key=value` are silently dropped.
 
 **Note on `--tag`:** this flag is repeatable (using a custom `collectTag` accumulator). Example: `--tag foo --tag bar` filters for events tagged with both `foo` and `bar`.
+
+If a matching event has malformed persisted tags, its text line includes a diagnostic. JSON and
+TOON include `tagsError` and an empty `tags` array on that row. Other matching events remain in the
+list. Malformed cells never match `--tag`.
 
 ### §11.2 `events ack`
 
@@ -1739,6 +1752,8 @@ agentmonitors events ack --session <id> [options]
 | `--event-ids <ids>` | string            | —                | Comma-separated event ids; omit to ack all unread |
 
 Prints `Acknowledged events.` on success. No `--format` flag; error output goes to stderr.
+
+Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
 
 **Exception — rows leased by an in-flight delivery reservation:** omitting `--event-ids`
 acknowledges every unread row for the session **except** any currently held by outstanding
@@ -2543,6 +2558,16 @@ rollup), matching explain's notify details above. Entries are ordered by monitor
 id, then debounce before rollup. Each batch appears once, even for duplicate
 definitions. The runtime's existing hold-discovery and scoped state queries
 provide these entries; no separate diagnostic inventory is maintained.
+
+**Malformed notify state (current).** `doctor` reports a failed `notify-state` check naming each
+affected monitor and workspace. JSON includes `notifyStateErrors` with `monitorId`, `workspacePath`,
+and `error` for each malformed row. Readable sibling holds remain in `heldNotifyWork`.
+`monitor explain` reports a failure at the notify stage for the affected monitor. Both commands
+leave the persisted rows intact (002 §3).
+
+Malformed tags in workspace-visible events produce a failed `event-tags` check identifying the
+events. JSON includes `eventTagErrors` with `eventId`, `monitorId`, `workspacePath`, and `error`.
+The rest of the report remains available (002 §5).
 
 Held work is accepted but not yet materialized; it is separate from events,
 delivery counts, retries and dropped observations. An ordinary pacing hold does

@@ -328,6 +328,7 @@ it('preserves wire key order and the retry presentation order in populated expla
         tags: ['heartbeat'],
         createdAt: at,
         definitionFingerprint: 'fingerprint-1',
+        acquiredAt: at,
       },
     ],
     projections: [

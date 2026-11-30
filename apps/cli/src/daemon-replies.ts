@@ -96,7 +96,9 @@ export const eventReply: z.ZodType<MonitorEventRecord> = z.looseObject({
   definitionFingerprint: z.string().nullable().exactOptional(),
   queryScope: z.record(z.string(), z.union([z.string(), strings])),
   tags: strings,
+  tagsError: z.string().exactOptional(),
   createdAt: timestamp,
+  acquiredAt: timestamp.nullable().exactOptional(),
   deliveryState: deliveryState.exactOptional(),
   wakeOnDelivery: z.boolean().exactOptional(),
   messageState: z
@@ -489,6 +491,25 @@ export const doctorReply: z.ZodType<CliDoctorReport> = z.looseObject({
         disposition: z.enum(['discarded-on-cancel', 'discarded-on-retirement']),
         recordedAt: z.string(),
         observations: z.number(),
+      }),
+    )
+    .exactOptional(),
+  notifyStateErrors: z
+    .array(
+      z.looseObject({
+        monitorId: z.string(),
+        workspacePath: z.string(),
+        error: z.string(),
+      }),
+    )
+    .exactOptional(),
+  eventTagErrors: z
+    .array(
+      z.looseObject({
+        eventId: z.string(),
+        monitorId: z.string(),
+        workspacePath: z.string().nullable(),
+        error: z.string(),
       }),
     )
     .exactOptional(),
