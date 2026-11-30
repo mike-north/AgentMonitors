@@ -12,9 +12,29 @@
 /** An implementation-owned SQLite boundary; its store also restores caches on rollback. */
 type RuntimeTransaction = <T>(operation: () => T) => T;
 
-/** An implementation-owned callback with no promise-like return branch. @internal */
-export type SynchronousWriterCallback<T> = () => T &
-  (Extract<T, PromiseLike<unknown>> extends never ? unknown : never);
+/** Inspect both signatures of a two-overload callback. ReturnType sees only the last. @internal */
+export type WriterCallbackResult<Callback extends () => unknown> =
+  Callback extends { (): infer Earlier; (): infer Last }
+    ? Earlier | Last
+    : ReturnType<Callback>;
+
+/** Check each union branch for a known then member. An erased result has none. @internal */
+export type ResultWithThen<Result> = unknown extends Result
+  ? never
+  : Result extends unknown
+    ? 'then' extends keyof Result
+      ? Result
+      : never
+    : never;
+
+/** Infer the whole callback and reject any known return branch with a then member. @internal */
+export type SynchronousWriterCallback<Callback extends () => unknown> =
+  Callback &
+    (unknown extends Callback
+      ? never
+      : ResultWithThen<WriterCallbackResult<Callback>> extends never
+        ? unknown
+        : never);
 
 /**
  * Weak registration keeps the database private. Each runner and native liveness
@@ -49,10 +69,15 @@ export function registerRuntimeTransaction(
  * Compose one synchronous admission span using the runtime's deterministic work.
  * @internal
  */
-export function runRuntimeTransaction<T>(
+export function runRuntimeTransaction<Callback extends () => unknown>(
   store: object,
-  operation: SynchronousWriterCallback<T>,
-): T {
+  operation: SynchronousWriterCallback<Callback>,
+): WriterCallbackResult<Callback>;
+/** @internal */
+export function runRuntimeTransaction(
+  store: object,
+  operation: () => unknown,
+): unknown {
   const transaction = transactions.get(store);
   if (!transaction)
     throw new Error('Runtime store transaction is not registered.');

@@ -884,11 +884,14 @@ same serialized source state. Not-due rollup checks also read and decide under t
 write lock (§4.4), but acquire no source observations and preserve the fresh source checkpoint/time.
 
 Transaction composition is package-private and accepts only implementation-owned synchronous work.
-Both `runRuntimeTransaction` and `withStoreWriter` reject callbacks typed to return a promise or
-thenable, including `async` functions and callbacks with a promise-like return branch. The store
-writer checks for a thenable before commit for untyped callers. The `@agentmonitors/core:check`
-target verifies the callback types in `writer-callback.type-test.ts`, and
-`notify-policy-edit.test.ts` verifies the store writer's runtime guard and rollback.
+Both `runRuntimeTransaction` and `withStoreWriter` check the callback's own type. They reject an
+`async` callback or a visible return branch with a `then` member, including an optional member.
+The check can inspect both signatures of a two-overload callback. A callback already typed as
+returning `void`, `unknown`, or `any` can hide its actual result from TypeScript. Effects scheduled
+through `queueMicrotask` or a discarded promise are also outside the return type. Runtime checks
+reject thenables they detect before commit. The `@agentmonitors/core:check` target verifies the
+callback types in `writer-callback.type-test.ts`, and `notify-policy-edit.test.ts` verifies the
+store writer's runtime guard and rollback.
 The exported RuntimeStore API does not expose an executable transaction callback. This does not
 claim that SQLite cancels asynchronous JavaScript effects. Watch batches use the same admission boundary under §2.4.
 

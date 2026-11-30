@@ -11,8 +11,9 @@ Agent Monitors spec set in `docs/specs/`.
 
 ## 2026-11-30 — Synchronous store writer callbacks (002 §2) — Refs #711
 
-Both package-private writer entry points reject promise-like callback returns at compile time.
-The store writer rejects thenables from untyped callers before commit.
+Both package-private writer entry points check the callback's own type and reject known return
+branches with a `then` member at compile time. Runtime checks cover detected thenables whose
+types hid the result. Effects scheduled by the callback fall outside the return type.
 
 ## 2026-11-30 — Acquisition-based pacing (002 §§4.3, 9.1) — Refs #728
 

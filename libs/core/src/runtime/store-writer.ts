@@ -14,6 +14,7 @@ import {
 import {
   runRuntimeTransaction,
   type SynchronousWriterCallback,
+  type WriterCallbackResult,
 } from './runtime-transaction.js';
 import type { PolicyNotifyState } from './notify-policy.js';
 import {
@@ -51,15 +52,17 @@ export function storeWriter(store: object): Database {
  * failed drain cannot expose recipients of events it never committed.
  * @internal
  */
-export function withStoreWriter<T>(
+export function withStoreWriter<Callback extends () => unknown>(
   store: object,
-  action: SynchronousWriterCallback<T>,
-): T {
+  action: SynchronousWriterCallback<Callback>,
+): WriterCallbackResult<Callback>;
+/** @internal */
+export function withStoreWriter(store: object, action: () => unknown): unknown {
   const client = storeWriter(store);
   if (client.inTransaction) {
     throw new Error('Notify edit requires an owned writer transaction.');
   }
-  return runRuntimeTransaction<T>(store, () => {
+  return runRuntimeTransaction(store, () => {
     const result = action();
     if (result && typeof result === 'object' && 'then' in result) {
       throw new Error('Notify edit writer callback must be synchronous.');
