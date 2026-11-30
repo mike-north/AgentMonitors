@@ -55,20 +55,12 @@ export function storeWriter(store: object): Database {
 export function withStoreWriter<Callback extends () => unknown>(
   store: object,
   action: SynchronousWriterCallback<Callback>,
-): WriterCallbackResult<Callback>;
-/** @internal */
-export function withStoreWriter(store: object, action: () => unknown): unknown {
+): WriterCallbackResult<Callback> {
   const client = storeWriter(store);
   if (client.inTransaction) {
     throw new Error('Notify edit requires an owned writer transaction.');
   }
-  return runRuntimeTransaction(store, () => {
-    const result = action();
-    if (result && typeof result === 'object' && 'then' in result) {
-      throw new Error('Notify edit writer callback must be synchronous.');
-    }
-    return result;
-  });
+  return runRuntimeTransaction<Callback>(store, action, 'notify-edit');
 }
 
 /** Decode each route independently, including routes with no authored definition. @internal */

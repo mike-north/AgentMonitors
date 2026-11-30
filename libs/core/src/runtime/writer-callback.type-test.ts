@@ -5,6 +5,8 @@ declare const store: object;
 declare const promiseLike: () => PromiseLike<number>;
 declare const maybePromise: () => number | Promise<number>;
 declare const maybePromiseLike: () => number | PromiseLike<number>;
+declare const synchronousVoid: () => void;
+declare const throws: () => never;
 declare function identity<Value>(value: Value): Value;
 
 const asyncWork = async () => await Promise.resolve(1);
@@ -23,12 +25,22 @@ declare function promiseFirst(): Promise<number>;
 declare function promiseFirst(): number;
 declare function promiseLast(): number;
 declare function promiseLast(): Promise<number>;
+declare function mixedArityPromise(): Promise<number>;
+declare function mixedArityPromise(mode: 'sync'): number;
+declare function earlierThenable(): StructuralThenable;
+declare function earlierThenable(): number;
+declare function earlierThenable(): string;
 
 const _writerResult = withStoreWriter(store, () => 1) satisfies number;
 const _transactionResult = runRuntimeTransaction(
   store,
   () => 1,
 ) satisfies number;
+withStoreWriter(store, synchronousVoid);
+runRuntimeTransaction(store, synchronousVoid);
+withStoreWriter(store, throws);
+runRuntimeTransaction(store, throws);
+const _objectResult = withStoreWriter(store, () => ({})) satisfies object;
 
 // @ts-expect-error: The store writer requires a synchronous callback.
 void withStoreWriter(store, asyncWork);
@@ -56,6 +68,21 @@ void withStoreWriter<object>(store, asyncWork);
 // @ts-expect-error: A return-type argument cannot disguise an async callback.
 void runRuntimeTransaction<object>(store, asyncWork);
 
+// @ts-expect-error: An explicit callback signature cannot erase the result to unknown.
+withStoreWriter<() => unknown>(store, asyncWork);
+// @ts-expect-error: An explicit callback signature cannot erase the result to unknown.
+runRuntimeTransaction<() => unknown>(store, asyncWork);
+// @ts-expect-error: An explicit callback signature cannot erase the result to any.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Probe an erased callback result.
+void withStoreWriter<() => any>(store, asyncWork);
+// @ts-expect-error: An explicit callback signature cannot erase the result to any.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Probe an erased callback result.
+void runRuntimeTransaction<() => any>(store, asyncWork);
+// @ts-expect-error: An explicit object result still excludes promises.
+withStoreWriter<() => object>(store, asyncWork);
+// @ts-expect-error: An explicit object result still excludes promises.
+runRuntimeTransaction<() => object>(store, asyncWork);
+
 // @ts-expect-error: A non-async callback can also return a promise.
 void withStoreWriter(store, () => Promise.resolve(1));
 // @ts-expect-error: A non-async callback can also return a promise.
@@ -73,6 +100,14 @@ void runRuntimeTransaction(store, promiseFirst);
 void withStoreWriter(store, promiseLast);
 // @ts-expect-error: The final overload returns a promise.
 void runRuntimeTransaction(store, promiseLast);
+// @ts-expect-error: The nullary overload returns a promise even when the last overload takes an argument.
+void withStoreWriter(store, mixedArityPromise);
+// @ts-expect-error: The nullary overload returns a promise even when the last overload takes an argument.
+void runRuntimeTransaction(store, mixedArityPromise);
+// @ts-expect-error: An earlier overload can return a structural thenable.
+withStoreWriter(store, earlierThenable);
+// @ts-expect-error: An earlier overload can return a structural thenable.
+runRuntimeTransaction(store, earlierThenable);
 
 // @ts-expect-error: PromiseLike returns are asynchronous.
 void withStoreWriter(store, promiseLike);

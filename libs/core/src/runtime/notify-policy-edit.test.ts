@@ -808,7 +808,7 @@ it('edit writer refuses an externally owned transaction and rolls back an async 
   expect(f.state()).toEqual(before);
 });
 
-it('writer guards roll back a promise hidden by overload inference', () => {
+it('writer guards roll back a promise returned by an unchecked overload', () => {
   const f = fixture(policies.rollup);
   const before = f.state();
 
@@ -822,18 +822,20 @@ it('writer guards roll back a promise hidden by overload inference', () => {
     return Promise.resolve(1);
   }
 
-  expect(() => withStoreWriter(f.current.store, write)).toThrow(
-    'writer callback must be synchronous',
-  );
+  expect(() =>
+    // @ts-expect-error: Exercise the guard when the overload check is bypassed.
+    withStoreWriter(f.current.store, write),
+  ).toThrow('writer callback must be synchronous');
   expect(f.state()).toEqual(before);
-  expect(() => runRuntimeTransaction(f.current.store, write)).toThrow(
-    'Transaction function cannot return a promise',
-  );
+  expect(() =>
+    // @ts-expect-error: Exercise the guard when the overload check is bypassed.
+    runRuntimeTransaction(f.current.store, write),
+  ).toThrow('Transaction function cannot return a promise');
   f.restart();
   expect(f.state()).toEqual(before);
 });
 
-it('writer guards roll back a promise hidden by an explicit callback type argument', () => {
+it('writer guards roll back a promise hidden by an explicit void callback type', () => {
   const f = fixture(policies.rollup);
   const before = f.state();
   const write = async () => {
@@ -843,12 +845,12 @@ it('writer guards roll back a promise hidden by an explicit callback type argume
     return 1;
   };
 
-  expect(() => withStoreWriter<() => unknown>(f.current.store, write)).toThrow(
+  expect(() => withStoreWriter<() => void>(f.current.store, write)).toThrow(
     'writer callback must be synchronous',
   );
   expect(f.state()).toEqual(before);
   expect(() =>
-    runRuntimeTransaction<() => unknown>(f.current.store, write),
+    runRuntimeTransaction<() => void>(f.current.store, write),
   ).toThrow('Transaction function cannot return a promise');
   f.restart();
   expect(f.state()).toEqual(before);

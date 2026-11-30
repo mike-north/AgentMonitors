@@ -14,25 +14,41 @@ type RuntimeTransaction = <T>(operation: () => T) => T;
 
 /** Inspect both signatures of a two-overload callback. ReturnType sees only the last. @internal */
 export type WriterCallbackResult<Callback extends () => unknown> =
-  Callback extends { (): infer Earlier; (): infer Last }
+  Callback extends {
+    (...args: never[]): infer Earlier;
+    (...args: never[]): infer Last;
+  }
     ? Earlier | Last
     : ReturnType<Callback>;
 
-/** Check each union branch for a known then member. An erased result has none. @internal */
-export type ResultWithThen<Result> = unknown extends Result
-  ? never
-  : Result extends unknown
-    ? 'then' extends keyof Result
-      ? Result
-      : never
-    : never;
+/** Check each inferred return branch for a known then member. @internal */
+export type ResultWithThen<Result> = Result extends unknown
+  ? 'then' extends keyof Result
+    ? Result
+    : never
+  : never;
+
+/** Find a matching overload by assignability. A throwing signature can match any return type. @internal */
+export type CallbackWithThenOverload<Callback> = Exclude<
+  Extract<Callback, (...args: never[]) => { then: unknown }>,
+  (...args: never[]) => never
+>;
+
+/** Preserve synchronous object returns when the caller supplies a broader callback type. @internal */
+export type ResultWithoutThen<Result> = Result extends object
+  ? Result & { then?: never }
+  : Result;
 
 /** Infer the whole callback and reject any known return branch with a then member. @internal */
 export type SynchronousWriterCallback<Callback extends () => unknown> =
   Callback &
-    (unknown extends Callback
+    (() => ResultWithoutThen<WriterCallbackResult<Callback>>) &
+    (unknown extends WriterCallbackResult<Callback>
       ? never
-      : ResultWithThen<WriterCallbackResult<Callback>> extends never
+      : [
+            CallbackWithThenOverload<Callback>,
+            ResultWithThen<WriterCallbackResult<Callback>>,
+          ] extends [never, never]
         ? unknown
         : never);
 
@@ -72,15 +88,26 @@ export function registerRuntimeTransaction(
 export function runRuntimeTransaction<Callback extends () => unknown>(
   store: object,
   operation: SynchronousWriterCallback<Callback>,
+  writer?: 'notify-edit',
 ): WriterCallbackResult<Callback>;
 /** @internal */
 export function runRuntimeTransaction(
   store: object,
   operation: () => unknown,
+  writer?: 'notify-edit',
 ): unknown {
   const transaction = transactions.get(store);
   if (!transaction)
     throw new Error('Runtime store transaction is not registered.');
+  if (writer === 'notify-edit') {
+    return transaction.transaction(() => {
+      const result = operation();
+      if (result && typeof result === 'object' && 'then' in result) {
+        throw new Error('Notify edit writer callback must be synchronous.');
+      }
+      return result;
+    });
+  }
   return transaction.transaction(operation);
 }
 

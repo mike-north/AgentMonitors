@@ -11,10 +11,10 @@ Agent Monitors spec set in `docs/specs/`.
 
 ## 2026-11-30 — Synchronous store writer callbacks (002 §2) — Refs #711
 
-Both package-private writer entry points reject inferred return branches with a `then` member at
-compile time. Runtime checks cover thenables hidden by overload inference, an explicit broader
-callback type argument, or an erased return type. Effects scheduled by the callback fall outside
-the return type.
+Both package-private writer entry points reject `unknown` and `any` callback returns, visible
+return branches with a `then` member, and overloads that match a thenable return signature.
+Runtime checks cover thenables hidden by `void` return compatibility or by overload inference.
+Effects scheduled by the callback fall outside the return type.
 
 ## 2026-11-30 — Acquisition-based pacing (002 §§4.3, 9.1) — Refs #728
 

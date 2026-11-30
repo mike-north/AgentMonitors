@@ -884,15 +884,15 @@ same serialized source state. Not-due rollup checks also read and decide under t
 write lock (§4.4), but acquire no source observations and preserve the fresh source checkpoint/time.
 
 Transaction composition is package-private and accepts only implementation-owned synchronous work.
-On calls with inferred type arguments, both `runRuntimeTransaction` and `withStoreWriter` reject
-an inferred return branch with a `then` member, including promises and optional `then` members.
-Runtime checks reject returned thenables before commit when TypeScript infers from only the last
-overload or the caller supplies a broader full callback type argument such as `<() => unknown>`.
-The same runtime checks apply when a callback's declared return type (`void`, `unknown`, or `any`)
-hides the actual result. Effects scheduled through `queueMicrotask` or a discarded promise fall
-outside the return type. The `@agentmonitors/core:check` target verifies the callback types in
-`writer-callback.type-test.ts`, and `notify-policy-edit.test.ts` verifies runtime rejection and
-rollback at both entry points.
+Both `runRuntimeTransaction` and `withStoreWriter` reject callbacks with `unknown` or `any` return
+types and inferred return branches with a `then` member. The overload assignability check can
+also reject an earlier overload that returns a promise, even when the final overload is synchronous.
+Runtime checks reject returned thenables before commit when TypeScript hides the actual result,
+for example through its `() => void` return rule or an earlier overload whose mixed return type
+is omitted from the inferred result. Effects scheduled through `queueMicrotask` or a discarded
+promise fall outside the return type. The `@agentmonitors/core:check` target verifies the callback
+types in `writer-callback.type-test.ts`, and `notify-policy-edit.test.ts` verifies runtime rejection
+and rollback at both entry points.
 The exported RuntimeStore API does not expose an executable transaction callback. This does not
 claim that SQLite cancels asynchronous JavaScript effects. Watch batches use the same admission boundary under §2.4.
 
