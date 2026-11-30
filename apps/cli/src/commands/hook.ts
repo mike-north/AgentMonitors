@@ -15,11 +15,11 @@ import type {
   DeliveryClaim,
   DeliveryEventSummary,
   DeliveryLifecycle,
-  DeliveryReservation,
 } from '@agentmonitors/core';
 import { POST_MONITOR_ID } from '@agentmonitors/core';
 import { reportError } from '../output.js';
 import {
+  type DaemonDeliveryReservation,
   claimDeliveryClient,
   commitDeliveryClient,
   diagnoseHookDeliveryClient,
@@ -272,7 +272,7 @@ function reminderFooterLength(reminder: string | undefined): number {
 
 /** The result of a successful {@link reserveSizedHookDelivery} call. */
 export interface SizedHookDelivery {
-  reservation: DeliveryReservation;
+  reservation: DaemonDeliveryReservation;
   /** Release the lease at most once across timeout and failure handling. */
   release: () => Promise<void>;
   /** Remove the reservation from deadline cleanup after commit or release. */

@@ -125,7 +125,7 @@ function formatHistoryText(record: ObservationHistoryRecord): string {
     record.result === 'errored'
       ? displayObservationError(record.observationData['error'])
       : undefined;
-  return `${String(record.createdAt)}  ${record.result.padEnd(10)}  ${record.monitorId}  (${record.sourceName})${error ? `  ${error}` : ''}`;
+  return `${record.createdAt.toISOString()}  ${record.result.padEnd(10)}  ${record.monitorId}  (${record.sourceName})${error ? `  ${error}` : ''}`;
 }
 
 function printExplainText(report: MonitorExplainReport): void {

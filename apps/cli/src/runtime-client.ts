@@ -4,7 +4,6 @@ import type {
   DeliveryClaim,
   DeliveryEventSummary,
   DeliveryLifecycle,
-  DeliveryReservation,
   DoctorReportInput,
   EphemeralMonitorRecord,
   EventQuery,
@@ -22,11 +21,17 @@ import type {
   RuntimeTickResult,
 } from '@agentmonitors/core';
 import { normalizeRetryRecord } from './retry-diagnostics.js';
-import type { CliDoctorReport } from './daemon-replies.js';
+import type {
+  CliDoctorReport,
+  DaemonDeliveryReservation,
+} from './daemon-replies.js';
 import { createRuntime } from './runtime.js';
 import { callDaemon, type DaemonStatusResult } from './daemon-ipc.js';
 
-export type { CliDoctorReport } from './daemon-replies.js';
+export type {
+  CliDoctorReport,
+  DaemonDeliveryReservation,
+} from './daemon-replies.js';
 
 export async function openSessionClient(
   input: OpenSessionInput,
@@ -200,7 +205,7 @@ export async function claimDeliveryClient(
 
 /**
  * Reserve — but do not yet claim — the pending `turn-interruptible` delivery for
- * a session (006 §4, issue #300). Returns the {@link DeliveryReservation}
+ * a session (006 §4, issue #300). Returns the {@link DaemonDeliveryReservation}
  * (claim + opaque `reservationId`) a transport surfaces then {@link
  * commitDeliveryClient commits} (on success) or {@link releaseDeliveryClient
  * releases} (on a failed push), or `null` when nothing is pending. Reserving
@@ -213,7 +218,7 @@ export async function reserveDeliveryClient(
   lifecycle: DeliveryLifecycle,
   socketPath?: string,
   maxEvents?: number,
-): Promise<DeliveryReservation | null> {
+): Promise<DaemonDeliveryReservation | null> {
   return await callDaemon(
     'hook.reserve',
     {

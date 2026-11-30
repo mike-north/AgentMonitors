@@ -26,3 +26,24 @@ export async function checkDaemonMethodTypes(): Promise<void> {
     body: 'Update',
   });
 }
+
+/** @internal */
+export async function checkUnionMethodTypes(
+  method: 'session.close' | 'events.list',
+): Promise<void> {
+  const request:
+    | [method: 'session.close', params: { sessionId: string }]
+    | [method: 'events.list', params: { workspacePath: string }] =
+    method === 'session.close'
+      ? [method, { sessionId: 's' }]
+      : [method, { workspacePath: '/workspace' }];
+  await callDaemon(...request);
+  await callDaemonAtSocket('/daemon.sock', ...request);
+
+  // @ts-expect-error A workspace filter alone cannot close a session.
+  await callDaemon(method, { workspacePath: '/workspace' });
+  // @ts-expect-error An explicit socket still requires a matching method and params pair.
+  await callDaemonAtSocket('/daemon.sock', method, {
+    workspacePath: '/workspace',
+  });
+}

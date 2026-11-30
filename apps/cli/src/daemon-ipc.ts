@@ -828,14 +828,29 @@ export function createDaemonServer({
   };
 }
 
-export async function callDaemon<M extends DaemonMethod>(
+interface DaemonCallOptions {
+  socketPath?: string;
+  timeoutMs?: number;
+  onRequestSent?: () => void;
+}
+
+type DaemonRequestPair<M extends DaemonMethod> = {
+  [K in M]: [method: K, params: DaemonParams<K>];
+}[M];
+
+// Infer M from the first position and require a valid pair even when M is a union.
+type DaemonCallArgs<M extends DaemonMethod, Tail extends unknown[]> = [
   method: M,
   params: DaemonParams<NoInfer<M>>,
-  options: {
-    socketPath?: string;
-    timeoutMs?: number;
-    onRequestSent?: () => void;
-  } = {},
+  ...Tail,
+] &
+  [...DaemonRequestPair<M>, ...Tail];
+
+export async function callDaemon<M extends DaemonMethod>(
+  ...[method, params, options = {}]: DaemonCallArgs<
+    M,
+    [options?: DaemonCallOptions | undefined]
+  >
 ): Promise<DaemonResult<M>> {
   return await callDaemonAtSocket(
     resolveSocketPath(options.socketPath),
@@ -849,10 +864,10 @@ export async function callDaemon<M extends DaemonMethod>(
 /** Send a request to an already resolved endpoint. */
 export async function callDaemonAtSocket<M extends DaemonMethod>(
   socketPath: string,
-  method: M,
-  params: DaemonParams<NoInfer<M>>,
-  timeoutMs = 2_000,
-  onRequestSent?: () => void,
+  ...[method, params, timeoutMs = 2_000, onRequestSent]: DaemonCallArgs<
+    M,
+    [timeoutMs?: number | undefined, onRequestSent?: (() => void) | undefined]
+  >
 ): Promise<DaemonResult<M>> {
   const request = {
     id: `${String(Date.now())}-${Math.random().toString(16).slice(2)}`,

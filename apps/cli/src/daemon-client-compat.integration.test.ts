@@ -1,0 +1,166 @@
+import { execFile } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { expect, it } from 'vitest';
+import { resolveSocketPath } from './daemon-ipc.js';
+import { writeLocalState } from './local-state.js';
+
+interface Request {
+  id: string;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+async function withDaemonPeer(
+  responses: Record<string, unknown>,
+  run: (root: string, socketPath: string, requests: Request[]) => Promise<void>,
+): Promise<void> {
+  const root = mkdtempSync(path.join(tmpdir(), 'am-compat-'));
+  const socketPath = resolveSocketPath(path.join(root, 'daemon.sock'));
+  const requests: Request[] = [];
+  const server = net.createServer((socket) => {
+    let buffer = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      const newline = buffer.indexOf('\n');
+      if (newline < 0) return;
+      const request = JSON.parse(buffer.slice(0, newline)) as Request;
+      requests.push(request);
+      socket.end(
+        `${JSON.stringify({
+          id: request.id,
+          ...(Object.hasOwn(responses, request.method)
+            ? { result: responses[request.method] }
+            : { error: `Unexpected request: ${request.method}` }),
+        })}\n`,
+      );
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    await run(root, socketPath, requests);
+  } finally {
+    if (server.listening)
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const execute = promisify(execFile);
+const cliPath = path.resolve(__dirname, '../dist/index.cjs');
+const timestamp = '2026-01-02T03:04:05.000Z';
+
+it('surfaces and commits a reservation from a 0.13.1 daemon', async () => {
+  const claim = {
+    sessionId: 'session',
+    lifecycle: 'post-compact',
+    mode: 'recap',
+    message: 'Legacy reservation reminder.',
+    unreadCounts: { low: 0, normal: 1, high: 0, total: 1 },
+    events: [],
+  };
+  await withDaemonPeer(
+    {
+      ping: { ok: true },
+      'session.list': [
+        {
+          id: claim.sessionId,
+          adapter: 'claude-code',
+          hostSessionId: 'host-session',
+          agentIdentity: 'claude-code',
+          role: 'lead',
+          status: 'active',
+          hookStatePath: 'hook-state.json',
+          baselineAt: timestamp,
+          lastActiveAt: timestamp,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      ],
+      'hook.reserve': { reservationId: 'legacy-lease', claim },
+      'hook.commit': claim,
+    },
+    async (root, socketPath, requests) => {
+      writeLocalState(root, { enabled: true, socket: socketPath });
+      const child = execute(
+        process.execPath,
+        [
+          cliPath,
+          'hook',
+          'deliver',
+          '--socket',
+          socketPath,
+          '--format',
+          'text',
+        ],
+        { cwd: root, timeout: 5_000 },
+      );
+      child.child.stdin?.end(
+        JSON.stringify({
+          session_id: 'host-session',
+          cwd: root,
+          hook_event_name: 'SessionStart',
+        }),
+      );
+      const { stdout } = await child;
+      expect(stdout).toContain(claim.message);
+      expect(
+        requests
+          .filter(({ method }) => method === 'hook.commit')
+          .map(({ params }) => params['reservationId']),
+      ).toEqual(['legacy-lease']);
+      expect(requests.map(({ method }) => method)).not.toContain(
+        'hook.release',
+      );
+    },
+  );
+});
+
+it('prints live monitor history timestamps as ISO UTC under a non-UTC time zone', async () => {
+  await withDaemonPeer(
+    {
+      'history.list': [
+        {
+          id: 'history-row',
+          monitorId: 'heartbeat',
+          workspacePath: null,
+          sourceName: 'schedule',
+          observationData: {},
+          result: 'triggered',
+          createdAt: timestamp,
+        },
+      ],
+    },
+    async (root, socketPath, requests) => {
+      const { stdout } = await execute(
+        process.execPath,
+        [
+          cliPath,
+          'monitor',
+          'history',
+          '--socket',
+          socketPath,
+          '--format',
+          'text',
+        ],
+        {
+          cwd: root,
+          env: { ...process.env, TZ: 'America/Los_Angeles' },
+          timeout: 5_000,
+        },
+      );
+      expect(stdout.trim()).toBe(
+        `${timestamp}  triggered   heartbeat  (schedule)`,
+      );
+      expect(requests.map(({ method }) => method)).toEqual(['history.list']);
+    },
+  );
+});

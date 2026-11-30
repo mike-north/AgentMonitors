@@ -5,13 +5,10 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import type {
-  DeliveryClaim,
-  DeliveryEventSummary,
-  DeliveryReservation,
-} from '@agentmonitors/core';
+import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
 import { POST_MONITOR_ID, claudeCodeAdapter } from '@agentmonitors/core';
 import {
+  type DaemonDeliveryReservation,
   acknowledgeEventsClient,
   commitDeliveryClient,
   openSessionClient,
@@ -281,7 +278,10 @@ async function settledWorkRemainsBeyondClaim(
 export async function reserveSizedChannelDelivery(
   boundSession: string,
   socketPath: string,
-): Promise<{ reservation: DeliveryReservation; moreDeferred: boolean } | null> {
+): Promise<{
+  reservation: DaemonDeliveryReservation;
+  moreDeferred: boolean;
+} | null> {
   let forcedCap: number | undefined;
   for (let attempt = 1; attempt <= MAX_CHANNEL_RESERVE_ATTEMPTS; attempt++) {
     const isLastAttempt = attempt === MAX_CHANNEL_RESERVE_ATTEMPTS;

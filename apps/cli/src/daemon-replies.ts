@@ -162,13 +162,21 @@ export const deliveryClaimReply: z.ZodType<DeliveryClaim> = z.looseObject({
   coalescedReminder: z.string().exactOptional(),
   coalescedNormalCount: z.number().exactOptional(),
 });
+
+/** The 0.13.1 daemon returned only the ID and claim. @internal */
+export type DaemonDeliveryReservation = Pick<
+  DeliveryReservation,
+  'reservationId' | 'claim'
+> &
+  Partial<Pick<DeliveryReservation, 'canWake' | 'expiresAt'>>;
+
 /** @internal */
-export const deliveryReservationReply: z.ZodType<DeliveryReservation> =
+export const deliveryReservationReply: z.ZodType<DaemonDeliveryReservation> =
   z.looseObject({
     reservationId: z.string(),
     claim: deliveryClaimReply,
-    canWake: z.boolean(),
-    expiresAt: z.number(),
+    canWake: z.boolean().exactOptional(),
+    expiresAt: z.number().exactOptional(),
   });
 
 /** @internal */
