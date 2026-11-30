@@ -58,71 +58,88 @@ const execute = promisify(execFile);
 const cliPath = path.resolve(__dirname, '../dist/index.cjs');
 const timestamp = '2026-01-02T03:04:05.000Z';
 
-it('surfaces and commits a reservation from a 0.13.1 daemon', async () => {
-  const claim = {
-    sessionId: 'session',
-    lifecycle: 'post-compact',
-    mode: 'recap',
-    message: 'Legacy reservation reminder.',
-    unreadCounts: { low: 0, normal: 1, high: 0, total: 1 },
-    events: [],
-  };
-  await withDaemonPeer(
-    {
-      ping: { ok: true },
-      'session.list': [
-        {
-          id: claim.sessionId,
-          adapter: 'claude-code',
-          hostSessionId: 'host-session',
-          agentIdentity: 'claude-code',
-          role: 'lead',
-          status: 'active',
-          hookStatePath: 'hook-state.json',
-          baselineAt: timestamp,
-          lastActiveAt: timestamp,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        },
-      ],
-      'hook.reserve': { reservationId: 'legacy-lease', claim },
-      'hook.commit': claim,
-    },
-    async (root, socketPath, requests) => {
-      writeLocalState(root, { enabled: true, socket: socketPath });
-      const child = execute(
-        process.execPath,
-        [
-          cliPath,
-          'hook',
-          'deliver',
-          '--socket',
-          socketPath,
-          '--format',
-          'text',
+it.each([
+  ['SessionStart', 'post-compact', 'recap'],
+  ['UserPromptSubmit', 'turn-interruptible', 'delivery'],
+] as const)(
+  'surfaces and commits a reservation from a 0.13.1 daemon on %s',
+  async (hookEvent, lifecycle, mode) => {
+    const claim = {
+      sessionId: 'session',
+      lifecycle,
+      mode,
+      urgency: 'normal',
+      message: 'Legacy reservation reminder.',
+      unreadCounts: { low: 0, normal: 1, high: 0, total: 1 },
+      events: [],
+    };
+    await withDaemonPeer(
+      {
+        ping: { ok: true },
+        'session.list': [
+          {
+            id: claim.sessionId,
+            adapter: 'claude-code',
+            hostSessionId: 'host-session',
+            agentIdentity: 'claude-code',
+            role: 'lead',
+            status: 'active',
+            hookStatePath: 'hook-state.json',
+            baselineAt: timestamp,
+            lastActiveAt: timestamp,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
         ],
-        { cwd: root, timeout: 5_000 },
-      );
-      child.child.stdin?.end(
-        JSON.stringify({
-          session_id: 'host-session',
-          cwd: root,
-          hook_event_name: 'SessionStart',
-        }),
-      );
-      const { stdout } = await child;
-      expect(stdout).toContain(claim.message);
-      expect(
-        requests
-          .filter(({ method }) => method === 'hook.commit')
-          .map(({ params }) => params['reservationId']),
-      ).toEqual(['legacy-lease']);
-      expect(requests.map(({ method }) => method)).not.toContain(
-        'hook.release',
-      );
-    },
-  );
-});
+        'hook.preview': [],
+        'hook.previewReminder': { reminder: null },
+        'hook.reserve': { reservationId: 'legacy-lease', claim },
+        'hook.commit': claim,
+      },
+      async (root, socketPath, requests) => {
+        writeLocalState(root, { enabled: true, socket: socketPath });
+        const child = execute(
+          process.execPath,
+          [
+            cliPath,
+            'hook',
+            'deliver',
+            '--socket',
+            socketPath,
+            '--format',
+            'text',
+          ],
+          { cwd: root, timeout: 5_000 },
+        );
+        child.child.stdin?.end(
+          JSON.stringify({
+            session_id: 'host-session',
+            cwd: root,
+            hook_event_name: hookEvent,
+          }),
+        );
+        const { stdout } = await child;
+        expect(stdout).toContain(claim.message);
+        if (lifecycle === 'turn-interruptible') {
+          expect(requests.map(({ method }) => method)).toEqual(
+            expect.arrayContaining(['hook.preview', 'hook.previewReminder']),
+          );
+        }
+        expect(
+          requests.find(({ method }) => method === 'hook.reserve')?.params,
+        ).toMatchObject({ sessionId: claim.sessionId, lifecycle });
+        expect(
+          requests
+            .filter(({ method }) => method === 'hook.commit')
+            .map(({ params }) => params['reservationId']),
+        ).toEqual(['legacy-lease']);
+        expect(requests.map(({ method }) => method)).not.toContain(
+          'hook.release',
+        );
+      },
+    );
+  },
+);
 
 it('prints live monitor history timestamps as ISO UTC under a non-UTC time zone', async () => {
   await withDaemonPeer(
