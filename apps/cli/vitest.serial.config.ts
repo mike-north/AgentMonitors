@@ -40,6 +40,7 @@ export default defineConfig({
       'src/commands/verify.integration.test.ts',
       'src/commands/cli.docker.test.ts',
       'src/channel-shutdown.integration.test.ts',
+      'src/delivery-parity.integration.test.ts',
       'src/commands/transport-health.integration.test.ts',
       'src/commands/held-notify.integration.test.ts',
       // Preset subprocess captures share the daemon suites' CPU-isolation need.

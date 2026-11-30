@@ -1496,14 +1496,12 @@ Transport and integration tests should be able to prove:
   generalized) before each host's adapter is marked _current_. §11 fixes the adapter **contract**;
   the probe fills the matrix cells.
 
-## 11. Multi-Host Adapter Matrix (_target_)
+## 11. Multi-Host Adapter Matrix (_current / target_)
 
-> **Status: target.** This section generalizes the single Claude Code adapter to the local hosts
-> greenlit in Epic #259 — **Claude Code, Codex, and Cursor, each in a CLI and a desktop/IDE
-> surface**. Every rule here is target; each host's adapter **MUST** be moved to _current_ with
-> `verified:` references (adapter module + integration test + a pinning probe) when it ships, and the
-> matching [roadmap.md](./roadmap.md) gap retired. Scope is **local hosts only** — no cloud-hosted
-> agents ([NP5](./000-principles.md); the web-agent defer stands, see closed #126).
+> **Status: current / target.** Claude Code and the Codex CLI TUI have implemented delivery paths;
+> Codex desktop hook delivery and the Cursor adapter remain target. Each current surface requires
+> `verified:` references to its implementation, integration test and host evidence. Scope is local
+> hosts only ([NP5](./000-principles.md)).
 
 ### 11.1 The adapter contract, restated for N hosts
 
@@ -1572,21 +1570,32 @@ per host, and a Claude-specific rule **MUST NOT** be assumed to hold for another
 
 ### 11.3 The matrix
 
+The Codex lifecycle map, CLI hook path and shared-daemon push are implemented. Desktop hook
+delivery remains target. The live acceptance record distinguishes app-server push from hook delivery. In its first run the
+SessionStart command was run by hand because project hooks were not loaded. In its hook-driven run,
+with the workspace trusted and its hooks approved, Codex ran SessionStart, UserPromptSubmit and
+SessionEnd itself.
+
 Columns are the six local host surfaces in scope; rows are the §11.1 contract dimensions. The
 **Claude Code** column is _current_ today (verified in `libs/core/src/adapter/claude.ts` and §3–§6
-above); the **Codex** and **Cursor** columns are **target** — each cell marked _(probe)_ **MUST** be
-pinned by a per-host diagnostic before that adapter ships (§11.6). Illustrative host details are
-marked _(unverified)_ where they reflect a plausible but not-yet-probed mechanism.
+above); **Codex** has a current lifecycle map, isolated projection path, and CLI hook implementation;
+desktop hook validation remains _target_ pending separate validation. **Cursor** is _target_; the observed desktop
+chat was absent from the default control socket (artifact `defaultSocket.desktop`). Cursor's probe
+cells require a per-host diagnostic (§11.6).
+Codex evidence below refers to [`codex-cli-0.172.0.json`](../../experiments/host-probe/results/codex-cli-0.172.0.json)
+(the artifact), with [sightings](../../experiments/host-probe/results/codex-cli-0.172.0-sightings.jsonl).
+The hook observations are CLI evidence; desktop hook delivery is a target requiring separate
+validation under §11.6.
 
-| Contract dimension                                 | Claude Code (CLI / desktop)                                                                                                                | Codex (CLI / desktop)                                                                   | Cursor (CLI / IDE)                                                                 |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| **Lifecycle mapping** (`hookEventMap`)             | current — SessionStart / SessionEnd / PreToolUse / Stop / TeammateIdle / PreCompact / PostCompact ([002 §11.2](./002-runtime-delivery.md)) | _(probe)_ map to Codex lifecycle hooks; omit unsupported                                | _(probe)_ map to Cursor hooks; omit unsupported                                    |
-| **Delivery lifecycle points + advisory injection** | current — context events `UserPromptSubmit` / `PostToolUse` / `SessionStart` honor `additionalContext` (§5.4)                              | _(probe)_ identify advisory-injection-capable events                                    | _(probe)_ identify advisory-injection-capable events                               |
-| **Session identity** (`hostSessionId`)             | current — stdin `session_id` (hooks, §5.0); `CLAUDE_CODE_SESSION_ID` (MCP, §4.4)                                                           | _(probe)_ host-provided id signal                                                       | _(probe)_ host-provided id signal (unverified — e.g. a `CURSOR_`-prefixed env var) |
-| **Workspace binding** (`workspacePath`)            | current — stdin `cwd` → `CLAUDE_PROJECT_DIR` → cwd (§5.0); `roots/list` (§4.4)                                                             | _(probe)_ env / cwd / roots analogue                                                    | _(probe)_ env / cwd / workspace-folder analogue                                    |
-| **Delivery-surface state**                         | current — `hook-state.json` path (§3, [002 §11.3](./002-runtime-delivery.md))                                                              | inherit path shape unless host requires otherwise                                       | inherit path shape unless host requires otherwise                                  |
-| **Portable baseline transport**                    | current — hook-deliver / hook-state (§3, §5)                                                                                               | _(probe)_ hook/notify-command analogue; else the best always-available advisory surface | _(probe)_ hook analogue; else best always-available advisory surface               |
-| **Richer additive transport**                      | current — Claude channel MCP push (§4)                                                                                                     | _(probe)_ MCP/push analogue if any; additive only                                       | _(probe)_ MCP/push analogue if any; additive only                                  |
+| Contract dimension                                 | Claude Code (CLI / desktop)                                                                                                                | Codex (CLI / desktop)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Cursor (CLI / IDE)                                                   |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| **Lifecycle mapping** (`hookEventMap`)             | current — SessionStart / SessionEnd / PreToolUse / Stop / TeammateIdle / PreCompact / PostCompact ([002 §11.2](./002-runtime-delivery.md)) | current CLI map (`verified: experiments/host-probe/results/codex-cli-0.172.0.json`); desktop target — opened: SessionStart; dormant: SessionEnd; interruptible: PreToolUse; ended: Stop; pre/post-compact: PreCompact/PostCompact; omit idle hook. In the CLI probe `hooks.SessionStart.fired`, `hooks.UserPromptSubmit.fired`, `hooks.PreToolUse.fired`, `hooks.PostToolUse.fired`, `hooks.Stop.fired`, `hooks.PreCompact.fired`, `hooks.PostCompact.fired`, and `hooks.SessionEnd.fired` were true; `hooks` lists no idle hook. These mappings are runtime bookkeeping, not proof of advisory delivery.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | _(probe)_ map to Cursor hooks; omit unsupported                      |
+| **Delivery lifecycle points + advisory injection** | current — context events `UserPromptSubmit` / `PostToolUse` / `SessionStart` honor `additionalContext` (§5.4)                              | current CLI (`verified: experiments/host-probe/results/codex-cli-0.172.0.json`); desktop target — request `post-compact` at SessionStart and `turn-interruptible` at UserPromptSubmit, PreToolUse and PostToolUse. The CLI artifact reports `hooks.SessionStart.additionalContext`, `hooks.UserPromptSubmit.additionalContext`, `hooks.PreToolUse.additionalContext`, and `hooks.PostToolUse.additionalContext` as `echoed`. `hooks.Stop.additionalContext`, `hooks.PreCompact.additionalContext`, `hooks.PostCompact.additionalContext`, and `hooks.SessionEnd.additionalContext` were untested because valid output had no supported event-specific field; do not inject there. No advisory idle or post-compact hook is established: low work remains unread for the next SessionStart recap or another eligible hook delivery; compact bookkeeping is separate and the next SessionStart provides the recap.                                                                                                                                                                                                                                                                                           | _(probe)_ identify advisory-injection-capable events                 |
+| **Session identity** (`hostSessionId`)             | current — stdin `session_id` (hooks, §5.0); `CLAUDE_CODE_SESSION_ID` (MCP, §4.4)                                                           | current CLI input (`verified: experiments/host-probe/results/codex-cli-0.172.0.json`); desktop target — hook stdin `session_id` equals the app-server `threadId` for the observed `codex --remote` session (artifact `identity.defaultSocketEquality`, `identity.defaultSocketRun`); workspace alone does not uniquely identify a thread.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | _(probe)_ host-provided id signal                                    |
+| **Workspace binding** (`workspacePath`)            | current — stdin `cwd` → `CLAUDE_PROJECT_DIR` → cwd (§5.0); `roots/list` (§4.4)                                                             | current CLI input and verified binding (`verified: experiments/host-probe/results/codex-cli-0.172.0.json`); desktop target — hook stdin `cwd` (artifact `hooks.SessionStart.stdinFields`, `identity.defaultSocketRun.method`). Multiple threads can share a workspace (`identity.defaultSocketRun.loadedThreadsMatchingWorkspace`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | _(probe)_ env / cwd / workspace-folder analogue                      |
+| **Delivery-surface state**                         | current — `hook-state.json` path (§3, [002 §11.3](./002-runtime-delivery.md))                                                              | current CLI path ([verified: Codex adapter](../../libs/core/src/adapter/codex.ts), [adapter tests](../../libs/core/src/adapter/codex.test.ts)); desktop target — use the Codex-specific `codex-sessions` directory; hook `session_id` and `cwd` supply its keys (artifact `hooks.SessionStart.stdinFields`; [002 §11.3](./002-runtime-delivery.md)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | inherit path shape unless host requires otherwise                    |
+| **Portable baseline transport**                    | current — hook-deliver / hook-state (§3, §5)                                                                                               | current CLI hook delivery (`verified: experiments/host-probe/results/codex-cli-0.172.0.json`; [verified: live acceptance #hook-driven-run](../work-records/2026-11-29-codex-live-acceptance.md#hook-driven-run)); desktop validation remains target; the observed limitation is recorded in [verified: live acceptance #desktop](../work-records/2026-11-29-codex-live-acceptance.md#desktop). CLI artifact `hooks.SessionStart.additionalContext`, `hooks.UserPromptSubmit.additionalContext`, `hooks.PreToolUse.additionalContext`, and `hooks.PostToolUse.additionalContext` each report `echoed`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | _(probe)_ hook analogue; else best always-available advisory surface |
+| **Richer additive transport**                      | current — Claude channel MCP push (§4)                                                                                                     | current CLI ([verified: live acceptance #tui-push](../work-records/2026-11-29-codex-live-acceptance.md#tui-push)); app-server push for verified CLI lead sessions on the shared control socket (§11.8); the observed desktop has no external endpoint and desktop hook delivery remains target. The measured plain TUI used the shared daemon and its status session ID matched a loaded thread (`surfaces.plainTui.evidence.identity`); the remote TUI's hook ID matched its loaded thread (`identity.defaultSocketRun.result`). The earlier plain TUI was embedded due to `-c` (`defaultSocket.plainTui.cause`). `delivery.combined.steer.response` succeeded and `delivery.combined.steer.marker.present` was true; `delivery.inject.response` succeeded, `delivery.inject.startedDuringObservation` was false for 1,500 ms, and `delivery.inject.marker.present` was true on the next turn. The observed desktop chat was absent from the default socket and used stdio without an external endpoint (`defaultSocket.desktop.result`, `surfaces.desktop.transport`); no IDE extension was tested (`surfaces.ideExtension.result`). Desktop hook delivery remains subject to separate §11.6 validation. | _(probe)_ MCP/push analogue if any; additive only                    |
 
 ### 11.4 CLI vs desktop surfaces
 
@@ -1600,23 +1609,34 @@ Each host is scoped with **two surfaces** (CLI and desktop/IDE). The default rul
   host adapter) rather than misreport one surface's mechanism for the other. It **MUST NOT** be
   split into two unrelated adapters that duplicate the host's delivery semantics.
 
-> **Decision flagged (§10):** whether any in-scope host actually needs the internal CLI/desktop
-> branch is a per-host probe outcome; the contract only requires that the branch exist **if** the
-> mechanisms diverge.
+One Codex adapter serves these surfaces and MUST branch internally on verified push eligibility.
+Plain TUIs without command-line overrides and `--remote` TUIs can use push when their session
+binding is verified; embedded TUIs use hooks; the observed desktop has no external endpoint and desktop hook delivery remains unverified. Desktop hook delivery is a target
+requiring separate §11.6 validation. The observed desktop chat was absent from the default control
+socket and used a bundled app-server (artifact `defaultSocket.desktop`); desktop hooks and an IDE
+extension were not tested (`surfaces.ideExtension.result`). If hook mechanisms differ, the adapter
+MUST also branch internally for those differences as required above. Other hosts require their own
+evidence.
 
 ### 11.5 Delivery semantics are invariant across hosts
 
 Adding a host **MUST NOT** change any delivery semantic. For every adapter:
 
-- events, urgency bands, and the three delivery lifecycles are identical to Claude's
-  ([002 §9](./002-runtime-delivery.md)); a host only changes _the surface and the trigger events_,
-  never _what_ is worth delivering or _when_ it settles (that is runtime-owned, AP3/PP9);
+- events, urgency bands, settling, coalescing and claim state follow Claude's
+  ([002 §9](./002-runtime-delivery.md)); a host changes the surface and trigger events, not what
+  is worth delivering or when it settles (AP3/PP9). Codex app-server push defers standalone normal
+  reminders until idle, while Claude can surface them mid-turn ([002 §11.5](./002-runtime-delivery.md#115-codex-adapter-target));
 - surfacing marks rows **claimed**, never **acknowledged** (BP2); acknowledgement stays an explicit
   act (SP4);
 - only **lead** sessions receive deliveries ([002 §6](./002-runtime-delivery.md));
 - the agent-facing verbs and ephemeral-monitor declaration of
   [007](./007-agent-facing-interaction.md) resolve session identity through **this same adapter
   contract** (§11.1 dimension 3), so they work on every host an adapter supports.
+
+Live acknowledgement evidence: [verified: live acceptance #acknowledgement](../work-records/2026-11-29-codex-live-acceptance.md#acknowledgement).
+Shared delivery semantics are exercised for both adapters by
+[`delivery-parity.integration.test.ts`](../../apps/cli/src/delivery-parity.integration.test.ts),
+including installed hook commands, transport timing and restart recovery.
 
 ### 11.6 Validation implications
 
@@ -1630,8 +1650,8 @@ Per [004 §6](./004-validation-testing.md), each host adapter, when it ships, **
   host version and confirms the session-identity and workspace-binding signals the matrix cell
   claims, so an observed-not-contracted signal is re-verifiable on a new host version (the §4.4
   caveat, generalized);
-- proof that **delivery semantics are unchanged** vs the Claude adapter (§11.5): same claimed-not-ack
-  behavior (BP2), same lead-only projection, same urgency/lifecycle handling.
+- proof of the **shared delivery semantics** in §11.5: claimed-not-ack behavior (BP2), lead-only
+  projection, urgency, settling and coalescing, including the stated host-specific trigger timing.
 
 ### 11.7 Bounded Codex ownership diagnostic (partial evidence only)
 
@@ -1647,12 +1667,169 @@ turn and subsequent read continuations. A valid final response cannot override a
 peer request, duplicate response, or connection failure already observed in that interval. It
 closes after this bounded snapshot; success makes no claim about later unobserved peer activity.
 
-The artifact establishes only momentary ownership and metadata as reported by that supplied
-server. Delivery capability, lifecycle mapping, and CLI/desktop surface remain unverified. A
-supported control endpoint for an existing desktop chat has not been established. Synthetic
+The diagnostic establishes only momentary ownership and metadata as reported by that supplied
+server. The separate live CLI evidence is summarized in §11.3; a supported control endpoint for
+an existing desktop chat has not been established. Synthetic
 socket tests in `experiments/host-probe/codex-owner.test.ts` verify the diagnostic's refusal and
 read-only behavior; they do not constitute a live binding-probe artifact or promote any §11.3
 Codex matrix cell to _current_. The remaining §11.6 gates and #316 remain open.
+
+<a id="118-codex-app-server-transport-target"></a>
+
+### 11.8 Codex app-server transport (_current / target_)
+
+**Status: current** for daemon binding verification, settled-high active steering,
+reservation settlement, and doctor reporting of live binding and verification failure.
+Codex 0.172.0 exposes no idle precondition for `thread/inject_items` or `turn/start`.
+Idle Codex delivery goes through hooks. `wake-on-delivery` has no effect on Codex 0.172.0.
+The transport MUST release idle reservations to hooks, even for `wake-on-delivery: true`.
+For example, a normal reservation observed while idle could reach a user turn that starts
+before the host accepts an injection. The [source analysis and live race receipts](../work-records/2026-11-29-codex-idle-guarantee.md)
+show both active injection and wake steering. Idle wake, supported-host acceptance for idle
+injection, and attachment discovery beyond control binding evidence remain target.
+
+The Codex hook opens a lead session without a transport binding and does not
+access the shared control socket. Binding verification belongs to this daemon-side
+transport. Hook delivery uses `hookSpecificOutput.hookEventName` and
+`hookSpecificOutput.additionalContext`, as emitted by `experiments/host-probe/codex-live.mjs`;
+the 0.172.0 results artifact reports echoed context at SessionStart,
+UserPromptSubmit, PreToolUse and PostToolUse. The pinned app-server schemas
+`v2/TurnStartParams.json` and `v2/TurnSteerParams.json` describe app-server
+`additionalContext`, not the hook output envelope.
+
+Codex session opens and ends share a per-workspace, per-host-session directory
+lock around the end-marker check or update and daemon mutation. Overlapping
+mutations serialize in lock-acquisition order; a start whose entry time is not
+after an already recorded end is skipped. Readiness waits occur outside the
+lock. Acquisition and detached registration IPC are bounded. An orphaned lock
+is never removed automatically and degrades that session to best-effort ordering;
+lock or marker failures likewise fall back to best-effort hook behavior.
+
+The daemon-side Codex transport, outside the host-agnostic runtime, consumes `DeliveryClaim`s
+through §2 and §4.5.1. At session open it records a binding only for a Codex lead session whose
+hook `session_id` is verified as a loaded thread on the shared control socket and whose thread
+`cwd` matches the session workspace. An unverified or failed mapping MUST disable push for that
+session, leaving hooks available. This includes plain TUIs without command-line overrides and
+`codex --remote` TUIs when verified. TUIs embedded by `-c`, `--enable`, `--disable`, `--search`,
+or `--no-daemon` use hook fallback. The observed desktop has no external endpoint; desktop hook
+delivery remains unverified. The surface check measured no overrides, `-c`, and `--no-daemon`; the other override
+flags are reported by the product warning (artifact `surfaces.plainTui.attachRule`). No
+`agentmonitors codex` launcher is built.
+
+The observed remote TUI loaded project hooks only after folder trust (artifact
+`identity.defaultSocketRun.hooks`). Project hooks require folder trust in the target setup.
+In the observed remote TUI, Daybreak enabled in the user configuration prevented turns when server
+support could not be confirmed. In the observed run, `codex --remote unix://<codex-control-socket> -c daybreak=false`
+allowed turns without selecting embedded mode; the socket is the Codex app-server control socket. Folder trust and individual hook approvals are saved in user
+configuration. The first live push run registered the session by hand because project hooks were not loaded:
+[verified: live acceptance #tui-push](../work-records/2026-11-29-codex-live-acceptance.md#tui-push).
+With trust and approval in place, the hooks ran from Codex itself, and an idle thread received a
+normal-urgency event at UserPromptSubmit:
+[verified: live acceptance #hook-driven-run](../work-records/2026-11-29-codex-live-acceptance.md#hook-driven-run).
+In `--remote` mode the app-server daemon runs the hook commands with its own `PATH` (#700).
+`init --host codex` MUST print the exact setup step: accept the folder-trust prompt in the Codex
+TUI for the workspace so its project hooks can load, and tell the user to approve the individual hooks. `doctor` MUST detect missing trust for
+installed workspace hooks. For each Codex session, `doctor` reports the current route separately from
+the target attachment mode: push is active-turn-only, verified idle threads need a fresh hook route,
+and without a usable hook the route is nothing delivering. For a shared-daemon session with a failed
+binding it MUST report the detectable verification failure, including ID, workspace or reconnect
+failure. For each reported session, `doctor` MUST also state that idle delivery goes through hooks
+and `wake-on-delivery` has no effect on Codex 0.172.0. It MUST retain a known attachment mode when
+only the cause is unknown, and name any detectable cause of hooks-only operation, including
+command-line override flags, `--no-daemon`, or desktop. For an embedded CLI session it MUST give the remedy: start `codex` without override
+flags, or use `codex --remote unix://`. For desktop it MUST describe these as ways to open a CLI
+session. An unknown attachment or unverified mapping MUST NOT be reported as push available.
+Neither init nor doctor may pass or recommend `--dangerously-bypass-hook-trust`; they
+MUST reject or warn on it where they encounter it. They MUST NOT read or copy credentials or
+override `CODEX_HOME`.
+
+The workspace installer validates the complete Codex hook file, then merges the seven lifecycle commands into `.codex/hooks.json` without
+rewriting existing groups or duplicating equivalent handlers. It refuses the effective Codex home. In a linked worktree it refuses without writing and directs the user to install in the main checkout, create `.codex` in the worktree, enable monitoring there, and approve trust and hooks. The separate doctor installation check reads the actual hook source, including the main checkout for a linked worktree, verifies the worktree layer and opt-in, and reports nested linked layers as unsupported. It checks
+only `config.toml` in the resolved Codex home; it checks the `hooks` feature, project trust and
+individual normalized hook approvals. A SessionStart observation records only the host kind and
+recognized flag names in the session projection. Process inspection is bounded, and missing or
+ambiguous ancestry yields unknown. The live route still determines delivery availability; an
+embedded mode is reported only when the shared server has confirmed that the thread is not loaded.
+The installer writes and syncs a same-directory replacement before renaming it over the workspace hook file, preserving an existing file's mode and avoiding mutation of other hard links. The doctor check treats a Codex lead or an AgentMon Codex hook command as setup evidence; the host-neutral project opt-in alone does not make a missing or unrelated Codex hook file a failure. The `hooks` feature spelling takes precedence over its legacy `codex_hooks` alias.
+Once installed Codex hooks establish setup, doctor requires the workspace monitoring opt-in for every checkout. It applies trusted workspace feature settings over the user configuration and reports feature enablement as unconfirmed when a relevant layer cannot be resolved within its read boundary. Init and doctor allow a `.codex` directory symlink only when its target stays inside the checkout and outside the Codex home.
+An unconfirmed feature layer does not mask incomplete installation or missing approvals from the inspected user configuration: doctor reports those failures along with the uncertainty. A disabled-feature diagnosis identifies the inspected configuration and notes that a launch profile may override it.
+The Desktop probe observed a separate stdio app-server process rather than an in-process Desktop
+hook engine; a recognized Desktop parent identifies that case. No argument values or environment
+are recorded.
+
+The control socket uses WebSocket framing over a Unix socket. Initialize the JSON-RPC connection
+and identify the bound loaded thread and its workspace before sending. On reconnect after a server
+or daemon restart, reinitialize and revalidate the binding and current thread/turn state; never send
+to a guessed or stale thread. If validation fails, leave delivery to hooks until a valid binding is
+available. Schema shapes are pinned in [`schema/codex/0.172.0`](../../experiments/host-probe/schema/codex/0.172.0/).
+
+For a ready reservation, an active turn permits `turn/steer` with its `expectedTurnId`. The runtime supplies the live reservation's wake decision over
+its exact row set, including reminder-only rows, under [001 §3.8](./001-monitor-definition.md#38-wake-on-delivery-target).
+A direct post or any row without affirmative permission vetoes waking. At idle, `thread/inject_items`
+is the non-waking delivery route for a ready reservation, including settled high work. When the
+transport does not wake and safe injection is available for the reservation, it MUST inject. An idle batch MAY use
+`turn/start` only with that affirmative decision **and** a host-enforced idle precondition or
+equivalent serialization that prevents a user turn starting between the idle check and acceptance.
+An idle observation alone is insufficient: `turn/start` can steer an already-active turn. For an
+idle-only claim, `thread/inject_items` MUST be used only when its idle-race safety has been established
+in acceptance, independently of wake permission or support for guarded `turn/start`. When safe
+injection for the reservation is unavailable and guarded `turn/start` cannot be used, the transport
+MUST release the claim for hooks.
+The observed idle injection alone does not establish safety when a user turn starts concurrently.
+Acceptance must demonstrate that the supported host prevents an idle-only injected claim from
+surfacing in the intervening turn.
+A start consumes a model turn and tokens. Normal and low standalone pushes require an idle boundary;
+the transport MUST ensure the selected idle operation cannot surface them mid-turn if the state
+changes, or release. Settled high may push mid-turn, including its coalesced normal reminder
+([002 §9.1.1](./002-runtime-delivery.md#911-cross-monitor-coalescing-window-issue-441)). The
+runtime-owned idle claim sequence and Claude timing distinction are specified in
+[002 §11.5](./002-runtime-delivery.md#115-codex-adapter-target); the transport MUST NOT rederive claims.
+
+A steer error MUST release its reservation. For an immediate retry, revalidate binding and idle state,
+then obtain a fresh reservation through the shared path; send only if that reservation succeeds. A
+hook may acquire the rows between release and reacquisition, in which case the push MUST NOT send them.
+
+Apply §4.6 to all injected text. Limit each rendered delivery to 64 KiB UTF-8 and each incoming
+frame to 1 MiB; never commit rows omitted from output. If a complete eligible claim cannot fit,
+release it for hook fallback rather than silently discarding it. Bound connection, initialization,
+and each response to 5 seconds, and keep the entire reservation within its lease ceiling; release
+when a bound cannot be met. A matching, valid JSON-RPC success commits the reservation; an error,
+timeout, disconnect, or malformed frame releases it. A late response after release MUST NOT commit.
+Commit outcomes and restart uncertainty follow §4.5.1: a lost lease permits redelivery, and an
+uncertain commit can duplicate a surface rather than lose it. Delivery is at-least-once across such
+failure windows, not an exactly-once guarantee.
+
+On restart, an earlier request that was never sent or is known unable to apply cannot surface and
+MUST NOT cause a duplicate. A sent request with unknown acceptance can still apply after restart;
+it is an at-least-once case under §4.5.1, as is acceptance before restart without a persisted claim.
+Unread work remains recoverable and redelivery may duplicate a surface. A live reservation followed
+by successful commit still prevents a racing hook from surfacing the same claim.
+
+The in-flight lease and committed claimed state are the shared dedup boundary with hook fallback
+(§4.5); neither surfacing nor commit acknowledges any row (BP2). A hook racing a live reservation
+cannot surface the same claim. Explicit acknowledgement remains separate. The Codex app-server
+transport MUST release any reservation containing a direct post before preparation or send,
+including batches that also contain monitor events. The hook path can then prepare and present
+the offer under §4.5.1, which defines no restoration after a rejected push.
+
+Transport integration tests MUST verify that a final direct-post offer remains available to hooks
+exactly once when the verified client closes before writing. They MUST use a fake app-server that
+validates requests against the pinned schema and cover successful active steer, successful safe idle injection, app-server unavailable at
+send, Codex restart and reconnect mid-session, and isolation between two independently bound push
+sessions. Transport validation MUST cover a user turn starting between idle observation and send and assert
+that no idle-only claim surfaces in that intervening turn. Acceptance for safe idle injection MUST
+exercise this race against each supported host and establish host-enforced idle safety or equivalent
+serialization, rather than relying on an idle-only observation. It MUST also cover an active
+normal-only reservation being released and available to a hook without active push reacquisition; a
+summary-free opted-in reminder; a mixed reservation whose vetoing row is absent from `events`;
+a steer rejected because the fake app-server ended the active turn first, followed by a hook
+winning before reacquisition and being the only surface of that delivery; restart with an unsent or known-unable-to-apply
+request, sent request of unknown acceptance (including acceptance after restart), and accepted but
+uncommitted request as distinct cases; and a hook/push race during a live reservation through successful
+commit. Tests MUST check the wake request is absent when the precondition or permission is missing.
+An integration test MUST also show a shared-daemon session listed in `thread/loaded/list` receiving
+push while an embedded session in the same workspace receives hook fallback when a fresh hook has
+reported, or nothing delivering otherwise. Binding validation MUST cover mismatched IDs or workspaces and failed revalidation.
 
 ## 12. Transport Health & Heartbeats (_current_ — issue #425)
 
@@ -1667,7 +1844,7 @@ configured, and the agent was still never told its PR's CI had broken.
 
 ### 12.1 Why each transport needs a heartbeat
 
-The two transports fail in opposite ways, and neither is observable without a record:
+The transports have different lifetimes and need records to expose their bindings:
 
 - **`hook deliver`** spawns a fresh CLI per prompt, re-resolving its workspace, socket, and binary
   every time. It self-heals, but leaves no trace — so "are the hooks installed at all?" is
@@ -1675,6 +1852,9 @@ The two transports fail in opposite ways, and neither is observable without a re
 - **`channel serve`** is a long-lived MCP subprocess that **freezes** its environment (`HOME`,
   `CLAUDE_PROJECT_DIR`, resolved socket, CLI binary) at session start. It keeps looking connected
   long after any of those stops matching reality.
+- **Codex push** runs in the workspace daemon and records each verified lead binding separately.
+  Its short lease records transport activity, while the daemon's live verification determines
+  whether push is currently available to that lead.
 
 Each therefore writes a **transport heartbeat** naming the process, the exact binary and version
 serving it, the environment it resolved, the workspace and socket it bound to, and when it last
@@ -1798,6 +1978,12 @@ the registry directory) AND appends a short hash of the RAW, unsanitized, untrun
 hash suffix, two distinct ids that collapse to the same cleaned prefix (`run:1` and `run_1`) — or that
 differ only past the truncation point — would silently share one file, letting one session's
 heartbeat clobber another's and a reader judge the wrong session's binding.
+Codex hook records use a separate filename namespace; existing Claude keys and
+record format remain unchanged. Doctor matches hook evidence to the runtime
+session ID, so equal host IDs on different adapters do not cover each other.
+Legacy Claude records without a runtime session ID retain host-ID matching.
+Uncovered hook leads identify the host in mixed workspaces and give that host's
+hook remediation. Channel coverage applies to Claude leads, not Codex leads.
 
 ### 12.4 What the health surface must report
 
@@ -1819,6 +2005,33 @@ heartbeat clobber another's and a reader judge the wrong session's binding.
    round 4 found.
 6. "One active lead is covered" is not "every active lead is covered", and "the representative record
    is fine" is not "every matching record is fine" (issue #425 review, round 5) — see §12.5.
+7. A stale hook record matched to a Codex lead recommends refreshing the Codex hook, including
+   `agentmonitors hook deliver --host codex`, rather than Claude-specific setup.
+8. The Codex app-server transport writes per-session `codex` records with the shared atomic,
+   symlink-safe registry writer and short lease. It refreshes after verifying a live binding and
+   records `lastDeliveryAt` after a surface; later refreshes preserve that timestamp. A record
+   alone does not prove a current binding: doctor uses the daemon's live verification.
+9. Doctor classifies each active Codex lead as app-server push, hook fallback, or nothing delivering.
+   Push is active-turn-only, so an idle thread also needs a hook route. Hook fallback requires a fresh, correctly bound heartbeat for that lead; an unavailable push with
+   a working hook is degraded and names the reason. The verdict requires a usable route for every
+   active lead across hosts. Idle delivery remains subject to the limitation in §11.8.
+   An uninspectable registry makes hook evidence `unverified`, not absent; doctor reports the registry
+   path, its mode when known, and how a writer or `chmod 700` can restore private access. The verdict
+   fails until inspection succeeds. Codex push state is refreshed after the delivery diagnoses.
+   A push observation is valid only while its age is less than `CODEX_PUSH_VERIFICATION_TTL_MS`,
+   the same 30-second bound as the Codex push heartbeat lease; older or missing observations cannot
+   establish push reach and require a fresh hook route. At startup the daemon tightens an owned legacy
+   registry before reading leases; an inaccessible or unsafe registry remains a failed inspection.
+   A diagnosis connection failure does not prevent the final report attempt. If it succeeds, only
+   failures for leads still active in that report remain; if the final report fails, the recipient
+   snapshot is unverified even when the earlier live report had no leads.
+   A fresh hook heartbeat does not establish hook reach when workspace monitoring is disabled:
+   hook invocations stop before contacting the daemon. Independently verified push or channel
+   routes are judged separately.
+   A prior hook heartbeat also cannot prove current reach if the standard hook's current workspace
+   socket is missing or resolves differently from doctor's daemon socket. Doctor resolves these
+   separately and reports the mismatch; a separately supplied hook `--socket` override is not
+   established by workspace state.
 
 ### 12.5 Every active lead, not just one — and never a corrupt record (issue #425 review, round 5)
 

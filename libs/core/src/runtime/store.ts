@@ -139,6 +139,14 @@ function rowToSession(
     role: row.role,
     ...(row.workspacePath ? { workspacePath: row.workspacePath } : {}),
     hookStatePath: row.hookStatePath,
+    ...(row.controlSocketPath && row.threadId
+      ? {
+          transportBinding: {
+            controlSocketPath: row.controlSocketPath,
+            threadId: row.threadId,
+          },
+        }
+      : {}),
     status: row.status,
     baselineAt: row.baselineAt,
     lastActiveAt: row.lastActiveAt,
@@ -167,6 +175,7 @@ function rowToEvent(
     diffText: row.diffText ?? null,
     objectKey: row.objectKey ?? null,
     baselineStrategy: row.baselineStrategy ?? null,
+    wakeOnDelivery: row.wakeOnDelivery,
     queryScope: parseJson(row.queryScope, {}),
     tags: parseJson(row.tags, []),
     createdAt: row.createdAt,
@@ -553,6 +562,18 @@ export class RuntimeStore {
   }
 
   openSession(input: OpenSessionInput): AgentSessionRecord {
+    const binding = input.transportBinding;
+    if (
+      binding != null &&
+      (typeof binding.controlSocketPath !== 'string' ||
+        binding.controlSocketPath.length === 0 ||
+        typeof binding.threadId !== 'string' ||
+        binding.threadId.length === 0)
+    ) {
+      throw new Error(
+        'A transport binding requires a control socket path and thread id',
+      );
+    }
     const db = asInternalDb(this.db);
     const existing = db
       .select()
@@ -567,12 +588,29 @@ export class RuntimeStore {
 
     const now = new Date();
     if (existing) {
+      // Preservation is evaluated against the row at update time, so another
+      // connection's invalidation or replacement cannot be overwritten by a
+      // value observed before this statement acquired its write lock.
+      const sameWorkspace =
+        input.workspacePath === undefined
+          ? sql`1`
+          : sql`${agentSessions.workspacePath} IS ${input.workspacePath}`;
+      const preserve = sql`${sameWorkspace} AND ${agentSessions.controlSocketPath} IS NOT NULL AND ${agentSessions.controlSocketPath} != '' AND ${agentSessions.threadId} IS NOT NULL AND ${agentSessions.threadId} != ''`;
       db.update(agentSessions)
         .set({
           agentIdentity: input.agentIdentity,
-          role: input.role ?? existing.role,
-          workspacePath: input.workspacePath ?? existing.workspacePath,
+          role: input.role ?? sql`${agentSessions.role}`,
+          workspacePath:
+            input.workspacePath ?? sql`${agentSessions.workspacePath}`,
           hookStatePath: input.hookStatePath,
+          controlSocketPath:
+            binding === undefined
+              ? sql`CASE WHEN ${preserve} THEN ${agentSessions.controlSocketPath} ELSE NULL END`
+              : (binding?.controlSocketPath ?? null),
+          threadId:
+            binding === undefined
+              ? sql`CASE WHEN ${preserve} THEN ${agentSessions.threadId} ELSE NULL END`
+              : (binding?.threadId ?? null),
           status: 'active',
           lastActiveAt: now,
           dormantAt: null,
@@ -595,6 +633,8 @@ export class RuntimeStore {
             role: input.role ?? 'lead',
             workspacePath: input.workspacePath ?? null,
             hookStatePath: input.hookStatePath,
+            controlSocketPath: binding?.controlSocketPath ?? null,
+            threadId: binding?.threadId ?? null,
             status: 'active',
             baselineAt: now,
             lastActiveAt: now,
@@ -621,6 +661,31 @@ export class RuntimeStore {
       throw new Error(`Session not found: ${id}`);
     }
     return rowToSession(row);
+  }
+
+  /** Bind only the still-active lead in the verified workspace, without touching session liveness. */
+  setSessionTransportBinding(
+    sessionId: string,
+    workspacePath: string,
+    binding: AgentSessionRecord['transportBinding'] | null,
+  ): boolean {
+    return (
+      asInternalDb(this.db)
+        .update(agentSessions)
+        .set({
+          controlSocketPath: binding?.controlSocketPath ?? null,
+          threadId: binding?.threadId ?? null,
+        })
+        .where(
+          and(
+            eq(agentSessions.id, sessionId),
+            eq(agentSessions.workspacePath, workspacePath),
+            eq(agentSessions.role, 'lead'),
+            eq(agentSessions.status, 'active'),
+          ),
+        )
+        .run().changes === 1
+    );
   }
 
   /** Look up one session by id, or `null` if it does not exist (non-throwing). */
@@ -1828,6 +1893,7 @@ export class RuntimeStore {
             diffText: input.diffText,
             objectKey: input.objectKey,
             baselineStrategy: input.baselineStrategy,
+            wakeOnDelivery: input.wakeOnDelivery ?? false,
             queryScope: JSON.stringify(input.queryScope),
             tags: JSON.stringify(input.tags),
             createdAt: input.createdAt,

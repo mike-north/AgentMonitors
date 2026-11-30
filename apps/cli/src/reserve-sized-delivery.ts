@@ -1,7 +1,14 @@
 import type {
   DeliveryEventSummary,
+  DeliveryLifecycle,
   DeliveryReservation,
 } from '@agentmonitors/core';
+import {
+  deadlineWait,
+  hookDeadlineSignal,
+  releaseWithinHookDeadline,
+  trackHookReservation,
+} from './codex-hook-deadline.js';
 import {
   previewCoalescedReminderClient,
   previewSettledHighDeliveryClient,
@@ -22,9 +29,17 @@ export interface DeliverySizing {
   ) => { fits: boolean; includedCount: number };
 }
 
-/** A lease accepted by the transport's sizing callbacks. @internal */
-export interface SizedDelivery {
+/** A reservation and its cleanup operations. @internal */
+export interface DeliveryLease {
   reservation: DeliveryReservation;
+  /** Release the lease at most once across timeout and failure handling. */
+  release: () => Promise<void>;
+  /** Remove the reservation from deadline cleanup after commit or release. */
+  untrack: () => void;
+}
+
+/** A lease accepted by the transport's sizing callbacks. @internal */
+export interface SizedDelivery extends DeliveryLease {
   moreDeferred: boolean;
   /** Settled high-urgency event count from the accepted attempt's sizing preview. */
   previewCount: number;
@@ -33,6 +48,35 @@ export interface SizedDelivery {
 /** Budget for the raw reminder and the blank line that precedes it. */
 function reminderFooterLength(reminder: string | undefined): number {
   return reminder ? reminder.length + 2 : 0;
+}
+
+/** Reserve a delivery and register any active hook deadline cleanup. @internal */
+export async function reserveDeliveryWithCleanup(
+  sessionId: string,
+  lifecycle: DeliveryLifecycle,
+  socketPath: string,
+  maxEvents?: number,
+): Promise<DeliveryLease | null> {
+  const reservation = await reserveDeliveryClient(
+    sessionId,
+    lifecycle,
+    socketPath,
+    maxEvents,
+  );
+  if (!reservation) return null;
+
+  let releaseAttempt: Promise<void> | undefined;
+  const release = (): Promise<void> =>
+    (releaseAttempt ??= releaseDeliveryClient(
+      reservation.reservationId,
+      socketPath,
+    ));
+  // Use the raw reserve reply so a late reservation ID can still be released.
+  if (hookDeadlineSignal()?.aborted) {
+    await releaseWithinHookDeadline(release);
+    return null;
+  }
+  return { reservation, release, untrack: trackHookReservation(release) };
 }
 
 /**
@@ -49,10 +93,12 @@ export async function reserveSizedDelivery(
 ): Promise<SizedDelivery | null> {
   let forcedCap: number | undefined;
   for (let attempt = 1; attempt <= MAX_RESERVE_ATTEMPTS; attempt++) {
-    const [preview, reminder] = await Promise.all([
-      previewSettledHighDeliveryClient(sessionId, socketPath),
-      previewCoalescedReminderClient(sessionId, socketPath),
-    ]);
+    const [preview, reminder] = await deadlineWait(
+      Promise.all([
+        previewSettledHighDeliveryClient(sessionId, socketPath),
+        previewCoalescedReminderClient(sessionId, socketPath),
+      ]),
+    );
     const previewCount = preview.length;
     // Keep a measured cap even if the next preview races empty. On the last
     // attempt the renderer's single-event truncation ensures forward progress.
@@ -65,30 +111,36 @@ export async function reserveSizedDelivery(
     }
     let moreDeferred = maxEvents !== undefined && maxEvents < previewCount;
 
-    const reservation = await reserveDeliveryClient(
+    const lease = await reserveDeliveryWithCleanup(
       sessionId,
       'turn-interruptible',
       socketPath,
       maxEvents,
     );
-    if (!reservation) return null;
+    if (!lease) return null;
 
-    const { events, coalescedReminder } = reservation.claim;
+    const { events, coalescedReminder } = lease.reservation.claim;
     // Another caller can take the previewed events before reserve falls back
     // to a reminder. That reminder needs no event sizing or deferral marker.
     if (events.length === 0) {
-      return { reservation, moreDeferred: false, previewCount };
+      return { ...lease, moreDeferred: false, previewCount };
     }
 
+    const discard = async (): Promise<void> => {
+      try {
+        await releaseWithinHookDeadline(lease.release);
+      } finally {
+        lease.untrack();
+      }
+    };
     const claimCap = cap - reminderFooterLength(coalescedReminder);
     let claimFit: ReturnType<DeliverySizing['fit']>;
     try {
       claimFit = fit(events, moreDeferred, claimCap);
       if (claimFit.fits && !moreDeferred) {
         const reservedIds = new Set(events.map((event) => event.eventId));
-        const stillSettled = await previewSettledHighDeliveryClient(
-          sessionId,
-          socketPath,
+        const stillSettled = await deadlineWait(
+          previewSettledHighDeliveryClient(sessionId, socketPath),
         );
         moreDeferred = stillSettled.some(
           (event) => !reservedIds.has(event.eventId),
@@ -97,13 +149,13 @@ export async function reserveSizedDelivery(
         if (moreDeferred) claimFit = fit(events, moreDeferred, claimCap);
       }
     } catch (error) {
-      await releaseDeliveryClient(reservation.reservationId, socketPath);
+      await discard();
       throw error;
     }
-    if (claimFit.fits) return { reservation, moreDeferred, previewCount };
+    if (claimFit.fits) return { ...lease, moreDeferred, previewCount };
 
     // Retry only after release succeeds so an oversized lease cannot be lost.
-    await releaseDeliveryClient(reservation.reservationId, socketPath);
+    await discard();
     forcedCap = Math.max(1, claimFit.includedCount);
   }
   return null;

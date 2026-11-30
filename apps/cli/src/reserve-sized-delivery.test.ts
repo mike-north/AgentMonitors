@@ -3,6 +3,7 @@ import type {
   DeliveryEventSummary,
   DeliveryReservation,
 } from '@agentmonitors/core';
+import { runCodexHook } from './codex-hook-deadline.js';
 import { reserveSizedDelivery } from './reserve-sized-delivery.js';
 import {
   previewCoalescedReminderClient,
@@ -68,11 +69,53 @@ describe('reserveSizedDelivery', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     preview.mockResolvedValue(events);
+    release.mockResolvedValue(undefined);
     pack.mockImplementation((candidateEvents) => candidateEvents.length);
     fit.mockImplementation((reservedEvents) => ({
       fits: true,
       includedCount: reservedEvents.length,
     }));
+  });
+
+  it('releases a sized reservation received after the hook deadline', async () => {
+    let now = 0;
+    reserve.mockImplementationOnce(async () => {
+      now = 95;
+      return reservation('late', []);
+    });
+
+    const result = await runCodexHook(
+      () => reserveSizedDelivery(sessionId, socketPath, sizing),
+      100,
+      () => now,
+    );
+
+    expect(result).toBeUndefined();
+    expect(release.mock.calls).toEqual([['late', socketPath]]);
+    expect(fit).not.toHaveBeenCalled();
+  });
+
+  it('releases a known reservation once when the hook deadline expires during the recheck', async () => {
+    const first = events.slice(0, 1);
+    let now = 0;
+    preview.mockResolvedValueOnce(first).mockImplementationOnce(() => {
+      now = 95;
+      return new Promise<DeliveryEventSummary[]>(() => {
+        /* The recheck never replies. */
+      });
+    });
+    reserve.mockResolvedValueOnce(reservation('recheck', first));
+
+    const result = await runCodexHook(
+      () => reserveSizedDelivery(sessionId, socketPath, sizing),
+      100,
+      () => now,
+    );
+
+    expect(result).toBeUndefined();
+    expect(preview).toHaveBeenCalledTimes(2);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(release.mock.calls).toEqual([['recheck', socketPath]]);
   });
 
   it('releases before propagating a caller fit failure', async () => {
@@ -100,6 +143,8 @@ describe('reserveSizedDelivery', () => {
       reserveSizedDelivery(sessionId, socketPath, sizing),
     ).resolves.toEqual({
       reservation: second,
+      release: expect.any(Function),
+      untrack: expect.any(Function),
       moreDeferred: true,
       previewCount: 3,
     });
@@ -119,6 +164,8 @@ describe('reserveSizedDelivery', () => {
       reserveSizedDelivery(sessionId, socketPath, sizing),
     ).resolves.toEqual({
       reservation: reserved,
+      release: expect.any(Function),
+      untrack: expect.any(Function),
       moreDeferred: true,
       previewCount: 1,
     });
@@ -145,6 +192,8 @@ describe('reserveSizedDelivery', () => {
       reserveSizedDelivery(sessionId, socketPath, sizing),
     ).resolves.toEqual({
       reservation: reminder,
+      release: expect.any(Function),
+      untrack: expect.any(Function),
       moreDeferred: false,
       previewCount: 3,
     });

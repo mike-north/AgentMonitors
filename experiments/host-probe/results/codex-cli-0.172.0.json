@@ -1,0 +1,861 @@
+{
+  "host": "codex-cli",
+  "version": "codex-cli 0.172.0",
+  "date": "2026-11-26",
+  "hooks": {
+    "SessionStart": {
+      "fired": true,
+      "stdinFields": [
+        "cwd",
+        "hook_event_name",
+        "model",
+        "permission_mode",
+        "session_id",
+        "source",
+        "transcript_path"
+      ],
+      "additionalContext": "echoed",
+      "plainStdout": "echoed",
+      "systemMessage": null
+    },
+    "UserPromptSubmit": {
+      "fired": true,
+      "stdinFields": [
+        "cwd",
+        "hook_event_name",
+        "model",
+        "permission_mode",
+        "prompt",
+        "session_id",
+        "transcript_path",
+        "turn_id"
+      ],
+      "additionalContext": "echoed",
+      "plainStdout": "echoed",
+      "systemMessage": null
+    },
+    "PreToolUse": {
+      "fired": true,
+      "stdinFields": [
+        "cwd",
+        "hook_event_name",
+        "model",
+        "permission_mode",
+        "session_id",
+        "tool_input",
+        "tool_name",
+        "tool_use_id",
+        "transcript_path",
+        "turn_id"
+      ],
+      "additionalContext": "echoed",
+      "plainStdout": "not echoed",
+      "systemMessage": null
+    },
+    "PostToolUse": {
+      "fired": true,
+      "stdinFields": [
+        "cwd",
+        "hook_event_name",
+        "model",
+        "permission_mode",
+        "session_id",
+        "tool_input",
+        "tool_name",
+        "tool_response",
+        "tool_use_id",
+        "transcript_path",
+        "turn_id"
+      ],
+      "additionalContext": "echoed",
+      "plainStdout": "not echoed",
+      "systemMessage": null
+    },
+    "Stop": {
+      "fired": true,
+      "stdinFields": [
+        "cwd",
+        "hook_event_name",
+        "last_assistant_message",
+        "model",
+        "permission_mode",
+        "session_id",
+        "stop_hook_active",
+        "transcript_path",
+        "turn_id"
+      ],
+      "additionalContext": "not tested: no supported event-specific additionalContext in valid output",
+      "plainStdout": "not tested: valid JSON used",
+      "systemMessage": "displayed by TUI; marker not echoed by model after compaction"
+    },
+    "PreCompact": {
+      "fired": true,
+      "stdinFields": [
+        "cwd",
+        "hook_event_name",
+        "model",
+        "session_id",
+        "transcript_path",
+        "trigger",
+        "turn_id"
+      ],
+      "additionalContext": "not tested: no supported event-specific additionalContext in valid output",
+      "plainStdout": "not tested: valid JSON used",
+      "systemMessage": "displayed by TUI; marker not echoed by model after compaction"
+    },
+    "PostCompact": {
+      "fired": true,
+      "stdinFields": [
+        "cwd",
+        "hook_event_name",
+        "model",
+        "session_id",
+        "transcript_path",
+        "trigger",
+        "turn_id"
+      ],
+      "additionalContext": "not tested: no supported event-specific additionalContext in valid output",
+      "plainStdout": "not tested: valid JSON used",
+      "systemMessage": "displayed by TUI; marker not echoed by model after compaction"
+    },
+    "SessionEnd": {
+      "fired": true,
+      "stdinFields": [
+        "cwd",
+        "hook_event_name",
+        "reason",
+        "session_id",
+        "transcript_path"
+      ],
+      "additionalContext": "not tested: no supported event-specific additionalContext in valid output",
+      "plainStdout": "not tested: valid JSON used",
+      "systemMessage": "not tested after exit"
+    }
+  },
+  "hookRun": {
+    "invocation": [
+      "codex",
+      "-m",
+      "gpt-6.1-terra",
+      "--dangerously-bypass-hook-trust"
+    ],
+    "workspace": "<tmp-workspace>",
+    "codexHome": "<tmp-home>",
+    "compaction": "/compact",
+    "exit": "/exit",
+    "modelEcho": [
+      "PROBE_SESSIONSTART_CONTEXT_487FE9A3EE14",
+      "PROBE_SESSIONSTART_PLAIN_487FE9A3EE14",
+      "PROBE_USERPROMPTSUBMIT_CONTEXT_487FE9A3EE14",
+      "PROBE_USERPROMPTSUBMIT_PLAIN_487FE9A3EE14",
+      "PROBE_PRETOOLUSE_CONTEXT_487FE9A3EE14",
+      "PROBE_POSTTOOLUSE_CONTEXT_487FE9A3EE14"
+    ],
+    "afterCompaction": "same six markers; no Stop, PreCompact or PostCompact systemMessage markers",
+    "codexEnvKeysSeenInHooks": [
+      "CODEX_HOME",
+      "CODEX_MANAGED_BY_NPM",
+      "CODEX_MANAGED_PACKAGE_ROOT"
+    ],
+    "sightings": "codex-cli-0.172.0-sightings.jsonl",
+    "echoReceipts": [
+      {
+        "turnId": "sha256:ef485cf12af2e761",
+        "markers": [
+          {
+            "marker": "PROBE_SESSIONSTART_CONTEXT_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_SESSIONSTART_PLAIN_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_USERPROMPTSUBMIT_CONTEXT_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_USERPROMPTSUBMIT_PLAIN_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_PRETOOLUSE_CONTEXT_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_POSTTOOLUSE_CONTEXT_487FE9A3EE14",
+            "present": true
+          }
+        ]
+      },
+      {
+        "turnId": "sha256:9da7241c717ac80f",
+        "markers": [
+          {
+            "marker": "PROBE_SESSIONSTART_CONTEXT_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_SESSIONSTART_PLAIN_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_USERPROMPTSUBMIT_CONTEXT_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_USERPROMPTSUBMIT_PLAIN_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_PRETOOLUSE_CONTEXT_487FE9A3EE14",
+            "present": true
+          },
+          {
+            "marker": "PROBE_POSTTOOLUSE_CONTEXT_487FE9A3EE14",
+            "present": true
+          }
+        ]
+      }
+    ],
+    "rejectionEvidence": {
+      "run": "codex-cli-682-partial-sightings.jsonl",
+      "emittedContext": "hook-specific-additional-context-json",
+      "emittedPlain": "plain-text",
+      "displayedErrors": [
+        "hook returned invalid stop hook JSON output",
+        "hook returned invalid PreCompact hook JSON output",
+        "hook returned invalid PostCompact hook JSON output"
+      ],
+      "attribution": "The display did not identify which handler caused each rejection; SessionEnd rejection was not observable after exit."
+    }
+  },
+  "identity": {
+    "hookSessionId": "sha256:251dba499576663b",
+    "rolloutSessionMetaId": "sha256:251dba499576663b",
+    "rolloutEquality": true,
+    "defaultSocketEquality": true,
+    "defaultSocketRun": {
+      "date": "2026-11-28",
+      "invocation": [
+        "codex",
+        "--remote",
+        "unix://",
+        "-m",
+        "gpt-6.1-terra"
+      ],
+      "workspace": "<tmp-workspace>",
+      "hooks": "project .codex/hooks.json (SessionStart, UserPromptSubmit), loaded after the one-time folder trust prompt",
+      "hookSessionId": "sha256:b6fb4e4cfdfcf2ec",
+      "loadedThreadsMatchingWorkspace": [
+        "sha256:b6fb4e4cfdfcf2ec",
+        "sha256:e3f7cace1752c387"
+      ],
+      "loadedThreadCount": 7,
+      "method": "thread/loaded/list on the default control socket, then read-only thread/read per id, keeping ids whose cwd equals the workspace",
+      "result": "the hook session_id equals one loaded threadId for the same session; a second loaded thread shared the workspace cwd and was not identified further",
+      "trust": "accepting the prompt added a project trust entry and two hook trusted_hash entries to the user config; the file was restored byte for byte afterwards",
+      "sightings": "codex-cli-0.172.0-remote-identity-sightings.jsonl"
+    }
+  },
+  "defaultSocket": {
+    "managedDaemon": "codex app-server --listen unix:// --analytics-default-enabled -c features.tui_multi_backend=true --managed-daemon",
+    "plainTui": {
+      "observed": false,
+      "hookSessionId": "sha256:2a5a2cf2c6b7c6eb",
+      "invocation": [
+        "codex",
+        "-m",
+        "gpt-6.1-terra",
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"node <tmp-hook> SessionStart context\"},{type=\"command\",command=\"node <tmp-hook> SessionStart plain\"}]}]",
+        "-c",
+        "hooks.UserPromptSubmit=[{hooks=[{type=\"command\",command=\"node <tmp-hook> UserPromptSubmit context\"},{type=\"command\",command=\"node <tmp-hook> UserPromptSubmit plain\"}]}]",
+        "-c",
+        "hooks.PreToolUse=[{hooks=[{type=\"command\",command=\"node <tmp-hook> PreToolUse context\"},{type=\"command\",command=\"node <tmp-hook> PreToolUse plain\"}]}]",
+        "-c",
+        "hooks.PostToolUse=[{hooks=[{type=\"command\",command=\"node <tmp-hook> PostToolUse context\"},{type=\"command\",command=\"node <tmp-hook> PostToolUse plain\"}]}]",
+        "-c",
+        "hooks.Stop=[{hooks=[{type=\"command\",command=\"node <tmp-hook> Stop context\"},{type=\"command\",command=\"node <tmp-hook> Stop plain\"}]}]",
+        "-c",
+        "hooks.PreCompact=[{hooks=[{type=\"command\",command=\"node <tmp-hook> PreCompact context\"},{type=\"command\",command=\"node <tmp-hook> PreCompact plain\"}]}]",
+        "-c",
+        "hooks.PostCompact=[{hooks=[{type=\"command\",command=\"node <tmp-hook> PostCompact context\"},{type=\"command\",command=\"node <tmp-hook> PostCompact plain\"}]}]",
+        "-c",
+        "hooks.SessionEnd=[{hooks=[{type=\"command\",command=\"node <tmp-hook> SessionEnd context\"},{type=\"command\",command=\"node <tmp-hook> SessionEnd plain\"}]}]"
+      ],
+      "priorSightings": "codex-cli-682-partial-sightings.jsonl",
+      "enabledMultiBackendAlsoAbsent": true,
+      "cause": {
+        "basis": "measured",
+        "summary": "The recorded invocation passed -c hook overrides, which put the TUI in embedded mode; it was not using the shared daemon, so it could not appear on the default socket.",
+        "evidence": "surfaces.plainTui.variants.configOverride"
+      }
+    },
+    "explicitRemoteTui": {
+      "observed": true,
+      "source": "vscode",
+      "identityCorrelation": "project hooks fired after folder trust; hook session_id equals the loaded threadId (identity.defaultSocketRun)"
+    },
+    "desktop": {
+      "observed": false,
+      "date": "2026-11-28",
+      "session": "a new Codex desktop chat opened in an empty <tmp-workspace> and left open",
+      "rollout": {
+        "originator": "Codex Desktop",
+        "source": "vscode",
+        "cliVersion": "0.171.0-alpha.13.2",
+        "cwd": "<tmp-workspace>"
+      },
+      "threadId": "sha256:d40ce3433bd79e77",
+      "loadedThreadCount": 5,
+      "workspaceMatches": [],
+      "threadIdLoaded": false,
+      "method": "read-only thread/loaded/list on the default control socket, then thread/read per id comparing cwd; also checked the desktop thread id directly against the loaded list",
+      "result": "the open desktop chat is not loaded on the default control socket; the desktop app runs its own bundled app-server"
+    }
+  },
+  "environment": {
+    "callerKeys": [
+      "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
+      "CODEX_CI",
+      "CODEX_SESSION_ID",
+      "CODEX_THREAD_ID",
+      "CODEX_TOOL_CALL_ID",
+      "CODEX_VERSION"
+    ],
+    "callerCodexHomeSet": false,
+    "callerNoDaemon": "The invoking Codex process had --no-daemon; command-line flags are not inherited. The probe invocation did not contain --no-daemon.",
+    "childEnvironmentNote": "The original TUI child environment was not captured; the later isolated hook observed the key names listed in hookRun."
+  },
+  "delivery": {
+    "wake": {
+      "threadId": "sha256:b586ce5559f1360a",
+      "threadStart": {
+        "request": {
+          "id": 2,
+          "method": "thread/start",
+          "params": {
+            "cwd": "<tmp-workspace>",
+            "model": "gpt-6.1-terra"
+          }
+        },
+        "response": {
+          "id": 2,
+          "result": {
+            "thread": {
+              "id": "sha256:b586ce5559f1360a"
+            }
+          }
+        }
+      },
+      "request": {
+        "id": 3,
+        "method": "turn/start",
+        "params": {
+          "threadId": "sha256:b586ce5559f1360a",
+          "model": "gpt-6.1-terra",
+          "input": [
+            {
+              "type": "text"
+            }
+          ]
+        }
+      },
+      "response": {
+        "id": 3,
+        "result": {
+          "turn": {
+            "id": "sha256:e9070a358a39d549",
+            "status": "inProgress"
+          }
+        }
+      },
+      "completed": "completed",
+      "usage": {
+        "total": {
+          "totalTokens": 32468,
+          "inputTokens": 32462,
+          "cachedInputTokens": 30848,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 6,
+          "reasoningOutputTokens": 0
+        },
+        "last": {
+          "totalTokens": 32468,
+          "inputTokens": 32462,
+          "cachedInputTokens": 30848,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 6,
+          "reasoningOutputTokens": 0
+        },
+        "modelContextWindow": 475000
+      },
+      "usageScope": "unsteered turn"
+    },
+    "combined": {
+      "threadId": "sha256:347c5ade81ceecad",
+      "threadStart": {
+        "request": {
+          "id": 4,
+          "method": "thread/start",
+          "params": {
+            "cwd": "<tmp-workspace>",
+            "model": "gpt-6.1-terra"
+          }
+        },
+        "response": {
+          "id": 4,
+          "result": {
+            "thread": {
+              "id": "sha256:347c5ade81ceecad"
+            }
+          }
+        }
+      },
+      "turnStart": {
+        "request": {
+          "id": 5,
+          "method": "turn/start",
+          "params": {
+            "threadId": "sha256:347c5ade81ceecad",
+            "model": "gpt-6.1-terra",
+            "input": [
+              {
+                "type": "text"
+              }
+            ]
+          }
+        },
+        "response": {
+          "id": 5,
+          "result": {
+            "turn": {
+              "id": "sha256:8e5ccb2185468e77",
+              "status": "inProgress"
+            }
+          }
+        }
+      },
+      "steer": {
+        "request": {
+          "id": 6,
+          "method": "turn/steer",
+          "params": {
+            "threadId": "sha256:347c5ade81ceecad",
+            "expectedTurnId": "sha256:8e5ccb2185468e77",
+            "input": [
+              {
+                "type": "text"
+              }
+            ]
+          }
+        },
+        "response": {
+          "id": 6,
+          "result": {
+            "turnId": "sha256:8e5ccb2185468e77"
+          }
+        },
+        "marker": {
+          "marker": "STEER_794C00DD1108EA6E",
+          "present": true,
+          "turnId": "sha256:8e5ccb2185468e77"
+        }
+      },
+      "completed": "completed",
+      "usage": {
+        "total": {
+          "totalTokens": 97532,
+          "inputTokens": 97480,
+          "cachedInputTokens": 64640,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 52,
+          "reasoningOutputTokens": 12
+        },
+        "last": {
+          "totalTokens": 32556,
+          "inputTokens": 32538,
+          "cachedInputTokens": 32384,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 18,
+          "reasoningOutputTokens": 0
+        },
+        "modelContextWindow": 475000
+      },
+      "usageScope": "turn with steering"
+    },
+    "inject": {
+      "request": {
+        "id": 7,
+        "method": "thread/inject_items",
+        "params": {
+          "threadId": "sha256:347c5ade81ceecad",
+          "items": [
+            {
+              "type": "message",
+              "role": "user"
+            }
+          ]
+        }
+      },
+      "response": {
+        "id": 7,
+        "result": {}
+      },
+      "startedDuringObservation": false,
+      "observationMs": 1500,
+      "nextTurn": {
+        "request": {
+          "id": 8,
+          "method": "turn/start",
+          "params": {
+            "threadId": "sha256:347c5ade81ceecad",
+            "model": "gpt-6.1-terra",
+            "input": [
+              {
+                "type": "text"
+              }
+            ]
+          }
+        },
+        "response": {
+          "id": 8,
+          "result": {
+            "turn": {
+              "id": "sha256:c29c54dae99847ff",
+              "status": "inProgress"
+            }
+          }
+        }
+      },
+      "marker": {
+        "marker": "INJECT_4885A5CCA9271338",
+        "present": true,
+        "turnId": "sha256:c29c54dae99847ff"
+      }
+    },
+    "lifecycle": [
+      {
+        "method": "thread/status/changed",
+        "threadId": "sha256:b586ce5559f1360a",
+        "status": "active"
+      },
+      {
+        "method": "turn/started",
+        "threadId": "sha256:b586ce5559f1360a",
+        "turnId": "sha256:e9070a358a39d549",
+        "status": "inProgress"
+      },
+      {
+        "method": "thread/tokenUsage/updated",
+        "threadId": "sha256:b586ce5559f1360a",
+        "turnId": "sha256:e9070a358a39d549",
+        "usage": {
+          "total": {
+            "totalTokens": 32468,
+            "inputTokens": 32462,
+            "cachedInputTokens": 30848,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 6,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 32468,
+            "inputTokens": 32462,
+            "cachedInputTokens": 30848,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 6,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 475000
+        }
+      },
+      {
+        "method": "thread/status/changed",
+        "threadId": "sha256:b586ce5559f1360a",
+        "status": "idle"
+      },
+      {
+        "method": "turn/completed",
+        "threadId": "sha256:b586ce5559f1360a",
+        "turnId": "sha256:e9070a358a39d549",
+        "status": "completed"
+      },
+      {
+        "method": "thread/status/changed",
+        "threadId": "sha256:347c5ade81ceecad",
+        "status": "active"
+      },
+      {
+        "method": "turn/started",
+        "threadId": "sha256:347c5ade81ceecad",
+        "turnId": "sha256:8e5ccb2185468e77",
+        "status": "inProgress"
+      },
+      {
+        "method": "thread/tokenUsage/updated",
+        "threadId": "sha256:347c5ade81ceecad",
+        "turnId": "sha256:8e5ccb2185468e77",
+        "usage": {
+          "total": {
+            "totalTokens": 32461,
+            "inputTokens": 32460,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 1,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 32461,
+            "inputTokens": 32460,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 1,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 475000
+        }
+      },
+      {
+        "method": "thread/tokenUsage/updated",
+        "threadId": "sha256:347c5ade81ceecad",
+        "turnId": "sha256:8e5ccb2185468e77",
+        "usage": {
+          "total": {
+            "totalTokens": 64976,
+            "inputTokens": 64942,
+            "cachedInputTokens": 32256,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 34,
+            "reasoningOutputTokens": 12
+          },
+          "last": {
+            "totalTokens": 32515,
+            "inputTokens": 32482,
+            "cachedInputTokens": 32256,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 33,
+            "reasoningOutputTokens": 12
+          },
+          "modelContextWindow": 475000
+        }
+      },
+      {
+        "method": "thread/tokenUsage/updated",
+        "threadId": "sha256:347c5ade81ceecad",
+        "turnId": "sha256:8e5ccb2185468e77",
+        "usage": {
+          "total": {
+            "totalTokens": 97532,
+            "inputTokens": 97480,
+            "cachedInputTokens": 64640,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 52,
+            "reasoningOutputTokens": 12
+          },
+          "last": {
+            "totalTokens": 32556,
+            "inputTokens": 32538,
+            "cachedInputTokens": 32384,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 18,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 475000
+        }
+      },
+      {
+        "method": "thread/status/changed",
+        "threadId": "sha256:347c5ade81ceecad",
+        "status": "idle"
+      },
+      {
+        "method": "turn/completed",
+        "threadId": "sha256:347c5ade81ceecad",
+        "turnId": "sha256:8e5ccb2185468e77",
+        "status": "completed"
+      },
+      {
+        "method": "thread/status/changed",
+        "threadId": "sha256:347c5ade81ceecad",
+        "status": "active"
+      },
+      {
+        "method": "turn/started",
+        "threadId": "sha256:347c5ade81ceecad",
+        "turnId": "sha256:c29c54dae99847ff",
+        "status": "inProgress"
+      },
+      {
+        "method": "thread/tokenUsage/updated",
+        "threadId": "sha256:347c5ade81ceecad",
+        "turnId": "sha256:c29c54dae99847ff",
+        "usage": {
+          "total": {
+            "totalTokens": 130135,
+            "inputTokens": 130068,
+            "cachedInputTokens": 97024,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 67,
+            "reasoningOutputTokens": 12
+          },
+          "last": {
+            "totalTokens": 32603,
+            "inputTokens": 32588,
+            "cachedInputTokens": 32384,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 15,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 475000
+        }
+      },
+      {
+        "method": "thread/status/changed",
+        "threadId": "sha256:347c5ade81ceecad",
+        "status": "idle"
+      },
+      {
+        "method": "turn/completed",
+        "threadId": "sha256:347c5ade81ceecad",
+        "turnId": "sha256:c29c54dae99847ff",
+        "status": "completed"
+      }
+    ],
+    "receiptScope": "Allowlisted projections of request and response envelopes and notifications; generated markers and observed presence only for model text."
+  },
+  "previousSteeredTurn": {
+    "threadId": "sha256:f13cf8d276d92a5e",
+    "turnId": "sha256:003327c82d570041",
+    "usage": {
+      "total": {
+        "totalTokens": 97547,
+        "inputTokens": 97487,
+        "cachedInputTokens": 64640,
+        "cacheWriteInputTokens": 0,
+        "outputTokens": 60,
+        "reasoningOutputTokens": 9
+      },
+      "last": {
+        "totalTokens": 32563,
+        "inputTokens": 32546,
+        "cachedInputTokens": 32384,
+        "cacheWriteInputTokens": 0,
+        "outputTokens": 17,
+        "reasoningOutputTokens": 0
+      },
+      "modelContextWindow": 475000
+    },
+    "usageScope": "turn with steering; not standalone wake usage"
+  },
+  "surfaces": {
+    "observedOn": "2026-11-28",
+    "host": "macOS, Codex CLI 0.172.0 (nodenv npm package); a Homebrew 0.139.0 binary is second on PATH",
+    "managedDaemon": {
+      "basis": "measured",
+      "command": [
+        "codex",
+        "app-server",
+        "--listen",
+        "unix://",
+        "--analytics-default-enabled",
+        "-c",
+        "features.tui_multi_backend=true",
+        "--managed-daemon"
+      ],
+      "binary": "<codex-home>/packages/app-server-daemon/releases/0.172.0-aarch64-apple-darwin/bin/codex",
+      "controlSocket": "<codex-home>/app-server-control/app-server-control.sock (symlink to a socket in a per-user temp directory)",
+      "featureFlags": {
+        "daemon_auto_start": "stable, true",
+        "tui_multi_backend": "under development, false in user config; set by the daemon's own -c"
+      },
+      "userConfigDaemonKeys": "none in [tui] or top level; [features] has tui_app_server = true (listed as removed)"
+    },
+    "plainTui": {
+      "basis": "measured",
+      "launch": [
+        "codex",
+        "-m",
+        "gpt-6.1-terra"
+      ],
+      "launchedBinary": "<nodenv>/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex (0.172.0)",
+      "environment": "ordinary home; no CODEX_* variables set",
+      "server": "shared managed daemon",
+      "evidence": {
+        "statusLine": "/status shows `Server: Local background server`",
+        "process": "no child processes; MCP servers run under the daemon, not the TUI",
+        "sockets": "one Unix socket connected to the daemon's control socket path; the TUI also listens on a loopback TCP port that the daemon connects back to",
+        "defaultSocketListing": "thread/loaded/list on the default socket included one thread whose cwd is the TUI workspace",
+        "identity": "the /status Session id and that loaded threadId have the same hash (sha256:bd3e9c949759c82c); thread/read succeeded"
+      },
+      "variants": {
+        "configOverride": {
+          "launch": [
+            "codex",
+            "-m",
+            "gpt-6.1-terra",
+            "-c",
+            "model_reasoning_effort=\"low\""
+          ],
+          "server": "embedded",
+          "evidence": "startup warning `Running without the shared background server: command-line configuration overrides (-c, --enable, --disable, or --search) requires embedded mode.`; no `Server:` line in /status; MCP servers are its children; no daemon socket connection; workspace absent from the default socket"
+        },
+        "hookOverride": {
+          "launch": [
+            "codex",
+            "-m",
+            "gpt-6.1-terra",
+            "-c",
+            "hooks.SessionStart=[...]"
+          ],
+          "server": "embedded (same -c rule); it also stopped at the hook review prompt, which was skipped"
+        },
+        "noDaemon": {
+          "launch": [
+            "codex",
+            "--no-daemon",
+            "-m",
+            "gpt-6.1-terra"
+          ],
+          "server": "embedded",
+          "evidence": "no `Server:` line in /status; MCP servers are its children; workspace absent from the default socket"
+        },
+        "explicitRemote": {
+          "launch": [
+            "codex",
+            "--remote",
+            "unix://"
+          ],
+          "server": "shared managed daemon",
+          "evidence": "identity.defaultSocketRun"
+        }
+      },
+      "attachRule": {
+        "basis": "measured for no flags, -c and --no-daemon; product warning text for --enable, --disable and --search",
+        "rule": "A plain TUI uses the shared daemon by default when one is running. It runs embedded with --no-daemon or any command-line configuration override (-c, --enable, --disable, --search). The product's remedy text is `remove configuration overrides or use --remote`.",
+        "inferredOtherFallbacks": "binary strings also name explicit_no_daemon, bypass_hook_trust, strict_config, oss, exec_server_url and custom_config_loader as reasons; not exercised"
+      }
+    },
+    "desktop": {
+      "basis": "measured for the running app; selection logic inferred from the app bundle",
+      "app": "ChatGPT.app desktop Codex, bundled codex 0.171.0-alpha.13.2",
+      "server": "own app-server child: `codex -c features.code_mode_host=true app-server --analytics-default-enabled ...` with no --listen",
+      "transport": "stdin and stdout are Unix socket pairs to the app's Electron node utility process; no named socket, no TCP listener, no connection to the daemon socket",
+      "reachable": "no external endpoint; hooks only",
+      "sharedDaemonOption": {
+        "basis": "inferred from the app bundle, not exercised",
+        "rule": "the app connects to <codex-home>/app-server-control/app-server-control.sock instead of spawning its own server only when CODEX_APP_SERVER_USE_LOCAL_DAEMON=1, CODEX_APP_SERVER_FORCE_CLI is not 1, CODEX_CLI_PATH and a configured codex_cli_command are unset, the host is local and non-Windows, there are no config overrides, and `codex app-server daemon version` reports a compatible server",
+        "daemonVersionCheck": "measured: the bundled binary's `app-server daemon version` reports status running, appServerVersion 0.172.0",
+        "currentEnvironment": "no CODEX_* variables were visible in the running app's environment",
+        "documented": "no documented or config.toml setting was found; the switch is an environment variable read at app start"
+      },
+      "newChatInEmptyFolder": "not opened in this run: the app-access approval was not answered. The running app has one app-server process shared by its chats; the earlier desktop chat (defaultSocket.desktop) used it."
+    },
+    "ideExtension": {
+      "basis": "measured",
+      "result": "not installed: no OpenAI or Codex extension under the VS Code or Cursor extension directories and no extension process"
+    }
+  }
+}

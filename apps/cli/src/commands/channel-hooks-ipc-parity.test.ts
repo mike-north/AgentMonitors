@@ -118,23 +118,13 @@ describe('agentmon_ack MCP tool vs. hooks-only CLI: shared daemon-IPC plumbing (
     // reserve → push → commit ordering so a render/write failure can still be
     // recovered by releasing (nothing durably claimed) instead of losing a
     // delivery behind an already-applied commit.
-    // The hook reserves directly for unsized lifecycle deliveries.
-    expect(importsFromRuntimeClient(HOOK_SOURCE, 'reserveDeliveryClient')).toBe(
-      true,
-    );
+    // The unsized branch shares reservation cleanup while keeping its lifecycle.
+    expect(HOOK_SOURCE).toMatch(/await\s+reserveDeliveryWithCleanup\s*\(/);
     expect(importsFromRuntimeClient(HOOK_SOURCE, 'commitDeliveryClient')).toBe(
       true,
     );
-    expect(importsFromRuntimeClient(HOOK_SOURCE, 'releaseDeliveryClient')).toBe(
-      true,
-    );
-    expect(HOOK_SOURCE).toMatch(/await\s+reserveDeliveryClient\s*\(/);
-    // Called from a `commit`/`release` closure returned to the caller (never
-    // committed/released until after a successful write), not directly
-    // `await`ed inline the way the channel side is — so this only checks the
-    // call itself is present, not the `await` keyword.
     expect(HOOK_SOURCE).toMatch(/commitDeliveryClient\s*\(/);
-    expect(HOOK_SOURCE).toMatch(/releaseDeliveryClient\s*\(/);
+    expect(HOOK_SOURCE).toMatch(/releaseWithinHookDeadline\(sized\.release\)/);
 
     // Only the manual, single-shot `hook claim` subcommand (a human-invoked
     // debugging aid, not the hook-wired `deliver` path) still calls
