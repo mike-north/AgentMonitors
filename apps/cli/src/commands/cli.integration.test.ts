@@ -5458,9 +5458,11 @@ Handle it.
     expect(result.stdout).not.toContain('last-observed=never');
     // The two transport rows are `skip` (no lead session is open, so nothing is
     // expected to be listening) and the verdict is `idle` — issue #425 keeps
-    // the "nothing open yet" state out of the failure count entirely.
+    // the "nothing open yet" state out of the failure count entirely. The
+    // workspace has no Codex hooks, so `codex-workspace-hooks` is also `skip`
+    // (spec 005, doctor checks).
     expect(result.stdout).toMatch(
-      /Summary: \d+ passed, 0 failed, 2 skipped, 3 idle\./,
+      /Summary: \d+ passed, 0 failed, 3 skipped, 3 idle\./,
     );
   });
 
@@ -6130,6 +6132,9 @@ Handle it.
       'daemon-reachable',
       'lead-session',
       'monitor:heartbeat',
+      // Spec 005: the Codex hook installation/trust check follows the monitor
+      // checks and precedes the transport checks.
+      'codex-workspace-hooks',
       // Delivery-transport checks close the sequence (issue #425): they answer
       // "what is listening?", which only makes sense after the workspace and
       // per-monitor state above have been established.
@@ -6146,9 +6151,10 @@ Handle it.
     expect(daemonCheck?.remediation).toContain('agentmonitors daemon run');
     // 2 pre-existing (daemon-reachable, lead-session) + 3 transport checks:
     // with no lead session and no transport reporting in, all three are idle or
-    // skipped rather than failures — nothing is broken, nothing is open.
+    // skipped rather than failures — nothing is broken, nothing is open. The
+    // workspace has no Codex hooks, so `codex-workspace-hooks` adds a third skip.
     expect(report.summary.idle).toBe(3);
-    expect(report.summary.skipped).toBe(2);
+    expect(report.summary.skipped).toBe(3);
     expect(report.summary.failed).toBe(0);
 
     // The per-monitor rollup shape is complete and read from persisted state.

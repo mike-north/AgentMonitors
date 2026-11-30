@@ -4,6 +4,7 @@ import {
   type CommandProcessOwner,
   RuntimeStore,
   claudeCodeAdapter,
+  codexAdapter,
   createDb,
 } from '@agentmonitors/core';
 import { readLocalState } from './local-state.js';
@@ -43,7 +44,7 @@ export function createRuntime(
   return new AgentMonitorRuntime(
     new RuntimeStore(db, claimTtlMs === undefined ? {} : { claimTtlMs }),
     registry,
-    [claudeCodeAdapter],
+    [claudeCodeAdapter, codexAdapter],
   );
 }
 

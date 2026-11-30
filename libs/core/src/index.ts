@@ -293,6 +293,7 @@ export type {
   ObservationHistoryRecord,
   ObservationOutcome,
   OpenSessionInput,
+  TransportBinding,
   PendingDebounceState,
   PendingRollupState,
   RuntimeStatus,
@@ -318,6 +319,7 @@ export {
 
 // Adapters
 export { claudeCodeAdapter } from './adapter/claude.js';
+export { codexAdapter } from './adapter/codex.js';
 export type { AgentRuntimeAdapter } from './adapter/types.js';
 export { createClaudeInterpretAdapter } from './adapter/interpret.js';
 export type {
