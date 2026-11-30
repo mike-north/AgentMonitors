@@ -28,8 +28,15 @@ import {
   claudeCodeAdapter,
   createDb,
 } from '@agentmonitors/core';
+import type { DeliveryClaim } from '@agentmonitors/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import { renderChannelEvent } from './channel-render.js';
+import { runChannelDeliveryCycle } from './commands/channel.js';
+import {
+  reserveRenderAndCommitHookDelivery,
+  writeAndCommitHookDelivery,
+} from './commands/hook.js';
+import { createDaemonServer } from './daemon-ipc.js';
 import { renderHookDelivery } from './hook-deliver-render.js';
 
 const tempRoots: string[] = [];
@@ -99,7 +106,8 @@ interface Harness {
     urgency: 'low' | 'normal' | 'high',
     objectKey: string,
     createdAt?: Date,
-  ) => void;
+    body?: string,
+  ) => string;
 }
 
 function buildHarness(hostSessionId: string): Harness {
@@ -118,14 +126,19 @@ function buildHarness(hostSessionId: string): Harness {
     store,
     sessionId: session.id,
     workspacePath,
-    emit: (urgency, objectKey, createdAt = new Date()) => {
+    emit: (
+      urgency,
+      objectKey,
+      createdAt = new Date(),
+      body = `Review the change in ${objectKey}.`,
+    ) =>
       store.insertEvent({
         workspacePath,
         monitorId: 'docs-monitor',
         sourceName: 'manual',
         urgency,
         title: `Change in ${objectKey}`,
-        body: `Review the change in ${objectKey}.`,
+        body,
         summary: `Change in ${objectKey}`,
         payload: {},
         snapshotMetadata: {},
@@ -135,8 +148,7 @@ function buildHarness(hostSessionId: string): Harness {
         queryScope: { doc: objectKey },
         tags: ['docs'],
         createdAt,
-      });
-    },
+      }).id,
   };
 }
 
@@ -370,6 +382,85 @@ describe('fresh reminder batches survive older unacknowledged work', () => {
       h.runtime.commitDelivery(reserved.reservationId);
       expect(h.store.unreadEventsForSession(h.sessionId)).toHaveLength(2);
       expect(h.runtime.claimDelivery(h.sessionId, lifecycle)).toBeNull();
+    },
+  );
+});
+
+describe('coalesced reminder sizing (issue #719)', () => {
+  it.each([
+    { transport: 'hook', bodyLength: 1_721, ackInstruction: 'events ack' },
+    { transport: 'channel', bodyLength: 9_842, ackInstruction: 'agentmon_ack' },
+  ])(
+    '$transport renders every reserved event and claims only surfaced work with a due reminder',
+    async ({ transport, bodyLength, ackInstruction }) => {
+      const h = buildHarness(`reminder-sizing-${transport}`);
+      const firstBody = 'a'.repeat(bodyLength);
+      const secondBody = 'b'.repeat(bodyLength);
+      const firstId = h.emit('high', 'first', SETTLED, firstBody);
+      const secondId = h.emit('high', 'second', SETTLED, secondBody);
+      const reminderId = h.emit('normal', 'reminder');
+      const socketPath = path.join(h.workspacePath, 'sizing.sock');
+      const server = createDaemonServer({ runtime: h.runtime, socketPath });
+      await server.listen();
+
+      let reserved: DeliveryClaim | undefined;
+      let text = '';
+      try {
+        if (transport === 'hook') {
+          const flow = await reserveRenderAndCommitHookDelivery(
+            h.sessionId,
+            'turn-interruptible',
+            socketPath,
+            'UserPromptSubmit',
+          );
+          if (!flow) throw new Error('Expected a hook delivery');
+          reserved = flow.reservedClaim;
+          await writeAndCommitHookDelivery(flow, (output) => {
+            text = output.hookSpecificOutput.additionalContext;
+          });
+        } else {
+          const outcome = await runChannelDeliveryCycle(
+            h.sessionId,
+            socketPath,
+            (claim, moreDeferred) => {
+              reserved = claim;
+              text = renderChannelEvent(claim, {
+                moreDeferred,
+                socketPath,
+              }).content;
+              return Promise.resolve();
+            },
+          );
+          expect(outcome).toBe('surfaced');
+        }
+      } finally {
+        await server.close();
+      }
+
+      expect(text).toContain(`${expectedReminder()} Run `);
+      expect(text.slice(text.lastIndexOf(expectedReminder()))).toContain(
+        ackInstruction,
+      );
+      const renderedIds = [
+        { id: firstId, body: firstBody },
+        { id: secondId, body: secondBody },
+      ]
+        .filter(({ body }) => text.includes(body))
+        .map(({ id }) => id);
+      const committedIds = h.store
+        .listDeliveryProjectionsForMonitor('docs-monitor', h.workspacePath)
+        .filter(({ firstNotifiedAt }) => firstNotifiedAt !== undefined)
+        .map(({ eventId }) => eventId);
+      expect
+        .soft(reserved?.events.map(({ eventId }) => eventId))
+        .toEqual(renderedIds);
+      expect
+        .soft(new Set(committedIds))
+        .toEqual(new Set([...renderedIds, reminderId]));
+      expect(renderedIds).toEqual([firstId]);
+      expect(
+        h.store.pendingEventsForSession(h.sessionId).map(({ id }) => id),
+      ).toEqual([secondId]);
     },
   );
 });

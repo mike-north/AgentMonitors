@@ -81,6 +81,21 @@ function buildHookReminderActionStep(
 }
 
 /**
+ * Render the coalesced reminder footer used to size and emit a hook delivery.
+ *
+ * @internal
+ */
+export function renderHookReminderFooter(
+  reminder: string | undefined,
+  sessionId: string,
+  socketPath?: string,
+): string {
+  return reminder
+    ? `\n\n${sanitize(reminder)}${buildHookReminderActionStep(sessionId, socketPath)}`
+    : '';
+}
+
+/**
  * Build the marker appended when a WHOLE event block was left OUT of this
  * render — either because it did not fit under the cap, or because the
  * caller deferred more (`options.moreDeferred`) — but genuinely stays
@@ -737,12 +752,11 @@ export function renderHookDeliveryWithCoverage(
   // no reminder is coalesced, `reminderFooter` is empty and `effectiveCap`
   // equals `MAX_ADDITIONAL_CONTEXT`, so a pure high-urgency delivery renders
   // byte-identically to before.
-  const reminderFooter = claim.coalescedReminder
-    ? `\n\n${sanitize(claim.coalescedReminder)}${buildHookReminderActionStep(
-        claim.sessionId,
-        options.socketPath,
-      )}`
-    : '';
+  const reminderFooter = renderHookReminderFooter(
+    claim.coalescedReminder,
+    claim.sessionId,
+    options.socketPath,
+  );
   const effectiveCap = MAX_ADDITIONAL_CONTEXT - reminderFooter.length;
 
   // Sized against `effectiveCap` (the cap already net of the coalesced footer)

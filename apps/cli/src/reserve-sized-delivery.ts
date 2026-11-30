@@ -21,6 +21,11 @@ const MAX_RESERVE_ATTEMPTS = 3;
 /** Renderer budget and sizing callbacks for a turn-interruptible delivery. @internal */
 export interface DeliverySizing {
   cap: number;
+  renderReminderFooter: (
+    reminder: string | undefined,
+    sessionId: string,
+    socketPath: string,
+  ) => string;
   pack: (events: DeliveryEventSummary[], cap: number) => number;
   fit: (
     events: DeliveryEventSummary[],
@@ -43,11 +48,6 @@ export interface SizedDelivery extends DeliveryLease {
   moreDeferred: boolean;
   /** Settled high-urgency event count from the accepted attempt's sizing preview. */
   previewCount: number;
-}
-
-/** Budget for the raw reminder and the blank line that precedes it. */
-function reminderFooterLength(reminder: string | undefined): number {
-  return reminder ? reminder.length + 2 : 0;
 }
 
 /** Reserve a delivery and register any active hook deadline cleanup. @internal */
@@ -89,7 +89,7 @@ export async function reserveDeliveryWithCleanup(
 export async function reserveSizedDelivery(
   sessionId: string,
   socketPath: string,
-  { cap, pack, fit }: DeliverySizing,
+  { cap, renderReminderFooter, pack, fit }: DeliverySizing,
 ): Promise<SizedDelivery | null> {
   let forcedCap: number | undefined;
   for (let attempt = 1; attempt <= MAX_RESERVE_ATTEMPTS; attempt++) {
@@ -106,7 +106,8 @@ export async function reserveSizedDelivery(
     if (attempt === MAX_RESERVE_ATTEMPTS) {
       maxEvents = 1;
     } else if (previewCount > 0) {
-      const packedCount = pack(preview, cap - reminderFooterLength(reminder));
+      const footer = renderReminderFooter(reminder, sessionId, socketPath);
+      const packedCount = pack(preview, cap - footer.length);
       maxEvents = Math.max(1, Math.min(packedCount, forcedCap ?? packedCount));
     }
     let moreDeferred = maxEvents !== undefined && maxEvents < previewCount;
@@ -119,7 +120,8 @@ export async function reserveSizedDelivery(
     );
     if (!lease) return null;
 
-    const { events, coalescedReminder } = lease.reservation.claim;
+    const claim = lease.reservation.claim;
+    const { events, coalescedReminder } = claim;
     // Another caller can take the previewed events before reserve falls back
     // to a reminder. That reminder needs no event sizing or deferral marker.
     if (events.length === 0) {
@@ -133,9 +135,14 @@ export async function reserveSizedDelivery(
         lease.untrack();
       }
     };
-    const claimCap = cap - reminderFooterLength(coalescedReminder);
     let claimFit: ReturnType<DeliverySizing['fit']>;
     try {
+      const footer = renderReminderFooter(
+        coalescedReminder,
+        claim.sessionId,
+        socketPath,
+      );
+      const claimCap = cap - footer.length;
       claimFit = fit(events, moreDeferred, claimCap);
       if (claimFit.fits && !moreDeferred) {
         const reservedIds = new Set(events.map((event) => event.eventId));
