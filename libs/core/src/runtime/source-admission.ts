@@ -242,7 +242,7 @@ export class SourceAdmission {
     return this.slot(scope)?.watch === identity;
   }
 
-  async waitForWatch(
+  async waitForWatchDefinition(
     scope: AdmissionScope,
     identity: AdmissionIdentity,
     signal: AbortSignal,
@@ -266,6 +266,16 @@ export class SourceAdmission {
     }
   }
 
+  private async waitForWatchPolicy(
+    scope: AdmissionScope,
+    identity: AdmissionIdentity,
+    signal: AbortSignal,
+  ): Promise<void> {
+    // Preserve the policy wait's separate promise turn so a concurrent rescan
+    // can reconcile between definition readiness and the final gate check.
+    await this.waitForWatchDefinition(scope, identity, signal);
+  }
+
   /** Reread permission and identity in the synchronous turn that runs the work. */
   async resumeWatch<T>(
     scope: AdmissionScope,
@@ -274,20 +284,20 @@ export class SourceAdmission {
     work: (definition: MonitorDefinition) => T,
   ): Promise<T | undefined> {
     for (;;) {
-      await this.waitForWatch(scope, identity, signal);
+      await this.waitForWatchPolicy(scope, identity, signal);
       const slot = this.slot(scope);
       if (signal.aborted || slot?.watch !== identity) return undefined;
       if (slot.policy && !slot.poll) return work(slot.policy);
     }
   }
 
-  /** Read-only view of live ownership and parked watch work. */
+  /** Detached view of live ownership and parked watch work. */
   snapshot() {
     return [...this.#slots.values()].map((slot) => ({
       scope: { ...slot.scope },
       users: slot.leases.size,
       currentPath: slot.currentPath,
-      policy: slot.policy,
+      policy: structuredClone(slot.policy),
       poll: slot.poll?.identity,
       watch: slot.watch,
       waiting: slot.waiters.size > 0,

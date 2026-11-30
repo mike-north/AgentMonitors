@@ -752,8 +752,8 @@ for (const action of ['blocked', 'abort', 'newer'] as const) {
     const captured = deferred<undefined>();
     const resume = deferred<undefined>();
     const admission = sourceAdmissionFor(f.current.runtime);
-    const wait = admission.waitForWatch.bind(admission);
-    vi.spyOn(admission, 'waitForWatch').mockImplementationOnce(
+    const wait = admission.waitForWatchDefinition.bind(admission);
+    vi.spyOn(admission, 'waitForWatchDefinition').mockImplementationOnce(
       async (...args) => {
         await wait(...args);
         captured.resolve(undefined);

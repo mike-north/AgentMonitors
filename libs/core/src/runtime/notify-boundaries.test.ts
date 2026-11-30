@@ -32,6 +32,7 @@ import { notifyPolicyKey } from './notify-policy.js';
 /** Holds have not settled when the effective policy is edited. */
 const START = new Date('2026-03-20T08:00:00Z');
 const DEBOUNCE = 'notify:\n  strategy: debounce\n  settle-for: 10s\n';
+const ROLLUP = "notify:\n  strategy: rollup\n  window: '0 0 1 1 *'\n";
 const roots: string[] = [];
 const clients: Database[] = [];
 const handles: { stop(): Promise<void> }[] = [];
@@ -162,6 +163,29 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
       return calls;
     },
     tick: () => current.runtime.tick(monitors, root),
+    startEditTick() {
+      const started = Promise.withResolvers<undefined>();
+      const result = Promise.withResolvers<ObservationResult>();
+      registry.register({
+        name: 'sibling-poll',
+        stateful: false,
+        scopeSchema: { type: 'object' },
+        observe() {
+          started.resolve(undefined);
+          return result.promise;
+        },
+      });
+      // This monitor sorts before held, so its source can suspend the edit tick.
+      writeFileSync(
+        path.join(monitors, 'a-sibling.md'),
+        '---\nwatch:\n  type: sibling-poll\n---\nSibling poll\n',
+      );
+      return {
+        started: started.promise,
+        finishPoll: () => result.resolve({ observations: [] }),
+        done: this.tick(),
+      };
+    },
     reopen() {
       current.client.close();
       context = undefined;
@@ -211,11 +235,11 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
     /** Suspend after the owner finds an open gate, before it rechecks permission. */
     pauseWatchAtGate() {
       const admission = sourceAdmissionFor(current.runtime);
-      const wait = admission.waitForWatch.bind(admission);
+      const wait = admission.waitForWatchDefinition.bind(admission);
       const ready = Promise.withResolvers<undefined>();
       const resume = Promise.withResolvers<undefined>();
       const spy = vi
-        .spyOn(admission, 'waitForWatch')
+        .spyOn(admission, 'waitForWatchDefinition')
         .mockImplementationOnce(async (...args) => {
           await wait(...args);
           ready.resolve(undefined);
@@ -288,6 +312,99 @@ it('policy identity includes escalation in throttle and preserves scalar/equival
   expect(notifyPolicyKey(f.edit(throttle, 'normal', 'Old'))).toBe(
     notifyPolicyKey(f.edit(throttle.replace('1m', '60s'), 'normal', 'New')),
   );
+});
+
+for (const edit of ['rollup', 'failed drain'] as const) {
+  it(`public tick reconciles a concurrent ${edit} before admitting the arriving watch batch`, async () => {
+    const f = fixture();
+    await f.tick();
+    const watcher = await f.watch();
+    if (edit === 'failed drain') {
+      vi.setSystemTime(new Date(START.getTime() + 11_000));
+      f.edit('');
+      f.fault();
+    } else {
+      f.edit(ROLLUP);
+    }
+
+    const reconciliation = f.startEditTick();
+    await reconciliation.started;
+    reconciliation.finishPoll();
+    // Let the sibling poll begin settling before the watcher produces C.
+    for (let turn = 0; turn < 3; turn++) await Promise.resolve();
+    const admitted =
+      edit === 'failed drain'
+        ? f.send({
+            observations: [{ title: 'C', snapshotText: 'C', objectKey: 'obj' }],
+            nextState: { cursor: 2 },
+          })
+        : f.sendC();
+    const tick = await reconciliation.done;
+
+    if (edit === 'failed drain') {
+      await turns();
+      expect(tick.erroredObservations).toEqual([
+        {
+          monitorId: 'held',
+          message:
+            'Notify edit blocked; accepted holds retained: owned drain fault',
+        },
+      ]);
+      expect(f.rows()).toEqual([]);
+      expect(f.state().sourceState).toEqual({ cursor: 1 });
+      expect(
+        f
+          .state()
+          .notifyState.pendingDebounce?.observations.map(
+            ({ observation }) => observation.title,
+          ),
+      ).toEqual(['A']);
+      expect(
+        f.current.store.listMaterializationRetries({
+          workspacePath: f.root,
+          monitorId: 'held',
+        }),
+      ).toEqual([]);
+      await watcher.stop();
+      await admitted;
+    } else {
+      await admitted;
+      expect(tick.erroredObservations).toEqual([]);
+      expect(f.rows()).toEqual(['A']);
+      expect(
+        f
+          .state()
+          .notifyState.pendingRollup?.observations.map(
+            ({ observation }) => observation.title,
+          ),
+      ).toEqual(['C']);
+    }
+  });
+}
+
+it('mutating an admission snapshot cannot extend the next watch batch’s debounce', async () => {
+  const f = fixture();
+  await f.tick();
+  await f.watch();
+  const slot = sourceAdmissionFor(f.current.runtime)
+    .snapshot()
+    .find(
+      ({ scope }) =>
+        scope.workspacePath === f.root && scope.monitorId === 'held',
+    );
+  const notify = slot?.policy?.frontmatter.notify;
+  if (notify?.strategy !== 'debounce') {
+    throw new Error('Expected an admitted debounce policy.');
+  }
+  notify['settle-for'] = '1h';
+
+  await f.sendC();
+  const pending = f.state().notifyState.pendingDebounce;
+  expect(f.rows()).toEqual([]);
+  expect(
+    pending?.observations.map(({ observation }) => observation.title),
+  ).toEqual(['A', 'C']);
+  expect(pending?.dueAt).toBe(new Date(START.getTime() + 10_000).toISOString());
 });
 
 for (const operation of ['baseline', 'observation'] as const) {
@@ -461,8 +578,7 @@ it('a queued batch adopts the latest successful pacing edit while keeping its ex
   const f = fixture();
   await f.tick();
   const watcher = await f.watch();
-  const rollup = "notify:\n  strategy: rollup\n  window: '0 0 1 1 *'\n";
-  f.edit(rollup, 'normal', 'Edited instructions');
+  f.edit(ROLLUP, 'normal', 'Edited instructions');
   const pause = f.pauseWatchAtGate();
   const admitted = f.sendC();
   try {
