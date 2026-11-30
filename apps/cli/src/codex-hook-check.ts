@@ -12,6 +12,34 @@ import { linkedCodexRoot, nearestCodexRoot } from './codex-project-root.js';
 import { CODEX_HOOK_COMMANDS } from './commands/codex-install.js';
 import { readLocalState } from './local-state.js';
 import { assertWorkspaceCodexDirectory } from './codex-workspace-path.js';
+import {
+  CODEX_HOOK_ACTIONS,
+  inspectCodexHookCommand,
+  isOwnedCodexHook,
+} from './codex-hook-command.js';
+
+/** Keep parser diagnostics useful without exposing JSON source excerpts. */
+function jsonErrorLocation(error: SyntaxError, raw: string): string {
+  const location = / at position (\d+) \(line (\d+) column (\d+)\)$/.exec(
+    error.message,
+  );
+  if (location?.[2] && location[3])
+    return `line ${location[2]}, column ${location[3]}`;
+  const position = / at position (\d+)$/.exec(error.message);
+  if (position?.[1]) return `offset ${position[1]}`;
+  if (error.message === 'Unexpected end of JSON input')
+    return `offset ${String(raw.length)}`;
+  const token = /^Unexpected token '([^']+)'/.exec(error.message)?.[1];
+  if (token?.length === 1) {
+    const offset = raw.indexOf(token);
+    if (
+      offset >= 0 &&
+      (raw.slice(0, offset).trim() === '' || raw.lastIndexOf(token) === offset)
+    )
+      return `offset ${String(offset)}`;
+  }
+  return 'location unavailable';
+}
 
 /** Restrict diagnosis to the exact installation groups whose hash is understood. */
 function installedGroups(value: unknown): {
@@ -30,7 +58,7 @@ function installedGroups(value: unknown): {
   )
     return [];
   const events = value.hooks as Record<string, unknown>;
-  return Object.entries(CODEX_HOOK_COMMANDS).flatMap(([event, command]) => {
+  return Object.keys(CODEX_HOOK_ACTIONS).flatMap((event) => {
     const groups = events[event];
     if (!Array.isArray(groups)) return [];
     return groups.flatMap((group: unknown, groupIndex: number) => {
@@ -41,6 +69,9 @@ function installedGroups(value: unknown): {
         (handler: unknown, handlerIndex: number) => {
           if (!handler || typeof handler !== 'object') return [];
           const entry = handler as Record<string, unknown>;
+          const command = entry['command'];
+          if (typeof command !== 'string') return [];
+          if (!isOwnedCodexHook(command, event)) return [];
           if (!equivalentCodexHook(event, command, record, entry)) return [];
           return [
             {
@@ -60,8 +91,8 @@ function installedGroups(value: unknown): {
   });
 }
 
-/** Match the pinned host's normalized singleton command identity. */
-function trustedHash(entry: {
+/** Match the pinned host's normalized singleton command identity. @internal */
+export function trustedHash(entry: {
   event: string;
   command: string;
   matcher?: string;
@@ -121,11 +152,28 @@ export function checkCodexHooks(
   }
   const optedIn = readLocalState(workspace).enabled;
   let evidence = required;
+  const invalidJson = (
+    file: string,
+    error: SyntaxError,
+    raw: string,
+  ): ICodexHookCheck => {
+    const detail = `Codex cannot load invalid JSON in ${file}: SyntaxError (${jsonErrorLocation(error, raw)}).`;
+    const fix = `Fix the JSON in ${file}, then run agentmonitors doctor.`;
+    return evidence
+      ? { name, status: 'fail', detail, remediation: fix }
+      : { name, status: 'skip', detail: `${detail} ${fix}` };
+  };
+  // The selected source can establish setup evidence even when local JSON is invalid.
+  let localSyntaxError:
+    | { file: string; error: SyntaxError; raw: string }
+    | undefined;
   let source = workspace;
+  let cliInformation = '';
   const sourceDetail = (detail: string): string =>
-    source === workspace
+    (source === workspace
       ? detail
-      : `Codex loads hooks from the main checkout ${source}. ${detail}`;
+      : `Codex loads hooks from the main checkout ${source}. ${detail}`) +
+    cliInformation;
   const missing = (): ICodexHookCheck =>
     evidence
       ? {
@@ -160,7 +208,7 @@ export function checkCodexHooks(
       source = main;
     }
   }
-  if (linked && !evidence) {
+  if (linked) {
     const localFile = path.join(workspace, '.codex', 'hooks.json');
     try {
       assertWorkspaceCodexDirectory(workspace, codexHome);
@@ -178,10 +226,16 @@ export function checkCodexHooks(
           (relative === '..' ||
             relative.startsWith(`..${path.sep}`) ||
             path.isAbsolute(relative))
-        )
-          evidence = Object.values(CODEX_HOOK_COMMANDS).some((command) =>
-            read(localFile).includes(command),
-          );
+        ) {
+          const localRaw = read(localFile);
+          try {
+            const localHooks = parseCodexHooks(localRaw);
+            evidence ||= installedGroups(localHooks).length > 0;
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            localSyntaxError = { file: localFile, error, raw: localRaw };
+          }
+        }
       }
     } catch {
       /* Unavailable local hooks are not setup evidence. */
@@ -189,6 +243,7 @@ export function checkCodexHooks(
   }
   const file = path.join(source, '.codex', 'hooks.json');
   let hooks: unknown;
+  let raw: string | undefined;
   try {
     assertWorkspaceCodexDirectory(source, codexHome);
     if (lstatSync(file).isSymbolicLink())
@@ -207,14 +262,20 @@ export function checkCodexHooks(
         !path.isAbsolute(relative))
     )
       throw new Error('Workspace hooks are inside the Codex home');
-    const raw = read(file);
-    evidence ||= Object.values(CODEX_HOOK_COMMANDS).some((command) =>
-      raw.includes(command),
-    );
+    raw = read(file);
     hooks = parseCodexHooks(raw);
+    evidence ||= installedGroups(hooks).length > 0;
     validateCodexHooks(hooks);
   } catch (error) {
+    if (localSyntaxError)
+      return invalidJson(
+        localSyntaxError.file,
+        localSyntaxError.error,
+        localSyntaxError.raw,
+      );
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return missing();
+    if (error instanceof SyntaxError && raw !== undefined)
+      return invalidJson(file, error, raw);
     if (!evidence)
       return {
         name,
@@ -231,8 +292,40 @@ export function checkCodexHooks(
         : 'Repair .codex/hooks.json, then run agentmonitors init --host codex.',
     };
   }
+  if (localSyntaxError)
+    return invalidJson(
+      localSyntaxError.file,
+      localSyntaxError.error,
+      localSyntaxError.raw,
+    );
   const installed = installedGroups(hooks);
   if (installed.length === 0) return missing();
+  for (const hook of installed) {
+    const diagnosis = inspectCodexHookCommand(hook.command, codexHome);
+    const problems = {
+      legacy:
+        'A legacy Codex hook resolves agentmonitors through the host PATH.',
+      node: 'The Node binary for a Codex hook is missing or not executable.',
+      entry: 'The CLI entry for a Codex hook is missing or unreadable.',
+      package: 'The Codex hook entry does not belong to @agentmonitors/cli.',
+      version:
+        'The Codex hook CLI is older than the first release with --host codex or has an unrecognized version.',
+      backslash:
+        'A Codex hook path contains a backslash and cannot be interpreted consistently by supported shells.',
+    };
+    if (diagnosis.kind in problems)
+      return {
+        name,
+        status: 'fail',
+        detail: sourceDetail(problems[diagnosis.kind as keyof typeof problems]),
+        remediation: linked
+          ? `Run agentmonitors init --host codex from the CLI installation you want in the main checkout ${source}, then run agentmonitors init --enable-only in the worktree.`
+          : 'Run agentmonitors init --host codex from the CLI installation you want hooks to use.',
+      };
+    if (diagnosis.kind === 'different')
+      cliInformation =
+        ' The hooks use a different CLI installation than this doctor.';
+  }
   if (linked) {
     try {
       assertWorkspaceCodexDirectory(workspace, codexHome);
@@ -540,9 +633,6 @@ export function checkCodexHooks(
   return {
     name,
     status: 'pass',
-    detail:
-      source === workspace
-        ? 'Codex workspace hooks and trust are recorded.'
-        : `Codex loads hooks from the main checkout ${source}; hooks and trust are recorded.`,
+    detail: sourceDetail('Codex workspace hooks and trust are recorded.'),
   };
 }

@@ -155,10 +155,22 @@ agentmonitors init [name] [options]
 
 `--enable-only` and `--yes` are only meaningful for the bootstrap form; when a `<name>` is given, `init` takes the scaffold path and those two flags are ignored. `--type` applies to both forms: it selects the scaffolded monitor's source type in the scaffold path, and (when `--yes` scaffolds a starter monitor) overrides the bootstrap form's default source type. `--glob`/`--command`/`--name`/`--urgency` are consumed only by the scaffold form; the bootstrap form accepts but ignores them (non-goal — bootstrap behavior is unchanged, issues #330, #388).
 
-`init --host codex` merges the Codex commands in `.codex/hooks.json` without replacing existing
-groups, and leaves an already-installed configuration unchanged. It refuses invalid JSON or invalid
-event arrays. It prints the required step to accept the folder-trust prompt in the Codex TUI for
-the workspace. `--host` is rejected in the named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+`init --host codex` writes absolute paths to the Node executable and the CLI entry, quoted for
+Codex's default POSIX hook shell (`$SHELL -lc`, falling back to `/bin/sh`), so hooks use that
+installation even when Codex supplies a different `PATH`. An
+invocation through the launcher records the resolved CLI entry.
+Each command ends with the reserved shell comment `# agentmonitors:codex-hook:v1`, which identifies it as an AgentMon
+hook even if its installation is later removed. The comment does not change the arguments.
+The installer refuses known
+temporary package-runner locations or entries without the `@agentmonitors/cli` package manifest before changing the workspace; install the CLI persistently
+and run init from that installation instead. Paths containing backslashes, and Node or CLI paths
+inside the Codex home, are refused; use an installation outside that home without backslashes in
+its paths. Codex workspace hooks are POSIX-only for now; on Windows, set them up in a supported
+POSIX workspace. Existing equivalent bare AgentMon hooks are updated in place. If removing a
+duplicate would shift a user hook's approval position, init refuses and asks for manual resolution.
+Other hooks and metadata are preserved. Changing a command requires approving the hooks again in the Codex TUI. Init also
+refuses invalid JSON or event arrays and prints the folder-trust step. `--host` is rejected in the
+named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
 
 ### Scaffold form (`init <name>`)
 
@@ -2305,6 +2317,19 @@ or a failed refresh connection revokes the earlier reachability result.
 | `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 After the monitor checks, `codex-workspace-hooks` checks installation and trust for the hook source. A failed `codex-workspace-hooks` check yields a non-zero exit even when a delivery route is usable. Transport and delivery checks follow it.
+
+The check identifies legacy PATH-based commands and, for entries identified as AgentMon's, a
+missing or non-executable Node, a missing CLI entry, backslashes, and unsupported versions. It
+does not count similarly shaped unmarked user commands. It checks the marked entry's package
+identity; it applies the version floor only when the entry's real path differs from the CLI running
+doctor. The running CLI itself proves support, including in an unreleased development build. It directs the
+user to run `agentmonitors init --host codex` from the desired installation. A supported CLI entry
+different from the one running doctor is reported as information; hook trust is still checked.
+Invalid JSON in the selected hooks file or linked-worktree local hooks file is reported with the
+error category, location when available, and a path-specific instruction to fix the JSON and rerun
+doctor; it does not reproduce source excerpts. It is `fail` when
+Codex setup is required by the same evidence used for a missing hook, and otherwise `skip` with
+the fix in its detail. Valid JSON continues through schema validation.
 
 Each `monitor:<id>` line embeds the per-monitor rollup (below).
 
