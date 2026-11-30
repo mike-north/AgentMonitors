@@ -23,17 +23,23 @@ import {
 } from '../codex-hooks-file.js';
 import { linkedCodexRoot, nearestCodexRoot } from '../codex-project-root.js';
 import { assertWorkspaceCodexDirectory } from '../codex-workspace-path.js';
+import {
+  buildCodexHookCommand,
+  assertCodexCliPaths,
+  CODEX_HOOK_ACTIONS,
+  isOwnedCodexHook,
+  readCodexCliPackage,
+  runningCodexCli,
+} from '../codex-hook-command.js';
 
 /** Each event is wired to the command that handles its captured input. @internal */
-export const CODEX_HOOK_COMMANDS: Readonly<Record<string, string>> = {
-  SessionStart: 'agentmonitors hook session-start --host codex',
-  UserPromptSubmit: 'agentmonitors hook deliver --host codex',
-  PreToolUse: 'agentmonitors hook deliver --host codex',
-  PostToolUse: 'agentmonitors hook deliver --host codex',
-  PreCompact: 'agentmonitors hook pre-compact --host codex',
-  PostCompact: 'agentmonitors hook post-compact --host codex',
-  SessionEnd: 'agentmonitors hook session-end --host codex',
-};
+export const CODEX_HOOK_COMMANDS: Readonly<Record<string, string>> =
+  Object.fromEntries(
+    Object.entries(CODEX_HOOK_ACTIONS).map(([event, action]) => [
+      event,
+      `agentmonitors hook ${action} --host codex`,
+    ]),
+  );
 
 /** Merge exact commands without replacing existing matcher groups or metadata. @internal */
 export function installCodexHooks(
@@ -45,6 +51,13 @@ export function installCodexHooks(
     writeFileSync(fd, contents, 'utf8');
   },
 ): boolean {
+  // Resolve before any workspace mutation so a temporary install fails closed.
+  const cli = runningCodexCli();
+  assertCodexCliPaths(cli.node, cli.entry, home);
+  if (!readCodexCliPackage(cli.entry, home))
+    throw new Error(
+      'Cannot identify the @agentmonitors/cli package for Codex hooks. Install it persistently, then run agentmonitors init --host codex.',
+    );
   const resolveExisting = (value: string): string => {
     const absolute = path.resolve(value);
     try {
@@ -131,11 +144,71 @@ export function installCodexHooks(
   const checkedEvents = ((checked as Record<string, unknown>)['hooks'] ??
     {}) as Record<string, unknown>;
   let changed = raw === undefined || root['hooks'] === undefined;
-  for (const [event, command] of Object.entries(CODEX_HOOK_COMMANDS)) {
+  for (const [event, action] of Object.entries(CODEX_HOOK_ACTIONS)) {
+    const command = buildCodexHookCommand(cli.node, cli.entry, action);
     const groups = events[event] === undefined ? [] : events[event];
     if (!Array.isArray(groups))
       throw new Error(`Invalid Codex hook groups for ${event}`);
     const checkedGroups = checkedEvents[event] ?? [];
+    // Replace an equivalent AgentMon handler in its original position. Its
+    // group and handler metadata remain intact, including any user hooks.
+    let retained = false;
+    if (Array.isArray(checkedGroups)) {
+      checkedGroups.forEach((group: unknown, groupIndex: number) => {
+        if (!group || typeof group !== 'object') return;
+        const record = group as Record<string, unknown>;
+        if (!Array.isArray(record['hooks'])) return;
+        const handlers = record['hooks'] as unknown[];
+        for (
+          let handlerIndex = 0;
+          handlerIndex < handlers.length;
+          handlerIndex++
+        ) {
+          const handler = handlers[handlerIndex];
+          if (!handler || typeof handler !== 'object') continue;
+          const entry = handler as Record<string, unknown>;
+          const old = entry['command'];
+          if (typeof old !== 'string') continue;
+          if (!isOwnedCodexHook(old, event)) continue;
+          if (!equivalentCodexHook(event, old, record, entry)) continue;
+          if (retained) {
+            const shiftsUser = handlers
+              .slice(handlerIndex + 1)
+              .some((later) => {
+                if (!later || typeof later !== 'object') return true;
+                const item = later as Record<string, unknown>;
+                const laterCommand = item['command'];
+                return (
+                  typeof laterCommand !== 'string' ||
+                  !isOwnedCodexHook(laterCommand, event) ||
+                  !equivalentCodexHook(event, laterCommand, record, item)
+                );
+              });
+            if (shiftsUser)
+              throw new Error(
+                `Cannot migrate ${file}: ${event} group ${String(groupIndex)} has a duplicate AgentMon hook before another handler. Remove the duplicate manually, then reapprove any affected hooks in Codex.`,
+              );
+            const targetGroup = groups[groupIndex] as Record<string, unknown>;
+            (targetGroup['hooks'] as unknown[]).splice(handlerIndex, 1);
+            handlers.splice(handlerIndex, 1);
+            changed = true;
+            handlerIndex--;
+            continue;
+          }
+          retained = true;
+          if (old !== command) {
+            const targetGroup = groups[groupIndex] as Record<string, unknown>;
+            const targetHandler = (
+              targetGroup['hooks'] as Record<string, unknown>[]
+            )[handlerIndex];
+            if (!targetHandler) throw new Error('Invalid Codex hook handler');
+            targetHandler['command'] = command;
+            entry['command'] = command;
+            changed = true;
+          }
+        }
+      });
+    }
     const installed =
       Array.isArray(checkedGroups) &&
       checkedGroups.some((group: unknown) => {

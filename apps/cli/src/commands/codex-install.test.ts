@@ -16,8 +16,176 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { installCodexHooks } from './codex-install.js';
 import { initCommand } from './init.js';
+import {
+  buildCodexHookCommand,
+  runningCodexCli,
+} from '../codex-hook-command.js';
 
 describe('Codex workspace hook installation', () => {
+  it('preserves a same-shaped user command in a mixed group', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-owner-'));
+    try {
+      mkdirSync(path.join(root, '.codex'));
+      const file = path.join(root, '.codex', 'hooks.json');
+      const user = {
+        type: 'command',
+        command:
+          "'/bin/bash' '/opt/team/audit.sh' hook deliver --host codex # agentmonitors",
+      };
+      writeFileSync(
+        file,
+        JSON.stringify({
+          hooks: {
+            UserPromptSubmit: [
+              {
+                hooks: [
+                  user,
+                  {
+                    type: 'command',
+                    command: 'agentmonitors hook deliver --host codex',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      installCodexHooks(root);
+      const handlers = JSON.parse(readFileSync(file, 'utf8')).hooks
+        .UserPromptSubmit[0].hooks;
+      expect(handlers).toHaveLength(2);
+      expect(handlers[0]).toEqual(user);
+      expect(handlers[1].command).not.toBe(
+        'agentmonitors hook deliver --host codex',
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('refuses duplicate migration if removing one would shift a user approval key', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-duplicate-'));
+    try {
+      mkdirSync(path.join(root, '.codex'));
+      const file = path.join(root, '.codex', 'hooks.json');
+      const home = path.join(root, 'home');
+      mkdirSync(home);
+      const approvalKey = `${file}:pre_tool_use:0:2`;
+      const approval = `[hooks.state.${JSON.stringify(approvalKey)}]\ntrusted_hash = "sha256:user"\n`;
+      writeFileSync(path.join(home, 'config.toml'), approval);
+      const legacy = {
+        type: 'command',
+        command: 'agentmonitors hook deliver --host codex',
+      };
+      const user = { type: 'command', command: 'user-hook' };
+      const raw = JSON.stringify({
+        hooks: { PreToolUse: [{ hooks: [legacy, legacy, user] }] },
+      });
+      writeFileSync(file, raw);
+      expect(() => installCodexHooks(root, home)).toThrow(
+        /PreToolUse.*group.*0/i,
+      );
+      expect(readFileSync(file, 'utf8')).toBe(raw);
+      expect(
+        JSON.parse(readFileSync(file, 'utf8')).hooks.PreToolUse[0].hooks[2],
+      ).toEqual(user);
+      expect(readFileSync(path.join(home, 'config.toml'), 'utf8')).toBe(
+        approval,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('refuses Windows before changing the workspace', () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'codex-windows-'));
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    if (!platform) throw new Error('Missing process platform descriptor');
+    try {
+      Object.defineProperty(process, 'platform', {
+        value: 'win32',
+        configurable: true,
+      });
+      expect(() => installCodexHooks(workspace)).toThrow(
+        /POSIX-only.*Windows/i,
+      );
+      expect(readdirSync(workspace)).toEqual([]);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+  it('migrates a legacy handler in place and preserves its neighboring metadata', () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'codex-migrate-'));
+    try {
+      mkdirSync(path.join(workspace, '.git'));
+      writeFileSync(
+        path.join(workspace, '.git', 'HEAD'),
+        'ref: refs/heads/main',
+      );
+      mkdirSync(path.join(workspace, '.codex'));
+      const file = path.join(workspace, '.codex', 'hooks.json');
+      writeFileSync(
+        file,
+        JSON.stringify({
+          description: 'keep',
+          hooks: {
+            UserPromptSubmit: [
+              {
+                matcher: '*',
+                hooks: [
+                  {
+                    type: 'command',
+                    command: 'agentmonitors hook deliver --host codex',
+                    statusMessage: null,
+                  },
+                  { type: 'command', command: 'other' },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      installCodexHooks(workspace);
+      const config = JSON.parse(readFileSync(file, 'utf8'));
+      expect(config.description).toBe('keep');
+      expect(config.hooks.UserPromptSubmit).toHaveLength(1);
+      expect(config.hooks.UserPromptSubmit[0].hooks).toHaveLength(2);
+      expect(config.hooks.UserPromptSubmit[0].hooks[0].command).not.toBe(
+        'agentmonitors hook deliver --host codex',
+      );
+      expect(
+        config.hooks.UserPromptSubmit[0].hooks[0].statusMessage,
+      ).toBeNull();
+      expect(config.hooks.UserPromptSubmit[0].hooks[1].command).toBe('other');
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+  it('does not duplicate a migrated handler when an equivalent installation is already present', () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'codex-migrate-'));
+    try {
+      installCodexHooks(workspace);
+      const file = path.join(workspace, '.codex', 'hooks.json');
+      const config = JSON.parse(readFileSync(file, 'utf8'));
+      config.hooks.UserPromptSubmit.unshift({
+        hooks: [
+          {
+            type: 'command',
+            command: 'agentmonitors hook deliver --host codex',
+          },
+        ],
+      });
+      writeFileSync(file, JSON.stringify(config));
+      installCodexHooks(workspace);
+      const handlers = JSON.parse(
+        readFileSync(file, 'utf8'),
+      ).hooks.UserPromptSubmit.flatMap(
+        (group: { hooks: unknown[] }) => group.hooks,
+      );
+      expect(handlers).toHaveLength(1);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
   it('detects a real Git relative-paths worktree', ({ skip }) => {
     const help = spawnSync('git', ['worktree', 'add', '-h'], {
       encoding: 'utf8',
@@ -295,7 +463,7 @@ describe('Codex workspace hook installation', () => {
       });
       expect(
         readFileSync(path.join(workspace, '.codex', 'hooks.json'), 'utf8'),
-      ).toContain('agentmonitors hook session-start --host codex');
+      ).toContain(' hook session-start --host codex');
       expect(output.mock.calls.flat().join('\n')).toContain(
         'Codex SessionStart registers the session',
       );
@@ -334,7 +502,13 @@ describe('Codex workspace hook installation', () => {
         parsed.hooks['SessionStart']
           ?.flatMap((group) => group.hooks)
           .map((hook) => hook.command),
-      ).toContain('agentmonitors hook session-start --host codex');
+      ).toContain(
+        buildCodexHookCommand(
+          runningCodexCli().node,
+          runningCodexCli().entry,
+          'session-start',
+        ),
+      );
       installCodexHooks(workspace);
       expect(readFileSync(file, 'utf8')).toBe(first);
     } finally {
@@ -523,7 +697,16 @@ describe('Codex workspace hook installation', () => {
         hooks: { PreToolUse: unknown[] };
       };
       expect(config.hooks.PreToolUse).toContainEqual({
-        hooks: [{ type: 'command', command }],
+        hooks: [
+          {
+            type: 'command',
+            command: buildCodexHookCommand(
+              runningCodexCli().node,
+              runningCodexCli().entry,
+              'deliver',
+            ),
+          },
+        ],
       });
     } finally {
       rmSync(workspace, { recursive: true, force: true });
@@ -550,7 +733,16 @@ describe('Codex workspace hook installation', () => {
         hooks: { UserPromptSubmit: unknown[] };
       };
       expect(config.hooks.UserPromptSubmit).toContainEqual({
-        hooks: [{ type: 'command', command }],
+        hooks: [
+          {
+            type: 'command',
+            command: buildCodexHookCommand(
+              runningCodexCli().node,
+              runningCodexCli().entry,
+              'deliver',
+            ),
+          },
+        ],
       });
     } finally {
       rmSync(workspace, { recursive: true, force: true });

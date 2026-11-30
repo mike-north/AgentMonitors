@@ -28,6 +28,23 @@ Malformed notify state rolls back retirement for its owner while other owners an
 Delivery bypasses unreadable event tags, and doctor identifies affected workspace-visible events
 alongside the monitor rollups.
 
+## 2026-11-29 — Stable Codex hook command identity (005 §2 and §15, 006 §11.8) — Refs #700
+
+Codex bootstrap records the installing Node and CLI entry as absolute shell arguments, migrates
+legacy commands, and asks for renewed hook approval. Doctor checks the referenced installation.
+Temporary runner locations and Windows are refused rather than persisting an unreliable command.
+The runner check includes Bunx cache layouts; commands target Codex's default login-shell invocation.
+Migrations preserve unrelated approval indices.
+Backslash and Codex-home paths are refused, Bunx matching is bounded, and versions use SemVer precedence.
+Canonical hook commands now carry a stable shell-comment ownership marker, allowing diagnosis and
+rebinding after their original CLI package is removed. Package identity remains a doctor check.
+The marker is reserved and versioned; init and doctor share package eligibility. Invalid hook JSON
+reports a path-specific repair as a failure when setup is required and otherwise as a skip. `.zip`
+directories remain eligible for persistent installs while Yarn archive paths are refused.
+Doctor omits JSON source excerpts from parse diagnostics, and the archive check examines every
+archive-shaped component, including paths containing newlines.
+The version floor applies only to a CLI entry whose real path differs from the running doctor.
+
 ## 2026-11-29 — Delivery eligibility clock (002 §9, 006 §11.5) — Refs #689
 
 Delivery eligibility may use a supplied decision clock for claims, previews and diagnosis, while
@@ -153,6 +170,12 @@ from the default control socket using its own bundled app-server (artifact
 adapter branches on richer transport; acceptance awaits #689. Updated roadmap G19; current
 implementation remains Claude-only. The launcher-bound policy was superseded by the daemon-verified
 push entry above.
+
+## 2026-11-28 — Daemon event queries honor workspace scope (002 §10.5)
+
+`events.list` forwards the optional workspace path to the runtime. A scoped query
+includes matching workspace and global events. Omitting the path allows matching
+events from every workspace.
 
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 

@@ -1750,6 +1750,28 @@ individual normalized hook approvals. A SessionStart observation records only th
 recognized flag names in the session projection. Process inspection is bounded, and missing or
 ambiguous ancestry yields unknown. The live route still determines delivery availability; an
 embedded mode is reported only when the shared server has confirmed that the thread is not loaded.
+Each generated command names the real Node executable and the real CLI entry that performed init,
+quoted for Codex's default POSIX hook shell (`$SHELL -lc`, falling back to `/bin/sh`). The launcher is resolved to its CLI rather than persisted as the
+entry. Known temporary runner paths and non-filesystem Yarn PnP archives are refused before any
+workspace write, because they cannot provide a durable direct Node command. The installer
+distinguishes a Yarn `.zip` archive from a directory whose name ends in `.zip`; the directory remains
+eligible as a persistent install. Doctor reports the parse error and repair path if either the
+selected hooks file or the linked-worktree local hooks file contains invalid JSON, using the error
+category and location when available without reproducing source excerpts. It fails when
+Codex setup is required by the same evidence used for a missing hook; otherwise it skips with the
+fix in the detail. Valid JSON retains schema validation. Codex workspace hooks are POSIX-only for
+now; on Windows, use a supported POSIX workspace. Rerunning init migrates equivalent bare
+AgentMon commands in place; changed command hashes require fresh approval in Codex. Canonical
+commands end with the reserved shell comment `# agentmonitors:codex-hook:v1`, which identifies ownership after removal
+of the original installation. Doctor checks the referenced package separately from ownership.
+Init and doctor use the same package-identity check; a bundle without the CLI package manifest is
+refused before installation.
+If removing a duplicate would move an unrelated handler's approval position, init refuses the
+merge. Paths containing backslashes or inside the Codex home are refused before writing. Doctor parses
+the same command form and checks Node executability, entry availability, package identity and the
+first Codex-capable CLI release (0.14.0), using SemVer precedence for a different CLI entry; it reports a different supported installation as
+information. Entry identity is compared by real path. The CLI running doctor proves its own
+capability even when its package version is below the floor, including unreleased development builds.
 The installer writes and syncs a same-directory replacement before renaming it over the workspace hook file, preserving an existing file's mode and avoiding mutation of other hard links. The doctor check treats a Codex lead or an AgentMon Codex hook command as setup evidence; the host-neutral project opt-in alone does not make a missing or unrelated Codex hook file a failure. The `hooks` feature spelling takes precedence over its legacy `codex_hooks` alias.
 Once installed Codex hooks establish setup, doctor requires the workspace monitoring opt-in for every checkout. It applies trusted workspace feature settings over the user configuration and reports feature enablement as unconfirmed when a relevant layer cannot be resolved within its read boundary. Init and doctor allow a `.codex` directory symlink only when its target stays inside the checkout and outside the Codex home.
 An unconfirmed feature layer does not mask incomplete installation or missing approvals from the inspected user configuration: doctor reports those failures along with the uncertainty. A disabled-feature diagnosis identifies the inspected configuration and notes that a launch profile may override it.
