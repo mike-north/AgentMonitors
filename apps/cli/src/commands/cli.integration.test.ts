@@ -386,12 +386,23 @@ function settleHighEvents(
   const createdAt = Math.floor(Date.now() / 1_000) - 16;
   const db = new Database(dbPath, { fileMustExist: true });
   try {
+    const hasAcquisitionTime =
+      db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('monitor_events') WHERE name = 'acquired_at_ms'",
+        )
+        .get() !== undefined;
+    // A poll settles from its acquisition time when recorded. Preserve NULL
+    // for rows that settle from the end of their observation second.
+    const acquisitionUpdate = hasAcquisitionTime
+      ? ', acquired_at_ms = min(acquired_at_ms, @createdAt * 1000 + 999)'
+      : '';
     const update = db.prepare(
-      "UPDATE monitor_events SET created_at = ? WHERE id = ? AND urgency = 'high'",
+      `UPDATE monitor_events SET created_at = @createdAt${acquisitionUpdate} WHERE id = @id AND urgency = 'high'`,
     );
     db.transaction(() => {
       for (const { id } of events) {
-        expect(update.run(createdAt, id).changes).toBe(1);
+        expect(update.run({ createdAt, id }).changes).toBe(1);
       }
     })();
   } finally {
