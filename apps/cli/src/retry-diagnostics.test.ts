@@ -1,7 +1,8 @@
 /**
- * Retry diagnostics cross the real JSONL socket and built CLI boundaries. The
- * owned static server supplies distinctive metadata, so SQLite fallback cannot
- * accidentally satisfy wire-date, compatibility, privacy, or rendering checks.
+ * Wire retry diagnostics cross the real JSONL socket and built CLI boundaries.
+ * The owned static server supplies distinctive metadata, so SQLite fallback
+ * cannot accidentally satisfy wire-date, compatibility, privacy, or rendering
+ * checks. Offline retained-work cases exercise the command actions directly.
  */
 import { execFile, spawn } from 'node:child_process';
 import {
@@ -16,7 +17,7 @@ import {
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { format as formatLog, promisify } from 'node:util';
 import type {
   MaterializationRetrySummary,
   MonitorDoctorReport,
@@ -32,6 +33,8 @@ import {
 import type { Database } from 'better-sqlite3';
 import fileFingerprintSource from '@agentmonitors/source-file-fingerprint';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { doctorCommand } from './commands/doctor.js';
+import { monitorTestCommand } from './commands/monitor-test.js';
 import { normalizeUnretainedObservationLoss } from './retry-diagnostics.js';
 import { doctorReportClient, explainMonitorClient } from './runtime-client.js';
 import { writeLocalState } from './local-state.js';
@@ -242,29 +245,35 @@ function suggestedExplainArgs(remediation: string): string[] {
   return match[1].split(' ');
 }
 
+function diagnosticArgs(
+  command: 'explain' | 'doctor',
+  format: 'json' | 'toon' | 'text',
+  id = 'wire-monitor',
+): string[] {
+  return [
+    ...(command === 'explain' ? ['monitor', 'explain', id] : ['doctor']),
+    '--dir',
+    path.join(root, 'monitors'),
+    '--workspace',
+    root,
+    '--socket',
+    socketPath,
+    '--format',
+    format,
+  ];
+}
+
 /** Execute asynchronously so the in-process static socket can answer the CLI. */
 async function run(
   command: 'explain' | 'doctor',
   format: 'json' | 'toon' | 'text',
   db = ':memory:',
-  id = 'wire-monitor',
+  id?: string,
 ): Promise<{ stdout: string; code: number }> {
-  const args = command === 'explain' ? ['monitor', 'explain', id] : ['doctor'];
   try {
     const result = await execute(
       process.execPath,
-      [
-        cli,
-        ...args,
-        '--dir',
-        path.join(root, 'monitors'),
-        '--workspace',
-        root,
-        '--socket',
-        socketPath,
-        '--format',
-        format,
-      ],
+      [cli, ...diagnosticArgs(command, format, id)],
       {
         cwd: root,
         timeout: 15000,
@@ -298,6 +307,35 @@ async function run(
       return { stdout: error.stdout, code: error.code };
     }
     throw error;
+  }
+}
+
+/** Run the offline commands with the same arguments and database override. */
+async function runLocal(
+  command: 'explain' | 'doctor',
+  format: 'json' | 'text',
+  db: string,
+  id?: string,
+): Promise<{ stdout: string; code: number }> {
+  const entry = command === 'explain' ? monitorTestCommand : doctorCommand;
+  const priorExitCode = process.exitCode;
+  let stdout = '';
+  const log = vi
+    .spyOn(console, 'log')
+    .mockImplementation((...args: unknown[]) => {
+      stdout += `${formatLog(...args)}\n`;
+    });
+  process.exitCode = 0;
+  vi.stubEnv('AGENTMONITORS_DB', db);
+  try {
+    await entry.parseAsync(diagnosticArgs(command, format, id).slice(1), {
+      from: 'user',
+    });
+    return { stdout, code: Number(process.exitCode) };
+  } finally {
+    vi.unstubAllEnvs();
+    process.exitCode = priorExitCode;
+    log.mockRestore();
   }
 }
 
@@ -1022,6 +1060,7 @@ it.each([
 ] as const)(
   'keeps local retained work visible exactly once for %s definitions without mutations',
   async (kind) => {
+    const startedAt = performance.now();
     const monitors = path.join(root, 'monitors');
     const definition =
       '---\nwatch:\n  type: schedule\n  cron: "* * * * *"\n  timezone: UTC\nurgency: normal\n---\nCurrent instruction';
@@ -1109,8 +1148,8 @@ it.each([
         );
       const before = snapshot();
       for (const format of ['text', 'json'] as const) {
-        const explain = await run('explain', format, dbPath, 'retained');
-        const doctor = await run('doctor', format, dbPath);
+        const explain = await runLocal('explain', format, dbPath, 'retained');
+        const doctor = await runLocal('doctor', format, dbPath);
         expect(explain.code).toBe(0);
         expect(doctor.code).toBe(1);
         for (const output of [explain.stdout, doctor.stdout]) {
@@ -1158,6 +1197,12 @@ it.each([
       }
     } finally {
       client.close();
+    }
+    // Vitest's default reporter omits timings for fast passing cases.
+    if (process.env['CI']) {
+      console.info(
+        `Offline retained-work diagnostics (${kind}) took ${Math.ceil(performance.now() - startedAt)} ms`,
+      );
     }
   },
 );
