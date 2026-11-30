@@ -165,6 +165,8 @@ export interface PostMessageInput {
 }
 
 export interface MonitorEventRecord {
+  /** Source acquisition instant for pacing, absent on legacy and non-poll events. */
+  acquiredAt?: Date | null;
   /** Permission captured from the monitor revision; absent permission is false. */
   wakeOnDelivery?: boolean;
   /** Present on posted messages in a session-scoped event list. */
@@ -849,6 +851,8 @@ export interface NotifyRuntimeState {
 }
 
 export interface StoredObservationEnvelope {
+  /** Milliseconds at source return, preserved across holds and retries. */
+  acquiredAtMs?: number | undefined;
   monitor: MonitorDefinition;
   observation: Observation;
   observedAt: Date;
@@ -1114,6 +1118,8 @@ export interface MaterializationRetrySummary {
 }
 
 export interface ProcessObservationInput {
+  /** Original acquisition instant, when the observation came from a poll. */
+  acquiredAtMs?: number | undefined;
   monitor: MonitorDefinition;
   sourceName: string;
   observation: Observation;

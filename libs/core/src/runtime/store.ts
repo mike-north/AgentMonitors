@@ -186,6 +186,7 @@ function rowToEvent(
       : { tags }),
     createdAt: row.createdAt,
     definitionFingerprint: row.definitionFingerprint ?? null,
+    acquiredAt: row.acquiredAt ?? null,
   };
 }
 
@@ -1920,6 +1921,7 @@ export class RuntimeStore {
             queryScope: JSON.stringify(input.queryScope),
             tags: JSON.stringify(input.tags),
             createdAt: input.createdAt,
+            acquiredAt: input.acquiredAt ?? null,
             definitionFingerprint: input.definitionFingerprint,
           })
           .run();

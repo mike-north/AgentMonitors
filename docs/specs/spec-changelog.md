@@ -15,6 +15,13 @@ Explain and doctor previously filtered projections by recipient workspace alone.
 both the recipient and the event, excluding global recipients' projections of events from other
 workspaces.
 
+## 2026-11-30 — Acquisition-based pacing (002 §§4.3, 9.1) — Refs #728
+
+Poll debounce deadlines and high-urgency settling use source-return time when available,
+independently of tick provenance. Legacy state and explicit early flushes keep their rules.
+Held deadlines never move earlier when an older deferred result joins. Event JSON and TOON
+expose acquisition separately; the SQLite column is nullable epoch milliseconds (005 §11.1).
+
 ## 2026-11-30 — Conservative delivery age (002 §9.1) — Refs #699
 
 High-urgency delivery measures its window from the recorded observation time (the producing tick for a poll). It uses the end of the stored timestamp's second as its age origin, including for existing rows, so second-precision storage cannot make eligibility early relative to that recorded time. Hook state and diagnosis share the bound.
