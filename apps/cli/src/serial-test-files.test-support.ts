@@ -1,4 +1,7 @@
-// Package-relative paths shared by the parallel and serial Vitest configs.
+/**
+ * Package-relative paths shared by the parallel and serial Vitest configs.
+ * @internal
+ */
 export const serialTestFiles = [
   'src/concurrent-spawn.test.ts',
   'src/input-limits.integration.test.ts',

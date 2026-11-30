@@ -1,6 +1,6 @@
 import { testIsolation } from '../../scripts/test-isolation/config.mjs';
 import { configDefaults, defineConfig } from 'vitest/config';
-import { serialTestFiles } from './serial-test-files.js';
+import { serialTestFiles } from './src/serial-test-files.test-support.js';
 
 /**
  * Serial vitest configuration for daemon-spawn integration tests.
