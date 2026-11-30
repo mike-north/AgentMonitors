@@ -9,6 +9,7 @@ import { claudeCodeAdapter } from '../adapter/claude.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { ObservationSource } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 
 /** Barriers suspend real source/Interpret work; no runtime or store method is replaced. */
@@ -254,11 +255,13 @@ for (const replacement of [
     await pending.finish();
     expect(f.rows()).toEqual([]);
     expect(f.state()).toEqual(held);
-    // Private inspection observes ownership only; the actual gate/reconciler is never replaced.
-    const policies = (
-      f.runtime as unknown as { watchPolicies: Map<string, unknown> }
-    ).watchPolicies;
-    expect(policies.get(JSON.stringify([f.root, 'b']))).toBeNull();
+    const state = sourceAdmissionFor(f.runtime)
+      .snapshot()
+      .find(
+        ({ scope }) =>
+          scope.workspacePath === f.root && scope.monitorId === 'b',
+      );
+    expect(state?.policy).toBeNull();
     expect(f.reopen()).toEqual(held);
   });
 }
@@ -281,9 +284,11 @@ it('an older unchanged debounce cannot reopen a newer failed rollup edit gate', 
   await pending.finish();
   expect(f.rows()).toEqual([]);
   expect(f.state()).toEqual(held);
-  const policies = (
-    f.runtime as unknown as { watchPolicies: Map<string, unknown> }
-  ).watchPolicies;
-  expect(policies.get(JSON.stringify([f.root, 'b']))).toBeNull();
+  const state = sourceAdmissionFor(f.runtime)
+    .snapshot()
+    .find(
+      ({ scope }) => scope.workspacePath === f.root && scope.monitorId === 'b',
+    );
+  expect(state?.policy).toBeNull();
   expect(f.reopen()).toEqual(held);
 });

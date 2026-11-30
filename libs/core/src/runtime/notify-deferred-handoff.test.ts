@@ -9,6 +9,7 @@ import { claudeCodeAdapter } from '../adapter/claude.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { ObservationResult } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 
 /** Suspend actual registered observation results rather than replacing admission or ingestion. */
@@ -102,26 +103,23 @@ for (const failure of [
           workspacePath: root,
         }),
       );
-      const key = JSON.stringify([root, 'held']);
       const state = () => store.getMonitorState('held', root);
-      // Read-only lifetime assertions do not grant or revoke ownership themselves.
-      const metadata = runtime as unknown as {
-        notifyPolicyUsers: Map<
-          string,
-          number | { users: number; currentPath?: string }
-        >;
-        pollAdmissions: Map<string, unknown>;
-        watchPolicies: Map<string, unknown>;
+      const admission = sourceAdmissionFor(runtime);
+      const leaseCount = () =>
+        admission
+          .snapshot()
+          .find(
+            ({ scope }) =>
+              scope.workspacePath === root && scope.monitorId === 'held',
+          )?.users ?? 0;
+      const counts = () => {
+        const states = admission.snapshot();
+        return {
+          leases: leaseCount(),
+          admissions: states.filter(({ poll }) => poll !== undefined).length,
+          policies: states.length,
+        };
       };
-      const leaseCount = () => {
-        const owner = metadata.notifyPolicyUsers.get(key);
-        return typeof owner === 'number' ? owner : (owner?.users ?? 0);
-      };
-      const counts = () => ({
-        leases: leaseCount(),
-        admissions: metadata.pollAdmissions.size,
-        policies: metadata.watchPolicies.size,
-      });
       const tick = () => {
         const task = runtime.tick(dir, root);
         tasks.push(task);
@@ -219,7 +217,7 @@ for (const failure of [
       await tick();
       expect(counts()).toEqual({ leases: 0, admissions: 0, policies: 0 });
       expect(
-        JSON.stringify([...metadata.watchPolicies.values()]),
+        JSON.stringify(admission.snapshot().map(({ policy }) => policy)),
       ).not.toContain('PRIVATE-RETIRED-INSTRUCTIONS');
       const persisted = state();
       client.close();
