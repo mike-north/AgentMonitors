@@ -2422,27 +2422,35 @@ export class AgentMonitorRuntime {
     }
     const eventScope = { monitorId: input.monitorId, workspacePath };
     // These rows have their own persisted scope and do not require notify state.
-    const readHistory = () => ({
-      observations: this.store.listObservationHistory({
-        ...eventScope,
-        limit: historyLimit,
-      }),
-      events: this.store.listEvents(eventScope).slice(0, eventLimit),
-      projections: this.store.listDeliveryProjectionsForMonitor(
+    const readHistory = (scopeProjections = false) => {
+      const events = this.store.listEvents(eventScope);
+      const projections = this.store.listDeliveryProjectionsForMonitor(
         input.monitorId,
         workspacePath,
-      ),
-      leadSessions: this.store
-        .sessionsForWorkspace(workspacePath)
-        .filter((session) => session.role === 'lead'),
-    });
-    const historyOnNotifyFailure = notifyFailure ? readHistory() : undefined;
-    const rejectedHistory = historyOnNotifyFailure ?? {
-      observations: [],
-      events: [],
-      projections: [],
-      leadSessions: [],
+      );
+      // A global lead can hold foreign projections. Scope the rejection
+      // fallback using all visible event IDs before limiting displayed history.
+      const eventIds = scopeProjections
+        ? new Set(events.map(({ id }) => id))
+        : undefined;
+      return {
+        observations: this.store.listObservationHistory({
+          ...eventScope,
+          limit: historyLimit,
+        }),
+        events: events.slice(0, eventLimit),
+        projections: eventIds
+          ? projections.filter(({ eventId }) => eventIds.has(eventId))
+          : projections,
+        leadSessions: this.store
+          .sessionsForWorkspace(workspacePath)
+          .filter((session) => session.role === 'lead'),
+      };
     };
+    const rejectedHistory = () =>
+      notifyFailure
+        ? readHistory(true)
+        : { observations: [], events: [], projections: [], leadSessions: [] };
     const notifyState = runtimeState?.notifyState;
     const lastObservationAt = runtimeState?.lastObservationAt;
     const holds =
@@ -2494,7 +2502,7 @@ export class AgentMonitorRuntime {
         generatedAt: now,
         stages,
         verdict: explainVerdict(stages),
-        ...rejectedHistory,
+        ...rejectedHistory(),
         materializationRetries,
       };
     }
@@ -2515,7 +2523,7 @@ export class AgentMonitorRuntime {
         generatedAt: now,
         stages,
         verdict: explainVerdict(stages),
-        ...rejectedHistory,
+        ...rejectedHistory(),
         materializationRetries,
       };
     }
@@ -2544,7 +2552,7 @@ export class AgentMonitorRuntime {
         },
         stages,
         verdict: explainVerdict(stages),
-        ...rejectedHistory,
+        ...rejectedHistory(),
         materializationRetries,
       };
     }
@@ -2600,7 +2608,7 @@ export class AgentMonitorRuntime {
         },
         stages,
         verdict: explainVerdict(stages),
-        ...rejectedHistory,
+        ...rejectedHistory(),
         materializationRetries,
       };
     }
@@ -2657,7 +2665,7 @@ export class AgentMonitorRuntime {
         },
         stages,
         verdict: explainVerdict(stages),
-        ...rejectedHistory,
+        ...rejectedHistory(),
         materializationRetries,
       };
     }
@@ -2687,8 +2695,7 @@ export class AgentMonitorRuntime {
       );
     }
 
-    const { observations, events, projections, leadSessions } =
-      historyOnNotifyFailure ?? readHistory();
+    const { observations, events, projections, leadSessions } = readHistory();
     // Each row is classified once by what it records (005 §6, "Which history
     // rows each stage reads"). Losses and retained-work drain reports are
     // `errored` rows, but they belong to Materialization, never to a failed
