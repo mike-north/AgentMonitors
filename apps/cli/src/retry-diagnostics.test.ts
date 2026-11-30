@@ -17,7 +17,7 @@ import {
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { format as formatLog, promisify } from 'node:util';
+import { promisify } from 'node:util';
 import type {
   MaterializationRetrySummary,
   MonitorDoctorReport,
@@ -32,9 +32,7 @@ import {
 } from '@agentmonitors/core';
 import Sqlite, { type Database } from 'better-sqlite3';
 import fileFingerprintSource from '@agentmonitors/source-file-fingerprint';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { doctorCommand } from './commands/doctor.js';
-import { monitorTestCommand } from './commands/monitor-test.js';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { normalizeUnretainedObservationLoss } from './retry-diagnostics.js';
 import { doctorReportClient, explainMonitorClient } from './runtime-client.js';
 import { writeLocalState } from './local-state.js';
@@ -60,10 +58,17 @@ const recordKeys = [
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 const execute = promisify(execFile);
+let cliCompileCache: string;
 let root: string;
 let socketPath: string;
 let requests: { method: string; params: Record<string, unknown> }[];
 let server: net.Server | undefined;
+
+beforeAll(() => {
+  // Child processes can reuse compiled code for the shared CLI bundle.
+  cliCompileCache = mkdtempSync(path.join(tmpdir(), 'cli-cache-'));
+  return () => rmSync(cliCompileCache, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   // A short owned path respects macOS's Unix socket pathname limit.
@@ -245,35 +250,29 @@ function suggestedExplainArgs(remediation: string): string[] {
   return match[1].split(' ');
 }
 
-function diagnosticArgs(
-  command: 'explain' | 'doctor',
-  format: 'json' | 'toon' | 'text',
-  id = 'wire-monitor',
-): string[] {
-  return [
-    ...(command === 'explain' ? ['monitor', 'explain', id] : ['doctor']),
-    '--dir',
-    path.join(root, 'monitors'),
-    '--workspace',
-    root,
-    '--socket',
-    socketPath,
-    '--format',
-    format,
-  ];
-}
-
 /** Execute asynchronously so the in-process static socket can answer the CLI. */
 async function run(
   command: 'explain' | 'doctor',
   format: 'json' | 'toon' | 'text',
   db = ':memory:',
-  id?: string,
+  id = 'wire-monitor',
 ): Promise<{ stdout: string; code: number }> {
+  const args = command === 'explain' ? ['monitor', 'explain', id] : ['doctor'];
   try {
     const result = await execute(
       process.execPath,
-      [cli, ...diagnosticArgs(command, format, id)],
+      [
+        cli,
+        ...args,
+        '--dir',
+        path.join(root, 'monitors'),
+        '--workspace',
+        root,
+        '--socket',
+        socketPath,
+        '--format',
+        format,
+      ],
       {
         cwd: root,
         timeout: 15000,
@@ -283,6 +282,7 @@ async function run(
           XDG_DATA_HOME: path.join(root, 'data'),
           AGENTMONITORS_DB: db,
           AGENTMONITORS_SOCKET: socketPath,
+          NODE_COMPILE_CACHE: cliCompileCache,
         },
       },
     );
@@ -308,52 +308,6 @@ async function run(
     }
     throw error;
   }
-}
-
-/** Run the offline commands with the same arguments and database override. */
-async function runLocal(
-  command: 'explain' | 'doctor',
-  format: 'json' | 'text',
-  db: string,
-  id?: string,
-): Promise<{ stdout: string; code: number }> {
-  const entry = command === 'explain' ? monitorTestCommand : doctorCommand;
-  const priorExitCode = process.exitCode;
-  let stdout = '';
-  const log = vi
-    .spyOn(console, 'log')
-    .mockImplementation((...args: unknown[]) => {
-      stdout += `${formatLog(...args)}\n`;
-    });
-  process.exitCode = 0;
-  vi.stubEnv('AGENTMONITORS_DB', db);
-  try {
-    await entry.parseAsync(diagnosticArgs(command, format, id).slice(1), {
-      from: 'user',
-    });
-    return { stdout, code: Number(process.exitCode) };
-  } finally {
-    vi.unstubAllEnvs();
-    process.exitCode = priorExitCode;
-    log.mockRestore();
-  }
-}
-
-async function runOfflineText(explainDbPath: string, doctorDbPath: string) {
-  // Wait for both processes even if one fails before the fixture is removed.
-  const [explain, doctor] = await Promise.allSettled([
-    run('explain', 'text', explainDbPath, 'retained'),
-    run('doctor', 'text', doctorDbPath),
-  ]);
-  if (explain.status === 'rejected') {
-    throw new Error('Offline monitor explain failed', {
-      cause: explain.reason,
-    });
-  }
-  if (doctor.status === 'rejected') {
-    throw new Error('Offline doctor failed', { cause: doctor.reason });
-  }
-  return [explain.value, doctor.value] as const;
 }
 
 /**
@@ -1165,16 +1119,35 @@ it.each([
         );
       const before = snapshot(client);
       // The subprocesses can overlap because each diagnoses its own copy.
-      const doctorDbPath = path.join(root, 'doctor-state.db');
-      await client.backup(doctorDbPath);
-      for (const format of ['text', 'json'] as const) {
-        const [explain, doctor] =
-          format === 'text'
-            ? await runOfflineText(dbPath, doctorDbPath)
-            : [
-                await runLocal('explain', format, dbPath, 'retained'),
-                await runLocal('doctor', format, dbPath),
-              ];
+      const databases = {
+        text: { explain: dbPath, doctor: path.join(root, 'doctor-text.db') },
+        json: {
+          explain: path.join(root, 'explain-json.db'),
+          doctor: path.join(root, 'doctor-json.db'),
+        },
+      };
+      for (const copy of [
+        databases.text.doctor,
+        databases.json.explain,
+        databases.json.doctor,
+      ]) {
+        await client.backup(copy);
+      }
+      const reports = (['text', 'json'] as const).map((format) => ({
+        format,
+        explain: run('explain', format, databases[format].explain, 'retained'),
+        doctor: run('doctor', format, databases[format].doctor),
+      }));
+      // Keep the fixture until every child exits, even if a command fails.
+      await Promise.allSettled(
+        reports.flatMap(({ explain, doctor }) => [explain, doctor]),
+      );
+      for (const {
+        format,
+        explain: explainRun,
+        doctor: doctorRun,
+      } of reports) {
+        const [explain, doctor] = await Promise.all([explainRun, doctorRun]);
         expect(explain.code).toBe(0);
         expect(doctor.code).toBe(1);
         for (const output of [explain.stdout, doctor.stdout]) {
@@ -1217,13 +1190,15 @@ it.each([
             for (const record of s.records)
               expect(Object.keys(record).sort()).toEqual(recordKeys);
         }
-        expect(snapshot(client)).toEqual(before);
-        if (format === 'text') {
-          const doctorDb = new Sqlite(doctorDbPath, { readonly: true });
+        for (const [command, file] of Object.entries(databases[format])) {
+          const diagnosedDb = new Sqlite(file, { readonly: true });
           try {
-            expect(snapshot(doctorDb)).toEqual(before);
+            expect(
+              snapshot(diagnosedDb),
+              `${command} ${format} changed durable state`,
+            ).toEqual(before);
           } finally {
-            doctorDb.close();
+            diagnosedDb.close();
           }
         }
         expect(store.listEvents()).toEqual([]);
