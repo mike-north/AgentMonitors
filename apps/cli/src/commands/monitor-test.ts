@@ -120,12 +120,15 @@ function displayObservationError(value: unknown): string | undefined {
 }
 
 /** History's human view includes the failure reason already present in its audit row. */
-function formatHistoryText(record: ObservationHistoryRecord): string {
+function formatHistoryText(
+  record: ObservationHistoryRecord,
+  timestamp = String(record.createdAt),
+): string {
   const error =
     record.result === 'errored'
       ? displayObservationError(record.observationData['error'])
       : undefined;
-  return `${record.createdAt.toISOString()}  ${record.result.padEnd(10)}  ${record.monitorId}  (${record.sourceName})${error ? `  ${error}` : ''}`;
+  return `${timestamp}  ${record.result.padEnd(10)}  ${record.monitorId}  (${record.sourceName})${error ? `  ${error}` : ''}`;
 }
 
 function printExplainText(report: MonitorExplainReport): void {
@@ -810,7 +813,9 @@ const monitorHistoryCommand = monitorTestCommand
           return;
         }
         for (const record of records) {
-          console.log(formatHistoryText(record));
+          console.log(
+            formatHistoryText(record, record.createdAt.toISOString()),
+          );
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

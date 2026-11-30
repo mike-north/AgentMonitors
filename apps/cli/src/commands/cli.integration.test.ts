@@ -4892,7 +4892,7 @@ This monitor has a typo'd timezone.
         '--format',
         'text',
       ],
-      env,
+      { ...env, TZ: 'America/Los_Angeles' },
       dir,
     );
     expect(text.exitCode).toBe(0);
@@ -4900,6 +4900,9 @@ This monitor has a typo'd timezone.
       'No daemon running — showing persisted state from the last tick.',
     );
     expect(text.stdout).toContain('fires');
+    expect(text.stdout).toMatch(
+      /GMT-0[78]00 \(Pacific (?:Standard|Daylight) Time\) {2}\S+\s+fires {2}\(schedule\)$/m,
+    );
     expect(text.stderr).not.toContain('ENOENT');
 
     // JSON form still works through the in-process path.

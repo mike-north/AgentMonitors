@@ -286,7 +286,16 @@ const projection = z.looseObject({
 export const explainReply: z.ZodType<MonitorExplainReport> = z.looseObject({
   monitorId: z.string(),
   generatedAt: timestamp,
-  monitor: monitorIdentity.extend({ filePath: z.string() }).exactOptional(),
+  // The schema's field order is visible in CLI JSON and TOON output.
+  monitor: z
+    .looseObject({
+      id: z.string(),
+      displayName: z.string(),
+      filePath: z.string(),
+      sourceName: z.string(),
+      urgency,
+    })
+    .exactOptional(),
   stages: z.array(
     z
       .looseObject({

@@ -1,12 +1,14 @@
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { expect, it } from 'vitest';
-import { resolveSocketPath } from './daemon-ipc.js';
+import { expect, it, vi } from 'vitest';
+import { createDaemonServer, resolveSocketPath } from './daemon-ipc.js';
 import { writeLocalState } from './local-state.js';
+import { createRuntime } from './runtime.js';
+import { decodeToon } from './toon-format.js';
 
 interface Request {
   id: string;
@@ -181,3 +183,65 @@ it('prints live monitor history timestamps as ISO UTC under a non-UTC time zone'
     },
   );
 });
+
+it.each(['json', 'toon'] as const)(
+  'preserves live monitor explain field order in %s',
+  async (format) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'am-explain-order-'));
+    const monitorsDir = path.join(root, 'monitors');
+    const monitorDir = path.join(monitorsDir, 'heartbeat');
+    const filePath = path.join(monitorDir, 'MONITOR.md');
+    const socketPath = resolveSocketPath(path.join(root, 'daemon.sock'));
+    const runtime = createRuntime(':memory:', undefined, undefined, root);
+    const explain = vi.spyOn(runtime, 'explainMonitor');
+    const server = createDaemonServer({ runtime, socketPath });
+
+    try {
+      mkdirSync(monitorDir, { recursive: true });
+      writeFileSync(
+        filePath,
+        "---\nname: Heartbeat\nwatch:\n  type: schedule\n  cron: '0 0 * * *'\n  timezone: UTC\nurgency: normal\n---\nRecord the heartbeat.\n",
+      );
+      await server.listen();
+      const { stdout } = await execute(
+        process.execPath,
+        [
+          cliPath,
+          'monitor',
+          'explain',
+          'heartbeat',
+          '--dir',
+          monitorsDir,
+          '--socket',
+          socketPath,
+          '--format',
+          format,
+        ],
+        { cwd: root, timeout: 5_000 },
+      );
+      expect(explain).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ monitorId: 'heartbeat', monitorsDir }),
+      );
+      const report = (
+        format === 'json' ? JSON.parse(stdout) : decodeToon(stdout)
+      ) as { monitor: Record<string, unknown> };
+      expect(report.monitor).toEqual({
+        id: 'heartbeat',
+        displayName: 'Heartbeat',
+        filePath,
+        sourceName: 'schedule',
+        urgency: 'normal',
+      });
+      expect(Object.keys(report.monitor)).toEqual([
+        'id',
+        'displayName',
+        'filePath',
+        'sourceName',
+        'urgency',
+      ]);
+    } finally {
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
