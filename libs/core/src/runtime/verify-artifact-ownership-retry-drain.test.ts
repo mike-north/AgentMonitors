@@ -15,175 +15,32 @@
  * @see ../../../../docs/specs/002-runtime-delivery.md §2.7, §2.8, §15 `materialization_retry_outbox`
  * @see https://www.sqlite.org/lang_createtrigger.html#raise
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
 import { SourceRegistry } from '../observation/registry.js';
-import type {
-  ObservationContext,
-  ObservationResult,
-} from '../observation/types.js';
+import {
+  RETRY_START_MS,
+  artifactObservation as observation,
+  createRetryDatabase,
+  eventSummaries,
+  pollSetup,
+  stubClock,
+  writeArtifactMonitor,
+  type PollFixture,
+} from './retry-fixture.test-support.js';
 import { AgentMonitorRuntime } from './service.js';
-import { RuntimeStore } from './store.js';
 import { MATERIALIZATION_RETRY_DELAYS_MS } from './types.js';
 
-const md = String.raw;
-
-/** Admission time of the first span; retry backoff is measured from here. */
-const T0 = new Date('2026-08-13T18:00:00.100Z');
 const MONITOR_ID = 'm';
+const TEMP_PREFIX = 'agentmon-artifact-retry-';
 const RUN = 'abcdef012345';
 const OTHER_RUN = '0123456789ab';
 
-const tempRoots: string[] = [];
-const clients: BetterSQLiteClient[] = [];
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-  for (const client of clients.splice(0)) if (client.open) client.close();
-  for (const root of tempRoots.splice(0)) {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-/**
- * Drive the runtime's clock without fake timers: retry envelopes require a
- * genuine Date instance, so only the zero-argument constructor and `now()`
- * are redirected.
- */
-function stubClock(start: Date) {
-  let time = start.getTime();
-  vi.stubGlobal(
-    'Date',
-    new Proxy(Date, {
-      construct(target, args) {
-        return Reflect.construct(target, args.length === 0 ? [time] : args);
-      },
-      get(target, key, receiver) {
-        return key === 'now' ? () => time : Reflect.get(target, key, receiver);
-      },
-    }),
-  );
-  return {
-    advance(ms: number) {
-      time += ms;
-    },
-  };
-}
-
-/** One observed item: `summary` names it in assertions, `objectKey` is its identity. */
-interface Item {
-  summary: string;
-  objectKey: string;
-}
-
-function observation(item: Item) {
-  return {
-    title: item.summary,
-    summary: item.summary,
-    objectKey: item.objectKey,
-    snapshotText: `${item.summary}-state`,
-  };
-}
-
-function writeMonitor(
-  monitorsDir: string,
-  type: string,
-  monitorId = MONITOR_ID,
-): void {
-  mkdirSync(path.join(monitorsDir, monitorId), { recursive: true });
-  writeFileSync(
-    path.join(monitorsDir, monitorId, 'MONITOR.md'),
-    md`---
-name: ${monitorId}
-watch:
-  type: ${type}
-  interval: 1s
-urgency: normal
----
-Handle it.
-`,
-    'utf8',
-  );
-}
-
-function openDb(root: string) {
-  const db = createDb(path.join(root, 'runtime.db'));
-  // The branded InboxDb hides the driver; tests inspect durable rows directly.
-  const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
-  clients.push(client);
-  return { client, store: new RuntimeStore(db) };
-}
-
-/**
- * A poll fixture: each call emits the span at the source's persisted cursor
- * and advances it, so a call that never happens is an unconsumed span.
- */
-function pollSetup(spansFor: (root: string) => Item[][]) {
-  const root = mkdtempSync(path.join(tmpdir(), 'agentmon-artifact-retry-'));
-  tempRoots.push(root);
-  const spans = spansFor(root);
-  const monitorsDir = path.join(root, 'monitors');
-  writeMonitor(monitorsDir, 'artifact-poll');
-  const { client, store } = openDb(root);
-  let observeCalls = 0;
-  const registry = new SourceRegistry();
-  registry.register({
-    name: 'artifact-poll',
-    scopeSchema: { type: 'object' },
-    stateful: true,
-    observe(_config, context: ObservationContext): Promise<ObservationResult> {
-      observeCalls += 1;
-      const cursor =
-        (context.previousState as { cursor?: number } | undefined)?.cursor ?? 0;
-      return Promise.resolve({
-        observations: (spans[cursor] ?? []).map(observation),
-        nextState: { cursor: cursor + 1 },
-      });
-    },
-  });
-  const runtime = new AgentMonitorRuntime(store, registry, [claudeCodeAdapter]);
-  return {
-    root,
-    monitorsDir,
-    client,
-    store,
-    registry,
-    runtime,
-    observeCalls: () => observeCalls,
-  };
-}
-
-type PollFixture = ReturnType<typeof pollSetup>;
-
 function scratchKey(root: string, run: string): string {
   return path.join(root, 'logs', `agentmonitors-verify-${run}.md`);
-}
-
-function eventSummaries(client: BetterSQLiteClient): string[] {
-  return client
-    .prepare<[], { summary: string }>(
-      'SELECT summary FROM monitor_events ORDER BY sequence',
-    )
-    .all()
-    .map(({ summary }) => summary);
-}
-
-/** Summaries of one monitor's events, in commit order. */
-function monitorEventSummaries(
-  client: BetterSQLiteClient,
-  monitorId: string,
-): string[] {
-  return client
-    .prepare<[string], { summary: string }>(
-      'SELECT summary FROM monitor_events WHERE monitor_id = ? ORDER BY sequence',
-    )
-    .all(monitorId)
-    .map(({ summary }) => summary);
 }
 
 function retryCount(client: BetterSQLiteClient): number {
@@ -273,13 +130,9 @@ function registerArtifact(
 }
 
 describe('the tick drain drops retained work for a retired verify artifact', () => {
-  let clock: ReturnType<typeof stubClock>;
-  beforeEach(() => {
-    clock = stubClock(T0);
-  });
-
   it('drops a retained retry whose cleanup took effect after it was queued; later input proceeds', async () => {
-    const f = pollSetup((root) => [
+    const clock = stubClock();
+    const f = pollSetup(TEMP_PREFIX, MONITOR_ID, (root) => [
       [{ summary: 'S', objectKey: scratchKey(root, RUN) }],
       [{ summary: 'B', objectKey: 'B' }],
     ]);
@@ -313,7 +166,8 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
   });
 
   it('a terminal retry for a retired artifact no longer pauses its monitor', async () => {
-    const f = pollSetup((root) => [
+    const clock = stubClock();
+    const f = pollSetup(TEMP_PREFIX, MONITOR_ID, (root) => [
       [{ summary: 'S', objectKey: scratchKey(root, RUN) }],
       [{ summary: 'B', objectKey: 'B' }],
     ]);
@@ -348,7 +202,8 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
   });
 
   it('continues with the next retained row after a drop: the legitimate suffix drains before newer input', async () => {
-    const f = pollSetup((root) => [
+    const clock = stubClock();
+    const f = pollSetup(TEMP_PREFIX, MONITOR_ID, (root) => [
       [
         { summary: 'S', objectKey: scratchKey(root, RUN) },
         { summary: 'L', objectKey: 'L' },
@@ -375,7 +230,8 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
   });
 
   it('reports a failed discard as a blocked drain, keeps the row, and lets other monitors run', async () => {
-    const f = pollSetup((root) => [
+    const clock = stubClock();
+    const f = pollSetup(TEMP_PREFIX, MONITOR_ID, (root) => [
       [{ summary: 'S', objectKey: scratchKey(root, RUN) }],
       [{ summary: 'B', objectKey: 'B' }],
     ]);
@@ -393,7 +249,7 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
         });
       },
     });
-    writeMonitor(f.monitorsDir, 'sibling-poll', SIBLING);
+    writeArtifactMonitor(f.monitorsDir, 'sibling-poll', SIBLING);
     registerArtifact(f.runtime, f.root, RUN, scratchKey(f.root, RUN));
     failSummary(f.client, 'S');
     await f.runtime.tick(f.monitorsDir, f.root);
@@ -421,19 +277,20 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
     // The row stays in place, and nothing newer passes it.
     expect(retryCount(f.client)).toBe(1);
     expect(f.observeCalls()).toBe(1);
-    expect(monitorEventSummaries(f.client, MONITOR_ID)).toEqual([]);
+    expect(eventSummaries(f.client, MONITOR_ID)).toEqual([]);
 
     // Once the fault clears, the next drain discards it and newer input follows.
     repairOutboxDelete(f.client);
     clock.advance(2_000);
     await f.runtime.tick(f.monitorsDir, f.root);
     expect(retryCount(f.client)).toBe(0);
-    expect(monitorEventSummaries(f.client, MONITOR_ID)).toEqual(['B']);
+    expect(eventSummaries(f.client, MONITOR_ID)).toEqual(['B']);
     expect(f.observeCalls()).toBe(2);
   });
 
   it('records retries drained before a failed discard ahead of its errored row (002 §2.7)', async () => {
-    const f = pollSetup((root) => [
+    const clock = stubClock();
+    const f = pollSetup(TEMP_PREFIX, MONITOR_ID, (root) => [
       [
         { summary: 'L', objectKey: 'L' },
         { summary: 'S', objectKey: scratchKey(root, RUN) },
@@ -469,7 +326,7 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
       },
       { result: 'triggered', observationData: { observed: 0, emitted: 1 } },
     ]);
-    expect(monitorEventSummaries(f.client, MONITOR_ID)).toEqual(['L']);
+    expect(eventSummaries(f.client, MONITOR_ID)).toEqual(['L']);
   });
 
   /**
@@ -515,7 +372,8 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
   ])(
     'still materializes a retained retry for $name',
     async ({ key, arrange }) => {
-      const f = pollSetup((root) => [
+      const clock = stubClock();
+      const f = pollSetup(TEMP_PREFIX, MONITOR_ID, (root) => [
         [{ summary: 'S', objectKey: key(root) }],
         [{ summary: 'B', objectKey: 'B' }],
       ]);
@@ -536,11 +394,9 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
 
 describe('the watcher drain drops retained work for a retired verify artifact', () => {
   it('drops the retired retry before its next pull, then pulls newer input', async () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-artifact-retry-'));
-    tempRoots.push(root);
-    const monitorsDir = path.join(root, 'monitors');
-    writeMonitor(monitorsDir, 'artifact-watch');
-    const { client, store } = openDb(root);
+    const { root, monitorsDir, openDb } = createRetryDatabase(TEMP_PREFIX);
+    writeArtifactMonitor(monitorsDir, 'artifact-watch', MONITOR_ID);
+    const { client, store } = openDb();
     const key = scratchKey(root, RUN);
     const pulls: string[][] = [];
     const registry = new SourceRegistry();
@@ -602,8 +458,8 @@ describe('the watcher drain drops retained work for a retired verify artifact', 
 
 describe('retry completion re-checks authority under the writer lock', () => {
   it('never materializes a retired artifact whose cleanup a second writer records after the drain read it', async () => {
-    const clock = stubClock(T0);
-    const f = pollSetup((root) => [
+    const clock = stubClock();
+    const f = pollSetup(TEMP_PREFIX, MONITOR_ID, (root) => [
       [{ summary: 'S', objectKey: scratchKey(root, RUN) }],
       [{ summary: 'B', objectKey: 'B' }],
     ]);
@@ -623,7 +479,7 @@ describe('retry completion re-checks authority under the writer lock', () => {
     // A second runtime over its own connection to the same database file
     // (another process, or an in-process CLI path) records cleanup after the
     // drain decided to keep the row and before its completion commits.
-    const second = openDb(f.root);
+    const second = f.openDb();
     const otherWriter = new AgentMonitorRuntime(
       second.store,
       new SourceRegistry(),
@@ -659,8 +515,8 @@ describe('retry completion re-checks authority under the writer lock', () => {
 
 describe('the outbox discard re-checks authority itself', () => {
   it('leaves a retry untouched when its artifact has no cleanup authority', async () => {
-    stubClock(T0);
-    const f = pollSetup((root) => [
+    stubClock();
+    const f = pollSetup(TEMP_PREFIX, MONITOR_ID, (root) => [
       [{ summary: 'S', objectKey: scratchKey(root, RUN) }],
     ]);
     registerArtifact(f.runtime, f.root, RUN, scratchKey(f.root, RUN));
@@ -695,8 +551,9 @@ describe('a key registered at the store that is not a verify scratch key', () =>
   // registered through the store's public API was silently discarded while a
   // fresh observation of the same path still materialized.
   it('keeps its retained retry: filter, completion and discard share one predicate', async () => {
-    const clock = stubClock(T0);
-    const f = pollSetup(() => [
+    const clock = stubClock();
+    const T0 = new Date(RETRY_START_MS);
+    const f = pollSetup(TEMP_PREFIX, MONITOR_ID, () => [
       [{ summary: 'R1', objectKey: 'real.md' }],
       [{ summary: 'R2', objectKey: 'real.md' }],
     ]);
