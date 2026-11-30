@@ -156,6 +156,11 @@ push entry above.
 includes matching workspace and global events. Omitting the path allows matching
 events from every workspace.
 
+## 2026-11-28 — Shared polling JSON comparison (003 §4.2 and §11.3)
+
+`api-poll` and `command-poll` use core's `canonicalizeJson` to compare parsed JSON.
+Object key order is ignored recursively, and array order remains significant.
+
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 
 A truncated post keeps its remaining resurfacing schedule if the hook write or channel push fails.
