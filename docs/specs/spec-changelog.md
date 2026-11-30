@@ -9,6 +9,10 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-30 — Conservative delivery age (002 §9.1) — Refs #699
+
+High-urgency delivery measures its window from the recorded observation time (the producing tick for a poll). It uses the end of the stored timestamp's second as its age origin, including for existing rows, so second-precision storage cannot make eligibility early relative to that recorded time. Hook state and diagnosis share the bound.
+
 ## 2026-11-29 — Due retry drainage and held-envelope preservation (002 §2.7, §3 and §6.4)
 
 Eligible retries drain from their own persisted envelopes before notify validation. Retirement
@@ -176,6 +180,11 @@ push entry above.
 `events.list` forwards the optional workspace path to the runtime. A scoped query
 includes matching workspace and global events. Omitting the path allows matching
 events from every workspace.
+
+## 2026-11-28 — Shared polling JSON comparison (003 §4.2 and §11.3)
+
+`api-poll` and `command-poll` use core's `canonicalizeJson` to compare parsed JSON.
+Object key order is ignored recursively, and array order remains significant.
 
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 

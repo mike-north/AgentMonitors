@@ -937,11 +937,15 @@ Required field: `url` (string). Important optional fields: `method`, `headers`, 
 
 Supported strategies (verified: `plugins/source-api-poll/src/index.ts`, `ChangeStrategy` type and `hasChanged` function):
 
-| Strategy      | Semantics                                                                                                                                  | Use for                                                                |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
-| `text-diff`   | Compare raw response body strings.                                                                                                         | HTML pages, plain-text status pages — the correct choice for web pages |
-| `json-diff`   | Parse both bodies as JSON, recursively sort object keys, then compare serialized strings. Ignores key ordering and whitespace differences. | JSON APIs                                                              |
-| `status-code` | Compare only HTTP status codes; body changes are ignored.                                                                                  | Watching whether an endpoint goes up/down (e.g. 200 → 503)             |
+| Strategy      | Semantics                                                                                                                                                                  | Use for                                                                |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `text-diff`   | Compare raw response body strings.                                                                                                                                         | HTML pages, plain-text status pages — the correct choice for web pages |
+| `json-diff`   | Parse both bodies as JSON, then compare their `canonicalizeJson` strings from `@agentmonitors/core`. Ignores object key order and whitespace while preserving array order. | JSON APIs                                                              |
+| `status-code` | Compare only HTTP status codes; body changes are ignored.                                                                                                                  | Watching whether an endpoint goes up/down (e.g. 200 → 503)             |
+
+For example, `{"items":[{"b":2,"a":1}]}` and `{"items":[{"a":1,"b":2}]}` compare equal.
+Changing `[1,2]` to `[2,1]` counts as a change. Core verifies these ordering rules in
+`libs/core/src/observation/json-comparison.test.ts`.
 
 **`json-diff` renders a structural `diffText`, not a text line diff (issue #437).** This `strategy`
 value is read by the runtime's diff renderer (the source-agnostic `change-detection.strategy` this
@@ -1832,11 +1836,11 @@ existing environment-based proof, and Linux admission is unchanged.
 
 Mirrors `api-poll` (§4.2), substituting the local-process equivalents:
 
-| Strategy    | Compares                                                                                 | Default |
-| ----------- | ---------------------------------------------------------------------------------------- | ------- |
-| `text-diff` | Raw `stdout` strings                                                                     | Yes     |
-| `json-diff` | `stdout` parsed as JSON, key-order/whitespace-insensitive (same algorithm as `api-poll`) |         |
-| `exit-code` | Exit codes only; `stdout` changes are ignored                                            |         |
+| Strategy    | Compares                                                                                        | Default |
+| ----------- | ----------------------------------------------------------------------------------------------- | ------- |
+| `text-diff` | Raw `stdout` strings                                                                            | Yes     |
+| `json-diff` | `stdout` parsed as JSON and compared using `canonicalizeJson` from `@agentmonitors/core` (§4.2) |         |
+| `exit-code` | Exit codes only; `stdout` changes are ignored                                                   |         |
 
 `json-diff` falls back to raw text comparison when either side fails to parse, identical to
 `api-poll`. `exit-code` is first-class in v1 (decision for #81's fourth open question); the broader
