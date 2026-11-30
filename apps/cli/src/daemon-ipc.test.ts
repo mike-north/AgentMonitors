@@ -12,6 +12,12 @@ import {
   existsSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import {
+  AgentMonitorRuntime,
+  createDb,
+  RuntimeStore,
+  SourceRegistry,
+} from '@agentmonitors/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireStartupLock,
@@ -24,6 +30,7 @@ import {
   releaseStartupLock,
   resolveSocketPath,
 } from './daemon-ipc.js';
+import { listEventsClient } from './runtime-client.js';
 import { createRuntime } from './runtime.js';
 
 // Shared test setup relocates the fixed fallback namespace, so these real IPC
@@ -44,6 +51,58 @@ afterEach(() => {
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe('events.list', () => {
+  // 002-runtime-delivery.md §10.5 and §10.7: a workspace query includes
+  // matching workspace rows and global rows. Omitting it lists both workspaces.
+  it('scopes socket queries to the requested workspace plus global events', async () => {
+    const socketPath = tempSocketPath('events-list');
+    const root = path.dirname(socketPath);
+    const workspaceA = path.join(root, 'workspace-a');
+    const workspaceB = path.join(root, 'workspace-b');
+    const store = new RuntimeStore(createDb(':memory:'));
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry());
+    const server = createDaemonServer({ runtime, socketPath });
+    const query = { monitorId: 'shared-monitor', objectKey: 'shared-object' };
+    const event = {
+      ...query,
+      sourceName: 'file-fingerprint',
+      urgency: 'normal' as const,
+      title: 'Change',
+      summary: '',
+      body: '',
+      payload: {},
+      snapshotMetadata: {},
+      snapshotText: null,
+      diffText: null,
+      queryScope: {},
+      tags: [],
+      createdAt: new Date(),
+    };
+    const eventA = store.insertEvent({ ...event, workspacePath: workspaceA });
+    const eventB = store.insertEvent({ ...event, workspacePath: workspaceB });
+    const globalEvent = store.insertEvent({ ...event, workspacePath: null });
+
+    try {
+      await server.listen();
+
+      const unscoped = await listEventsClient(query, socketPath);
+      expect(unscoped.map(({ id }) => id).sort()).toEqual(
+        [eventA.id, eventB.id, globalEvent.id].sort(),
+      );
+
+      const scoped = await listEventsClient(
+        { ...query, workspacePath: workspaceA },
+        socketPath,
+      );
+      expect(scoped.map(({ id }) => id).sort()).toEqual(
+        [eventA.id, globalEvent.id].sort(),
+      );
+    } finally {
+      await server.close();
+    }
+  });
 });
 
 describe('callDaemon', () => {
