@@ -21,8 +21,8 @@ import { z } from 'zod';
 import type { CodexSessionDeliveryStatus } from './codex-delivery.js';
 import {
   isMaterializationRetrySummary,
-  normalizeRetryRecord,
   normalizeUnretainedObservationLoss,
+  retryErrorForDisplay,
 } from './retry-diagnostics.js';
 
 // The daemon serializes Dates to ISO strings. Decode only fields whose contract
@@ -233,7 +233,10 @@ const retryRecord = z
     createdAt: timestamp,
     updatedAt: timestamp,
   })
-  .transform(normalizeRetryRecord);
+  .transform((record) => ({
+    ...record,
+    lastError: retryErrorForDisplay(record.lastError),
+  }));
 
 const retrySummary = z.object({
   pending: z.number(),

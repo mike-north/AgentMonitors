@@ -4,6 +4,7 @@ import type {
   DeliveryClaim,
   DeliveryEventSummary,
   DeliveryLifecycle,
+  DoctorMonitorRollup,
   DoctorReportInput,
   EphemeralMonitorRecord,
   EventQuery,
@@ -20,7 +21,12 @@ import type {
   OpenSessionInput,
   RuntimeTickResult,
 } from '@agentmonitors/core';
-import { normalizeRetryRecord } from './retry-diagnostics.js';
+import {
+  isMaterializationRetrySummary,
+  normalizeRetryRecord,
+  normalizeRetrySummary,
+  normalizeUnretainedObservationLoss,
+} from './retry-diagnostics.js';
 import type {
   CliDoctorReport,
   DaemonDeliveryReservation,
@@ -356,11 +362,28 @@ export async function explainMonitorClient(
   input: MonitorExplainInput,
   socketPath?: string,
 ): Promise<MonitorExplainReport> {
-  return await callDaemon(
+  const report = await callDaemon(
     'monitor.explain',
     input,
     socketPath ? { socketPath } : {},
   );
+  // Keep the CLI's retry projection in both copies of the summary.
+  return {
+    ...report,
+    stages: report.stages.map((stage) =>
+      stage.id === 'materialization' &&
+      isMaterializationRetrySummary(stage.details)
+        ? { ...stage, details: { ...normalizeRetrySummary(stage.details) } }
+        : stage,
+    ),
+    ...(report.materializationRetries
+      ? {
+          materializationRetries: normalizeRetrySummary(
+            report.materializationRetries,
+          ),
+        }
+      : {}),
+  };
 }
 
 /**
@@ -441,10 +464,11 @@ export async function rearmRetryClient(
   input: MaterializationRetryRepairInput,
   socketPath?: string,
 ): Promise<MaterializationRetryRepairResult> {
-  return await callDaemon('retry.rearm', input, {
+  const result = await callDaemon('retry.rearm', input, {
     timeoutMs: RETRY_REPAIR_TIMEOUT_MS,
     ...(socketPath ? { socketPath } : {}),
   });
+  return normalizeRepairResult(result);
 }
 
 /** Skip one terminal retry on the live daemon (005 `monitor retry skip`). */
@@ -452,10 +476,11 @@ export async function skipRetryClient(
   input: MaterializationRetrySkipInput,
   socketPath?: string,
 ): Promise<MaterializationRetryRepairResult> {
-  return await callDaemon('retry.skip', input, {
+  const result = await callDaemon('retry.skip', input, {
     timeoutMs: RETRY_REPAIR_TIMEOUT_MS,
     ...(socketPath ? { socketPath } : {}),
   });
+  return normalizeRepairResult(result);
 }
 
 /**
@@ -604,9 +629,56 @@ export async function doctorReportClient(
   input: DoctorReportInput,
   socketPath?: string,
 ): Promise<CliDoctorReport> {
-  return await callDaemon(
+  const report = await callDaemon(
     'doctor.report',
     input,
     socketPath ? { socketPath } : {},
   );
+  // Preserve the doctor CLI's established diagnostic projections after decoding.
+  return {
+    ...report,
+    monitors: report.monitors.map((monitor) => ({
+      ...monitor,
+      ...presentMonitorWork(monitor),
+    })),
+    ...(report.orphanedMonitorWork
+      ? {
+          orphanedMonitorWork: report.orphanedMonitorWork.map((group) => ({
+            monitorId: group.monitorId,
+            monitorKind: group.monitorKind,
+            ...presentMonitorWork(group),
+          })),
+        }
+      : {}),
+    ...(report.ephemeralMonitorWork
+      ? {
+          ephemeralMonitorWork: report.ephemeralMonitorWork.map((group) => ({
+            monitorId: group.monitorId,
+            sessionId: group.sessionId,
+            ...presentMonitorWork(group),
+            ...(group.validationError !== undefined
+              ? { validationError: group.validationError }
+              : {}),
+          })),
+        }
+      : {}),
+  };
+}
+
+function presentMonitorWork(
+  group: Pick<
+    DoctorMonitorRollup,
+    'materializationRetries' | 'unretainedObservationLoss'
+  >,
+) {
+  const retries = group.materializationRetries;
+  const loss = normalizeUnretainedObservationLoss(
+    group.unretainedObservationLoss,
+  );
+  return {
+    ...(retries
+      ? { materializationRetries: normalizeRetrySummary(retries) }
+      : {}),
+    ...(loss ? { unretainedObservationLoss: loss } : {}),
+  };
 }

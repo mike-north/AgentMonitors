@@ -63,9 +63,8 @@ export function normalizeRetrySummary(
 }
 
 /**
- * Reconstruct one retry record's Date contract and project only its safe
- * metadata fields: the shape listed in summaries and returned by the
- * `monitor retry` repairs, whether it came over the socket or in-process.
+ * Project safe retry metadata in the CLI's field order for summaries and
+ * `monitor retry` output. The same projection handles in-process records.
  * @internal
  */
 export function normalizeRetryRecord(
@@ -106,13 +105,13 @@ export function retryRecordLines(
 
 const unretainedObservationLossSchema = z.looseObject({
   count: z.number().int().positive(),
-  recordedAt: z.union([z.string(), z.number()]),
+  recordedAt: z.union([z.string(), z.number(), z.date()]),
   error: z.string(),
 });
 
 /**
- * Reconstruct an unretained-observation loss from the wire and project only
- * its documented metadata. Doctor treats malformed losses as absent.
+ * Project an unretained-observation loss from wire data or a decoded report.
+ * Doctor treats malformed losses as absent.
  * @internal
  */
 export function normalizeUnretainedObservationLoss(

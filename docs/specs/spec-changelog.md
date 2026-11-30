@@ -17,7 +17,8 @@ wire values, including session and event list records. Retry and doctor decoding
 preserve optional fields and legacy report handling. A union-valued method
 travels with its corresponding parameters. Hook reservations from 0.13.1
 remain usable with their ID and claim. Live history text keeps ISO UTC
-timestamps. Reply decoding preserves the daemon's key order for structured output.
+timestamps. Reply decoding preserves the wire order of retained keys. CLI
+presentation keeps its existing diagnostic field order.
 
 ## 2026-11-30 — Conservative delivery age (002 §9.1) — Refs #699
 

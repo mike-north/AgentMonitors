@@ -6,7 +6,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { MonitorExplainReport } from '@agentmonitors/core';
 import { expect, it, vi } from 'vitest';
-import { createDaemonServer, resolveSocketPath } from './daemon-ipc.js';
+import {
+  callDaemon,
+  createDaemonServer,
+  resolveSocketPath,
+} from './daemon-ipc.js';
 import { writeLocalState } from './local-state.js';
 import { createRuntime } from './runtime.js';
 import { decodeToon, renderToon } from './toon-format.js';
@@ -247,7 +251,7 @@ it.each(['json', 'toon'] as const)(
   },
 );
 
-it('preserves the wire key order throughout a populated explain report in JSON and TOON', async () => {
+it('preserves wire key order and the retry presentation order in populated explain JSON and TOON', async () => {
   const at = new Date(timestamp);
   const retries = {
     pending: 1,
@@ -361,14 +365,44 @@ it('preserves the wire key order throughout a populated explain report in JSON a
     ],
     materializationRetries: retries,
   };
-  const wireReport: unknown = JSON.parse(JSON.stringify(report));
+  // The CLI has always placed lastError after the timestamps in both copies.
+  const presentedRetries = {
+    pending: 1,
+    terminal: 0,
+    bytes: 512,
+    records: [
+      {
+        id: 'retry-1',
+        status: 'pending',
+        attemptCount: 1,
+        nextAttemptAt: timestamp,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        lastError: 'Materialization failed.',
+      },
+    ],
+  };
+  const presentedReport = {
+    ...report,
+    stages: report.stages.map((stage) => ({
+      ...stage,
+      details: presentedRetries,
+    })),
+    materializationRetries: presentedRetries,
+  };
 
   await withDaemonPeer(
-    { 'monitor.explain': wireReport },
+    { 'monitor.explain': report },
     async (root, socketPath, requests) => {
+      const decoded = await callDaemon(
+        'monitor.explain',
+        { monitorId: 'heartbeat', monitorsDir: root, workspacePath: root },
+        { socketPath },
+      );
+      expect(JSON.stringify(decoded)).toBe(JSON.stringify(report));
       const expected = {
-        json: JSON.stringify(wireReport, null, 2),
-        toon: renderToon(wireReport),
+        json: JSON.stringify(presentedReport, null, 2),
+        toon: renderToon(presentedReport),
       };
       for (const format of ['json', 'toon'] as const) {
         const { stdout } = await execute(
@@ -390,7 +424,77 @@ it('preserves the wire key order throughout a populated explain report in JSON a
       expect(requests.map(({ method }) => method)).toEqual([
         'monitor.explain',
         'monitor.explain',
+        'monitor.explain',
       ]);
     },
   );
 });
+
+it.each([
+  ['rearm', 'rearmed', 'pending', 0, timestamp, null],
+  ['skip', 'skipped', 'terminal', 5, null, 'Materialization failed.'],
+] as const)(
+  'preserves the retry presentation order in %s JSON and TOON',
+  async (action, outcome, status, attemptCount, nextAttemptAt, lastError) => {
+    const method = `retry.${action}`;
+    const retry = {
+      id: 'retry-1',
+      status,
+      attemptCount,
+      nextAttemptAt,
+      lastError,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    await withDaemonPeer(
+      { [method]: { outcome, retry } },
+      async (root, socketPath, requests) => {
+        const result = {
+          action,
+          outcome,
+          monitorId: 'heartbeat',
+          workspacePath: root,
+          via: 'daemon',
+          retry: {
+            id: 'retry-1',
+            status,
+            attemptCount,
+            nextAttemptAt,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            lastError,
+          },
+        };
+        const expected = {
+          json: JSON.stringify(result, null, 2),
+          toon: renderToon(result),
+        };
+        for (const format of ['json', 'toon'] as const) {
+          const { stdout } = await execute(
+            process.execPath,
+            [
+              cliPath,
+              'monitor',
+              'retry',
+              action,
+              'heartbeat',
+              'retry-1',
+              '--workspace',
+              root,
+              '--socket',
+              socketPath,
+              '--format',
+              format,
+            ],
+            { cwd: root, timeout: 5_000 },
+          );
+          expect.soft(stdout, format).toBe(`${expected[format]}\n`);
+        }
+        expect(requests.map((request) => request.method)).toEqual([
+          method,
+          method,
+        ]);
+      },
+    );
+  },
+);
