@@ -109,8 +109,6 @@ export async function reserveSizedDelivery(
       const packedCount = pack(preview, cap - reminderFooterLength(reminder));
       maxEvents = Math.max(1, Math.min(packedCount, forcedCap ?? packedCount));
     }
-    let moreDeferred = maxEvents !== undefined && maxEvents < previewCount;
-
     const lease = await reserveDeliveryWithCleanup(
       sessionId,
       'turn-interruptible',
@@ -134,20 +132,18 @@ export async function reserveSizedDelivery(
       }
     };
     const claimCap = cap - reminderFooterLength(coalescedReminder);
+    let moreDeferred: boolean;
     let claimFit: ReturnType<DeliverySizing['fit']>;
     try {
+      // Work can settle or be reserved by another caller after sizing.
+      const reservedIds = new Set(events.map((event) => event.eventId));
+      const stillSettled = await deadlineWait(
+        previewSettledHighDeliveryClient(sessionId, socketPath),
+      );
+      moreDeferred = stillSettled.some(
+        (event) => !reservedIds.has(event.eventId),
+      );
       claimFit = fit(events, moreDeferred, claimCap);
-      if (claimFit.fits && !moreDeferred) {
-        const reservedIds = new Set(events.map((event) => event.eventId));
-        const stillSettled = await deadlineWait(
-          previewSettledHighDeliveryClient(sessionId, socketPath),
-        );
-        moreDeferred = stillSettled.some(
-          (event) => !reservedIds.has(event.eventId),
-        );
-        // A newly needed marker reduces the budget for the reserved events.
-        if (moreDeferred) claimFit = fit(events, moreDeferred, claimCap);
-      }
     } catch (error) {
       const cleanupFailure = await discard().catch((releaseError: unknown) => ({
         releaseError,

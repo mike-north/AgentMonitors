@@ -152,7 +152,7 @@ describe('reserveSizedDelivery', () => {
     expect(release.mock.calls).toEqual([['oversized', socketPath]]);
   });
 
-  it('rechecks fit with deferral when another event settles after the preview', async () => {
+  it('checks fit with deferral when another event settles after the sizing preview', async () => {
     const first = events.slice(0, 1);
     const reserved = reservation('first', first);
     reserved.claim.coalescedReminder = 'Live footer';
@@ -173,10 +173,7 @@ describe('reserveSizedDelivery', () => {
       [first, cap - 'Preview footer'.length - 2],
     ]);
     const claimCap = cap - 'Live footer'.length - 2;
-    expect(fit.mock.calls).toEqual([
-      [first, false, claimCap],
-      [first, true, claimCap],
-    ]);
+    expect(fit.mock.calls).toEqual([[first, true, claimCap]]);
     expect(release).not.toHaveBeenCalled();
   });
 

@@ -15,6 +15,11 @@ Explicit-ID retraction applies the event-list workspace predicate before deletin
 rows. A workspace-scoped request counts and removes only the requested monitor's
 events in that workspace or the global scope.
 
+## 2026-11-30 — Post-reservation deferral markers (006 §§5.2, 5.5) — Refs #720
+
+Hook and channel delivery now use a fresh settled-high preview to decide whether to render the
+deferral marker. If a concurrent reservation takes the remainder, the marker is omitted.
+
 ## 2026-11-30 — Acquisition-based pacing (002 §§4.3, 9.1) — Refs #728
 
 Poll debounce deadlines and high-urgency settling use source-return time when available,

@@ -45,6 +45,7 @@ import {
 } from '../runtime-client.js';
 import {
   MAX_ADDITIONAL_CONTEXT,
+  renderHookDelivery,
   resolveHookClaimFit,
 } from '../hook-deliver-render.js';
 import { describeInternalError } from '../hook-deliver-debug.js';
@@ -117,6 +118,7 @@ describe('reserveSizedHookDelivery substitution race (issue #442)', () => {
       reservationId: 'r-substituted',
       claim: claimWith(substitutedBigEvents),
     });
+    previewMock.mockResolvedValueOnce([]);
 
     // Attempt 2: retry, correctly bounded to 1 of the (still pending)
     // substituted events.
@@ -128,6 +130,7 @@ describe('reserveSizedHookDelivery substitution race (issue #442)', () => {
       reservationId: 'r-fixed',
       claim: fixedClaim,
     });
+    previewMock.mockResolvedValueOnce(substitutedBigEvents.slice(1));
 
     const result = await reserveSizedHookDelivery(
       'session-1',
@@ -318,6 +321,39 @@ describe('reserveSizedHookDelivery substitution race (issue #442)', () => {
  * that would have told the agent B is genuinely pending (§5.5).
  */
 describe('reserveSizedHookDelivery candidate-set growth race (issue #442, round-9 review)', () => {
+  it('omits the deferral marker when another caller reserves the over-cap remainder', async () => {
+    const first = makeEvent({ eventId: 'e1', monitorId: 'm1', body: BIG_BODY });
+    const second = makeEvent({
+      eventId: 'e2',
+      monitorId: 'm2',
+      body: BIG_BODY,
+    });
+    previewMock.mockResolvedValueOnce([first, second]);
+    reserveMock.mockImplementationOnce(async () => {
+      // The other caller has leased e2, and this reservation leases e1.
+      previewMock.mockResolvedValue([]);
+      return { reservationId: 'r-1', claim: claimWith([first]) };
+    });
+
+    const result = await reserveSizedHookDelivery(
+      'session-1',
+      'turn-interruptible',
+      '/sock',
+    );
+
+    expect(reserveMock.mock.calls).toEqual([
+      ['session-1', 'turn-interruptible', '/sock', 1],
+    ]);
+    if (!result) throw new Error('Expected a hook reservation');
+    const output = renderHookDelivery(result.reservation.claim, 'PreToolUse', {
+      moreDeferred: result.moreDeferred,
+      socketPath: '/sock',
+    });
+    const context = output?.hookSpecificOutput.additionalContext;
+    expect(context).toContain(first.body);
+    expect(context).not.toContain('more monitor updates are pending');
+  });
+
   it('sets moreDeferred when a second event settles between the sizing preview and the reservation', async () => {
     const firstEvent = makeEvent({ eventId: 'e1', monitorId: 'm1' });
     const secondEvent = makeEvent({ eventId: 'e2', monitorId: 'm2' });
@@ -351,6 +387,12 @@ describe('reserveSizedHookDelivery candidate-set growth race (issue #442, round-
     // e2 remains settled-but-unclaimed even though the reservation of e1
     // alone fits — moreDeferred must flip true so the render signposts it.
     expect(result?.moreDeferred).toBe(true);
+    const output = renderHookDelivery(claim, 'PreToolUse', {
+      moreDeferred: result?.moreDeferred,
+    });
+    expect(output?.hookSpecificOutput.additionalContext).toContain(
+      'more monitor updates are pending',
+    );
   });
 
   it('leaves moreDeferred false when no further settled work remains beyond the reserved set', async () => {
@@ -456,6 +498,7 @@ describe('reserveSizedHookDelivery candidate-set growth race (issue #442, round-
       reservationId: 'r-fixed',
       claim: claimWith([firstEvent]),
     });
+    previewMock.mockResolvedValueOnce([secondEvent, thirdEvent]);
 
     const result = await reserveSizedHookDelivery(
       'session-1',
