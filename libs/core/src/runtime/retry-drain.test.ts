@@ -13,7 +13,13 @@
  * @see ../../../../docs/specs/002-runtime-delivery.md §2.7, §15 `materialization_retry_outbox`
  * @see https://www.sqlite.org/lang_createtrigger.html#raise
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
@@ -245,6 +251,49 @@ describe('poll intake waits for retained work', () => {
     clock = stubClock(T0);
   });
   let clock: ReturnType<typeof stubClock>;
+
+  it.each([
+    {
+      label: 'absent',
+      expression:
+        "json_remove(envelope, '$.monitor.frontmatter.wakeOnDelivery')",
+    },
+    {
+      label: 'non-boolean',
+      expression:
+        "json_set(envelope, '$.monitor.frontmatter.wakeOnDelivery', 'true')",
+    },
+  ])(
+    'materializes a retained observation with $label wake permission as false',
+    async ({ expression }) => {
+      const f = setup([{ id: 'm', spans: [['A']] }]);
+      const monitorPath = path.join(f.monitorsDir, 'm', 'MONITOR.md');
+      writeFileSync(
+        monitorPath,
+        readFileSync(monitorPath, 'utf8').replace(
+          'urgency: normal',
+          'urgency: normal\nwake-on-delivery: true',
+        ),
+      );
+      const { client, runtime } = f.open();
+      failSummary(client, 'A');
+      await runtime.tick(f.monitorsDir, f.root);
+      expect(retrySummaries(client)).toEqual(['A']);
+      // Older envelopes lack the key; invalid retained data cannot grant permission.
+      client.exec(
+        `UPDATE materialization_retry_outbox SET envelope = ${expression}`,
+      );
+      repair(client, 'A');
+      clock.advance(2_000);
+      const tick = await runtime.tick(f.monitorsDir, f.root);
+      expect(tick.emittedEventIds).toHaveLength(1);
+      expect(
+        runtime
+          .listEvents()
+          .find((event) => event.id === tick.emittedEventIds[0]),
+      ).toMatchObject({ summary: 'A', wakeOnDelivery: false });
+    },
+  );
 
   it('drains a due retry before observing newer input', async () => {
     const f = setup([{ id: 'm', spans: [['A'], ['B']] }]);

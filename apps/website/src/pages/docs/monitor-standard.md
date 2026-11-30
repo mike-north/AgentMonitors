@@ -122,8 +122,10 @@ transport is safe.
 
 ## 5. Delivery: standardize the signal, not the transport
 
-The same signal reaches the agent over whatever the host supports — a push channel, a host
+The same signal reaches the session over the available delivery transport — a push channel, a host
 hook, or a CLI path.
+For the Codex CLI TUI, hooks provide delivery and a shared-daemon `--remote` TUI can also receive
+active-turn push. Codex desktop hook delivery has not yet been verified.
 
 - **Guaranteed:** the signal will reach the agent, durably, in the §3 shape.
 - **Host-variable:** latency and presentation.

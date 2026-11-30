@@ -259,11 +259,15 @@ export async function commitDeliveryClient(
   reservationId: string,
   socketPath?: string,
   presentedEventIds?: string[],
+  onRequestSent?: () => void,
 ): Promise<DeliveryClaim | null> {
   return await callDaemon<DeliveryClaim | null>(
     'hook.commit',
     { reservationId, presentedEventIds },
-    socketPath ? { socketPath } : {},
+    {
+      ...(socketPath ? { socketPath } : {}),
+      ...(onRequestSent ? { onRequestSent } : {}),
+    },
   );
 }
 
@@ -755,6 +759,11 @@ function reviveDoctorReportDates(
   };
 }
 
+/** Live doctor reports can include daemon-owned transport verification state. */
+export type CliDoctorReport = MonitorDoctorReport & {
+  codexDelivery?: readonly import('./codex-delivery.js').CodexSessionDeliveryStatus[];
+};
+
 /**
  * Build the `agentmonitors doctor` health report from the LIVE daemon over
  * its socket (issue #373). Preferred over {@link doctorReportInProcess}
@@ -766,11 +775,14 @@ function reviveDoctorReportDates(
 export async function doctorReportClient(
   input: DoctorReportInput,
   socketPath?: string,
-): Promise<MonitorDoctorReport> {
-  const report = await callDaemon<MonitorDoctorReport>(
+): Promise<CliDoctorReport> {
+  const report = await callDaemon<CliDoctorReport>(
     'doctor.report',
     input as unknown as Record<string, unknown>,
     socketPath ? { socketPath } : {},
   );
-  return reviveDoctorReportDates(report);
+  return {
+    ...reviveDoctorReportDates(report),
+    ...(report.codexDelivery ? { codexDelivery: report.codexDelivery } : {}),
+  };
 }

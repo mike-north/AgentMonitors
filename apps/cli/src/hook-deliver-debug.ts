@@ -53,9 +53,11 @@ export function describePayload(payload: HookPayload): string {
 }
 
 /** The payload carried no `session_id` — not a real Claude Code hook call. */
-export function describeNoSessionId(): string {
+export function describeNoSessionId(
+  host: 'claude' | 'codex' = 'claude',
+): string {
   return line(
-    'no session_id in the stdin payload — not a Claude Code hook invocation ' +
+    `no session_id in the stdin payload — not a ${host === 'codex' ? 'Codex' : 'Claude Code'} hook invocation ` +
       '(or the payload is malformed); nothing to resolve.',
   );
 }

@@ -366,28 +366,38 @@ export const monitorFrontmatterSchema = z
     // decision, Refs #110, 001 §3.7 / 002 §1.1.7). An unknown value (anything
     // other than `incremental`/`net`) is rejected by the enum.
     'baseline-strategy': baselineStrategySchema,
+    // Explicit permission to start an idle turn for this monitor's events.
+    'wake-on-delivery': z.boolean().default(false),
     tags: boundedMonitorArray(z.string(), MAX_MONITOR_TAGS).optional(),
     shape: shapeSchema.optional(),
     payload: payloadSchema.optional(),
   })
-  .transform(({ urgency, 'baseline-strategy': baselineStrategy, ...rest }) => ({
-    ...rest,
-    // Surface the defaulted, validated baseline strategy under a camelCase key
-    // (002 §1.1.7). `net` when the author omitted the field (default since
-    // 2026-06-19, Refs #110).
-    baselineStrategy,
-    // Flatten the parsed band: `urgency` is the band's low bound — the base /
-    // default effective urgency used when no source `salience` is present (kept
-    // under this key for backward compatibility with every existing consumer) —
-    // and `urgencyMax` is the band's high bound (equal to `urgency` for a
-    // scalar). Source salience may escalate the effective urgency between these
-    // two, clamping outside the band. See 002 §4.1 / 003 §2.3.
-    //
-    // An omitted `urgency` defaults to the degenerate band `normal..normal`, so
-    // the minimal monitor (`watch:` + body) is valid and delivers at `normal`.
-    urgency: (urgency ?? DEFAULT_URGENCY_BAND).lo,
-    urgencyMax: (urgency ?? DEFAULT_URGENCY_BAND).hi,
-  }));
+  .transform(
+    ({
+      urgency,
+      'baseline-strategy': baselineStrategy,
+      'wake-on-delivery': wakeOnDelivery,
+      ...rest
+    }) => ({
+      ...rest,
+      wakeOnDelivery,
+      // Surface the defaulted, validated baseline strategy under a camelCase key
+      // (002 §1.1.7). `net` when the author omitted the field (default since
+      // 2026-06-19, Refs #110).
+      baselineStrategy,
+      // Flatten the parsed band: `urgency` is the band's low bound — the base /
+      // default effective urgency used when no source `salience` is present (kept
+      // under this key for backward compatibility with every existing consumer) —
+      // and `urgencyMax` is the band's high bound (equal to `urgency` for a
+      // scalar). Source salience may escalate the effective urgency between these
+      // two, clamping outside the band. See 002 §4.1 / 003 §2.3.
+      //
+      // An omitted `urgency` defaults to the degenerate band `normal..normal`, so
+      // the minimal monitor (`watch:` + body) is valid and delivers at `normal`.
+      urgency: (urgency ?? DEFAULT_URGENCY_BAND).lo,
+      urgencyMax: (urgency ?? DEFAULT_URGENCY_BAND).hi,
+    }),
+  );
 
 export type MonitorFrontmatter = z.infer<typeof monitorFrontmatterSchema>;
 export type NotifyConfig = z.infer<typeof notifySchema>;

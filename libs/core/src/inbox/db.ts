@@ -272,6 +272,9 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
     'registration_sequence',
     'INTEGER',
   );
+  // An unbound session has no transport endpoint; old rows remain unbound.
+  addColumnIfMissing(sqlite, 'agent_sessions', 'control_socket_path', 'TEXT');
+  addColumnIfMissing(sqlite, 'agent_sessions', 'thread_id', 'TEXT');
 
   // Workspace-namespacing migration for `monitor_state` (issue #345 / #307).
   // Rebuilds the table under the `(monitor_id, workspace_path)` key while
@@ -408,6 +411,13 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   // missing so the per-recipient `net` collapse can read each event's strategy
   // at claim time; legacy rows keep NULL and are treated as `incremental`.
   addColumnIfMissing(sqlite, 'monitor_events', 'baseline_strategy', 'TEXT');
+  // Legacy events never grant permission to wake a session.
+  addColumnIfMissing(
+    sqlite,
+    'monitor_events',
+    'wake_on_delivery',
+    'INTEGER NOT NULL DEFAULT 0',
+  );
   const retainedTriggers = suspendMaterializationMigrationTriggers(sqlite);
   migrateEventMaterializationOrder(sqlite);
   // Additive migration (002 §2, unretained admission outcomes), after the order
@@ -718,6 +728,7 @@ const MONITOR_EVENT_COLUMNS: readonly ColumnDefinition[] = [
   { name: 'diff_text', definition: 'TEXT' },
   { name: 'object_key', definition: 'TEXT' },
   { name: 'baseline_strategy', definition: 'TEXT' },
+  { name: 'wake_on_delivery', definition: 'INTEGER NOT NULL DEFAULT 0' },
   { name: 'query_scope', definition: "TEXT NOT NULL DEFAULT '{}'" },
   { name: 'tags', definition: "TEXT NOT NULL DEFAULT '[]'" },
   { name: 'created_at', definition: 'INTEGER NOT NULL' },

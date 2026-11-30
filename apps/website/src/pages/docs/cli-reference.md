@@ -30,7 +30,7 @@ Structured-output commands (`events list`, `scan`, `monitor history`, `monitor e
 | `text` | Human-readable columnar/plain text for interactive terminal use.                                 |
 
 When `--format` is omitted on those commands, the CLI auto-detects: an agentic TUI (Claude Code,
-Cursor, Gemini CLI, etc.) gets `toon`; an interactive human terminal gets `text`. An explicit
+Gemini CLI, etc.) gets `toon`; an interactive human terminal gets `text`. An explicit
 `--format` always wins. Commands with a fixed `text`/`json` pair (no `toon`) default to `text`
 unless noted otherwise below.
 

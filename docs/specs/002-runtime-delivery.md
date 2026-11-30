@@ -2677,6 +2677,10 @@ The runtime supports three delivery lifecycles as the `DeliveryLifecycle` union 
 
 Verified: `libs/core/src/runtime/types.ts` — `DeliveryLifecycle` (lines 18–22).
 
+The runtime may receive a delivery-decision clock for deterministic evaluation. It applies to
+eligibility previews, claims, reservations and diagnosis; reservation expiry still uses wall time.
+When no clock is supplied, delivery eligibility uses the current time.
+
 `AgentLifecycleEvent` is a broader union that also includes `session-opened`, `session-dormant`, `turn-ended`, and `pre-compact`. These additional events are used by the adapter hook map but do not correspond to delivery claim points.
 
 Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent` (lines 9–16).
@@ -3196,10 +3200,10 @@ daemon-side application error is surfaced verbatim rather than masked as "daemon
 
 ### 11.1 The `AgentRuntimeAdapter` contract
 
-Every agent integration is defined as an `AgentRuntimeAdapter` object with four members:
+Every host integration is defined as an `AgentRuntimeAdapter` object with five members:
 
 - `name: string` — unique identifier for the adapter
-- `hookEventMap: Record<AgentLifecycleEvent, string>` — maps each `AgentLifecycleEvent` to the string hook name used by the target agent runtime
+- `hookEventMap: Partial<Record<AgentLifecycleEvent, string>>` — maps supported lifecycle events to host hook names for bookkeeping; unsupported points are omitted and a mapping does not guarantee advisory injection
 - `defaultHookStatePath(input): string` — computes the default path for the hook-state file
 - `createSessionInput(input): OpenSessionInput` — builds the `OpenSessionInput` to pass to `runtime.openSession()`
 - `materializeHookState(state): Record<string, unknown>` — serializes `SessionHookState` to a JSON-serializable object for writing to disk
@@ -3208,7 +3212,7 @@ Verified: `libs/core/src/adapter/types.ts` — `AgentRuntimeAdapter` interface (
 
 ### 11.2 The `claudeCodeAdapter`
 
-The only built-in adapter is `claudeCodeAdapter` (name: `'claude-code'`). It is registered by default in `AgentMonitorRuntime` and is the adapter used by all CLI commands.
+The built-in exports are `claudeCodeAdapter` (name: `'claude-code'`) and `codexAdapter` (name: `'codex'`). `claudeCodeAdapter` is registered by default in `AgentMonitorRuntime` and is the adapter used by the current CLI commands.
 
 The `hookEventMap` maps delivery and session lifecycle events to Claude Code hook names:
 
@@ -3228,7 +3232,7 @@ The delivery lifecycles (`turn-interruptible` → `PreToolUse`, `turn-idle` → 
 
 ### 11.3 Hook-state path derivation
 
-The default hook-state path is derived by `defaultHookStatePath()`:
+The Claude default hook-state path is derived by `defaultHookStatePath()`:
 
 ```text
 <workspace-or-cwd>/.agentmonitors/sessions/<encoded-host-session-id>/hook-state.json
@@ -3236,9 +3240,13 @@ The default hook-state path is derived by `defaultHookStatePath()`:
 
 `<workspace-or-cwd>` is `input.workspacePath` if provided, otherwise `process.cwd()`.
 
+Codex uses the separate `.agentmonitors/codex-sessions/` directory with the
+same encoded ID and filename. The directories keep projections isolated when
+both hosts use the same session ID. Explicit hook-state paths remain caller-owned.
+
 `<encoded-host-session-id>` is the `hostSessionId` with each character that is not in `[A-Za-z0-9_-]` replaced by `~<hex-codepoint>` (zero-padded to 2 digits). The strings `.` and `..` are additionally escaped to prevent path traversal. An empty encoded result becomes `_empty`.
 
-Verified: `libs/core/src/adapter/claude.ts` — `safeSessionPathSegment()` (lines 4–27); `defaultHookStatePath()` (lines 40–49).
+Verified: `libs/core/src/adapter/hook-state-path.ts` and the host adapters.
 
 > **Status: current** (Refs #336). `.agentmonitors/` is host-agnostic runtime state, not
 > source-controlled project content: `defaultHookStatePath()` derives its location, and `refreshHookState()` creates it (via `writeJsonAtomic()`'s parent-`mkdir`) the moment a session
@@ -3257,7 +3265,44 @@ Verified: `libs/core/src/adapter/claude.ts` — `safeSessionPathSegment()` (line
 
 `materializeHookState()` passes through all `SessionHookState` fields unchanged. The on-disk JSON object therefore contains: `sessionId`, `updatedAt`, `unread` (with `low`, `normal`, `high`, `total`), `hasPendingHigh`, `hasPendingNormal`, `hasPendingLow`, `latestHighTitles`.
 
-Verified: `libs/core/src/adapter/claude.ts` — `materializeHookState()` (lines 71–81).
+Verified: `libs/core/src/adapter/claude.ts` and `libs/core/src/adapter/codex.ts` — `materializeHookState()`.
+
+### 11.5 Codex adapter (_target_)
+
+The lifecycle mapping and hook-state projection are implemented in
+`libs/core/src/adapter/codex.ts`. Active steering, reservation-wide wake decisions,
+and control binding verification are current. On Codex 0.172.0, the transport MUST release idle
+work to hooks. `wake-on-delivery` has no effect on that version. Safe idle injection and waking
+remain target for a host that enforces idle acceptance.
+Session records can persist a verified control socket
+path and thread identity as a complete binding. Omission preserves a binding on
+same-workspace refresh; a workspace change without a fresh binding or an explicit
+null clears it. Materialized monitor events retain their revision's
+`wake-on-delivery` permission, with legacy events defaulting to false.
+
+A second, Codex adapter serves CLI and desktop with the lifecycle and fallback contract in
+[006 §11.3](./006-agent-integration.md#113-the-matrix) and
+[§11.4](./006-agent-integration.md#114-cli-vs-desktop-surfaces). Its app-server transport is
+specified in [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+Push requires a lead session's hook ID and workspace to be verified against a loaded thread on the
+shared control socket at session open and revalidated on reconnect; other sessions retain hooks.
+The runtime supplies each live reservation's wake decision under the canonical permission and
+revision rules in [001 §3.8](./001-monitor-definition.md#38-wake-on-delivery-target); the decision
+does not change urgency or settling.
+
+At an idle boundary the transport requests `turn-interruptible` through the shared reservation path
+first, so the runtime decides settled high and normal work using §9.1, §9.2 and
+[§9.1.1](#911-cross-monitor-coalescing-window-issue-441), including withholding normal while high
+settles and combining a due normal reminder with settled high. After resolving that reservation, a
+transport with host-enforced idle injection MUST recheck that the thread is idle before requesting
+`turn-idle` through the same path for low work (§9.3). On Codex 0.172.0 the transport uses the
+original idle observation to request `turn-idle` and releases any resulting reservation to hooks.
+A null decision does not authorize inventing a claim. During an active turn, a
+normal-only reservation MUST be released immediately and MUST NOT be re-attempted for push until
+idle, leaving its rows available to hooks. Only settled high and its coalesced normal reminder may
+push mid-turn. Standalone normal and low may push on Codex only when the host enforces idle
+acceptance. Claude can surface standalone normal mid-turn. The hosts share urgency, settling,
+coalescing and claim-state semantics, while this push timing differs. Idle injection does not wake.
 
 ## 12. Relationship to the Legacy Inbox Model
 

@@ -76,6 +76,10 @@ import {
   resolveInstalledPackageFile,
 } from './lib/pack-helpers.mjs';
 import { PACKAGE_DIRS } from './publish-release-packages.mjs';
+import {
+  assertCompactCommands,
+  codexHookCommands,
+} from './codex-hook-replay.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -810,6 +814,135 @@ async function main() {
             `Expected deliveryState "claimed" after hook deliver, got "${String(event.deliveryState)}"`,
           );
         }
+      },
+    );
+
+    await step(
+      'replay the installed Codex hook commands with captured input',
+      async () => {
+        if (cliEnv.CODEX_HOME)
+          throw new Error('Codex home must be isolated by the test boundary');
+        runCli(['init', '--host', 'codex', '--enable-only']);
+        const configFile = path.join(projectDir, '.codex', 'hooks.json');
+        const config = JSON.parse(readFileSync(configFile, 'utf8'));
+        const events = [
+          'SessionStart',
+          'UserPromptSubmit',
+          'PreToolUse',
+          'PostToolUse',
+          'PreCompact',
+          'PostCompact',
+          'SessionEnd',
+        ];
+        const commands = codexHookCommands(config, events);
+        const byEvent = new Map(
+          commands.map(({ event, command }) => [event, command]),
+        );
+        assertCompactCommands(byEvent);
+        const before = readFileSync(configFile, 'utf8');
+        runCli(['init', '--host', 'codex', '--enable-only']);
+        if (readFileSync(configFile, 'utf8') !== before)
+          throw new Error('Codex init is not idempotent');
+        writeFileSync(
+          path.join(projectDir, '.claude', 'agentmonitors.local.md'),
+          `---\nenabled: true\nsocket: ${socketPath}\ndb: ${dbPath}\nreap-after-ms: 0\n---\n`,
+        );
+        const fixtureDir = path.join(
+          REPO_ROOT,
+          'apps/cli/src/commands/fixtures/codex-0.172.0',
+        );
+        const payload = (event) =>
+          readFileSync(path.join(fixtureDir, `${event}.stdin.json`), 'utf8')
+            .replaceAll(
+              '__CODEX_CAPTURE_WORKSPACE__',
+              JSON.stringify(projectDir).slice(1, -1),
+            )
+            .replaceAll(
+              '__CODEX_CAPTURE_HOME__',
+              JSON.stringify(fakeHome).slice(1, -1),
+            );
+        const env = {
+          ...cliEnv,
+          PATH: `${path.join(npmPrefixDir, 'bin')}${path.delimiter}${cliEnv.PATH ?? ''}`,
+        };
+        const invoke = (event) => {
+          const command = byEvent.get(event);
+          if (!command)
+            throw new Error(`Missing generated command for ${event}`);
+          return run('/bin/sh', ['-c', command], {
+            cwd: projectDir,
+            env,
+            input: payload(event),
+          }).stdout;
+        };
+        const hostId = JSON.parse(payload('SessionStart')).session_id;
+        invoke('SessionStart');
+        const codexId = await waitFor(
+          'Codex session registration',
+          () => {
+            const sessions = JSON.parse(
+              runCli([
+                'session',
+                'list',
+                '--socket',
+                socketPath,
+                '--format',
+                'json',
+              ]).stdout,
+            );
+            const session = sessions.find(
+              (item) =>
+                item.adapter === 'codex' &&
+                item.hostSessionId === hostId &&
+                item.status === 'active',
+            );
+            return session ? { ok: true, value: session.id } : { ok: false };
+          },
+          { timeoutMs: 12_000, intervalMs: 200 },
+        );
+        for (const event of [
+          'SessionStart',
+          'UserPromptSubmit',
+          'PreToolUse',
+          'PostToolUse',
+        ]) {
+          const message = `fresh-install-${event}`;
+          runCli([
+            'post',
+            '--session',
+            codexId,
+            '--socket',
+            socketPath,
+            message,
+          ]);
+          const output = JSON.parse(invoke(event));
+          if (
+            output.hookSpecificOutput?.hookEventName !== event ||
+            !output.hookSpecificOutput.additionalContext.includes(message)
+          )
+            throw new Error(
+              `Generated ${event} command did not deliver ${message}`,
+            );
+        }
+        for (const event of ['PreCompact', 'PostCompact']) {
+          if (invoke(event).trim())
+            throw new Error(`Expected ${event} to be silent`);
+        }
+        invoke('SessionEnd');
+        const sessions = JSON.parse(
+          runCli([
+            'session',
+            'list',
+            '--socket',
+            socketPath,
+            '--format',
+            'json',
+          ]).stdout,
+        );
+        if (sessions.find((item) => item.id === codexId)?.status !== 'dormant')
+          throw new Error(
+            'Generated SessionEnd command did not close the session',
+          );
       },
     );
   } catch (error) {

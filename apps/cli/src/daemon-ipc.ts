@@ -32,6 +32,8 @@ import type {
   Urgency,
 } from '@agentmonitors/core';
 import { z } from 'zod';
+import { hookDeadlineSignal } from './codex-hook-deadline.js';
+import { writeCodexDiagnostic } from './codex-hook-diagnostics.js';
 import {
   INPUT_LIMIT_ERROR_CODE,
   MAX_DAEMON_REQUEST_BYTES,
@@ -289,6 +291,10 @@ export interface DaemonServerOptions {
   runtime: AgentMonitorRuntime;
   socketPath: string;
   onStop?: () => void;
+  /** Read daemon-local Codex verification state for the report's active lead sessions. */
+  codexDeliveryStatus?: (
+    session: import('@agentmonitors/core').AgentSessionRecord,
+  ) => import('./codex-delivery.js').CodexSessionDeliveryStatus;
   /**
    * The `--reap-after-ms` value THIS daemon process is actually running with
    * (0 = disabled). Echoed back on `status` (see {@link DaemonStatusResult})
@@ -562,9 +568,9 @@ export function resolveSocketPath(
   const resolved = legacyDaemonIsLive(legacy) ? legacy : substituted;
 
   if (options.explicit && overridePath !== undefined) {
-    process.stderr.write(
-      `Warning: --socket path "${overridePath}" is ${String(overridePath.length)} characters, which exceeds the ${String(MAX_UNIX_SOCKET_PATH_LENGTH)}-character AF_UNIX socket path limit. Falling back to ${resolved}.\n`,
-    );
+    const warning = `Warning: --socket path "${overridePath}" is ${String(overridePath.length)} characters, which exceeds the ${String(MAX_UNIX_SOCKET_PATH_LENGTH)}-character AF_UNIX socket path limit. Falling back to ${resolved}.\n`;
+    if (hookDeadlineSignal()) writeCodexDiagnostic(warning);
+    else process.stderr.write(warning);
   }
 
   return resolved;
@@ -589,10 +595,12 @@ function cleanupSocket(socketPath: string): void {
 function probeSocket(socketPath: string, timeoutMs = 500): Promise<boolean> {
   return new Promise((resolve) => {
     const sock = new net.Socket();
+    const signal = hookDeadlineSignal();
     let settled = false;
     const done = (result: boolean) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', abort);
       sock.removeAllListeners();
       sock.setTimeout(0);
       try {
@@ -602,6 +610,14 @@ function probeSocket(socketPath: string, timeoutMs = 500): Promise<boolean> {
       }
       resolve(result);
     };
+    const abort = (): void => {
+      done(false);
+    };
+    if (signal?.aborted) {
+      done(false);
+      return;
+    }
+    signal?.addEventListener('abort', abort, { once: true });
     sock.setTimeout(timeoutMs, () => {
       done(false);
     });
@@ -746,6 +762,7 @@ function handleRequest(
    * (disabled) rather than guessing a nonzero value nothing configured.
    */
   reapAfterMs?: number,
+  codexDeliveryStatus?: DaemonServerOptions['codexDeliveryStatus'],
 ): Promise<unknown> {
   switch (request.method) {
     case 'ping':
@@ -987,11 +1004,21 @@ function handleRequest(
     }
     case 'doctor.report': {
       const params = doctorReportParamsSchema.parse(request.params);
-      return runtime.doctorReport({
+      const report = runtime.doctorReport({
         monitorsDir: params.monitorsDir,
         workspacePath: params.workspacePath,
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
       });
+      if (!codexDeliveryStatus) return report;
+      return report.then((result) => ({
+        ...result,
+        codexDelivery: result.leadSessions
+          .filter(
+            (session) =>
+              session.adapter === 'codex' && session.status === 'active',
+          )
+          .map(codexDeliveryStatus),
+      }));
     }
   }
 }
@@ -1085,6 +1112,7 @@ export function createDaemonServer({
   socketPath,
   onStop,
   reapAfterMs,
+  codexDeliveryStatus,
 }: DaemonServerOptions): {
   listen(): Promise<void>;
   close(): Promise<void>;
@@ -1192,7 +1220,15 @@ export function createDaemonServer({
       // daemon process (issue #292 review). One bad request must never take the
       // daemon down.
       void Promise.resolve()
-        .then(() => handleRequest(runtime, request, stop, reapAfterMs))
+        .then(() =>
+          handleRequest(
+            runtime,
+            request,
+            stop,
+            reapAfterMs,
+            codexDeliveryStatus,
+          ),
+        )
         .then((result) => {
           respond({ id: request.id, result });
         })
@@ -1302,13 +1338,18 @@ export function createDaemonServer({
 export async function callDaemon<T = unknown>(
   method: DaemonMethod,
   params: JsonRecord = {},
-  options: { socketPath?: string; timeoutMs?: number } = {},
+  options: {
+    socketPath?: string;
+    timeoutMs?: number;
+    onRequestSent?: () => void;
+  } = {},
 ): Promise<T> {
   return await callDaemonAtSocket<T>(
     resolveSocketPath(options.socketPath),
     method,
     params,
     options.timeoutMs,
+    options.onRequestSent,
   );
 }
 
@@ -1318,6 +1359,7 @@ export async function callDaemonAtSocket<T = unknown>(
   method: DaemonMethod,
   params: JsonRecord,
   timeoutMs = 2_000,
+  onRequestSent?: () => void,
 ): Promise<T> {
   const request: DaemonRequest = {
     id: `${String(Date.now())}-${Math.random().toString(16).slice(2)}`,
@@ -1327,12 +1369,14 @@ export async function callDaemonAtSocket<T = unknown>(
 
   return await new Promise<T>((resolve, reject) => {
     const socket = new net.Socket();
+    const signal = hookDeadlineSignal();
     let buffer = '';
     let settled = false;
 
     const settle = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', abort);
       socket.removeAllListeners('data');
       socket.removeAllListeners('error');
       socket.removeAllListeners('connect');
@@ -1351,9 +1395,25 @@ export async function callDaemonAtSocket<T = unknown>(
       });
     };
 
+    const abort = (): void => {
+      fail(
+        new DaemonConnectionError(
+          `Hook deadline reached at ${socketPath}`,
+          undefined,
+          requestSent,
+        ),
+      );
+    };
+
     // Set once the request is handed to a connected socket. From then on a
     // missing reply leaves the daemon's outcome unknown (`requestSent`).
     let requestSent = false;
+
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+    signal?.addEventListener('abort', abort, { once: true });
 
     socket.setTimeout(timeoutMs, () => {
       // No reply in time — a connection failure, not a daemon-side
@@ -1414,7 +1474,13 @@ export async function callDaemonAtSocket<T = unknown>(
           return;
         }
         settle(() => {
-          socket.end();
+          // One response completes the Codex request; a peer need not send FIN.
+          if (signal) {
+            socket.once('error', () => {
+              /* Ignore errors after the complete reply. */
+            });
+            socket.destroy();
+          } else socket.end();
           resolve(response.result as T);
         });
       } catch (error) {
@@ -1422,8 +1488,20 @@ export async function callDaemonAtSocket<T = unknown>(
       }
     });
     socket.on('connect', () => {
-      requestSent = true;
-      socket.write(`${JSON.stringify(request)}\n`);
+      if (hookDeadlineSignal()?.aborted) return;
+      try {
+        socket.write(`${JSON.stringify(request)}\n`);
+        requestSent = true;
+        onRequestSent?.();
+      } catch (error) {
+        fail(
+          new DaemonConnectionError(
+            error instanceof Error ? error.message : String(error),
+            error,
+            requestSent,
+          ),
+        );
+      }
     });
     socket.connect(socketPath);
   });

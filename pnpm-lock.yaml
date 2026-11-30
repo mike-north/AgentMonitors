@@ -116,12 +116,18 @@ importers:
       commander:
         specifier: ^14.0.3
         version: 14.0.3
+      confbox:
+        specifier: 0.1.8
+        version: 0.1.8
       glob:
         specifier: ^14.0.6
         version: 14.0.6
       is-agentic-tui:
         specifier: ^0.2.0
         version: 0.2.0
+      undici:
+        specifier: ^7.30.2
+        version: 7.30.2
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -129,6 +135,9 @@ importers:
       '@types/node':
         specifier: ^22.15.0
         version: 22.19.15
+      ajv:
+        specifier: ^8.18.0
+        version: 8.18.0
 
   apps/website:
     dependencies:
@@ -4143,6 +4152,10 @@ packages:
     resolution: {integrity: sha512-cRZYrTDwWznlnRiPjggAGxZXanty6M8RV1ff8Wm4LWXBp7/IG8v5DnOm74DtUBp9OONpK75YlPnIjQqX0dBDtA==}
     engines: {node: '>=20.18.1'}
 
+  undici@7.30.2:
+    resolution: {integrity: sha512-mLyPQnHwUxaM/rideoK/+KL8DaAJLRl4aBCfmX444aCSLnIaomqPLtNRe2jdCYcsk5wZzXrDIQC8ZeYNRAYyIA==}
+    engines: {node: '>=20.18.1'}
+
   unique-string@2.0.0:
     resolution: {integrity: sha512-uNaeirEPvpZWSgzwsPGtU2zVSTrn/8L5q/IexZmH0eH6SA73CmAA5U4GwORTxQAZs95TAXLNqeLoPPNO5gZfWg==}
     engines: {node: '>=8'}
@@ -8090,6 +8103,8 @@ snapshots:
   undici-types@6.21.0: {}
 
   undici@7.28.0: {}
+
+  undici@7.30.2: {}
 
   unique-string@2.0.0:
     dependencies:

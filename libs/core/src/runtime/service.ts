@@ -462,6 +462,11 @@ function canonicalize(value: unknown): unknown {
  */
 const SCHEDULING_ONLY_WATCH_KEYS: readonly string[] = ['interval'];
 
+/** Legacy retained revisions may lack permission or contain invalid data. */
+function permitsWake(value: unknown): boolean {
+  return value === true;
+}
+
 /**
  * A short content fingerprint of the parts of a monitor's definition that decide
  * what an event IS: how it was observed, what it carries, and how it is
@@ -757,6 +762,7 @@ function toDeliveryEventSummary(
   const diffText = perRecipientDiffs.get(event.id) ?? event.diffText;
   return {
     eventId: event.id,
+    wakeOnDelivery: event.wakeOnDelivery ?? false,
     monitorId: event.monitorId,
     title: event.title,
     summary: recipientSummary(event, digests),
@@ -1592,6 +1598,9 @@ export class AgentMonitorRuntime {
    */
   private readonly reservations: DeliveryReservationRegistry;
 
+  /** Clock for delivery eligibility; reservation leases continue to use wall time. */
+  private readonly deliveryDecisionNow: () => Date;
+
   constructor(
     private readonly store: RuntimeStore,
     private readonly registry: SourceRegistry,
@@ -1617,6 +1626,8 @@ export class AgentMonitorRuntime {
     options: {
       sessionDormancyMs?: number;
       deliveryReservationTtlMs?: number;
+      /** Supplies delivery eligibility time for previews, diagnosis and claims. */
+      deliveryDecisionNow?: () => Date;
     } = {},
   ) {
     this.sessionDormancyMs =
@@ -1624,6 +1635,8 @@ export class AgentMonitorRuntime {
     this.reservations = new DeliveryReservationRegistry(
       options.deliveryReservationTtlMs,
     );
+    this.deliveryDecisionNow =
+      options.deliveryDecisionNow ?? (() => new Date());
   }
 
   adapter(name: string): AgentRuntimeAdapter {
@@ -2091,6 +2104,22 @@ export class AgentMonitorRuntime {
 
   listSessions(): AgentSessionRecord[] {
     return this.store.listSessions();
+  }
+
+  /**
+   * Record the endpoint verified for an active lead in the observed workspace.
+   * A verification result must not reopen a closed or moved session or refresh its liveness.
+   */
+  setSessionTransportBinding(
+    sessionId: string,
+    workspacePath: string,
+    binding: AgentSessionRecord['transportBinding'] | null,
+  ): boolean {
+    return this.store.setSessionTransportBinding(
+      sessionId,
+      workspacePath,
+      binding,
+    );
   }
 
   listEvents(query: EventQuery = {}) {
@@ -3467,7 +3496,12 @@ export class AgentMonitorRuntime {
     maxEvents?: number,
   ): DeliveryClaim | null {
     this.store.touchSession(sessionId);
-    const decision = this.decideDelivery(sessionId, lifecycle, maxEvents);
+    const decision = this.decideDelivery(
+      sessionId,
+      lifecycle,
+      maxEvents,
+      this.deliveryDecisionNow(),
+    );
     if (!decision) return null;
     this.applyDelivery(decision);
     return decision.claim;
@@ -3492,12 +3526,21 @@ export class AgentMonitorRuntime {
     sessionId: string,
     lifecycle: DeliveryLifecycle,
     maxEvents?: number,
+    options?: {
+      /** Background transport polling is not evidence of session activity. */
+      passive?: boolean;
+    },
   ): DeliveryReservation | null {
-    this.store.touchSession(sessionId);
+    if (!options?.passive) this.store.touchSession(sessionId);
     const now = new Date();
-    const decision = this.decideDelivery(sessionId, lifecycle, maxEvents, now);
+    const decision = this.decideDelivery(
+      sessionId,
+      lifecycle,
+      maxEvents,
+      this.deliveryDecisionNow(),
+    );
     if (!decision) return null;
-    const reservationId = this.reservations.add({
+    const { reservationId, expiresAt } = this.reservations.add({
       sessionId: decision.sessionId,
       candidates: decision.candidates,
       isRecap: decision.isRecap,
@@ -3508,8 +3551,25 @@ export class AgentMonitorRuntime {
     // reserved rows are now hidden from `pendingForClaim`, so the file stops
     // advertising them as claimable while the push is in flight (issue #300).
     // This writes only the derived hook-state cache — it does NOT claim the rows.
-    this.refreshHookState(decision.sessionId);
-    return { reservationId, claim: decision.claim };
+    try {
+      this.refreshHookState(decision.sessionId);
+    } catch (error) {
+      // The caller has not received the reservation ID and cannot release it.
+      this.reservations.remove(reservationId);
+      throw error;
+    }
+    return {
+      reservationId,
+      claim: decision.claim,
+      expiresAt,
+      canWake:
+        decision.candidates.length > 0 &&
+        decision.candidates.every(
+          (event) =>
+            event.monitorId !== POST_MONITOR_ID &&
+            event.wakeOnDelivery === true,
+        ),
+    };
   }
 
   /**
@@ -3964,7 +4024,7 @@ export class AgentMonitorRuntime {
    * {@link claimDelivery}), so previewing does not consume a delivery.
    */
   previewSettledHighDelivery(sessionId: string): DeliveryEventSummary[] {
-    const now = new Date();
+    const now = this.deliveryDecisionNow();
     // Exclude rows leased by an outstanding reservation (issue #300) so the
     // hook transport sizes and claims exactly what a real claim would decide —
     // never an event the channel is mid-surfacing.
@@ -4011,7 +4071,7 @@ export class AgentMonitorRuntime {
    * suppresses, or refreshes hook state.
    */
   previewCoalescedReminder(sessionId: string): string | undefined {
-    const now = new Date();
+    const now = this.deliveryDecisionNow();
     const highUnread = this.pendingForClaim(sessionId, 'high');
     const settledHigh = highUnread.filter((event) =>
       isSettledHigh(event, now.getTime()),
@@ -4041,7 +4101,7 @@ export class AgentMonitorRuntime {
     sessionId: string,
     lifecycle: DeliveryLifecycle,
   ): HookDeliveryDiagnosis {
-    const now = new Date();
+    const now = this.deliveryDecisionNow();
     const unreadLow = this.store.unreadEventsForSession(sessionId, 'low');
     const unreadNormal = this.store.unreadEventsForSession(sessionId, 'normal');
     const unreadCounts = {
@@ -6752,7 +6812,7 @@ export class AgentMonitorRuntime {
     // `reserveDelivery`/`releaseDelivery` re-run this so the file tracks the
     // lease as it is taken and dropped.
     const highUnread = this.pendingForClaim(sessionId, 'high');
-    const nowMs = Date.now();
+    const nowMs = this.deliveryDecisionNow().getTime();
     const pendingHigh = highUnread.some((event) => isSettledHigh(event, nowMs));
     const pendingNormal = this.pendingForClaim(sessionId, 'normal').length > 0;
     const pendingLow = this.pendingForClaim(sessionId, 'low').length > 0;
@@ -7185,6 +7245,9 @@ export class AgentMonitorRuntime {
         // re-scanning monitor definitions (G10 PR-B, 002 §1.1.7). Defaults to
         // `incremental` when the monitor omits the field.
         baselineStrategy: input.monitor.frontmatter.baselineStrategy,
+        // Only affirmative permission in the captured revision can authorize wake;
+        // older retained observations may lack the field.
+        wakeOnDelivery: permitsWake(input.monitor.frontmatter.wakeOnDelivery),
         // The definition-content fingerprint (issue #451) — computed from
         // `input.monitor`, the SAME per-observation snapshot `urgency`/`title`/
         // `body` above were captured from, never a live re-scan.
