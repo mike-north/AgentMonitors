@@ -846,7 +846,7 @@ function handleRequest(
           monitorId: params.monitorId,
           objectKey: params.objectKey,
           eventIds: params.eventIds,
-          ...(params.workspacePath
+          ...(params.workspacePath !== undefined
             ? { workspacePath: params.workspacePath }
             : {}),
         }),
