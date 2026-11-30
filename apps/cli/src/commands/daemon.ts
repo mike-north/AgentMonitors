@@ -17,6 +17,7 @@ import {
   sendVerifiedSignal,
 } from '@agentmonitors/core';
 import { createRuntime } from '../runtime.js';
+import { CodexDelivery, codexControlSocketPath } from '../codex-delivery.js';
 import { reportError } from '../output.js';
 import {
   callDaemon,
@@ -39,6 +40,8 @@ import { workspacePaths } from '../workspace-paths.js';
 import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
 
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
+/** Push readiness and host lifecycle polling are independent of source observation cadence. */
+const CODEX_POLL_MS = 3000;
 
 /**
  * `daemon status` reads either the live daemon's own `status` response
@@ -407,21 +410,26 @@ async function runOwnedLoop(
   );
   let stopping = false;
   let wakeLoop: (() => void) | undefined;
-  const server = createDaemonServer({
-    runtime,
-    socketPath,
-    reapAfterMs,
-    onStop: () => {
-      stopping = true;
-      shutdown.abort();
-      wakeLoop?.();
-    },
+  const codex = new CodexDelivery(runtime, {
+    workspacePath,
+    daemonSocketPath: socketPath,
+    controlSocketPath: codexControlSocketPath(),
   });
   const stop = () => {
     stopping = true;
     shutdown.abort();
+    void codex.close().catch(() => {
+      console.error('AgentMon could not stop Codex delivery cleanly.');
+    });
     wakeLoop?.();
   };
+  const server = createDaemonServer({
+    runtime,
+    socketPath,
+    reapAfterMs,
+    codexDeliveryStatus: (session) => codex.status(session),
+    onStop: stop,
+  });
   const isStoppingRequested = () => stopping;
 
   let idleSince: number | null = null;
@@ -431,6 +439,15 @@ async function runOwnedLoop(
   process.on('SIGTERM', stop);
   await server.listen();
   console.log(`AgentMon daemon listening on ${socketPath}`);
+  const pollCodex = () => {
+    if (!stopping)
+      void codex.poll().catch(() => {
+        console.error('AgentMon could not poll Codex delivery.');
+      });
+  };
+  const codexTimer = setInterval(pollCodex, CODEX_POLL_MS);
+  codexTimer.unref();
+  pollCodex();
 
   // Start continuous watchers for any watch-capable sources (G5). Watched
   // monitors are driven by their watcher; the tick loop below skips them. New
@@ -606,10 +623,18 @@ async function runOwnedLoop(
       });
     }
   } finally {
+    clearInterval(codexTimer);
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
-    if (watchHandle) await watchHandle.stop();
-    await server.close();
+    try {
+      await codex.close();
+    } finally {
+      try {
+        if (watchHandle) await watchHandle.stop();
+      } finally {
+        await server.close();
+      }
+    }
   }
 }
 

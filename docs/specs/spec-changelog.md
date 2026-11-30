@@ -9,6 +9,14 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-28 — Verified Codex active-turn delivery (001 §3.8, 002 §11.5, 005 §15, 006 §11.8) — Refs #686
+
+The daemon verifies loaded Codex lead sessions and pushes settled high claims with the
+current turn ID. The shared reservation owns the deadline and wake decision over every
+leased row. Codex releases post-bearing batches before consuming any offer so hooks can
+present them. Doctor reports live binding status per Codex lead. Idle delivery falls back
+to hooks on the pinned host pending acceptance of the idle guard.
+
 ## 2026-11-28 — Codex hook delivery (005 §12, 006 §11.8) — Refs #685
 
 Codex hooks register lead sessions without a transport binding and surface advisory context only at measured context events. Daemon-side binding verification remains target.

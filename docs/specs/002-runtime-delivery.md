@@ -3256,8 +3256,9 @@ Verified: `libs/core/src/adapter/claude.ts` and `libs/core/src/adapter/codex.ts`
 ### 11.5 Codex adapter (_target_)
 
 The lifecycle mapping and hook-state projection are implemented in
-`libs/core/src/adapter/codex.ts`; the transport and reservation-wide wake
-decision remain target. Session records can persist a verified control socket
+`libs/core/src/adapter/codex.ts`. Active steering, reservation-wide wake decisions,
+and control binding verification are current. Safe idle injection and waking remain
+target pending host acceptance. Session records can persist a verified control socket
 path and thread identity as a complete binding. Omission preserves a binding on
 same-workspace refresh; a workspace change without a fresh binding or an explicit
 null clears it. Materialized monitor events retain their revision's

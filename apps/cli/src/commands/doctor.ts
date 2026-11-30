@@ -26,6 +26,7 @@ import {
   diagnoseHookDeliveryClient,
   doctorReportClient,
   doctorReportInProcess,
+  type CliDoctorReport,
 } from '../runtime-client.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
 import {
@@ -851,8 +852,25 @@ function transportLine(transport: TransportStatus): string {
   return `${transport.name}: ${state}  ${transportSummary(transport)}`;
 }
 
+/** Codex attachment cannot be inferred from the absence of a binding. */
+function codexSessions(report: CliDoctorReport) {
+  return (
+    report.codexDelivery ??
+    report.leadSessions
+      .filter(
+        (session) => session.adapter === 'codex' && session.status === 'active',
+      )
+      .map((session) => ({
+        hostSessionId: session.hostSessionId,
+        attachment: 'unknown',
+        delivery: 'hooks only',
+        reason: 'Live control binding verification is unavailable.',
+      }))
+  );
+}
+
 function renderText(
-  report: MonitorDoctorReport,
+  report: CliDoctorReport,
   checks: DoctorCheck[],
   workspace: string,
   daemonRunning: boolean,
@@ -872,6 +890,12 @@ function renderText(
   );
   lines.push('');
   lines.push(...renderTransportSection(health));
+  for (const session of codexSessions(report)) {
+    lines.push(
+      `Codex ${JSON.stringify(session.hostSessionId)}: ${session.attachment}, ${session.delivery}.`,
+    );
+    if (session.reason) lines.push(`  ${session.reason}`);
+  }
   lines.push('');
   for (const check of checks) {
     lines.push(`${STATUS_GLYPH[check.status]} ${check.name}: ${check.detail}`);
@@ -928,7 +952,7 @@ function renderText(
  * ISO strings or `null`; `ok` is `true` iff no check failed.
  */
 function toJson(
-  report: MonitorDoctorReport,
+  report: CliDoctorReport,
   hasActiveLeadSession: boolean,
   checks: DoctorCheck[],
   workspace: string,
@@ -940,6 +964,7 @@ function toJson(
   const failed = checks.filter((check) => check.status === 'fail').length;
   const skipped = checks.filter((check) => check.status === 'skip').length;
   const idle = checks.filter((check) => check.status === 'idle').length;
+  const codexDelivery = codexSessions(report);
   const payload = {
     ok: failed === 0,
     generatedAt: report.generatedAt.toISOString(),
@@ -951,6 +976,7 @@ function toJson(
     // is not a live recipient — see `buildChecks`'s doc comment for why every
     // gate in this command must agree on the same active set.
     leadSession: hasActiveLeadSession,
+    ...(codexDelivery.length > 0 ? { codexDelivery } : {}),
     // Delivery-transport health (issue #425). `deliveryWillReachThisSession`
     // names the listening METHOD; `deliverable` answers "will anything actually
     // arrive right now" — they differ precisely in the suppression case, which
@@ -1155,7 +1181,7 @@ export const doctorCommand = new Command('doctor')
         // `daemon-reachable` detail (issue #382) — undefined on the happy
         // path where there is nothing to report.
         let daemonErrorMessage: string | undefined;
-        let report: MonitorDoctorReport;
+        let report: CliDoctorReport;
         try {
           report = await doctorReportClient(
             { monitorsDir, workspacePath: workspace },

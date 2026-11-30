@@ -663,6 +663,31 @@ export class RuntimeStore {
     return rowToSession(row);
   }
 
+  /** Bind only the still-active lead in the verified workspace, without touching session liveness. */
+  setSessionTransportBinding(
+    sessionId: string,
+    workspacePath: string,
+    binding: AgentSessionRecord['transportBinding'] | null,
+  ): boolean {
+    return (
+      asInternalDb(this.db)
+        .update(agentSessions)
+        .set({
+          controlSocketPath: binding?.controlSocketPath ?? null,
+          threadId: binding?.threadId ?? null,
+        })
+        .where(
+          and(
+            eq(agentSessions.id, sessionId),
+            eq(agentSessions.workspacePath, workspacePath),
+            eq(agentSessions.role, 'lead'),
+            eq(agentSessions.status, 'active'),
+          ),
+        )
+        .run().changes === 1
+    );
+  }
+
   /** Look up one session by id, or `null` if it does not exist (non-throwing). */
   findSessionById(id: string): AgentSessionRecord | null {
     const row = asInternalDb(this.db)
