@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
-import { onTestFinished, vi } from 'vitest';
+import { afterEach, onTestFinished, vi, type TestContext } from 'vitest';
+import { getCurrentTest } from 'vitest/suite';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { createDb } from '../inbox/db.js';
 import { SourceRegistry } from '../observation/registry.js';
@@ -50,19 +51,33 @@ export interface RetryDatabase {
   openDb(): { client: BetterSQLiteClient; store: RuntimeStore };
 }
 
+const databaseCleanups = new WeakMap<TestContext, (() => void)[]>();
+
+// This hook is registered after the isolation hook, so it runs first and
+// closes SQLite while the case directory still exists.
+afterEach((context) => {
+  const cleanups = databaseCleanups.get(context) ?? [];
+  databaseCleanups.delete(context);
+  for (const cleanup of cleanups) cleanup();
+});
+
 /** Own the test's database and all connections, including those after a reopen. @internal */
 export function createRetryDatabase(
   prefix: string,
   filename = 'runtime.db',
 ): RetryDatabase {
+  const test = getCurrentTest();
+  if (!test) throw new Error('A retry database must be created within a test');
   const root = mkdtempSync(path.join(tmpdir(), prefix));
   const monitorsDir = path.join(root, 'monitors');
   const dbPath = path.join(root, filename);
   const clients: BetterSQLiteClient[] = [];
-  onTestFinished(() => {
+  const cleanups = databaseCleanups.get(test.context) ?? [];
+  cleanups.push(() => {
     for (const client of clients) if (client.open) client.close();
     rmSync(root, { recursive: true, force: true });
   });
+  databaseCleanups.set(test.context, cleanups);
   return {
     root,
     monitorsDir,
