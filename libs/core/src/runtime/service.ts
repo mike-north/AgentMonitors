@@ -705,11 +705,17 @@ function matchCronField(field: string, value: number): boolean {
   return Number.isFinite(parsed) && parsed === value;
 }
 
-/** A direct post is eligible as soon as it is pending. */
+/** Latest possible observation time for an event persisted at second precision. */
+function latestEventObservationMs(createdAt: Date): number {
+  return createdAt.getTime() + 999;
+}
+
+/** A direct post is eligible as soon as it is pending; monitor events wait from the conservative timestamp. */
 function isSettledHigh(event: MonitorEventRecord, nowMs: number): boolean {
   return (
     event.monitorId === POST_MONITOR_ID ||
-    nowMs - event.createdAt.getTime() >= DEFAULT_HIGH_URGENCY_SETTLE_MS
+    nowMs - latestEventObservationMs(event.createdAt) >=
+      DEFAULT_HIGH_URGENCY_SETTLE_MS
   );
 }
 
@@ -4140,7 +4146,9 @@ export class AgentMonitorRuntime {
       ).length;
       if (settledHighCount === 0) {
         const settleHold = classifySettleWindowHold(
-          pendingHigh.map((event) => event.createdAt),
+          pendingHigh.map(
+            (event) => new Date(latestEventObservationMs(event.createdAt)),
+          ),
           unreadCounts.high,
           now,
           DEFAULT_HIGH_URGENCY_SETTLE_MS,

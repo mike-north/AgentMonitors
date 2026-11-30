@@ -498,7 +498,7 @@ Handle it.
       // AFTER the 15s settle boundary: the high event settles and the SAME
       // due normal reminder coalesces into it — ONE delivery, not the
       // pre-fix bug's second, separate `high/events:1` call.
-      vi.setSystemTime(new Date(T0.getTime() + 15_000));
+      vi.setSystemTime(new Date(T0.getTime() + 15_999));
       const claim = runtime.claimDelivery(session.id, 'turn-interruptible');
       expect(claim?.mode).toBe('delivery');
       expect(claim?.urgency).toBe('high');

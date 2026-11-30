@@ -74,7 +74,7 @@ it('uses one decision clock for previews, diagnosis, and reservation without shi
         expect.objectContaining({ reason: 'settle-window' }),
       ]),
     );
-    now = new Date('2026-01-01T00:00:15.000Z');
+    now = new Date('2026-01-01T00:00:15.999Z');
     expect(runtime.refreshHookState(session).hasPendingHigh).toBe(true);
     expect(runtime.previewSettledHighDelivery(session)).toHaveLength(1);
     expect(runtime.previewCoalescedReminder(session)).toBe(
@@ -109,7 +109,7 @@ it('uses one decision clock for previews, diagnosis, and reservation without shi
     expect(runtime.refreshHookState(session).hasPendingHigh).toBe(false);
     expect(runtime.previewSettledHighDelivery(session)).toEqual([]);
     expect(runtime.claimDelivery(session, 'turn-interruptible')).toBeNull();
-    now = new Date(future.getTime() + 15_000);
+    now = new Date(future.getTime() + 15_999);
     expect(runtime.refreshHookState(session).hasPendingHigh).toBe(true);
     expect(runtime.previewSettledHighDelivery(session)).toHaveLength(1);
     expect(
