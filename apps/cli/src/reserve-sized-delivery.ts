@@ -149,12 +149,13 @@ export async function reserveSizedDelivery(
         if (moreDeferred) claimFit = fit(events, moreDeferred, claimCap);
       }
     } catch (error) {
-      try {
-        await discard();
-      } catch (releaseError) {
+      const cleanupFailure = await discard().catch((releaseError: unknown) => ({
+        releaseError,
+      }));
+      if (cleanupFailure) {
         // Keep the validation diagnostic and retain the cleanup failure.
         throw new AggregateError(
-          [error, releaseError],
+          [error, cleanupFailure.releaseError],
           error instanceof Error ? error.message : String(error),
           { cause: error },
         );
