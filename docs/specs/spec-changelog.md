@@ -9,6 +9,35 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-28 — Daemon-verified Codex push (002 §11.5, 006 §11, roadmap G19) — Refs #683
+
+Push targets lead sessions whose hook identity and workspace are verified against a loaded thread
+on the shared control socket, with revalidation on reconnect and hook fallback otherwise. Init and
+doctor carry folder-trust guidance; doctor reports session reachability, detectable causes and
+remedies. Desktop hook delivery remains a target requiring verification. The transport remains
+target; current implementation remains Claude-only.
+
+## 2026-11-28 — Codex surface reachability evidence (006 §11.3) — Refs #682
+
+Corrected the Codex richer-transport evidence. A plain TUI without command-line configuration
+overrides uses the shared managed daemon and appears on the default control socket; the earlier
+negative result came from `-c` overrides, which run the TUI embedded. The desktop app's bundled
+app-server uses stdio with no external endpoint (artifact
+[`surfaces`](../../experiments/host-probe/results/codex-cli-0.172.0.json)). The push policy in
+006 §11.8 was unchanged at that point; the launcher-bound policy was superseded by the
+daemon-verified push entry above.
+
+## 2026-11-28 — Codex adapter and app-server transport target (001 §3.8, 002 §11.5, 006 §11) — Refs #683
+
+Specified the Codex matrix and launcher-bound app-server delivery with hook fallback (006 §11),
+and a default-off per-monitor wake permission (001 §3.8, 002 §11.5). The adapter and transport
+remain target; #682 established remote hook-to-thread identity and observed a desktop chat absent
+from the default control socket using its own bundled app-server (artifact
+[`defaultSocket.desktop`](../../experiments/host-probe/results/codex-cli-0.172.0.json)). The one
+adapter branches on richer transport; acceptance awaits #689. Updated roadmap G19; current
+implementation remains Claude-only. The launcher-bound policy was superseded by the daemon-verified
+push entry above.
+
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 
 A truncated post keeps its remaining resurfacing schedule if the hook write or channel push fails.

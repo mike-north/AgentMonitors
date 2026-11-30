@@ -120,6 +120,7 @@ Each monitor frontmatter object **MUST** contain:
 | `shape`             | object   | no       | Deterministic Shape declaration: derived facts + render (see [§5.1](#51-shape-declaration-current))                               |
 | `payload`           | object   | no       | Author-declared payload form + transform (see [§5.2](#52-payload-form-current))                                                   |
 | `baseline-strategy` | string   | no       | How the per-recipient Diff spans a catch-up span — `net` (default) or `incremental` (see [§3.7](#37-baseline-strategy-current))   |
+| `wake-on-delivery`  | boolean  | no       | _Target_ — permit an idle turn to start for delivery; defaults to `false` (see [§3.8](#38-wake-on-delivery-target))               |
 | `tags`              | string[] | no       | Tags for later filtering                                                                                                          |
 
 > Verified: `libs/core/src/schema/monitor-schema.ts` — the `monitorFrontmatterSchema` Zod object requires only `watch`; `urgency`, `name`, `notify`, `tags`, `shape`, and `payload` are optional. An omitted `urgency` flattens to the degenerate band `normal..normal` (i.e. `urgency: 'normal'`, `urgencyMax: 'normal'`) in the frontmatter transform, so the minimal valid monitor is a `watch:` block plus a body (`libs/core/src/schema/monitor-schema.test.ts` — "defaults a missing urgency to normal"). The `shape` and `payload` fields are **current** (G15): `shapeSchema`/`payloadSchema` accept the §5.1/§5.2 authoring surface and reject malformed CEL/jq transforms (`libs/core/src/schema/monitor-schema.test.ts`). `baseline-strategy` is also **current** (G13) — an optional `z.enum(['incremental', 'net'])` defaulting to `net` (see [§3.7](#37-baseline-strategy-current)).
@@ -326,6 +327,20 @@ decision, Refs #110).
 > §S5.1 (original decision: default incremental); 2026-06-19 decision memo in #110 (default
 > flipped to net). See also §1.1.2 for the shared/per-recipient seam that makes the baseline
 > per-recipient in the first place.
+
+### 3.8 `wake-on-delivery` (_target_)
+
+`wake-on-delivery` is an optional, host-neutral boolean authorizing a transport to start an idle
+session's turn to deliver this monitor's events. It defaults to `false`; validation **MUST** reject
+non-boolean values, including null. It does not change effective urgency, settling, or eligibility.
+For each monitor event, the governing permission is the validated monitor revision used when the
+event was materialized; the runtime MUST preserve that value with the event, so later edits do not
+retroactively grant or revoke permission for queued work. Missing or unavailable permission is false.
+For a live reservation the runtime MUST supply a wake decision over its exact, nonempty set of rows,
+including rows represented only by reminder text. It is true only if every row is a monitor event
+with affirmative permission. A direct post or any other row without affirmative permission vetoes
+waking. The decision belongs to that reservation and MUST NOT be inferred from `DeliveryClaim.events`
+or reused after release or expiry. See [002 §11.5](./002-runtime-delivery.md#115-codex-adapter-target).
 
 ## 4. Monitor Identity and Uniqueness
 
