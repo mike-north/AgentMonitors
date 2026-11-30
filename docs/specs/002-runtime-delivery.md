@@ -3031,6 +3031,10 @@ optional fields may be absent, and empty delivery claims remain `null`. A
 legacy `hook.reserve` reply containing only `reservationId` and `claim` MUST
 remain usable for delivery and commit.
 
+Reply decoding MUST preserve the wire order of retained object keys at every
+level. For example, a live `monitor explain` report renders event and retry
+record keys in daemon order in both JSON and TOON.
+
 Verified by the CLI's `tsc` check of `apps/cli/src/daemon-ipc.type-test.ts` and
 the socket tests in `apps/cli/src/daemon-ipc.test.ts` and
 `apps/cli/src/daemon-client-compat.integration.test.ts`.

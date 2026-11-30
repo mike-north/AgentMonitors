@@ -286,16 +286,7 @@ const projection = z.looseObject({
 export const explainReply: z.ZodType<MonitorExplainReport> = z.looseObject({
   monitorId: z.string(),
   generatedAt: timestamp,
-  // The schema's field order is visible in CLI JSON and TOON output.
-  monitor: z
-    .looseObject({
-      id: z.string(),
-      displayName: z.string(),
-      filePath: z.string(),
-      sourceName: z.string(),
-      urgency,
-    })
-    .exactOptional(),
+  monitor: monitorIdentity.extend({ filePath: z.string() }).exactOptional(),
   stages: z.array(
     z
       .looseObject({
@@ -400,6 +391,18 @@ function hasMonitorWork(group: {
   );
 }
 
+/** Filter after decoding so each work group keeps its wire key order. @internal */
+export function removeEmptyMonitorWork(report: CliDoctorReport): void {
+  if (report.orphanedMonitorWork !== undefined) {
+    report.orphanedMonitorWork =
+      report.orphanedMonitorWork.filter(hasMonitorWork);
+  }
+  if (report.ephemeralMonitorWork !== undefined) {
+    report.ephemeralMonitorWork =
+      report.ephemeralMonitorWork.filter(hasMonitorWork);
+  }
+}
+
 const heldNotifyWork = z.looseObject({
   monitorId: z.string(),
   strategy: z.enum(['debounce', 'rollup']),
@@ -463,7 +466,7 @@ export const doctorReply: z.ZodType<CliDoctorReport> = z.looseObject({
           ),
       }),
     )
-    .transform((groups) => groups.map(decodeMonitorLoss).filter(hasMonitorWork))
+    .transform((groups) => groups.map(decodeMonitorLoss))
     .exactOptional(),
   ephemeralMonitorWork: z
     .array(
@@ -473,7 +476,7 @@ export const doctorReply: z.ZodType<CliDoctorReport> = z.looseObject({
         validationError: z.string().exactOptional(),
       }),
     )
-    .transform((groups) => groups.map(decodeMonitorLoss).filter(hasMonitorWork))
+    .transform((groups) => groups.map(decodeMonitorLoss))
     .exactOptional(),
   heldNotifyWork: z.array(heldNotifyWork).exactOptional(),
   heldNotifyDispositions: z

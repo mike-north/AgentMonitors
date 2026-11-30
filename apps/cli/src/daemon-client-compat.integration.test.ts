@@ -4,11 +4,12 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { MonitorExplainReport } from '@agentmonitors/core';
 import { expect, it, vi } from 'vitest';
 import { createDaemonServer, resolveSocketPath } from './daemon-ipc.js';
 import { writeLocalState } from './local-state.js';
 import { createRuntime } from './runtime.js';
-import { decodeToon } from './toon-format.js';
+import { decodeToon, renderToon } from './toon-format.js';
 
 interface Request {
   id: string;
@@ -245,3 +246,151 @@ it.each(['json', 'toon'] as const)(
     }
   },
 );
+
+it('preserves the wire key order throughout a populated explain report in JSON and TOON', async () => {
+  const at = new Date(timestamp);
+  const retries = {
+    pending: 1,
+    terminal: 0,
+    bytes: 512,
+    records: [
+      {
+        id: 'retry-1',
+        status: 'pending' as const,
+        attemptCount: 1,
+        nextAttemptAt: at,
+        lastError: 'Materialization failed.',
+        createdAt: at,
+        updatedAt: at,
+      },
+    ],
+  };
+  const report: MonitorExplainReport = {
+    monitorId: 'heartbeat',
+    generatedAt: at,
+    monitor: {
+      id: 'heartbeat',
+      displayName: 'Heartbeat',
+      filePath: '/workspace/monitors/heartbeat/MONITOR.md',
+      sourceName: 'schedule',
+      urgency: 'normal',
+    },
+    stages: [
+      {
+        id: 'materialization',
+        label: 'Materialization',
+        status: 'pending',
+        reason: 'One observation is retained for retry.',
+        details: retries,
+      },
+    ],
+    verdict: {
+      status: 'pending',
+      stage: 'materialization',
+      reason: 'One observation is retained for retry.',
+    },
+    observations: [
+      {
+        id: 'observation-1',
+        monitorId: 'heartbeat',
+        workspacePath: '/workspace',
+        sourceName: 'schedule',
+        observationData: {
+          period: 'daily',
+          sample: { value: 42, units: 'ms' },
+        },
+        result: 'triggered',
+        createdAt: at,
+      },
+    ],
+    events: [
+      {
+        id: 'event-1',
+        workspacePath: '/workspace',
+        monitorId: 'heartbeat',
+        sourceName: 'schedule',
+        urgency: 'normal',
+        title: 'Heartbeat',
+        body: 'Record the heartbeat.',
+        summary: 'Scheduled check',
+        payload: { period: 'daily' },
+        snapshotMetadata: { source: 'schedule' },
+        snapshotText: null,
+        diffText: null,
+        objectKey: null,
+        baselineStrategy: 'incremental',
+        wakeOnDelivery: false,
+        queryScope: {},
+        tags: ['heartbeat'],
+        createdAt: at,
+        definitionFingerprint: 'fingerprint-1',
+      },
+    ],
+    projections: [
+      {
+        eventId: 'event-1',
+        sessionId: 'session-1',
+        sessionRole: 'lead',
+        sessionStatus: 'active',
+        workspacePath: '/workspace',
+        deliveryState: 'claimed',
+        createdAt: at,
+        firstNotifiedAt: at,
+      },
+    ],
+    leadSessions: [
+      {
+        id: 'session-1',
+        adapter: 'codex',
+        hostSessionId: 'host-1',
+        agentIdentity: 'codex',
+        role: 'lead',
+        workspacePath: '/workspace',
+        hookStatePath: '/workspace/hook-state.json',
+        transportBinding: {
+          controlSocketPath: '/workspace/control.sock',
+          threadId: 'thread-1',
+        },
+        status: 'active',
+        baselineAt: at,
+        lastActiveAt: at,
+        lastRecapAt: at,
+        createdAt: at,
+        updatedAt: at,
+      },
+    ],
+    materializationRetries: retries,
+  };
+  const wireReport: unknown = JSON.parse(JSON.stringify(report));
+
+  await withDaemonPeer(
+    { 'monitor.explain': wireReport },
+    async (root, socketPath, requests) => {
+      const expected = {
+        json: JSON.stringify(wireReport, null, 2),
+        toon: renderToon(wireReport),
+      };
+      for (const format of ['json', 'toon'] as const) {
+        const { stdout } = await execute(
+          process.execPath,
+          [
+            cliPath,
+            'monitor',
+            'explain',
+            'heartbeat',
+            '--socket',
+            socketPath,
+            '--format',
+            format,
+          ],
+          { cwd: root, timeout: 5_000 },
+        );
+        expect.soft(stdout, format).toBe(`${expected[format]}\n`);
+      }
+      expect(requests.map(({ method }) => method)).toEqual([
+        'monitor.explain',
+        'monitor.explain',
+      ]);
+    },
+  );
+});

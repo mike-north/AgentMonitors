@@ -20,6 +20,7 @@ import {
   historyReply,
   hookDiagnosisReply,
   messagePostReply,
+  removeEmptyMonitorWork,
   retryRepairReply,
   sessionReply,
   statusReply,
@@ -216,6 +217,41 @@ interface DispatchContext {
     | undefined;
 }
 
+/** Reorder only the fields that survived validation, keeping their decoded values. */
+function restoreWireKeyOrder(wire: unknown, decoded: unknown): void {
+  if (
+    wire === decoded ||
+    wire === null ||
+    decoded === null ||
+    typeof wire !== 'object' ||
+    typeof decoded !== 'object'
+  ) {
+    return;
+  }
+
+  if (Array.isArray(wire) || Array.isArray(decoded)) {
+    if (Array.isArray(wire) && Array.isArray(decoded)) {
+      for (const [index, item] of decoded.entries()) {
+        restoreWireKeyOrder(wire[index], item);
+      }
+    }
+    return;
+  }
+
+  // Surviving wire keys come first. Defaults with no wire key follow them.
+  const keys = new Set([...Object.keys(wire), ...Object.keys(decoded)]);
+  for (const key of keys) {
+    const field = Object.getOwnPropertyDescriptor(decoded, key);
+    if (!field) continue;
+    restoreWireKeyOrder(
+      Object.getOwnPropertyDescriptor(wire, key)?.value,
+      field.value,
+    );
+    Reflect.deleteProperty(decoded, key);
+    Object.defineProperty(decoded, key, field);
+  }
+}
+
 function method<P extends z.ZodType, R>(
   params: P,
   reply: z.ZodType<R>,
@@ -223,10 +259,17 @@ function method<P extends z.ZodType, R>(
     params: z.output<P>,
     context: DispatchContext,
   ) => NoInfer<R> | Promise<NoInfer<R>>,
+  afterDecode?: (decoded: NoInfer<R>) => void,
 ) {
   return {
     params,
-    reply,
+    decode(wire: unknown): R {
+      const decoded = reply.parse(wire);
+      // Keep array indices aligned with the wire through order restoration.
+      restoreWireKeyOrder(wire, decoded);
+      afterDecode?.(decoded);
+      return decoded;
+    },
     dispatch: (input: unknown, context: DispatchContext) =>
       handler(params.parse(input), context),
   };
@@ -529,6 +572,7 @@ export const daemonMethods = {
           .map(codexDeliveryStatus),
       };
     },
+    removeEmptyMonitorWork,
   ),
 };
 
@@ -539,8 +583,8 @@ export type DaemonParams<M extends DaemonMethod> = z.input<
   (typeof daemonMethods)[M]['params']
 >;
 /** @internal */
-export type DaemonResult<M extends DaemonMethod> = z.output<
-  (typeof daemonMethods)[M]['reply']
+export type DaemonResult<M extends DaemonMethod> = ReturnType<
+  (typeof daemonMethods)[M]['decode']
 >;
 
 /** @internal */
@@ -550,7 +594,7 @@ export function isDaemonMethod(value: unknown): value is DaemonMethod {
 
 // A mapped view keeps the selected decoder's output tied to the method key.
 const methodsByResult: {
-  [M in DaemonMethod]: { reply: z.ZodType<DaemonResult<M>> };
+  [M in DaemonMethod]: { decode: (wire: unknown) => DaemonResult<M> };
 } = daemonMethods;
 
 /** @internal */
@@ -558,5 +602,5 @@ export function decodeDaemonReply<M extends DaemonMethod>(
   method: M,
   result: unknown,
 ): DaemonResult<M> {
-  return methodsByResult[method].reply.parse(result);
+  return methodsByResult[method].decode(result);
 }
