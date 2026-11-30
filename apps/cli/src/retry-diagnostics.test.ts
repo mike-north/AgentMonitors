@@ -675,8 +675,11 @@ it.each(['json', 'text'] as const)(
       expect(doctor.stdout).toContain('bytes=321');
       expect(doctor.stdout).not.toContain('explicitly re-arm');
     }
+    // Spec 005: doctor refreshes its report after delivery diagnoses, so a
+    // reachable daemon receives a second `doctor.report`.
     expect(requests.map((r) => r.method)).toEqual([
       'monitor.explain',
+      'doctor.report',
       'doctor.report',
     ]);
   },
@@ -723,7 +726,9 @@ it.each(['all-omitted', 'orphans-omitted'] as const)(
           });
       }
     }
-    expect(requests).toHaveLength(6);
+    // Two direct client calls, then per format one explain and two doctor
+    // reports (spec 005: doctor refreshes its report after delivery diagnoses).
+    expect(requests).toHaveLength(8);
   },
 );
 

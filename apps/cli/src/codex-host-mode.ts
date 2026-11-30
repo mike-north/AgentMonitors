@@ -408,8 +408,7 @@ export function hostModeForRoute(
   if (observation.kind === 'daemon') return { mode: 'shared-daemon' };
   if (
     (observation.kind === 'tui' || observation.kind === 'desktop') &&
-    reason ===
-      'The hook session ID was not listed on the shared control socket.'
+    reason?.startsWith('thread not loaded:')
   ) {
     const cause =
       observation.kind === 'desktop'

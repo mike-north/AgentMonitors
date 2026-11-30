@@ -107,6 +107,8 @@ export class FakeCodex {
   readonly deliveryFrameLengths: number[] = [];
   readonly threads = new Map<string, Thread>();
   failure: Failure | undefined;
+  /** Reject binding reads while keeping the control connection alive. */
+  rejectThreadRead = false;
   beforeDelivery: (() => void | Promise<void>) | undefined;
   private readonly sockets = new Set<Duplex>();
   private validationError?: Error;
@@ -311,7 +313,7 @@ export class FakeCodex {
       const thread = threadId.success
         ? this.threads.get(threadId.data)
         : undefined;
-      if (!thread) reject();
+      if (!thread || this.rejectThreadRead) reject();
       else if (thread.oversizedHistory && params['includeTurns'] === true)
         send({
           thread: {

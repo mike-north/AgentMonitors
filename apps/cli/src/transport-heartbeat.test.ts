@@ -4,12 +4,14 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
+import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -17,6 +19,7 @@ import {
   HOOK_HEARTBEAT_TTL_MS,
   TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
   heartbeatMatchesBinding,
+  initializeTransportRegistry,
   isHeartbeatStale,
   isTransportHeartbeat,
   readTransportHeartbeats,
@@ -60,6 +63,141 @@ const WORKSPACE = '/repos/agentmonitors';
 const SOCKET = '/tmp/agentmonitors-test.sock';
 
 describe('writeTransportHeartbeat', () => {
+  it.skipIf(process.platform === 'win32')(
+    'does not tighten a symlink target at daemon initialization',
+    () => {
+      const target = path.join(dataHome, 'target');
+      mkdirSync(target, { mode: 0o755 });
+      chmodSync(target, 0o755);
+      mkdirSync(path.dirname(transportRegistryDir()), {
+        recursive: true,
+        mode: 0o700,
+      });
+      symlinkSync(target, transportRegistryDir());
+      expect(initializeTransportRegistry()).toBe(false);
+      expect(statSync(target).mode & 0o777).toBe(0o755);
+    },
+  );
+  it.skipIf(process.platform === 'win32')(
+    'initializes a legacy registry so the idle reader sees a readable empty directory',
+    () => {
+      mkdirSync(transportRegistryDir(), { recursive: true, mode: 0o755 });
+      chmodSync(transportRegistryDir(), 0o755);
+      expect(readTransportHeartbeatsResult().readFailed).toBe(true);
+      expect(initializeTransportRegistry()).toBe(true);
+      expect(statSync(transportRegistryDir()).mode & 0o777).toBe(0o700);
+      expect(readTransportHeartbeatsResult()).toEqual({
+        records: [],
+        readFailed: false,
+      });
+    },
+  );
+  it('tightens an existing registry and reads the real writer record from it', () => {
+    mkdirSync(transportRegistryDir(), { recursive: true, mode: 0o755 });
+    chmodSync(transportRegistryDir(), 0o755);
+    const base = {
+      transport: 'hook' as const,
+      workspacePath: WORKSPACE,
+      socketPath: SOCKET,
+      hostSessionId: 'real-writer',
+    };
+    expect(readTransportHeartbeatsResult().readFailed).toBe(
+      process.platform !== 'win32',
+    );
+    expect(writeTransportHeartbeat(base)).toBeDefined();
+    expect(readTransportHeartbeats()).toEqual([
+      expect.objectContaining({
+        transport: 'hook',
+        hostSessionId: 'real-writer',
+      }),
+    ]);
+    if (process.platform !== 'win32') {
+      expect(statSync(transportRegistryDir()).mode & 0o777).toBe(0o700);
+    }
+  });
+  it.skipIf(process.platform === 'win32').each(['fifo', 'symlink'])(
+    'does not block on a final-path %s or another FIFO during cleanup',
+    (kind) => {
+      const base = {
+        transport: 'codex' as const,
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+        hostSessionId: 'thread',
+      };
+      writeTransportHeartbeat(base);
+      const name = readdirSync(transportRegistryDir()).find((entry) =>
+        entry.startsWith('codex-'),
+      );
+      if (!name) throw new Error('missing record');
+      const target = path.join(transportRegistryDir(), name);
+      const fifo = path.join(dataHome, 'fifo');
+      const other = path.join(transportRegistryDir(), 'other.json');
+      execFileSync('mkfifo', [fifo, other]);
+      rmSync(target);
+      if (kind === 'fifo') renameSync(fifo, target);
+      else symlinkSync(fifo, target);
+      const children = [kind === 'fifo' ? target : fifo, other].map((file) =>
+        spawn(
+          process.execPath,
+          [
+            '-e',
+            'setTimeout(() => setInterval(() => { try { const fs = require("node:fs"); const fd = fs.openSync(process.argv[1], fs.constants.O_WRONLY | fs.constants.O_NONBLOCK); fs.closeSync(fd); } catch {} }, 50), 700)',
+            file,
+          ],
+          { stdio: 'ignore' },
+        ),
+      );
+      try {
+        const start = performance.now();
+        writeTransportHeartbeat(base);
+        expect(performance.now() - start).toBeLessThan(500);
+        expect(readTransportHeartbeats()).toEqual([
+          expect.objectContaining({ transport: 'codex' }),
+        ]);
+      } finally {
+        for (const child of children) child.kill();
+      }
+    },
+    5000,
+  );
+  it.skipIf(process.platform === 'win32')(
+    'preserves Codex push delivery across refreshes and rejects a planted temporary symlink',
+    () => {
+      const base = {
+        transport: 'codex' as const,
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+        hostSessionId: 'thread',
+        sessionId: 'lead',
+      };
+      writeTransportHeartbeat({
+        ...base,
+        now: new Date('2026-07-19T11:00:00Z'),
+        lastDeliveryAt: new Date('2026-07-19T10:00:00Z'),
+      });
+      const name = readdirSync(transportRegistryDir()).find((entry) =>
+        entry.startsWith('codex-'),
+      );
+      expect(name).toBeDefined();
+      if (name === undefined) throw new Error('missing Codex heartbeat');
+      const target = path.join(transportRegistryDir(), name);
+      const victim = path.join(dataHome, 'victim');
+      writeFileSync(victim, 'untouched');
+      symlinkSync(victim, `${target}.${String(process.pid)}.tmp`);
+      writeTransportHeartbeat({
+        ...base,
+        now: new Date('2026-07-19T11:01:00Z'),
+      });
+      expect(readFileSync(victim, 'utf8')).toBe('untouched');
+      expect(readTransportHeartbeats()).toEqual([
+        expect.objectContaining({
+          transport: 'codex',
+          updatedAt: '2026-07-19T11:01:00.000Z',
+          lastDeliveryAt: '2026-07-19T10:00:00.000Z',
+        }),
+      ]);
+    },
+  );
   it('keeps Codex and Claude hook records independent for equal host ids', () => {
     writeTransportHeartbeat({
       transport: 'hook',
@@ -320,7 +458,12 @@ describe('readTransportHeartbeats', () => {
   });
 
   it('skips a record written by an incompatible future schema', () => {
-    mkdirSync(transportRegistryDir(), { recursive: true });
+    writeTransportHeartbeat({
+      transport: 'hook',
+      workspacePath: WORKSPACE,
+      socketPath: SOCKET,
+      hostSessionId: 'valid',
+    });
     writeFileSync(
       path.join(transportRegistryDir(), 'channel-future.json'),
       JSON.stringify({
@@ -339,7 +482,12 @@ describe('readTransportHeartbeats', () => {
         ttlMs: 1,
       }),
     );
-    expect(readTransportHeartbeats()).toEqual([]);
+    expect(readTransportHeartbeats()).toEqual([
+      expect.objectContaining({
+        hostSessionId: 'valid',
+        schemaVersion: TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
+      }),
+    ]);
   });
 });
 
@@ -809,6 +957,17 @@ describe.skipIf(process.platform === 'win32')(
 );
 
 describe('readTransportHeartbeatsResult (PR #461 finding 1)', () => {
+  it.skipIf(process.platform === 'win32')(
+    'refuses to read an insecure registry directory',
+    () => {
+      mkdirSync(transportRegistryDir(), { recursive: true, mode: 0o700 });
+      chmodSync(transportRegistryDir(), 0o777);
+      expect(readTransportHeartbeatsResult()).toEqual({
+        records: [],
+        readFailed: true,
+      });
+    },
+  );
   it('reports readFailed: false and an empty list when the registry directory has never been created', () => {
     expect(readTransportHeartbeatsResult()).toEqual({
       records: [],
@@ -817,7 +976,7 @@ describe('readTransportHeartbeatsResult (PR #461 finding 1)', () => {
   });
 
   it('reports readFailed: false when the registry exists but is empty', () => {
-    mkdirSync(transportRegistryDir(), { recursive: true });
+    mkdirSync(transportRegistryDir(), { recursive: true, mode: 0o700 });
     expect(readTransportHeartbeatsResult()).toEqual({
       records: [],
       readFailed: false,
