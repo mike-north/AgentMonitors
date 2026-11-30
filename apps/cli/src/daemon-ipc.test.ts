@@ -69,10 +69,16 @@ describe('events.list', () => {
       sessionId: session.id,
       body: 'Timestamp round trip',
     });
-    runtime.closeSession(session.id);
-
     try {
       await server.listen();
+      const recap = await callDaemon(
+        'hook.claim',
+        { sessionId: session.id, lifecycle: 'post-compact' },
+        { socketPath },
+      );
+      expect(recap?.mode).toBe('recap');
+      runtime.closeSession(session.id);
+
       const sessions = await callDaemon('session.list', {}, { socketPath });
       const events = await callDaemon(
         'events.list',
@@ -83,6 +89,7 @@ describe('events.list', () => {
       expect(sessions[0]?.id).toBe(session.id);
       expect(sessions[0]?.baselineAt).toBeInstanceOf(Date);
       expect(sessions[0]?.lastActiveAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.lastRecapAt).toBeInstanceOf(Date);
       expect(sessions[0]?.dormantAt).toBeInstanceOf(Date);
       expect(sessions[0]?.createdAt).toBeInstanceOf(Date);
       expect(sessions[0]?.updatedAt).toBeInstanceOf(Date);
