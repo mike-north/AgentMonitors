@@ -43,6 +43,8 @@ export default defineConfig({
       // Spawns a real `channel serve` subprocess and waits for it to exit on
       // its own, so it belongs with the other process-spawning suites.
       '**/channel-shutdown.integration.test.ts',
+      // Installed hooks and daemon IPC require the serial subprocess budget.
+      '**/delivery-parity.integration.test.ts',
       '**/transport-health.integration.test.ts',
       '**/held-notify.integration.test.ts',
       // Real preset captures start multiple Node helpers before a short command

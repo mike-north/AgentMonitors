@@ -66,6 +66,7 @@ ${body}
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  vi.useRealTimers();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -73,6 +74,78 @@ afterEach(() => {
 });
 
 describe('AgentMonitorRuntime', () => {
+  it('freezes wake permission on each materialized monitor event', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const root = mkdtempSync(path.join(tmpdir(), 'wake-revision-'));
+    tempDirs.push(root);
+    const monitors = createMonitorFile(
+      root,
+      'wake-source',
+      'normal',
+      'Handle it.',
+      "  interval: '1s'\n",
+    );
+    const file = path.join(monitors, 'test-monitor', 'MONITOR.md');
+    writeFileSync(
+      file,
+      readFileSync(file, 'utf8').replace(
+        'urgency: normal',
+        'urgency: normal\nbaseline-strategy: incremental\nwake-on-delivery: true',
+      ),
+    );
+    let observation = 0;
+    const source: ObservationSource = {
+      name: 'wake-source',
+      scopeSchema: { type: 'object', properties: {} },
+      async observe() {
+        observation += 1;
+        return {
+          observations: [
+            {
+              title: `change ${observation}`,
+              objectKey: `object-${observation}`,
+            },
+          ],
+          nextState: {},
+        };
+      },
+    };
+    const runtime = createRuntime(path.join(root, 'db'), source);
+    const session = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'wake',
+        workspacePath: root,
+      }),
+    );
+    const first = await runtime.tick(monitors, root);
+    writeFileSync(
+      file,
+      readFileSync(file, 'utf8').replace(
+        'wake-on-delivery: true',
+        'wake-on-delivery: false',
+      ),
+    );
+    vi.setSystemTime(new Date('2026-01-01T00:00:02Z'));
+    const second = await runtime.tick(monitors, root);
+    expect(first.emittedEventIds).toHaveLength(1);
+    expect(second.emittedEventIds).toHaveLength(1);
+    const events = runtime.listEvents({
+      sessionId: session.id,
+      unreadOnly: true,
+    });
+    expect(
+      events.find((event) => event.id === first.emittedEventIds[0]),
+    ).toMatchObject({ wakeOnDelivery: true, urgency: 'normal' });
+    expect(
+      events.find((event) => event.id === second.emittedEventIds[0]),
+    ).toMatchObject({ wakeOnDelivery: false, urgency: 'normal' });
+    const claim = runtime.claimDelivery(session.id, 'post-compact');
+    expect(claim?.events.map((event) => event.eventId).sort()).toEqual(
+      [...first.emittedEventIds, ...second.emittedEventIds].sort(),
+    );
+    vi.useRealTimers();
+  });
   it('matches schedule cron expressions in the configured timezone', () => {
     const when = new Date('2026-03-20T16:00:00.000Z');
 
@@ -228,6 +301,7 @@ Handle it.
       snapshotText: null,
       diffText: null,
       objectKey: 'ci/default',
+      wakeOnDelivery: true,
       queryScope: { pipeline: 'default' },
       tags: ['ci'],
       createdAt: new Date(Date.now() - 20_000),
@@ -237,6 +311,7 @@ Handle it.
     expect(claim?.mode).toBe('delivery');
     expect(claim?.urgency).toBe('high');
     expect(claim?.events).toHaveLength(1);
+    expect(claim?.events[0]?.wakeOnDelivery).toBe(true);
 
     const hookState = JSON.parse(readFileSync(session.hookStatePath, 'utf-8'));
     expect(hookState.hasPendingHigh).toBe(false);

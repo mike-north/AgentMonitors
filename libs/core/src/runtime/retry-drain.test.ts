@@ -317,6 +317,49 @@ describe('poll intake waits for retained work', () => {
     },
   );
 
+  it.each([
+    {
+      label: 'absent',
+      expression:
+        "json_remove(envelope, '$.monitor.frontmatter.wakeOnDelivery')",
+    },
+    {
+      label: 'non-boolean',
+      expression:
+        "json_set(envelope, '$.monitor.frontmatter.wakeOnDelivery', 'true')",
+    },
+  ])(
+    'materializes a retained observation with $label wake permission as false',
+    async ({ expression }) => {
+      const f = setup([{ id: 'm', spans: [['A']] }]);
+      const monitorPath = path.join(f.monitorsDir, 'm', 'MONITOR.md');
+      writeFileSync(
+        monitorPath,
+        readFileSync(monitorPath, 'utf8').replace(
+          'urgency: normal',
+          'urgency: normal\nwake-on-delivery: true',
+        ),
+      );
+      const { client, runtime } = f.open();
+      failSummary(client, 'A');
+      await runtime.tick(f.monitorsDir, f.root);
+      expect(retrySummaries(client)).toEqual(['A']);
+      // Older envelopes lack the key; invalid retained data cannot grant permission.
+      client.exec(
+        `UPDATE materialization_retry_outbox SET envelope = ${expression}`,
+      );
+      repair(client, 'A');
+      clock.advance(2_000);
+      const tick = await runtime.tick(f.monitorsDir, f.root);
+      expect(tick.emittedEventIds).toHaveLength(1);
+      expect(
+        runtime
+          .listEvents()
+          .find((event) => event.id === tick.emittedEventIds[0]),
+      ).toMatchObject({ summary: 'A', wakeOnDelivery: false });
+    },
+  );
+
   it('drains a due retry before observing newer input', async () => {
     const f = setup([{ id: 'm', spans: [['A'], ['B']] }]);
     const { client, runtime } = f.open();

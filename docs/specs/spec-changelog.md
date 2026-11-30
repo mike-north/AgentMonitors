@@ -32,11 +32,131 @@ Malformed notify state rolls back retirement for its owner while other owners an
 Delivery bypasses unreadable event tags, and doctor identifies affected workspace-visible events
 alongside the monitor rollups.
 
+## 2026-11-29 — Delivery eligibility clock (002 §9, 006 §11.5) — Refs #689
+
+Delivery eligibility may use a supplied decision clock for claims, previews and diagnosis, while
+reservation expiry remains on wall time. The default preserves the current-time behavior.
+
+## 2026-11-29 — Codex CLI delivery evidence (006 §11) — Refs #689
+
+The Codex CLI TUI uses workspace hooks and, when connected to the shared daemon, active-turn push.
+Desktop hook delivery remains unverified. The live record verifies remote TUI push and explicit
+acknowledgement. Its hook-driven run verifies that Codex runs the installed SessionStart,
+UserPromptSubmit and SessionEnd hooks in a trusted workspace and that an idle thread receives
+normal-urgency work at UserPromptSubmit; the CLI hook probe supplies the remaining hook evidence. Remote TUI setup records the
+Daybreak compatibility and hook trust requirements.
+
 ## 2026-11-28 — Persisted notify-state and event-tag validation (002 §3 and §5, 005 §15)
 
 Malformed notify state previously decoded as empty or entered the runtime unchecked. It now produces
 a monitor and workspace diagnostic while keeping the row and sibling holds intact. Event tag
 filters match whole elements of valid string arrays.
+
+## 2026-11-28 — Codex workspace setup and host mode (005 §2, 006 §11.8) — Refs #688
+
+Codex bootstrap merges workspace hooks and prints the folder-trust step. Doctor checks workspace
+hook installation and trust separately from delivery, and reports bounded host-mode observations
+alongside the live route. The Desktop stdio app-server requires its Desktop parent for identification;
+unavailable process or route evidence remains unknown.
+The installer validates the hook file, recognizes equivalent handlers, refuses the Codex home and linked worktrees, and tells users to approve hooks. Doctor checks a linked worktree's main-checkout hook source and its trust records.
+Linked-worktree recovery also requires a local `.codex` layer and local monitoring opt-in. Hook merges preserve numeric values; doctor scopes failures to observed setup and reports nested linked layers as unsupported.
+Relative Git worktree metadata resolves backlinks from the metadata directory. Hook installation atomically replaces the workspace file, and Codex setup evidence excludes the host-neutral opt-in. Doctor honors the legacy `codex_hooks` feature spelling when the canonical key is absent.
+Doctor requires workspace opt-in after Codex hooks are identified, resolves trusted workspace feature overrides, and shares init's in-checkout `.codex` containment rule. Unresolved feature layers are reported as unconfirmed.
+Known installation and approval failures remain failures when feature enablement is unconfirmed. A disabled-feature observation is scoped to inspected configuration and notes that a launch profile may override it.
+
+## 2026-11-28 — Codex stale-hook remediation (005 §15, 006 §12) — Refs #687
+
+Stale hook records matched to Codex leads now recommend the Codex hook rather than Claude setup.
+Codex push records use the shared registry writer; doctor combines live push verification with
+per-lead hook evidence and requires a route for every active lead. Hook debug distinguishes an
+unsent commit from a sent commit whose response was lost.
+Doctor limits Codex push to verified active turns, checks each lead's independent route, and revokes
+route evidence when diagnosis loses the daemon. Registry leases use the read time; registry reads
+require a private directory and never block on links or special files. A valid app-server rejection
+triggers thread revalidation rather than treating the endpoint as unreachable.
+Doctor reports an uninspectable registry as unverified, refreshes Codex state after diagnoses, and
+distinguishes a rejected binding from a failed connection. Push commit precedes heartbeat I/O.
+Doctor uses one final active-lead set, requires a recent turn verification for push, and offers
+registry recovery specific to the path type. Daemon startup tightens an owned legacy registry.
+Doctor always attempts the final live report after diagnosis, fails closed if that report is lost,
+and reports missing diagnosis as unverified rather than a proven absence of transports.
+Doctor excludes hook heartbeats from route coverage while workspace monitoring is disabled, while
+retaining independently verified push and channel coverage.
+Doctor also requires the standard hook's current workspace socket to resolve to the daemon it
+queried; missing or mismatched socket configuration invalidates earlier hook evidence.
+Socket comparison uses the heartbeat binding's lexical identity, and a missing standard-hook socket
+is reported alongside the unverified possibility of a hook-side override.
+
+## 2026-11-29 — Codex idle delivery through hooks (001 §3.8, 002 §11.5, 005 §15, 006 §11.8) — Refs #693
+
+Codex 0.172.0 can accept idle-intended injection and wake into a user turn. The live race
+confirms that the app-server exposes neither an idle guard nor a status notification fence.
+Idle delivery goes through hooks, and `wake-on-delivery` has no effect on this host version.
+Doctor reports both facts for active Codex leads.
+
+## 2026-11-28 — Verified Codex active-turn delivery (001 §3.8, 002 §11.5, 005 §15, 006 §11.8) — Refs #686
+
+The daemon verifies loaded Codex lead sessions and pushes settled high claims with the
+current turn ID. The shared reservation owns the deadline and wake decision over every
+leased row. Codex releases post-bearing batches before consuming any offer so hooks can
+present them. Doctor reports live binding status per Codex lead. Idle delivery falls back
+to hooks on the pinned host pending acceptance of the idle guard.
+
+## 2026-11-28 — Codex hook delivery (005 §12, 006 §11.8) — Refs #685
+
+Codex hooks register lead sessions without a transport binding and surface advisory context only at measured context events. Daemon-side binding verification remains target.
+
+Codex foreground hooks share a 2-second deadline across daemon operations and output, with a bounded best-effort release window. A stalled output may already have exposed a prefix; lost reservation or commit responses follow the lease and uncertainty rules in 006 §4.5.1.
+
+Codex projections use a separate default directory from Claude projections, so equal host IDs cannot overwrite each other's hook state. Claude's existing path is unchanged.
+
+Codex lifecycle operations serialize the end-marker check or update and session mutation under a per-session lock, so stale starts skip opening and later resumes remain eligible. Failed locking falls back to best-effort handling. The hook deadline bounds external waits, while local synchronous work is not interruptible by that deadline.
+
+Codex hook diagnostics tolerate closed stderr pipes. Lifecycle locks are never automatically removed after abandonment; an orphaned lock causes best-effort ordering rather than concurrent lock ownership.
+
+Codex foreground hook processes also exit when stderr remains full and undrained; diagnostics are best effort, while advisory output is awaited before exit. Malformed-input diagnostics identify the selected host.
+
+Foreground exit joins known reservation releases until the cleanup cutoff. Codex hook heartbeats use an adapter-scoped key and doctor matches hook coverage to the runtime session, preserving existing Claude keys and records.
+
+An unsent Codex commit retains the release obligation; a commit handed to the socket remains uncertain if its reply is lost. Doctor gives host-specific hook remediation and requires channel coverage only for Claude leads.
+
+## 2026-11-28 — Host adapter and event wake permission (001 §3.8, 002 §11, 006 §11) — Refs #684
+
+Frontmatter validation and revision-bound event permission are current. The shared path helper,
+lifecycle map, and durable session binding are implemented; reservation decisions and transport
+behavior remain target.
+The session binding is all-or-none: same-workspace refresh preserves it, while explicit invalidation
+or a workspace change without fresh verification clears it. The lifecycle map describes bookkeeping,
+not advisory injection.
+
+## 2026-11-28 — Daemon-verified Codex push (002 §11.5, 006 §11, roadmap G19) — Refs #683
+
+Push targets lead sessions whose hook identity and workspace are verified against a loaded thread
+on the shared control socket, with revalidation on reconnect and hook fallback otherwise. Init and
+doctor carry folder-trust guidance; doctor reports session reachability, detectable causes and
+remedies. Desktop hook delivery remains a target requiring verification. The transport remains
+target; current implementation remains Claude-only.
+
+## 2026-11-28 — Codex surface reachability evidence (006 §11.3) — Refs #682
+
+Corrected the Codex richer-transport evidence. A plain TUI without command-line configuration
+overrides uses the shared managed daemon and appears on the default control socket; the earlier
+negative result came from `-c` overrides, which run the TUI embedded. The desktop app's bundled
+app-server uses stdio with no external endpoint (artifact
+[`surfaces`](../../experiments/host-probe/results/codex-cli-0.172.0.json)). The push policy in
+006 §11.8 was unchanged at that point; the launcher-bound policy was superseded by the
+daemon-verified push entry above.
+
+## 2026-11-28 — Codex adapter and app-server transport target (001 §3.8, 002 §11.5, 006 §11) — Refs #683
+
+Specified the Codex matrix and launcher-bound app-server delivery with hook fallback (006 §11),
+and a default-off per-monitor wake permission (001 §3.8, 002 §11.5). The adapter and transport
+remain target; #682 established remote hook-to-thread identity and observed a desktop chat absent
+from the default control socket using its own bundled app-server (artifact
+[`defaultSocket.desktop`](../../experiments/host-probe/results/codex-cli-0.172.0.json)). The one
+adapter branches on richer transport; acceptance awaits #689. Updated roadmap G19; current
+implementation remains Claude-only. The launcher-bound policy was superseded by the daemon-verified
+push entry above.
 
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 

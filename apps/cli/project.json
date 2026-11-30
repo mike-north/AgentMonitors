@@ -4,6 +4,7 @@
   "namedInputs": {
     "repoFixtureInputs": [
       "{workspaceRoot}/agent-plugins/agentmonitors/**/*",
+      "{workspaceRoot}/experiments/host-probe/results/codex-cli-0.172.0.json",
       "{workspaceRoot}/scripts/owned-test-group.mjs",
       "{workspaceRoot}/scripts/owned-worker-terminated.mjs"
     ],

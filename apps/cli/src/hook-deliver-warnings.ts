@@ -68,9 +68,11 @@ export function describeUnknownHostSessionWarning(
  * carry a `session_id`, so this fires only on the manual/malformed path, never
  * in normal operation.
  */
-export function describeMalformedPayloadWarning(): string {
+export function describeMalformedPayloadWarning(
+  host: 'claude' | 'codex' = 'claude',
+): string {
   return (
-    'hook deliver: no session_id in the stdin payload — expected a Claude Code ' +
+    `hook deliver: no session_id in the stdin payload — expected a ${host === 'codex' ? 'Codex' : 'Claude Code'} ` +
     'hook JSON payload on stdin; nothing delivered.'
   );
 }
