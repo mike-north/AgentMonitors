@@ -24,8 +24,8 @@ import type {
   ObservationResult,
   ObservationSource,
 } from '../observation/types.js';
-import type { MonitorDefinition } from '../schema/types.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 import { notifyPolicyKey } from './notify-policy.js';
 
@@ -197,12 +197,37 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
       release({ done: false, value: batch });
       return settled;
     },
-    /** A batch is parked on the closed admission gate, not merely slow to be pulled. */
+    /** A batch is parked on the closed admission gate. */
     gated() {
-      const runtime = current.runtime as unknown as {
-        watchPolicyWaiters: Map<string, unknown>;
+      return sourceAdmissionFor(current.runtime)
+        .snapshot()
+        .some(
+          ({ scope, waiting }) =>
+            scope.workspacePath === root &&
+            scope.monitorId === 'held' &&
+            waiting,
+        );
+    },
+    /** Suspend after the owner finds an open gate, before it rechecks permission. */
+    pauseWatchAtGate() {
+      const admission = sourceAdmissionFor(current.runtime);
+      const wait = admission.waitForWatch.bind(admission);
+      const ready = Promise.withResolvers<undefined>();
+      const resume = Promise.withResolvers<undefined>();
+      const spy = vi
+        .spyOn(admission, 'waitForWatch')
+        .mockImplementationOnce(async (...args) => {
+          await wait(...args);
+          ready.resolve(undefined);
+          await resume.promise;
+        });
+      return {
+        ready: ready.promise,
+        resume() {
+          spy.mockRestore();
+          resume.resolve(undefined);
+        },
       };
-      return runtime.watchPolicyWaiters.has(JSON.stringify([root, 'held']));
     },
     /** A baseline-only batch: no observations, a new restart baseline. */
     sendBaseline() {
@@ -213,24 +238,6 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
       return this.send({
         observations: [{ title: 'C', snapshotText: 'C', objectKey: 'obj' }],
       });
-    },
-    async prepare(monitor: MonitorDefinition) {
-      const acc = {
-        evaluated: [],
-        emittedEventIds: [],
-        erroredObservations: [],
-        skippedMonitors: [],
-      };
-      // Test-only access calls the actual owned transaction and gate transition. No gate/waiter is mocked.
-      const runtime = current.runtime as unknown as {
-        prepareNotifyPolicy(
-          m: MonitorDefinition,
-          w: string,
-          a: typeof acc,
-        ): Promise<boolean>;
-      };
-      const accepted = await runtime.prepareNotifyPolicy(monitor, root, acc);
-      return { accepted, acc };
     },
     fault() {
       current.client.exec(
@@ -284,9 +291,8 @@ it('policy identity includes escalation in throttle and preserves scalar/equival
 });
 
 for (const operation of ['baseline', 'observation'] as const) {
-  for (const timing of ['blocked', operation === 'baseline' ? 0 : 1] as const) {
-    const interleave = timing !== 'blocked';
-    it(`${operation} batch stays fenced by a failed edit, close-microtask=${timing}`, async () => {
+  for (const timing of ['before batch', 'after gate check'] as const) {
+    it(`${operation} batch stays fenced by a failed edit closing ${timing}`, async () => {
       const f = fixture();
       await f.tick();
       await f.watch();
@@ -294,26 +300,23 @@ for (const operation of ['baseline', 'observation'] as const) {
       // A stale batch must not enter ordinary overdue flushing while its edit is blocked.
       if (operation === 'observation')
         vi.setSystemTime(new Date(START.getTime() + 11_000));
-      const edited = f.edit('');
+      f.edit('');
       f.fault();
-      let pending: Promise<void> | undefined;
-      const enqueue = () => {
-        pending = operation === 'baseline' ? f.sendBaseline() : f.sendC();
-      };
-      if (interleave) {
-        enqueue();
-        // The batch has entered the actual watcher chain. Reconciliation then closes its gate.
-        await new Promise<void>((resolve) => {
-          const close = (remaining: number) =>
-            queueMicrotask(() => {
-              if (remaining > 0) close(remaining - 1);
-              else void f.prepare(edited).then(() => resolve());
-            });
-          close(timing === 'blocked' ? 0 : timing);
-        });
+      const send = () =>
+        operation === 'baseline' ? f.sendBaseline() : f.sendC();
+      let pending: Promise<void>;
+      if (timing === 'after gate check') {
+        const pause = f.pauseWatchAtGate();
+        pending = send();
+        try {
+          await pause.ready;
+          expect((await f.tick()).erroredObservations).toHaveLength(1);
+        } finally {
+          pause.resume();
+        }
       } else {
-        expect((await f.prepare(edited)).accepted).toBe(false);
-        enqueue();
+        expect((await f.tick()).erroredObservations).toHaveLength(1);
+        pending = send();
       }
       await turns();
       expect(f.gated()).toBe(true);
@@ -321,7 +324,7 @@ for (const operation of ['baseline', 'observation'] as const) {
       expect(f.rows()).toEqual([]);
       expect(f.hook().unread.total).toBe(0);
       f.recover();
-      expect((await f.prepare(edited)).accepted).toBe(true);
+      expect((await f.tick()).erroredObservations).toEqual([]);
       await pending;
       await turns();
       expect(f.rows()).toEqual(
@@ -344,13 +347,15 @@ it('cancellation drops a baseline-only batch caught by the failed-drain gate wit
   const handle = await f.watch();
   const original = f.state();
   f.fault();
-  const edited = f.edit('');
+  f.edit('');
+  const pause = f.pauseWatchAtGate();
   const pending = f.sendBaseline();
-  await new Promise<void>((resolve) =>
-    queueMicrotask(() => {
-      void f.prepare(edited).then(() => resolve());
-    }),
-  );
+  try {
+    await pause.ready;
+    expect((await f.tick()).erroredObservations).toHaveLength(1);
+  } finally {
+    pause.resume();
+  }
   await turns();
   expect(f.gated()).toBe(true);
   await handle.stop();
@@ -423,7 +428,8 @@ it('an admitted watcher span finishes its synchronous writes before Interpret ca
           f.current.client.exec(
             "CREATE TRIGGER reject_c BEFORE INSERT ON monitor_events WHEN NEW.summary = 'C' BEGIN SELECT RAISE(FAIL, 'reentrant edit fault'); END",
           );
-          blocked = f.prepare(f.edit(''));
+          f.edit('');
+          blocked = f.tick();
         }
         return { decision: 'deliver', digest: 'accepted' };
       },
@@ -456,15 +462,15 @@ it('a queued batch adopts the latest successful pacing edit while keeping its ex
   await f.tick();
   const watcher = await f.watch();
   const rollup = "notify:\n  strategy: rollup\n  window: '0 0 1 1 *'\n";
-  const edited = f.edit(rollup, 'normal', 'Edited instructions');
+  f.edit(rollup, 'normal', 'Edited instructions');
+  const pause = f.pauseWatchAtGate();
   const admitted = f.sendC();
-  await new Promise<void>((resolve) =>
-    queueMicrotask(() =>
-      queueMicrotask(() => {
-        void f.prepare(edited).then(() => resolve());
-      }),
-    ),
-  );
+  try {
+    await pause.ready;
+    expect((await f.tick()).erroredObservations).toEqual([]);
+  } finally {
+    pause.resume();
+  }
   await admitted;
   await turns();
   expect(f.rows()).toEqual(['A']);
