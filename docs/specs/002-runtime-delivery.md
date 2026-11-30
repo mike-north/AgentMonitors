@@ -1205,6 +1205,13 @@ rollup window flush (§4.4), the due check or `observe()`, the runtime drains th
    and the drain stops: a younger row never completes ahead of an older one.
 4. A `pending` row that is not yet due, or a `terminal` row, stops the drain without an attempt.
 
+Malformed notify state **MUST NOT** prevent an otherwise eligible drain. For example, a due
+retry still materializes from its stored envelope after reopening a database with an invalid
+suppression timestamp on that monitor. Tick and watch startup then leave the malformed row
+intact and refuse newer notify processing or source input for that route. Startup publishes
+the committed retry in hook state even if the watcher cannot start.
+Verified by `libs/core/src/runtime/retry-drain.test.ts`.
+
 Before steps 2–4 apply to a row, a row whose observation is a verify artifact with cleanup
 authority in effect (§2.8) is dropped rather than drained: it is removed from the outbox, whatever
 its status, and the drain continues with the next row. A dropped row is never materialized, never
@@ -1531,11 +1538,29 @@ This split is important: source plugins own change-detection state, while the ru
 `(monitorId, workspacePath)`, never `monitorId` alone. The global database can
 hold the same monitor id in unrelated workspaces, so every runtime read/write of
 monitor state names its workspace scope (the tick loop, `ingest()`,
-`scheduleForMonitor()`, the watch path, and `explain`/`doctor` all thread it
+the watch path, and `explain`/`doctor` all thread it
 through). See the [`monitor_state` schema](#monitor_state) for the key, the
 NULL-safe uniqueness, and the one-time re-baseline migration.
 
 **Restart-safety / upgrade backfill (issue #109):** When a persisted `notifyState.pendingDebounce` or `notifyState.pendingRollup` batch is hydrated on daemon restart, envelopes written before the range-urgency upgrade may lack an `effectiveUrgency` field. The runtime **MUST** backfill it on hydration using `effectiveObservationUrgency(monitor, observation)` so that the materialized `monitor_events.urgency` row is never written with an undefined value. `effectiveObservationUrgency` degrades cleanly when the hydrated monitor snapshot itself lacks `urgencyMax` (old monitor): the `URGENCY_BY_RANK[NaN] ?? lo` fallback returns the monitor's base urgency. The `pendingRollup` batch survives daemon restarts and flushes on the next window opening (BP1; [§4.4](#44-scheduled-rollup-pace-mode-current)).
+
+**Malformed notify state (_current_).** A state read **MUST** validate the persisted runtime-owned
+fields, including the structure of held batches and each held observation's title and timestamp.
+Invalid JSON, JSON `null`, and an invalid state
+shape **MUST** produce a diagnostic naming the monitor and workspace and leave the row intact.
+`doctor` **MUST** continue to report readable holds in the same workspace, including after reopening
+the database. `monitor explain` reports malformed state as a notify-stage failure. For example, if
+`broken` has a truncated JSON cell and `held` has a valid debounce batch, `doctor` reports the
+diagnostic for `broken` alongside the accepted observations for `held`. Explain retains the
+monitor's persisted observations, events, and projections. When the definition is missing or
+rejected, this fallback retains only projections of events from the requested workspace or
+workspace-agnostic events, for recipients in the requested workspace or global sessions. The
+displayed event history limit applies only to events. Tick and watch startup isolate a malformed
+read to its route even if the workspace scan saw readable state. The runtime continues
+to treat plugin-owned `sourceState` as opaque JSON.
+
+Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and
+`libs/core/src/runtime/persisted-json-isolation.test.ts`.
 
 Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/inbox/schema.ts` — `monitorState` table (lines 98–105).
 
@@ -2144,6 +2169,21 @@ JSON.
 
 Each emitted observation becomes one row in the `monitor_events` table. The runtime **MUST** persist at least: `id`, `workspacePath`, `monitorId`, `sourceName`, `urgency`, `title`, `body`, `summary`, `payload`, `snapshotMetadata`, `snapshotText`, `diffText`, `objectKey`, `queryScope`, `tags`, `createdAt`.
 
+**Event tags (_current_).** The reader **MUST** accept JSON arrays of strings, including the
+legacy `[]` default. An event tag filter **MUST** match whole array elements. For example, a malformed
+cell containing the JSON string `"alpha"` cannot match a filter for `alp`. Scope and session-baseline
+predicates run before reading tags. History **MUST** return all matching rows and identify any
+included event with damaged tags via `tagsError`. The `tags` array is empty on a diagnostic record
+for compatibility with consumers of the event type. A direct lookup of that single event reports
+its ID in an error.
+Delivery selection **MUST** leave events with unreadable tags pending and continue to select readable
+siblings, including when the delivery has space for only one event. If a cell is damaged after a
+reservation, commit still accounts for the event identities already selected, including the net
+endpoint and its suppressed siblings. `doctor` reports damaged tags on events visible to
+workspace-level history and retains its monitor rollups. These reads leave the stored event and its
+tags intact.
+Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and `persisted-json-isolation.test.ts`.
+
 The event row, every matching lead-session projection, any first-recipient cursor seed, and the
 event's snapshot form one synchronous durable materialization unit. They **MUST** commit in one
 immediate SQLite transaction or all roll back. Optional Interpret work begins only after that
@@ -2439,6 +2479,11 @@ dormancy trigger by inactivity**:
   explicit close. This releases the session's session-scoped resources — notably its **ephemeral
   monitors**, which are reaped ([007 §4.4](./007-agent-facing-interaction.md)) — so a vanished
   session cannot keep firing watches indefinitely.
+- If retirement encounters malformed notify state, the tick **MUST** report the affected monitor and
+  workspace, roll back that owner's retirement, and skip its ephemeral evaluations for that tick.
+  Other owners can retire and other monitors can proceed. For example, a stale owner with an invalid
+  suppression timestamp cannot prevent a second stale owner from retiring or a persistent monitor
+  from releasing its due debounce batch. Verified by `persisted-json-columns.test.ts`.
 - This is a **per-session** transition and **MUST NOT** be conflated with the daemon-wide idle
   self-termination of [§10.2](#102-daemon-run--continuous-loop--unix-socket-server), which stops the
   whole daemon only after **all** of a workspace's sessions are inactive for `--reap-after-ms`. One
@@ -2533,6 +2578,11 @@ accounted for, including routes observed for a global owner. Already materialize
 Repeated retirement preserves the first receipt. Receipts survive database reopen and are listed
 independently of active declarations; they do not depend on observation-history retention.
 
+Before replacing a hold with a receipt, retirement **MUST** validate its captured monitor, route,
+pacing semantics, and effective urgency when present. An unreadable timestamp or incomplete capture rolls back retirement and
+keeps the original row for diagnosis. Legacy envelopes that lack optional range-urgency fields
+remain valid. Verified by `libs/core/src/runtime/held-notify-report.test.ts`.
+
 Admission re-reads the ephemeral declaration and its declaring session under the immediate SQLite
 writer transaction, before changing notify state, the source checkpoint or observation clock, or
 materializing events. Both records must still be active and belong together. A result returned by
@@ -2558,6 +2608,10 @@ For each projected event, the runtime tracks session-specific delivery state via
 - **Acknowledged:** `acknowledgedAt IS NOT NULL`. The session explicitly marked the event read.
 
 This distinction matters because a claimed event may still need user or agent attention later.
+
+Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
+It therefore acknowledges projections for malformed tags as well as readable siblings, while
+preserving the existing exclusions for active reservations and suppressed projections.
 
 Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/inbox/schema.ts` — `sessionEventState` columns (lines 86–96).
 

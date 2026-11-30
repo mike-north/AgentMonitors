@@ -13,6 +13,25 @@ Agent Monitors spec set in `docs/specs/`.
 
 High-urgency delivery measures its window from the recorded observation time (the producing tick for a poll). It uses the end of the stored timestamp's second as its age origin, including for existing rows, so second-precision storage cannot make eligibility early relative to that recorded time. Hook state and diagnosis share the bound.
 
+## 2026-11-29 — Due retry drainage and held-envelope preservation (002 §2.7, §3 and §6.4)
+
+Eligible retries drain from their own persisted envelopes before notify validation. Retirement
+validates held observations and their captured semantics before writing discard receipts.
+
+## 2026-11-29 — Malformed-row diagnostics preserve independent history and projection operations (002 §3, §5 and §7, 005 §11)
+
+Event history returns row-level tag diagnostics after applying scope and baseline filters. Bulk
+acknowledgement uses persisted projections, and reservation commits retain their selected endpoints.
+Explain keeps history beside an unreadable notify state. When the definition is missing or
+rejected, the fallback includes projections of workspace-local and workspace-agnostic events.
+Tick and watcher startup isolate late notify read failures to their affected monitors.
+
+## 2026-11-29 — Malformed rows are isolated during retirement and delivery (002 §5 and §6.2, 005 §15)
+
+Malformed notify state rolls back retirement for its owner while other owners and monitors proceed.
+Delivery bypasses unreadable event tags, and doctor identifies affected workspace-visible events
+alongside the monitor rollups.
+
 ## 2026-11-29 — Stable Codex hook command identity (005 §2 and §15, 006 §11.8) — Refs #700
 
 Codex bootstrap records the installing Node and CLI entry as absolute shell arguments, migrates
@@ -43,6 +62,12 @@ acknowledgement. Its hook-driven run verifies that Codex runs the installed Sess
 UserPromptSubmit and SessionEnd hooks in a trusted workspace and that an idle thread receives
 normal-urgency work at UserPromptSubmit; the CLI hook probe supplies the remaining hook evidence. Remote TUI setup records the
 Daybreak compatibility and hook trust requirements.
+
+## 2026-11-28 — Persisted notify-state and event-tag validation (002 §3 and §5, 005 §15)
+
+Malformed notify state previously decoded as empty or entered the runtime unchecked. It now produces
+a monitor and workspace diagnostic while keeping the row and sibling holds intact. Event tag
+filters match whole elements of valid string arrays.
 
 ## 2026-11-28 — Codex workspace setup and host mode (005 §2, 006 §11.8) — Refs #688
 

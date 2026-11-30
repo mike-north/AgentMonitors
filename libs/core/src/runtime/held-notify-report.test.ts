@@ -623,6 +623,88 @@ async function ephemeralHold(global: boolean, databasePath = ':memory:') {
   return { db, store, registry, runtime, session, monitor, workspace, dir };
 }
 
+it.each([
+  [
+    'damaged observation time',
+    "json_set(notify_state, '$.pendingDebounce.observations[0].observedAt', json('{}'))",
+    'observedAt',
+  ],
+  [
+    'incomplete monitor capture',
+    "json_remove(notify_state, '$.pendingDebounce.observations[0].monitor.instructions')",
+    'captured semantics',
+  ],
+])(
+  'preserves a held row with %s when inactivity retirement sees it after reopen',
+  async (_kind, patch, reason) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now);
+    const dir = path.join(process.env.HOME ?? '', 'retirement-reopen');
+    mkdirSync(dir, { recursive: true });
+    const dbPath = path.join(dir, 'state.db');
+    const f = await ephemeralHold(false, dbPath);
+    const sql = 'SELECT * FROM monitor_state WHERE monitor_id = ?';
+    let before: unknown;
+    try {
+      f.db.$client
+        .prepare(
+          `UPDATE monitor_state SET notify_state = ${patch} WHERE monitor_id = ?`,
+        )
+        .run(f.monitor.id);
+      before = f.db.$client.prepare(sql).get(f.monitor.id);
+    } finally {
+      f.db.$client.close();
+    }
+    const db = createDb(dbPath);
+    try {
+      vi.setSystemTime(new Date(now.getTime() + 31 * 60 * 1000));
+      const store = new RuntimeStore(db);
+      const runtime = new AgentMonitorRuntime(store, f.registry);
+      const tick = await runtime.tick(f.dir, f.workspace);
+
+      expect(db.$client.prepare(sql).get(f.monitor.id)).toEqual(before);
+      expect(store.getSessionById(f.session.id).status).toBe('active');
+      expect(store.getEphemeralMonitorById(f.monitor.id).status).toBe('active');
+      expect(tick.erroredObservations).toEqual([
+        {
+          monitorId: f.monitor.id,
+          message: expect.stringContaining(reason),
+        },
+      ]);
+      expect(tick.erroredObservations[0]?.message).toContain(f.workspace);
+      expect(tick.emittedEventIds).toEqual([]);
+    } finally {
+      db.$client.close();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it('retires a legacy hold without optional range urgency metadata', async () => {
+  const f = await ephemeralHold(false);
+  try {
+    f.db.$client
+      .prepare(
+        `UPDATE monitor_state SET notify_state = json_remove(notify_state,
+      '$.pendingDebounce.observations[0].effectiveUrgency',
+      '$.pendingDebounce.observations[0].monitor.frontmatter.urgencyMax')
+      WHERE monitor_id = ?`,
+      )
+      .run(f.monitor.id);
+
+    expect(f.runtime.closeSession(f.session.id).status).toBe('dormant');
+    expect(
+      f.store.getMonitorState(f.monitor.id, f.workspace).notifyState
+        .disposition,
+    ).toMatchObject({
+      disposition: 'discarded-on-retirement',
+      observations: 1,
+    });
+  } finally {
+    f.db.$client.close();
+  }
+});
+
 it('diagnoses global ephemeral holds as eligible and releases them on a real tick without repair', async () => {
   const { db, store, runtime, monitor, workspace, dir } =
     await ephemeralHold(true);

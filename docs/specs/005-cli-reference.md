@@ -1721,6 +1721,10 @@ The text format uses that value in the delivery-state column for a post.
 
 **Note on `--tag`:** this flag is repeatable (using a custom `collectTag` accumulator). Example: `--tag foo --tag bar` filters for events tagged with both `foo` and `bar`.
 
+If a matching event has malformed persisted tags, its text line includes a diagnostic. JSON and
+TOON include `tagsError` and an empty `tags` array on that row. Other matching events remain in the
+list. Malformed cells never match `--tag`.
+
 ### §11.2 `events ack`
 
 ```
@@ -1734,6 +1738,8 @@ agentmonitors events ack --session <id> [options]
 | `--event-ids <ids>` | string            | —                | Comma-separated event ids; omit to ack all unread |
 
 Prints `Acknowledged events.` on success. No `--format` flag; error output goes to stderr.
+
+Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
 
 **Exception — rows leased by an in-flight delivery reservation:** omitting `--event-ids`
 acknowledges every unread row for the session **except** any currently held by outstanding
@@ -2538,6 +2544,16 @@ rollup), matching explain's notify details above. Entries are ordered by monitor
 id, then debounce before rollup. Each batch appears once, even for duplicate
 definitions. The runtime's existing hold-discovery and scoped state queries
 provide these entries; no separate diagnostic inventory is maintained.
+
+**Malformed notify state (current).** `doctor` reports a failed `notify-state` check naming each
+affected monitor and workspace. JSON includes `notifyStateErrors` with `monitorId`, `workspacePath`,
+and `error` for each malformed row. Readable sibling holds remain in `heldNotifyWork`.
+`monitor explain` reports a failure at the notify stage for the affected monitor. Both commands
+leave the persisted rows intact (002 §3).
+
+Malformed tags in workspace-visible events produce a failed `event-tags` check identifying the
+events. JSON includes `eventTagErrors` with `eventId`, `monitorId`, `workspacePath`, and `error`.
+The rest of the report remains available (002 §5).
 
 Held work is accepted but not yet materialized; it is separate from events,
 delivery counts, retries and dropped observations. An ordinary pacing hold does
