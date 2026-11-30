@@ -1,5 +1,5 @@
 /** Codex wire acceptance against the real runtime and its shared hook lease. */
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +18,9 @@ import { z } from 'zod';
 
 import { CodexControl } from './codex-control.js';
 import { CodexDelivery } from './codex-delivery.js';
+import { writeHostObservation } from './codex-host-mode.js';
+import { checkCodexHooks } from './codex-hook-check.js';
+import { installCodexHooks } from './commands/codex-install.js';
 import { doctorCommand } from './commands/doctor.js';
 import { eventsCommand } from './commands/events.js';
 import {
@@ -131,6 +134,41 @@ function barrier() {
 /** Use short, distinct names in the test-owned root, where "c" is XDG config. */
 function fakeSocketPath(root: string): string {
   return join(root, `x${String(nextFakeSocket++)}`);
+}
+
+/** Model an opted-in workspace whose installed hooks and folder are trusted. */
+function installTrustedFixtureHooks(
+  workspace: string,
+  codexHome: string,
+): void {
+  installCodexHooks(workspace, codexHome);
+  // These are the pinned normalized approvals exercised by codex-hook-check.test.ts.
+  const hashes: Record<string, string> = {
+    session_start:
+      '2f9e55fe80a141496e768da29f7a904ae03dcc5fd23ce693d96259b418c40c88',
+    user_prompt_submit:
+      '5a87574879215d2044f9d157ebe87795b3fde3fa0734c18d99b5dcffe1b4b58b',
+    pre_tool_use:
+      '5845c06092bbf8c296ce0ca146692a7c220ae29a55d67c22fbefdbd528c83b98',
+    post_tool_use:
+      '965ce80ad34ffb2fed60c1517f6c11321f1aa12cff48412f3f8ef637244b07bf',
+    pre_compact:
+      '28b4e9d3192ed1a8172a6fae23019e44adc15b066ca9e9050d22d81e98ebdb49',
+    post_compact:
+      'fe8377a21b3e89f69671f8d78a596c5633e8be0daae8ae3d0812c2e5d2087f58',
+    session_end:
+      'd398ba2b2828df749382b2f1b3663e6b3a71290e1273cc02f0bfc6870d205888',
+  };
+  const hookFile = join(workspace, '.codex', 'hooks.json');
+  const config = [
+    `[projects.${JSON.stringify(workspace)}]`,
+    'trust_level = "trusted"',
+    ...Object.entries(hashes).flatMap(([event, hash]) => [
+      `[hooks.state.${JSON.stringify(`${hookFile}:${event}:0:0`)}]`,
+      `trusted_hash = "sha256:${hash}"`,
+    ]),
+  ];
+  writeFileSync(join(codexHome, 'config.toml'), config.join('\n'));
 }
 
 /** Materialize workspace observations or observations scoped to one lead. */
@@ -635,6 +673,20 @@ describe('Codex delivery on the shared control socket', () => {
     const f = await fixture();
     const id = f.open();
     writeLocalState(f.root, { enabled: true, socket: f.socketPath });
+    // An isolated Codex home keeps HOME shared with the hook transport, so doctor
+    // and the transport resolve the same data root (005 environment-mismatch).
+    const codexHome = join(f.root, 'codex-home');
+    mkdirSync(codexHome, { recursive: true });
+    expect(checkCodexHooks(f.root, codexHome, undefined, true)).toMatchObject({
+      name: 'codex-workspace-hooks',
+      status: 'fail',
+    });
+    installTrustedFixtureHooks(f.root, codexHome);
+    expect(checkCodexHooks(f.root, codexHome, undefined, true)).toMatchObject({
+      name: 'codex-workspace-hooks',
+      status: 'pass',
+    });
+    const childEnv = { ...process.env, CODEX_HOME: codexHome };
     const delivery = f.transport({ timeoutMs: 100 });
     const doctor = async (format: 'text' | 'json') => {
       const child = spawn(
@@ -651,7 +703,7 @@ describe('Codex delivery on the shared control socket', () => {
           '--format',
           format,
         ],
-        { cwd: f.root, env: process.env },
+        { cwd: f.root, env: childEnv },
       );
       let stdout = '';
       child.stdout.on('data', (chunk: Buffer) => {
@@ -671,6 +723,12 @@ describe('Codex delivery on the shared control socket', () => {
     expect(JSON.parse(push.stdout)).toMatchObject({
       deliverable: true,
       codexDelivery: [{ route: 'app-server push', degraded: false }],
+      checks: expect.arrayContaining([
+        expect.objectContaining({
+          name: 'codex-workspace-hooks',
+          status: 'pass',
+        }),
+      ]),
     });
     expect(push.code).toBe(0);
     f.fake.threads.delete('shared');
@@ -1046,6 +1104,14 @@ describe('Codex delivery on the shared control socket', () => {
     const a = f.open('a');
     const b = f.open('b');
     const embedded = f.open('embedded', false);
+    writeHostObservation(f.root, 'a', Date.now(), {
+      kind: 'daemon',
+      flags: [],
+    });
+    writeHostObservation(f.root, 'embedded', Date.now(), {
+      kind: 'tui',
+      flags: ['--no-daemon'],
+    });
     f.open('wrong-workspace', false);
     f.fake.threads.set('wrong-workspace', { cwd: '/', turnId: 'other' });
     f.open('wrong-id', false);
@@ -1059,6 +1125,9 @@ describe('Codex delivery on the shared control socket', () => {
     f.emit('high', 'private-embedded', false, 60_000, undefined, embedded);
     const delivery = f.transport();
     await delivery.poll();
+    expect(
+      f.fake.wire.some(({ method }) => method === 'thread/loaded/list'),
+    ).toBe(true);
     expect(
       f.fake.surfaces.map(({ params }) => params['threadId']).sort(),
     ).toEqual(['a', 'b']);
@@ -1085,14 +1154,69 @@ describe('Codex delivery on the shared control socket', () => {
           hostSessionId: 'a',
           attachment: 'shared daemon',
           delivery: 'push available',
+          hostMode: { mode: 'shared-daemon' },
         }),
         expect.objectContaining({
           hostSessionId: 'embedded',
           attachment: 'unknown',
+          hostMode: expect.objectContaining({
+            mode: 'embedded',
+            cause: '--no-daemon',
+          }),
           delivery: 'push unavailable',
         }),
       ]),
     );
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const previousExitCode = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'text',
+        ],
+        { from: 'user' },
+      );
+      expect(String(log.mock.lastCall?.[0])).toContain(
+        'Host mode: embedded (--no-daemon)',
+      );
+      await doctorCommand.parseAsync(
+        [
+          '--workspace',
+          f.root,
+          '--dir',
+          f.root,
+          '--socket',
+          f.socketPath,
+          '--format',
+          'json',
+        ],
+        { from: 'user' },
+      );
+      expect(JSON.parse(String(log.mock.lastCall?.[0])).codexDelivery).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            hostSessionId: 'embedded',
+            route: 'nothing delivering',
+            reason: expect.stringContaining('thread not loaded:'),
+            pushScope: 'active-turn-only',
+            hostMode: expect.objectContaining({
+              mode: 'embedded',
+              cause: '--no-daemon',
+            }),
+          }),
+        ]),
+      );
+    } finally {
+      process.exitCode = previousExitCode;
+      log.mockRestore();
+    }
     expect(
       f.runtime
         .listSessions()

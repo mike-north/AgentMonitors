@@ -1,5 +1,6 @@
 /** Session commands register host identities and maintain their daemon lifecycle. */
 import { Command, Option } from 'commander';
+import { observeCodexHost, writeHostObservation } from '../codex-host-mode.js';
 import { writeCodexDiagnostic } from '../codex-hook-diagnostics.js';
 import { deadlineWait, runCodexHook } from '../codex-hook-deadline.js';
 import { acquireCodexSessionLock } from '../codex-session-lock.js';
@@ -323,6 +324,32 @@ export async function runSessionStartAction(
   }
 
   const paths = workspacePaths(workspacePath);
+  if (host === 'codex' && !background && startedAt !== undefined) {
+    try {
+      const observation = await deadlineWait(observeCodexHost(process.ppid));
+      const release = await acquireLifecycleLock(workspacePath, hostSessionId);
+      if (release) {
+        try {
+          const endedAt = readCodexSessionEndMarker(
+            workspacePath,
+            hostSessionId,
+          );
+          if (endedAt === undefined || endedAt < startedAt) {
+            writeHostObservation(
+              workspacePath,
+              hostSessionId,
+              startedAt,
+              observation,
+            );
+          }
+        } finally {
+          release();
+        }
+      }
+    } catch {
+      // Host diagnosis is advisory and cannot block session registration.
+    }
+  }
   // Resolve the socket up-front through the SAME transform `daemon run` applies
   // when it binds (resolveSocketPath falls back to a short /tmp socket when the
   // derived path exceeds the ~100-char Unix limit). Resolving here keeps the

@@ -144,6 +144,7 @@ agentmonitors init [name] [options]
 | ------------------- | --------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[name]`            | positional (optional) | —                     | Monitor name, becomes the subdirectory name. **Omit to run the project bootstrap** instead of scaffolding one monitor.                                                                                                                             |
 | `--dir <dir>`       | option                | `.claude/monitors`    | Base directory for monitors                                                                                                                                                                                                                        |
+| `--host codex`      | option                | —                     | Bootstrap form only. Merge Codex workspace hooks and print the folder-trust step.                                                                                                                                                                  |
 | `--type <type>`     | option (choices)      | `file-fingerprint`    | Observation source type — `file-fingerprint`, `api-poll`, `command-poll`, `schedule`, `incoming-changes` — or a **preset**: `pr-review`, `my-prs` (see [Presets](#presets-pr-review-and-my-prs))                                                   |
 | `--enable-only`     | boolean               | —                     | Bootstrap only: enable the project and fix `.gitignore`, then stop (no monitor, no prompts)                                                                                                                                                        |
 | `--yes`             | boolean               | —                     | Bootstrap non-interactively: accept defaults and scaffold a starter monitor without prompting                                                                                                                                                      |
@@ -153,6 +154,11 @@ agentmonitors init [name] [options]
 | `--urgency <level>` | option (choices)      | —                     | Scaffold form only. Seeds the frontmatter `urgency:` field: `low`, `normal`, `high`                                                                                                                                                                |
 
 `--enable-only` and `--yes` are only meaningful for the bootstrap form; when a `<name>` is given, `init` takes the scaffold path and those two flags are ignored. `--type` applies to both forms: it selects the scaffolded monitor's source type in the scaffold path, and (when `--yes` scaffolds a starter monitor) overrides the bootstrap form's default source type. `--glob`/`--command`/`--name`/`--urgency` are consumed only by the scaffold form; the bootstrap form accepts but ignores them (non-goal — bootstrap behavior is unchanged, issues #330, #388).
+
+`init --host codex` merges the Codex commands in `.codex/hooks.json` without replacing existing
+groups, and leaves an already-installed configuration unchanged. It refuses invalid JSON or invalid
+event arrays. It prints the required step to accept the folder-trust prompt in the Codex TUI for
+the workspace. `--host` is rejected in the named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
 
 ### Scaffold form (`init <name>`)
 
@@ -186,7 +192,9 @@ Runs against the current working directory. Performs, in order:
 
 **Idempotency:** re-running the bootstrap on an already-enabled project whose `.gitignore` is correct (and, for `--yes`, whose default monitor already exists) changes nothing and prints an "already set up — nothing to change" message. Exits 0.
 
-**Exit codes:** exits 0 on success (including a no-op re-run). Scaffold-form duplicate errors still exit 1.
+For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed, and asks the user to accept folder trust and approve workspace hooks. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
+
+**Exit codes:** exits 0 on success (including a no-op re-run). A linked worktree refusal exits non-zero. Scaffold-form duplicate errors still exit 1.
 
 ### Templates
 
@@ -2246,6 +2254,7 @@ It also states that idle delivery goes through hooks and `wake-on-delivery` has 
 Codex 0.172.0. JSON output includes `codexDelivery` entries with `hostSessionId`, `route`, `degraded`, `pushScope` (`active-turn-only`),
 optional `reason` and `remediation`, `idleDelivery` (`hooks`), and
 `wakeOnDelivery` (`no effect on Codex 0.172.0`). A missing live verification does not prove a hook route.
+Each entry also includes `hostMode` with `mode` (`shared-daemon`, `embedded`, or `unknown`) and optional `cause` and `fix`; it does not itself establish a delivery route.
 See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
 
 `doctor` prefers the **live daemon's own connection** when one is reachable: it calls `doctor.report`
@@ -2294,6 +2303,8 @@ or a failed refresh connection revokes the earlier reachability result.
 | `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12): re-resolve the workspace / respawn the transport; `idle` when it has never reported in with a lead session open, `skip` when it has never reported in and no lead session is open, and `idle` even when it HAS reported in (possibly with problems) if no lead session is currently open — nothing needs delivery right now, so a stale/misbound record from a past session is not a live failure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `delivery-verdict`   | every active lead has a usable route and delivery is not currently blocked                            | Names the blocker and affected host. Suppression remediation names exact claimed event IDs and the resolved socket, never an ack-all command. It is `idle` when no lead is active or for a Claude-only workspace with no transport record, provided the registry is inspectable and there is no pipeline problem; an active Codex lead with no usable route fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+
+After the monitor checks, `codex-workspace-hooks` checks installation and trust for the hook source. A failed `codex-workspace-hooks` check yields a non-zero exit even when a delivery route is usable. Transport and delivery checks follow it.
 
 Each `monitor:<id>` line embeds the per-monitor rollup (below).
 

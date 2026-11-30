@@ -1711,7 +1711,7 @@ flags are reported by the product warning (artifact `surfaces.plainTui.attachRul
 The observed remote TUI loaded project hooks only after folder trust (artifact
 `identity.defaultSocketRun.hooks`). Project hooks require folder trust in the target setup.
 `init --host codex` MUST print the exact setup step: accept the folder-trust prompt in the Codex
-TUI for the workspace so its project hooks can load. `doctor` MUST detect missing trust for
+TUI for the workspace so its project hooks can load, and tell the user to approve the individual hooks. `doctor` MUST detect missing trust for
 installed workspace hooks. For each Codex session, `doctor` reports the current route separately from
 the target attachment mode: push is active-turn-only, verified idle threads need a fresh hook route,
 and without a usable hook the route is nothing delivering. For a shared-daemon session with a failed
@@ -1725,6 +1725,20 @@ session. An unknown attachment or unverified mapping MUST NOT be reported as pus
 Neither init nor doctor may pass or recommend `--dangerously-bypass-hook-trust`; they
 MUST reject or warn on it where they encounter it. They MUST NOT read or copy credentials or
 override `CODEX_HOME`.
+
+The workspace installer validates the complete Codex hook file, then merges the seven lifecycle commands into `.codex/hooks.json` without
+rewriting existing groups or duplicating equivalent handlers. It refuses the effective Codex home. In a linked worktree it refuses without writing and directs the user to install in the main checkout, create `.codex` in the worktree, enable monitoring there, and approve trust and hooks. The separate doctor installation check reads the actual hook source, including the main checkout for a linked worktree, verifies the worktree layer and opt-in, and reports nested linked layers as unsupported. It checks
+only `config.toml` in the resolved Codex home; it checks the `hooks` feature, project trust and
+individual normalized hook approvals. A SessionStart observation records only the host kind and
+recognized flag names in the session projection. Process inspection is bounded, and missing or
+ambiguous ancestry yields unknown. The live route still determines delivery availability; an
+embedded mode is reported only when the shared server has confirmed that the thread is not loaded.
+The installer writes and syncs a same-directory replacement before renaming it over the workspace hook file, preserving an existing file's mode and avoiding mutation of other hard links. The doctor check treats a Codex lead or an AgentMon Codex hook command as setup evidence; the host-neutral project opt-in alone does not make a missing or unrelated Codex hook file a failure. The `hooks` feature spelling takes precedence over its legacy `codex_hooks` alias.
+Once installed Codex hooks establish setup, doctor requires the workspace monitoring opt-in for every checkout. It applies trusted workspace feature settings over the user configuration and reports feature enablement as unconfirmed when a relevant layer cannot be resolved within its read boundary. Init and doctor allow a `.codex` directory symlink only when its target stays inside the checkout and outside the Codex home.
+An unconfirmed feature layer does not mask incomplete installation or missing approvals from the inspected user configuration: doctor reports those failures along with the uncertainty. A disabled-feature diagnosis identifies the inspected configuration and notes that a launch profile may override it.
+The Desktop probe observed a separate stdio app-server process rather than an in-process Desktop
+hook engine; a recognized Desktop parent identifies that case. No argument values or environment
+are recorded.
 
 The control socket uses WebSocket framing over a Unix socket. Initialize the JSON-RPC connection
 and identify the bound loaded thread and its workspace before sending. On reconnect after a server

@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { checkCodexHooks } from '../codex-hook-check.js';
 import { Command, Option } from 'commander';
 import type {
   AgentSessionRecord,
@@ -906,8 +907,17 @@ const CODEX_IDLE_ROUTE = {
 } as const;
 
 /** Report the idle route even when a live binding could not be verified. */
-function codexSessions(health: DeliveryTransportHealth) {
-  return health.codexRoutes.map((route) => ({ ...route, ...CODEX_IDLE_ROUTE }));
+function codexSessions(
+  health: DeliveryTransportHealth,
+  report: CliDoctorReport,
+) {
+  return health.codexRoutes.map((route) => ({
+    ...route,
+    hostMode: report.codexDelivery?.find(
+      (session) => session.hostSessionId === route.hostSessionId,
+    )?.hostMode ?? { mode: 'unknown' as const },
+    ...CODEX_IDLE_ROUTE,
+  }));
 }
 
 function renderText(
@@ -931,10 +941,14 @@ function renderText(
   );
   lines.push('');
   lines.push(...renderTransportSection(health));
-  for (const session of codexSessions(health)) {
+  for (const session of codexSessions(health, report)) {
     lines.push(
       `Codex ${JSON.stringify(session.hostSessionId)}: ${session.route}${session.degraded ? ' (degraded)' : ''}.`,
     );
+    lines.push(
+      `  Host mode: ${session.hostMode.mode}${session.hostMode.cause ? ` (${session.hostMode.cause})` : ''}.`,
+    );
+    if (session.hostMode.fix) lines.push(`  ${session.hostMode.fix}`);
     lines.push(
       `  Idle delivery goes through ${session.idleDelivery}. wake-on-delivery has ${session.wakeOnDelivery}.`,
     );
@@ -1010,7 +1024,7 @@ function toJson(
   const failed = checks.filter((check) => check.status === 'fail').length;
   const skipped = checks.filter((check) => check.status === 'skip').length;
   const idle = checks.filter((check) => check.status === 'idle').length;
-  const codexDelivery = codexSessions(health);
+  const codexDelivery = codexSessions(health, report);
   const payload = {
     ok: failed === 0,
     generatedAt: report.generatedAt.toISOString(),
@@ -1355,6 +1369,18 @@ export const doctorCommand = new Command('doctor')
           socketPath,
           daemonErrorMessage,
         );
+        const codexHome = process.env['CODEX_HOME'];
+        checks.push(
+          checkCodexHooks(
+            workspace,
+            codexHome === undefined || codexHome === ''
+              ? path.join(os.homedir(), '.codex')
+              : codexHome,
+            undefined,
+            activeLeadSessions.some((session) => session.adapter === 'codex'),
+          ),
+        );
+
         const health = computeTransportHealth({
           workspacePath: workspace,
           workspaceEnabled: state.enabled,
