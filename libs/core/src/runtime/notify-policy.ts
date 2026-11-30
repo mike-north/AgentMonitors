@@ -114,8 +114,16 @@ export function storedNotifyPolicyMatches(
   }
 }
 
+/** Fields required even when a legacy envelope lacks complete monitor capture. @internal */
+export const heldObservationSchema = z.object({
+  observation: z.object({ title: z.string() }),
+  observedAt: z
+    .union([z.date(), z.string()])
+    .refine((value) => Number.isFinite(new Date(value).getTime())),
+});
+
 /** Only the persisted semantics needed for a truthful edit drain are required. */
-const capturedEnvelopeSchema = z.object({
+const capturedEnvelopeSchema = heldObservationSchema.extend({
   monitor: z.object({
     id: z.string(),
     filePath: z.string(),
@@ -127,10 +135,6 @@ const capturedEnvelopeSchema = z.object({
       notify: notifySchema.optional(),
     }),
   }),
-  observation: z.object({ title: z.string() }),
-  observedAt: z
-    .union([z.date(), z.string()])
-    .refine((value) => Number.isFinite(new Date(value).getTime())),
   effectiveUrgency: z.enum(['low', 'normal', 'high']).optional(),
 });
 

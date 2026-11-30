@@ -336,6 +336,21 @@ function buildChecks(
     );
   }
 
+  if (report.notifyStateErrors?.length) {
+    checks.push({
+      name: 'notify-state',
+      status: 'fail',
+      detail: report.notifyStateErrors.map(({ error }) => error).join(' '),
+    });
+  }
+  if (report.eventTagErrors?.length) {
+    checks.push({
+      name: 'event-tags',
+      status: 'fail',
+      detail: report.eventTagErrors.map(({ error }) => error).join(' '),
+    });
+  }
+
   // 4. daemon reachable (with socket path). A down daemon is `idle`, not
   // `fail` (issue #373): the doc comment on DAEMON_REMEDIATION's detail text
   // already calls this "expected when no agent session is currently open" —
@@ -1081,6 +1096,10 @@ function toJson(
     })),
     heldNotifyWork: report.heldNotifyWork ?? [],
     heldNotifyDispositions: report.heldNotifyDispositions ?? [],
+    ...(report.notifyStateErrors
+      ? { notifyStateErrors: report.notifyStateErrors }
+      : {}),
+    ...(report.eventTagErrors ? { eventTagErrors: report.eventTagErrors } : {}),
     orphanedMonitorWork: report.orphanedMonitorWork ?? [],
     ephemeralMonitorWork: report.ephemeralMonitorWork ?? [],
     parseErrors: report.parseErrors,

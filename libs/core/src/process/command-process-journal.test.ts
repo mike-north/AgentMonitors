@@ -20,6 +20,17 @@ vi.mock('./command-process-marks.js', () => ({
   readCommandTerminal: vi.fn(),
   readDarwinCommandTerminals: vi.fn(async () => new Map()),
 }));
+// Positive offsets keep synthetic identities disjoint from the current owner.
+const fixturePid = (offset: number): number => process.pid + offset;
+const deadOwnerPid = fixturePid(99);
+const firstPid = fixturePid(4242);
+const secondPid = firstPid + 1;
+const thirdPid = firstPid + 2;
+const fourthPid = firstPid + 3;
+const ninthPid = firstPid + 8;
+const otherGroupPid = fixturePid(5000);
+const otherMemberPid = otherGroupPid + 1;
+
 const directories: string[] = [];
 const journals: CommandProcessJournal[] = [];
 // Resolve the host native binding before selecting a simulated platform.
@@ -44,7 +55,7 @@ async function fixture() {
   const db = path.join(dir, 'inbox.db');
   vi.mocked(readBootIdentity).mockResolvedValue('boot');
   vi.mocked(readCommandTerminal).mockImplementation(async (record) =>
-    record.pid === 99 ? 'running' : 'terminated',
+    record.pid === deadOwnerPid ? 'running' : 'terminated',
   );
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
@@ -57,11 +68,15 @@ async function fixture() {
   const journal = await CommandProcessJournal.open(db, dir);
   journals.push(journal);
   const token = (await journal.environment()).AGENTMONITORS_COMMAND_LIFE;
-  journal.spawned(4242);
+  journal.spawned(firstPid);
   const sql = new Database(`${db}.commands.sqlite`);
-  sql
-    .prepare('UPDATE command_lives SET owner = ?')
-    .run(JSON.stringify({ pid: 99, pgid: 99, startTime: 'dead-owner' }));
+  sql.prepare('UPDATE command_lives SET owner = ?').run(
+    JSON.stringify({
+      pid: deadOwnerPid,
+      pgid: deadOwnerPid,
+      startTime: 'dead-owner',
+    }),
+  );
   sql.close();
   const next = await CommandProcessJournal.open(db, dir);
   journals.push(next);
@@ -84,9 +99,13 @@ for (const obstacle of [
 ] as const) {
   it(`preserves the group bound unless every member is verified (${obstacle})`, async () => {
     const f = await fixture();
-    const command = { pid: 4242, pgid: 4242, startTime: 'command' };
-    const watchdog = { pid: 4243, pgid: 4242, startTime: 'watchdog' };
-    const otherBound = { pid: 5001, pgid: 5000, startTime: 'other-bound' };
+    const command = { pid: firstPid, pgid: firstPid, startTime: 'command' };
+    const watchdog = { pid: secondPid, pgid: firstPid, startTime: 'watchdog' };
+    const otherBound = {
+      pid: otherMemberPid,
+      pgid: otherGroupPid,
+      startTime: 'other-bound',
+    };
     let markReads = 0;
     let tableReads = 0;
     const groupChange =
@@ -111,7 +130,7 @@ for (const obstacle of [
               : command,
           ...(groupChange ? [otherBound] : []),
           ...(obstacle === 'new-member' && markReads > 1
-            ? [{ pid: 4244, pgid: 4242, startTime: 'late' }]
+            ? [{ pid: thirdPid, pgid: firstPid, startTime: 'late' }]
             : []),
         ],
       };
@@ -127,7 +146,7 @@ for (const obstacle of [
       return {
         supported: true,
         watchdogs: new Set(
-          [4243, 5001].filter(
+          [secondPid, otherMemberPid].filter(
             (pid) =>
               !(
                 obstacle === 'watchdog-mark' &&
@@ -212,9 +231,13 @@ for (const obstacle of [
 
 it('keeps a group veto when later discovery first finds its watchdog', async () => {
   const f = await fixture();
-  const command = { pid: 4242, pgid: 4242, startTime: 'command' };
-  const watchdog = { pid: 4243, pgid: 4242, startTime: 'watchdog' };
-  const other = { pid: 5000, pgid: 5000, startTime: 'other-command' };
+  const command = { pid: firstPid, pgid: firstPid, startTime: 'command' };
+  const watchdog = { pid: secondPid, pgid: firstPid, startTime: 'watchdog' };
+  const other = {
+    pid: otherGroupPid,
+    pgid: otherGroupPid,
+    startTime: 'other-command',
+  };
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
     supported: true,
@@ -223,7 +246,7 @@ it('keeps a group veto when later discovery first finds its watchdog', async () 
   }));
   vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
     supported: true,
-    watchdogs: new Set([4243]),
+    watchdogs: new Set([secondPid]),
     marks: new Map(
       pids
         .filter((pid) => pid !== command.pid || kill.mock.calls.length > 0)
@@ -244,8 +267,8 @@ it('keeps a group veto when later discovery first finds its watchdog', async () 
 
 it('keeps a sole marked watchdog when the final table reveals another member', async () => {
   const f = await fixture();
-  const watchdog = { pid: 4243, pgid: 4242, startTime: 'watchdog' };
-  const late = { pid: 4244, pgid: 4242, startTime: 'late-command' };
+  const watchdog = { pid: secondPid, pgid: firstPid, startTime: 'watchdog' };
+  const late = { pid: thirdPid, pgid: firstPid, startTime: 'late-command' };
   let reads = 0;
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
@@ -254,7 +277,7 @@ it('keeps a sole marked watchdog when the final table reveals another member', a
   }));
   vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
     supported: true,
-    watchdogs: new Set([4243]),
+    watchdogs: new Set([secondPid]),
     marks: new Map(
       pids.filter((pid) => pid === watchdog.pid).map((pid) => [pid, f.token]),
     ),
@@ -273,8 +296,8 @@ it('keeps a sole marked watchdog when the final table reveals another member', a
 
 it('keeps a sole marked watchdog when a reaped member PID is reused', async () => {
   const f = await fixture();
-  const command = { pid: 4242, pgid: 4242, startTime: 'command' };
-  const watchdog = { pid: 4243, pgid: 4242, startTime: 'watchdog' };
+  const command = { pid: firstPid, pgid: firstPid, startTime: 'command' };
+  const watchdog = { pid: secondPid, pgid: firstPid, startTime: 'watchdog' };
   let reads = 0;
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
@@ -286,7 +309,7 @@ it('keeps a sole marked watchdog when a reaped member PID is reused', async () =
   }));
   vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
     supported: true,
-    watchdogs: new Set([4243]),
+    watchdogs: new Set([secondPid]),
     marks: new Map(
       pids.filter((pid) => pid === watchdog.pid).map((pid) => [pid, f.token]),
     ),
@@ -312,7 +335,9 @@ it('sweeps 12,001 gone hints within the detached readiness budget', async () => 
       const insert = sql.prepare(
         'INSERT OR IGNORE INTO command_pids VALUES(?,?)',
       );
-      for (let pid = 1; pid <= 12_001; pid++) insert.run(f.token, pid);
+      for (let offset = 1; offset <= 12_001; offset++) {
+        insert.run(f.token, fixturePid(offset));
+      }
     })();
     vi.mocked(readProcessTable).mockResolvedValue({
       supported: true,
@@ -348,7 +373,7 @@ it('sweeps 12,001 gone hints within the detached readiness budget', async () => 
 it('retires empty group hints during repeated admissions while preserving possible survivors', async () => {
   const f = await fixture();
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-  const survivor = { pid: 4243, pgid: 4242, startTime: 'unmarked' };
+  const survivor = { pid: secondPid, pgid: firstPid, startTime: 'unmarked' };
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [survivor],
@@ -359,13 +384,13 @@ it('retires empty group hints during repeated admissions while preserving possib
     // must not accumulate until a daemon restart, while this group stays suspect.
     for (let cycle = 0; cycle < 100; cycle++) {
       await f.admission.environment();
-      const pid = 5000 + cycle;
+      const pid = otherGroupPid + cycle;
       f.admission.spawned(pid);
       f.admission.exited(pid);
     }
     await f.admission.environment();
     expect(sql.prepare('SELECT pid FROM command_pids').all()).toEqual([
-      { pid: 4242 },
+      { pid: firstPid },
     ]);
     vi.mocked(readProcessTable).mockResolvedValue({
       supported: false,
@@ -373,7 +398,7 @@ it('retires empty group hints during repeated admissions while preserving possib
     });
     await f.admission.environment();
     expect(sql.prepare('SELECT pid FROM command_pids').all()).toEqual([
-      { pid: 4242 },
+      { pid: firstPid },
     ]);
     vi.mocked(readProcessTable).mockResolvedValue({
       supported: true,
@@ -395,16 +420,18 @@ it('retains PID-only occupancy during admission and abstains after restart', asy
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   // The direct child has exited and its group is empty, but a different
   // incarnation occupies its PID. Admission cannot erase that suspicion.
-  f.admission.exited(4242);
+  f.admission.exited(firstPid);
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
-    processes: [{ pid: 4242, pgid: 7000, startTime: 'unmarked-reuse' }],
+    processes: [
+      { pid: firstPid, pgid: fixturePid(7000), startTime: 'unmarked-reuse' },
+    ],
   });
   const sql = new Database(`${f.db}.commands.sqlite`);
   try {
     await f.admission.environment();
     expect(sql.prepare('SELECT pid FROM command_pids').all()).toEqual([
-      { pid: 4242 },
+      { pid: firstPid },
     ]);
     f.journal.close();
     journals.splice(journals.indexOf(f.journal), 1);
@@ -414,7 +441,7 @@ it('retains PID-only occupancy during admission and abstains after restart', asy
     expect(result.outcomes).toContainEqual(
       expect.objectContaining({
         life: f.token,
-        pid: 4242,
+        pid: firstPid,
         status: 'abstained',
         reason: expect.stringMatching(/group continuity is unconfirmed/),
       }),
@@ -423,7 +450,7 @@ it('retains PID-only occupancy during admission and abstains after restart', asy
       { life: f.token },
     ]);
     expect(sql.prepare('SELECT pid FROM command_pids').all()).toEqual([
-      { pid: 4242 },
+      { pid: firstPid },
     ]);
     expect(
       JSON.parse(
@@ -443,8 +470,8 @@ it.each(['verified', 'boot', 'mark', 'start-time'] as const)(
   'accounts for a marked late fork when its parent vanishes before signalling (%s)',
   async (gate) => {
     const f = await fixture();
-    const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-    const child = { pid: 4243, pgid: 4242, startTime: 'late-child' };
+    const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+    const child = { pid: secondPid, pgid: firstPid, startTime: 'late-child' };
     let reads = 0;
     let present = true;
     const sql = new Database(`${f.db}.commands.sqlite`);
@@ -550,8 +577,12 @@ it.each(['discovery', 'anchor', 'signal'] as const)(
   'retains vanished-target suspicion alone when its PID is reused after %s',
   async (phase) => {
     const f = await fixture();
-    const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-    const reused = { pid: 4242, pgid: 9000, startTime: 'unrelated' };
+    const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+    const reused = {
+      pid: firstPid,
+      pgid: fixturePid(9000),
+      startTime: 'unrelated',
+    };
     const vanishAt = { discovery: 1, anchor: 2, signal: 3 }[phase];
     let reads = 0;
     // No child, failed signal, unreadable mark or abstention can independently
@@ -614,8 +645,8 @@ it.each(['discovery', 'anchor'] as const)(
   'rediscovers a marked late fork after its parent vanishes during %s',
   async (phase) => {
     const f = await fixture();
-    const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-    const child = { pid: 4243, pgid: 4242, startTime: 'late-child' };
+    const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+    const child = { pid: secondPid, pgid: firstPid, startTime: 'late-child' };
     const vanishAt = phase === 'discovery' ? 1 : 2;
     let reads = 0;
     // Linux enumerates /proc before reading individual stat files. A fork
@@ -677,10 +708,14 @@ it.each(['group-member', 'delivery-ESRCH'] as const)(
   'retains vanished-target suspicion alone after %s',
   async (phase) => {
     const f = await fixture();
-    const anchor = { pid: 4242, pgid: 4242, startTime: 'anchor' };
-    const member = { pid: 4243, pgid: 4242, startTime: 'member' };
+    const anchor = { pid: firstPid, pgid: firstPid, startTime: 'anchor' };
+    const member = { pid: secondPid, pgid: firstPid, startTime: 'member' };
     const target = phase === 'group-member' ? member : anchor;
-    const reused = { ...target, pgid: 9000, startTime: 'unrelated' };
+    const reused = {
+      ...target,
+      pgid: fixturePid(9000),
+      startTime: 'unrelated',
+    };
     const sql = new Database(`${f.db}.commands.sqlite`);
     if (phase === 'group-member') {
       // Visit the unmarked group member before its marked anchor. Both exit
@@ -758,8 +793,8 @@ it.each(['group-member', 'delivery-ESRCH'] as const)(
 
 it('preserves an unrecorded anchor group when the anchor vanishes during confirmation', async () => {
   const f = await fixture();
-  const anchor = { pid: 4242, pgid: 4242, startTime: 'anchor' };
-  const survivor = { pid: 4243, pgid: 4242, startTime: 'unmarked' };
+  const anchor = { pid: firstPid, pgid: firstPid, startTime: 'anchor' };
+  const survivor = { pid: secondPid, pgid: firstPid, startTime: 'unmarked' };
   const sql = new Database(`${f.db}.commands.sqlite`);
   sql.prepare('DELETE FROM command_pids').run();
   let reads = 0;
@@ -794,7 +829,7 @@ it('bounds rediscovery of a continuously vanishing marked lineage to eight passe
   let reads = 0;
   vi.mocked(readProcessTable).mockImplementation(async () => {
     const index = reads++;
-    const pid = 4242 + Math.floor(index / 2);
+    const pid = firstPid + Math.floor(index / 2);
     return {
       supported: true,
       processes: index % 2 === 0 ? [{ pid, pgid: pid, startTime: 'fork' }] : [],
@@ -813,7 +848,7 @@ it('bounds rediscovery of a continuously vanishing marked lineage to eight passe
   ).toHaveLength(8);
   expect(result.outcomes).toContainEqual(
     expect.objectContaining({
-      pid: 4250,
+      pid: ninthPid,
       status: 'abstained',
       reason: expect.stringMatching(/Bounded discovery/),
     }),
@@ -827,7 +862,7 @@ it('retains the ninth marked group across restart after eight disappearing gener
   let reads = 0;
   vi.mocked(readProcessTable).mockImplementation(async () => {
     const index = reads++;
-    const pid = 4242 + Math.floor(index / 2);
+    const pid = firstPid + Math.floor(index / 2);
     return {
       supported: true,
       processes: index % 2 === 0 ? [{ pid, pgid: pid, startTime: 'fork' }] : [],
@@ -844,15 +879,17 @@ it('retains the ninth marked group across restart after eight disappearing gener
     expect(reads).toBe(17);
     expect(first.status).toBe('incomplete');
     expect(first.outcomes).toContainEqual(
-      expect.objectContaining({ pid: 4250, status: 'abstained' }),
+      expect.objectContaining({ pid: ninthPid, status: 'abstained' }),
     );
     expect(
-      sql.prepare('SELECT pid FROM command_pids WHERE pid = 4250').all(),
-    ).toEqual([{ pid: 4250 }]);
+      sql.prepare('SELECT pid FROM command_pids WHERE pid = ?').all(ninthPid),
+    ).toEqual([{ pid: ninthPid }]);
     // The last marked anchor exits before restart, leaving only its unmarked child.
     vi.mocked(readProcessTable).mockResolvedValue({
       supported: true,
-      processes: [{ pid: 4251, pgid: 4250, startTime: 'unmarked-survivor' }],
+      processes: [
+        { pid: ninthPid + 1, pgid: ninthPid, startTime: 'unmarked-survivor' },
+      ],
     });
     vi.mocked(readCommandMarks).mockResolvedValue({
       supported: true,
@@ -862,7 +899,7 @@ it('retains the ninth marked group across restart after eight disappearing gener
     journals.push(reopened);
     const second = await reopened.sweep();
     expect(second.outcomes).toContainEqual(
-      expect.objectContaining({ pid: 4251, status: 'abstained' }),
+      expect.objectContaining({ pid: ninthPid + 1, status: 'abstained' }),
     );
     expect(sql.prepare('SELECT life FROM command_lives').all()).toEqual([
       { life: f.token },
@@ -886,7 +923,11 @@ it.each(['child', 'empty', 'unavailable', 'unreadable'] as const)(
     const f = await fixture();
     const sql = new Database(`${f.db}.commands.sqlite`);
     sql.prepare('DELETE FROM command_pids').run();
-    const child = { pid: 5000, pgid: 5000, startTime: 'late-marked-child' };
+    const child = {
+      pid: otherGroupPid,
+      pgid: otherGroupPid,
+      startTime: 'late-marked-child',
+    };
     let reads = 0;
     vi.mocked(readProcessTable).mockImplementation(async () => {
       reads++;
@@ -951,7 +992,15 @@ it('keeps disappearance hints when fresh ownership is unreadable', async () => {
   vi.mocked(readProcessTable).mockImplementation(async () => ({
     supported: true,
     processes:
-      ++reads === 1 ? [] : [{ pid: 9000, pgid: 9000, startTime: 'unreadable' }],
+      ++reads === 1
+        ? []
+        : [
+            {
+              pid: fixturePid(9000),
+              pgid: fixturePid(9000),
+              startTime: 'unreadable',
+            },
+          ],
   }));
   vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
     supported: true,
@@ -964,7 +1013,7 @@ it('keeps disappearance hints when fresh ownership is unreadable', async () => {
     await f.journal.sweep();
     expect(reads).toBe(2);
     expect(sql.prepare('SELECT pid FROM command_pids').all()).toEqual([
-      { pid: 4242 },
+      { pid: firstPid },
     ]);
     expect(kill).not.toHaveBeenCalled();
   } finally {
@@ -975,16 +1024,24 @@ it('keeps disappearance hints when fresh ownership is unreadable', async () => {
 /** A nonce anywhere keeps existing suspicions while a new anchor is still unconfirmed. */
 it('keeps disappearance hints while a marked child vanishes at confirmation', async () => {
   const f = await fixture();
-  const child = { pid: 5000, pgid: 5000, startTime: 'marked' };
-  const survivor = { pid: 5001, pgid: 5000, startTime: 'unmarked' };
+  const child = {
+    pid: otherGroupPid,
+    pgid: otherGroupPid,
+    startTime: 'marked',
+  };
+  const survivor = {
+    pid: otherMemberPid,
+    pgid: otherGroupPid,
+    startTime: 'unmarked',
+  };
   const sql = new Database(`${f.db}.commands.sqlite`);
   let reads = 0;
   vi.mocked(readProcessTable).mockImplementation(async () => {
     reads++;
     if (reads === 3)
       expect(
-        sql.prepare('SELECT pid FROM command_pids WHERE pid = 4242').all(),
-      ).toEqual([{ pid: 4242 }]);
+        sql.prepare('SELECT pid FROM command_pids WHERE pid = ?').all(firstPid),
+      ).toEqual([{ pid: firstPid }]);
     return {
       supported: true,
       processes:
@@ -1015,7 +1072,7 @@ it('keeps disappearance hints while a marked child vanishes at confirmation', as
 /** Anchor disappearance must already be in the receipt before rediscovery can block or crash. */
 it('commits anchor disappearance before awaiting rediscovery', async () => {
   const f = await fixture();
-  const anchor = { pid: 4242, pgid: 4242, startTime: 'anchor' };
+  const anchor = { pid: firstPid, pgid: firstPid, startTime: 'anchor' };
   const sql = new Database(`${f.db}.commands.sqlite`);
   let reads = 0;
   vi.mocked(readProcessTable).mockImplementation(async () => {
@@ -1050,7 +1107,7 @@ it('commits anchor disappearance before awaiting rediscovery', async () => {
 /** A reap retains its group until a later startup, even if this sweep sees an empty table. */
 it('keeps a reaped group hint without pending disappearance', async () => {
   const f = await fixture();
-  const anchor = { pid: 4242, pgid: 4242, startTime: 'anchor' };
+  const anchor = { pid: firstPid, pgid: firstPid, startTime: 'anchor' };
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
     supported: true,
@@ -1080,12 +1137,12 @@ it('keeps a hint refreshed while admission reads an earlier empty process snapsh
     // Spawn/exit bookkeeping can run while the async table read is in flight.
     // Even the same numeric hint may now describe work newer than that snapshot.
     vi.mocked(readProcessTable).mockImplementation(async () => {
-      f.admission.spawned(4242);
+      f.admission.spawned(firstPid);
       return { supported: true, processes: [] };
     });
     await f.admission.environment();
     expect(sql.prepare('SELECT pid FROM command_pids').all()).toEqual([
-      { pid: 4242 },
+      { pid: firstPid },
     ]);
     vi.mocked(readProcessTable).mockResolvedValue({
       supported: true,
@@ -1107,7 +1164,7 @@ it('bounds empty hints even when unrelated bookkeeping arrives during every admi
     // Continuous unrelated work cannot invalidate emptiness evidence for every
     // older hint. Only a refreshed hint must outlive the earlier snapshot.
     for (let cycle = 0; cycle < 100; cycle++) {
-      const pid = 5000 + cycle;
+      const pid = otherGroupPid + cycle;
       vi.mocked(readProcessTable).mockImplementation(async () => {
         f.admission.spawned(pid);
         return { supported: true, processes: [] };
@@ -1131,8 +1188,16 @@ it('bounds empty hints even when unrelated bookkeeping arrives during every admi
 
 it('persists a newly discovered marked group before signalling and accounts for its survivor after reopen', async () => {
   const f = await fixture();
-  const anchor = { pid: 4242, pgid: 7000, startTime: 'detached-anchor' };
-  const child = { pid: 4243, pgid: 7000, startTime: 'unmarked-child' };
+  const anchor = {
+    pid: firstPid,
+    pgid: fixturePid(7000),
+    startTime: 'detached-anchor',
+  };
+  const child = {
+    pid: secondPid,
+    pgid: fixturePid(7000),
+    startTime: 'unmarked-child',
+  };
   const sql = new Database(`${f.db}.commands.sqlite`);
   try {
     // Interrupted spawn recording leaves only the nonce. A discovered detached
@@ -1196,10 +1261,18 @@ it.each(['pid', 'reason'] as const)(
   'records a distinct unreadable ownership %s boundary while cleaning late forks',
   async (boundary) => {
     const f = await fixture();
-    const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-    const late = { pid: 4243, pgid: 4242, startTime: 'late' };
-    const unknown = { pid: 4244, pgid: 7000, startTime: 'unknown' };
-    const other = { pid: 4245, pgid: 8000, startTime: 'other' };
+    const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+    const late = { pid: secondPid, pgid: firstPid, startTime: 'late' };
+    const unknown = {
+      pid: thirdPid,
+      pgid: fixturePid(7000),
+      startTime: 'unknown',
+    };
+    const other = {
+      pid: fourthPid,
+      pgid: fixturePid(8000),
+      startTime: 'other',
+    };
     const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
     vi.mocked(readProcessTable).mockImplementation(async () => ({
       supported: true,
@@ -1269,8 +1342,8 @@ it('retains group suspicion after a direct exit without authorizing an unmarked 
   const f = await fixture();
   // A reaped direct child can leave environment-cleared work in its original
   // group. Its numeric identifier remains suspicion, never signal authority.
-  f.admission.exited(4242);
-  const child = { pid: 4243, pgid: 4242, startTime: 'unmarked-child' };
+  f.admission.exited(firstPid);
+  const child = { pid: secondPid, pgid: firstPid, startTime: 'unmarked-child' };
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [child],
@@ -1296,7 +1369,7 @@ it('retains group suspicion after a direct exit without authorizing an unmarked 
       life: f.token,
     });
     expect(sql.prepare('SELECT pid FROM command_pids').all()).toContainEqual({
-      pid: 4242,
+      pid: firstPid,
     });
   } finally {
     sql.close();
@@ -1305,9 +1378,13 @@ it('retains group suspicion after a direct exit without authorizing an unmarked 
 
 it('reaps a positively marked late fork despite unrelated unreadable ownership', async () => {
   const f = await fixture();
-  const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-  const late = { pid: 4243, pgid: 4242, startTime: 'late' };
-  const unreadable = { pid: 4244, pgid: 7000, startTime: 'unrelated' };
+  const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+  const late = { pid: secondPid, pgid: firstPid, startTime: 'late' };
+  const unreadable = {
+    pid: thirdPid,
+    pgid: fixturePid(7000),
+    startTime: 'unrelated',
+  };
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
     supported: true,
@@ -1347,9 +1424,13 @@ it('reaps a positively marked late fork despite unrelated unreadable ownership',
 
 it('records unchanged unreadable ownership once while continuing late-fork cleanup', async () => {
   const f = await fixture();
-  const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-  const late = { pid: 4243, pgid: 4242, startTime: 'late' };
-  const unreadable = { pid: 4244, pgid: 7000, startTime: 'unrelated' };
+  const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+  const late = { pid: secondPid, pgid: firstPid, startTime: 'late' };
+  const unreadable = {
+    pid: thirdPid,
+    pgid: fixturePid(7000),
+    startTime: 'unrelated',
+  };
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   // Each successful cleanup forces another discovery snapshot. The unchanged
   // obstacle remains incomplete evidence, but represents only one uncertainty.
@@ -1382,8 +1463,8 @@ it('records unchanged unreadable ownership once while continuing late-fork clean
 
 it('retains a reaped parent group across 100 journal reopens until its unmarked survivor is gone', async () => {
   const f = await fixture();
-  const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-  const child = { pid: 4243, pgid: 4242, startTime: 'unmarked-child' };
+  const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+  const child = { pid: secondPid, pgid: firstPid, startTime: 'unmarked-child' };
   let present = true;
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   // The unmarked child first appears after the marked parent is confirmed
@@ -1449,7 +1530,7 @@ it('retains a reaped parent group across 100 journal reopens until its unmarked 
 
 it('finds marked descendants even when a crash prevented recording the spawned PID', async () => {
   const f = await fixture();
-  const victim = { pid: 4243, pgid: 4243, startTime: 'descendant' };
+  const victim = { pid: secondPid, pgid: secondPid, startTime: 'descendant' };
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [victim],
@@ -1474,12 +1555,12 @@ it('abstains if a discovered process loses its mark before the signal-time gate'
   const f = await fixture();
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
-    processes: [{ pid: 4242, pgid: 4242, startTime: 'victim' }],
+    processes: [{ pid: firstPid, pgid: firstPid, startTime: 'victim' }],
   });
   vi.mocked(readCommandMarks)
     .mockResolvedValueOnce({
       supported: true,
-      marks: new Map([[4242, f.token]]),
+      marks: new Map([[firstPid, f.token]]),
     })
     .mockResolvedValue({ supported: true, marks: new Map() });
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
@@ -1498,15 +1579,15 @@ it('abstains when a marked PID changes start time between discovery and signal',
   vi.mocked(readProcessTable)
     .mockResolvedValueOnce({
       supported: true,
-      processes: [{ pid: 4242, pgid: 4242, startTime: 'old' }],
+      processes: [{ pid: firstPid, pgid: firstPid, startTime: 'old' }],
     })
     .mockResolvedValue({
       supported: true,
-      processes: [{ pid: 4242, pgid: 4242, startTime: 'new' }],
+      processes: [{ pid: firstPid, pgid: firstPid, startTime: 'new' }],
     });
   vi.mocked(readCommandMarks).mockResolvedValue({
     supported: true,
-    marks: new Map([[4242, f.token]]),
+    marks: new Map([[firstPid, f.token]]),
   });
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   expect((await f.journal.sweep()).outcomes).toContainEqual(
@@ -1544,13 +1625,13 @@ it('leaves positively live owners and their marked work alone', async () => {
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [
-      { pid: 99, pgid: 99, startTime: 'dead-owner' },
-      { pid: 4242, pgid: 4242, startTime: 'work' },
+      { pid: deadOwnerPid, pgid: deadOwnerPid, startTime: 'dead-owner' },
+      { pid: firstPid, pgid: firstPid, startTime: 'work' },
     ],
   });
   vi.mocked(readCommandMarks).mockResolvedValue({
     supported: true,
-    marks: new Map([[4242, f.token]]),
+    marks: new Map([[firstPid, f.token]]),
   });
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   expect((await f.journal.sweep()).outcomes).toContainEqual(
@@ -1561,15 +1642,15 @@ it('leaves positively live owners and their marked work alone', async () => {
 
 it('also reaps an unmarked descendant whose original group is confirmed by a marked member', async () => {
   const f = await fixture();
-  const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-  const child = { pid: 4243, pgid: 4242, startTime: 'child' };
+  const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+  const child = { pid: secondPid, pgid: firstPid, startTime: 'child' };
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [parent, child],
   });
   vi.mocked(readCommandMarks).mockResolvedValue({
     supported: true,
-    marks: new Map([[4242, f.token]]),
+    marks: new Map([[firstPid, f.token]]),
   });
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   await f.journal.sweep();
@@ -1578,8 +1659,8 @@ it('also reaps an unmarked descendant whose original group is confirmed by a mar
 
 it('discovers a final marked fork made while the first snapshot was being reaped', async () => {
   const f = await fixture();
-  const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-  const late = { pid: 4243, pgid: 4243, startTime: 'late' };
+  const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+  const late = { pid: secondPid, pgid: secondPid, startTime: 'late' };
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
     supported: true,
@@ -1615,20 +1696,31 @@ it('records malformed durable owner identity as an abstention instead of throwin
   expect(kill).not.toHaveBeenCalled();
 });
 
-it('never treats a live daemon owner with an inherited old mark as a group cleanup anchor', async () => {
+it('never confirms or signals the current process even with an inherited old mark', async () => {
   const f = await fixture();
   const owner = { pid: process.pid, pgid: process.pid, startTime: 'owner' };
-  const peer = { pid: 4243, pgid: process.pid, startTime: 'peer' };
-  vi.mocked(readProcessTable).mockResolvedValue({
-    supported: true,
-    processes: [owner, peer],
-  });
+  const peer = { pid: secondPid, pgid: process.pid, startTime: 'peer' };
+  const readTable = vi
+    .mocked(readProcessTable)
+    .mockClear()
+    .mockResolvedValue({
+      supported: true,
+      processes: [owner, peer],
+    });
   vi.mocked(readCommandMarks).mockResolvedValue({
     supported: true,
     marks: new Map([[owner.pid, f.token]]),
   });
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-  await f.journal.sweep();
+  const result = await f.journal.sweep();
+  // Initial discovery and the rescan for the missing recorded child.
+  expect(readTable).toHaveBeenCalledTimes(2);
+  expect(result.outcomes).toContainEqual({
+    status: 'abstained',
+    life: f.token,
+    pid: owner.pid,
+    reason: 'Identifier belongs to a currently registered daemon owner',
+  });
   expect(kill).not.toHaveBeenCalled();
 });
 
@@ -1639,8 +1731,8 @@ it('records each still-discovered PID when bounded discovery cannot reach a quie
     supported: true,
     processes: [
       {
-        pid: 4242 + kill.mock.calls.length,
-        pgid: 4242 + kill.mock.calls.length,
+        pid: firstPid + kill.mock.calls.length,
+        pgid: firstPid + kill.mock.calls.length,
         startTime: 'fork',
       },
     ],
@@ -1654,7 +1746,7 @@ it('records each still-discovered PID when bounded discovery cannot reach a quie
   expect(result.outcomes).toContainEqual(
     expect.objectContaining({
       status: 'abstained',
-      pid: 4250,
+      pid: ninthPid,
       reason: expect.stringMatching(/discovery/),
     }),
   );
@@ -1663,7 +1755,7 @@ it('records each still-discovered PID when bounded discovery cannot reach a quie
 for (const terminal of ['running', 'unavailable'] as const) {
   it(`does not claim a reap when a delivered signal has ${terminal} termination evidence`, async () => {
     const f = await fixture();
-    const victim = { pid: 4242, pgid: 4242, startTime: 'victim' };
+    const victim = { pid: firstPid, pgid: firstPid, startTime: 'victim' };
     vi.mocked(readProcessTable).mockResolvedValue({
       supported: true,
       processes: [victim],
@@ -1689,9 +1781,17 @@ for (const terminal of ['running', 'unavailable'] as const) {
 
 it('does not transfer a recycled marked PID onto an unrelated group from an older snapshot', async () => {
   const f = await fixture();
-  const old = { pid: 4242, pgid: 5000, startTime: 'unrelated-old' };
-  const unrelated = { pid: 4243, pgid: 5000, startTime: 'unrelated-member' };
-  const replacement = { pid: 4242, pgid: 4242, startTime: 'our-new' };
+  const old = {
+    pid: firstPid,
+    pgid: otherGroupPid,
+    startTime: 'unrelated-old',
+  };
+  const unrelated = {
+    pid: secondPid,
+    pgid: otherGroupPid,
+    startTime: 'unrelated-member',
+  };
+  const replacement = { pid: firstPid, pgid: firstPid, startTime: 'our-new' };
   vi.mocked(readProcessTable)
     .mockResolvedValueOnce({ supported: true, processes: [old, unrelated] })
     .mockResolvedValue({
@@ -1700,14 +1800,14 @@ it('does not transfer a recycled marked PID onto an unrelated group from an olde
     });
   vi.mocked(readCommandMarks).mockResolvedValue({
     supported: true,
-    marks: new Map([[4242, f.token]]),
+    marks: new Map([[firstPid, f.token]]),
   });
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   const result = await f.journal.sweep();
   expect(kill).not.toHaveBeenCalled();
   expect(result.outcomes).toContainEqual(
     expect.objectContaining({
-      pid: 4242,
+      pid: firstPid,
       status: 'abstained',
       reason: expect.stringMatching(/reused|changed/),
     }),
@@ -1727,7 +1827,7 @@ it('reaps old marked work even when the old owner PID was reused by the current 
   );
   sql.close();
   const current = { pid: process.pid, pgid: process.pid, startTime: 'owner' };
-  const work = { pid: 4242, pgid: 4242, startTime: 'old-work' };
+  const work = { pid: firstPid, pgid: firstPid, startTime: 'old-work' };
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [current, work],
@@ -1743,8 +1843,8 @@ it('reaps old marked work even when the old owner PID was reused by the current 
 
 it('checks process identity after the final mark read, not before it', async () => {
   const f = await fixture();
-  const before = { pid: 4242, pgid: 4242, startTime: 'before' };
-  const after = { pid: 4242, pgid: 4242, startTime: 'reused' };
+  const before = { pid: firstPid, pgid: firstPid, startTime: 'before' };
+  const after = { pid: firstPid, pgid: firstPid, startTime: 'reused' };
   let current = before;
   let markReads = 0;
   vi.mocked(readProcessTable).mockImplementation(async () => ({
@@ -1797,9 +1897,17 @@ it('records an empty first startup without boot, process-table or environment sc
 
 it('identifies unrelated unreadable marks without attributing a readable detached escape', async () => {
   const f = await fixture();
-  const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
-  const escape = { pid: 4243, pgid: 7000, startTime: 'escape' };
-  const unreadable = { pid: 4244, pgid: 8000, startTime: 'unreadable' };
+  const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
+  const escape = {
+    pid: secondPid,
+    pgid: fixturePid(7000),
+    startTime: 'escape',
+  };
+  const unreadable = {
+    pid: thirdPid,
+    pgid: fixturePid(8000),
+    startTime: 'unreadable',
+  };
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [parent, escape, unreadable],
@@ -1860,7 +1968,7 @@ it('identifies unrelated unreadable marks without attributing a readable detache
 
 it('does not reclassify a confirmed reap as unreadable discovery in a later snapshot', async () => {
   const f = await fixture();
-  const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
+  const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
@@ -1887,7 +1995,7 @@ it('does not reclassify a confirmed reap as unreadable discovery in a later snap
 
 it('still records unreadable discovery when a reaped PID has a different incarnation', async () => {
   const f = await fixture();
-  const parent = { pid: 4242, pgid: 4242, startTime: 'parent' };
+  const parent = { pid: firstPid, pgid: firstPid, startTime: 'parent' };
   const replacement = { ...parent, startTime: 'replacement' };
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
@@ -1920,8 +2028,12 @@ it('still records unreadable discovery when a reaped PID has a different incarna
 
 it('reconciles a zombie owner and does not protect it as a live group anchor', async () => {
   const f = await fixture();
-  const owner = { pid: 99, pgid: 99, startTime: 'dead-owner' };
-  const child = { pid: 4242, pgid: 99, startTime: 'survivor' };
+  const owner = {
+    pid: deadOwnerPid,
+    pgid: deadOwnerPid,
+    startTime: 'dead-owner',
+  };
+  const child = { pid: firstPid, pgid: deadOwnerPid, startTime: 'survivor' };
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [owner, child],
@@ -1945,13 +2057,13 @@ it('withholds cleanup when the matching owner terminal state is unavailable', as
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [
-      { pid: 99, pgid: 99, startTime: 'dead-owner' },
-      { pid: 4242, pgid: 4242, startTime: 'work' },
+      { pid: deadOwnerPid, pgid: deadOwnerPid, startTime: 'dead-owner' },
+      { pid: firstPid, pgid: firstPid, startTime: 'work' },
     ],
   });
   vi.mocked(readCommandMarks).mockResolvedValue({
     supported: true,
-    marks: new Map([[4242, f.token]]),
+    marks: new Map([[firstPid, f.token]]),
   });
   vi.mocked(readCommandTerminal).mockResolvedValue('unavailable');
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
@@ -1959,7 +2071,7 @@ it('withholds cleanup when the matching owner terminal state is unavailable', as
   expect(kill).not.toHaveBeenCalled();
   expect(result.outcomes).toContainEqual(
     expect.objectContaining({
-      pid: 99,
+      pid: deadOwnerPid,
       status: 'abstained',
       reason: expect.stringMatching(/terminal state/),
     }),
@@ -1969,7 +2081,7 @@ it('withholds cleanup when the matching owner terminal state is unavailable', as
 
 it('does not repeat discovery when every candidate lacks readable ownership', async () => {
   const f = await fixture();
-  const pids = Array.from({ length: 100 }, (_, i) => 4242 + i);
+  const pids = Array.from({ length: 100 }, (_, i) => firstPid + i);
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: pids.map((pid) => ({ pid, pgid: pid, startTime: 'unproven' })),
@@ -1992,8 +2104,16 @@ it('does not repeat discovery when every candidate lacks readable ownership', as
 // An old admission (or a re-sessioned marked descendant) has no watchdog in its group.
 it('reaps verified work in an uncertain group with no watchdog across restarts', async () => {
   const f = await fixture();
-  const command = { pid: 4242, pgid: 4242, startTime: 'unbounded-command' };
-  const hidden = { pid: 4243, pgid: 4242, startTime: 'unreadable-child' };
+  const command = {
+    pid: firstPid,
+    pgid: firstPid,
+    startTime: 'unbounded-command',
+  };
+  const hidden = {
+    pid: secondPid,
+    pgid: firstPid,
+    startTime: 'unreadable-child',
+  };
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
@@ -2020,12 +2140,12 @@ it('reaps verified work in an uncertain group with no watchdog across restarts',
 it('reaps late forks even while previously reaped identities remain visible', async () => {
   const f = await fixture();
   const original = [
-    { pid: 4242, pgid: 4242, startTime: 'command' },
-    { pid: 4243, pgid: 4242, startTime: 'watchdog' },
+    { pid: firstPid, pgid: firstPid, startTime: 'command' },
+    { pid: secondPid, pgid: firstPid, startTime: 'watchdog' },
   ];
   const late = [
-    { pid: 4244, pgid: 4242, startTime: 'late-a' },
-    { pid: 4245, pgid: 4242, startTime: 'late-b' },
+    { pid: thirdPid, pgid: firstPid, startTime: 'late-a' },
+    { pid: fourthPid, pgid: firstPid, startTime: 'late-b' },
   ];
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
@@ -2051,12 +2171,12 @@ it('reaps late forks even while previously reaped identities remain visible', as
 it('reaps a late watchdog alongside forks despite known terminal rows', async () => {
   const f = await fixture();
   const original = [
-    { pid: 4242, pgid: 4242, startTime: 'command' },
-    { pid: 4243, pgid: 4242, startTime: 'watchdog' },
+    { pid: firstPid, pgid: firstPid, startTime: 'command' },
+    { pid: secondPid, pgid: firstPid, startTime: 'watchdog' },
   ];
   const late = [
-    { pid: 4244, pgid: 4242, startTime: 'late-a' },
-    { pid: 4245, pgid: 4242, startTime: 'late-b' },
+    { pid: thirdPid, pgid: firstPid, startTime: 'late-a' },
+    { pid: fourthPid, pgid: firstPid, startTime: 'late-b' },
   ];
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockImplementation(async () => ({
@@ -2066,7 +2186,7 @@ it('reaps a late watchdog alongside forks despite known terminal rows', async ()
   vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
     supported: true,
     marks: new Map(pids.map((pid) => [pid, f.token])),
-    watchdogs: new Set([4243, 4245]),
+    watchdogs: new Set([secondPid, fourthPid]),
   }));
   const result = await f.journal.sweep();
   console.log(
@@ -2083,8 +2203,8 @@ it('reaps a late watchdog alongside forks despite known terminal rows', async ()
 it('bounds terminal scan descriptors during a many-candidate Linux sweep', async () => {
   const f = await fixture();
   const records = Array.from({ length: 64 }, (_, i) => ({
-    pid: 4242 + i,
-    pgid: 4242,
+    pid: firstPid + i,
+    pgid: firstPid,
     startTime: `member-${i}`,
   }));
   vi.spyOn(process, 'kill').mockReturnValue(true);
@@ -2145,8 +2265,8 @@ it('batches durable receipts for a large vetoed macOS group', async () => {
   const f = await fixture();
   vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
   const records = Array.from({ length: 8000 }, (_, i) => ({
-    pid: 4242 + i,
-    pgid: 4242,
+    pid: firstPid + i,
+    pgid: firstPid,
     startTime: `member-${i}`,
   }));
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
@@ -2157,10 +2277,10 @@ it('batches durable receipts for a large vetoed macOS group', async () => {
   vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
     supported: true,
     marks: new Map(
-      pids.filter((pid) => pid !== 4242).map((pid) => [pid, f.token]),
+      pids.filter((pid) => pid !== firstPid).map((pid) => [pid, f.token]),
     ),
-    watchdogs: new Set([4243]),
-    ...(pids.includes(4242) ? { unreadable: [4242] } : {}),
+    watchdogs: new Set([secondPid]),
+    ...(pids.includes(firstPid) ? { unreadable: [firstPid] } : {}),
   }));
   const prepare = Database.prototype.prepare;
   let saves = 0;
@@ -2184,12 +2304,12 @@ it.each([0, 1, 2])(
   'preserves only verified watchdog groups (%i watchdog roles)',
   async (count) => {
     const f = await fixture();
-    const records = [4242, 4243, 4244, 4245].map((pid) => ({
+    const records = [firstPid, secondPid, thirdPid, fourthPid].map((pid) => ({
       pid,
-      pgid: 4242,
+      pgid: firstPid,
       startTime: `member-${pid}`,
     }));
-    const watchdogs = new Set([4243, 4244].slice(0, count));
+    const watchdogs = new Set([secondPid, thirdPid].slice(0, count));
     vi.mocked(readProcessTable).mockResolvedValue({
       supported: true,
       processes: records,
@@ -2197,15 +2317,15 @@ it.each([0, 1, 2])(
     vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
       supported: true,
       marks: new Map(
-        pids.filter((pid) => pid !== 4245).map((pid) => [pid, f.token]),
+        pids.filter((pid) => pid !== fourthPid).map((pid) => [pid, f.token]),
       ),
       watchdogs,
-      unreadable: pids.includes(4245) ? [4245] : [],
+      unreadable: pids.includes(fourthPid) ? [fourthPid] : [],
     }));
     const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
     const result = await f.journal.sweep();
     if (count === 0) {
-      expect(kill).toHaveBeenCalledWith(4242, 'SIGKILL');
+      expect(kill).toHaveBeenCalledWith(firstPid, 'SIGKILL');
       expect(
         result.outcomes.some((o) => o.reason?.includes('Preserved group')),
       ).toBe(false);
@@ -2225,9 +2345,9 @@ it.each([0, 1, 2])(
 
 it('does not accept an unrelated life with a forged watchdog role as a bound', async () => {
   const f = await fixture();
-  const records = [4242, 4243, 4244].map((pid) => ({
+  const records = [firstPid, secondPid, thirdPid].map((pid) => ({
     pid,
-    pgid: 4242,
+    pgid: firstPid,
     startTime: String(pid),
   }));
   vi.mocked(readProcessTable).mockResolvedValue({
@@ -2238,23 +2358,23 @@ it('does not accept an unrelated life with a forged watchdog role as a bound', a
     supported: true,
     marks: new Map(
       pids
-        .filter((pid) => pid !== 4244)
-        .map((pid) => [pid, pid === 4243 ? 'another-life' : f.token]),
+        .filter((pid) => pid !== thirdPid)
+        .map((pid) => [pid, pid === secondPid ? 'another-life' : f.token]),
     ),
-    watchdogs: new Set([4243]),
-    unreadable: pids.includes(4244) ? [4244] : [],
+    watchdogs: new Set([secondPid]),
+    unreadable: pids.includes(thirdPid) ? [thirdPid] : [],
   }));
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   await f.journal.sweep();
-  expect(kill).toHaveBeenCalledWith(4242, 'SIGKILL');
+  expect(kill).toHaveBeenCalledWith(firstPid, 'SIGKILL');
 });
 
 it('cleans a re-sessioned marked descendant without borrowing its former watchdog', async () => {
   const f = await fixture();
   const records = [
-    { pid: 4242, pgid: 4242, startTime: 'watchdog' },
-    { pid: 5000, pgid: 5000, startTime: 'escape' },
-    { pid: 5001, pgid: 5000, startTime: 'hidden' },
+    { pid: firstPid, pgid: firstPid, startTime: 'watchdog' },
+    { pid: otherGroupPid, pgid: otherGroupPid, startTime: 'escape' },
+    { pid: otherMemberPid, pgid: otherGroupPid, startTime: 'hidden' },
   ];
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
@@ -2263,20 +2383,24 @@ it('cleans a re-sessioned marked descendant without borrowing its former watchdo
   vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
     supported: true,
     marks: new Map(
-      pids.filter((pid) => pid !== 5001).map((pid) => [pid, f.token]),
+      pids.filter((pid) => pid !== otherMemberPid).map((pid) => [pid, f.token]),
     ),
-    watchdogs: new Set([4242]),
-    unreadable: pids.includes(5001) ? [5001] : [],
+    watchdogs: new Set([firstPid]),
+    unreadable: pids.includes(otherMemberPid) ? [otherMemberPid] : [],
   }));
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   await f.journal.sweep();
-  expect(kill).toHaveBeenCalledWith(5000, 'SIGKILL');
+  expect(kill).toHaveBeenCalledWith(otherGroupPid, 'SIGKILL');
 });
 
 it('an authored watchdog role only withholds signals when a companion is unreadable', async () => {
   const f = await fixture();
-  const authored = { pid: 4242, pgid: 4242, startTime: 'authored-role' };
-  const hidden = { pid: 4243, pgid: 4242, startTime: 'unreadable' };
+  const authored = {
+    pid: firstPid,
+    pgid: firstPid,
+    startTime: 'authored-role',
+  };
+  const hidden = { pid: secondPid, pgid: firstPid, startTime: 'unreadable' };
   vi.mocked(readProcessTable).mockResolvedValue({
     supported: true,
     processes: [authored, hidden],
@@ -2306,9 +2430,9 @@ it.each(['gone', 'recycled'] as const)(
   'reaps verified companions when the only watchdog is %s at the final gate',
   async (state) => {
     const f = await fixture();
-    const command = { pid: 4242, pgid: 4242, startTime: 'command' };
-    const watchdog = { pid: 4243, pgid: 4242, startTime: 'watchdog' };
-    const hidden = { pid: 4244, pgid: 4242, startTime: 'hidden' };
+    const command = { pid: firstPid, pgid: firstPid, startTime: 'command' };
+    const watchdog = { pid: secondPid, pgid: firstPid, startTime: 'watchdog' };
+    const hidden = { pid: thirdPid, pgid: firstPid, startTime: 'hidden' };
     let finalMarks = false;
     vi.mocked(readProcessTable).mockImplementation(async () => ({
       supported: true,
@@ -2349,9 +2473,9 @@ it.each(['gone', 'recycled'] as const)(
 it('commits final-gate preservation before awaiting another group terminal query', async () => {
   const f = await fixture();
   const records = [
-    { pid: 4242, pgid: 4242, startTime: 'command' },
-    { pid: 4243, pgid: 4242, startTime: 'watchdog' },
-    { pid: 5000, pgid: 5000, startTime: 'independent' },
+    { pid: firstPid, pgid: firstPid, startTime: 'command' },
+    { pid: secondPid, pgid: firstPid, startTime: 'watchdog' },
+    { pid: otherGroupPid, pgid: otherGroupPid, startTime: 'independent' },
   ];
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readProcessTable).mockResolvedValue({
@@ -2362,15 +2486,15 @@ it('commits final-gate preservation before awaiting another group terminal query
     supported: true,
     marks: new Map(
       pids
-        .filter((pid) => !(pids.length === 1 && pid === 4242))
+        .filter((pid) => !(pids.length === 1 && pid === firstPid))
         .map((pid) => [pid, f.token]),
     ),
-    watchdogs: new Set([4243]),
-    unreadable: pids.length === 1 && pids[0] === 4242 ? [4242] : [],
+    watchdogs: new Set([secondPid]),
+    unreadable: pids.length === 1 && pids[0] === firstPid ? [firstPid] : [],
   }));
   vi.mocked(readCommandTerminal).mockImplementation(async (record) => {
-    expect(record.pid).toBe(5000);
-    expect(kill.mock.calls).toEqual([[5000, 'SIGKILL']]);
+    expect(record.pid).toBe(otherGroupPid);
+    expect(kill.mock.calls).toEqual([[otherGroupPid, 'SIGKILL']]);
     const sql = new Database(`${f.db}.commands.sqlite`);
     const row = sql
       .prepare('SELECT result FROM restart_sweeps ORDER BY id DESC LIMIT 1')
@@ -2382,7 +2506,7 @@ it('commits final-gate preservation before awaiting another group terminal query
     console.log('PRESERVATION_BEFORE_TERMINAL', JSON.stringify(saved));
     expect(saved.outcomes).toContainEqual(
       expect.objectContaining({
-        pid: 4243,
+        pid: secondPid,
         status: 'abstained',
         reason: expect.stringMatching(/bound.*unreadable/),
       }),
@@ -2398,7 +2522,7 @@ it('commits invalid PID diagnostics before awaiting anchor confirmation', async 
   const sql = new Database(`${f.db}.commands.sqlite`);
   sql.prepare('UPDATE command_pids SET pid = -1').run();
   sql.close();
-  const record = { pid: 4242, pgid: 4242, startTime: 'command' };
+  const record = { pid: firstPid, pgid: firstPid, startTime: 'command' };
   let reads = 0;
   vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.mocked(readCommandMarks).mockResolvedValue({
@@ -2434,9 +2558,9 @@ it('commits invalid PID diagnostics before awaiting anchor confirmation', async 
 it('keeps receipt I/O out of the final identity-to-signal interval', async () => {
   const f = await fixture();
   const records = [
-    { pid: 4242, pgid: 4242, startTime: 'command' },
-    { pid: 4243, pgid: 4242, startTime: 'watchdog' },
-    { pid: 5000, pgid: 5000, startTime: 'independent' },
+    { pid: firstPid, pgid: firstPid, startTime: 'command' },
+    { pid: secondPid, pgid: firstPid, startTime: 'watchdog' },
+    { pid: otherGroupPid, pgid: otherGroupPid, startTime: 'independent' },
   ];
   let tables = 0;
   let signalled = false;
@@ -2449,10 +2573,10 @@ it('keeps receipt I/O out of the final identity-to-signal interval', async () =>
     supported: true,
     marks: new Map(
       pids
-        .filter((pid) => !(pids.length === 1 && pid === 4242))
+        .filter((pid) => !(pids.length === 1 && pid === firstPid))
         .map((pid) => [pid, f.token]),
     ),
-    watchdogs: new Set([4243]),
+    watchdogs: new Set([secondPid]),
   }));
   const prepare = Database.prototype.prepare;
   vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (sql) {
@@ -2472,6 +2596,6 @@ it('keeps receipt I/O out of the final identity-to-signal interval', async () =>
     return true;
   });
   await f.journal.sweep();
-  expect(kill).toHaveBeenCalledExactlyOnceWith(5000, 'SIGKILL');
+  expect(kill).toHaveBeenCalledExactlyOnceWith(otherGroupPid, 'SIGKILL');
   expect(reusedBeforeSignal).toBe(false);
 });

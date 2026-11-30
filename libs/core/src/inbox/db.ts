@@ -427,6 +427,8 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   // outbox records where its observation was admitted. Older rows keep NULL
   // (admitted where they committed).
   addColumnIfMissing(sqlite, 'monitor_events', 'admission_sequence', 'INTEGER');
+  // Earlier rows lack acquisition provenance and retain their legacy timing rule.
+  addColumnIfMissing(sqlite, 'monitor_events', 'acquired_at_ms', 'INTEGER');
   // Additive migration (issue #451): a `monitor_events` table created before
   // this column existed lacks `definition_fingerprint`. Add it if missing so
   // `monitor explain` can detect pending events that predate the monitor's

@@ -1023,7 +1023,8 @@ describe('held retry routing after source-type edits', () => {
 
 /**
  * Retry eligibility starts at admission, while observation provenance retains
- * the tick's original timestamp. Clock advancement occurs inside the actual
+ * the tick's original timestamp; pacing instead starts when acquisition ends.
+ * Clock advancement occurs inside the actual
  * asynchronous source callback; SQLite alone supplies the materialization fault.
  * @see docs/specs/002-runtime-delivery.md, retry timestamp/admission contract.
  */
@@ -1201,6 +1202,9 @@ describe('retry admission clock after asynchronous observation', () => {
         expect(retry.envelope.observedAt).toEqual(
           new Date(scenario.observedAt),
         );
+        expect(retry.envelope.acquiredAtMs).toBe(
+          Date.parse(scenario.admittedAt),
+        );
         expect(retry.envelope.monitor.instructions).toBe(
           'Inspect the changes.',
         );
@@ -1264,5 +1268,173 @@ describe('retry admission clock after asynchronous observation', () => {
       lastObservationAt: new Date('2026-11-01T12:00:00.000Z'),
     });
     expect(f.barrier.calls).toHaveLength(3);
+  });
+});
+
+describe('acquisition pacing across restart', () => {
+  it('retains a legacy debounce batch until its stored deadline', async () => {
+    const f = fixture(true);
+    f.barrier.release();
+    await f.runtime.tick(f.monitorsDir, f.root);
+    const state = f.store.getMonitorState('span', f.root);
+    const pending = state.notifyState.pendingDebounce;
+    if (!pending) throw new Error('Expected a held batch');
+    f.store.setMonitorState('span', f.root, {
+      ...state,
+      notifyState: {
+        ...state.notifyState,
+        pendingDebounce: {
+          ...pending,
+          dueAt: new Date(NOW.getTime() + 3_000).toISOString(),
+          observations: pending.observations.map(
+            ({ acquiredAtMs: _acquired, ...legacy }) => legacy,
+          ),
+        },
+      },
+    });
+    f.writer.client.close();
+    const reopened = f.connect();
+    const runtime = f.makeRuntime(new RuntimeStore(reopened.db));
+    clockTime = NOW.getTime() + 2_999;
+    await runtime.tick(f.monitorsDir, f.root);
+    expect(f.reader.listEvents()).toHaveLength(0);
+    clockTime += 1;
+    await runtime.tick(f.monitorsDir, f.root);
+    expect(f.reader.listEvents()).toHaveLength(3);
+    expect(
+      f.reader.listEvents().every((event) => event.acquiredAt === null),
+    ).toBe(true);
+  });
+
+  it('holds a delayed observation until acquisition plus debounce', async () => {
+    const f = fixture(true);
+    f.barrier.release();
+    const acquire = f.source.observe;
+    f.source.observe = async (config, context) => {
+      const result = await acquire(config, context);
+      if (context.previousState === undefined) clockTime += 5_000;
+      return { ...result, observations: result.observations.slice(0, 1) };
+    };
+    await f.runtime.tick(f.monitorsDir, f.root);
+    f.writer.client.close();
+    const reopened = f.connect();
+    const runtime = f.makeRuntime(new RuntimeStore(reopened.db));
+    clockTime = NOW.getTime() + 5_999;
+    await runtime.tick(f.monitorsDir, f.root);
+    expect(f.reader.listEvents()).toHaveLength(0);
+    clockTime = NOW.getTime() + 6_000;
+    await runtime.tick(f.monitorsDir, f.root);
+    expect(f.reader.listEvents()).toHaveLength(1);
+    expect(
+      f.reader.listEvents().map((event) => event.acquiredAt?.getTime()),
+    ).toEqual([NOW.getTime() + 5_000]);
+  });
+
+  it('extends a persisted debounce deadline for a later delayed poll', async () => {
+    const f = fixture(true);
+    f.barrier.release();
+    let calls = 0;
+    f.source.observe = async () => {
+      calls++;
+      clockTime += 5_000;
+      return { observations: [{ title: `poll-${calls}` }], nextState: calls };
+    };
+    await f.runtime.tick(f.monitorsDir, f.root);
+    expect(
+      f.reader.getMonitorState('span', f.root).notifyState.pendingDebounce
+        ?.dueAt,
+    ).toBe(new Date(NOW.getTime() + 6_000).toISOString());
+    clockTime = NOW.getTime() + 5_500;
+    // Poll admission checks whole-second persisted cadence; force the next due tick without changing its hold.
+    const state = f.store.getMonitorState('span', f.root);
+    f.store.setMonitorState('span', f.root, {
+      ...state,
+      lastObservationAt: new Date(NOW.getTime() - 1_000),
+    });
+    await f.runtime.tick(f.monitorsDir, f.root);
+    expect(
+      f.reader.getMonitorState('span', f.root).notifyState.pendingDebounce
+        ?.dueAt,
+    ).toBe(new Date(NOW.getTime() + 11_500).toISOString());
+    f.source.observe = async () => ({ observations: [] });
+    f.writer.client.close();
+    const reopened = f.connect();
+    const runtime = f.makeRuntime(new RuntimeStore(reopened.db));
+    clockTime = NOW.getTime() + 11_499;
+    await runtime.tick(f.monitorsDir, f.root);
+    expect(f.reader.listEvents()).toHaveLength(0);
+    const heldState = new RuntimeStore(reopened.db).getMonitorState(
+      'span',
+      f.root,
+    );
+    new RuntimeStore(reopened.db).setMonitorState('span', f.root, {
+      ...heldState,
+      lastObservationAt: new Date(NOW.getTime() - 1_000),
+    });
+    clockTime++;
+    await runtime.tick(f.monitorsDir, f.root);
+    expect(f.reader.listEvents()).toHaveLength(2);
+  });
+
+  it('settles a delayed high event at acquisition plus 15 seconds after reopening', async () => {
+    clockTime += 123;
+    const f = fixture();
+    f.barrier.release();
+    const monitorPath = path.join(f.monitorsDir, 'span', 'MONITOR.md');
+    writeFileSync(
+      monitorPath,
+      readFileSync(monitorPath, 'utf8').replace(
+        'urgency: normal',
+        'urgency: high\nnotify:\n  strategy: throttle\n  suppress-for: 1s',
+      ),
+    );
+    const acquire = f.source.observe;
+    f.source.observe = async (config, context) => {
+      const result = await acquire(config, context);
+      clockTime += 5_000;
+      return result;
+    };
+    await f.runtime.tick(f.monitorsDir, f.root);
+    f.writer.client.close();
+    const reopened = f.connect();
+    const runtime = f.makeRuntime(new RuntimeStore(reopened.db));
+    clockTime = NOW.getTime() + 5_123 + 14_999;
+    expect(f.sessions).toHaveLength(2);
+    for (const session of f.sessions) {
+      expect(
+        runtime.claimDelivery(session.id, 'turn-interruptible'),
+      ).toBeNull();
+    }
+    clockTime += 1;
+    for (const session of f.sessions) {
+      expect(
+        runtime.claimDelivery(session.id, 'turn-interruptible')?.events,
+      ).toHaveLength(1);
+    }
+  });
+
+  it('keeps the original acquisition time when retained work is retried after reopening', async () => {
+    const f = fixture();
+    f.barrier.release();
+    const acquire = f.source.observe;
+    f.source.observe = async (config, context) => {
+      const result = await acquire(config, context);
+      clockTime += 5_123;
+      return result;
+    };
+    f.writer.client.exec(
+      "CREATE TRIGGER fail_acquisition BEFORE INSERT ON monitor_events BEGIN SELECT RAISE(ABORT, 'retry'); END",
+    );
+    await f.runtime.tick(f.monitorsDir, f.root);
+    expect(f.reader.listMaterializationRetries()).toHaveLength(3);
+    f.writer.client.exec('DROP TRIGGER fail_acquisition');
+    f.writer.client.close();
+    const reopened = f.connect();
+    const runtime = f.makeRuntime(new RuntimeStore(reopened.db));
+    clockTime = NOW.getTime() + 8_000;
+    await runtime.tick(f.monitorsDir, f.root);
+    expect(
+      f.reader.listEvents().map((event) => event.acquiredAt?.getTime()),
+    ).toEqual(Array(3).fill(NOW.getTime() + 5_123));
   });
 });
