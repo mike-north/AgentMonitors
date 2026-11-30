@@ -462,6 +462,11 @@ function canonicalize(value: unknown): unknown {
  */
 const SCHEDULING_ONLY_WATCH_KEYS: readonly string[] = ['interval'];
 
+/** Legacy retained revisions may lack permission or contain invalid data. */
+function permitsWake(value: unknown): boolean {
+  return value === true;
+}
+
 /**
  * A short content fingerprint of the parts of a monitor's definition that decide
  * what an event IS: how it was observed, what it carries, and how it is
@@ -757,6 +762,7 @@ function toDeliveryEventSummary(
   const diffText = perRecipientDiffs.get(event.id) ?? event.diffText;
   return {
     eventId: event.id,
+    wakeOnDelivery: event.wakeOnDelivery ?? false,
     monitorId: event.monitorId,
     title: event.title,
     summary: recipientSummary(event, digests),
@@ -7185,6 +7191,9 @@ export class AgentMonitorRuntime {
         // re-scanning monitor definitions (G10 PR-B, 002 §1.1.7). Defaults to
         // `incremental` when the monitor omits the field.
         baselineStrategy: input.monitor.frontmatter.baselineStrategy,
+        // Only affirmative permission in the captured revision can authorize wake;
+        // older retained observations may lack the field.
+        wakeOnDelivery: permitsWake(input.monitor.frontmatter.wakeOnDelivery),
         // The definition-content fingerprint (issue #451) — computed from
         // `input.monitor`, the SAME per-observation snapshot `urgency`/`title`/
         // `body` above were captured from, never a live re-scan.

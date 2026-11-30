@@ -9,6 +9,15 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-28 — Host adapter and event wake permission (001 §3.8, 002 §11, 006 §11) — Refs #684
+
+Frontmatter validation and revision-bound event permission are current. The shared path helper,
+lifecycle map, and durable session binding are implemented; reservation decisions and transport
+behavior remain target.
+The session binding is all-or-none: same-workspace refresh preserves it, while explicit invalidation
+or a workspace change without fresh verification clears it. The lifecycle map describes bookkeeping,
+not advisory injection.
+
 ## 2026-11-28 — Daemon-verified Codex push (002 §11.5, 006 §11, roadmap G19) — Refs #683
 
 Push targets lead sessions whose hook identity and workspace are verified against a loaded thread

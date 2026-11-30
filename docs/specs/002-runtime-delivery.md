@@ -3186,10 +3186,10 @@ daemon-side application error is surfaced verbatim rather than masked as "daemon
 
 ### 11.1 The `AgentRuntimeAdapter` contract
 
-Every agent integration is defined as an `AgentRuntimeAdapter` object with four members:
+Every host integration is defined as an `AgentRuntimeAdapter` object with five members:
 
 - `name: string` — unique identifier for the adapter
-- `hookEventMap: Record<AgentLifecycleEvent, string>` — maps each `AgentLifecycleEvent` to the string hook name used by the target agent runtime
+- `hookEventMap: Partial<Record<AgentLifecycleEvent, string>>` — maps supported lifecycle events to host hook names for bookkeeping; unsupported points are omitted and a mapping does not guarantee advisory injection
 - `defaultHookStatePath(input): string` — computes the default path for the hook-state file
 - `createSessionInput(input): OpenSessionInput` — builds the `OpenSessionInput` to pass to `runtime.openSession()`
 - `materializeHookState(state): Record<string, unknown>` — serializes `SessionHookState` to a JSON-serializable object for writing to disk
@@ -3198,7 +3198,7 @@ Verified: `libs/core/src/adapter/types.ts` — `AgentRuntimeAdapter` interface (
 
 ### 11.2 The `claudeCodeAdapter`
 
-The only built-in adapter is `claudeCodeAdapter` (name: `'claude-code'`). It is registered by default in `AgentMonitorRuntime` and is the adapter used by all CLI commands.
+The built-in exports are `claudeCodeAdapter` (name: `'claude-code'`) and `codexAdapter` (name: `'codex'`). `claudeCodeAdapter` is registered by default in `AgentMonitorRuntime` and is the adapter used by the current CLI commands.
 
 The `hookEventMap` maps delivery and session lifecycle events to Claude Code hook names:
 
@@ -3228,7 +3228,7 @@ The default hook-state path is derived by `defaultHookStatePath()`:
 
 `<encoded-host-session-id>` is the `hostSessionId` with each character that is not in `[A-Za-z0-9_-]` replaced by `~<hex-codepoint>` (zero-padded to 2 digits). The strings `.` and `..` are additionally escaped to prevent path traversal. An empty encoded result becomes `_empty`.
 
-Verified: `libs/core/src/adapter/claude.ts` — `safeSessionPathSegment()` (lines 4–27); `defaultHookStatePath()` (lines 40–49).
+Verified: `libs/core/src/adapter/hook-state-path.ts` — `defaultHookStatePath()`, shared by the host adapters.
 
 > **Status: current** (Refs #336). `.agentmonitors/` is host-agnostic runtime state, not
 > source-controlled project content: `defaultHookStatePath()` derives its location, and `refreshHookState()` creates it (via `writeJsonAtomic()`'s parent-`mkdir`) the moment a session
@@ -3247,9 +3247,17 @@ Verified: `libs/core/src/adapter/claude.ts` — `safeSessionPathSegment()` (line
 
 `materializeHookState()` passes through all `SessionHookState` fields unchanged. The on-disk JSON object therefore contains: `sessionId`, `updatedAt`, `unread` (with `low`, `normal`, `high`, `total`), `hasPendingHigh`, `hasPendingNormal`, `hasPendingLow`, `latestHighTitles`.
 
-Verified: `libs/core/src/adapter/claude.ts` — `materializeHookState()` (lines 71–81).
+Verified: `libs/core/src/adapter/claude.ts` and `libs/core/src/adapter/codex.ts` — `materializeHookState()`.
 
 ### 11.5 Codex adapter (_target_)
+
+The lifecycle mapping and hook-state projection are implemented in
+`libs/core/src/adapter/codex.ts`; the transport and reservation-wide wake
+decision remain target. Session records can persist a verified control socket
+path and thread identity as a complete binding. Omission preserves a binding on
+same-workspace refresh; a workspace change without a fresh binding or an explicit
+null clears it. Materialized monitor events retain their revision's
+`wake-on-delivery` permission, with legacy events defaulting to false.
 
 A second, Codex adapter serves CLI and desktop with the lifecycle and fallback contract in
 [006 §11.3](./006-agent-integration.md#113-the-matrix) and

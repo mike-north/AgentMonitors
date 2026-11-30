@@ -860,6 +860,8 @@ describe('opening agent_sessions written by a released version (002 §2.7)', () 
         expect(row).toEqual({
           ...before[index],
           registration_sequence: null,
+          control_socket_path: null,
+          thread_id: null,
         });
       });
       migrated.close();
