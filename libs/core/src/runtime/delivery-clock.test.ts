@@ -14,7 +14,7 @@ it('uses one decision clock for previews, diagnosis, and reservation without shi
   const db = createDb(':memory:');
   try {
     const store = new RuntimeStore(db);
-    let now = new Date('2026-01-01T00:00:14.999Z');
+    let now = new Date('2026-01-01T00:00:15.998Z');
     const runtime = new AgentMonitorRuntime(
       store,
       new SourceRegistry(),
@@ -56,7 +56,7 @@ it('uses one decision clock for previews, diagnosis, and reservation without shi
       urgency: 'normal',
       title: 'normal',
     });
-    // 002 §9.1: before 15 seconds neither preview nor reservation may surface high work.
+    // 002 §9.1: the legacy second's last millisecond is the conservative origin.
     const projectedBefore = Date.now();
     const beforeBoundary = runtime.refreshHookState(session);
     expect(beforeBoundary.hasPendingHigh).toBe(false);

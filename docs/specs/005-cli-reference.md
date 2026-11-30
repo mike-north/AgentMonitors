@@ -19,7 +19,7 @@ Structured-output commands — `events list`, `scan`, `monitor history`, `monito
 | Value  | Description                                                                                                                                                                                                                                                   |
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `toon` | TOON (Token-Oriented Object Notation) — a compact, human-readable encoding optimised for agent context windows. Losslessly encodes the same data model as JSON with ~40% fewer tokens for typical monitor output shapes. Uses `@toon-format/toon` `encode()`. |
-| `json` | JSON (`JSON.stringify(value, null, 2)`). **Byte-for-byte unchanged** — always produces identical output to the pre-toon behaviour. All existing JSON consumers and tests are unaffected.                                                                      |
+| `json` | JSON (`JSON.stringify(value, null, 2)`). Adding TOON did not change JSON rendering; later additions to individual command data models are documented with those commands.                                                                                     |
 | `text` | Human-readable plain text (columnar tables, one record per line). Intended for interactive terminal use by authors.                                                                                                                                           |
 
 **Default (auto-detect):** when `--format` is omitted, the CLI detects whether it is running inside an agentic TUI (agent context) or an interactive human terminal, and selects the appropriate format automatically:
@@ -31,7 +31,7 @@ Structured-output commands — `events list`, `scan`, `monitor history`, `monito
 **Design invariants:**
 
 - TOON is a **terminal rendering transform only** — durable storage (SQLite `monitor_events`, snapshots, source state, hook-state files) and the daemon IPC wire remain JSON everywhere.
-- `--format json` is never changed. TOON support is purely additive from a JSON consumer's perspective.
+- TOON support itself does not change `--format json`; individual command data models can evolve.
 - TOON round-trips losslessly: `decode(encode(value))` equals the original JSON value. Tests assert this property for every structured-output command.
 
 ### In-process vs. socket commands
@@ -720,6 +720,9 @@ agentmonitors monitor explain <monitorId> [--dir <path>] [--workspace <path>] [-
 | `--history-limit <n>` | `10`                | Observation history rows included in structured output                                            |
 | `--event-limit <n>`   | `10`                | Materialized event rows included in structured output                                             |
 | `--format`            | auto (see §1)       | `toon`, `text` (stage summary), or `json` (full report)                                           |
+
+JSON/toon `events[]` are `MonitorEventRecord`s and carry the same `acquiredAt` field as
+`events list` (ISO-8601 source-return time for a poll with recorded acquisition, otherwise `null`).
 
 Text output prints one line per stage with a status glyph, followed by a verdict:
 
@@ -1710,6 +1713,12 @@ is already a field on the returned `MonitorEventRecord`, and those formats do no
 in the same way.
 
 **JSON output (`--format json`):** `MonitorEventRecord[]` array. Each element carries a
+`acquiredAt` field: an ISO-8601 source-return timestamp for a poll with recorded acquisition,
+or `null` for legacy and non-poll events. TOON carries the same value. For a poll event,
+`createdAt` remains the observation's tick provenance; other producers keep their own
+`createdAt` rules.
+
+Each element also carries a
 `deliveryState?: 'unread' | 'claimed' | 'acknowledged'` field reporting the **requesting session's**
 delivery state for that event (002 §7). Present only because this query is always session-scoped
 (`--session` is required); a hypothetical unscoped `listEvents()` call in core has no single

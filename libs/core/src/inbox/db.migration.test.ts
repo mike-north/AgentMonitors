@@ -418,6 +418,52 @@ const legacyEventsDDL = `CREATE TABLE monitor_events (
   query_scope TEXT NOT NULL DEFAULT '{}', tags TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL
 )`;
+
+it('adds nullable acquisition time without rewriting earlier event rows', () => {
+  const filename = tempDbPath();
+  const raw = new Database(filename);
+  // The immediately preceding event shape, without invoking the migration under test.
+  raw.exec(`CREATE TABLE monitor_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+    workspace_path TEXT, monitor_id TEXT NOT NULL, source_name TEXT NOT NULL,
+    urgency TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '{}',
+    snapshot_metadata TEXT NOT NULL DEFAULT '{}', snapshot_text TEXT, diff_text TEXT,
+    object_key TEXT, baseline_strategy TEXT, wake_on_delivery INTEGER NOT NULL DEFAULT 0,
+    query_scope TEXT NOT NULL DEFAULT '{}', tags TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL, admission_sequence INTEGER, definition_fingerprint TEXT
+  )`);
+  raw
+    .prepare(
+      "INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at) VALUES ('old', 'm', 's', 'high', 'old event', 1)",
+    )
+    .run();
+  raw.close();
+  for (const opening of [1, 2]) {
+    const db = createDb(filename);
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    migrationClients.add(client);
+    expect(
+      client
+        .prepare(
+          'SELECT id, title, created_at, acquired_at_ms FROM monitor_events WHERE id = ?',
+        )
+        .get('old'),
+      `open ${opening}`,
+    ).toEqual({
+      id: 'old',
+      title: 'old event',
+      created_at: 1,
+      acquired_at_ms: null,
+    });
+    expect(new RuntimeStore(db).listEvents()[0]).toMatchObject({
+      id: 'old',
+      createdAt: new Date(1000),
+      acquiredAt: null,
+    });
+    client.close();
+  }
+});
 const legacySnapshotsDDL = `CREATE TABLE monitor_snapshots (
   id TEXT PRIMARY KEY, workspace_path TEXT, monitor_id TEXT NOT NULL,
   object_key TEXT NOT NULL, event_id TEXT NOT NULL, content TEXT NOT NULL,
@@ -759,10 +805,12 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
               admission_sequence: admissionSequence,
               definition_fingerprint: fingerprint,
               wake_on_delivery: wakeOnDelivery,
+              acquired_at_ms: acquiredAt,
               ...publicRow
             } = row;
             expect(admissionSequence ?? null).toBeNull();
             expect(fingerprint ?? null).toBeNull();
+            expect(acquiredAt ?? null).toBeNull();
             if (table === 'monitor_events') expect(wakeOnDelivery).toBe(0);
             return publicRow;
           }),
@@ -775,6 +823,7 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
               admission_sequence: _admissionSequence,
               definition_fingerprint: _fingerprint,
               wake_on_delivery: _wakeOnDelivery,
+              acquired_at_ms: _acquiredAt,
               ...publicRow
             } = row;
             return publicRow;

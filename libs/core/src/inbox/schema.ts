@@ -71,6 +71,8 @@ export const agentSessions = sqliteTable('agent_sessions', {
  * Public event IDs remain stable references for projections and delivery state.
  */
 export const monitorEvents = sqliteTable('monitor_events', {
+  /** Acquisition clock for pacing; null for events written before it was recorded. */
+  acquiredAt: integer('acquired_at_ms', { mode: 'timestamp_ms' }),
   sequence: integer('sequence').primaryKey({ autoIncrement: true }),
   id: text('id').notNull().unique(),
   workspacePath: text('workspace_path'),

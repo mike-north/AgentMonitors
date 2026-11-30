@@ -455,11 +455,12 @@ delta for an away recipient).
 
 **Event order and equal-time endpoints.** Event delivery, `net` endpoint selection,
 claimed cursor advancement and event listings order by persisted observation `created_at`
-first, then private SQLite `monitor_events.sequence`. Timestamps remain second-precision;
+first, then private SQLite `monitor_events.sequence`. Observation timestamps remain second-precision;
 this does not recover discarded millisecond observation ordering. The sequence resolves
 only equal persisted timestamps by committed materialization order across writers. A
 later insertion with an earlier observation timestamp does not displace a newer-observed
-endpoint. Public event IDs and `MonitorEventRecord` shapes are unchanged.
+endpoint. Public event IDs and the ordering-related `MonitorEventRecord` fields are unchanged;
+the record also carries the separate acquisition field described in §9.1.
 
 The pure collapse decision consumes candidates already in canonical equal-time order.
 Store pending/unread queries establish this order; preview filtering and transport caps
@@ -1734,9 +1735,11 @@ Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle bra
 
 ### 4.3 Debounce semantics
 
-For `debounce`: incoming observations are accumulated in a pending batch; each new observation resets the batch's `dueAt` time to `observedAt + settle-for`; a later runtime tick at or after that due time flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
+For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation (§4.1) and policy edits (§4.6) may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
 
 Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush path (lines 499–508) and accumulation paths (lines 540–561).
+
+For example, a source returning at 12:00:05.123 with a 15-second debounce has a natural deadline of 12:00:20.123, regardless of when its tick began. `poll-admission.test.ts` checks delayed acquisition, the deadline, and reopening the store.
 
 The pending debounce state uses the `PendingDebounceState` shape: `{ observations: StoredObservationEnvelope[]; dueAt: string }`.
 
@@ -2767,7 +2770,9 @@ urgency edits, multiple monitors sharing an object key, independent reminder coa
 
 At `turn-interruptible`, the runtime **MUST** deliver all pending high-urgency events that have aged past the 15-second settle window (`DEFAULT_HIGH_URGENCY_SETTLE_MS`). The delivery payload **MUST** summarize the concrete events (titles and summaries), not just emit a generic reminder. The `DeliveryClaim` will have `mode: 'delivery'` and include a populated `events` array.
 
-The age window is measured from the event's recorded observation time, which for a poll is the time of the tick that produced it. Event timestamps are stored at whole-second precision. For this age check, the runtime **MUST** treat each timestamp as the final millisecond of its recorded second, so the stored precision cannot make the event eligible before the recorded instant plus the full window. This also applies to previously stored events and after reopening the database; delivery can consequently be delayed by less than one second. Hook-state eligibility and delivery diagnosis use the same bound. For example, an event recorded at 12:00:00 is eligible at 12:00:15.999, not 12:00:15.998. The boundary and reopening cases are tested in `diagnose-hook-delivery.test.ts`; `delivery-clock.test.ts` checks hook state, preview and reservation against the same decision clock.
+For a poll with a recorded acquisition time, the age window starts when `observe()` returned, persisted separately at millisecond precision and retained across restart and materialization retry. The tick remains the event's observation time for provenance, ordering, cursors and history. Older events have no acquisition time: their source delay cannot be recovered, so the runtime uses the final millisecond of the recorded observation second as the best available bound. For example, a legacy event recorded at 12:00:00 is eligible at 12:00:15.999, not 12:00:15.998. The acquisition guarantee applies to observations recorded with the new timestamp; the legacy rule does not compensate for source delay. Hook-state eligibility and delivery diagnosis use the same origin. Direct posts retain their immediate eligibility (§7.2).
+
+An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `poll-admission.test.ts` checks this boundary for two recipients after reopening; `delivery-clock.test.ts` covers the legacy boundary and the shared decision surfaces.
 
 Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, and `diffText`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
 
@@ -3429,27 +3434,28 @@ Verified: `libs/core/src/inbox/schema.ts` (entire file); `libs/core/src/inbox/db
 
 Corresponds to the `monitorEvents` Drizzle table. One row per materialized observation. Rows are immutable after insertion.
 
-| Column                   | Type                     | Notes                                           |
-| ------------------------ | ------------------------ | ----------------------------------------------- |
-| `sequence`               | INTEGER PK AUTOINCREMENT | Private equal-time materialization tie-break    |
-| `id`                     | TEXT NOT NULL UNIQUE     | Public ULID identity                            |
-| `workspace_path`         | TEXT nullable            | Path to the workspace; `NULL` for global events |
-| `monitor_id`             | TEXT NOT NULL            | Stable monitor identifier                       |
-| `source_name`            | TEXT NOT NULL            | Source plugin name                              |
-| `urgency`                | TEXT NOT NULL            | `low \| normal \| high`                         |
-| `title`                  | TEXT NOT NULL            |                                                 |
-| `body`                   | TEXT NOT NULL            | Defaults to `''`                                |
-| `summary`                | TEXT NOT NULL            | Defaults to `''`                                |
-| `payload`                | TEXT NOT NULL            | JSON; defaults to `{}`                          |
-| `snapshot_metadata`      | TEXT NOT NULL            | JSON; defaults to `{}`                          |
-| `snapshot_text`          | TEXT nullable            | Full snapshot content if provided               |
-| `diff_text`              | TEXT nullable            | Line-level diff vs. previous snapshot           |
-| `object_key`             | TEXT nullable            | Snapshot and diff keying                        |
-| `query_scope`            | TEXT NOT NULL            | JSON; defaults to `{}`                          |
-| `tags`                   | TEXT NOT NULL            | JSON array; defaults to `[]`                    |
-| `created_at`             | INTEGER NOT NULL         | Observation timestamp                           |
-| `admission_sequence`     | INTEGER nullable         | Retry admission position; see below (§2)        |
-| `definition_fingerprint` | TEXT nullable            | Observing definition's fingerprint (§5.3)       |
+| Column                   | Type                     | Notes                                                                                                          |
+| ------------------------ | ------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `sequence`               | INTEGER PK AUTOINCREMENT | Private equal-time materialization tie-break                                                                   |
+| `id`                     | TEXT NOT NULL UNIQUE     | Public ULID identity                                                                                           |
+| `workspace_path`         | TEXT nullable            | Path to the workspace; `NULL` for global events                                                                |
+| `monitor_id`             | TEXT NOT NULL            | Stable monitor identifier                                                                                      |
+| `source_name`            | TEXT NOT NULL            | Source plugin name                                                                                             |
+| `urgency`                | TEXT NOT NULL            | `low \| normal \| high`                                                                                        |
+| `title`                  | TEXT NOT NULL            |                                                                                                                |
+| `body`                   | TEXT NOT NULL            | Defaults to `''`                                                                                               |
+| `summary`                | TEXT NOT NULL            | Defaults to `''`                                                                                               |
+| `payload`                | TEXT NOT NULL            | JSON; defaults to `{}`                                                                                         |
+| `snapshot_metadata`      | TEXT NOT NULL            | JSON; defaults to `{}`                                                                                         |
+| `snapshot_text`          | TEXT nullable            | Full snapshot content if provided                                                                              |
+| `diff_text`              | TEXT nullable            | Line-level diff vs. previous snapshot                                                                          |
+| `object_key`             | TEXT nullable            | Snapshot and diff keying                                                                                       |
+| `query_scope`            | TEXT NOT NULL            | JSON; defaults to `{}`                                                                                         |
+| `tags`                   | TEXT NOT NULL            | JSON array; defaults to `[]`                                                                                   |
+| `created_at`             | INTEGER NOT NULL         | Observation timestamp                                                                                          |
+| `acquired_at_ms`         | INTEGER nullable         | Poll source-return time in epoch milliseconds; separate from `created_at`, NULL for legacy and non-poll events |
+| `admission_sequence`     | INTEGER nullable         | Retry admission position; see below (§2)                                                                       |
+| `definition_fingerprint` | TEXT nullable            | Observing definition's fingerprint (§5.3)                                                                      |
 
 `admission_sequence` is set only on an event completed from the retry outbox: the position its
 retry reserved in the materialization order when it was queued (`0` for a retry queued before

@@ -998,6 +998,7 @@ export interface MonitorDoctorReport {
 
 // @public (undocumented)
 export interface MonitorEventRecord {
+    acquiredAt?: Date | null;
     baselineStrategy: 'incremental' | 'net' | null;
     // (undocumented)
     body: string;
@@ -2080,6 +2081,7 @@ export interface SpawnedProcessTarget {
 
 // @public (undocumented)
 export interface StoredObservationEnvelope {
+    acquiredAtMs?: number | undefined;
     effectiveUrgency: Urgency;
     // (undocumented)
     monitor: MonitorDefinition;
