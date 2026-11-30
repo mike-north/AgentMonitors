@@ -779,8 +779,8 @@ describe.each(hosts)(
           }).id;
         // 002 §6 and §9: only leads receive projections; high settles for 15 seconds.
         // 002 §9.1 fixes the settle boundary at 15 seconds, inclusive.
-        // The store records createdAt to whole seconds; align each boundary insert.
-        decisionNow = new Date(Math.floor(Date.now() / 1_000) * 1_000);
+        // The latest instant in a stored second is eligible at this boundary.
+        decisionNow = new Date(Math.floor(Date.now() / 1_000) * 1_000 + 999);
         const high = insert('high', 'high-settled', 15_000);
         const normal = insert('normal', 'normal', 20_000);
         const low = insert('low', 'low', 20_000);
@@ -855,7 +855,10 @@ describe.each(hosts)(
         ).toEqual([]);
         // 002 §9.1.1 holds the normal reminder while new high work settles.
         // One millisecond before the 15-second boundary remains ineligible.
-        decisionNow = new Date(Math.floor(Date.now() / 1_000) * 1_000 + 999);
+        const observationTime = new Date(
+          Math.floor(Date.now() / 1_000) * 1_000 + 999,
+        );
+        decisionNow = new Date(observationTime.getTime() + 14_999);
         const unsettled = insert('high', 'high-unsettled', 14_999);
         const heldNormal = insert('normal', 'normal-held', 0);
         expect(
@@ -886,7 +889,7 @@ describe.each(hosts)(
             expect.objectContaining({ id: heldNormal }),
           ]),
         );
-        decisionNow = new Date(decisionNow.getTime() + 1);
+        decisionNow = new Date(observationTime.getTime() + 15_000);
         const retained = await deliver(
           host.name,
           workspace,

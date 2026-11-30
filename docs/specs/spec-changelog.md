@@ -9,6 +9,10 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-30 — Conservative delivery age (002 §9.1) — Refs #699
+
+High-urgency delivery measures its window from the recorded observation time (the producing tick for a poll). It uses the end of the stored timestamp's second as its age origin, including for existing rows, so second-precision storage cannot make eligibility early relative to that recorded time. Hook state and diagnosis share the bound.
+
 ## 2026-11-29 — Stable Codex hook command identity (005 §2 and §15, 006 §11.8) — Refs #700
 
 Codex bootstrap records the installing Node and CLI entry as absolute shell arguments, migrates
