@@ -394,6 +394,7 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
 
 describe('the watcher drain drops retained work for a retired verify artifact', () => {
   it('drops the retired retry before its next pull, then pulls newer input', async () => {
+    stubClock('real-time');
     const { root, monitorsDir, openDb } = createRetryDatabase(TEMP_PREFIX);
     writeArtifactMonitor(monitorsDir, 'artifact-watch', MONITOR_ID);
     const { client, store } = openDb();

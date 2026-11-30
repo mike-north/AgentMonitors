@@ -272,6 +272,7 @@ describe('repairing a terminal retry for a retired verify artifact', () => {
 
 describe('a watcher paused on a terminal retry for a retired verify artifact', () => {
   it('wakes when the retry is removed as cleanup and pulls newer input', async () => {
+    stubClock('real-time');
     const { root, monitorsDir, openDb } = createRetryDatabase(TEMP_PREFIX);
     writeArtifactMonitor(monitorsDir, 'artifact-watch', MONITOR_ID);
     const { client, store } = openDb();

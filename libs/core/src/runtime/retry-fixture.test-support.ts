@@ -18,19 +18,22 @@ import { RuntimeStore } from './store.js';
 export const RETRY_START_MS = Date.parse('2026-08-13T18:00:00.100Z');
 
 /** Keep native Date instances for retry envelopes and leave timers running. @internal */
-export function stubClock() {
-  let time = RETRY_START_MS;
+export function stubClock(mode: 'fixed' | 'real-time' = 'fixed') {
+  const readTime =
+    mode === 'real-time' ? Date.now.bind(Date) : () => RETRY_START_MS;
+  let offset = 0;
+  const now = () => readTime() + offset;
   vi.stubGlobal(
     'Date',
     new Proxy(Date, {
       construct(target, args: unknown[]) {
         return Reflect.construct(
           target,
-          args.length === 0 ? [time] : args,
+          args.length === 0 ? [now()] : args,
         ) as Date;
       },
       get(target, key, receiver: unknown): unknown {
-        return key === 'now' ? () => time : Reflect.get(target, key, receiver);
+        return key === 'now' ? now : Reflect.get(target, key, receiver);
       },
     }),
   );
@@ -39,7 +42,7 @@ export function stubClock() {
   });
   return {
     advance(ms: number) {
-      time += ms;
+      offset += ms;
     },
   };
 }

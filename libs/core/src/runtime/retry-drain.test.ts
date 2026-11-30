@@ -470,6 +470,7 @@ describe('poll intake waits for retained work', () => {
 
 describe('watch intake waits for retained work', () => {
   it('drains a retained batch before pulling the next batch', async () => {
+    stubClock('real-time');
     const { root, monitorsDir, openDb } = createRetryDatabase(
       'agentmon-retry-drain-',
     );
@@ -540,6 +541,7 @@ describe('watch intake when a failed attempt cannot be recorded', () => {
    * attempts, `onError` calls and `errored` rows per second; 008 §8).
    */
   it('waits instead of spinning when recording the failed attempt also fails', async () => {
+    stubClock('real-time');
     const { root, monitorsDir, openDb } = createRetryDatabase(
       'agentmon-retry-drain-',
     );
