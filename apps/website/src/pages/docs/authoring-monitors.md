@@ -335,6 +335,13 @@ want a source to be able to raise urgency on its own.
 > pending" reminder for `normal` is available on demand via `agentmonitors hook claim`, but the
 > standard plugin does not auto-inject it mid-turn.)
 
+## `wake-on-delivery`
+
+`wake-on-delivery` is an optional boolean that defaults to `false`. Setting it to `true`
+permits a supported delivery transport to start an idle session's turn to deliver the
+monitor's events. `wake-on-delivery` has no effect on Codex 0.172.0. Idle Codex delivery
+goes through hooks.
+
 ## Notify strategies
 
 The `notify:` block controls delivery timing. Omit it for immediate delivery.

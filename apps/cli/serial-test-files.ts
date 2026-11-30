@@ -12,6 +12,8 @@ export const serialTestFiles = [
   'src/commands/cli.docker.test.ts',
   // Waits for a real channel subprocess to exit on its own.
   'src/channel-shutdown.integration.test.ts',
+  // Installed hooks and daemon IPC require the serial subprocess budget.
+  'src/delivery-parity.integration.test.ts',
   'src/commands/transport-health.integration.test.ts',
   'src/commands/held-notify.integration.test.ts',
   // Preset subprocess captures share the daemon suites' CPU-isolation need.

@@ -23,13 +23,29 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { expect, it } from 'vitest';
 import { parse } from 'yaml';
-import { realUserPaths } from './test-isolation/paths.mjs';
+import {
+  applyEnvironment,
+  isolatedEnvironment,
+  realUserPaths,
+} from './test-isolation/paths.mjs';
 import {
   allGuardedVitestConfigPaths,
   importVitestConfig,
 } from './vitest-pass-with-no-tests.mjs';
 
 const repo = resolve(import.meta.dirname, '..');
+
+it('clears an inherited Codex home before a test can resolve its control socket', () => {
+  const inherited = process.env['CODEX_HOME'];
+  try {
+    process.env['CODEX_HOME'] = join(tmpdir(), 'synthetic-codex-home');
+    const { CODEX_HOME } = isolatedEnvironment(tmpdir(), dirname(tmpdir()));
+    applyEnvironment({ CODEX_HOME });
+    expect(process.env['CODEX_HOME']).toBeUndefined();
+  } finally {
+    applyEnvironment({ CODEX_HOME: inherited });
+  }
+});
 
 /** Private workspace packages also need defaults, even outside the publisher inventory. */
 function isolationConfigPaths(): string[] {

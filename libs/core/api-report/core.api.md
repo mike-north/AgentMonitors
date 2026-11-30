@@ -16,6 +16,7 @@ export class AgentMonitorRuntime {
     options?: {
         sessionDormancyMs?: number;
         deliveryReservationTtlMs?: number;
+        deliveryDecisionNow?: () => Date;
     });
     acknowledgeSession(sessionId: string, eventIds?: string[]): void;
     // (undocumented)
@@ -56,13 +57,16 @@ export class AgentMonitorRuntime {
         runId: string;
         now?: Date;
     }): VerifyArtifactCleanupResult;
-    reserveDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number): DeliveryReservation | null;
+    reserveDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number, options?: {
+        passive?: boolean;
+    }): DeliveryReservation | null;
     retractObjectEvents(input: {
         workspacePath?: string | null;
         monitorId: string;
         objectKey: string;
         eventIds: string[];
     }): number;
+    setSessionTransportBinding(sessionId: string, workspacePath: string, binding: AgentSessionRecord['transportBinding'] | null): boolean;
     skipMaterializationRetry(input: MaterializationRetrySkipInput): MaterializationRetryRepairResult;
     // (undocumented)
     status(): RuntimeStatus;
@@ -95,8 +99,7 @@ export interface AgentRuntimeAdapter {
         workspacePath?: string;
         hostSessionId: string;
     }): string;
-    // (undocumented)
-    readonly hookEventMap: Record<AgentLifecycleEvent, string>;
+    readonly hookEventMap: Partial<Record<AgentLifecycleEvent, string>>;
     // (undocumented)
     materializeHookState(state: SessionHookState): Record<string, unknown>;
     // (undocumented)
@@ -129,6 +132,7 @@ export interface AgentSessionRecord {
     role: AgentSessionRole;
     // (undocumented)
     status: AgentSessionStatus;
+    transportBinding?: TransportBinding;
     // (undocumented)
     updatedAt: Date;
     // (undocumented)
@@ -182,14 +186,19 @@ export function classifyReminderHold(urgency: 'normal' | 'low', unreadCount: num
 // @public
 export function classifySettleWindowHold(pendingHighCreatedAt: readonly Date[], unreadCount: number, now: Date, settleMs: number): HookDeliveryHold | null;
 
-// @public (undocumented)
-export const claudeCodeAdapter: AgentRuntimeAdapter;
+// @public
+export const claudeCodeAdapter: AgentRuntimeAdapter & {
+    readonly hookEventMap: Record<AgentLifecycleEvent, string>;
+};
 
 // @public
 export interface ClaudeInterpretAdapterOptions {
     readonly command?: string;
     readonly timeoutMs?: number;
 }
+
+// @public
+export const codexAdapter: AgentRuntimeAdapter;
 
 // @public
 export interface CommandLifeToken {
@@ -294,6 +303,7 @@ export interface DeliveryEventSummary {
     title: string;
     // (undocumented)
     urgency: Urgency;
+    wakeOnDelivery?: boolean;
 }
 
 // @public (undocumented)
@@ -304,8 +314,10 @@ export type DeliveryMode = 'delivery' | 'recap';
 
 // @public
 export interface DeliveryReservation {
+    canWake: boolean;
     // (undocumented)
     claim: DeliveryClaim;
+    expiresAt: number;
     // (undocumented)
     reservationId: string;
 }
@@ -1006,6 +1018,7 @@ export interface MonitorEventRecord {
     title: string;
     // (undocumented)
     urgency: Urgency;
+    wakeOnDelivery?: boolean;
     // (undocumented)
     workspacePath: string | null;
 }
@@ -1107,6 +1120,7 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         incremental: "incremental";
         net: "net";
     }>>;
+    'wake-on-delivery': z.ZodDefault<z.ZodBoolean>;
     tags: z.ZodOptional<z.ZodPreprocess<z.ZodArray<z.ZodString>, unknown>>;
     shape: z.ZodOptional<z.ZodPreprocess<z.ZodObject<{
         derive: z.ZodOptional<z.ZodPreprocess<z.ZodArray<z.ZodObject<{
@@ -1140,6 +1154,7 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         }>>;
     }, z.core.$strip>>;
 }, z.core.$strip>, z.ZodTransform<{
+    wakeOnDelivery: boolean;
     baselineStrategy: "incremental" | "net";
     urgency: "low" | "normal" | "high";
     urgencyMax: "low" | "normal" | "high";
@@ -1181,6 +1196,7 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         type: string;
     };
     'baseline-strategy': "incremental" | "net";
+    'wake-on-delivery': boolean;
     name?: string | undefined;
     urgency?: {
         lo: "low" | "normal" | "high";
@@ -1345,6 +1361,7 @@ export interface OpenSessionInput {
     hostSessionId: string;
     // (undocumented)
     role?: AgentSessionRole;
+    transportBinding?: TransportBinding | null;
     // (undocumented)
     workspacePath?: string;
 }
@@ -1791,6 +1808,7 @@ export class RuntimeStore {
         notifyState?: unknown;
         lastObservationAt?: Date | null;
     }): void;
+    setSessionTransportBinding(sessionId: string, workspacePath: string, binding: AgentSessionRecord['transportBinding'] | null): boolean;
     // @internal
     skipMaterializationRetry(id: string, route: {
         monitorId: string;
@@ -2066,6 +2084,14 @@ export type TransformOutcome = {
     delivered: false;
     value?: undefined;
 };
+
+// @public
+export interface TransportBinding {
+    // (undocumented)
+    controlSocketPath: string;
+    // (undocumented)
+    threadId: string;
+}
 
 // @public
 export interface UnretainedObservationLoss {

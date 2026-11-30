@@ -42,6 +42,9 @@ export const agentSessions = sqliteTable('agent_sessions', {
   role: text('role', { enum: agentSessionRole }).notNull().default('lead'),
   workspacePath: text('workspace_path'),
   hookStatePath: text('hook_state_path').notNull(),
+  // A verified transport binding, independent of the host adapter.
+  controlSocketPath: text('control_socket_path'),
+  threadId: text('thread_id'),
   status: text('status', { enum: agentSessionStatus }).notNull(),
   baselineAt: integer('baseline_at', { mode: 'timestamp' }).notNull(),
   lastActiveAt: integer('last_active_at', { mode: 'timestamp' }).notNull(),
@@ -89,6 +92,10 @@ export const monitorEvents = sqliteTable('monitor_events', {
   baselineStrategy: text('baseline_strategy', {
     enum: ['incremental', 'net'],
   }),
+  // Permission belongs to the event revision, not the current monitor.
+  wakeOnDelivery: integer('wake_on_delivery', { mode: 'boolean' })
+    .notNull()
+    .default(false),
   queryScope: text('query_scope').notNull().default('{}'),
   tags: text('tags').notNull().default('[]'),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),

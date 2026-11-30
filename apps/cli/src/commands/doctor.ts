@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { checkCodexHooks } from '../codex-hook-check.js';
 import { Command, Option } from 'commander';
 import type {
   AgentSessionRecord,
@@ -16,6 +17,7 @@ import {
 } from '../retry-diagnostics.js';
 import { reportError } from '../output.js';
 import { readLocalState } from '../local-state.js';
+import { resolveHookSocket } from '../hook-socket.js';
 import {
   DaemonConnectionError,
   DaemonUnsupportedRequestError,
@@ -26,6 +28,7 @@ import {
   diagnoseHookDeliveryClient,
   doctorReportClient,
   doctorReportInProcess,
+  type CliDoctorReport,
 } from '../runtime-client.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
 import {
@@ -37,9 +40,11 @@ import {
   workspaceMonitorsDir,
 } from '../suggested-commands.js';
 import { resolveDataRoot } from '../workspace-paths.js';
+import { registryFailureAdvice } from '../registry-remediation.js';
 import { getCliVersion } from '../cli-version.js';
 import {
-  readTransportHeartbeats,
+  readTransportHeartbeatsResult,
+  transportRegistryDir,
   type TransportName,
 } from '../transport-heartbeat.js';
 import {
@@ -726,6 +731,8 @@ function notConfiguredRemediation(transport: TransportName): string {
 function transportChecks(
   health: DeliveryTransportHealth,
   hasLeadSession: boolean,
+  hasClaudeLead: boolean,
+  workspaceEnabled: boolean,
 ): DoctorCheck[] {
   const checks: DoctorCheck[] = [];
   const anyConfigured = health.transports.some(
@@ -735,6 +742,14 @@ function transportChecks(
   for (const transport of health.transports) {
     const name = `transport:${transport.name}`;
     if (!transport.configured) {
+      if (health.registryUnverified) {
+        checks.push({
+          name,
+          status: hasLeadSession ? 'fail' : 'skip',
+          detail: `${transport.name} route is unverified because the transport registry could not be inspected.`,
+        });
+        continue;
+      }
       checks.push({
         name,
         status: hasLeadSession ? 'idle' : 'skip',
@@ -744,7 +759,12 @@ function transportChecks(
         // Idle is not the same as "nothing to do" — the reader who hits this
         // first (every fresh setup) still needs a concrete next step, not a
         // bare status glyph (005 §15).
-        remediation: notConfiguredRemediation(transport.name),
+        remediation:
+          !hasClaudeLead && health.codexRoutes.length > 0
+            ? transport.name === 'hook'
+              ? 'Submit a prompt in the Codex session and check `agentmonitors hook deliver --host codex` is installed.'
+              : 'The Claude channel is not used by Codex sessions.'
+            : notConfiguredRemediation(transport.name),
       });
       continue;
     }
@@ -795,7 +815,15 @@ function transportChecks(
   // otherwise the worst case, suppression on a workspace with no heartbeat yet,
   // would exit 0 while nothing can ever arrive.
   const idleVerdict =
-    !hasLeadSession || (!anyConfigured && health.pipelineProblems.length === 0);
+    (!hasLeadSession &&
+      !health.registryUnverified &&
+      !health.pipelineProblems.some(
+        (problem) => problem.code === 'delivery-diagnosis-unavailable',
+      )) ||
+    (!anyConfigured &&
+      (workspaceEnabled || !hasLeadSession) &&
+      health.codexRoutes.length === 0 &&
+      health.pipelineProblems.length === 0);
   checks.push({
     name: 'delivery-verdict',
     status: idleVerdict ? 'idle' : health.deliverable ? 'pass' : 'fail',
@@ -805,9 +833,20 @@ function transportChecks(
       : {
           remediation:
             suppression?.remediation ??
+            health.pipelineProblems.find(
+              (problem) => problem.code === 'registry-unverified',
+            )?.remediation ??
+            health.pipelineProblems.find(
+              (problem) => problem.code === 'delivery-diagnosis-unavailable',
+            )?.remediation ??
+            (health.uncoveredRemediation.length > 0
+              ? health.uncoveredRemediation.join(' ')
+              : undefined) ??
             (health.remediation.length > 0
               ? health.remediation.join(' ')
-              : 'Open a Claude Code session in this workspace so a delivery transport registers itself.'),
+              : health.codexRoutes.length > 0
+                ? 'Submit a prompt in the Codex session and check that its hook is installed.'
+                : 'Open a Claude Code session in this workspace so a delivery transport registers itself.'),
         }),
   });
 
@@ -822,7 +861,7 @@ function transportChecks(
 function renderTransportSection(health: DeliveryTransportHealth): string[] {
   const lines: string[] = ['Delivery transports:'];
   for (const transport of health.transports) {
-    lines.push(`  ${transportLine(transport)}`);
+    lines.push(`  ${transportLine(transport, health.registryUnverified)}`);
     for (const problem of transport.problems) {
       // Pipeline-wide problems are printed once below the rows (from
       // `pipelineProblems`), so a single down daemon does not read as one
@@ -843,16 +882,46 @@ function renderTransportSection(health: DeliveryTransportHealth): string[] {
   return lines;
 }
 
-function transportLine(transport: TransportStatus): string {
+function transportLine(
+  transport: TransportStatus,
+  registryUnverified: boolean,
+): string {
   if (!transport.configured) {
-    return `${transport.name}: not reporting`;
+    return `${transport.name}: ${registryUnverified ? 'unverified (registry unavailable)' : 'not reporting'}`;
   }
+  if (
+    transport.name === 'hook' &&
+    transport.problems.some(
+      (problem) => problem.code === 'hook-workspace-disabled',
+    )
+  )
+    return 'hook: disabled (workspace monitoring is disabled)';
   const state = transport.running ? 'running' : 'stale';
   return `${transport.name}: ${state}  ${transportSummary(transport)}`;
 }
 
+/** Idle delivery on the pinned Codex host uses hooks regardless of active push availability. */
+const CODEX_IDLE_ROUTE = {
+  idleDelivery: 'hooks',
+  wakeOnDelivery: 'no effect on Codex 0.172.0',
+} as const;
+
+/** Report the idle route even when a live binding could not be verified. */
+function codexSessions(
+  health: DeliveryTransportHealth,
+  report: CliDoctorReport,
+) {
+  return health.codexRoutes.map((route) => ({
+    ...route,
+    hostMode: report.codexDelivery?.find(
+      (session) => session.hostSessionId === route.hostSessionId,
+    )?.hostMode ?? { mode: 'unknown' as const },
+    ...CODEX_IDLE_ROUTE,
+  }));
+}
+
 function renderText(
-  report: MonitorDoctorReport,
+  report: CliDoctorReport,
   checks: DoctorCheck[],
   workspace: string,
   daemonRunning: boolean,
@@ -872,6 +941,21 @@ function renderText(
   );
   lines.push('');
   lines.push(...renderTransportSection(health));
+  for (const session of codexSessions(health, report)) {
+    lines.push(
+      `Codex ${JSON.stringify(session.hostSessionId)}: ${session.route}${session.degraded ? ' (degraded)' : ''}.`,
+    );
+    lines.push(
+      `  Host mode: ${session.hostMode.mode}${session.hostMode.cause ? ` (${session.hostMode.cause})` : ''}.`,
+    );
+    if (session.hostMode.fix) lines.push(`  ${session.hostMode.fix}`);
+    lines.push(
+      `  Idle delivery goes through ${session.idleDelivery}. wake-on-delivery has ${session.wakeOnDelivery}.`,
+    );
+    lines.push('  Push is active-turn-only.');
+    if (session.reason) lines.push(`  ${session.reason}`);
+    if (session.remediation) lines.push(`  ${session.remediation}`);
+  }
   lines.push('');
   for (const check of checks) {
     lines.push(`${STATUS_GLYPH[check.status]} ${check.name}: ${check.detail}`);
@@ -928,7 +1012,7 @@ function renderText(
  * ISO strings or `null`; `ok` is `true` iff no check failed.
  */
 function toJson(
-  report: MonitorDoctorReport,
+  report: CliDoctorReport,
   hasActiveLeadSession: boolean,
   checks: DoctorCheck[],
   workspace: string,
@@ -940,6 +1024,7 @@ function toJson(
   const failed = checks.filter((check) => check.status === 'fail').length;
   const skipped = checks.filter((check) => check.status === 'skip').length;
   const idle = checks.filter((check) => check.status === 'idle').length;
+  const codexDelivery = codexSessions(health, report);
   const payload = {
     ok: failed === 0,
     generatedAt: report.generatedAt.toISOString(),
@@ -951,15 +1036,25 @@ function toJson(
     // is not a live recipient — see `buildChecks`'s doc comment for why every
     // gate in this command must agree on the same active set.
     leadSession: hasActiveLeadSession,
+    ...(codexDelivery.length > 0 ? { codexDelivery } : {}),
     // Delivery-transport health (issue #425). `deliveryWillReachThisSession`
     // names the listening METHOD; `deliverable` answers "will anything actually
     // arrive right now" — they differ precisely in the suppression case, which
     // is the one that hid a broken CI signal in the field.
     transports: health.transports.map((transport) => ({
       name: transport.name,
-      configured: transport.configured,
-      running: transport.running,
-      healthy: transport.healthy,
+      configured:
+        health.registryUnverified && !transport.configured
+          ? null
+          : transport.configured,
+      running:
+        health.registryUnverified && !transport.configured
+          ? null
+          : transport.running,
+      healthy:
+        health.registryUnverified && !transport.configured
+          ? null
+          : transport.healthy,
       boundTo: transport.boundTo ?? null,
       version: transport.version ?? null,
       lastDelivery: transport.lastDelivery,
@@ -1025,6 +1120,8 @@ function toJson(
 /** The result of asking the daemon for every lead session's delivery diagnosis. */
 interface DeliveryDiagnosisResult {
   diagnoses: HookDeliveryDiagnosis[];
+  /** A connection failure revokes the daemon snapshot used by the report. */
+  connectionError?: string;
   /**
    * Ids of lead sessions for which at least one lifecycle's diagnosis could
    * not be obtained (e.g. an older daemon that rejects `hook.diagnose` as
@@ -1071,6 +1168,7 @@ export async function gatherDeliveryDiagnoses(
   socketPath: string,
 ): Promise<DeliveryDiagnosisResult> {
   const unavailableSessionIds = new Set<string>();
+  let connectionError: string | undefined;
   const pairs = leadSessions.flatMap((session) =>
     (['turn-interruptible', 'turn-idle'] as const).map((lifecycle) => ({
       session,
@@ -1085,7 +1183,9 @@ export async function gatherDeliveryDiagnoses(
           lifecycle,
           socketPath,
         );
-      } catch {
+      } catch (error) {
+        if (error instanceof DaemonConnectionError)
+          connectionError = error.message;
         unavailableSessionIds.add(session.id);
         return undefined;
       }
@@ -1094,7 +1194,11 @@ export async function gatherDeliveryDiagnoses(
   const diagnoses = results.filter(
     (diagnosis): diagnosis is HookDeliveryDiagnosis => diagnosis !== undefined,
   );
-  return { diagnoses, unavailableSessionIds: [...unavailableSessionIds] };
+  return {
+    diagnoses,
+    unavailableSessionIds: [...unavailableSessionIds],
+    ...(connectionError ? { connectionError } : {}),
+  };
 }
 
 export const doctorCommand = new Command('doctor')
@@ -1155,7 +1259,7 @@ export const doctorCommand = new Command('doctor')
         // `daemon-reachable` detail (issue #382) — undefined on the happy
         // path where there is nothing to report.
         let daemonErrorMessage: string | undefined;
-        let report: MonitorDoctorReport;
+        let report: CliDoctorReport;
         try {
           report = await doctorReportClient(
             { monitorsDir, workspacePath: workspace },
@@ -1194,10 +1298,69 @@ export const doctorCommand = new Command('doctor')
         // through every check/diagnosis/JSON field that gates on "is a
         // session currently open" — see `buildChecks`'s doc comment for why a
         // second, independently-filtered copy is exactly the bug this fixes.
-        const activeLeadSessions = report.leadSessions.filter(
+        let activeLeadSessions = report.leadSessions.filter(
           (session) => session.status === 'active',
         );
 
+        // Delivery-transport health (issue #425). The suppression verdict is a
+        // LIVE question — it depends on which unread events are currently
+        // claimed — so it is only asked when the daemon answered; the persisted
+        // fallback state cannot compute it. When it is unavailable the surface
+        // reports the down daemon instead, which is the dominant problem anyway.
+        const diagnosisResult = daemonRunning
+          ? await gatherDeliveryDiagnoses(activeLeadSessions, socketPath)
+          : { diagnoses: [], unavailableSessionIds: [] };
+        const initiallyDiagnosed = new Set(
+          activeLeadSessions.map((session) => session.id),
+        );
+        const registry = readTransportHeartbeatsResult();
+        const registryPath = transportRegistryDir();
+        const registryAdvice = registry.readFailed
+          ? registryFailureAdvice(registryPath)
+          : undefined;
+        // The push snapshot must follow diagnosis, which may outlive the app-server connection.
+        let codexDelivery: CliDoctorReport['codexDelivery'];
+        let recipientSnapshotUnavailable = false;
+        if (daemonRunning) {
+          try {
+            const latest = await doctorReportClient(
+              { monitorsDir, workspacePath: workspace },
+              socketPath,
+            );
+            codexDelivery = latest.codexDelivery;
+            report = latest;
+            daemonRunning = true;
+            daemonErrorMessage = undefined;
+            activeLeadSessions = latest.leadSessions.filter(
+              (session) => session.status === 'active',
+            );
+          } catch (error) {
+            recipientSnapshotUnavailable = true;
+            if (error instanceof DaemonConnectionError) {
+              daemonRunning = false;
+              daemonErrorMessage = error.message;
+            } else if (!(error instanceof DaemonUnsupportedRequestError)) {
+              daemonErrorMessage =
+                error instanceof Error ? error.message : String(error);
+            }
+          }
+        }
+        const activeIds = new Set(
+          activeLeadSessions.map((session) => session.id),
+        );
+        const diagnoses = diagnosisResult.diagnoses.filter((diagnosis) =>
+          activeIds.has(diagnosis.sessionId),
+        );
+        const unavailableSessionIds = [
+          ...new Set([
+            ...diagnosisResult.unavailableSessionIds.filter((id) =>
+              activeIds.has(id),
+            ),
+            ...activeLeadSessions
+              .filter((session) => !initiallyDiagnosed.has(session.id))
+              .map((session) => session.id),
+          ]),
+        ];
         const checks = buildChecks(
           report,
           activeLeadSessions,
@@ -1206,28 +1369,49 @@ export const doctorCommand = new Command('doctor')
           socketPath,
           daemonErrorMessage,
         );
+        const codexHome = process.env['CODEX_HOME'];
+        checks.push(
+          checkCodexHooks(
+            workspace,
+            codexHome === undefined || codexHome === ''
+              ? path.join(os.homedir(), '.codex')
+              : codexHome,
+            undefined,
+            activeLeadSessions.some((session) => session.adapter === 'codex'),
+          ),
+        );
 
-        // Delivery-transport health (issue #425). The suppression verdict is a
-        // LIVE question — it depends on which unread events are currently
-        // claimed — so it is only asked when the daemon answered; the persisted
-        // fallback state cannot compute it. When it is unavailable the surface
-        // reports the down daemon instead, which is the dominant problem anyway.
-        const { diagnoses, unavailableSessionIds } = daemonRunning
-          ? await gatherDeliveryDiagnoses(activeLeadSessions, socketPath)
-          : { diagnoses: [], unavailableSessionIds: [] };
         const health = computeTransportHealth({
           workspacePath: workspace,
+          workspaceEnabled: state.enabled,
+          hookSocketPath: resolveHookSocket(state),
           socketPath,
           daemonRunning,
+          ...(recipientSnapshotUnavailable
+            ? { recipientSnapshotUnavailable }
+            : {}),
           ...(daemonErrorMessage ? { daemonErrorMessage } : {}),
           leadHostSessionIds: activeLeadSessions.map(
             (session) => session.hostSessionId,
           ),
+          leadSessions: activeLeadSessions,
+          ...(codexDelivery ? { codexDelivery } : {}),
           // A PURE read (issue #425 review): `doctor` never reaps. Reaping
           // here let the diagnostic erase its own evidence — a second run
           // found no record and exited 0 with nothing actually recovered —
           // and contradicted 005 §15's "diagnoses only, never mutates".
-          heartbeats: readTransportHeartbeats(),
+          heartbeats: registry.records,
+          ...(registry.readFailed
+            ? {
+                registryFailure: {
+                  path: registryPath,
+                  ...registryAdvice,
+                  remediation:
+                    registryAdvice?.remediation ??
+                    'Check access to the transport registry.',
+                },
+              }
+            : {}),
           diagnoses,
           diagnosisUnavailableSessionIds: unavailableSessionIds,
           cliVersion: getCliVersion(),
@@ -1239,10 +1423,17 @@ export const doctorCommand = new Command('doctor')
           // `socketPath` above.
           expectedHome: os.homedir(),
           expectedDataRoot: resolveDataRoot(),
-          now: report.generatedAt,
+          now: new Date(),
         });
         const hasActiveLeadSession = activeLeadSessions.length > 0;
-        checks.push(...transportChecks(health, hasActiveLeadSession));
+        checks.push(
+          ...transportChecks(
+            health,
+            hasActiveLeadSession,
+            activeLeadSessions.some((session) => session.adapter !== 'codex'),
+            state.enabled,
+          ),
+        );
 
         console.log(
           json
