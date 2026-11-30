@@ -60,6 +60,28 @@ const WORKSPACE = '/repos/agentmonitors';
 const SOCKET = '/tmp/agentmonitors-test.sock';
 
 describe('writeTransportHeartbeat', () => {
+  it('keeps Codex and Claude hook records independent for equal host ids', () => {
+    writeTransportHeartbeat({
+      transport: 'hook',
+      workspacePath: WORKSPACE,
+      socketPath: SOCKET,
+      hostSessionId: 'same',
+      sessionId: 'claude',
+    });
+    writeTransportHeartbeat({
+      transport: 'hook',
+      workspacePath: WORKSPACE,
+      socketPath: SOCKET,
+      hostSessionId: 'same',
+      sessionId: 'codex',
+      adapter: 'codex',
+    });
+    expect(
+      readTransportHeartbeats()
+        .map((record) => record.sessionId)
+        .sort(),
+    ).toEqual(['claude', 'codex']);
+  });
   it('records every field the health surface compares against', () => {
     const now = new Date('2026-07-19T12:00:00.000Z');
     const written = writeTransportHeartbeat({
