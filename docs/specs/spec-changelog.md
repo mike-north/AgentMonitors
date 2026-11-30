@@ -9,6 +9,12 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-30 — Workspace-scoped event retraction (002 §10.5) — Refs #718
+
+Explicit-ID retraction applies the event-list workspace predicate before deleting
+rows. A workspace-scoped request counts and removes only the requested monitor's
+events in that workspace or the global scope.
+
 ## 2026-11-30 — Acquisition-based pacing (002 §§4.3, 9.1) — Refs #728
 
 Poll debounce deadlines and high-urgency settling use source-return time when available,
