@@ -2,7 +2,7 @@
  * Wire retry diagnostics cross the real JSONL socket and built CLI boundaries.
  * The owned static server supplies distinctive metadata, so SQLite fallback
  * cannot accidentally satisfy wire-date, compatibility, privacy, or rendering
- * checks. Offline retained-work cases exercise the command actions directly.
+ * checks. Offline retained-work cases also check durable state after CLI exit.
  */
 import { execFile, spawn } from 'node:child_process';
 import {
@@ -30,7 +30,7 @@ import {
   RuntimeStore,
   SourceRegistry,
 } from '@agentmonitors/core';
-import type { Database } from 'better-sqlite3';
+import Sqlite, { type Database } from 'better-sqlite3';
 import fileFingerprintSource from '@agentmonitors/source-file-fingerprint';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { doctorCommand } from './commands/doctor.js';
@@ -337,6 +337,23 @@ async function runLocal(
     process.exitCode = priorExitCode;
     log.mockRestore();
   }
+}
+
+async function runOfflineText(explainDbPath: string, doctorDbPath: string) {
+  // Wait for both processes even if one fails before the fixture is removed.
+  const [explain, doctor] = await Promise.allSettled([
+    run('explain', 'text', explainDbPath, 'retained'),
+    run('doctor', 'text', doctorDbPath),
+  ]);
+  if (explain.status === 'rejected') {
+    throw new Error('Offline monitor explain failed', {
+      cause: explain.reason,
+    });
+  }
+  if (doctor.status === 'rejected') {
+    throw new Error('Offline doctor failed', { cause: doctor.reason });
+  }
+  return [explain.value, doctor.value] as const;
 }
 
 /**
@@ -1131,7 +1148,7 @@ it.each([
         .run(unsafeError);
       // Diagnostics must leave every durable state surface untouched, including
       // private envelopes, observation checkpoints, and recipient work.
-      const snapshot = () =>
+      const snapshot = (database: Database) =>
         Object.fromEntries(
           [
             'materialization_retry_outbox',
@@ -1143,13 +1160,21 @@ it.each([
             'session_object_cursor',
           ].map((table) => [
             table,
-            client.prepare(`SELECT * FROM ${table} ORDER BY id`).all(),
+            database.prepare(`SELECT * FROM ${table} ORDER BY id`).all(),
           ]),
         );
-      const before = snapshot();
+      const before = snapshot(client);
+      // The subprocesses can overlap because each diagnoses its own copy.
+      const doctorDbPath = path.join(root, 'doctor-state.db');
+      await client.backup(doctorDbPath);
       for (const format of ['text', 'json'] as const) {
-        const explain = await runLocal('explain', format, dbPath, 'retained');
-        const doctor = await runLocal('doctor', format, dbPath);
+        const [explain, doctor] =
+          format === 'text'
+            ? await runOfflineText(dbPath, doctorDbPath)
+            : [
+                await runLocal('explain', format, dbPath, 'retained'),
+                await runLocal('doctor', format, dbPath),
+              ];
         expect(explain.code).toBe(0);
         expect(doctor.code).toBe(1);
         for (const output of [explain.stdout, doctor.stdout]) {
@@ -1192,7 +1217,15 @@ it.each([
             for (const record of s.records)
               expect(Object.keys(record).sort()).toEqual(recordKeys);
         }
-        expect(snapshot()).toEqual(before);
+        expect(snapshot(client)).toEqual(before);
+        if (format === 'text') {
+          const doctorDb = new Sqlite(doctorDbPath, { readonly: true });
+          try {
+            expect(snapshot(doctorDb)).toEqual(before);
+          } finally {
+            doctorDb.close();
+          }
+        }
         expect(store.listEvents()).toEqual([]);
       }
     } finally {
