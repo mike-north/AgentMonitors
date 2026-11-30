@@ -1,5 +1,6 @@
 import { testIsolation } from '../../scripts/test-isolation/config.mjs';
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
+import { serialTestFiles } from './src/serial-test-files.test-support.js';
 
 /**
  * Serial vitest configuration for daemon-spawn integration tests.
@@ -28,26 +29,8 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     ...testIsolation,
-    include: [
-      'src/concurrent-spawn.test.ts',
-      'src/input-limits.integration.test.ts',
-      'src/detached-spawn.test.ts',
-      'src/commands/daemon-detach.integration.test.ts',
-      'src/commands/daemon-crash-recovery.integration.test.ts',
-      'src/commands/daemon-restart-sweep.integration.test.ts',
-      'src/commands/daemon-ingress-kill-fault.integration.test.ts',
-      'src/commands/daemon-retry-kill-fault.integration.test.ts',
-      'src/commands/verify.integration.test.ts',
-      'src/commands/cli.docker.test.ts',
-      'src/channel-shutdown.integration.test.ts',
-      'src/delivery-parity.integration.test.ts',
-      'src/commands/transport-health.integration.test.ts',
-      'src/commands/held-notify.integration.test.ts',
-      // Preset subprocess captures share the daemon suites' CPU-isolation need.
-      'src/commands/pr-alerting-presets.test.ts',
-      'src/commands/source-command-lifetime.test.ts',
-      'src/commands/daemon-reaper-lease.integration.test.ts',
-    ],
+    include: serialTestFiles,
+    exclude: configDefaults.exclude,
     // No file-level parallelism — each file must complete before the next
     // starts so the daemon processes are never competing for CPU.
     fileParallelism: false,
