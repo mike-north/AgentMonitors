@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { checkCodexHooks } from '../codex-hook-check.js';
 import { Command, Option } from 'commander';
 import type {
   AgentSessionRecord,
@@ -872,7 +873,14 @@ function codexSessions(report: CliDoctorReport) {
         delivery: 'hooks only',
         reason: 'Live control binding verification is unavailable.',
       }))
-  ).map((session) => ({ ...session, ...CODEX_IDLE_ROUTE }));
+  ).map((session) => ({
+    ...session,
+    hostMode:
+      'hostMode' in session
+        ? (session.hostMode ?? { mode: 'unknown' as const })
+        : { mode: 'unknown' as const },
+    ...CODEX_IDLE_ROUTE,
+  }));
 }
 
 function renderText(
@@ -900,6 +908,10 @@ function renderText(
     lines.push(
       `Codex ${JSON.stringify(session.hostSessionId)}: ${session.attachment}, ${session.delivery}.`,
     );
+    lines.push(
+      `  Host mode: ${session.hostMode.mode}${session.hostMode.cause ? ` (${session.hostMode.cause})` : ''}.`,
+    );
+    if (session.hostMode.fix) lines.push(`  ${session.hostMode.fix}`);
     lines.push(
       `  Idle delivery goes through ${session.idleDelivery}. wake-on-delivery has ${session.wakeOnDelivery}.`,
     );
@@ -1240,6 +1252,17 @@ export const doctorCommand = new Command('doctor')
           daemonRunning,
           socketPath,
           daemonErrorMessage,
+        );
+        const codexHome = process.env['CODEX_HOME'];
+        checks.push(
+          checkCodexHooks(
+            workspace,
+            codexHome === undefined || codexHome === ''
+              ? path.join(os.homedir(), '.codex')
+              : codexHome,
+            undefined,
+            activeLeadSessions.some((session) => session.adapter === 'codex'),
+          ),
         );
 
         // Delivery-transport health (issue #425). The suppression verdict is a

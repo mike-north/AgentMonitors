@@ -12,6 +12,12 @@ import { POST_MONITOR_ID } from '@agentmonitors/core';
 import { z } from 'zod';
 
 import { CodexControl } from './codex-control.js';
+import {
+  hostModeForRoute,
+  readHostObservation,
+  type ICodexHostMode,
+} from './codex-host-mode.js';
+import { readCodexSessionEndMarker } from './codex-session-end-marker.js';
 import { buildEventBlock, escapeShellPath } from './delivery-event-render.js';
 
 /** @internal Resolve the default control address without reading Codex configuration. */
@@ -68,6 +74,7 @@ export interface CodexSessionDeliveryStatus {
   readonly attachment: 'shared daemon' | 'unknown';
   readonly delivery: 'push available' | 'hooks only';
   readonly reason?: string;
+  readonly hostMode?: ICodexHostMode;
 }
 
 /** Verification messages are local facts. Peer-supplied error text stays off diagnostic output. */
@@ -97,12 +104,31 @@ export class CodexDelivery {
       session.transportBinding?.controlSocketPath ===
         this.options.controlSocketPath &&
       session.transportBinding.threadId === session.hostSessionId;
+    const observation = session.workspacePath
+      ? readHostObservation(session.workspacePath, session.hostSessionId)
+      : undefined;
+    const endedAt = session.workspacePath
+      ? readCodexSessionEndMarker(session.workspacePath, session.hostSessionId)
+      : undefined;
+    const hostMode = this.knownShared.has(session.id)
+      ? { mode: 'shared-daemon' as const }
+      : observation &&
+          (endedAt === undefined || observation.startedAt > endedAt)
+        ? hostModeForRoute(
+            observation,
+            verified
+              ? undefined
+              : (this.failures.get(session.id) ??
+                  'Control binding has not been verified.'),
+          )
+        : { mode: 'unknown' as const };
     return {
       hostSessionId: session.hostSessionId,
       attachment: this.knownShared.has(session.id)
         ? 'shared daemon'
         : 'unknown',
       delivery: verified ? 'push available' : 'hooks only',
+      hostMode,
       ...(verified
         ? {}
         : {

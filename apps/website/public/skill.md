@@ -137,17 +137,30 @@ the user's session. This mirrors the guard the official plugin's own hook wiring
 All three read the hook's JSON payload from **stdin** (Claude Code's standard hook input contract)
 — no extra flags needed. Continue to Phase 2.
 
-### 1c. Codex or another host
+### 1c. Codex
 
-**Honest current state:** Agent Monitors' automatic in-session delivery is Claude-Code-specific
-today — there is no Codex (or other host) hook wiring shipped yet. What *does* work today,
-host-independently, is everything upstream of delivery: install the CLI, author and validate
-monitors, and run the daemon to observe changes and materialize durable events. You can still
-prove the underlying mechanism fires correctly using the CLI-only verification recipe in Phase 5
-(it doesn't depend on any host-specific hook — it drives the same daemon/session/events surface
-directly). Say this plainly to the user rather than implying full parity with the Claude Code
-path: monitor authoring and CLI-level verification work today; automatic delivery into a live
-Codex/other session does not yet.
+Run `agentmonitors init --host codex` in the workspace. Accept the folder-trust prompt in the
+Codex TUI and approve the workspace hooks. The command preserves existing hooks and can be
+repeated. Run `agentmonitors doctor` to inspect installation, trust, and the session's delivery
+route. To wire by hand, merge a group of the form `{"hooks":[{"type":"command","command":"..."}]}`
+into each event array in `.codex/hooks.json`, using these commands:
+
+For a linked worktree, first run `agentmonitors init --host codex` in the main checkout; then create `.codex` in the worktree and run `agentmonitors init --enable-only` there. Accept folder trust and approve the hooks in Codex. For manual wiring, place the commands in the main checkout and complete the same worktree steps.
+
+| Event | Command |
+| --- | --- |
+| `SessionStart` | `agentmonitors hook session-start --host codex` |
+| `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | `agentmonitors hook deliver --host codex` |
+| `PreCompact` | `agentmonitors hook pre-compact --host codex` |
+| `PostCompact` | `agentmonitors hook post-compact --host codex` |
+| `SessionEnd` | `agentmonitors hook session-end --host codex` |
+
+For manual wiring in an ordinary checkout, run `agentmonitors init --enable-only` in that workspace.
+
+The [complete JSON example](https://agentmonitors.io/docs/agent-integration#codex-workspace-hooks)
+shows the file shape. Plain TUIs without overrides and remote
+TUIs can use the shared server when verified; embedded sessions rely on hooks. Desktop hook
+delivery remains unverified. Cursor automatic delivery remains target work.
 
 ---
 

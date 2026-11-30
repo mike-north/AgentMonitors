@@ -5,6 +5,15 @@ import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
 vi.mock('../hook-payload.js', () => ({
   readHookPayload: vi.fn(),
 }));
+vi.mock('../codex-host-mode.js', () => ({
+  observeCodexHost: vi
+    .fn()
+    .mockResolvedValue({ kind: 'tui', flags: ['--no-daemon'] }),
+  writeHostObservation: vi.fn(),
+}));
+vi.mock('../codex-session-lock.js', () => ({
+  acquireCodexSessionLock: vi.fn().mockResolvedValue(() => undefined),
+}));
 vi.mock('../local-state.js', () => ({
   readLocalState: vi.fn(),
   writeLocalState: vi.fn(),
@@ -34,6 +43,7 @@ vi.mock('../runtime-client.js', () => ({
 }));
 
 import { runSessionStartAction } from './session.js';
+import { observeCodexHost, writeHostObservation } from '../codex-host-mode.js';
 import { hookCommand } from './hook.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
@@ -116,6 +126,21 @@ beforeEach(() => {
 });
 
 describe("session start's actual Commander action (issue #442, round-18 review)", () => {
+  it('records sanitized host evidence for an enabled foreground Codex start', async () => {
+    readHookPayloadMock.mockResolvedValue({
+      session_id: 'host-1',
+      cwd: WORKSPACE,
+      hook_event_name: 'SessionStart',
+    });
+    await runSessionStartAction('codex');
+    expect(observeCodexHost).toHaveBeenCalledOnce();
+    expect(writeHostObservation).toHaveBeenCalledWith(
+      WORKSPACE,
+      'host-1',
+      expect.any(Number),
+      { kind: 'tui', flags: ['--no-daemon'] },
+    );
+  });
   it('registers in the background without reserving an invisible recap', async () => {
     const previous = process.env['AGENTMONITORS_CODEX_REGISTER_BACKGROUND'];
     process.env['AGENTMONITORS_CODEX_REGISTER_BACKGROUND'] = '1';
