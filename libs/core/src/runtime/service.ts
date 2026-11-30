@@ -2816,8 +2816,6 @@ export class AgentMonitorRuntime {
 
     const projections = this.store.listDeliveryProjectionsForMonitor(
       input.monitorId,
-      // Scope to the explained workspace's sessions (plus global sessions) so
-      // projections from other workspaces are not overcounted (issue #94 review).
       workspacePath,
     );
     const leadSessions = this.store
