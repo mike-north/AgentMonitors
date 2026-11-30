@@ -1339,7 +1339,9 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     console.log(
       'Accept the folder-trust prompt in the Codex TUI for this workspace so project hooks can load.',
     );
-    console.log('Review and approve the workspace hooks in the Codex TUI.');
+    console.log(
+      'Review and approve the workspace hooks in the Codex TUI. Codex will ask for approval again when hook commands change.',
+    );
   }
   const enableStatus = ensureEnabled(cwd);
   const gitignoreStatus = ensureGitignore(cwd);

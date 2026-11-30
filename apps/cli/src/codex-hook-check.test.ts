@@ -7,6 +7,7 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
+  chmodSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -14,9 +15,10 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { installCodexHooks } from './commands/codex-install.js';
 import { initCommand } from './commands/init.js';
-import { checkCodexHooks } from './codex-hook-check.js';
+import { checkCodexHooks, trustedHash } from './codex-hook-check.js';
 import { readLocalState } from './local-state.js';
 import { vi } from 'vitest';
+import { buildCodexHookCommand } from './codex-hook-command.js';
 
 /** A configured fixture models a workspace that has opted in to monitoring. */
 function installEnabledCodexHooks(workspace: string): void {
@@ -29,6 +31,338 @@ function installEnabledCodexHooks(workspace: string): void {
 }
 
 describe('Codex workspace hook trust', () => {
+  it.each([
+    '{"description":"bad\\q"}',
+    '{"mcp":{"input":{"command":"agentmonitors hook deliver --host codex"}},}',
+    '{"description":"unrelated",}',
+    'S3CR3T\u001b',
+  ])('classifies invalid JSON in the selected hooks file: %s', (raw) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-description-'));
+    try {
+      const home = path.join(root, 'home');
+      mkdirSync(home);
+      mkdirSync(path.join(root, '.codex'));
+      const file = path.join(root, '.codex', 'hooks.json');
+      writeFileSync(file, raw);
+      for (const required of [false, true]) {
+        const result = checkCodexHooks(root, home, undefined, required);
+        const fix = `Fix the JSON in ${file}, then run agentmonitors doctor.`;
+        expect(result.status).toBe(required ? 'fail' : 'skip');
+        expect(result.detail).toContain('JSON');
+        expect(result.detail).toContain('SyntaxError');
+        expect(result.detail).toMatch(/(?:line \d+, column \d+|offset \d+)/);
+        expect(result.detail).toContain(file);
+        expect(result.detail).not.toContain('S3CR3T');
+        expect(result.detail).not.toContain('\u001b');
+        expect(result.remediation).toBe(required ? fix : undefined);
+        if (!required) expect(result.detail).toContain(fix);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it.each([
+    '{"description":"bad\\q"}',
+    '{"mcp":{"input":{"command":"agentmonitors hook deliver --host codex"}},}',
+    'S3CR3T\u001b',
+  ])('classifies invalid JSON in local linked-worktree hooks: %s', (raw) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-local-malformed-'));
+    try {
+      const main = path.join(root, 'main');
+      const workspace = path.join(root, 'checkout');
+      const home = path.join(root, 'home');
+      const gitdir = path.join(main, '.git', 'worktrees', 'w');
+      mkdirSync(gitdir, { recursive: true });
+      mkdirSync(workspace);
+      mkdirSync(home);
+      writeFileSync(path.join(main, '.git', 'HEAD'), 'ref: refs/heads/main');
+      writeFileSync(path.join(workspace, '.git'), `gitdir: ${gitdir}\n`);
+      writeFileSync(path.join(gitdir, 'gitdir'), path.join(workspace, '.git'));
+      writeFileSync(path.join(gitdir, 'commondir'), '../..');
+      mkdirSync(path.join(workspace, '.codex'));
+      writeFileSync(path.join(workspace, '.codex', 'hooks.json'), raw);
+      for (const required of [false, true]) {
+        const result = checkCodexHooks(workspace, home, undefined, required);
+        const file = path.join(workspace, '.codex', 'hooks.json');
+        const fix = `Fix the JSON in ${file}, then run agentmonitors doctor.`;
+        expect(result.status).toBe(required ? 'fail' : 'skip');
+        expect(result.detail).toContain('SyntaxError');
+        expect(result.detail).toMatch(/(?:line \d+, column \d+|offset \d+)/);
+        expect(result.detail).toContain(file);
+        expect(result.detail).not.toContain('S3CR3T');
+        expect(result.detail).not.toContain('\u001b');
+        expect(result.remediation).toBe(required ? fix : undefined);
+        if (!required) expect(result.detail).toContain(fix);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('uses owned local hooks as setup evidence for invalid selected JSON', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-main-malformed-'));
+    try {
+      const main = path.join(root, 'main');
+      const workspace = path.join(root, 'checkout');
+      const home = path.join(root, 'home');
+      const gitdir = path.join(main, '.git', 'worktrees', 'w');
+      mkdirSync(gitdir, { recursive: true });
+      mkdirSync(workspace);
+      mkdirSync(home);
+      installCodexHooks(workspace);
+      writeFileSync(path.join(main, '.git', 'HEAD'), 'ref: refs/heads/main');
+      writeFileSync(path.join(workspace, '.git'), `gitdir: ${gitdir}\n`);
+      writeFileSync(path.join(gitdir, 'gitdir'), path.join(workspace, '.git'));
+      writeFileSync(path.join(gitdir, 'commondir'), '../..');
+      mkdirSync(path.join(main, '.codex'));
+      const file = path.join(main, '.codex', 'hooks.json');
+      writeFileSync(file, '{invalid');
+      expect(checkCodexHooks(workspace, home)).toMatchObject({
+        status: 'fail',
+        detail: expect.stringContaining(file),
+        remediation: `Fix the JSON in ${file}, then run agentmonitors doctor.`,
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('pins the normalized trust hash for a literal marked absolute command', () => {
+    // Codex hashes compact JSON of the normalized event and ordered hook fields;
+    // AgentMon commit 99ba8a90's codex-hook-check.ts and pinned legacy fixture
+    // capture the host normalization. The marked digest is independently fixed.
+    expect(
+      trustedHash({
+        event: 'UserPromptSubmit',
+        command: 'agentmonitors hook deliver --host codex',
+      }),
+    ).toBe(
+      'sha256:5a87574879215d2044f9d157ebe87795b3fde3fa0734c18d99b5dcffe1b4b58b',
+    );
+    expect(
+      trustedHash({
+        event: 'UserPromptSubmit',
+        command:
+          "'/opt/node' '/opt/agentmonitors/dist/index.cjs' hook deliver --host codex # agentmonitors:codex-hook:v1",
+      }),
+    ).toBe(
+      'sha256:062da105aa29eb7419a9e52a4afe5f0e946c9a14bce8a03dd76d42502dd25a23',
+    );
+  });
+  it('diagnoses a marked hook whose entry belongs to another package', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-wrong-package-'));
+    try {
+      const home = path.join(root, 'home');
+      mkdirSync(home);
+      installEnabledCodexHooks(root);
+      const entry = path.join(root, 'other', 'dist', 'index.cjs');
+      mkdirSync(path.dirname(entry), { recursive: true });
+      writeFileSync(entry, '');
+      writeFileSync(
+        path.join(root, 'other', 'package.json'),
+        JSON.stringify({ name: 'other', version: '1.0.0' }),
+      );
+      const file = path.join(root, '.codex', 'hooks.json');
+      const config = JSON.parse(readFileSync(file, 'utf8'));
+      config.hooks.UserPromptSubmit[0].hooks[0].command = buildCodexHookCommand(
+        realpathSync(process.execPath),
+        entry,
+        'deliver',
+      );
+      writeFileSync(file, JSON.stringify(config));
+      expect(checkCodexHooks(root, home).detail).toMatch(/does not belong/i);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('ignores an unrelated same-shaped command when deciding setup evidence', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-foreign-'));
+    try {
+      const home = path.join(root, 'home');
+      mkdirSync(home);
+      mkdirSync(path.join(root, '.codex'));
+      const command =
+        "'/bin/bash' '/opt/team/audit.sh' hook deliver --host codex # agentmonitors";
+      writeFileSync(
+        path.join(root, '.codex', 'hooks.json'),
+        JSON.stringify({
+          hooks: {
+            UserPromptSubmit: [{ hooks: [{ type: 'command', command }] }],
+          },
+        }),
+      );
+      expect(checkCodexHooks(root, home).status).toBe('skip');
+      writeFileSync(
+        path.join(root, '.codex', 'hooks.json'),
+        JSON.stringify({
+          hooks: {
+            UserPromptSubmit: [
+              {
+                hooks: [
+                  {
+                    type: 'command',
+                    command: 'echo agentmonitors hook deliver --host codex',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      expect(checkCodexHooks(root, home).status).toBe('skip');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('reports backslashes in an owned command', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-backslash-'));
+    try {
+      const home = path.join(root, 'home');
+      mkdirSync(home);
+      installEnabledCodexHooks(root);
+      const entry = path.join(root, 'cli\\dir', 'dist', 'index.cjs');
+      mkdirSync(path.dirname(entry), { recursive: true });
+      writeFileSync(entry, '');
+      writeFileSync(
+        path.join(root, 'cli\\dir', 'package.json'),
+        JSON.stringify({ name: '@agentmonitors/cli', version: '0.14.0' }),
+      );
+      const file = path.join(root, '.codex', 'hooks.json');
+      const config = JSON.parse(readFileSync(file, 'utf8'));
+      config.hooks.UserPromptSubmit[0].hooks[0].command = `'${realpathSync(process.execPath)}' '${entry}' hook deliver --host codex # agentmonitors:codex-hook:v1`;
+      writeFileSync(file, JSON.stringify(config));
+      const result = checkCodexHooks(root, home);
+      expect(result.detail).toMatch(/backslash/i);
+      expect(result.remediation).toMatch(/init --host codex/i);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('directs legacy linked hooks to the main checkout', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-linked-'));
+    try {
+      const main = path.join(root, 'main');
+      const workspace = path.join(root, 'checkout');
+      const home = path.join(root, 'home');
+      const gitdir = path.join(main, '.git', 'worktrees', 'w');
+      mkdirSync(gitdir, { recursive: true });
+      mkdirSync(workspace);
+      mkdirSync(home);
+      writeFileSync(path.join(main, '.git', 'HEAD'), 'ref: refs/heads/main');
+      writeFileSync(path.join(workspace, '.git'), `gitdir: ${gitdir}\n`);
+      writeFileSync(path.join(gitdir, 'gitdir'), path.join(workspace, '.git'));
+      writeFileSync(path.join(gitdir, 'commondir'), '../..');
+      mkdirSync(path.join(main, '.codex'));
+      writeFileSync(
+        path.join(main, '.codex', 'hooks.json'),
+        JSON.stringify({
+          hooks: {
+            UserPromptSubmit: [
+              {
+                hooks: [
+                  {
+                    type: 'command',
+                    command: 'agentmonitors hook deliver --host codex',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      const result = checkCodexHooks(workspace, home, undefined, true);
+      expect(result.detail).toMatch(/legacy/i);
+      expect(result.remediation).toContain(main);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('reports a different supported CLI as information alongside the trust verdict', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'codex-other-cli-'));
+    try {
+      const workspace = path.join(root, 'workspace');
+      const home = path.join(root, 'home');
+      mkdirSync(workspace);
+      mkdirSync(home);
+      installEnabledCodexHooks(workspace);
+      const file = path.join(workspace, '.codex', 'hooks.json');
+      const hooks = JSON.parse(readFileSync(file, 'utf8'));
+      const entry = path.join(root, 'other', 'dist', 'index.cjs');
+      mkdirSync(path.dirname(entry), { recursive: true });
+      writeFileSync(entry, '');
+      writeFileSync(
+        path.join(root, 'other', 'package.json'),
+        JSON.stringify({ name: '@agentmonitors/cli', version: '0.14.0' }),
+      );
+      hooks.hooks.SessionStart[0].hooks[0].command = buildCodexHookCommand(
+        realpathSync(process.execPath),
+        entry,
+        'session-start',
+      );
+      writeFileSync(file, JSON.stringify(hooks));
+      const result = checkCodexHooks(workspace, home);
+      expect(result.detail).toMatch(/different CLI installation/);
+      expect(result.detail).toMatch(/trust/i);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it.each(['legacy', 'node-missing', 'node-nonexecutable', 'entry', 'version'])(
+    'reports unusable hook CLI: %s',
+    (problem) => {
+      const root = mkdtempSync(path.join(tmpdir(), 'codex-cli-check-'));
+      try {
+        const workspace = path.join(root, 'workspace');
+        const home = path.join(root, 'home');
+        mkdirSync(workspace);
+        mkdirSync(home);
+        installEnabledCodexHooks(workspace);
+        const file = path.join(workspace, '.codex', 'hooks.json');
+        const hooks = JSON.parse(readFileSync(file, 'utf8'));
+        const entry = path.join(root, 'cli', 'dist', 'index.cjs');
+        mkdirSync(path.dirname(entry), { recursive: true });
+        writeFileSync(entry, '');
+        writeFileSync(
+          path.join(root, 'cli', 'package.json'),
+          JSON.stringify({
+            name: '@agentmonitors/cli',
+            version: problem === 'version' ? '0.13.1' : '0.14.0',
+          }),
+        );
+        const node =
+          problem === 'node-missing'
+            ? path.join(root, 'missing-node')
+            : problem === 'node-nonexecutable'
+              ? path.join(root, 'node')
+              : realpathSync(process.execPath);
+        if (problem === 'node-nonexecutable') {
+          writeFileSync(node, '');
+          chmodSync(node, 0o600);
+        }
+        const targetEntry =
+          problem === 'entry'
+            ? path.join(root, 'cli', 'dist', 'missing-entry')
+            : entry;
+        hooks.hooks.UserPromptSubmit[0].hooks[0].command =
+          problem === 'legacy'
+            ? 'agentmonitors hook deliver --host codex'
+            : buildCodexHookCommand(node, targetEntry, 'deliver');
+        writeFileSync(file, JSON.stringify(hooks));
+        const result = checkCodexHooks(workspace, home);
+        expect(result.status).toBe('fail');
+        expect(result.detail).toMatch(
+          {
+            legacy: /legacy.*PATH/i,
+            'node-missing': /Node binary/i,
+            'node-nonexecutable': /Node binary/i,
+            entry: /entry.*missing/i,
+            version: /older/i,
+          }[problem] ?? /unrecognized problem/,
+        );
+        expect(result.remediation).toContain('agentmonitors init --host codex');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
   it('requires local opt-in once Codex hooks are installed in an ordinary checkout', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'codex-check-'));
     try {
@@ -342,7 +676,7 @@ describe('Codex workspace hook trust', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
-  it('skips missing and malformed unrelated Codex hooks in an opted-in Claude workspace', () => {
+  it('skips missing and invalid JSON hooks in an opted-in Claude workspace', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'codex-check-'));
     try {
       mkdirSync(path.join(root, '.claude'));
@@ -503,7 +837,7 @@ describe('Codex workspace hook trust', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
-  it('skips an unrelated malformed Codex hook file without setup evidence', () => {
+  it('classifies invalid JSON according to required setup', () => {
     const root = mkdtempSync(path.join(tmpdir(), 'codex-trust-'));
     try {
       mkdirSync(path.join(root, '.codex'));
@@ -887,7 +1221,7 @@ describe('Codex workspace hook trust', () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
-  it('accepts the pinned normalized hashes and detects a modified approval', () => {
+  it('accepts generated normalized hashes and detects a modified approval', () => {
     const base = mkdtempSync(path.join(tmpdir(), 'codex-trust-'));
     const root = path.join(base, 'alias');
     try {
@@ -903,22 +1237,33 @@ describe('Codex workspace hook trust', () => {
         path.join(workspace, '.codex'),
       );
       installEnabledCodexHooks(workspace);
-      const hashes: Record<string, string> = {
-        session_start:
-          '2f9e55fe80a141496e768da29f7a904ae03dcc5fd23ce693d96259b418c40c88',
-        user_prompt_submit:
-          '5a87574879215d2044f9d157ebe87795b3fde3fa0734c18d99b5dcffe1b4b58b',
-        pre_tool_use:
-          '5845c06092bbf8c296ce0ca146692a7c220ae29a55d67c22fbefdbd528c83b98',
-        post_tool_use:
-          '965ce80ad34ffb2fed60c1517f6c11321f1aa12cff48412f3f8ef637244b07bf',
-        pre_compact:
-          '28b4e9d3192ed1a8172a6fae23019e44adc15b066ca9e9050d22d81e98ebdb49',
-        post_compact:
-          'fe8377a21b3e89f69671f8d78a596c5633e8be0daae8ae3d0812c2e5d2087f58',
-        session_end:
-          'd398ba2b2828df749382b2f1b3663e6b3a71290e1273cc02f0bfc6870d205888',
-      };
+      const generated = JSON.parse(
+        readFileSync(path.join(workspace, '.codex', 'hooks.json'), 'utf8'),
+      ).hooks as Record<string, { hooks: { command: string }[] }[]>;
+      const hashes = Object.fromEntries(
+        Object.entries(generated).map(([event, groups]) => {
+          const label = event.replace(
+            /[A-Z]/g,
+            (letter, offset: number) =>
+              `${offset ? '_' : ''}${letter.toLowerCase()}`,
+          );
+          const identity = {
+            event_name: label,
+            hooks: [
+              {
+                async: false,
+                command: groups[0]?.hooks[0]?.command,
+                timeout: event === 'SessionEnd' ? 1 : 600,
+                type: 'command',
+              },
+            ],
+          };
+          return [
+            label,
+            createHash('sha256').update(JSON.stringify(identity)).digest('hex'),
+          ];
+        }),
+      );
       const config = [
         `[projects.${JSON.stringify(workspace)}]`,
         'trust_level = "trusted"',
@@ -955,15 +1300,14 @@ describe('Codex workspace hook trust', () => {
       );
       writeFileSync(path.join(checkout, '.codex', 'hooks.json'), '{invalid');
       expect(checkCodexHooks(checkout, home)).toMatchObject({
-        status: 'pass',
-        detail: expect.stringContaining(workspace),
+        status: 'fail',
+        detail: expect.stringContaining(
+          path.join(checkout, '.codex', 'hooks.json'),
+        ),
       });
       writeFileSync(
         file,
-        config.replace(
-          '2f9e55fe80a141496e768da29f7a904ae03dcc5fd23ce693d96259b418c40c88',
-          'bad',
-        ),
+        config.replace(hashes['session_start'] ?? 'missing', 'bad'),
       );
       expect(checkCodexHooks(workspace, home).status).toBe('fail');
     } finally {
