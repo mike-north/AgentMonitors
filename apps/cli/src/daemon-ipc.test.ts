@@ -30,6 +30,7 @@ import {
   releaseStartupLock,
   resolveSocketPath,
 } from './daemon-ipc.js';
+import type { DaemonMethod, DaemonParams } from './daemon-methods.js';
 import { listEventsClient } from './runtime-client.js';
 import { createRuntime } from './runtime.js';
 
@@ -54,6 +55,45 @@ afterEach(() => {
 });
 
 describe('events.list', () => {
+  it('decodes session and event timestamps as Dates over a real socket', async () => {
+    const socketPath = tempSocketPath('record-dates');
+    const runtime = createRuntime(':memory:');
+    const server = createDaemonServer({ runtime, socketPath });
+    const session = runtime.openSession({
+      adapter: 'claude-code',
+      hostSessionId: 'record-dates',
+      agentIdentity: 'claude-code',
+      hookStatePath: path.join(path.dirname(socketPath), 'hook-state.json'),
+    });
+    const { eventId } = runtime.postMessage({
+      sessionId: session.id,
+      body: 'Timestamp round trip',
+    });
+    runtime.closeSession(session.id);
+
+    try {
+      await server.listen();
+      const sessions = await callDaemon('session.list', {}, { socketPath });
+      const events = await callDaemon(
+        'events.list',
+        { sessionId: session.id },
+        { socketPath },
+      );
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]?.id).toBe(session.id);
+      expect(sessions[0]?.baselineAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.lastActiveAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.dormantAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.createdAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.updatedAt).toBeInstanceOf(Date);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.id).toBe(eventId);
+      expect(events[0]?.createdAt).toBeInstanceOf(Date);
+    } finally {
+      await server.close();
+    }
+  });
+
   // 002-runtime-delivery.md §10.5 and §10.7: a workspace query includes
   // matching workspace rows and global rows. Omitting it lists both workspaces.
   it('scopes socket queries to the requested workspace plus global events', async () => {
@@ -463,6 +503,7 @@ describe('createDaemonServer — request-handling resilience', () => {
       // clean error response instead.
       const rejection = await callDaemon(
         'session.open',
+        // @ts-expect-error Send intentionally invalid params to the server.
         {},
         { socketPath, timeoutMs: 1000 },
       ).catch((error: unknown) => error);
@@ -506,7 +547,7 @@ describe('createDaemonServer — request-handling resilience', () => {
 
       // The daemon survived, and a SYNTHETIC scratch key is accepted (no events to
       // remove in a fresh runtime → 0).
-      const removed = await callDaemon<{ removed: number }>(
+      const removed = await callDaemon(
         'events.suppressObject',
         {
           monitorId: 'm',
@@ -542,6 +583,7 @@ describe('createDaemonServer — request-handling resilience', () => {
           { monitorId: 'm', retryId: 'r1', workspacePath: '/ws', reason: 7 },
         ],
       ] as const) {
+        // @ts-expect-error Send intentionally invalid params to the server.
         const rejection = await callDaemon(method, params, {
           socketPath,
           timeoutMs: 1000,
@@ -576,11 +618,13 @@ describe('createDaemonServer — request-handling resilience', () => {
     const ws = mkdtempSync(path.join(tmpdir(), 'am-verify-artifacts-'));
     const runtime = createRuntime(':memory:');
     const server = createDaemonServer({ runtime, socketPath });
-    const call = <T>(method: string, params: Record<string, unknown>) =>
-      callDaemon<T>(method, params, { socketPath, timeoutMs: 1000 });
+    const call = <M extends DaemonMethod>(
+      method: M,
+      params: DaemonParams<NoInfer<M>>,
+    ) => callDaemon(method, params, { socketPath, timeoutMs: 1000 });
     try {
       await server.listen();
-      const owner = await call<{ id: string }>('session.open', {
+      const owner = await call('session.open', {
         adapter: 'claude-code',
         hostSessionId: 'agentmonitors-verify-0a1b2c3d4e5f',
         workspacePath: ws,
@@ -606,10 +650,7 @@ describe('createDaemonServer — request-handling resilience', () => {
         expect(rejection).not.toBeInstanceOf(DaemonConnectionError);
       }
 
-      const first = await call<{ runId: string; cleanupCause: unknown }>(
-        'verifyArtifacts.register',
-        register,
-      );
+      const first = await call('verifyArtifacts.register', register);
       expect(first).toMatchObject({
         runId: '0a1b2c3d4e5f',
         cleanupCause: null,
@@ -618,10 +659,9 @@ describe('createDaemonServer — request-handling resilience', () => {
         first,
       );
 
-      const cleanup = await call<{
-        artifact: { cleanupCause: unknown };
-        retractedEventCount: number;
-      }>('verifyArtifacts.requestCleanup', { runId: '0a1b2c3d4e5f' });
+      const cleanup = await call('verifyArtifacts.requestCleanup', {
+        runId: '0a1b2c3d4e5f',
+      });
       expect(cleanup.artifact.cleanupCause).toBe('owner-request');
       expect(cleanup.retractedEventCount).toBe(0);
 

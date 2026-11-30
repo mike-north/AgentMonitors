@@ -16,7 +16,6 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writeLocalState } from '../local-state.js';
 import { callDaemon } from '../daemon-ipc.js';
-import type { HookDeliveryDiagnosis } from '@agentmonitors/core';
 import { ensurePrivateDir } from '@agentmonitors/core';
 
 /**
@@ -799,7 +798,7 @@ This monitor fires on a schedule.
         } | null;
       };
       const diagnose = () =>
-        callDaemon<HookDeliveryDiagnosis>(
+        callDaemon(
           'hook.diagnose',
           {
             sessionId,

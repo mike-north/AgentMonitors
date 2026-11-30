@@ -55,8 +55,8 @@ const CODEX_POLL_MS = 3000;
  */
 function isLiveDaemonStatus(
   status: RuntimeStatus | DaemonStatusResult,
-): status is DaemonStatusResult {
-  return 'pid' in status;
+): status is Required<DaemonStatusResult> {
+  return 'pid' in status && 'reapAfterMs' in status;
 }
 
 /**

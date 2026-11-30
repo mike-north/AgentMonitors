@@ -5,7 +5,6 @@ import type {
   DeliveryEventSummary,
   DeliveryLifecycle,
   DeliveryReservation,
-  DoctorMonitorRollup,
   DoctorReportInput,
   EphemeralMonitorRecord,
   EventQuery,
@@ -13,7 +12,6 @@ import type {
   MaterializationRetryRepairInput,
   MaterializationRetryRepairResult,
   MaterializationRetrySkipInput,
-  MaterializationRetrySummary,
   MonitorDoctorReport,
   MonitorExplainInput,
   MonitorExplainReport,
@@ -22,24 +20,21 @@ import type {
   ObservationHistoryRecord,
   OpenSessionInput,
   RuntimeTickResult,
-  UnretainedObservationLoss,
 } from '@agentmonitors/core';
-import {
-  isMaterializationRetrySummary,
-  normalizeRetryRecord,
-  normalizeRetrySummary,
-  normalizeUnretainedObservationLoss,
-} from './retry-diagnostics.js';
+import { normalizeRetryRecord } from './retry-diagnostics.js';
+import type { CliDoctorReport } from './daemon-replies.js';
 import { createRuntime } from './runtime.js';
 import { callDaemon, type DaemonStatusResult } from './daemon-ipc.js';
+
+export type { CliDoctorReport } from './daemon-replies.js';
 
 export async function openSessionClient(
   input: OpenSessionInput,
   socketPath?: string,
 ): Promise<AgentSessionRecord> {
-  return await callDaemon<AgentSessionRecord>(
+  return await callDaemon(
     'session.open',
-    input as unknown as Record<string, unknown>,
+    input,
     socketPath ? { socketPath } : {},
   );
 }
@@ -48,7 +43,7 @@ export async function closeSessionClient(
   sessionId: string,
   socketPath?: string,
 ): Promise<AgentSessionRecord> {
-  return await callDaemon<AgentSessionRecord>(
+  return await callDaemon(
     'session.close',
     { sessionId },
     socketPath ? { socketPath } : {},
@@ -58,20 +53,16 @@ export async function closeSessionClient(
 export async function listSessionsClient(
   socketPath?: string,
 ): Promise<AgentSessionRecord[]> {
-  return await callDaemon<AgentSessionRecord[]>(
-    'session.list',
-    {},
-    socketPath ? { socketPath } : {},
-  );
+  return await callDaemon('session.list', {}, socketPath ? { socketPath } : {});
 }
 
 export async function listEventsClient(
   query: EventQuery,
   socketPath?: string,
 ): Promise<MonitorEventRecord[]> {
-  return await callDaemon<MonitorEventRecord[]>(
+  return await callDaemon(
     'events.list',
-    query as unknown as Record<string, unknown>,
+    query,
     socketPath ? { socketPath } : {},
   );
 }
@@ -110,7 +101,7 @@ export async function retractObjectEventsClient(
   },
   socketPath?: string,
 ): Promise<number> {
-  const result = await callDaemon<{ removed: number }>(
+  const result = await callDaemon(
     'events.retractObject',
     input,
     socketPath ? { socketPath } : {},
@@ -141,7 +132,7 @@ export async function suppressObjectEventsClient(
   },
   socketPath?: string,
 ): Promise<number> {
-  const result = await callDaemon<{ removed: number }>(
+  const result = await callDaemon(
     'events.suppressObject',
     input,
     socketPath ? { socketPath } : {},
@@ -182,7 +173,7 @@ export async function requestVerifyArtifactCleanupClient(
   runId: string,
   socketPath?: string,
 ): Promise<number> {
-  const result = await callDaemon<{ retractedEventCount: number }>(
+  const result = await callDaemon(
     'verifyArtifacts.requestCleanup',
     { runId },
     socketPath ? { socketPath } : {},
@@ -196,7 +187,7 @@ export async function claimDeliveryClient(
   socketPath?: string,
   maxEvents?: number,
 ): Promise<DeliveryClaim | null> {
-  return await callDaemon<DeliveryClaim | null>(
+  return await callDaemon(
     'hook.claim',
     {
       sessionId,
@@ -223,7 +214,7 @@ export async function reserveDeliveryClient(
   socketPath?: string,
   maxEvents?: number,
 ): Promise<DeliveryReservation | null> {
-  return await callDaemon<DeliveryReservation | null>(
+  return await callDaemon(
     'hook.reserve',
     {
       sessionId,
@@ -241,7 +232,7 @@ export async function preparePostDeliveryClient(
   presentedEventIds: string[],
   truncatedEventId?: string,
 ): Promise<boolean> {
-  return await callDaemon<boolean>(
+  return await callDaemon(
     'hook.preparePosts',
     { reservationId, presentedEventIds, truncatedEventId },
     { socketPath },
@@ -261,7 +252,7 @@ export async function commitDeliveryClient(
   presentedEventIds?: string[],
   onRequestSent?: () => void,
 ): Promise<DeliveryClaim | null> {
-  return await callDaemon<DeliveryClaim | null>(
+  return await callDaemon(
     'hook.commit',
     { reservationId, presentedEventIds },
     {
@@ -297,7 +288,7 @@ export async function previewSettledHighDeliveryClient(
   sessionId: string,
   socketPath?: string,
 ): Promise<DeliveryEventSummary[]> {
-  return await callDaemon<DeliveryEventSummary[]>(
+  return await callDaemon(
     'hook.preview',
     { sessionId },
     socketPath ? { socketPath } : {},
@@ -319,7 +310,7 @@ export async function previewCoalescedReminderClient(
   sessionId: string,
   socketPath?: string,
 ): Promise<string | undefined> {
-  const result = await callDaemon<{ reminder: string | null }>(
+  const result = await callDaemon(
     'hook.previewReminder',
     { sessionId },
     socketPath ? { socketPath } : {},
@@ -338,7 +329,7 @@ export async function diagnoseHookDeliveryClient(
   lifecycle: DeliveryLifecycle,
   socketPath?: string,
 ): Promise<HookDeliveryDiagnosis> {
-  return await callDaemon<HookDeliveryDiagnosis>(
+  return await callDaemon(
     'hook.diagnose',
     { sessionId, lifecycle },
     socketPath ? { socketPath } : {},
@@ -349,9 +340,9 @@ export async function listObservationHistoryClient(
   query: ObservationHistoryQuery,
   socketPath?: string,
 ): Promise<ObservationHistoryRecord[]> {
-  return await callDaemon<ObservationHistoryRecord[]>(
+  return await callDaemon(
     'history.list',
-    query as unknown as Record<string, unknown>,
+    query,
     socketPath ? { socketPath } : {},
   );
 }
@@ -360,29 +351,11 @@ export async function explainMonitorClient(
   input: MonitorExplainInput,
   socketPath?: string,
 ): Promise<MonitorExplainReport> {
-  const report = await callDaemon<MonitorExplainReport>(
+  return await callDaemon(
     'monitor.explain',
-    input as unknown as Record<string, unknown>,
+    input,
     socketPath ? { socketPath } : {},
   );
-  return {
-    ...report,
-    // Project the service's second public retry copy without rewriting other
-    // stage details, diagnosis order, or the primary verdict.
-    stages: report.stages.map((stage) =>
-      stage.id === 'materialization' &&
-      isMaterializationRetrySummary(stage.details)
-        ? { ...stage, details: { ...normalizeRetrySummary(stage.details) } }
-        : stage,
-    ),
-    ...(report.materializationRetries
-      ? {
-          materializationRetries: normalizeRetrySummary(
-            report.materializationRetries,
-          ),
-        }
-      : {}),
-  };
 }
 
 /**
@@ -395,9 +368,9 @@ export async function declareWatchClient(
   input: DeclareEphemeralMonitorInput,
   socketPath?: string,
 ): Promise<EphemeralMonitorRecord> {
-  return await callDaemon<EphemeralMonitorRecord>(
+  return await callDaemon(
     'watch.declare',
-    input as unknown as Record<string, unknown>,
+    input,
     socketPath ? { socketPath } : {},
   );
 }
@@ -407,7 +380,7 @@ export async function listWatchClient(
   sessionId: string,
   socketPath?: string,
 ): Promise<EphemeralMonitorRecord[]> {
-  return await callDaemon<EphemeralMonitorRecord[]>(
+  return await callDaemon(
     'watch.list',
     { sessionId },
     socketPath ? { socketPath } : {},
@@ -420,7 +393,7 @@ export async function cancelWatchClient(
   ephemeralId: string,
   socketPath?: string,
 ): Promise<EphemeralMonitorRecord> {
-  return await callDaemon<EphemeralMonitorRecord>(
+  return await callDaemon(
     'watch.cancel',
     { sessionId, ephemeralId },
     socketPath ? { socketPath } : {},
@@ -463,16 +436,10 @@ export async function rearmRetryClient(
   input: MaterializationRetryRepairInput,
   socketPath?: string,
 ): Promise<MaterializationRetryRepairResult> {
-  return normalizeRepairResult(
-    await callDaemon<MaterializationRetryRepairResult>(
-      'retry.rearm',
-      { ...input },
-      {
-        timeoutMs: RETRY_REPAIR_TIMEOUT_MS,
-        ...(socketPath ? { socketPath } : {}),
-      },
-    ),
-  );
+  return await callDaemon('retry.rearm', input, {
+    timeoutMs: RETRY_REPAIR_TIMEOUT_MS,
+    ...(socketPath ? { socketPath } : {}),
+  });
 }
 
 /** Skip one terminal retry on the live daemon (005 `monitor retry skip`). */
@@ -480,16 +447,10 @@ export async function skipRetryClient(
   input: MaterializationRetrySkipInput,
   socketPath?: string,
 ): Promise<MaterializationRetryRepairResult> {
-  return normalizeRepairResult(
-    await callDaemon<MaterializationRetryRepairResult>(
-      'retry.skip',
-      { ...input },
-      {
-        timeoutMs: RETRY_REPAIR_TIMEOUT_MS,
-        ...(socketPath ? { socketPath } : {}),
-      },
-    ),
-  );
+  return await callDaemon('retry.skip', input, {
+    timeoutMs: RETRY_REPAIR_TIMEOUT_MS,
+    ...(socketPath ? { socketPath } : {}),
+  });
 }
 
 /**
@@ -529,11 +490,7 @@ export function skipRetryInProcess(
 export async function daemonStatusClient(
   socketPath?: string,
 ): Promise<DaemonStatusResult> {
-  return await callDaemon<DaemonStatusResult>(
-    'status',
-    {},
-    socketPath ? { socketPath } : {},
-  );
+  return await callDaemon('status', {}, socketPath ? { socketPath } : {});
 }
 
 export async function daemonTickClient(
@@ -630,140 +587,6 @@ export async function doctorReportInProcess(
   return await runtime.doctorReport(input);
 }
 
-/** `AgentSessionRecord` fields serialized as ISO strings over the wire. */
-const SESSION_DATE_FIELDS = [
-  'baselineAt',
-  'lastActiveAt',
-  'lastRecapAt',
-  'dormantAt',
-  'createdAt',
-  'updatedAt',
-] as const satisfies readonly (keyof AgentSessionRecord)[];
-
-/** `DoctorMonitorRollup` fields serialized as ISO strings over the wire. */
-const MONITOR_ROLLUP_DATE_FIELDS = [
-  'lastObservedAt',
-  'nextDueAt',
-  'lastEventAt',
-] as const satisfies readonly (keyof DoctorMonitorRollup)[];
-
-/**
- * The safe projection of one id's recovery obligations off the wire: the retry
- * summary only when present and well-formed, the loss only when valid, or
- * `undefined` when nothing reportable is left.
- */
-function reviveMonitorWork(group: {
-  materializationRetries?: MaterializationRetrySummary;
-  unretainedObservationLoss?: UnretainedObservationLoss;
-}):
-  | {
-      materializationRetries?: MaterializationRetrySummary;
-      unretainedObservationLoss?: UnretainedObservationLoss;
-    }
-  | undefined {
-  // Same projection as an attached rollup summary.
-  const retries = group.materializationRetries
-    ? normalizeRetrySummary(group.materializationRetries)
-    : undefined;
-  const loss = normalizeUnretainedObservationLoss(
-    group.unretainedObservationLoss,
-  );
-  if (!retries && !loss) return undefined;
-  return {
-    ...(retries ? { materializationRetries: retries } : {}),
-    ...(loss ? { unretainedObservationLoss: loss } : {}),
-  };
-}
-
-/**
- * Reconstruct the `Date` fields {@link MonitorDoctorReport} promises, lost to
- * plain ISO strings by the JSON round trip over the daemon socket (issue
- * #373). `doctorReportInProcess` returns real `Date` objects straight from
- * the store; `doctor.ts` calls `.toISOString()` on report dates unconditionally
- * (unlike sibling commands, which only re-serialize their reports), so
- * `doctorReportClient` must uphold the same contract or that call throws.
- * Attached and orphan retry summaries share the safe metadata projection, so
- * version-skewed daemon errors and unexpected private fields cannot bypass it.
- */
-function reviveDoctorReportDates(
-  report: MonitorDoctorReport,
-): MonitorDoctorReport {
-  return {
-    ...report,
-    generatedAt: new Date(report.generatedAt),
-    ...(report.orphanedMonitorWork
-      ? {
-          orphanedMonitorWork: report.orphanedMonitorWork.flatMap((group) => {
-            const work = reviveMonitorWork(group);
-            if (!work) return [];
-            return [
-              {
-                monitorId: group.monitorId,
-                // Closed vocabulary on the wire: anything but `ephemeral`
-                // renders as a definition-backed id.
-                monitorKind:
-                  group.monitorKind === 'ephemeral'
-                    ? ('ephemeral' as const)
-                    : ('persistent' as const),
-                ...work,
-              },
-            ];
-          }),
-        }
-      : {}),
-    ...(report.ephemeralMonitorWork
-      ? {
-          ephemeralMonitorWork: report.ephemeralMonitorWork.flatMap((group) => {
-            const work = reviveMonitorWork(group);
-            return work
-              ? [
-                  {
-                    monitorId: group.monitorId,
-                    sessionId: group.sessionId,
-                    ...work,
-                    ...(group.validationError !== undefined
-                      ? { validationError: group.validationError }
-                      : {}),
-                  },
-                ]
-              : [];
-          }),
-        }
-      : {}),
-    monitors: report.monitors.map((monitor) => {
-      const revived = { ...monitor };
-      for (const field of MONITOR_ROLLUP_DATE_FIELDS) {
-        const value = revived[field];
-        if (value !== undefined) revived[field] = new Date(value);
-      }
-      if (revived.materializationRetries) {
-        revived.materializationRetries = normalizeRetrySummary(
-          revived.materializationRetries,
-        );
-      }
-      const loss = normalizeUnretainedObservationLoss(
-        revived.unretainedObservationLoss,
-      );
-      if (loss) revived.unretainedObservationLoss = loss;
-      else delete revived.unretainedObservationLoss;
-      return revived;
-    }),
-    leadSessions: report.leadSessions.map((session) => {
-      const revived = { ...session };
-      for (const field of SESSION_DATE_FIELDS) {
-        const value = revived[field];
-        if (value !== undefined) revived[field] = new Date(value);
-      }
-      return revived;
-    }),
-  };
-}
-
-/** Live doctor reports can include daemon-owned transport verification state. */
-export type CliDoctorReport = MonitorDoctorReport & {
-  codexDelivery?: readonly import('./codex-delivery.js').CodexSessionDeliveryStatus[];
-};
-
 /**
  * Build the `agentmonitors doctor` health report from the LIVE daemon over
  * its socket (issue #373). Preferred over {@link doctorReportInProcess}
@@ -776,13 +599,9 @@ export async function doctorReportClient(
   input: DoctorReportInput,
   socketPath?: string,
 ): Promise<CliDoctorReport> {
-  const report = await callDaemon<CliDoctorReport>(
+  return await callDaemon(
     'doctor.report',
-    input as unknown as Record<string, unknown>,
+    input,
     socketPath ? { socketPath } : {},
   );
-  return {
-    ...reviveDoctorReportDates(report),
-    ...(report.codexDelivery ? { codexDelivery: report.codexDelivery } : {}),
-  };
 }

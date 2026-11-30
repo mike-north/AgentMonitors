@@ -10,8 +10,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import type { RuntimeTickResult } from '@agentmonitors/core';
+import type { AgentSessionRole, RuntimeTickResult } from '@agentmonitors/core';
 import { callDaemon } from '../daemon-ipc.js';
+import type {
+  DaemonMethod,
+  DaemonParams,
+  DaemonResult,
+} from '../daemon-methods.js';
 // @ts-expect-error -- Shared native-JavaScript test utility has no declaration file.
 import { waitForOwnedGroupTermination } from '../../../../scripts/owned-test-group.mjs';
 
@@ -174,10 +179,11 @@ export async function fixture(source: Source, policy: Policy) {
     `---\nname: Ingress\nwatch:\n${watchConfig}  interval: 1s\nurgency: normal\n${notify}---\nHandle the change.\n`,
   );
   const children: Owned[] = [];
-  const rpc = <T>(
-    method: Parameters<typeof callDaemon>[0],
-    params: Record<string, unknown> = {},
-  ) => callDaemon<T>(method, params, { socketPath: socket, timeoutMs: 10_000 });
+  const rpc = <M extends DaemonMethod>(
+    method: M,
+    params: DaemonParams<NoInfer<M>>,
+  ): Promise<DaemonResult<M>> =>
+    callDaemon(method, params, { socketPath: socket, timeoutMs: 10_000 });
   const start = async (now = epoch) => {
     const child = spawn(
       process.execPath,
@@ -263,7 +269,7 @@ export async function fixture(source: Source, policy: Policy) {
     // callDaemon has no close rejection; the owned exit bounds an abruptly closed request.
     const result = await bounded(
       Promise.race([
-        rpc<RuntimeTickResult>('daemon.tick', {
+        rpc('daemon.tick', {
           monitorsDir: monitors,
           workspacePath: root,
         }),
@@ -278,8 +284,8 @@ export async function fixture(source: Source, policy: Policy) {
     await control(owned, {});
     return result;
   };
-  const open = (name: string, role = 'lead') =>
-    rpc<{ id: string }>('session.open', {
+  const open = (name: string, role: AgentSessionRole = 'lead') =>
+    rpc('session.open', {
       adapter: 'claude-code',
       hostSessionId: name,
       role,

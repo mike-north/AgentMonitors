@@ -528,10 +528,7 @@ it.each([
       },
       socketPath,
     );
-    expect(report).toEqual({
-      ...fixture.explain,
-      generatedAt: updated.toISOString(),
-    });
+    expect(report).toEqual(fixture.explain);
     for (const format of ['json', 'toon'] as const) {
       const output = await run('explain', format);
       expect(output.code).toBe(0);
@@ -747,7 +744,15 @@ it.each(['text', 'json'] as const)(
     delete row.materializationRetries;
     row.id = 'dup';
     fixture.doctor.monitors = [row, { ...row }];
-    fixture.doctor.duplicateIds = ['dup'];
+    fixture.doctor.duplicateIds = [
+      {
+        id: 'dup',
+        filePaths: [
+          path.join(root, 'a', 'MONITOR.md'),
+          path.join(root, 'b', 'MONITOR.md'),
+        ],
+      },
+    ];
     fixture.doctor.orphanedMonitorWork = [
       {
         monitorId: 'dup',
@@ -978,7 +983,15 @@ it.each(['text', 'json'] as const)(
     delete row.materializationRetries;
     row.id = 'dup2';
     fixture.doctor.monitors = [row, { ...row }];
-    fixture.doctor.duplicateIds = ['dup2'];
+    fixture.doctor.duplicateIds = [
+      {
+        id: 'dup2',
+        filePaths: [
+          path.join(root, 'a', 'MONITOR.md'),
+          path.join(root, 'b', 'MONITOR.md'),
+        ],
+      },
+    ];
     fixture.doctor.orphanedMonitorWork = [
       {
         monitorId: 'other',

@@ -9,6 +9,13 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-30 — Method-specific daemon IPC types (002 §10.4) — Refs #708
+
+A shared method table now supplies parameter validation and reply decoding. The
+CLI client restores runtime timestamps as `Date` objects from the existing JSON
+wire values, including session and event list records. Retry and doctor decoding
+preserve optional fields and legacy report handling.
+
 ## 2026-11-30 — Conservative delivery age (002 §9.1) — Refs #699
 
 High-urgency delivery measures its window from the recorded observation time (the producing tick for a poll). It uses the end of the stored timestamp's second as its age origin, including for existing rows, so second-precision storage cannot make eligibility early relative to that recorded time. Hook state and diagnosis share the bound.

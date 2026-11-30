@@ -3020,9 +3020,20 @@ Verified: `apps/cli/src/input-limits.test.ts`,
 `apps/cli/src/input-limits.integration.test.ts` (spawned daemon, two sessions,
 raw sockets, exact boundaries), and `apps/cli/src/daemon-ipc.test.ts`.
 
+**Method contracts (_current_).** Each dispatched method MUST use its entry in
+`apps/cli/src/daemon-methods.ts` for server-side parameter validation and
+client-side reply decoding. The CLI client derives its parameter and return types
+from the method name. The wire remains JSON. For example, a `session.list` row's
+`baselineAt` and an `events.list` row's `createdAt` travel as ISO strings and
+reach the CLI client as `Date` objects. Legacy optional fields may be absent,
+and empty delivery claims remain `null`.
+
+Verified by the CLI's `tsc` check of `apps/cli/src/daemon-ipc.type-test.ts` and
+the real-socket round trip in `apps/cli/src/daemon-ipc.test.ts`.
+
 ### 10.5 Exposed socket commands
 
-The daemon socket exposes the following commands (the `DaemonMethod` enum):
+The daemon socket exposes the following commands from the method table:
 
 | Method                           | Description                                                                                                        |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -3049,7 +3060,7 @@ global row all match the monitor ID and object key, a sessionless query scoped t
 A returns the A row and the global row. The same query without a workspace
 returns all three.
 
-Verified: `apps/cli/src/daemon-ipc.ts` — `daemonMethodSchema` (lines 51–78); `handleRequest()` (lines 698–916).
+The complete dispatch table is in `apps/cli/src/daemon-methods.ts`.
 The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
 and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
 

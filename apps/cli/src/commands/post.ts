@@ -1,8 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  AgentMonitorRuntime,
-  AgentSessionRecord,
-} from '@agentmonitors/core';
 import { Command } from 'commander';
 import {
   callDaemonAtSocket,
@@ -78,7 +74,7 @@ export const postCommand = new Command('post')
           resolveManualDaemonSocketPath(options.socket) ?? resolveSocketPath();
         let workspacePath = options.workspace;
         if (workspacePath === undefined) {
-          const sessions = await callDaemonAtSocket<AgentSessionRecord[]>(
+          const sessions = await callDaemonAtSocket(
             socketPath,
             'session.list',
             {},
@@ -100,11 +96,7 @@ export const postCommand = new Command('post')
         };
         // Both attempts use the same endpoint and workspace key scope.
         const send = () =>
-          callDaemonAtSocket<ReturnType<AgentMonitorRuntime['postMessage']>>(
-            socketPath,
-            'messages.postScoped',
-            input,
-          );
+          callDaemonAtSocket(socketPath, 'messages.postScoped', input);
         const result = await send().catch(async (error: unknown) => {
           if (!(error instanceof DaemonConnectionError) || !error.requestSent)
             throw error;
