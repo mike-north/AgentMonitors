@@ -22,6 +22,7 @@ import {
   packChannelEventsUnderCap,
   renderChannelEvent,
   renderChannelEventWithCoverage,
+  renderChannelReminderFooter,
   resolveChannelClaimFit,
 } from '../channel-render.js';
 import {
@@ -176,6 +177,7 @@ export function reserveSizedChannelDelivery(
 ): Promise<SizedDelivery | null> {
   return reserveSizedDelivery(boundSession, socketPath, {
     cap: MAX_CHANNEL_CONTENT,
+    renderReminderFooter: renderChannelReminderFooter,
     pack: packChannelEventsUnderCap,
     fit: resolveChannelClaimFit,
   });

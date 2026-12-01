@@ -27,6 +27,7 @@ import {
   MAX_ADDITIONAL_CONTEXT,
   packEventsUnderCap,
   renderHookDeliveryWithCoverage,
+  renderHookReminderFooter,
   resolveHookClaimFit,
   type HookDeliveryOutput,
 } from '../hook-deliver-render.js';
@@ -266,6 +267,7 @@ export async function reserveSizedHookDelivery(
 
   return reserveSizedDelivery(sessionId, socketPath, {
     cap: MAX_ADDITIONAL_CONTEXT,
+    renderReminderFooter: renderHookReminderFooter,
     pack: (events, cap) =>
       packEventsUnderCap(events, sessionId, cap, socketPath),
     fit: (events, moreDeferred, cap) =>

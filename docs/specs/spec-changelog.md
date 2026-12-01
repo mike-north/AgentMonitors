@@ -21,6 +21,13 @@ Explain and doctor previously filtered projections by recipient workspace alone.
 both the recipient and the event, excluding global recipients' projections of events from other
 workspaces.
 
+## 2026-11-30 — Coalesced reminder sizing uses rendered footers (006 §5.5) — Refs #719
+
+Hook and channel reservation sizing measure each renderer's full reminder footer, including its
+action instructions, for both the preview and the reserved claim. Boundary tests in
+`delivery-text.integration.test.ts` verify that every reserved event block is rendered and that the
+omitted event remains unclaimed and pending.
+
 ## 2026-11-30 — Workspace-scoped event retraction (002 §10.5) — Refs #718
 
 Explicit-ID retraction applies the event-list workspace predicate before deleting
