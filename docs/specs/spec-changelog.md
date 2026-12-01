@@ -20,6 +20,12 @@ remain usable with their ID and claim. Live history text keeps ISO UTC
 timestamps. Reply decoding preserves the wire order of retained keys. CLI
 presentation keeps its existing diagnostic field order.
 
+## 2026-11-30 — Run serial daemon and build script tests on separate CI runners (004 §2.10) — Refs #731
+
+The unconditional workspace, serial daemon, and build script jobs each have a 30-minute
+timeout and run in parallel. Main's required `Check And Test` status now reports success
+only when all three jobs succeed. Local `pnpm verify` keeps its sequential order.
+
 ## 2026-11-30 — Delivery projection diagnostics scope events and recipients (002 §10.7) — Refs #725
 
 Explain and doctor previously filtered projections by recipient workspace alone. They now scope

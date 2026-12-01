@@ -476,9 +476,9 @@ root commands sequentially, stopping on failure: `build`, `check`, `check:api-re
 `verify` names an aggregate spanning build, tool checks, authored tests, and packaging;
 `check:*` remains tool validation and `test:*` remains authored tests. `pnpm test` retains
 its fast package-suite workload and MUST print its omitted suites and point to `pnpm verify`.
-The aggregate preserves CI's test ordering: daemon tests run after the parallel suite,
-with no overlapping packaging builds. The publish dry-run runs locally regardless of
-CI's release-collateral path filter, and the duplicated CI `test:scripts` step runs once.
+The local aggregate runs daemon tests after the parallel suite and keeps packaging builds
+sequential because the commands share a checkout. The publish dry-run runs locally regardless
+of CI's release-collateral path filter, and the duplicated CI `test:scripts` step runs once.
 The dry-run reads the registry and packs artifacts without publishing; packaging tests
 perform fresh installs and require network access.
 
@@ -542,10 +542,21 @@ with no readable members remains unconfirmed until the existing deadline.
 
 The partial-test notice calls out this facility-dependent coverage. A reported skip means that surface remains unverified.
 
-The mandatory `test` job MUST NOT acquire unreviewed `needs` prerequisites: a skipped
-path-filtered prerequisite can skip the job even when it has no explicit condition.
-Guard regressions MUST preserve unrelated valid job metadata so each negative case
-proves the intended execution or command obligation.
+**Current, normative:** `test`, `serial-tests`, and `script-tests` run in parallel on
+separate Ubuntu runners on every PR. Each has a 30-minute timeout and MUST run
+without `if` or `needs`. The `test` job runs workspace checks, API-report validation,
+the fast suite, and both packaging suites. `serial-tests` runs the serial daemon suite
+with its Nx build prerequisites, and `script-tests` runs the build script suite
+after building the workspace packages that its tests import.
+
+`Check And Test` is the required status check on `main`. Its gate has a five-minute
+timeout and evaluates all three job results, even after a dependency fails. Every
+result MUST be `success`. For example, a cancelled `serial-tests` job blocks merge
+even when `test` and `script-tests` pass. `scripts/local-gate.test.ts` checks the
+workflow's job dependencies and exercises its verdict for success, failure,
+cancellation, and skipped dependencies. Guard regressions MUST preserve unrelated
+valid job metadata so each negative case proves the intended execution or command
+obligation.
 
 The explicit CI-only responsibilities are:
 
