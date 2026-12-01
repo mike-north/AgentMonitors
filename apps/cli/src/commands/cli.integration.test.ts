@@ -20,6 +20,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import Database from 'better-sqlite3';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { writeLocalState } from '../local-state.js';
@@ -32,6 +33,7 @@ import {
 import { decodeToon } from '../toon-format.js';
 import { runChannelDeliveryCycle } from './channel.js';
 import { claimDeliveryClient } from '../runtime-client.js';
+import { epoch, fixture } from './ingress-harness.test-support.js';
 import {
   buildChannelTruncatedMarker,
   CHANNEL_DEFERRED_MARKER,
@@ -318,6 +320,88 @@ function runWithStdinCapture(
     stderr: result.stderr ?? '',
     exitCode: result.status ?? 1,
   };
+}
+
+const heldHookInstructions = 'When files change, review them.';
+
+async function checkHookSettleWindow(
+  flags: string[],
+  expectHeld: (result: RunResult) => void,
+  expectSettled: (result: RunResult) => void,
+): Promise<void> {
+  const scenario = await fixture('watch', 'debounce', {
+    urgency: 'high',
+    instructions: heldHookInstructions,
+  });
+  try {
+    const { root, socket, dbPath } = scenario;
+    writeLocalState(root, { enabled: true, socket, db: dbPath });
+    const daemon = await scenario.start();
+    const hostSessionId = 'settle-window';
+    const session = await scenario.open(hostSessionId);
+
+    const observedAt = epoch + 2_000;
+    await scenario.change(daemon, 'changed content', observedAt);
+    await scenario.flush(daemon, observedAt + 2_000);
+
+    const unread = () =>
+      scenario.rpc('events.list', { sessionId: session.id, unread: true });
+    const events = await unread();
+    expect(events).toEqual([
+      expect.objectContaining({
+        createdAt: new Date(observedAt),
+        urgency: 'high',
+      }),
+    ]);
+
+    const deliver = () =>
+      runWithStdinCapture(
+        ['hook', 'deliver', ...flags],
+        { AGENTMONITORS_DB: dbPath, AGENTMONITORS_SOCKET: socket },
+        JSON.stringify({
+          session_id: hostSessionId,
+          hook_event_name: 'PostToolUse',
+          cwd: root,
+        }),
+        root,
+      );
+
+    // 002 §9.1 adds 15s from the last millisecond of the persisted second.
+    await scenario.control(daemon, { now: observedAt + 15_998 });
+    expectHeld(deliver());
+    expect(await unread()).toEqual(events);
+
+    await scenario.control(daemon, { now: observedAt + 15_999 });
+    expectSettled(deliver());
+  } finally {
+    await scenario.cleanup();
+  }
+}
+
+function settleHighEvents(
+  dbPath: string,
+  events: readonly { id: string }[],
+): void {
+  // Backdate by 16s to clear the full window plus the stored second's rounding.
+  const createdAt = Math.floor(Date.now() / 1_000) - 16;
+  const db = new Database(dbPath, { fileMustExist: true });
+  try {
+    // A poll settles from its acquisition time when recorded. Preserve NULL
+    // for rows that settle from the end of their observation second.
+    const update = db.prepare(
+      `UPDATE monitor_events
+       SET created_at = @createdAt,
+           acquired_at_ms = min(acquired_at_ms, @createdAt * 1000 + 999)
+       WHERE id = @id AND urgency = 'high'`,
+    );
+    db.transaction(() => {
+      for (const { id } of events) {
+        expect(update.run({ createdAt, id }).changes).toBe(1);
+      }
+    })();
+  } finally {
+    db.close();
+  }
 }
 
 async function startDaemon(
@@ -8197,8 +8281,6 @@ describe('lazy daemon lifecycle', () => {
   // We use HIGH urgency so the monitor body is included in the claim's events[]
   // (and thus the rendered additionalContext). At `turn-interruptible`, normal
   // urgency returns events:[] (reminder only), which would not carry the body.
-  // The price is the ~15s high-urgency settle window before the event
-  // materializes — accepted here exactly like the `hook deliver` test above.
   // -------------------------------------------------------------------------
   // Regression for the PR #83 blocking review: the plugin runs SessionStart as a
   // SINGLE shell command (`agentmonitors session start`). `session start` reads
@@ -8359,6 +8441,9 @@ describe('lazy daemon lifecycle', () => {
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
         'urgency: high',
+        'notify:',
+        '  strategy: debounce',
+        '  settle-for: "1s"',
         '---',
         BODY_INSTRUCTION,
         '',
@@ -8422,7 +8507,7 @@ describe('lazy daemon lifecycle', () => {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
       writeFileSync(watchedFile, 'changed content', 'utf-8');
 
-      // Poll until the high-urgency event materializes past the 15s settle.
+      // Poll until the daemon materializes the high-urgency event.
       const unread = () =>
         runWithEnv(
           [
@@ -8443,7 +8528,9 @@ describe('lazy daemon lifecycle', () => {
         if (r.exitCode === 0 && JSON.parse(r.stdout).length >= 1) break;
         await new Promise((res) => setTimeout(res, 500));
       }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
+      const events = JSON.parse(unread().stdout) as { id: string }[];
+      expect(events).toHaveLength(1);
+      settleHighEvents(db, events);
 
       // 4. `hook deliver` with a UserPromptSubmit payload on STDIN. THIS is the
       //    steel-thread assertion: the dropped monitor's own body-instruction is
@@ -8510,7 +8597,7 @@ describe('lazy daemon lifecycle', () => {
       }
       rmSync(ws, { recursive: true, force: true });
     }
-  }, 40_000); // high-urgency settle = 15s + baseline + detection + headroom
+  }, 40_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -8929,8 +9016,10 @@ describe('plugin hooks.json config-drift UAT', () => {
         '  interval: "1s"',
         // High urgency so the body is carried in the claim's events[] at the
         // UserPromptSubmit lifecycle (normal urgency is reminder-only there).
-        // Price: the ~15s high-urgency settle before the event materializes.
         'urgency: high',
+        'notify:',
+        '  strategy: debounce',
+        '  settle-for: "1s"',
         '---',
         BODY_INSTRUCTION,
         '',
@@ -8990,7 +9079,7 @@ describe('plugin hooks.json config-drift UAT', () => {
       expect(registered).toBeDefined();
       const sessionId = registered?.id ?? '';
 
-      // 2. Mutate the watched file; wait for the high-urgency event to settle.
+      // 2. Mutate the watched file and wait for the daemon to persist the event.
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
       writeFileSync(watchedFile, 'changed content', 'utf-8');
       const unread = () =>
@@ -9016,7 +9105,9 @@ describe('plugin hooks.json config-drift UAT', () => {
           break;
         await new Promise((res) => setTimeout(res, 500));
       }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
+      const events = JSON.parse(unread().stdout) as { id: string }[];
+      expect(events).toHaveLength(1);
+      settleHighEvents(db, events);
 
       // 3. UserPromptSubmit command string → the monitor body reaches the agent
       //    as additionalContext. THIS is the config-drift assertion: if the
@@ -9078,7 +9169,7 @@ describe('plugin hooks.json config-drift UAT', () => {
       rmSync(shimDir, { recursive: true, force: true });
       rmSync(ws, { recursive: true, force: true });
     }
-  }, 40_000); // high-urgency settle = 15s + baseline + detection + headroom
+  }, 40_000);
 
   it('SessionStart command falls back to the install-hint JSON when agentmonitors is not on PATH', () => {
     // The missing-CLI branch: `command -v agentmonitors` fails, so the command
@@ -9185,11 +9276,11 @@ describe('hook deliver', () => {
         '    - "watched.txt"',
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
-        // Use high urgency: `turn-interruptible` surfaces high events after
-        // the 15s settle window (DEFAULT_HIGH_URGENCY_SETTLE_MS).  The body
-        // is included in the claim's events[] array only for high urgency at
-        // this lifecycle; normal returns events:[] (reminder only).
+        // High urgency includes the monitor body at `turn-interruptible`.
         'urgency: high',
+        'notify:',
+        '  strategy: debounce',
+        '  settle-for: "1s"',
         '---',
         'When files change, review the diff and flag risky changes.',
         '',
@@ -9245,7 +9336,7 @@ describe('hook deliver', () => {
       // Trigger a file change so a monitor event is generated.
       writeFileSync(watchedFile, 'changed content', 'utf-8');
 
-      // Poll until an unread event appears (deadline: 10 s).
+      // Read the persisted event through the daemon before arranging delivery.
       const session = JSON.parse(sessionOpen.stdout) as { id: string };
       const unread = () =>
         runWithEnv(
@@ -9262,10 +9353,6 @@ describe('hook deliver', () => {
           ws,
         );
 
-      // For high-urgency events the runtime holds observations in a 15 s
-      // debounce window before materializing them into monitor_events rows.
-      // Poll for the unread event with a deadline that covers the settle
-      // window (15 s) plus two tick intervals (2 s) plus headroom (3 s = 20 s).
       const eventDeadline = Date.now() + 20_000;
       while (Date.now() < eventDeadline) {
         const result = unread();
@@ -9274,14 +9361,10 @@ describe('hook deliver', () => {
         }
         await new Promise((r) => setTimeout(r, 500));
       }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
+      const events = JSON.parse(unread().stdout) as { id: string }[];
+      expect(events).toHaveLength(1);
+      settleHighEvents(db, events);
 
-      // Once the event is materialized (after the debounce expires), hook
-      // deliver can claim it immediately — the settle check in claimDelivery
-      // compares event.createdAt against now, and the event's createdAt is
-      // set at materialization time (after the debounce), so the settle
-      // window is already satisfied when the event first becomes visible.
-      //
       // The hook payload is fed via STDIN (as Claude Code does); the lifecycle
       // is DERIVED from the `hook_event_name` (PostToolUse → turn-interruptible),
       // proving the command no longer depends on an env var or a flag.
@@ -9326,7 +9409,7 @@ describe('hook deliver', () => {
       await daemon.waitForExit();
       rmSync(ws, { recursive: true, force: true });
     }
-  }, 40_000); // high-urgency settle = 15s + baseline + detection + headroom
+  }, 40_000);
 
   // Issue #198 (AC1, AC6): a DEFAULT `normal`-urgency monitor must produce a
   // visible mid-turn signal. `hook deliver` with a `UserPromptSubmit`
@@ -9998,6 +10081,9 @@ describe('hook deliver', () => {
           `  cwd: ${JSON.stringify(ws)}`,
           '  interval: "1s"',
           'urgency: high',
+          'notify:',
+          '  strategy: debounce',
+          '  settle-for: "1s"',
           '---',
           bodyFor(name),
           '',
@@ -10089,10 +10175,8 @@ describe('hook deliver', () => {
       const tokensIn = (ctx: string): string[] =>
         Object.values(TOKENS).filter((t) => ctx.includes(t));
 
-      // Wait for BOTH high-urgency events to materialize as unread. Polling
-      // `events list --unread` claims NOTHING, so it never consumes a delivery
-      // (unlike `hook deliver`); once both are unread they are also settled and
-      // deliverable at the next `hook deliver`.
+      // Wait for both events to persist, then make them eligible together so
+      // the first hook has both events available for the same capped render.
       const eventDeadline = Date.now() + 45_000;
       while (Date.now() < eventDeadline) {
         if (JSON.parse(unread().stdout).length >= 2) break;
@@ -10101,6 +10185,7 @@ describe('hook deliver', () => {
 
       const beforeDeliver = JSON.parse(unread().stdout) as { id: string }[];
       expect(beforeDeliver.length).toBe(2);
+      settleHighEvents(db, beforeDeliver);
 
       // First context event: renders EXACTLY ONE whole event block, capped and
       // signposted as truncated (a second event is pending), and claims ONLY
@@ -10607,144 +10692,25 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
     }
   }, 40_000);
 
-  // Criterion 2, branch: events held by the settle window. A high-urgency
-  // monitor with a short debounce (settle-for: 1s) materializes its event well
-  // before the SEPARATE 15s claim-time settle window (002 §9.1) elapses — a
-  // real, observable "held, not lost" state without any real-clock 15s wait.
+  // Criterion 2: diagnosis names the settle-window hold until the same
+  // persisted event becomes eligible (002 §9.1).
   it('high-urgency event held by the settle window: stdout stays empty, stderr names the settle-window hold', async () => {
-    const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-334-settle-'));
-    const monitorsDir = path.join(ws, '.claude', 'monitors', 'watch-fast');
-    mkdirSync(monitorsDir, { recursive: true });
-
-    const watchedFile = path.join(ws, 'watched.txt');
-    writeFileSync(watchedFile, 'initial content', 'utf-8');
-
-    writeFileSync(
-      path.join(monitorsDir, 'MONITOR.md'),
-      [
-        '---',
-        'name: Watch fast',
-        'watch:',
-        '  type: file-fingerprint',
-        '  globs:',
-        '    - "watched.txt"',
-        `  cwd: ${JSON.stringify(ws)}`,
-        '  interval: "1s"',
-        'urgency: high',
-        // A short notify debounce (default high debounce is 15s — the SAME
-        // duration as the claim-time settle window, so it would never be
-        // observably "held" without this override; see 002 §9.1/§9.2 and the
-        // CLAUDE.md note on the default high-urgency debounce).
-        'notify:',
-        '  strategy: debounce',
-        '  settle-for: "1s"',
-        '---',
-        'When files change, review them.',
-        '',
-      ].join('\n'),
-      'utf-8',
+    await checkHookSettleWindow(
+      ['--debug'],
+      (result) => {
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toContain('high=1');
+        expect(result.stderr).toContain('held (high, settle-window)');
+        expect(result.stderr).toContain('settle window');
+        expect(result.stderr).toContain('claim: null');
+      },
+      (settled) => {
+        expect(settled.exitCode).toBe(0);
+        expect(settled.stdout).toContain(heldHookInstructions);
+        expect(settled.stderr).not.toContain('held (high, settle-window)');
+      },
     );
-
-    const socket = path.join(
-      tmpdir(),
-      `agentmon-334-settle-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`,
-    );
-    const db = path.join(ws, 'settle.db');
-    const hostSessionId = `settle-${Date.now()}`;
-
-    writeLocalState(ws, { enabled: true, socket, db, reapAfterMs: 30_000 });
-
-    const env: Record<string, string> = {
-      CLAUDE_CODE_SESSION_ID: hostSessionId,
-      CLAUDE_PROJECT_DIR: ws,
-      AGENTMONITORS_DB: db,
-      AGENTMONITORS_SOCKET: socket,
-    };
-
-    const daemon = await startDaemon(
-      path.join(ws, '.claude', 'monitors'),
-      ws,
-      env,
-      socket,
-    );
-
-    try {
-      const sessionOpen = runWithEnv(
-        [
-          'session',
-          'open',
-          '--host-session-id',
-          hostSessionId,
-          '--workspace',
-          ws,
-          '--format',
-          'json',
-        ],
-        env,
-        ws,
-      );
-      expect(sessionOpen.exitCode).toBe(0);
-      const session = JSON.parse(sessionOpen.stdout) as { id: string };
-
-      // Let the baseline tick complete, then change the watched file.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
-      writeFileSync(watchedFile, 'changed content', 'utf-8');
-
-      const unread = () =>
-        runWithEnv(
-          [
-            'events',
-            'list',
-            '--session',
-            session.id,
-            '--unread',
-            '--format',
-            'json',
-          ],
-          env,
-          ws,
-        );
-
-      // The 1s notify debounce materializes the event well inside a few
-      // seconds — nowhere near the SEPARATE 15s claim-time settle window.
-      const eventDeadline = Date.now() + 10_000;
-      while (Date.now() < eventDeadline) {
-        const result = unread();
-        if (result.exitCode === 0 && JSON.parse(result.stdout).length >= 1) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
-
-      // Immediately diagnose — the event is materialized (unread) but its age
-      // (a few seconds) is still well short of the 15s claim-time settle
-      // window, so a real claim surfaces nothing this turn.
-      const result = runWithStdinCapture(
-        ['hook', 'deliver', '--debug'],
-        env,
-        JSON.stringify({
-          session_id: hostSessionId,
-          hook_event_name: 'PostToolUse',
-          cwd: ws,
-        }),
-        ws,
-      );
-
-      expect(result.exitCode).toBe(0);
-      expect(result.stdout).toBe('');
-      expect(result.stderr).toContain('high=1');
-      expect(result.stderr).toContain('held (high, settle-window)');
-      expect(result.stderr).toContain('settle window');
-      expect(result.stderr).toContain('claim: null');
-
-      // The event is genuinely held, not lost: still unread and re-discoverable.
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
-    } finally {
-      daemon.stop();
-      await daemon.waitForExit();
-      rmSync(ws, { recursive: true, force: true });
-    }
   }, 40_000);
 
   // Criterion 1's core regression guard: --debug MUST NOT alter stdout in any
@@ -11023,134 +10989,19 @@ describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)
   // high-urgency claim-settle window must NOT warn — that would defeat the
   // whole point of distinguishing "will never resolve" from "still settling".
   it('known session held by the settle window: NO stderr warning (silent, as before)', async () => {
-    const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-329-settle-'));
-    const monitorsDir = path.join(ws, '.claude', 'monitors', 'watch-fast');
-    mkdirSync(monitorsDir, { recursive: true });
-
-    const watchedFile = path.join(ws, 'watched.txt');
-    writeFileSync(watchedFile, 'initial content', 'utf-8');
-
-    writeFileSync(
-      path.join(monitorsDir, 'MONITOR.md'),
-      [
-        '---',
-        'name: Watch fast',
-        'watch:',
-        '  type: file-fingerprint',
-        '  globs:',
-        '    - "watched.txt"',
-        `  cwd: ${JSON.stringify(ws)}`,
-        '  interval: "1s"',
-        'urgency: high',
-        // Short notify debounce so the event materializes in ~1s, well
-        // short of the SEPARATE 15s claim-time settle window (002 §9.1) —
-        // an observably "held" state without a real-clock 15s wait.
-        'notify:',
-        '  strategy: debounce',
-        '  settle-for: "1s"',
-        '---',
-        'When files change, review them.',
-        '',
-      ].join('\n'),
-      'utf-8',
+    await checkHookSettleWindow(
+      [],
+      (result) => {
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toBe('');
+      },
+      (settled) => {
+        expect(settled.exitCode).toBe(0);
+        expect(settled.stdout).toContain(heldHookInstructions);
+        expect(settled.stderr).toBe('');
+      },
     );
-
-    const socket = path.join(
-      tmpdir(),
-      `agentmon-329-settle-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`,
-    );
-    const db = path.join(ws, 'settle.db');
-    const hostSessionId = `settle-${Date.now()}`;
-
-    writeLocalState(ws, { enabled: true, socket, db, reapAfterMs: 30_000 });
-
-    const env: Record<string, string> = {
-      CLAUDE_CODE_SESSION_ID: hostSessionId,
-      CLAUDE_PROJECT_DIR: ws,
-      AGENTMONITORS_DB: db,
-      AGENTMONITORS_SOCKET: socket,
-    };
-
-    const daemon = await startDaemon(
-      path.join(ws, '.claude', 'monitors'),
-      ws,
-      env,
-      socket,
-    );
-
-    try {
-      const sessionOpen = runWithEnv(
-        [
-          'session',
-          'open',
-          '--host-session-id',
-          hostSessionId,
-          '--workspace',
-          ws,
-          '--format',
-          'json',
-        ],
-        env,
-        ws,
-      );
-      expect(sessionOpen.exitCode).toBe(0);
-      const session = JSON.parse(sessionOpen.stdout) as { id: string };
-
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
-      writeFileSync(watchedFile, 'changed content', 'utf-8');
-
-      const unread = () =>
-        runWithEnv(
-          [
-            'events',
-            'list',
-            '--session',
-            session.id,
-            '--unread',
-            '--format',
-            'json',
-          ],
-          env,
-          ws,
-        );
-
-      const eventDeadline = Date.now() + 10_000;
-      while (Date.now() < eventDeadline) {
-        const result = unread();
-        if (result.exitCode === 0 && JSON.parse(result.stdout).length >= 1) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
-
-      // Immediately deliver (NO --debug) — the event is materialized
-      // (unread) but still well short of the 15s claim-time settle window,
-      // so it is genuinely held, not lost. Empty stdout here is EXPECTED and
-      // must stay silent on stderr too — this is the exact ambiguity #329's
-      // repro flagged, and the fix must not turn it into false-positive noise.
-      const result = runWithStdinCapture(
-        ['hook', 'deliver'],
-        env,
-        JSON.stringify({
-          session_id: hostSessionId,
-          hook_event_name: 'PostToolUse',
-          cwd: ws,
-        }),
-        ws,
-      );
-
-      expect(result.exitCode).toBe(0);
-      expect(result.stdout).toBe('');
-      expect(result.stderr).toBe('');
-
-      // The event is genuinely held, not lost: still unread and re-discoverable.
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
-    } finally {
-      daemon.stop();
-      await daemon.waitForExit();
-      rmSync(ws, { recursive: true, force: true });
-    }
   }, 40_000);
 
   // Acceptance: a KNOWN session with a genuinely claimable event delivers
@@ -11175,6 +11026,9 @@ describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
         'urgency: high',
+        'notify:',
+        '  strategy: debounce',
+        '  settle-for: "1s"',
         '---',
         'When files change, review the diff and flag risky changes.',
         '',
@@ -11241,8 +11095,6 @@ describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)
           ws,
         );
 
-      // Poll for the unread event with a deadline covering the 15s
-      // high-urgency settle window plus headroom.
       const eventDeadline = Date.now() + 20_000;
       while (Date.now() < eventDeadline) {
         const result = unread();
@@ -11251,7 +11103,9 @@ describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)
         }
         await new Promise((r) => setTimeout(r, 500));
       }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
+      const events = JSON.parse(unread().stdout) as { id: string }[];
+      expect(events).toHaveLength(1);
+      settleHighEvents(db, events);
 
       const result = runWithStdinCapture(
         ['hook', 'deliver'],
@@ -12317,10 +12171,6 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
         'urgency: high',
-        // Short notify debounce so the event MATERIALIZES quickly; the
-        // SEPARATE 15s claim-time settle window (002 §9.1,
-        // DEFAULT_HIGH_URGENCY_SETTLE_MS) is not configurable and is what
-        // this test actually waits out below.
         'notify:',
         '  strategy: debounce',
         '  settle-for: "1s"',
@@ -12412,23 +12262,19 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
       }
       expect(eventId).not.toBe('');
 
-      // Wait out the SEPARATE 15s claim-time settle window before a
-      // `turn-interruptible` reservation will surface it.
-      let outcome: string | undefined;
+      settleHighEvents(db, [{ id: eventId }]);
       let renderedContent = '';
-      const settleDeadline = Date.now() + 25_000;
-      while (Date.now() < settleDeadline) {
-        outcome = await runChannelDeliveryCycle(sessionId, socket, (claim) => {
+      const outcome = await runChannelDeliveryCycle(
+        sessionId,
+        socket,
+        (claim) => {
           renderedContent = renderChannelEvent(claim, {
             moreDeferred: false,
             socketPath: socket,
           }).content;
           return Promise.resolve();
-        });
-        if (outcome === 'surfaced') break;
-        expect(outcome).toBe('idle'); // no other outcome is expected while polling
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
+        },
+      );
       expect(outcome).toBe('surfaced');
 
       // The real, live-daemon-committed content is mid-truncated (it dwarfs
@@ -12560,10 +12406,6 @@ describe('hook deliver: oversized single-event marker socket scoping (issue #358
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
         'urgency: high',
-        // Short notify debounce so the event MATERIALIZES quickly; the
-        // SEPARATE 15s claim-time settle window (002 §9.1,
-        // DEFAULT_HIGH_URGENCY_SETTLE_MS) is not configurable and is what
-        // this test actually waits out below.
         'notify:',
         '  strategy: debounce',
         '  settle-for: "1s"',
@@ -12640,33 +12482,26 @@ describe('hook deliver: oversized single-event marker socket scoping (issue #358
       }
       expect(eventId).not.toBe('');
 
-      // Wait out the 15s claim-time settle window, then drive a real
-      // PostToolUse `hook deliver` — the exact input contract a Claude Code
-      // hook feeds the command.
-      let additionalContext = '';
-      const settleDeadline = Date.now() + 25_000;
-      while (Date.now() < settleDeadline) {
-        const deliver = runWithStdin(
-          ['hook', 'deliver'],
-          env,
-          JSON.stringify({
-            session_id: hostSessionId,
-            hook_event_name: 'PostToolUse',
-            cwd: ws,
-          }),
-          ws,
-        );
-        expect(deliver.exitCode).toBe(0);
-        if (deliver.stdout.trim() !== '') {
-          additionalContext = (
-            JSON.parse(deliver.stdout) as {
-              hookSpecificOutput: { additionalContext: string };
-            }
-          ).hookSpecificOutput.additionalContext;
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
+      settleHighEvents(db, [{ id: eventId }]);
+      const deliver = runWithStdin(
+        ['hook', 'deliver'],
+        env,
+        JSON.stringify({
+          session_id: hostSessionId,
+          hook_event_name: 'PostToolUse',
+          cwd: ws,
+        }),
+        ws,
+      );
+      expect(deliver.exitCode).toBe(0);
+      const additionalContext =
+        deliver.stdout.trim() === ''
+          ? ''
+          : (
+              JSON.parse(deliver.stdout) as {
+                hookSpecificOutput: { additionalContext: string };
+              }
+            ).hookSpecificOutput.additionalContext;
       expect(additionalContext).not.toBe('');
       // Claimed-unread framing (issue #442, PR #442 round-7/round-10 review) —
       // this event's own content stays unread, an outcome-agnostic claim that

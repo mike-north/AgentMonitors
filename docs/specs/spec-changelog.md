@@ -20,6 +20,12 @@ remain usable with their ID and claim. Live history text keeps ISO UTC
 timestamps. Reply decoding preserves the wire order of retained keys. CLI
 presentation keeps its existing diagnostic field order.
 
+## 2026-11-30 — Delivery projection diagnostics scope events and recipients (002 §10.7) — Refs #725
+
+Explain and doctor previously filtered projections by recipient workspace alone. They now scope
+both the recipient and the event, excluding global recipients' projections of events from other
+workspaces.
+
 ## 2026-11-30 — Workspace-scoped event retraction (002 §10.5) — Refs #718
 
 Explicit-ID retraction applies the event-list workspace predicate before deleting
