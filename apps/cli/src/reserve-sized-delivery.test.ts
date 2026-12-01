@@ -64,7 +64,7 @@ describe('reserveSizedDelivery', () => {
         cap: number,
       ) => { fits: boolean; includedCount: number }
     >();
-  const sizing = { cap, pack, fit };
+  const sizing = { cap, renderReminderFooter: () => '', pack, fit };
 
   beforeEach(() => {
     vi.resetAllMocks();
@@ -156,12 +156,21 @@ describe('reserveSizedDelivery', () => {
     const first = events.slice(0, 1);
     const reserved = reservation('first', first);
     reserved.claim.coalescedReminder = 'Live footer';
+    const previewFooter = '\n\nPreview footer. Review the preview.';
+    const liveFooter = '\n\nLive footer. Review and acknowledge the updates.';
+    const renderReminderFooter = vi
+      .fn()
+      .mockReturnValueOnce(previewFooter)
+      .mockReturnValueOnce(liveFooter);
     previewReminder.mockResolvedValueOnce('Preview footer');
     preview.mockResolvedValueOnce(first).mockResolvedValueOnce(events);
     reserve.mockResolvedValueOnce(reserved);
 
     await expect(
-      reserveSizedDelivery(sessionId, socketPath, sizing),
+      reserveSizedDelivery(sessionId, socketPath, {
+        ...sizing,
+        renderReminderFooter,
+      }),
     ).resolves.toEqual({
       reservation: reserved,
       release: expect.any(Function),
@@ -169,10 +178,12 @@ describe('reserveSizedDelivery', () => {
       moreDeferred: true,
       previewCount: 1,
     });
-    expect(pack.mock.calls).toEqual([
-      [first, cap - 'Preview footer'.length - 2],
+    expect(renderReminderFooter.mock.calls).toEqual([
+      ['Preview footer', sessionId, socketPath],
+      ['Live footer', sessionId, socketPath],
     ]);
-    const claimCap = cap - 'Live footer'.length - 2;
+    expect(pack.mock.calls).toEqual([[first, cap - previewFooter.length]]);
+    const claimCap = cap - liveFooter.length;
     expect(fit.mock.calls).toEqual([[first, true, claimCap]]);
     expect(release).not.toHaveBeenCalled();
   });

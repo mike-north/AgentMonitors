@@ -190,6 +190,21 @@ function buildChannelReminderActionStep(
 }
 
 /**
+ * Render the coalesced reminder footer used to size and emit a channel delivery.
+ *
+ * @internal
+ */
+export function renderChannelReminderFooter(
+  reminder: string | undefined,
+  sessionId: string,
+  socketPath?: string,
+): string {
+  return reminder
+    ? `\n\n${contentValue(reminder)}${buildChannelReminderActionStep(sessionId, socketPath)}`
+    : '';
+}
+
+/**
  * How many WHOLE high-urgency event blocks (from `events`, oldest-first) a
  * channel push can render under {@link MAX_CHANNEL_CONTENT} (006 §5.5). Mirrors
  * the hook-deliver transport's `packEventsUnderCap` (`hook-deliver-render.ts`,
@@ -424,12 +439,11 @@ export function renderChannelEventWithCoverage(
     // pointing at the `agentmon_ack` MCP tool — never the hook's CLI ack verb),
     // exactly as the reminder-only branch below does, so the coalesced reminder
     // is self-sufficient and actionable on the channel surface too.
-    const reminderFooter = claim.coalescedReminder
-      ? `\n\n${contentValue(claim.coalescedReminder)}${buildChannelReminderActionStep(
-          claim.sessionId,
-          options.socketPath,
-        )}`
-      : '';
+    const reminderFooter = renderChannelReminderFooter(
+      claim.coalescedReminder,
+      claim.sessionId,
+      options.socketPath,
+    );
     const effectiveCap = MAX_CHANNEL_CONTENT - reminderFooter.length;
     const fit = resolveChannelClaimFit(
       claim.events,

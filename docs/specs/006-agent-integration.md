@@ -1048,6 +1048,12 @@ surface. Concretely, the hook-deliver transport:
    (`commitDeliveryClient`). A write failure releases the uncommitted monitor claims. Deferred
    events stay eligible for the next context event.
 
+Both transports MUST subtract the exact coalesced reminder footer their renderer emits when sizing
+the preview and validating the reservation. The footer includes the leading blank line, sanitized
+reminder text, and the transport's action instructions for the session and daemon socket. Validation
+uses the reminder on the reserved claim because it can differ from the preview. If two event blocks
+fit before adding the footer and only one fits with it, the second event stays pending.
+
 This reserve → validate-fit → commit sequence exists specifically to close a substitution race a
 direct sized claim (`claimDelivery(sessionId, lifecycle, maxEvents)`, the pre-#442-round-8
 implementation) could not: preview and claim are two separate IPC round-trips, so a concurrent caller

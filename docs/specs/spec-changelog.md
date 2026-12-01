@@ -9,6 +9,25 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-30 — Run serial daemon and build script tests on separate CI runners (004 §2.10) — Refs #731
+
+The unconditional workspace, serial daemon, and build script jobs each have a 30-minute
+timeout and run in parallel. Main's required `Check And Test` status now reports success
+only when all three jobs succeed. Local `pnpm verify` keeps its sequential order.
+
+## 2026-11-30 — Delivery projection diagnostics scope events and recipients (002 §10.7) — Refs #725
+
+Explain and doctor previously filtered projections by recipient workspace alone. They now scope
+both the recipient and the event, excluding global recipients' projections of events from other
+workspaces.
+
+## 2026-11-30 — Coalesced reminder sizing uses rendered footers (006 §5.5) — Refs #719
+
+Hook and channel reservation sizing measure each renderer's full reminder footer, including its
+action instructions, for both the preview and the reserved claim. Boundary tests in
+`delivery-text.integration.test.ts` verify that every reserved event block is rendered and that the
+omitted event remains unclaimed and pending.
+
 ## 2026-11-30 — Workspace-scoped event retraction (002 §10.5) — Refs #718
 
 Explicit-ID retraction applies the event-list workspace predicate before deleting
@@ -20,6 +39,13 @@ events in that workspace or the global scope.
 Hook and channel delivery now use a fresh settled-high preview to decide whether to render the
 deferral marker after every reservation. A reminder shows the marker if a competing lease releases
 settled work before the recheck. If a concurrent reservation takes the remainder, the marker is omitted.
+
+## 2026-11-30 — Synchronous store writer callbacks (002 §2) — Refs #711
+
+Both package-private writer entry points reject `unknown` and `any` callback returns and visible
+return branches with a `then` member. Runtime checks cover thenables hidden by `void` return
+compatibility, an already-widened `object` return, or overload inference. Effects scheduled by the
+callback fall outside the return type.
 
 ## 2026-11-30 — Acquisition-based pacing (002 §§4.3, 9.1) — Refs #728
 

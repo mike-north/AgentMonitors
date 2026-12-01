@@ -1341,24 +1341,6 @@ export interface ObservationHistoryQuery {
   limit?: number;
 }
 
-export interface ObservationCycleResult {
-  observations: Observation[];
-  nextState?: unknown;
-}
-
-export interface MonitorObservationResult {
-  monitor: MonitorDefinition;
-  sourceName: string;
-  observations: Observation[];
-  nextState?: unknown;
-  observedAt: Date;
-}
-
-export interface MonitorSchedulingMetadata {
-  monitor: MonitorDefinition;
-  nextPollMs: number;
-}
-
 /**
  * Resolve the effective notify config for an observation: an authored
  * `notify` block always wins; otherwise `high`-urgency gets a default
