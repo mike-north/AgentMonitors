@@ -3090,9 +3090,31 @@ Verified: `apps/cli/src/input-limits.test.ts`,
 `apps/cli/src/input-limits.integration.test.ts` (spawned daemon, two sessions,
 raw sockets, exact boundaries), and `apps/cli/src/daemon-ipc.test.ts`.
 
+**Method contracts (_current_).** Each dispatched method MUST use its entry in
+`apps/cli/src/daemon-methods.ts` for server-side parameter validation and
+client-side reply decoding. The CLI client derives its parameter and return types
+from the method name. A request chosen from several methods MUST carry the
+parameters for the selected method in the same tuple. The wire remains JSON.
+For example, `session.list` row `baselineAt` and `events.list` row `createdAt`
+travel as ISO strings and reach the CLI client as `Date` objects. Populated
+`acquiredAt` values follow the same rule and explicit `null` stays `null`. Legacy
+optional fields may be absent, and empty delivery claims remain `null`. A
+legacy `hook.reserve` reply containing only `reservationId` and `claim` MUST
+remain usable for delivery and commit.
+
+Reply decoding MUST preserve the relative wire order of retained object keys
+at every level. CLI presentation applies its existing field order after
+decoding. For example, a live `monitor explain` report renders event keys in
+wire order and projects retry records with `lastError` after `updatedAt` in
+both JSON and TOON.
+
+Verified by the CLI's `tsc` check of `apps/cli/src/daemon-ipc.type-test.ts` and
+the socket tests in `apps/cli/src/daemon-ipc.test.ts` and
+`apps/cli/src/daemon-client-compat.integration.test.ts`.
+
 ### 10.5 Exposed socket commands
 
-The daemon socket exposes the following commands (the `DaemonMethod` enum):
+The daemon socket exposes the following commands from the method table:
 
 | Method                           | Description                                                                                                        |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -3120,7 +3142,7 @@ global row all match the monitor ID and object key, a sessionless query scoped t
 A returns the A row and the global row. The same query without a workspace
 returns all three.
 
-Verified: `apps/cli/src/daemon-ipc.ts` — `daemonMethodSchema` (lines 51–78); `handleRequest()` (lines 698–916).
+The complete dispatch table is in `apps/cli/src/daemon-methods.ts`.
 The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
 and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
 

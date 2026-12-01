@@ -10,13 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
-import {
-  claudeCodeAdapter,
-  createDb,
-  RuntimeStore,
-  type DeliveryClaim,
-  type MonitorEventRecord,
-} from '@agentmonitors/core';
+import { claudeCodeAdapter, createDb, RuntimeStore } from '@agentmonitors/core';
 import { afterEach, expect, it, vi } from 'vitest';
 import { runLoop } from './commands/daemon.js';
 import { callDaemon, daemonAvailable } from './daemon-ipc.js';
@@ -89,14 +83,14 @@ it('uses workspace TTL through daemon claims, daemon once and offline readers fr
     // Readiness polling may advance Vitest's clock; the claim starts at the specified instant.
     vi.setSystemTime(START);
     const claim = () =>
-      callDaemon<DeliveryClaim | null>(
+      callDaemon(
         'hook.claim',
         { sessionId: session.id, lifecycle: 'turn-interruptible' },
         { socketPath },
       );
     const state = async () =>
       (
-        await callDaemon<MonitorEventRecord[]>(
+        await callDaemon(
           'events.list',
           { sessionId: session.id },
           { socketPath },

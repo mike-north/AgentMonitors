@@ -44,7 +44,21 @@ vi.mock('node:net', async (importOriginal) => {
         const result =
           request.method === 'ping'
             ? true
-            : [{ id: 's', hostSessionId: 'host', adapter: 'codex' }];
+            : [
+                {
+                  id: 's',
+                  hostSessionId: 'host',
+                  adapter: 'codex',
+                  role: 'lead',
+                  agentIdentity: 'codex',
+                  hookStatePath: '/owned/hook-state.json',
+                  status: 'active',
+                  baselineAt: '2026-01-01T00:00:00.000Z',
+                  lastActiveAt: '2026-01-01T00:00:00.000Z',
+                  createdAt: '2026-01-01T00:00:00.000Z',
+                  updatedAt: '2026-01-01T00:00:00.000Z',
+                },
+              ];
         queueMicrotask(() =>
           this.emit('data', `${JSON.stringify({ id: request.id, result })}\n`),
         );
@@ -90,7 +104,10 @@ describe('Codex hook with a silent daemon socket', () => {
     await runCodexHook(
       async () => {
         now = 95;
-        await callDaemonAtSocket('/owned/fake.sock', 'hook.reserve', {});
+        await callDaemonAtSocket('/owned/fake.sock', 'hook.reserve', {
+          sessionId: 's',
+          lifecycle: 'turn-interruptible',
+        });
       },
       100,
       () => now,

@@ -8,6 +8,7 @@ void process.stdin;
 void process.stderr;
 void process.stdout;
 if (!process.env.CODEX_TEST_COMMIT_MODE) process.stdout.write = () => true;
+const sessionTimestamp = '2026-01-01T00:00:00.000Z';
 let connections = 0;
 net.Socket = class extends EventEmitter {
   setTimeout() {
@@ -46,7 +47,19 @@ net.Socket = class extends EventEmitter {
     const result = {
       ping: true,
       'session.list': [
-        { id: 'runtime-session', hostSessionId: 'host', adapter: 'codex' },
+        {
+          id: 'runtime-session',
+          hostSessionId: 'host',
+          adapter: 'codex',
+          agentIdentity: 'codex',
+          role: 'lead',
+          hookStatePath: 'hook-state.json',
+          status: 'active',
+          baselineAt: sessionTimestamp,
+          lastActiveAt: sessionTimestamp,
+          createdAt: sessionTimestamp,
+          updatedAt: sessionTimestamp,
+        },
       ],
       'hook.diagnose': {
         sessionId: 'runtime-session',
@@ -56,6 +69,8 @@ net.Socket = class extends EventEmitter {
       },
       'hook.reserve': {
         reservationId: 'reservation',
+        canWake: false,
+        expiresAt: Date.now() + 5_000,
         claim: {
           sessionId: 'runtime-session',
           mode: 'recap',
@@ -66,7 +81,7 @@ net.Socket = class extends EventEmitter {
           events: [],
         },
       },
-      'hook.release': true,
+      'hook.release': { ok: true },
     }[request.method];
     const respond = () => {
       if (request.method === 'hook.release')
