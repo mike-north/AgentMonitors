@@ -2,13 +2,45 @@
 const net = require('node:net');
 const { EventEmitter } = require('node:events');
 const { appendFileSync } = require('node:fs');
+const { registerHooks } = require('node:module');
+const { pathToFileURL } = require('node:url');
+
+const commitMode = process.env.CODEX_TEST_COMMIT_MODE;
+
+function record(event) {
+  appendFileSync(process.env.CODEX_TEST_REQUESTS, `${event}\n`);
+}
+
+// The preload socket needs the method before it can simulate a connection
+// failure. Expose it at the IPC dial site in this child process only.
+const cliUrl = pathToFileURL(process.argv[1]).href;
+registerHooks({
+  load(url, context, nextLoad) {
+    const result = nextLoad(url, context);
+    if (url !== cliUrl) return result;
+    const source = String(result.source);
+    const connect = 'socket.connect(socketPath);';
+    if (source.split(connect).length !== 2)
+      throw new Error('Expected one built CLI IPC dial site');
+    return {
+      ...result,
+      source: source.replace(
+        connect,
+        'socket.connect(socketPath, request.method);',
+      ),
+    };
+  },
+});
 
 // Instantiate standard streams before replacing the socket constructor.
 void process.stdin;
 void process.stderr;
-void process.stdout;
-if (!process.env.CODEX_TEST_COMMIT_MODE) process.stdout.write = () => true;
-let connections = 0;
+const stdout = process.stdout;
+const writeStdout = stdout.write.bind(stdout);
+stdout.write = (...args) => {
+  record('stdout.write');
+  return commitMode ? writeStdout(...args) : true;
+};
 net.Socket = class extends EventEmitter {
   setTimeout() {
     return this;
@@ -16,15 +48,17 @@ net.Socket = class extends EventEmitter {
   setEncoding() {
     return this;
   }
-  connect() {
-    connections += 1;
-    if (connections === 5 && process.env.CODEX_TEST_COMMIT_MODE === 'unsent')
-      return this;
+  connect(_socketPath, method) {
     if (
-      connections === 5 &&
-      process.env.CODEX_TEST_COMMIT_MODE === 'connect-error'
+      method === 'hook.commit' &&
+      (commitMode === 'unsent' || commitMode === 'connect-error')
     ) {
-      queueMicrotask(() => this.emit('error', new Error('connection refused')));
+      record(`commit.fault.${commitMode}`);
+      if (commitMode === 'connect-error') {
+        queueMicrotask(() =>
+          this.emit('error', new Error('connection refused')),
+        );
+      }
       return this;
     }
     setTimeout(() => this.emit('connect'), 45);
@@ -32,12 +66,11 @@ net.Socket = class extends EventEmitter {
   }
   write(data) {
     const request = JSON.parse(data);
-    appendFileSync(process.env.CODEX_TEST_REQUESTS, `${request.method}\n`);
-    if (
-      request.method === 'hook.commit' &&
-      process.env.CODEX_TEST_COMMIT_MODE === 'reply-lost'
-    )
+    record(request.method);
+    if (request.method === 'hook.commit' && commitMode === 'reply-lost') {
+      record('commit.fault.reply-lost');
       return true;
+    }
     if (
       request.method === 'hook.release' &&
       process.env.CODEX_TEST_STALL_RELEASE === '1'
@@ -66,11 +99,11 @@ net.Socket = class extends EventEmitter {
           events: [],
         },
       },
+      'hook.preview': [],
       'hook.release': true,
     }[request.method];
     const respond = () => {
-      if (request.method === 'hook.release')
-        appendFileSync(process.env.CODEX_TEST_REQUESTS, 'release.reply\n');
+      if (request.method === 'hook.release') record('release.reply');
       this.emit('data', `${JSON.stringify({ id: request.id, result })}\n`);
     };
     if (request.method === 'hook.release') setTimeout(respond, 40);

@@ -76,7 +76,15 @@ it.each([false, true])(
         throw new Error(`No daemon requests: ${stderr}`);
       }
       expect(methods).toContain('hook.reserve');
+      expect(methods).toContain('hook.preview');
+      expect(methods).toContain('stdout.write');
       expect(methods).toContain('hook.release');
+      expect(methods.indexOf('hook.preview')).toBeLessThan(
+        methods.indexOf('stdout.write'),
+      );
+      expect(methods.indexOf('stdout.write')).toBeLessThan(
+        methods.indexOf('hook.release'),
+      );
       if (stallRelease) expect(methods).not.toContain('release.reply');
       else expect(methods).toContain('release.reply');
       expect(methods).not.toContain('hook.commit');
@@ -154,11 +162,24 @@ it.each(['unsent', 'connect-error', 'reply-lost'] as const)(
       ).toBeTruthy();
       const methods = readFileSync(requests, 'utf8').trim().split('\n');
       expect(methods).toContain('hook.reserve');
+      expect(methods).toContain('hook.preview');
+      expect(methods).toContain('stdout.write');
+      const fault = `commit.fault.${mode}`;
+      expect(methods).toContain(fault);
+      expect(methods.indexOf('hook.preview')).toBeLessThan(
+        methods.indexOf('stdout.write'),
+      );
+      expect(methods.indexOf('stdout.write')).toBeLessThan(
+        methods.indexOf(fault),
+      );
       if (mode !== 'reply-lost') {
         expect(stderr).toContain('commit was not sent');
         expect(methods).not.toContain('hook.commit');
         expect(methods).toContain('hook.release');
         expect(methods).toContain('release.reply');
+        expect(methods.indexOf(fault)).toBeLessThan(
+          methods.indexOf('hook.release'),
+        );
       } else {
         expect(stderr).toContain(
           'commit was sent; no successful reply was confirmed',
