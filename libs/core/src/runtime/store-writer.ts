@@ -11,7 +11,11 @@ import {
   EPHEMERAL_MONITOR_ID_PREFIX,
   type MonitorDoctorReport,
 } from './types.js';
-import { runRuntimeTransaction } from './runtime-transaction.js';
+import {
+  runRuntimeTransaction,
+  type SynchronousWriterCallback,
+  type WriterCallbackResult,
+} from './runtime-transaction.js';
 import type { PolicyNotifyState } from './notify-policy.js';
 import {
   InvalidNotifyStateError,
@@ -48,24 +52,15 @@ export function storeWriter(store: object): Database {
  * failed drain cannot expose recipients of events it never committed.
  * @internal
  */
-export function withStoreWriter<T>(store: object, action: () => T): T {
+export function withStoreWriter<Callback extends () => unknown>(
+  store: object,
+  action: SynchronousWriterCallback<Callback>,
+): WriterCallbackResult<Callback> {
   const client = storeWriter(store);
   if (client.inTransaction) {
     throw new Error('Notify edit requires an owned writer transaction.');
   }
-  const synchronous = (): T => {
-    const result = action();
-    if (result && typeof result === 'object' && 'then' in result) {
-      throw new Error('Notify edit writer callback must be synchronous.');
-    }
-    return result;
-  };
-  // The runtime guard rejects a thenable before COMMIT; the runner's
-  // compile-time Promise exclusion cannot be proven for an unconstrained `T`.
-  return runRuntimeTransaction(
-    store,
-    synchronous as Parameters<typeof runRuntimeTransaction<T>>[1],
-  );
+  return runRuntimeTransaction<Callback>(store, action, 'notify-edit');
 }
 
 /** Decode each route independently, including routes with no authored definition. @internal */
