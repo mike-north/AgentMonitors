@@ -15,7 +15,6 @@ import {
   parseMonitorFile,
   RuntimeStore,
   MATERIALIZATION_RETRY_MAX_ATTEMPTS,
-  type DoctorReport,
 } from '@agentmonitors/core';
 import {
   cli,
@@ -284,7 +283,7 @@ async function recovered(
   // Two completed ticks prove automatic work cannot replay after its first success.
   await f.tick(restarted, epoch + 240_000);
   await f.tick(restarted, epoch + 300_000);
-  const report = await f.rpc<DoctorReport>('doctor.report', {
+  const report = await f.rpc('doctor.report', {
     monitorsDir: `${f.root}/monitors`,
     workspacePath: f.root,
   });

@@ -636,6 +636,11 @@ auto-discovering the **same per-workspace socket** `doctor`/`daemon status`/`ses
 (issue #374, `resolveManualDaemonSocketPath()` — see "Socket path resolution" in §1) — no `--socket`
 flag is required to reach a daemon already running for the current workspace.
 
+Text output for daemon replies MUST render observation timestamps as ISO UTC.
+For example, `2026-01-02T03:04:05.000Z` displays the same way under
+`TZ=America/Los_Angeles`. This case is covered in
+`apps/cli/src/daemon-client-compat.integration.test.ts`.
+
 **No-daemon fallback (#150):** observation history is read-only durable state, so if the daemon is
 unreachable (a genuine connection failure — socket refused/absent or request timeout) the command
 reads the persisted SQLite store **in-process**, from the same workspace-resolved db (issue #374),

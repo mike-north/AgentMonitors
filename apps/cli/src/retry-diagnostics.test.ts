@@ -537,10 +537,7 @@ it.each([
       },
       socketPath,
     );
-    expect(report).toEqual({
-      ...fixture.explain,
-      generatedAt: updated.toISOString(),
-    });
+    expect(report).toEqual(fixture.explain);
     for (const format of ['json', 'toon'] as const) {
       const output = await run('explain', format);
       expect(output.code).toBe(0);
@@ -694,6 +691,54 @@ it.each(['json', 'text'] as const)(
   },
 );
 
+it('renders attached, orphan, and ephemeral retry records in doctor JSON presentation order', async () => {
+  const fixture = reports();
+  const retry = {
+    id: 'pending-retry',
+    status: 'pending' as const,
+    attemptCount: 2,
+    nextAttemptAt: next,
+    lastError: 'Materialization failed.',
+    createdAt: created,
+    updatedAt: updated,
+  };
+  for (const group of [
+    ...fixture.doctor.monitors,
+    ...(fixture.doctor.orphanedMonitorWork ?? []),
+    ...(fixture.doctor.ephemeralMonitorWork ?? []),
+  ]) {
+    group.materializationRetries = {
+      pending: 1,
+      terminal: 0,
+      bytes: 321,
+      records: [retry],
+    };
+  }
+  await serve(fixture);
+  const output = await run('doctor', 'json');
+  expect(output.code).toBe(1);
+  const report = JSON.parse(output.stdout);
+  for (const records of [
+    report.monitors[0].materializationRetries.records,
+    report.orphanedMonitorWork[0].materializationRetries.records,
+    report.ephemeralMonitorWork[0].materializationRetries.records,
+  ]) {
+    expect(JSON.stringify(records)).toBe(
+      JSON.stringify([
+        {
+          id: 'pending-retry',
+          status: 'pending',
+          attemptCount: 2,
+          nextAttemptAt: next.toISOString(),
+          createdAt: created.toISOString(),
+          updatedAt: updated.toISOString(),
+          lastError: 'Materialization failed.',
+        },
+      ]),
+    );
+  }
+});
+
 it.each(['all-omitted', 'orphans-omitted'] as const)(
   'supports older daemon fields: %s for both clients and CLI formats',
   async (omission) => {
@@ -756,7 +801,15 @@ it.each(['text', 'json'] as const)(
     delete row.materializationRetries;
     row.id = 'dup';
     fixture.doctor.monitors = [row, { ...row }];
-    fixture.doctor.duplicateIds = ['dup'];
+    fixture.doctor.duplicateIds = [
+      {
+        id: 'dup',
+        filePaths: [
+          path.join(root, 'a', 'MONITOR.md'),
+          path.join(root, 'b', 'MONITOR.md'),
+        ],
+      },
+    ];
     fixture.doctor.orphanedMonitorWork = [
       {
         monitorId: 'dup',
@@ -987,7 +1040,15 @@ it.each(['text', 'json'] as const)(
     delete row.materializationRetries;
     row.id = 'dup2';
     fixture.doctor.monitors = [row, { ...row }];
-    fixture.doctor.duplicateIds = ['dup2'];
+    fixture.doctor.duplicateIds = [
+      {
+        id: 'dup2',
+        filePaths: [
+          path.join(root, 'a', 'MONITOR.md'),
+          path.join(root, 'b', 'MONITOR.md'),
+        ],
+      },
+    ];
     fixture.doctor.orphanedMonitorWork = [
       {
         monitorId: 'other',

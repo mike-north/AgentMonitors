@@ -1,7 +1,6 @@
 import type {
   DeliveryEventSummary,
   DeliveryLifecycle,
-  DeliveryReservation,
 } from '@agentmonitors/core';
 import {
   deadlineWait,
@@ -14,6 +13,7 @@ import {
   previewSettledHighDeliveryClient,
   releaseDeliveryClient,
   reserveDeliveryClient,
+  type DaemonDeliveryReservation,
 } from './runtime-client.js';
 
 const MAX_RESERVE_ATTEMPTS = 3;
@@ -36,7 +36,7 @@ export interface DeliverySizing {
 
 /** A reservation and its cleanup operations. @internal */
 export interface DeliveryLease {
-  reservation: DeliveryReservation;
+  reservation: DaemonDeliveryReservation;
   /** Release the lease at most once across timeout and failure handling. */
   release: () => Promise<void>;
   /** Remove the reservation from deadline cleanup after commit or release. */
