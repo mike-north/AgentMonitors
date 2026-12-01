@@ -89,6 +89,7 @@ function claimWith(surfaced: DeliveryEventSummary[]): DeliveryClaim {
 
 beforeEach(() => {
   previewMock.mockReset();
+  previewMock.mockResolvedValue([]);
   previewReminderMock.mockReset();
   previewReminderMock.mockResolvedValue(undefined);
   reserveMock.mockReset();
@@ -225,22 +226,62 @@ describe('reserveSizedHookDelivery substitution race (issue #442)', () => {
     expect(reserveMock).toHaveBeenCalledTimes(1);
   });
 
-  /**
-   * (issue #442, PR #442 round-10 review) A reminder claim is a race-fallback:
-   * `reserveDelivery` can legitimately return one even though the sizing
-   * PREVIEW saw settled-high rows and computed `moreDeferred: true` from
-   * them (the previewed rows got leased/claimed by another transport before
-   * this reservation landed). Before this fix, `reserveSizedHookDelivery`
-   * returned that STALE preview-derived `moreDeferred` unchanged for the
-   * eventless branch — `renderHookDelivery` never reads it for a `claim.events
-   * .length === 0` reminder (so the render itself was never wrong), but
-   * `hook.ts`'s `--debug` `describeCapDeferral` line DOES read it, so it
-   * would wrongly report a "cap deferral" for a claim that carries no
-   * cap-truncated events at all. Reproduces that exact race: the preview sees
-   * two oversized settled-high events (too big to both fit, so `moreDeferred`
-   * would be computed `true`), but the actual reservation comes back as a
-   * plain reminder.
-   */
+  it.each([
+    {
+      lifecycle: 'turn-interruptible',
+      urgency: 'normal',
+      hookEventName: 'PreToolUse',
+      unreadCounts: { low: 0, normal: 1, high: 1, total: 2 },
+    },
+    {
+      lifecycle: 'turn-idle',
+      urgency: 'low',
+      hookEventName: 'Stop',
+      unreadCounts: { low: 1, normal: 0, high: 1, total: 2 },
+    },
+  ] as const)(
+    'marks a $lifecycle reminder when a competing reservation releases settled work',
+    async ({ lifecycle, urgency, hookEventName, unreadCounts }) => {
+      const highEvent = makeEvent();
+      const reminder: DeliveryClaim = {
+        ...claimWith([]),
+        lifecycle,
+        urgency,
+        message: 'A monitor update needs attention',
+        unreadCounts,
+      };
+      previewMock.mockResolvedValue([]);
+      reserveMock.mockImplementationOnce(async () => {
+        // The high event was leased when this reminder was reserved.
+        previewMock.mockResolvedValue([highEvent]);
+        return { reservationId: 'r-reminder', claim: reminder };
+      });
+
+      const result = await reserveSizedHookDelivery(
+        'session-1',
+        lifecycle,
+        '/sock',
+      );
+      if (!result) throw new Error('Expected a hook reservation');
+      const output = renderHookDelivery(
+        result.reservation.claim,
+        hookEventName,
+        {
+          moreDeferred: result.moreDeferred,
+          socketPath: '/sock',
+        },
+      );
+      const context = output?.hookSpecificOutput.additionalContext;
+      expect(context).toContain(reminder.message);
+      expect(context).toContain('more monitor updates are pending');
+      expect(reserveMock.mock.calls).toEqual([
+        ['session-1', lifecycle, '/sock', undefined],
+      ]);
+    },
+  );
+
+  // Another caller can reserve every sized event before this caller reserves
+  // a reminder. The post-reservation preview then reports no additional work.
   it('clears a stale preview-derived moreDeferred when the reservation races down to an eventless reminder', async () => {
     const staleHighEvents = [
       makeEvent({ eventId: 'p1', monitorId: 'pm1', body: BIG_BODY }),
@@ -268,9 +309,14 @@ describe('reserveSizedHookDelivery substitution race (issue #442)', () => {
 
   it('accepts a non-turn-interruptible (post-compact) claim unsized, with no fit re-validation', async () => {
     const hugeRecap = [makeEvent({ body: 'x'.repeat(50_000) })];
+    previewMock.mockResolvedValueOnce(hugeRecap);
     reserveMock.mockResolvedValueOnce({
       reservationId: 'r-recap',
-      claim: claimWith(hugeRecap),
+      claim: {
+        ...claimWith(hugeRecap),
+        lifecycle: 'post-compact',
+        mode: 'recap',
+      },
     });
 
     const result = await reserveSizedHookDelivery(
@@ -285,8 +331,8 @@ describe('reserveSizedHookDelivery substitution race (issue #442)', () => {
     expect(reserveMock.mock.calls).toEqual([
       ['session-1', 'post-compact', '/sock', undefined],
     ]);
-    // No settled-high preview is taken for a non-turn-interruptible claim.
-    expect(previewMock).not.toHaveBeenCalled();
+    // The only settled preview rechecks the already-reserved recap.
+    expect(previewMock).toHaveBeenCalledTimes(1);
     expect(previewReminderMock).not.toHaveBeenCalled();
     expect(releaseMock).not.toHaveBeenCalled();
   });

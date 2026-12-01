@@ -838,8 +838,8 @@ the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
    yet claim), then re-validates the fit of the **actual** reserved claim via `resolveHookClaimFit` —
    the same predicate `renderHookDelivery` uses — releasing and retrying with a tighter cap on a
    mismatch (bounded; the final attempt forces a single-event reservation, which always terminates).
-   For a reservation with events, it computes `moreDeferred` from a fresh settled-high preview
-   before checking fit (§5.5). A preview failure releases the reservation before propagating. Once fit is
+   After every reservation, it computes `moreDeferred` from a fresh settled-high preview (§5.5).
+   A preview failure releases the reservation before propagating. Once fit is
    confirmed, `renderHookDelivery` renders the RESERVATION's own claim (never a committed one) into
    `output`; the command writes that `output` to stdout FIRST, and only commits
    (`commitDeliveryClient`) AFTER the write has succeeded — see the at-most-once-loss rationale below.
@@ -853,8 +853,8 @@ the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
    claimed; the rows return to pending). Non-`turn-interruptible` lifecycles, and a reminder claim
    (`events: []`), reserve without a size limit. A bounded recap commit receives the IDs represented
    in the rendered context so that omitted posts keep their offers (§5.5).
-   A reminder claim reports `moreDeferred: false` for both rendering and the `--debug`
-   cap-deferral diagnostic. If reservation
+   Reminder-only output shows the deferral marker when the preview finds settled work waiting.
+   The `--debug` cap-deferral diagnostic applies to event-bearing, sized deliveries. If reservation
    returns nothing pending, or the commit itself returns `null` (the reservation's lease expired before
    commit, or the daemon restarted) → exit 0. In the lease-expired case the output — if any — was
    ALREADY written by this point, so this
@@ -863,9 +863,8 @@ the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
    output with direct posts, secure permission with `hook.preparePosts` (§4.5.1). If null (no event bodies and no reminder message),
    nothing is written and the reservation still commits unsized (there is nothing to lose by
    committing an empty render). Marker selection inside `renderHookDelivery` is **lifecycle-aware**
-   (issue #442, PR #442 round-9 review): a `post-compact` recap renders a distinct, lifecycle-specific
-   marker rather than either of the ordinary turn-interruptible markers — see §5.5's recap-marker
-   paragraph.
+   (issue #442, PR #442 round-9 review). A `post-compact` recap renders a distinct marker for its
+   own truncated content and can also show the deferral marker for settled work outside its reservation.
 9. Write output (if any) and exit 0. The omitted/default format and `--format json` write compact hook
    wire JSON via `JSON.stringify(output)`. `--format text` writes only
    `output.hookSpecificOutput.additionalContext`. The commit (step 7) happens strictly AFTER this
@@ -1035,14 +1034,15 @@ surface. Concretely, the hook-deliver transport:
    a claimed-but-unread event with no clean re-delivery boundary), reserving room for the truncation
    marker;
 3. **reserves** (leases, does not yet claim) with that count as `maxEvents`;
-4. **MUST compute `moreDeferred` from a fresh settled-high preview after each reservation that
-   contains events.** The flag is true only if the preview contains an unreserved event outside the
-   delivery's own reserved set. If a new event settles between sizing and reservation, the marker
-   signposts it. If another caller reserves the remainder of an over-cap preview and this delivery
-   reserves the last event, the marker is omitted. A preview failure releases the reservation before
-   propagating. The transport uses the resulting flag to check the actual reserved claim against the
-   renderer's budget (`resolveHookClaimFit`, or `resolveChannelClaimFit` for the channel). A mismatch
-   releases the reservation and retries with a tighter cap;
+4. **MUST compute `moreDeferred` from a fresh settled-high preview after every reservation.**
+   The flag is true only if the preview contains an unreserved event outside the delivery's own
+   reserved set. For example, a competing lease can hide the only settled event while a reminder is
+   reserved. If the lease is released before the recheck, the reminder shows the marker. If another
+   caller reserves the remainder of an over-cap preview and this delivery reserves the last event,
+   the marker is omitted. A preview failure releases the reservation before propagating. For sized
+   event batches, the transport uses the resulting flag to check the actual reserved claim against
+   the renderer's budget (`resolveHookClaimFit` or `resolveChannelClaimFit`). A mismatch releases the
+   reservation and retries with a tighter cap;
 5. **Renders** the reservation's claim via `renderHookDelivery`, consumes represented direct-post
    offers (§4.5.1), **writes** the result to stdout, and **commits** the monitor claims
    (`commitDeliveryClient`). A write failure releases the uncommitted monitor claims. Deferred
@@ -1107,8 +1107,8 @@ joiner (`\n\n`, no fixed header) and the deferral marker (bracket-free, since th
 `maxEvents`, claiming the full claim exactly as before.
 
 The channel uses the same post-reservation deferral rule as the hook. Both transports cover the
-over-cap race and a newly settled remainder in `channel-delivery-cycle.test.ts` and
-`hook-deliver-reserve.test.ts`.
+over-cap race, a newly settled remainder, and a competing lease released during a reminder-only
+reservation in `channel-delivery-cycle.test.ts` and `hook-deliver-reserve.test.ts`.
 
 **The single-event pathological case's marker differs from the deferred-remainder marker, because
 rendering — and therefore this mid-truncation — happens BEFORE the reservation is committed (issue

@@ -182,6 +182,7 @@ describe('reserveSizedDelivery', () => {
     reminder.claim.urgency = 'normal';
     reminder.claim.message = 'There are pending monitor updates.';
     reminder.claim.unreadCounts = { low: 0, normal: 1, high: 0, total: 1 };
+    preview.mockResolvedValueOnce(events).mockResolvedValueOnce([]);
     pack.mockReturnValueOnce(1);
     reserve.mockResolvedValueOnce(reminder);
 
@@ -194,7 +195,7 @@ describe('reserveSizedDelivery', () => {
       moreDeferred: false,
       previewCount: 3,
     });
-    expect(preview).toHaveBeenCalledTimes(1);
+    expect(preview).toHaveBeenCalledTimes(2);
     expect(fit).not.toHaveBeenCalled();
     expect(release).not.toHaveBeenCalled();
   });

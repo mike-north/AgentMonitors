@@ -547,10 +547,9 @@ export function resolveHookClaimFit(
 /** Optional signals for {@link renderHookDelivery}. */
 export interface RenderHookDeliveryOptions {
   /**
-   * The transport deferred additional high-urgency events beyond the ones in
-   * this claim (issue #299): they were left unclaimed to re-deliver next context
-   * event, so the rendered output MUST carry the truncation marker even when the
-   * claimed events themselves fit.
+   * Settled high-urgency work remains unreserved after this delivery's
+   * reservation. The output carries the deferral marker, including for a
+   * reminder-only claim.
    */
   moreDeferred?: boolean;
   /**
@@ -661,9 +660,13 @@ export function renderHookDeliveryWithCoverage(
   if (!claim) return null;
 
   const isRecap = claim.lifecycle === 'post-compact';
+  const pendingMarker = buildHookDeferredMarker(
+    claim.sessionId,
+    options.socketPath,
+  );
   const deferredMarker = isRecap
     ? buildHookRecapMarker(claim.sessionId, options.socketPath)
-    : buildHookDeferredMarker(claim.sessionId, options.socketPath);
+    : pendingMarker;
   const claimedUnreadMarker = isRecap
     ? deferredMarker
     : buildHookClaimedUnreadMarker(claim.sessionId, options.socketPath);
@@ -674,11 +677,9 @@ export function renderHookDeliveryWithCoverage(
   // which populate `events`), so surface the message as a reminder line instead
   // of emitting nothing. A genuinely empty claim (no events, blank message) is
   // never produced by the runtime — `claimDelivery` returns `null` when nothing
-  // is pending — but we still guard for it so the caller stays silent. This is
-  // THIS claim's own message being cut, not other pending work being deferred,
-  // so a truncated reminder uses the claimed-unread marker, not the deferred
-  // one (issue #442, PR #442 round-7 review) — there is no "more updates
-  // pending" to promise here.
+  // is pending — but we still guard for it so the caller stays silent. A cut
+  // reminder uses the claimed-unread marker. Pending settled work gets its own
+  // marker and space in the budget.
   //
   // The runtime emits a SEMANTIC message with no product-name attribution AND
   // no transport-specific verb (issues #438, #445 review finding 2): this
@@ -697,15 +698,17 @@ export function renderHookDeliveryWithCoverage(
       claim.sessionId,
       options.socketPath,
     );
+    const pendingSuffix = options.moreDeferred ? pendingMarker : '';
     const output: HookDeliveryOutput = {
       continue: true,
       hookSpecificOutput: {
         hookEventName,
-        additionalContext: truncateForCap(
-          `${HOOK_ATTRIBUTION_PREFIX}${reminder}${actionStep}`,
-          MAX_ADDITIONAL_CONTEXT,
-          claimedUnreadMarker,
-        ),
+        additionalContext:
+          truncateForCap(
+            `${HOOK_ATTRIBUTION_PREFIX}${reminder}${actionStep}`,
+            MAX_ADDITIONAL_CONTEXT - pendingSuffix.length,
+            claimedUnreadMarker,
+          ) + pendingSuffix,
       },
     };
     return { output, presentedCount: 0 };
@@ -716,7 +719,10 @@ export function renderHookDeliveryWithCoverage(
   // 7c) — the two were a maintained copy-pair (every prior sizing fix had to
   // land in both places identically), which is exactly the class of drift
   // issue #442 hit once already.
-  const moreDeferred = options.moreDeferred ?? false;
+  const moreDeferred = !isRecap && (options.moreDeferred ?? false);
+  // Recaps use a separate marker for omitted recap blocks.
+  const recapPendingSuffix =
+    isRecap && options.moreDeferred ? pendingMarker : '';
 
   // A coalesced normal-urgency reminder (issue #441, PR #456 review finding 2):
   // `claim.coalescedReminder` is set only when `decideDelivery` folded a due
@@ -743,7 +749,8 @@ export function renderHookDeliveryWithCoverage(
         options.socketPath,
       )}`
     : '';
-  const effectiveCap = MAX_ADDITIONAL_CONTEXT - reminderFooter.length;
+  const effectiveCap =
+    MAX_ADDITIONAL_CONTEXT - reminderFooter.length - recapPendingSuffix.length;
 
   // Sized against `effectiveCap` (the cap already net of the coalesced footer)
   // so a fit computed here still leaves room for the footer appended to every
@@ -799,11 +806,6 @@ export function renderHookDeliveryWithCoverage(
     // markers whenever both apply — they describe two different,
     // non-overlapping facts (this event's own tail vs. the separate pending
     // remainder) and are never redundant with each other.
-    // For a recap, `deferredMarker === claimedUnreadMarker` (both are the
-    // same recap marker) and `moreDeferred` is never set true by
-    // `reserveSizedHookDelivery` for a non-`turn-interruptible` lifecycle
-    // anyway (issue #442, PR #442 round-9 review) — but guard against ever
-    // doubling an identical marker regardless.
     presentedCount = 1;
     const firstEvent = claim.events[0];
     truncatedEventId = firstEvent?.eventId;
@@ -813,10 +815,9 @@ export function renderHookDeliveryWithCoverage(
       firstEvent ? [firstEvent.eventId] : [],
       options.socketPath,
     );
-    const marker =
-      moreDeferred && claimedUnreadMarker !== deferredMarker
-        ? claimedUnreadMarker + deferredMarker
-        : claimedUnreadMarker;
+    const marker = moreDeferred
+      ? claimedUnreadMarker + deferredMarker
+      : claimedUnreadMarker;
     // Sized against `effectiveCap`, not `MAX_ADDITIONAL_CONTEXT`, so the
     // coalesced reminder footer appended after this still fits under the cap.
     additionalContext =
@@ -831,7 +832,7 @@ export function renderHookDeliveryWithCoverage(
     continue: true,
     hookSpecificOutput: {
       hookEventName,
-      additionalContext,
+      additionalContext: additionalContext + recapPendingSuffix,
     },
   };
   return {

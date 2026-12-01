@@ -259,9 +259,7 @@ export async function reserveSizedHookDelivery(
       lifecycle,
       socketPath,
     );
-    return lease
-      ? { ...lease, moreDeferred: false, previewCount: undefined }
-      : null;
+    return lease ? { ...lease, previewCount: undefined } : null;
   }
 
   return reserveSizedDelivery(sessionId, socketPath, {
@@ -892,7 +890,11 @@ Diagnosis:
 
           try {
             const { output, moreDeferred, previewCount, reservedClaim } = flow;
-            if (moreDeferred && previewCount !== undefined) {
+            if (
+              moreDeferred &&
+              previewCount !== undefined &&
+              reservedClaim.events.length > 0
+            ) {
               debug(
                 describeCapDeferral(previewCount, reservedClaim.events.length),
               );
