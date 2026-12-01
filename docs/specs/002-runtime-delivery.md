@@ -3254,12 +3254,17 @@ outcomes (Refs #574).
 
 The method MUST NOT mutate runtime state. **It MUST scope to the requested workspace.** The inbox DB
 is global (not per-workspace), so the same `monitorId` can exist in multiple workspaces; the
-materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events)
-and the delivery stage filters projections to that workspace's sessions (plus global sessions), so
-one workspace's report never counts another workspace's events or projections. If events exist but
-there is no lead session matching the workspace (including global sessions), the delivery stage
-reports that no lead session is registered. If the daemon socket is unavailable, the CLI does **not**
-fabricate a scheduling failure: because `explainMonitor` is a pure read over the persisted store, the
+materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events).
+The explain delivery stage and the doctor delivery rollup MUST scope projections to both sides:
+the event must belong to the requested workspace or have no workspace, and the recipient must
+belong to the requested workspace or be global. For example, a global lead's projection of a
+workspace B event is excluded from diagnostics for workspace A, while its projections of workspace
+A and workspace-agnostic events are included. Verified by `explain-projection-workspace.test.ts`
+(Refs #725).
+
+If events exist but there is no lead session matching the workspace (including global sessions),
+the delivery stage reports that no lead session is registered. If the daemon socket is unavailable,
+the CLI does **not** fabricate a scheduling failure: because `explainMonitor` is a pure read over the persisted store, the
 CLI runs the **same** method in-process against the local SQLite DB (`explainMonitorInProcess`) and
 returns the real per-stage diagnosis built from the last persisted tick (#150). A monitor that fired
 before the daemon stopped is therefore diagnosed truthfully — never reported as a false scheduling
