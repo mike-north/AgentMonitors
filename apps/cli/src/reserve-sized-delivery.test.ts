@@ -152,7 +152,7 @@ describe('reserveSizedDelivery', () => {
     expect(release.mock.calls).toEqual([['oversized', socketPath]]);
   });
 
-  it('rechecks fit with deferral when another event settles after the preview', async () => {
+  it('checks fit with deferral when another event settles after the sizing preview', async () => {
     const first = events.slice(0, 1);
     const reserved = reservation('first', first);
     reserved.claim.coalescedReminder = 'Live footer';
@@ -184,10 +184,7 @@ describe('reserveSizedDelivery', () => {
     ]);
     expect(pack.mock.calls).toEqual([[first, cap - previewFooter.length]]);
     const claimCap = cap - liveFooter.length;
-    expect(fit.mock.calls).toEqual([
-      [first, false, claimCap],
-      [first, true, claimCap],
-    ]);
+    expect(fit.mock.calls).toEqual([[first, true, claimCap]]);
     expect(release).not.toHaveBeenCalled();
   });
 
@@ -196,6 +193,7 @@ describe('reserveSizedDelivery', () => {
     reminder.claim.urgency = 'normal';
     reminder.claim.message = 'There are pending monitor updates.';
     reminder.claim.unreadCounts = { low: 0, normal: 1, high: 0, total: 1 };
+    preview.mockResolvedValueOnce(events).mockResolvedValueOnce([]);
     pack.mockReturnValueOnce(1);
     reserve.mockResolvedValueOnce(reminder);
 
@@ -208,7 +206,7 @@ describe('reserveSizedDelivery', () => {
       moreDeferred: false,
       previewCount: 3,
     });
-    expect(preview).toHaveBeenCalledTimes(1);
+    expect(preview).toHaveBeenCalledTimes(2);
     expect(fit).not.toHaveBeenCalled();
     expect(release).not.toHaveBeenCalled();
   });

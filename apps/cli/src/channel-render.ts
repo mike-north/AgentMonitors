@@ -50,10 +50,9 @@ function contentValue(value: string): string {
 export const MAX_CHANNEL_CONTENT = 20_000;
 
 /**
- * Appended to `content` when the channel deferred some settled high-urgency
- * events beyond this push's ceiling (`options.moreDeferred` on
- * {@link renderChannelEvent}) — the deferred events stay pending and
- * re-deliver on a later poll (006 §5.5). Deliberately bracket-free (no
+ * Appended to `content` when settled high-urgency work remains pending after
+ * the push's reservation. It can surface on a later poll (006 §5.5).
+ * Deliberately bracket-free (no
  * `<`/`>`/`[`/`]`) so it never needs `contentValue` sanitization itself: a
  * marker that had to be stripped of its own punctuation would render
  * confusingly (e.g. missing brackets around a command name).
@@ -300,12 +299,9 @@ export function resolveChannelClaimFit(
 /** Optional signals for {@link renderChannelEvent}. */
 export interface RenderChannelEventOptions {
   /**
-   * The channel deferred additional settled high-urgency events beyond the
-   * ones in this claim (`packChannelEventsUnderCap` sized the claim to fewer
-   * than the full settled-high preview): they were left unclaimed to re-deliver
-   * on a later poll, so the rendered `content` MUST carry
-   * {@link CHANNEL_DEFERRED_MARKER} even though every event IN this claim
-   * fits.
+   * Settled high-urgency work remains unreserved after this delivery's
+   * reservation. The output carries {@link CHANNEL_DEFERRED_MARKER}, including
+   * for a reminder-only claim.
    */
   moreDeferred?: boolean;
   /**
@@ -425,8 +421,8 @@ export function renderChannelEventWithCoverage(
   let content: string;
   let presentedCount = 0;
   let truncatedEventId: string | undefined;
+  const moreDeferred = options.moreDeferred ?? false;
   if (claim.events.length > 0) {
-    const moreDeferred = options.moreDeferred ?? false;
     const blocks = claim.events.map((event) =>
       buildEventBlock(event, contentValue),
     );
@@ -526,11 +522,13 @@ export function renderChannelEventWithCoverage(
       claim.sessionId,
       options.socketPath,
     );
-    content = truncateWithMarker(
-      `${contentValue(claim.message)}${actionStep}`,
-      MAX_CHANNEL_CONTENT,
-      buildChannelTruncatedMarker(claim.sessionId, options.socketPath),
-    );
+    const pendingSuffix = moreDeferred ? CHANNEL_DEFERRED_MARKER : '';
+    content =
+      truncateWithMarker(
+        `${contentValue(claim.message)}${actionStep}`,
+        MAX_CHANNEL_CONTENT - pendingSuffix.length,
+        buildChannelTruncatedMarker(claim.sessionId, options.socketPath),
+      ) + pendingSuffix;
   }
 
   // A reminder claim carries no concrete events (`events: []`), so `event_count`

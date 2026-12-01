@@ -50,13 +50,38 @@ export interface SizedDelivery extends DeliveryLease {
   previewCount: number;
 }
 
-/** Reserve a delivery and register any active hook deadline cleanup. @internal */
+async function discardLease(lease: DeliveryLease): Promise<void> {
+  try {
+    await releaseWithinHookDeadline(lease.release);
+  } finally {
+    lease.untrack();
+  }
+}
+
+async function discardInvalidLease(
+  lease: DeliveryLease,
+  error: unknown,
+): Promise<never> {
+  const cleanupFailure = await discardLease(lease).catch(
+    (releaseError: unknown) => ({ releaseError }),
+  );
+  if (cleanupFailure) {
+    throw new AggregateError(
+      [error, cleanupFailure.releaseError],
+      error instanceof Error ? error.message : String(error),
+      { cause: error },
+    );
+  }
+  throw error;
+}
+
+/** Reserve a delivery, track deadline cleanup, and check for remaining settled work. @internal */
 export async function reserveDeliveryWithCleanup(
   sessionId: string,
   lifecycle: DeliveryLifecycle,
   socketPath: string,
   maxEvents?: number,
-): Promise<DeliveryLease | null> {
+): Promise<(DeliveryLease & { moreDeferred: boolean }) | null> {
   const reservation = await reserveDeliveryClient(
     sessionId,
     lifecycle,
@@ -76,7 +101,25 @@ export async function reserveDeliveryWithCleanup(
     await releaseWithinHookDeadline(release);
     return null;
   }
-  return { reservation, release, untrack: trackHookReservation(release) };
+  const lease = {
+    reservation,
+    release,
+    untrack: trackHookReservation(release),
+  };
+  try {
+    const reservedIds = new Set(
+      reservation.claim.events.map((event) => event.eventId),
+    );
+    const stillSettled = await deadlineWait(
+      previewSettledHighDeliveryClient(sessionId, socketPath),
+    );
+    const moreDeferred = stillSettled.some(
+      (event) => !reservedIds.has(event.eventId),
+    );
+    return { ...lease, moreDeferred };
+  } catch (error) {
+    return discardInvalidLease(lease, error);
+  }
 }
 
 /**
@@ -110,8 +153,6 @@ export async function reserveSizedDelivery(
       const packedCount = pack(preview, cap - footer.length);
       maxEvents = Math.max(1, Math.min(packedCount, forcedCap ?? packedCount));
     }
-    let moreDeferred = maxEvents !== undefined && maxEvents < previewCount;
-
     const lease = await reserveDeliveryWithCleanup(
       sessionId,
       'turn-interruptible',
@@ -122,19 +163,10 @@ export async function reserveSizedDelivery(
 
     const claim = lease.reservation.claim;
     const { events, coalescedReminder } = claim;
-    // Another caller can take the previewed events before reserve falls back
-    // to a reminder. That reminder needs no event sizing or deferral marker.
     if (events.length === 0) {
-      return { ...lease, moreDeferred: false, previewCount };
+      return { ...lease, previewCount };
     }
 
-    const discard = async (): Promise<void> => {
-      try {
-        await releaseWithinHookDeadline(lease.release);
-      } finally {
-        lease.untrack();
-      }
-    };
     let claimFit: ReturnType<DeliverySizing['fit']>;
     try {
       const footer = renderReminderFooter(
@@ -143,36 +175,14 @@ export async function reserveSizedDelivery(
         socketPath,
       );
       const claimCap = cap - footer.length;
-      claimFit = fit(events, moreDeferred, claimCap);
-      if (claimFit.fits && !moreDeferred) {
-        const reservedIds = new Set(events.map((event) => event.eventId));
-        const stillSettled = await deadlineWait(
-          previewSettledHighDeliveryClient(sessionId, socketPath),
-        );
-        moreDeferred = stillSettled.some(
-          (event) => !reservedIds.has(event.eventId),
-        );
-        // A newly needed marker reduces the budget for the reserved events.
-        if (moreDeferred) claimFit = fit(events, moreDeferred, claimCap);
-      }
+      claimFit = fit(events, lease.moreDeferred, claimCap);
     } catch (error) {
-      const cleanupFailure = await discard().catch((releaseError: unknown) => ({
-        releaseError,
-      }));
-      if (cleanupFailure) {
-        // Keep the validation diagnostic and retain the cleanup failure.
-        throw new AggregateError(
-          [error, cleanupFailure.releaseError],
-          error instanceof Error ? error.message : String(error),
-          { cause: error },
-        );
-      }
-      throw error;
+      return discardInvalidLease(lease, error);
     }
-    if (claimFit.fits) return { ...lease, moreDeferred, previewCount };
+    if (claimFit.fits) return { ...lease, previewCount };
 
     // Retry only after release succeeds so an oversized lease cannot be lost.
-    await discard();
+    await discardLease(lease);
     forcedCap = Math.max(1, claimFit.includedCount);
   }
   return null;

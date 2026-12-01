@@ -8,7 +8,7 @@ vi.mock('../runtime-client.js', () => ({
   listSessionsClient: vi.fn(),
   preparePostDeliveryClient: vi.fn(),
   previewCoalescedReminderClient: vi.fn(),
-  previewSettledHighDeliveryClient: vi.fn(),
+  previewSettledHighDeliveryClient: vi.fn().mockResolvedValue([]),
   releaseDeliveryClient: vi.fn().mockResolvedValue(undefined),
   reserveDeliveryClient: vi.fn().mockResolvedValue({
     reservationId: 'reserved',
