@@ -1,7 +1,8 @@
 /**
- * Retry diagnostics cross the real JSONL socket and built CLI boundaries. The
- * owned static server supplies distinctive metadata, so SQLite fallback cannot
- * accidentally satisfy wire-date, compatibility, privacy, or rendering checks.
+ * Wire retry diagnostics cross the real JSONL socket and built CLI boundaries.
+ * The owned static server supplies distinctive metadata, so SQLite fallback
+ * cannot accidentally satisfy wire-date, compatibility, privacy, or rendering
+ * checks. Offline retained-work cases also check durable state after CLI exit.
  */
 import { execFile, spawn } from 'node:child_process';
 import {
@@ -29,9 +30,9 @@ import {
   RuntimeStore,
   SourceRegistry,
 } from '@agentmonitors/core';
-import type { Database } from 'better-sqlite3';
+import Sqlite, { type Database } from 'better-sqlite3';
 import fileFingerprintSource from '@agentmonitors/source-file-fingerprint';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { normalizeUnretainedObservationLoss } from './retry-diagnostics.js';
 import { doctorReportClient, explainMonitorClient } from './runtime-client.js';
 import { writeLocalState } from './local-state.js';
@@ -57,10 +58,17 @@ const recordKeys = [
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 const execute = promisify(execFile);
+let cliCompileCache: string;
 let root: string;
 let socketPath: string;
 let requests: { method: string; params: Record<string, unknown> }[];
 let server: net.Server | undefined;
+
+beforeAll(() => {
+  // Child processes can reuse compiled code for the shared CLI bundle.
+  cliCompileCache = mkdtempSync(path.join(tmpdir(), 'cli-cache-'));
+  return () => rmSync(cliCompileCache, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   // A short owned path respects macOS's Unix socket pathname limit.
@@ -274,6 +282,7 @@ async function run(
           XDG_DATA_HOME: path.join(root, 'data'),
           AGENTMONITORS_DB: db,
           AGENTMONITORS_SOCKET: socketPath,
+          NODE_COMPILE_CACHE: cliCompileCache,
         },
       },
     );
@@ -1022,6 +1031,7 @@ it.each([
 ] as const)(
   'keeps local retained work visible exactly once for %s definitions without mutations',
   async (kind) => {
+    const startedAt = performance.now();
     const monitors = path.join(root, 'monitors');
     const definition =
       '---\nwatch:\n  type: schedule\n  cron: "* * * * *"\n  timezone: UTC\nurgency: normal\n---\nCurrent instruction';
@@ -1092,7 +1102,7 @@ it.each([
         .run(unsafeError);
       // Diagnostics must leave every durable state surface untouched, including
       // private envelopes, observation checkpoints, and recipient work.
-      const snapshot = () =>
+      const snapshot = (database: Database) =>
         Object.fromEntries(
           [
             'materialization_retry_outbox',
@@ -1104,13 +1114,40 @@ it.each([
             'session_object_cursor',
           ].map((table) => [
             table,
-            client.prepare(`SELECT * FROM ${table} ORDER BY id`).all(),
+            database.prepare(`SELECT * FROM ${table} ORDER BY id`).all(),
           ]),
         );
-      const before = snapshot();
-      for (const format of ['text', 'json'] as const) {
-        const explain = await run('explain', format, dbPath, 'retained');
-        const doctor = await run('doctor', format, dbPath);
+      const before = snapshot(client);
+      // The subprocesses can overlap because each diagnoses its own copy.
+      const databases = {
+        text: { explain: dbPath, doctor: path.join(root, 'doctor-text.db') },
+        json: {
+          explain: path.join(root, 'explain-json.db'),
+          doctor: path.join(root, 'doctor-json.db'),
+        },
+      };
+      for (const copy of [
+        databases.text.doctor,
+        databases.json.explain,
+        databases.json.doctor,
+      ]) {
+        await client.backup(copy);
+      }
+      const reports = (['text', 'json'] as const).map((format) => ({
+        format,
+        explain: run('explain', format, databases[format].explain, 'retained'),
+        doctor: run('doctor', format, databases[format].doctor),
+      }));
+      // Keep the fixture until every child exits, even if a command fails.
+      await Promise.allSettled(
+        reports.flatMap(({ explain, doctor }) => [explain, doctor]),
+      );
+      for (const {
+        format,
+        explain: explainRun,
+        doctor: doctorRun,
+      } of reports) {
+        const [explain, doctor] = await Promise.all([explainRun, doctorRun]);
         expect(explain.code).toBe(0);
         expect(doctor.code).toBe(1);
         for (const output of [explain.stdout, doctor.stdout]) {
@@ -1153,11 +1190,27 @@ it.each([
             for (const record of s.records)
               expect(Object.keys(record).sort()).toEqual(recordKeys);
         }
-        expect(snapshot()).toEqual(before);
+        for (const [command, file] of Object.entries(databases[format])) {
+          const diagnosedDb = new Sqlite(file, { readonly: true });
+          try {
+            expect(
+              snapshot(diagnosedDb),
+              `${command} ${format} changed durable state`,
+            ).toEqual(before);
+          } finally {
+            diagnosedDb.close();
+          }
+        }
         expect(store.listEvents()).toEqual([]);
       }
     } finally {
       client.close();
+    }
+    // Vitest's default reporter omits timings for fast passing cases.
+    if (process.env['CI']) {
+      console.info(
+        `Offline retained-work diagnostics (${kind}) took ${Math.ceil(performance.now() - startedAt)} ms`,
+      );
     }
   },
 );

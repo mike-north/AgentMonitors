@@ -9,6 +9,18 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-11-30 — Delivery projection diagnostics scope events and recipients (002 §10.7) — Refs #725
+
+Explain and doctor previously filtered projections by recipient workspace alone. They now scope
+both the recipient and the event, excluding global recipients' projections of events from other
+workspaces.
+
+## 2026-11-30 — Workspace-scoped event retraction (002 §10.5) — Refs #718
+
+Explicit-ID retraction applies the event-list workspace predicate before deleting
+rows. A workspace-scoped request counts and removes only the requested monitor's
+events in that workspace or the global scope.
+
 ## 2026-11-30 — Synchronous store writer callbacks (002 §2) — Refs #711
 
 Both package-private writer entry points reject `unknown` and `any` callback returns and visible

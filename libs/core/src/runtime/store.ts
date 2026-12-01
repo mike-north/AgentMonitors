@@ -394,6 +394,15 @@ function monitorStateKey(monitorId: string, workspacePath: string | null) {
   );
 }
 
+function eventWorkspaceCondition(workspacePath?: string | null) {
+  if (workspacePath === undefined) return undefined;
+  if (workspacePath === null) return isNull(monitorEvents.workspacePath);
+  return or(
+    eq(monitorEvents.workspacePath, workspacePath),
+    isNull(monitorEvents.workspacePath),
+  );
+}
+
 /**
  * The per-recipient `net`-collapse grouping key for an event (002 §1.1.7): the
  * `(monitorId, objectKey, workspacePath)` 3-tuple — the SAME key used by
@@ -2243,13 +2252,8 @@ export class RuntimeStore {
     // DB is global; the same monitorId can exist in multiple workspaces, so a
     // workspace-scoped caller (e.g. `monitor explain`) must not see another
     // workspace's events (issue #94 review, comment 3408123729).
-    if (query.workspacePath !== undefined) {
-      const workspaceCondition = or(
-        eq(monitorEvents.workspacePath, query.workspacePath),
-        isNull(monitorEvents.workspacePath),
-      );
-      if (workspaceCondition) conditions.push(workspaceCondition);
-    }
+    const workspaceCondition = eventWorkspaceCondition(query.workspacePath);
+    if (workspaceCondition) conditions.push(workspaceCondition);
 
     const nowMs = Date.now();
     const requestedTags = query.tags;
@@ -3007,14 +3011,15 @@ export class RuntimeStore {
     workspacePath?: string,
   ): MonitorDeliveryProjection[] {
     const conditions = [eq(monitorEvents.monitorId, monitorId)];
-    // Scope to the requested workspace's sessions plus workspace-agnostic
-    // (global) sessions. The inbox DB is global and the same monitorId can exist
-    // in multiple workspaces, so an unscoped query overcounts projections from
-    // other workspaces' sessions (issue #94 review, comment 3408123736).
+    // A global recipient can have projections for the same monitor ID in
+    // multiple workspaces, so apply workspace scope to both joined rows.
     if (workspacePath !== undefined) {
-      const workspaceCondition = or(
-        eq(agentSessions.workspacePath, workspacePath),
-        isNull(agentSessions.workspacePath),
+      const workspaceCondition = and(
+        or(
+          eq(agentSessions.workspacePath, workspacePath),
+          isNull(agentSessions.workspacePath),
+        ),
+        eventWorkspaceCondition(workspacePath),
       );
       if (workspaceCondition) conditions.push(workspaceCondition);
     }
@@ -3207,15 +3212,16 @@ export class RuntimeStore {
    * blast radius to those rows and CANNOT touch a real, pre-existing event that
    * merely shares the same watched path (e.g. an earlier unacked delete on a
    * literal-glob monitor). `monitorId` is applied as a defense-in-depth guard so
-   * a stray id belonging to another monitor is ignored rather than deleted.
+   * a stray id belonging to another monitor is ignored. A workspace string
+   * selects events in that workspace plus global events, as in
+   * {@link listEvents}. An explicit null selects global events only.
    *
    * This is a targeted retraction of KNOWN-synthetic events — a file verify
    * itself created and deleted — NOT a general delivery-suppression path; never
    * point it at real monitored events.
    *
-   * @returns the removed event ids (only those that existed and matched
-   *   `monitorId`) and the (deduped) lead-session ids whose projections were
-   *   deleted, so the caller can refresh their hook-state.
+   * @returns the removed event ids and the (deduped) lead-session ids whose
+   *   projections were deleted, so the caller can refresh their hook-state.
    */
   retractObjectEvents(input: {
     workspacePath?: string | null;
@@ -3227,9 +3233,6 @@ export class RuntimeStore {
     if (input.eventIds.length === 0) {
       return { removedEventIds: [], affectedSessionIds: [] };
     }
-    // Resolve the caller's candidate ids to the rows that actually exist AND
-    // belong to this monitor. Deleting only these (never a broad key sweep) is
-    // what keeps a real historical event at the same path from being swept.
     const removedEventIds = db
       .select({ id: monitorEvents.id })
       .from(monitorEvents)
@@ -3237,6 +3240,7 @@ export class RuntimeStore {
         and(
           eq(monitorEvents.monitorId, input.monitorId),
           inArray(monitorEvents.id, input.eventIds),
+          eventWorkspaceCondition(input.workspacePath),
         ),
       )
       .all()

@@ -3104,6 +3104,7 @@ The daemon socket exposes the following commands (the `DaemonMethod` enum):
 | `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                 |
 | `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                |
 | `events.ack`                     | Acknowledges events for a session                                                                                  |
+| `events.retractObject`           | Retracts explicit event IDs for a monitor and returns the number of rows removed                                   |
 | `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`                      |
 | `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                           |
 | `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                      |
@@ -3122,6 +3123,17 @@ returns all three.
 Verified: `apps/cli/src/daemon-ipc.ts` — `daemonMethodSchema` (lines 51–78); `handleRequest()` (lines 698–916).
 The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
 and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
+
+**Explicit-ID retraction (_current_).** `events.retractObject` MUST apply the same
+event workspace predicate as `events.list` to the supplied IDs for the requested
+monitor. A supplied `workspacePath` string matches rows in that workspace and
+global (`NULL`) rows. Omitting `workspacePath` applies no workspace predicate.
+For example, given IDs for workspace A, workspace B, and a global row for the
+same monitor, a request scoped to A removes the A and global rows, returns
+`{ removed: 2 }`, and leaves the B row intact.
+
+Verified: `libs/core/src/runtime/store.ts` (`retractObjectEvents`) and the socket
+regression test in `apps/cli/src/daemon-ipc.test.ts`.
 
 ### 10.6 CLI commands that round-trip through the socket
 
@@ -3253,12 +3265,17 @@ outcomes (Refs #574).
 
 The method MUST NOT mutate runtime state. **It MUST scope to the requested workspace.** The inbox DB
 is global (not per-workspace), so the same `monitorId` can exist in multiple workspaces; the
-materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events)
-and the delivery stage filters projections to that workspace's sessions (plus global sessions), so
-one workspace's report never counts another workspace's events or projections. If events exist but
-there is no lead session matching the workspace (including global sessions), the delivery stage
-reports that no lead session is registered. If the daemon socket is unavailable, the CLI does **not**
-fabricate a scheduling failure: because `explainMonitor` is a pure read over the persisted store, the
+materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events).
+The explain delivery stage and the doctor delivery rollup MUST scope projections to both sides:
+the event must belong to the requested workspace or have no workspace, and the recipient must
+belong to the requested workspace or be global. For example, a global lead's projection of a
+workspace B event is excluded from diagnostics for workspace A, while its projections of workspace
+A and workspace-agnostic events are included. Verified by `explain-projection-workspace.test.ts`
+(Refs #725).
+
+If events exist but there is no lead session matching the workspace (including global sessions),
+the delivery stage reports that no lead session is registered. If the daemon socket is unavailable,
+the CLI does **not** fabricate a scheduling failure: because `explainMonitor` is a pure read over the persisted store, the
 CLI runs the **same** method in-process against the local SQLite DB (`explainMonitorInProcess`) and
 returns the real per-stage diagnosis built from the last persisted tick (#150). A monitor that fired
 before the daemon stopped is therefore diagnosed truthfully — never reported as a false scheduling

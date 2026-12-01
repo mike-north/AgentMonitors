@@ -13,68 +13,26 @@
  * @see ../../../../docs/specs/002-runtime-delivery.md §2.7, §15 `materialization_retry_outbox`
  * @see https://www.sqlite.org/lang_createtrigger.html#raise
  */
-import {
-  mkdtempSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationContext,
   ObservationResult,
   ObservationSource,
 } from '../observation/types.js';
+import {
+  RETRY_START_MS,
+  createRetryDatabase,
+  eventSummaries,
+  stubClock,
+} from './retry-fixture.test-support.js';
 import { AgentMonitorRuntime } from './service.js';
-import { RuntimeStore } from './store.js';
 
 const md = String.raw;
-
-/** Admission time of the first span; retry backoff is measured from here. */
-const T0 = new Date('2026-08-13T18:00:00.100Z');
-
-const tempRoots: string[] = [];
-const clients: BetterSQLiteClient[] = [];
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-  for (const client of clients.splice(0)) if (client.open) client.close();
-  for (const root of tempRoots.splice(0)) {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-/**
- * Drive the runtime's clock without fake timers: retry envelopes require a
- * genuine Date instance, so only the zero-argument constructor and `now()`
- * are redirected.
- */
-function stubClock(start: Date) {
-  let time = start.getTime();
-  vi.stubGlobal(
-    'Date',
-    new Proxy(Date, {
-      construct(target, args) {
-        return Reflect.construct(target, args.length === 0 ? [time] : args);
-      },
-      get(target, key, receiver) {
-        return key === 'now' ? () => time : Reflect.get(target, key, receiver);
-      },
-    }),
-  );
-  return {
-    advance(ms: number) {
-      time += ms;
-    },
-  };
-}
 
 interface MonitorSpec {
   id: string;
@@ -155,13 +113,12 @@ interface SetupOptions {
  * `source.outcome` adds that diagnostic to every later result.
  */
 function setup(specs: MonitorSpec[], options: SetupOptions = {}) {
-  const root = mkdtempSync(path.join(tmpdir(), 'agentmon-retry-drain-'));
-  tempRoots.push(root);
-  const monitorsDir = path.join(root, 'monitors');
+  const { root, monitorsDir, openDb } = createRetryDatabase(
+    'agentmon-retry-drain-',
+  );
   const sourceName = options.sourceName ?? 'drain-source';
   for (const { id } of specs)
     writeMonitor(monitorsDir, id, sourceName, options.watchLines);
-  const dbPath = path.join(root, 'runtime.db');
   const calls: { monitor: string; eventsBefore: string[] }[] = [];
   const source: {
     fails: boolean;
@@ -169,11 +126,7 @@ function setup(specs: MonitorSpec[], options: SetupOptions = {}) {
   } = { fails: false };
 
   const open = () => {
-    const db = createDb(dbPath);
-    // The branded InboxDb hides the driver; tests inspect durable rows directly.
-    const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
-    clients.push(client);
-    const store = new RuntimeStore(db);
+    const { client, store } = openDb();
     const registry = new SourceRegistry();
     const cursor = cursorSource(specs, calls, () => eventSummaries(client));
     registry.register({
@@ -195,18 +148,6 @@ function setup(specs: MonitorSpec[], options: SetupOptions = {}) {
     return { client, store, runtime };
   };
   return { root, monitorsDir, calls, source, open };
-}
-
-/** Event summaries in materialization order (the private AUTOINCREMENT key). */
-function eventSummaries(client: BetterSQLiteClient, monitorId?: string) {
-  return client
-    .prepare<[], { summary: string }>(
-      `SELECT summary FROM monitor_events
-       ${monitorId === undefined ? '' : `WHERE monitor_id = '${monitorId}'`}
-       ORDER BY sequence`,
-    )
-    .all()
-    .map(({ summary }) => summary);
 }
 
 function retrySummaries(client: BetterSQLiteClient): string[] {
@@ -249,14 +190,10 @@ function openSession(runtime: AgentMonitorRuntime, root: string, id: string) {
 }
 
 describe('poll intake waits for retained work', () => {
-  beforeEach(() => {
-    clock = stubClock(T0);
-  });
-  let clock: ReturnType<typeof stubClock>;
-
   it.each(['tick', 'watch startup'] as const)(
     'drains a due retry before refusing malformed notify state during %s after reopen',
     async (entryPoint) => {
+      const clock = stubClock();
       const watch = vi.fn(async function* () {
         yield { observations: [] };
       });
@@ -331,6 +268,7 @@ describe('poll intake waits for retained work', () => {
   ])(
     'materializes a retained observation with $label wake permission as false',
     async ({ expression }) => {
+      const clock = stubClock();
       const f = setup([{ id: 'm', spans: [['A']] }]);
       const monitorPath = path.join(f.monitorsDir, 'm', 'MONITOR.md');
       writeFileSync(
@@ -361,6 +299,7 @@ describe('poll intake waits for retained work', () => {
   );
 
   it('drains a due retry before observing newer input', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A'], ['B']] }]);
     const { client, runtime } = f.open();
     failSummary(client, 'A');
@@ -387,6 +326,7 @@ describe('poll intake waits for retained work', () => {
   });
 
   it('does not observe while a retry is pending, failing or backing off', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A'], ['B']] }]);
     const { client, store, runtime } = f.open();
     failSummary(client, 'A');
@@ -422,6 +362,7 @@ describe('poll intake waits for retained work', () => {
   });
 
   it('isolates a retry that keeps failing and reports it every tick it recurs', async () => {
+    const clock = stubClock();
     const f = setup([
       { id: 'broken', spans: [['X'], ['Y'], ['Z']] },
       {
@@ -460,6 +401,7 @@ describe('poll intake waits for retained work', () => {
   });
 
   it('drains retries recorded before a restart first, in order, exactly once', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B', 'C'], ['D']] }]);
     const before = f.open();
     failSummary(before.client, 'A');
@@ -483,6 +425,7 @@ describe('poll intake waits for retained work', () => {
   });
 
   it('never projects a retry into a session registered after admission in the same second', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A'], ['B']] }]);
     const { client, runtime } = f.open();
     const early = openSession(runtime, f.root, 'early');
@@ -493,7 +436,7 @@ describe('poll intake waits for retained work', () => {
     clock.advance(500);
     const late = openSession(runtime, f.root, 'late');
     expect(Math.floor(late.baselineAt.getTime() / 1_000)).toBe(
-      Math.floor(T0.getTime() / 1_000),
+      Math.floor(RETRY_START_MS / 1_000),
     );
 
     repair(client, 'A');
@@ -527,14 +470,12 @@ describe('poll intake waits for retained work', () => {
 
 describe('watch intake waits for retained work', () => {
   it('drains a retained batch before pulling the next batch', async () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-retry-drain-'));
-    tempRoots.push(root);
-    const monitorsDir = path.join(root, 'monitors');
+    stubClock('real-time');
+    const { root, monitorsDir, openDb } = createRetryDatabase(
+      'agentmon-retry-drain-',
+    );
     writeMonitor(monitorsDir, 'w', 'drain-watch');
-    const db = createDb(path.join(root, 'runtime.db'));
-    const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
-    clients.push(client);
-    const store = new RuntimeStore(db);
+    const { client, store } = openDb();
     const pulls: string[][] = [];
     const registry = new SourceRegistry();
     registry.register({
@@ -600,14 +541,12 @@ describe('watch intake when a failed attempt cannot be recorded', () => {
    * attempts, `onError` calls and `errored` rows per second; 008 §8).
    */
   it('waits instead of spinning when recording the failed attempt also fails', async () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-retry-drain-'));
-    tempRoots.push(root);
-    const monitorsDir = path.join(root, 'monitors');
+    stubClock('real-time');
+    const { root, monitorsDir, openDb } = createRetryDatabase(
+      'agentmon-retry-drain-',
+    );
     writeMonitor(monitorsDir, 'w', 'hot-watch');
-    const db = createDb(path.join(root, 'runtime.db'));
-    const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
-    clients.push(client);
-    const store = new RuntimeStore(db);
+    const { client, store } = openDb();
     const registry = new SourceRegistry();
     registry.register({
       name: 'hot-watch',
@@ -673,24 +612,17 @@ describe('watch intake when a failed attempt cannot be recorded', () => {
 });
 
 describe('watch intake after a restart', () => {
-  let clock: ReturnType<typeof stubClock>;
-  beforeEach(() => {
-    clock = stubClock(T0);
-  });
-
   it('keeps a restarted watcher closed until its retained batch drains, then pulls', async () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-retry-drain-'));
-    tempRoots.push(root);
-    const monitorsDir = path.join(root, 'monitors');
+    const clock = stubClock();
+    const { root, monitorsDir, openDb } = createRetryDatabase(
+      'agentmon-retry-drain-',
+    );
     writeMonitor(monitorsDir, 'w', 'drain-watch');
-    const dbPath = path.join(root, 'runtime.db');
     const pulls: string[][] = [];
     let generation = 0;
 
     const open = () => {
-      const db = createDb(dbPath);
-      const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
-      clients.push(client);
+      const { client, store } = openDb();
       const registry = new SourceRegistry();
       registry.register({
         name: 'drain-watch',
@@ -717,7 +649,7 @@ describe('watch intake after a restart', () => {
           });
         },
       });
-      const runtime = new AgentMonitorRuntime(new RuntimeStore(db), registry, [
+      const runtime = new AgentMonitorRuntime(store, registry, [
         claudeCodeAdapter,
       ]);
       return { client, runtime };
@@ -762,10 +694,6 @@ describe('watch intake after a restart', () => {
 });
 
 describe('retry recipients for rows written before positions were reserved', () => {
-  beforeEach(() => {
-    stubClock(T0);
-  });
-
   /** Retain A, then open sessions around its admission and complete it. */
   async function retainA() {
     const f = setup([{ id: 'm', spans: [['A']] }]);
@@ -790,24 +718,26 @@ describe('retry recipients for rows written before positions were reserved', () 
   }
 
   it('excludes every positioned session from a retry queued before positions existed', async () => {
+    const clock = stubClock();
     const { f, client, runtime } = await retainA();
     client.exec(
       'UPDATE materialization_retry_outbox SET admission_sequence = NULL',
     );
     // Even a session registered before the retry has a position, so it is
     // newer than any retry without one.
-    stubClock(new Date(T0.getTime() + 2_000));
+    clock.advance(2_000);
     await runtime.tick(f.monitorsDir, f.root);
     expect(eventSummaries(client)).toEqual(['A']);
     expect(recipientsOfA(client)).toEqual([]);
   });
 
   it('compares a session without a position by its registration time', async () => {
+    const clock = stubClock();
     const { f, client, runtime, before, after } = await retainA();
     client.exec('UPDATE agent_sessions SET registration_sequence = NULL');
     // Whole-second registration time against the observation time: a session
     // from the same second counts as registered before (the legacy order).
-    stubClock(new Date(T0.getTime() + 2_000));
+    clock.advance(2_000);
     const late = openSession(runtime, f.root, 'late');
     await runtime.tick(f.monitorsDir, f.root);
     expect(recipientsOfA(client)).toEqual([before.id, after.id].sort());
@@ -815,6 +745,7 @@ describe('retry recipients for rows written before positions were reserved', () 
   });
 
   it('keeps a resumed session at its original position', async () => {
+    const clock = stubClock();
     const { f, client, runtime, before } = await retainA();
     const position = () =>
       client
@@ -829,7 +760,7 @@ describe('retry recipients for rows written before positions were reserved', () 
     // move it after that admission.
     expect(openSession(runtime, f.root, 'before').id).toBe(before.id);
     expect(position()).toBe(original);
-    stubClock(new Date(T0.getTime() + 2_000));
+    clock.advance(2_000);
     await runtime.tick(f.monitorsDir, f.root);
     expect(recipientsOfA(client)).toEqual([before.id]);
   });
@@ -843,15 +774,10 @@ describe('retry recipients for rows written before positions were reserved', () 
  * the retry: the drain comes first and the source is not called.
  */
 describe('held work waits behind retained work while the source fails', () => {
-  let clock: ReturnType<typeof stubClock>;
-  beforeEach(() => {
-    clock = stubClock(T0);
-  });
-
   function heldBesideRetry() {
-    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-retry-drain-held-'));
-    tempRoots.push(root);
-    const monitorsDir = path.join(root, 'monitors');
+    const { root, monitorsDir, openDb } = createRetryDatabase(
+      'agentmon-retry-drain-held-',
+    );
     const id = 'm';
     mkdirSync(path.join(monitorsDir, id), { recursive: true });
     writeFileSync(
@@ -871,10 +797,7 @@ Handle it.
 `,
       'utf8',
     );
-    const db = createDb(path.join(root, 'runtime.db'));
-    const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
-    clients.push(client);
-    const store = new RuntimeStore(db);
+    const { client, store } = openDb();
     const calls: { monitor: string; eventsBefore: string[] }[] = [];
     const source = cursorSource(
       [{ id: 'm', spans: [['A'], ['C']] }],
@@ -908,7 +831,10 @@ Handle it.
   }
 
   /** A held, then flushed at its deadline into a failing write while C is held. */
-  async function retainAWhileCIsHeld(f: ReturnType<typeof heldBesideRetry>) {
+  async function retainAWhileCIsHeld(
+    f: ReturnType<typeof heldBesideRetry>,
+    clock: ReturnType<typeof stubClock>,
+  ) {
     await f.runtime.tick(f.monitorsDir, f.root);
     expect(f.held()).toEqual(['A']);
     failSummary(f.client, 'A');
@@ -928,8 +854,9 @@ Handle it.
   }
 
   it('keeps a due hold held behind a failing retry, then flushes it after the retry', async () => {
+    const clock = stubClock();
     const f = heldBesideRetry();
-    await retainAWhileCIsHeld(f);
+    await retainAWhileCIsHeld(f, clock);
     const triggeredBefore = triggeredRows(f).length;
 
     // Both the retry and C's debounce deadline are due; the retry still fails.
@@ -964,8 +891,9 @@ Handle it.
   });
 
   it('keeps a due hold held behind a terminal retry while the source fails', async () => {
+    const clock = stubClock();
     const f = heldBesideRetry();
-    await retainAWhileCIsHeld(f);
+    await retainAWhileCIsHeld(f, clock);
     const triggeredBefore = triggeredRows(f).length;
 
     for (let tick = 0; tick < 6; tick += 1) {
@@ -999,8 +927,9 @@ Handle it.
   }
 
   it('counts the drained retry in the held flush row written beside a source failure (002 §2.7)', async () => {
+    const clock = stubClock();
     const f = heldBesideRetry();
-    await retainAWhileCIsHeld(f);
+    await retainAWhileCIsHeld(f, clock);
 
     repair(f.client, 'A');
     clock.advance(600_000);
@@ -1012,8 +941,9 @@ Handle it.
   });
 
   it('records the drained retry before the errored row of a held flush that fails', async () => {
+    const clock = stubClock();
     const f = heldBesideRetry();
-    await retainAWhileCIsHeld(f);
+    await retainAWhileCIsHeld(f, clock);
 
     repair(f.client, 'A');
     f.client.exec(`CREATE TRIGGER fail_state BEFORE UPDATE ON monitor_state
@@ -1034,8 +964,9 @@ Handle it.
   });
 
   it('records the drained retry before the errored row of a notify edit that is blocked', async () => {
+    const clock = stubClock();
     const f = heldBesideRetry();
-    await retainAWhileCIsHeld(f);
+    await retainAWhileCIsHeld(f, clock);
     f.failing.source = false;
 
     // Dropping the debounce releases C at reconciliation, and C's write fails.
@@ -1063,11 +994,6 @@ Handle it.
  * `observation_history`): `triggered` means at least one event was emitted.
  */
 describe('history of a tick that drains retained work', () => {
-  beforeEach(() => {
-    clock = stubClock(T0);
-  });
-  let clock: ReturnType<typeof stubClock>;
-
   function outcomes(runtime: AgentMonitorRuntime) {
     return runtime
       .listObservationHistory({ monitorId: 'm' })
@@ -1086,6 +1012,7 @@ describe('history of a tick that drains retained work', () => {
   }
 
   it('records a drain-only tick as one triggered row counting the drained events', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], []] }]);
     const { client, runtime } = f.open();
     failSummary(client, 'A');
@@ -1101,6 +1028,7 @@ describe('history of a tick that drains retained work', () => {
   });
 
   it('adds drained events to the emitted count of the span observed after them', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A'], ['B', 'C']] }]);
     const { client, runtime } = f.open();
     failSummary(client, 'A');
@@ -1115,6 +1043,7 @@ describe('history of a tick that drains retained work', () => {
   });
 
   it('still records no-change when nothing drained and nothing new was observed', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A'], []] }]);
     const { runtime } = f.open();
     await runtime.tick(f.monitorsDir, f.root);
@@ -1126,6 +1055,7 @@ describe('history of a tick that drains retained work', () => {
   });
 
   it('records only the errored row for a drain attempt that fails', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A'], []] }]);
     const { client, store, runtime } = f.open();
     failSummary(client, 'A');
@@ -1148,6 +1078,7 @@ describe('history of a tick that drains retained work', () => {
   });
 
   it('records completed retries before the failure that stops the drain', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], []] }]);
     const { client, store, runtime } = f.open();
     failSummary(client, 'A');
@@ -1191,6 +1122,7 @@ describe('history of a tick that drains retained work', () => {
   };
 
   it('records drained retries before the errored row of a source that then fails', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], ['C']] }]);
     const { client, runtime } = await retainAB(f);
 
@@ -1205,6 +1137,7 @@ describe('history of a tick that drains retained work', () => {
   });
 
   it('records a drain on a tick where the monitor is not yet due', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], ['C']] }], {
       watchLines: 'interval: 1h',
     });
@@ -1221,6 +1154,7 @@ describe('history of a tick that drains retained work', () => {
   });
 
   it('records drained retries before the errored row of a terminal retry behind them', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], ['C']] }]);
     const { client, runtime } = await retainAB(f);
 
@@ -1243,6 +1177,7 @@ describe('history of a tick that drains retained work', () => {
   });
 
   it('records drained retries before the errored row of a schedule that cannot be evaluated', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], ['C']] }], {
       sourceName: 'schedule',
       watchLines: "cron: '* * * * *'\ntimezone: UTC",
@@ -1267,6 +1202,7 @@ describe('history of a tick that drains retained work', () => {
   });
 
   it('records drained retries before the errored row of an ingest that throws', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], ['C']] }]);
     const { client, runtime } = await retainAB(f);
 
@@ -1289,6 +1225,7 @@ describe('history of a tick that drains retained work', () => {
   it.each(['no-files-matched', 'rebaselined'] as const)(
     'keeps a %s source outcome on the triggered row of a tick that drained retries',
     async (outcome) => {
+      const clock = stubClock();
       const f = setup([{ id: 'm', spans: [['A', 'B'], []] }]);
       const { client, runtime } = await retainAB(f);
 
@@ -1305,6 +1242,7 @@ describe('history of a tick that drains retained work', () => {
   );
 
   it('explains a drained tick whose source matched no files as an observation failure', async () => {
+    const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], []] }]);
     const { client, runtime } = await retainAB(f);
 
@@ -1344,21 +1282,14 @@ function deferred<T>() {
  */
 describe('history of a tick that drains retained work, then resumes a retained poll result', () => {
   it('counts the drained retry in the resumed result row', async () => {
-    const clock = stubClock(T0);
-    const root = mkdtempSync(
-      path.join(tmpdir(), 'agentmon-retry-drain-resume-'),
-    );
-    tempRoots.push(root);
-    const dir = path.join(root, 'monitors');
+    const clock = stubClock();
+    const {
+      root,
+      monitorsDir: dir,
+      openDb: open,
+    } = createRetryDatabase('agentmon-retry-drain-resume-', 'state.sqlite');
     mkdirSync(dir);
     const file = path.join(dir, 'held.md');
-    const dbPath = path.join(root, 'state.sqlite');
-    const open = () => {
-      const db = createDb(dbPath);
-      const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
-      clients.push(client);
-      return { client, store: new RuntimeStore(db) };
-    };
     const { client, store } = open();
     const started = deferred<undefined>();
     const pending = deferred<ObservationResult>();

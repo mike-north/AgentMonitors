@@ -15,6 +15,11 @@ import { _monitorCommandLine } from '../commands/shell-arguments.js';
 import { writePrivateFileAtomic } from '../security/local-permissions.js';
 import { scanMonitors } from '../parser/scan-monitors.js';
 import {
+  sourceAdmissionFor,
+  type AdmissionIdentity,
+  type AdmissionScope,
+} from './source-admission.js';
+import {
   parseMonitorFile,
   type ParseOutcome,
 } from '../parser/parse-monitor.js';
@@ -892,14 +897,6 @@ interface DurableMaterializationSpan {
   failures: MaterializationFailure[];
 }
 
-/** The baseline a retained poll result was observed from; both are set together. */
-function retainedBaseline(admission: PollAdmission): string {
-  if (admission.expectedSourceState === undefined) {
-    throw new Error('Retained poll result has no captured source baseline.');
-  }
-  return admission.expectedSourceState;
-}
-
 /** Match the persisted source baseline representation without retaining source-mutable objects. */
 function sourceStateToken(state: unknown): string {
   return JSON.stringify(state ?? {});
@@ -1553,23 +1550,6 @@ class SuffixRetention {
   }
 }
 
-/** One live poll's captured execution, returned-but-unadmitted work, and declaration lifetime. */
-interface PollAdmission {
-  readonly monitor: MonitorDefinition;
-  readonly now: Date;
-  readonly workspacePath: string;
-  readonly ephemeralSessionId?: string;
-  result?: ObservationResult;
-  /** Preserved with a returned result while a policy edit delays admission. */
-  acquiredAtMs?: number;
-  /**
-   * The persisted source baseline `result` was observed from. Its later
-   * admission is refused if that baseline has changed in the meantime.
-   */
-  expectedSourceState?: string;
-  retired?: boolean;
-}
-
 /**
  * The pure decision a delivery makes (issue #300): the rendered {@link
  * DeliveryClaim} plus the candidate rows a commit must mark claimed. Produced by
@@ -1590,17 +1570,7 @@ interface DeliveryDecision {
 }
 
 export class AgentMonitorRuntime {
-  /**
-   * Monitor ids currently driven by a continuous `watch()` (see `watchMonitors`),
-   * mapped to a per-watcher identity token. The token distinguishes the *current*
-   * watcher for an id from an earlier, torn-down one: a straggling batch
-   * from a superseded watcher is rejected when its token no longer matches the
-   * live entry, and each watcher only releases its own slot on exit. The tick
-   * loop still uses membership (`has`) to skip `observe()` for actively-watched
-   * monitors.
-   */
-  /** Identity belongs to one workspace/monitor, including a blocked startup. */
-  private readonly activeWatchers = new Map<string, symbol>();
+  private readonly admission = sourceAdmissionFor(this);
 
   /**
    * The per-session dormancy threshold in ms (002 §6.2 / 007 §4.4). Defaults to
@@ -1702,7 +1672,7 @@ export class AgentMonitorRuntime {
     // after a daemon restart. Reaping retains their already-materialized events
     // (the session record goes dormant, not deleted) so a late delivery is never
     // silently dropped (007 §4.4 default retention, PP1).
-    for (const record of ephemerals) this.retirePollAdmission(record.id);
+    for (const record of ephemerals) this.retirePollAdmissions(record.id);
     this.refreshHookState(session.id);
     return session;
   }
@@ -1860,7 +1830,7 @@ export class AgentMonitorRuntime {
       );
       this.store.reapEphemeralMonitor(ephemeralId);
     });
-    this.retirePollAdmission(ephemeralId);
+    this.retirePollAdmissions(ephemeralId);
     return this.store.getEphemeralMonitorById(ephemeralId);
   }
 
@@ -4328,10 +4298,8 @@ export class AgentMonitorRuntime {
         if (!source) {
           // Source resolution is an admission boundary even without held work.
           // A live watcher can create its first hold while an earlier scope awaits.
-          this.setWatchPolicy(
-            monitor.id,
-            workspacePath,
-            null,
+          this.admission.block(
+            { workspacePath, monitorId: monitor.id },
             monitor.filePath,
           );
           if (this.hasCurrentNotifyHold(monitor.id, workspacePath)) {
@@ -4436,10 +4404,10 @@ export class AgentMonitorRuntime {
    * the admission gate stays as it was (002 §2.0, §4.6).
    */
   private hasHeldNotifyWork(id: string, workspacePath: string): boolean {
-    const key = JSON.stringify([workspacePath, id]);
     return (
       this.hasCurrentNotifyHold(id, workspacePath) ||
-      this.pollAdmissions.get(key)?.result !== undefined
+      this.admission.deferredPollIdentity({ workspacePath, monitorId: id }) !==
+        undefined
     );
   }
 
@@ -4484,9 +4452,10 @@ export class AgentMonitorRuntime {
         error: `Candidate definition does not identify monitor "${id}".`,
       };
     }
-    const admittedPath = this.notifyPolicyUsers.get(
-      JSON.stringify([workspacePath, id]),
-    )?.currentPath;
+    const admittedPath = this.admission.currentPath({
+      workspacePath,
+      monitorId: id,
+    });
     if (!admittedPath || admittedPath === candidatePath) return candidate;
     const current = parseMonitorFile(admittedPath);
     if (current.ok && current.monitor.id !== id) {
@@ -4530,10 +4499,8 @@ export class AgentMonitorRuntime {
       discovered.filePath,
     );
     if (current?.ok) return current.monitor;
-    this.setWatchPolicy(
-      discovered.id,
-      workspacePath,
-      null,
+    this.admission.block(
+      { workspacePath, monitorId: discovered.id },
       current?.filePath ?? discovered.filePath,
     );
     this.reportNotifyEditFailure(
@@ -4641,10 +4608,8 @@ export class AgentMonitorRuntime {
         }
       }
       const message = `Notify edit blocked: ${reason ?? 'monitor definition is missing or unreadable'}; accepted holds retained.`;
-      this.setWatchPolicy(
-        id,
-        workspacePath,
-        null,
+      this.admission.block(
+        { workspacePath, monitorId: id },
         current?.ok
           ? current.monitor.filePath
           : (current?.filePath ?? captured.filePath),
@@ -4659,74 +4624,6 @@ export class AgentMonitorRuntime {
     }
     return invalidNotifyIds;
   }
-
-  /**
-   * Scanned notify definitions gate watcher acceptance, without restarting or
-   * reconfiguring the live source. A null definition means old held work or its
-   * definition is blocked; the current yield remains on the consumer's stack.
-   * Location provenance belongs to its counted owner and survives a closed gate.
-   */
-  private readonly watchPolicies = new Map<string, MonitorDefinition | null>();
-  /**
-   * Counted live ownership carries one current location separately from gate
-   * permission. Blocking cannot erase that authority; the last user retires it.
-   * This private record holds no instructions or path history. Durable holds
-   * remain in SQLite and are not deleted with process-local ownership.
-   */
-  private readonly notifyPolicyUsers = new Map<
-    string,
-    {
-      /** Watchers, evaluating polls and deferred results each retain their own lease. */
-      users: number;
-      /** Latest selected location, including a definition that has not reconciled successfully. */
-      currentPath?: string;
-    }
-  >();
-  /** In-flight or blocked poll results retain their execution snapshot until admitted or retired. */
-  private readonly pollAdmissions = new Map<string, PollAdmission>();
-
-  /** Cache ownership spans async work, never the lifetime of a retired declaration. */
-  private retainNotifyPolicy(id: string, workspacePath: string): void {
-    const key = JSON.stringify([workspacePath, id]);
-    const owner = this.notifyPolicyUsers.get(key);
-    if (owner) owner.users++;
-    else this.notifyPolicyUsers.set(key, { users: 1 });
-    if (!this.watchPolicies.has(key)) this.watchPolicies.set(key, null);
-  }
-
-  /** Release only process-local admission metadata; accepted durable work is never deleted here. */
-  private releaseNotifyPolicy(id: string, workspacePath: string): void {
-    const key = JSON.stringify([workspacePath, id]);
-    const owner = this.notifyPolicyUsers.get(key);
-    if (owner && owner.users > 1) owner.users--;
-    else {
-      // Permission, current location and cached instructions share this exact
-      // lifetime; no retired owner can govern a future declaration or discovery.
-      this.notifyPolicyUsers.delete(key);
-      this.watchPolicies.delete(key);
-    }
-  }
-
-  /** A reaped declaration cannot admit late source results or retain deferred instruction snapshots. */
-  private retirePollAdmission(id: string): void {
-    for (const [key, admission] of this.pollAdmissions) {
-      if (admission.monitor.id !== id) continue;
-      admission.retired = true;
-      if (admission.result) {
-        this.pollAdmissions.delete(key);
-        this.releaseNotifyPolicy(id, admission.workspacePath);
-        this.wakeNotifyPolicy(key);
-      }
-    }
-  }
-
-  /** Poll completion and reconciliation both unblock source admission without polling. */
-  private wakeNotifyPolicy(key: string): void {
-    for (const wake of this.watchPolicyWaiters.get(key) ?? []) wake();
-  }
-
-  /** Waiting source acceptance/checkpoints wake on reconciliation or teardown. */
-  private readonly watchPolicyWaiters = new Map<string, Set<() => void>>();
 
   /**
    * Watchers paused on a terminal retry, by workspace/monitor key. A re-arm or
@@ -4769,103 +4666,13 @@ export class AgentMonitorRuntime {
     return { done, cancel: wake };
   }
 
-  /**
-   * Publish permission and current location within existing ownership. A blocked
-   * definition may identify a new location before it ever reconciles successfully.
-   * Closing without a new location preserves the latest authority, including
-   * when an older asynchronous failure reports after a newer scan.
-   */
-  private setWatchPolicy(
-    id: string,
-    workspacePath: string,
-    definition: MonitorDefinition | null,
-    blockedPath?: string,
-  ): void {
-    const key = JSON.stringify([workspacePath, id]);
-    const owner = this.notifyPolicyUsers.get(key);
-    if (!owner) return;
-    const currentPath = definition?.filePath ?? blockedPath;
-    if (currentPath !== undefined) owner.currentPath = currentPath;
-    this.watchPolicies.set(key, definition);
-    this.wakeNotifyPolicy(key);
-  }
-
-  /**
-   * Wait for explicit durable reconciliation before source creation, checkpoint,
-   * or yield acceptance. Watch setup initializes this gate even without a tick;
-   * an absent gate is an invariant error, not permission or an indefinite wait.
-   */
-  private async waitForWatchDefinition(
-    id: string,
-    workspacePath: string,
-    signal: AbortSignal,
-  ): Promise<MonitorDefinition | undefined> {
-    const key = JSON.stringify([workspacePath, id]);
-    if (!this.watchPolicies.has(key)) {
-      throw new Error('Watcher notify acceptance was not initialized.');
+  /** A retired declaration can have a poll on more than one workspace route. */
+  private retirePollAdmissions(monitorId: string): void {
+    for (const { scope, identity } of this.admission.pollsForMonitor({
+      monitorId,
+    })) {
+      this.admission.retire(scope, identity);
     }
-    while (
-      !signal.aborted &&
-      (this.watchPolicies.get(key) === null || this.pollAdmissions.has(key))
-    ) {
-      await new Promise<void>((resolve) => {
-        const waiters =
-          this.watchPolicyWaiters.get(key) ?? new Set<() => void>();
-        const wake = () => {
-          signal.removeEventListener('abort', wake);
-          waiters.delete(wake);
-          if (!waiters.size) {
-            this.watchPolicyWaiters.delete(key);
-          }
-          resolve();
-        };
-        waiters.add(wake);
-        this.watchPolicyWaiters.set(key, waiters);
-        signal.addEventListener('abort', wake, { once: true });
-      });
-    }
-    if (signal.aborted) {
-      return undefined;
-    }
-    return this.watchPolicies.get(key) ?? undefined;
-  }
-
-  /**
-   * Admit a watcher operation against the current gate in the same synchronous
-   * turn as its durable work. A definition returned through an await is only a
-   * wake-up hint: reconciliation can close or replace the gate before resumption.
-   * Blocked work sleeps on gate changes/abort, retaining its FIFO chain position.
-   */
-  private async acceptWatchWork<T>(
-    monitor: MonitorDefinition,
-    workspacePath: string,
-    signal: AbortSignal,
-    work: (accepted: MonitorDefinition) => T,
-  ): Promise<T | undefined> {
-    const key = JSON.stringify([workspacePath, monitor.id]);
-    for (;;) {
-      await this.waitForWatchPolicy(monitor, workspacePath, signal);
-      const current = this.watchPolicies.get(key);
-      if (signal.aborted) return undefined;
-      if (!current || this.pollAdmissions.has(key)) continue;
-      // Factory callers use this entire definition as their initial snapshot;
-      // established sources merge only pacing into their pinned snapshot.
-      return work(current);
-    }
-  }
-
-  /** Apply reconciled pacing to an already established source/handling snapshot. */
-  private async waitForWatchPolicy(
-    monitor: MonitorDefinition,
-    workspacePath: string,
-    signal: AbortSignal,
-  ): Promise<MonitorDefinition | undefined> {
-    const current = await this.waitForWatchDefinition(
-      monitor.id,
-      workspacePath,
-      signal,
-    );
-    return current ? this.applyWatchPolicy(monitor, current) : undefined;
   }
 
   /** Live pacing changes cannot reload the established execution/handling snapshot. */
@@ -5038,7 +4845,8 @@ export class AgentMonitorRuntime {
     ephemeralSessionId?: string,
     drainedHistory?: DrainedHistory,
   ): Promise<boolean> {
-    this.setWatchPolicy(monitor.id, workspacePath, null, monitor.filePath);
+    const scope = { workspacePath, monitorId: monitor.id };
+    this.admission.block(scope, monitor.filePath);
     const sourceName = monitor.frontmatter.watch.type;
 
     try {
@@ -5051,53 +4859,50 @@ export class AgentMonitorRuntime {
       // Wake-ups resume only after this synchronous turn. Publish before
       // invoking ingestion so a reentrant Interpret edit cannot be overwritten
       // by this older preparation after the retained span's writes finish.
-      this.setWatchPolicy(monitor.id, workspacePath, monitor);
-      const key = JSON.stringify([workspacePath, monitor.id]);
-      const pending = this.pollAdmissions.get(key);
-      if (pending?.result) {
-        this.pollAdmissions.delete(key);
+      this.admission.open(scope, monitor);
+      const identity = this.admission.deferredPollIdentity(scope);
+      if (identity) {
         try {
-          let resumed: Promise<MaterializationSpanResult>;
-          try {
-            // Argument getters and definition assembly can fail before ingest
-            // starts. The removed result owns exactly one retained lease; release
-            // it on every invocation exit without disturbing other live owners.
-            // Ingest performs deterministic writes synchronously before yielding.
-            resumed = this.ingest(
-              this.applyWatchPolicy(pending.monitor, monitor),
-              pending.result.observations,
-              pending.now,
-              {
-                workspacePath,
-                acquiredAtMs: pending.acquiredAtMs,
-                expectedSourceState: retainedBaseline(pending),
-                ...(pending.result.nextState !== undefined
-                  ? { nextSourceState: { value: pending.result.nextState } }
-                  : {}),
-                ...(pending.result.outcome
-                  ? { sourceOutcome: pending.result.outcome }
-                  : {}),
-                ...(pending.ephemeralSessionId !== undefined
-                  ? { ephemeralSessionId: pending.ephemeralSessionId }
-                  : {}),
-                onNotHeld: (message) =>
-                  acc.erroredObservations.push({
-                    monitorId: monitor.id,
-                    message,
-                  }),
-                ...(drainedHistory ? { drained: drainedHistory } : {}),
-              },
-            );
-          } finally {
-            this.releaseNotifyPolicy(monitor.id, workspacePath);
-          }
+          // Ingest performs deterministic writes synchronously before yielding.
+          const resumed = this.admission.resumePoll(
+            scope,
+            identity,
+            (pending) =>
+              this.ingest(
+                this.applyWatchPolicy(pending.monitor, monitor),
+                pending.result.observations,
+                pending.now,
+                {
+                  workspacePath,
+                  acquiredAtMs: pending.acquiredAtMs,
+                  expectedSourceState: pending.expectedSourceState,
+                  ...(pending.result.nextState !== undefined
+                    ? { nextSourceState: { value: pending.result.nextState } }
+                    : {}),
+                  ...(pending.result.outcome
+                    ? { sourceOutcome: pending.result.outcome }
+                    : {}),
+                  ...(pending.ephemeralSessionId !== undefined
+                    ? { ephemeralSessionId: pending.ephemeralSessionId }
+                    : {}),
+                  onNotHeld: (message) =>
+                    acc.erroredObservations.push({
+                      monitorId: monitor.id,
+                      message,
+                    }),
+                  ...(drainedHistory ? { drained: drainedHistory } : {}),
+                },
+              ),
+          );
           const ingested = await resumed;
-          acc.emittedEventIds.push(...ingested.emittedEventIds);
-          if (ingested.failures.length > 0) {
-            acc.erroredObservations.push({
-              monitorId: monitor.id,
-              message: summarizeMaterializationFailures(ingested.failures),
-            });
+          if (ingested) {
+            acc.emittedEventIds.push(...ingested.emittedEventIds);
+            if (ingested.failures.length > 0) {
+              acc.erroredObservations.push({
+                monitorId: monitor.id,
+                message: summarizeMaterializationFailures(ingested.failures),
+              });
+            }
           }
         } catch (error) {
           // The edit transaction already committed. A failed ordinary handoff
@@ -5137,7 +4942,7 @@ export class AgentMonitorRuntime {
         }
       }
     } catch (error) {
-      this.setWatchPolicy(monitor.id, workspacePath, null);
+      this.admission.block(scope);
       if (error instanceof InvalidNotifyStateError) throw error;
       this.reportNotifyEditFailure(
         monitor.id,
@@ -5168,7 +4973,8 @@ export class AgentMonitorRuntime {
     acc: TickAccumulator,
     ephemeralSessionId?: string,
   ): Promise<void> {
-    this.retainNotifyPolicy(monitor.id, workspacePath);
+    const scope = { workspacePath, monitorId: monitor.id };
+    const identity = this.admission.acquireEvaluation(scope);
     try {
       await this.evaluateOwnedMonitorOnTick(
         monitor,
@@ -5179,7 +4985,7 @@ export class AgentMonitorRuntime {
         ephemeralSessionId,
       );
     } finally {
-      this.releaseNotifyPolicy(monitor.id, workspacePath);
+      this.admission.release(scope, identity);
     }
   }
 
@@ -5228,8 +5034,8 @@ export class AgentMonitorRuntime {
     drainedHistory: DrainedHistory,
     ephemeralSessionId?: string,
   ): Promise<void> {
-    const key = JSON.stringify([workspacePath, monitor.id]);
-    const resuming = this.pollAdmissions.get(key)?.result !== undefined;
+    const scope = { workspacePath, monitorId: monitor.id };
+    const resuming = this.admission.deferredPollIdentity(scope) !== undefined;
     const sourceName = monitor.frontmatter.watch.type;
     // Preflight the current author config before notify preparation, which can
     // hydrate or flush held work: invalid config must leave that work untouched.
@@ -5242,7 +5048,10 @@ export class AgentMonitorRuntime {
       // poll cannot commit beside it under the rejected definition. Without held
       // work, running watchers keep their startup config (002 §2.0, §4.6).
       if (this.hasHeldNotifyWork(monitor.id, workspacePath)) {
-        this.setWatchPolicy(monitor.id, workspacePath, null, monitor.filePath);
+        this.admission.block(
+          { workspacePath, monitorId: monitor.id },
+          monitor.filePath,
+        );
       }
       acc.skippedMonitors.push({
         monitorId: monitor.id,
@@ -5287,15 +5096,11 @@ export class AgentMonitorRuntime {
     }
 
     // Preparation can await Interpret while another rescan closes/replaces the gate.
-    const current = this.watchPolicies.get(key);
-    if (!current || resuming || this.pollAdmissions.has(key)) return;
+    // Active watchers drive their own source (G5).
+    const current = this.admission.availablePollPolicy(scope);
+    if (!current || resuming) return;
     // Only pacing/urgency follow the gate, so the preflighted scope still holds.
     monitor = this.applyWatchPolicy(monitor, current);
-
-    // A monitor with an active continuous watcher is driven by that watcher;
-    // skip its one-shot observe() so it is not processed twice (G5).
-    if (this.activeWatchers.has(JSON.stringify([workspacePath, monitor.id])))
-      return;
 
     const { lastObservationAt } = this.store.getMonitorState(
       monitor.id,
@@ -5372,15 +5177,11 @@ export class AgentMonitorRuntime {
     // Skipping ingest() means setMonitorState() is never called, which is
     // what preserves the previously-persisted sourceState so the next tick's
     // diff spans from the last good baseline rather than an empty state.
-    const admission: PollAdmission = {
-      monitor,
-      now,
-      workspacePath,
-      ...(ephemeralSessionId !== undefined ? { ephemeralSessionId } : {}),
-    };
-    this.pollAdmissions.set(key, admission);
+    const identity = this.admission.acquirePoll(scope);
+    if (!identity) return;
     let observationResult;
     let expectedSourceState: string;
+    let acquiredAtMs: number;
     try {
       const monitorState = this.store.getMonitorState(
         monitor.id,
@@ -5396,7 +5197,7 @@ export class AgentMonitorRuntime {
         },
       );
       // Capture source return separately from the tick's provenance clock.
-      admission.acquiredAtMs = Date.now();
+      acquiredAtMs = Date.now();
     } catch (observeError) {
       // observe() failed: ingest() is NOT called, which preserves sourceState
       // as described above, and the scheduling timestamp stays where the last
@@ -5415,14 +5216,13 @@ export class AgentMonitorRuntime {
       // while this poll still owns admission; only then is the slot released.
       const flush = this.flushHeldWorkDespiteSourceFailure(
         monitor,
-        admission,
+        scope,
+        identity,
         now,
-        workspacePath,
         ephemeralSessionId,
         drainedHistory,
       );
-      this.pollAdmissions.delete(key);
-      this.wakeNotifyPolicy(key);
+      this.admission.release(scope, identity);
       await this.reportHeldNotifyFlush(
         flush,
         monitor.id,
@@ -5450,9 +5250,9 @@ export class AgentMonitorRuntime {
       return;
     }
 
-    if (admission.retired) {
-      this.pollAdmissions.delete(key);
-      this.wakeNotifyPolicy(key);
+    const latest = this.admission.pollPolicy(scope, identity);
+    if (latest === undefined) {
+      this.admission.release(scope, identity);
       return;
     }
 
@@ -5461,11 +5261,15 @@ export class AgentMonitorRuntime {
     // failed edit; no new source call or baseline can overtake the retained result.
     // A blocked span reaches no admission, so it records no drop and queues no
     // retry: the result and the durable holds stay as they are (002 §2, §4.6).
-    const latest = this.watchPolicies.get(key);
-    if (!latest) {
-      admission.result = observationResult;
-      admission.expectedSourceState = expectedSourceState;
-      this.retainNotifyPolicy(monitor.id, workspacePath);
+    if (latest === null) {
+      this.admission.defer(scope, identity, {
+        monitor,
+        now,
+        result: observationResult,
+        acquiredAtMs,
+        expectedSourceState,
+        ...(ephemeralSessionId !== undefined ? { ephemeralSessionId } : {}),
+      });
       this.reportNotifyEditFailure(
         monitor.id,
         workspacePath,
@@ -5491,7 +5295,7 @@ export class AgentMonitorRuntime {
         now,
         {
           workspacePath,
-          acquiredAtMs: admission.acquiredAtMs,
+          acquiredAtMs,
           expectedSourceState,
           ...(observationResult.nextState !== undefined
             ? { nextSourceState: { value: observationResult.nextState } }
@@ -5507,8 +5311,7 @@ export class AgentMonitorRuntime {
       );
       // Deterministic admission ran synchronously in that call; relinquish the
       // poll slot before awaiting post-commit Interpret.
-      this.pollAdmissions.delete(key);
-      this.wakeNotifyPolicy(key);
+      this.admission.release(scope, identity);
       const ingested = await ingestion;
       acc.emittedEventIds.push(...ingested.emittedEventIds);
       if (ingested.failures.length > 0) {
@@ -5521,10 +5324,7 @@ export class AgentMonitorRuntime {
       // A synchronous failure may still own admission; an asynchronous
       // rejection may resume after this poll relinquished it to a successor.
       // Only the current owner can retire the slot and wake its waiters.
-      if (this.pollAdmissions.get(key) === admission) {
-        this.pollAdmissions.delete(key);
-        this.wakeNotifyPolicy(key);
-      }
+      this.admission.release(scope, identity);
       const message = errorMessage(ingestError);
       acc.erroredObservations.push({ monitorId: monitor.id, message });
       this.recordDrainedHistory(drainedHistory);
@@ -6165,15 +5965,14 @@ export class AgentMonitorRuntime {
    */
   private async flushHeldWorkDespiteSourceFailure(
     monitor: MonitorDefinition,
-    admission: PollAdmission,
+    scope: AdmissionScope,
+    identity: AdmissionIdentity,
     now: Date,
-    workspacePath: string,
     ephemeralSessionId: string | undefined,
     drained?: DrainedHistory,
   ): Promise<MaterializationSpanResult> {
-    const latest = admission.retired
-      ? undefined
-      : this.watchPolicies.get(JSON.stringify([workspacePath, monitor.id]));
+    const { workspacePath } = scope;
+    const latest = this.admission.pollPolicy(scope, identity);
     if (!latest || !this.hasCurrentNotifyHold(monitor.id, workspacePath)) {
       return { emittedEventIds: [], failures: [] };
     }
@@ -6634,10 +6433,8 @@ export class AgentMonitorRuntime {
         if (!source) {
           // Never leave an existing watcher open under an unresolved definition;
           // classify retained work from current scoped state, not the earlier scan.
-          this.setWatchPolicy(
-            monitor.id,
-            workspacePath,
-            null,
+          this.admission.block(
+            { workspacePath, monitorId: monitor.id },
             monitor.filePath,
           );
           if (this.hasCurrentNotifyHold(monitor.id, workspacePath)) {
@@ -6656,13 +6453,12 @@ export class AgentMonitorRuntime {
             `Monitor "${monitor.id}" references unknown source "${sourceName}".`,
           );
         }
-        const key = JSON.stringify([workspacePath, monitor.id]);
-        const existing = this.activeWatchers.has(key);
+        const scope = { workspacePath, monitorId: monitor.id };
         const canWatch = typeof source.watch === 'function';
         // Factory capability does not exempt existing watcher/poll ownership from
         // the current definition's admission boundary. Unowned observe-only scopes
         // remain ordinary polling work, untouched by watcher startup.
-        if (!canWatch && !this.notifyPolicyUsers.has(key)) continue;
+        if (!canWatch && !this.admission.hasOwners(scope)) continue;
         // Watch startup is a source execution boundary just like a one-shot tick.
         // Isolate bad config before reserving a watcher slot or touching its state.
         const errors = validateWatchScope(
@@ -6674,10 +6470,8 @@ export class AgentMonitorRuntime {
           // or poll cannot commit beside it under the rejected definition. Without
           // held work, running watchers keep their startup config (002 §2.0, §4.6).
           if (this.hasHeldNotifyWork(monitor.id, workspacePath)) {
-            this.setWatchPolicy(
-              monitor.id,
-              workspacePath,
-              null,
+            this.admission.block(
+              { workspacePath, monitorId: monitor.id },
               monitor.filePath,
             );
           }
@@ -6692,15 +6486,10 @@ export class AgentMonitorRuntime {
           continue;
         }
         const controller = new AbortController();
-        // Identity token for THIS watcher: `consumeWatch` releases the slot only
-        // while its own token is still current, and a superseded watcher's
-        // straggling batch is rejected on token mismatch (002 §2.4).
-        const watcherToken = Symbol(monitor.id);
-        if (canWatch && !existing) {
-          controllers.set(monitor.id, controller);
-          this.activeWatchers.set(key, watcherToken);
-          this.retainNotifyPolicy(monitor.id, workspacePath);
-        }
+        const identity = canWatch
+          ? this.admission.acquireWatch(scope)
+          : undefined;
+        if (identity) controllers.set(monitor.id, controller);
         try {
           const errorStart = startup.erroredObservations.length;
           const emittedStart = startup.emittedEventIds.length;
@@ -6720,10 +6509,8 @@ export class AgentMonitorRuntime {
             : undefined;
           try {
             if (blocked) {
-              this.setWatchPolicy(
-                monitor.id,
-                workspacePath,
-                null,
+              this.admission.block(
+                { workspacePath, monitorId: monitor.id },
                 monitor.filePath,
               );
               this.reportBlockedDrain(monitor, workspacePath, blocked, startup);
@@ -6740,24 +6527,22 @@ export class AgentMonitorRuntime {
           for (const error of startup.erroredObservations.slice(errorStart)) {
             options.onError?.(error.monitorId, new Error(error.message));
           }
-          if (!canWatch || existing) continue;
+          if (!identity) continue;
 
           tasks.push(
             this.consumeWatch(
               monitor,
-              workspacePath,
+              scope,
               controller.signal,
-              watcherToken,
+              identity,
               options.onError,
             ),
           );
         } catch (error) {
-          if (canWatch && !existing) {
+          if (identity) {
             controller.abort();
             controllers.delete(monitor.id);
-            if (this.activeWatchers.get(key) === watcherToken)
-              this.activeWatchers.delete(key);
-            this.releaseNotifyPolicy(monitor.id, workspacePath);
+            this.admission.release(scope, identity);
           }
           throw error;
         }
@@ -6795,16 +6580,16 @@ export class AgentMonitorRuntime {
    */
   private async consumeWatch(
     monitor: MonitorDefinition,
-    workspacePath: string,
+    scope: AdmissionScope,
     signal: AbortSignal,
-    watcherToken: symbol,
+    identity: AdmissionIdentity,
     onError?: (monitorId: string, error: Error) => void,
   ): Promise<void> {
-    const key = JSON.stringify([workspacePath, monitor.id]);
+    const { workspacePath } = scope;
     // Ownership is local to this runtime. A stopped or superseded iterator can
     // still settle a pending next(), but its late batch has no admission rights.
     const ownsWatch = () =>
-      !signal.aborted && this.activeWatchers.get(key) === watcherToken;
+      !signal.aborted && this.admission.ownsWatch(scope, identity);
     try {
       // No source factory exists until durable reconciliation permits admission
       // (002 §4.6). A corrected blocked declaration becomes the initial
@@ -6812,9 +6597,9 @@ export class AgentMonitorRuntime {
       // restart baseline handed to the factory is read in that same turn, and
       // every batch must still find it persisted when it is admitted.
       let expectedSourceState = '';
-      const iterable = await this.acceptWatchWork(
-        monitor,
-        workspacePath,
+      const iterable = await this.admission.resumeWatch(
+        scope,
+        identity,
         signal,
         (admitted) => {
           monitor = admitted;
@@ -6872,32 +6657,27 @@ export class AgentMonitorRuntime {
         // valid reconciliation or abort (002 §4.6). Acceptance rereads the gate
         // and this watcher's token in the same synchronous turn as the batch's
         // admission transaction, which `ingest` runs before its first await.
-        const accepted = await this.acceptWatchWork(
-          monitor,
-          workspacePath,
+        const accepted = await this.admission.resumeWatch(
+          scope,
+          identity,
           signal,
-          (current) =>
-            this.activeWatchers.get(key) === watcherToken
-              ? {
-                  ingestion: this.ingest(
-                    this.applyWatchPolicy(monitor, current),
-                    batch.observations,
-                    new Date(),
-                    {
-                      workspacePath,
-                      expectedSourceState,
-                      ...(batch.nextState !== undefined
-                        ? { nextSourceState: { value: batch.nextState } }
-                        : {}),
-                      ...(batch.outcome
-                        ? { sourceOutcome: batch.outcome }
-                        : {}),
-                      onNotHeld: (message) =>
-                        onError?.(monitor.id, new Error(message)),
-                    },
-                  ),
-                }
-              : undefined,
+          (current) => ({
+            ingestion: this.ingest(
+              this.applyWatchPolicy(monitor, current),
+              batch.observations,
+              new Date(),
+              {
+                workspacePath,
+                expectedSourceState,
+                ...(batch.nextState !== undefined
+                  ? { nextSourceState: { value: batch.nextState } }
+                  : {}),
+                ...(batch.outcome ? { sourceOutcome: batch.outcome } : {}),
+                onNotHeld: (message) =>
+                  onError?.(monitor.id, new Error(message)),
+              },
+            ),
+          }),
         );
         // Aborted or superseded while the batch waited: it was never admitted.
         if (!accepted) break;
@@ -6951,10 +6731,7 @@ export class AgentMonitorRuntime {
       // Every accepted batch has settled by now: the loop awaits each one
       // before pulling again. Release only this watcher's slot, never a
       // successor's ownership token; the cache lease is this watcher's own.
-      if (this.activeWatchers.get(key) === watcherToken) {
-        this.activeWatchers.delete(key);
-      }
-      this.releaseNotifyPolicy(monitor.id, workspacePath);
+      this.admission.release(scope, identity);
     }
   }
 
