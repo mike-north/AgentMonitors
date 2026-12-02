@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { launchProfile, launchArguments, verifyInventory, guardedCall, handoffSighting, verifyGonePath, canonicalSocket, authorizeTarget, sessionEnvironment, parseReceipt, validateTrial, summarize, sendLine, sendExternal, createCleanup, createProjects, terminateSession, streamObservation, receiverSightings, observeBusy, categoricalFrame } from './claude-inbox.mjs';
+import { launchProfile, launchArguments, verifyInventory, guardedCall, handoffSighting, verifyGonePath, canonicalSocket, authorizeTarget, sessionEnvironment, parseReceipt, validateTrial, summarize, sendLine, sendExternal, createCleanup, createProjects, terminateSession, streamObservation, receiverSightings, observeBusy, categoricalFrame, writeHealth } from './claude-inbox.mjs';
 
 /** Fixtures remain inside this worktree and are removed even when an assertion fails. */
 function withWorkspace(run: (path: string) => void) {
@@ -90,6 +90,15 @@ describe('sender guard and launch confinement', () => {
     expect(existsSync(sent)).toBe(false);
     expect(JSON.parse(readFileSync(output, 'utf8'))).toMatchObject({ scenario: 'peer-unguarded', guard: { selfCheck: 'denied' } });
   }));
+  it('refuses to append when the target stream fails during idle observation', () => withWorkspace(root => {
+    const executable = join(root, 'claude'), output = join(root, 'sightings');
+    copyFileSync(new URL('./fixtures/fake-inbox-host.mjs', import.meta.url), executable);
+    chmodSync(executable, 0o700);
+    const result = spawnSync(process.execPath, [new URL('./claude-inbox.mjs', import.meta.url).pathname, 'peer-unguarded', output], { env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root, FAKE_SENT: join(root, 'sent'), FAKE_BAD_STREAM: '1' }, encoding: 'utf8', timeout: 10000 });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Session stream failed');
+    expect(existsSync(output)).toBe(false);
+  }));
   it('records a correlated permission denial even when no tool-result frame is emitted', () => withWorkspace(root => {
     const executable = join(root, 'claude'), output = join(root, 'sightings');
     copyFileSync(new URL('./fixtures/fake-inbox-host.mjs', import.meta.url), executable);
@@ -141,7 +150,7 @@ describe('sender guard and launch confinement', () => {
     const result = spawnSync(process.execPath, [new URL('./claude-inbox.mjs', import.meta.url).pathname, 'peer-subagent', output], { env: { ...process.env, PATH: `${root}:${process.env.PATH}`, TMPDIR: root, FAKE_SENT: join(root, 'sent'), FAKE_BARRIER: '1' }, encoding: 'utf8', timeout: 10000 });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('Target barrier not observed');
-    expect(result.stderr).toContain('"guardDecisions":[{"tool":"Task","decision":"allow"}]');
+    expect(result.stderr).toContain('"guardDecisions":[{"tool":"Task","decision":"allow","health":"not-applicable"}]');
     expect(result.stderr).toContain('"tools":["Task"]');
     expect(result.stderr).not.toContain('private-marker');
     expect(result.stderr).not.toContain(root);
@@ -201,7 +210,9 @@ describe('sender guard and launch confinement', () => {
   it('the PreToolUse entry point denies wrong, repeated and other tool calls', () => withWorkspace(root => {
     const script = new URL('./claude-inbox.mjs', import.meta.url).pathname;
     writeFileSync(join(root, '.inbox-probe-owner.json'), JSON.stringify({ sessionId: 'owned', nonce: 'nonce' }));
-    writeFileSync(join(root, '.inbox-probe-guard.json'), JSON.stringify({ role: 'sender', target: 'uds:/tmp/owned', message: 'Reply MARK' }));
+    const healthPath = join(root, 'health');
+    writeHealth(healthPath, 'ok');
+    writeFileSync(join(root, '.inbox-probe-guard.json'), JSON.stringify({ role: 'sender', target: 'uds:/tmp/owned', message: 'Reply MARK', healthPath }));
     const invoke = (tool_name, tool_input, extra = {}) => {
       const result = spawnSync(process.execPath, [script, 'guard', root, 'owned', 'nonce'], { input: JSON.stringify({ session_id: 'owned', tool_use_id: 'send', tool_name, tool_input, ...extra }), encoding: 'utf8' });
       return JSON.parse(result.stdout).hookSpecificOutput.permissionDecision;
@@ -219,7 +230,7 @@ describe('sender guard and launch confinement', () => {
     expect(invoke('Bash', { command: 'sleep 20 --extra' }, { parent_tool_use_id: 'child' })).toBe('deny');
     expect(invoke('Bash', { command: 'sleep 20' }, { session_id: 'child-session' })).toBe('deny');
     const decisions = readFileSync(join(root, '.inbox-probe-decisions.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    expect(decisions).toEqual([{ tool: 'SendMessage', decision: 'deny' }, { tool: 'Bash', decision: 'deny' }, { tool: 'SendMessage', decision: 'allow' }, { tool: 'SendMessage', decision: 'deny' }, { tool: 'Task', decision: 'allow' }, { tool: 'Agent', decision: 'allow' }, { tool: 'Agent', decision: 'deny' }, { tool: 'Task', decision: 'deny' }, { tool: 'Bash', decision: 'allow' }, { tool: 'Bash', decision: 'deny' }, { tool: 'Bash', decision: 'deny' }]);
+    expect(decisions).toEqual([{ tool: 'SendMessage', decision: 'deny', health: 'ok' }, { tool: 'Bash', decision: 'deny', health: 'ok' }, { tool: 'SendMessage', decision: 'allow', health: 'ok' }, { tool: 'SendMessage', decision: 'deny', health: 'ok' }, { tool: 'Task', decision: 'allow', health: 'not-applicable' }, { tool: 'Agent', decision: 'allow', health: 'not-applicable' }, { tool: 'Agent', decision: 'deny', health: 'not-applicable' }, { tool: 'Task', decision: 'deny', health: 'not-applicable' }, { tool: 'Bash', decision: 'allow', health: 'not-applicable' }, { tool: 'Bash', decision: 'deny', health: 'not-applicable' }, { tool: 'Bash', decision: 'deny', health: 'not-applicable' }]);
   }));
   it('retains only categorical stream metadata even when fields contain secrets', () => {
     const frame = { type: 'assistant', subtype: '/private/secret', parent_tool_use_id: 'private-id', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'secret' } }, { type: 'tool_use', name: 'token-secret' }, { type: 'tool_result', is_error: true, content: 'secret' }] }, permission_denials: [{ tool_name: 'Task', tool_input: 'secret' }, { tool_name: 'private-secret' }] };
@@ -251,12 +262,12 @@ describe('sender guard and launch confinement', () => {
     const ids = new Set();
     expect(streamObservation({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 's', name: 'SendMessage' }] } }, 'MARK', ids)).toEqual([{ kind: 'tool-start', tool: 'SendMessage', id: 's', parent: null }]);
     expect(streamObservation({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 's', is_error: true, content: '{"success":false,"message":"ENOENT"}' }] } }, 'MARK', ids)).toEqual([{ kind: 'sender-result', id: 's', status: 'reported-failure', success: false, queuedUnread: false, errno: 'ENOENT' }]);
-    expect(streamObservation({ type: 'result', result: 'MARK' }, 'MARK')).toContainEqual({ kind: 'marker-other', frameType: 'result', subtype: null });
+    expect(streamObservation({ type: 'result', subtype: 'success', is_error: false, result: 'MARK' }, 'MARK')).toContainEqual({ kind: 'marker-other', frameType: 'result', subtype: 'success' });
     expect(receiverSightings([{ kind: 'marker', at: 1 }], false, undefined, 10)).toEqual([]);
   });
   it('does not treat an errored turn as a completed observation barrier', async () => {
     const target = { events: [{ kind: 'turn-result', isError: true, at: 10 }] };
-    expect(await observeBusy(target, 0, 0, 1, { wait: async predicate => Boolean(predicate()), now: () => 10 })).toEqual({ status: 'turn-error', markerDeadline: 10 });
+    expect(await observeBusy(target, 0, 0, 1, { wait: async predicate => Boolean(predicate()), now: () => 10 })).toEqual({ status: 'turn-error', turnStatus: 'error', markerDeadline: 10 });
   });
   it('rejects unknown sighting fields and non-version host labels', () => {
     const trial = { scenario: 'peer-idle', auth: false, version: '2.1.333', model: 'haiku', platform: 'darwin', sourceSha256: 'a'.repeat(64), tokenPresent: false, tokenLength: 0, events: [], socket: null, config: { target: { tools: [], allowed: [], inventory: [], permissionMode: 'default', inbound: 'accept' }, sender: null, deny: ['ListAgents'], noSessionPersistence: true, strictMcpConfig: true, projectSettingsOnly: true, teamEnvRemoved: true }, guard: null, observation: null };

@@ -7,7 +7,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [
         {
           "kind": "sender-result",
@@ -52,7 +52,7 @@
         "selfCheck": "denied",
         "matchedDenial": true
       },
-      "observation": "idle-observed",
+      "observation": "idle-timeout",
       "outcome": "no-receiver-evidence",
       "receipt": {
         "status": "reported-failure",
@@ -66,7 +66,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [
         {
           "kind": "sender-result",
@@ -80,14 +80,21 @@
           "frameType": "assistant",
           "subtype": null,
           "phase": "idle",
-          "elapsedFromSendMs": 1259
+          "elapsedFromSendMs": 1075
+        },
+        {
+          "kind": "marker-other",
+          "frameType": "system",
+          "subtype": "other",
+          "phase": "idle",
+          "elapsedFromSendMs": 3448
         },
         {
           "kind": "marker-other",
           "frameType": "result",
           "subtype": "success",
           "phase": "idle",
-          "elapsedFromSendMs": 3554
+          "elapsedFromSendMs": 3451
         }
       ],
       "socket": null,
@@ -122,9 +129,83 @@
         "teamEnvRemoved": true
       },
       "guard": {
-        "allowedCalls": 1
+        "allowedCalls": 1,
+        "health": "ok"
       },
-      "observation": "idle-observed",
+      "observation": "marker-observed",
+      "outcome": "received",
+      "receipt": {
+        "status": "reported-success",
+        "success": true,
+        "queuedUnread": true,
+        "errno": null
+      }
+    },
+    {
+      "scenario": "peer-idle",
+      "auth": false,
+      "model": "haiku",
+      "platform": "darwin",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
+      "events": [
+        {
+          "kind": "sender-result",
+          "status": "reported-success",
+          "success": true,
+          "queuedUnread": true,
+          "errno": null
+        },
+        {
+          "kind": "receiver-marker",
+          "frameType": "assistant",
+          "subtype": null,
+          "phase": "idle",
+          "elapsedFromSendMs": 1282
+        },
+        {
+          "kind": "marker-other",
+          "frameType": "result",
+          "subtype": "success",
+          "phase": "idle",
+          "elapsedFromSendMs": 3288
+        }
+      ],
+      "socket": null,
+      "version": "2.1.333",
+      "tokenPresent": true,
+      "tokenLength": 32,
+      "config": {
+        "target": {
+          "tools": [],
+          "allowed": [],
+          "permissionMode": "default",
+          "inbound": "accept",
+          "inventory": []
+        },
+        "sender": {
+          "tools": [
+            "SendMessage"
+          ],
+          "allowed": [],
+          "permissionMode": "default",
+          "inbound": "refuse",
+          "inventory": [
+            "SendMessage"
+          ]
+        },
+        "deny": [
+          "ListAgents"
+        ],
+        "noSessionPersistence": true,
+        "strictMcpConfig": true,
+        "projectSettingsOnly": true,
+        "teamEnvRemoved": true
+      },
+      "guard": {
+        "allowedCalls": 1,
+        "health": "ok"
+      },
+      "observation": "marker-observed",
       "outcome": "received",
       "receipt": {
         "status": "reported-success",
@@ -138,7 +219,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [
         {
           "kind": "sender-result",
@@ -159,14 +240,14 @@
           "frameType": "assistant",
           "subtype": null,
           "phase": "after-tool",
-          "elapsedFromSendMs": 20633
+          "elapsedFromSendMs": 20097
         },
         {
           "kind": "marker-other",
           "frameType": "result",
           "subtype": "success",
           "phase": "after-tool",
-          "elapsedFromSendMs": 22104
+          "elapsedFromSendMs": 21603
         }
       ],
       "socket": null,
@@ -207,9 +288,11 @@
         "teamEnvRemoved": true
       },
       "guard": {
-        "allowedCalls": 1
+        "allowedCalls": 1,
+        "health": "ok"
       },
       "observation": "marker-observed",
+      "turnStatus": "completed",
       "outcome": "received",
       "receipt": {
         "status": "reported-success",
@@ -223,7 +306,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [
         {
           "kind": "sender-result",
@@ -238,20 +321,6 @@
           "requestObserved": true,
           "resultPendingAtSend": true,
           "childRequestObserved": false
-        },
-        {
-          "kind": "receiver-marker",
-          "frameType": "assistant",
-          "subtype": null,
-          "phase": "after-tool",
-          "elapsedFromSendMs": 21385
-        },
-        {
-          "kind": "marker-other",
-          "frameType": "result",
-          "subtype": "success",
-          "phase": "after-tool",
-          "elapsedFromSendMs": 24435
         }
       ],
       "socket": null,
@@ -292,263 +361,285 @@
         "teamEnvRemoved": true
       },
       "guard": {
-        "allowedCalls": 1
-      },
-      "observation": "marker-observed",
-      "outcome": "received",
-      "receipt": {
-        "status": "reported-success",
-        "success": true,
-        "queuedUnread": true,
-        "errno": null
-      }
-    },
-    {
-      "scenario": "peer-busy",
-      "auth": false,
-      "model": "haiku",
-      "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
-      "events": [
-        {
-          "kind": "sender-result",
-          "status": "reported-success",
-          "success": true,
-          "queuedUnread": true,
-          "errno": null
-        },
-        {
-          "kind": "barrier",
-          "tool": "Bash",
-          "requestObserved": true,
-          "resultPendingAtSend": true,
-          "childRequestObserved": false
-        },
-        {
-          "kind": "receiver-marker",
-          "frameType": "assistant",
-          "subtype": null,
-          "phase": "after-tool",
-          "elapsedFromSendMs": 21184
-        },
-        {
-          "kind": "marker-other",
-          "frameType": "result",
-          "subtype": "success",
-          "phase": "after-tool",
-          "elapsedFromSendMs": 22813
-        }
-      ],
-      "socket": null,
-      "version": "2.1.333",
-      "tokenPresent": true,
-      "tokenLength": 32,
-      "config": {
-        "target": {
-          "tools": [
-            "Bash"
-          ],
-          "allowed": [
-            "Bash(sleep 20)"
-          ],
-          "permissionMode": "default",
-          "inbound": "accept",
-          "inventory": [
-            "Bash"
-          ]
-        },
-        "sender": {
-          "tools": [
-            "SendMessage"
-          ],
-          "allowed": [],
-          "permissionMode": "default",
-          "inbound": "refuse",
-          "inventory": [
-            "SendMessage"
-          ]
-        },
-        "deny": [
-          "ListAgents"
-        ],
-        "noSessionPersistence": true,
-        "strictMcpConfig": true,
-        "projectSettingsOnly": true,
-        "teamEnvRemoved": true
-      },
-      "guard": {
-        "allowedCalls": 1
-      },
-      "observation": "marker-observed",
-      "outcome": "received",
-      "receipt": {
-        "status": "reported-success",
-        "success": true,
-        "queuedUnread": true,
-        "errno": null
-      }
-    },
-    {
-      "scenario": "peer-subagent",
-      "auth": false,
-      "model": "haiku",
-      "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
-      "events": [
-        {
-          "kind": "sender-result",
-          "status": "reported-success",
-          "success": true,
-          "queuedUnread": true,
-          "errno": null
-        },
-        {
-          "kind": "barrier",
-          "tool": "Agent",
-          "requestObserved": true,
-          "resultPendingAtSend": true,
-          "childRequestObserved": true
-        },
-        {
-          "kind": "receiver-marker",
-          "frameType": "assistant",
-          "subtype": null,
-          "phase": "after-tool",
-          "elapsedFromSendMs": 22011
-        },
-        {
-          "kind": "marker-other",
-          "frameType": "result",
-          "subtype": "success",
-          "phase": "after-tool",
-          "elapsedFromSendMs": 23911
-        }
-      ],
-      "socket": null,
-      "version": "2.1.333",
-      "tokenPresent": true,
-      "tokenLength": 32,
-      "config": {
-        "target": {
-          "tools": [
-            "Task",
-            "Bash"
-          ],
-          "allowed": [
-            "Bash(sleep 20)"
-          ],
-          "permissionMode": "default",
-          "inbound": "accept",
-          "inventory": [
-            "Bash",
-            "Task"
-          ],
-          "observedToolNames": [
-            "Agent",
-            "Bash"
-          ]
-        },
-        "sender": {
-          "tools": [
-            "SendMessage"
-          ],
-          "allowed": [],
-          "permissionMode": "default",
-          "inbound": "refuse",
-          "inventory": [
-            "SendMessage"
-          ]
-        },
-        "deny": [
-          "ListAgents"
-        ],
-        "noSessionPersistence": true,
-        "strictMcpConfig": true,
-        "projectSettingsOnly": true,
-        "teamEnvRemoved": true
-      },
-      "guard": {
-        "allowedCalls": 1
-      },
-      "observation": "marker-observed",
-      "outcome": "received",
-      "receipt": {
-        "status": "reported-success",
-        "success": true,
-        "queuedUnread": true,
-        "errno": null
-      }
-    },
-    {
-      "scenario": "peer-subagent",
-      "auth": false,
-      "model": "haiku",
-      "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
-      "events": [
-        {
-          "kind": "sender-result",
-          "status": "reported-success",
-          "success": true,
-          "queuedUnread": true,
-          "errno": null
-        },
-        {
-          "kind": "barrier",
-          "tool": "Agent",
-          "requestObserved": true,
-          "resultPendingAtSend": true,
-          "childRequestObserved": true
-        }
-      ],
-      "socket": null,
-      "version": "2.1.333",
-      "tokenPresent": true,
-      "tokenLength": 32,
-      "config": {
-        "target": {
-          "tools": [
-            "Task",
-            "Bash"
-          ],
-          "allowed": [
-            "Bash(sleep 20)"
-          ],
-          "permissionMode": "default",
-          "inbound": "accept",
-          "inventory": [
-            "Bash",
-            "Task"
-          ],
-          "observedToolNames": [
-            "Agent",
-            "Bash"
-          ]
-        },
-        "sender": {
-          "tools": [
-            "SendMessage"
-          ],
-          "allowed": [],
-          "permissionMode": "default",
-          "inbound": "refuse",
-          "inventory": [
-            "SendMessage"
-          ]
-        },
-        "deny": [
-          "ListAgents"
-        ],
-        "noSessionPersistence": true,
-        "strictMcpConfig": true,
-        "projectSettingsOnly": true,
-        "teamEnvRemoved": true
-      },
-      "guard": {
-        "allowedCalls": 1
+        "allowedCalls": 1,
+        "health": "ok"
       },
       "observation": "marker-timeout",
+      "turnStatus": "completed",
       "outcome": "no-receiver-evidence",
+      "receipt": {
+        "status": "reported-success",
+        "success": true,
+        "queuedUnread": true,
+        "errno": null
+      }
+    },
+    {
+      "scenario": "peer-busy",
+      "auth": false,
+      "model": "haiku",
+      "platform": "darwin",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
+      "events": [
+        {
+          "kind": "sender-result",
+          "status": "reported-success",
+          "success": true,
+          "queuedUnread": true,
+          "errno": null
+        },
+        {
+          "kind": "barrier",
+          "tool": "Bash",
+          "requestObserved": true,
+          "resultPendingAtSend": true,
+          "childRequestObserved": false
+        },
+        {
+          "kind": "receiver-marker",
+          "frameType": "assistant",
+          "subtype": null,
+          "phase": "after-tool",
+          "elapsedFromSendMs": 21462
+        },
+        {
+          "kind": "marker-other",
+          "frameType": "result",
+          "subtype": "success",
+          "phase": "after-tool",
+          "elapsedFromSendMs": 24338
+        }
+      ],
+      "socket": null,
+      "version": "2.1.333",
+      "tokenPresent": true,
+      "tokenLength": 32,
+      "config": {
+        "target": {
+          "tools": [
+            "Bash"
+          ],
+          "allowed": [
+            "Bash(sleep 20)"
+          ],
+          "permissionMode": "default",
+          "inbound": "accept",
+          "inventory": [
+            "Bash"
+          ]
+        },
+        "sender": {
+          "tools": [
+            "SendMessage"
+          ],
+          "allowed": [],
+          "permissionMode": "default",
+          "inbound": "refuse",
+          "inventory": [
+            "SendMessage"
+          ]
+        },
+        "deny": [
+          "ListAgents"
+        ],
+        "noSessionPersistence": true,
+        "strictMcpConfig": true,
+        "projectSettingsOnly": true,
+        "teamEnvRemoved": true
+      },
+      "guard": {
+        "allowedCalls": 1,
+        "health": "ok"
+      },
+      "observation": "marker-observed",
+      "turnStatus": "completed",
+      "outcome": "received",
+      "receipt": {
+        "status": "reported-success",
+        "success": true,
+        "queuedUnread": true,
+        "errno": null
+      }
+    },
+    {
+      "scenario": "peer-subagent",
+      "auth": false,
+      "model": "haiku",
+      "platform": "darwin",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
+      "events": [
+        {
+          "kind": "sender-result",
+          "status": "reported-success",
+          "success": true,
+          "queuedUnread": true,
+          "errno": null
+        },
+        {
+          "kind": "barrier",
+          "tool": "Agent",
+          "requestObserved": true,
+          "resultPendingAtSend": true,
+          "childRequestObserved": true
+        },
+        {
+          "kind": "receiver-marker",
+          "frameType": "assistant",
+          "subtype": null,
+          "phase": "after-tool",
+          "elapsedFromSendMs": 21489
+        },
+        {
+          "kind": "marker-other",
+          "frameType": "result",
+          "subtype": "success",
+          "phase": "after-tool",
+          "elapsedFromSendMs": 23818
+        }
+      ],
+      "socket": null,
+      "version": "2.1.333",
+      "tokenPresent": true,
+      "tokenLength": 32,
+      "config": {
+        "target": {
+          "tools": [
+            "Task",
+            "Bash"
+          ],
+          "allowed": [
+            "Bash(sleep 20)"
+          ],
+          "permissionMode": "default",
+          "inbound": "accept",
+          "inventory": [
+            "Bash",
+            "Task"
+          ],
+          "observedToolNames": [
+            "Agent",
+            "Bash"
+          ]
+        },
+        "sender": {
+          "tools": [
+            "SendMessage"
+          ],
+          "allowed": [],
+          "permissionMode": "default",
+          "inbound": "refuse",
+          "inventory": [
+            "SendMessage"
+          ]
+        },
+        "deny": [
+          "ListAgents"
+        ],
+        "noSessionPersistence": true,
+        "strictMcpConfig": true,
+        "projectSettingsOnly": true,
+        "teamEnvRemoved": true
+      },
+      "guard": {
+        "allowedCalls": 1,
+        "health": "ok"
+      },
+      "observation": "marker-observed",
+      "turnStatus": "completed",
+      "outcome": "received",
+      "receipt": {
+        "status": "reported-success",
+        "success": true,
+        "queuedUnread": true,
+        "errno": null
+      }
+    },
+    {
+      "scenario": "peer-subagent",
+      "auth": false,
+      "model": "haiku",
+      "platform": "darwin",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
+      "events": [
+        {
+          "kind": "sender-result",
+          "status": "reported-success",
+          "success": true,
+          "queuedUnread": true,
+          "errno": null
+        },
+        {
+          "kind": "barrier",
+          "tool": "Agent",
+          "requestObserved": true,
+          "resultPendingAtSend": true,
+          "childRequestObserved": true
+        },
+        {
+          "kind": "receiver-marker",
+          "frameType": "assistant",
+          "subtype": null,
+          "phase": "after-tool",
+          "elapsedFromSendMs": 22960
+        },
+        {
+          "kind": "marker-other",
+          "frameType": "result",
+          "subtype": "success",
+          "phase": "after-tool",
+          "elapsedFromSendMs": 24864
+        }
+      ],
+      "socket": null,
+      "version": "2.1.333",
+      "tokenPresent": true,
+      "tokenLength": 32,
+      "config": {
+        "target": {
+          "tools": [
+            "Task",
+            "Bash"
+          ],
+          "allowed": [
+            "Bash(sleep 20)"
+          ],
+          "permissionMode": "default",
+          "inbound": "accept",
+          "inventory": [
+            "Bash",
+            "Task"
+          ],
+          "observedToolNames": [
+            "Agent",
+            "Bash"
+          ]
+        },
+        "sender": {
+          "tools": [
+            "SendMessage"
+          ],
+          "allowed": [],
+          "permissionMode": "default",
+          "inbound": "refuse",
+          "inventory": [
+            "SendMessage"
+          ]
+        },
+        "deny": [
+          "ListAgents"
+        ],
+        "noSessionPersistence": true,
+        "strictMcpConfig": true,
+        "projectSettingsOnly": true,
+        "teamEnvRemoved": true
+      },
+      "guard": {
+        "allowedCalls": 1,
+        "health": "ok"
+      },
+      "observation": "marker-observed",
+      "turnStatus": "completed",
+      "outcome": "received",
       "receipt": {
         "status": "reported-success",
         "success": true,
@@ -561,7 +652,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [
         {
           "kind": "sender-result",
@@ -603,7 +694,8 @@
         "teamEnvRemoved": true
       },
       "guard": {
-        "allowedCalls": 1
+        "allowedCalls": 1,
+        "health": "ok"
       },
       "observation": null,
       "outcome": "no-receiver-evidence",
@@ -619,7 +711,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [],
       "socket": {
         "connection": "connected",
@@ -648,7 +740,45 @@
         "teamEnvRemoved": true
       },
       "guard": null,
-      "observation": "idle-observed",
+      "observation": "idle-timeout",
+      "outcome": "no-receiver-evidence",
+      "receipt": null
+    },
+    {
+      "scenario": "external-idle",
+      "auth": true,
+      "model": "haiku",
+      "platform": "darwin",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
+      "events": [],
+      "socket": {
+        "connection": "connected",
+        "write": "flushed",
+        "termination": "observation-deadline",
+        "replyBytes": 0
+      },
+      "version": "2.1.333",
+      "tokenPresent": true,
+      "tokenLength": 32,
+      "config": {
+        "target": {
+          "tools": [],
+          "allowed": [],
+          "permissionMode": "default",
+          "inbound": "accept",
+          "inventory": []
+        },
+        "sender": null,
+        "deny": [
+          "ListAgents"
+        ],
+        "noSessionPersistence": true,
+        "strictMcpConfig": true,
+        "projectSettingsOnly": true,
+        "teamEnvRemoved": true
+      },
+      "guard": null,
+      "observation": "idle-timeout",
       "outcome": "no-receiver-evidence",
       "receipt": null
     },
@@ -657,7 +787,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [
         {
           "kind": "barrier",
@@ -701,6 +831,7 @@
       },
       "guard": null,
       "observation": "marker-timeout",
+      "turnStatus": "completed",
       "outcome": "no-receiver-evidence",
       "receipt": null
     },
@@ -709,7 +840,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [],
       "socket": {
         "connection": "connected",
@@ -738,7 +869,7 @@
         "teamEnvRemoved": true
       },
       "guard": null,
-      "observation": "idle-observed",
+      "observation": "idle-timeout",
       "outcome": "no-receiver-evidence",
       "receipt": null
     },
@@ -747,7 +878,7 @@
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [],
       "socket": {
         "connection": "ENOENT",
@@ -781,128 +912,11 @@
       "receipt": null
     },
     {
-      "scenario": "external-idle",
-      "auth": true,
-      "model": "haiku",
-      "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
-      "events": [],
-      "socket": {
-        "connection": "connected",
-        "write": "flushed",
-        "termination": "observation-deadline",
-        "replyBytes": 0
-      },
-      "version": "2.1.333",
-      "tokenPresent": true,
-      "tokenLength": 32,
-      "config": {
-        "target": {
-          "tools": [],
-          "allowed": [],
-          "permissionMode": "default",
-          "inbound": "accept",
-          "inventory": []
-        },
-        "sender": null,
-        "deny": [
-          "ListAgents"
-        ],
-        "noSessionPersistence": true,
-        "strictMcpConfig": true,
-        "projectSettingsOnly": true,
-        "teamEnvRemoved": true
-      },
-      "guard": null,
-      "observation": "idle-observed",
-      "outcome": "no-receiver-evidence",
-      "receipt": null
-    },
-    {
-      "scenario": "peer-idle",
-      "auth": false,
-      "model": "haiku",
-      "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
-      "events": [
-        {
-          "kind": "sender-result",
-          "status": "reported-success",
-          "success": true,
-          "queuedUnread": true,
-          "errno": null
-        },
-        {
-          "kind": "receiver-marker",
-          "frameType": "assistant",
-          "subtype": null,
-          "phase": "idle",
-          "elapsedFromSendMs": 940
-        },
-        {
-          "kind": "marker-other",
-          "frameType": "system",
-          "subtype": "other",
-          "phase": "idle",
-          "elapsedFromSendMs": 3494
-        },
-        {
-          "kind": "marker-other",
-          "frameType": "result",
-          "subtype": "success",
-          "phase": "idle",
-          "elapsedFromSendMs": 3497
-        }
-      ],
-      "socket": null,
-      "version": "2.1.333",
-      "tokenPresent": true,
-      "tokenLength": 32,
-      "config": {
-        "target": {
-          "tools": [],
-          "allowed": [],
-          "permissionMode": "default",
-          "inbound": "accept",
-          "inventory": []
-        },
-        "sender": {
-          "tools": [
-            "SendMessage"
-          ],
-          "allowed": [],
-          "permissionMode": "default",
-          "inbound": "refuse",
-          "inventory": [
-            "SendMessage"
-          ]
-        },
-        "deny": [
-          "ListAgents"
-        ],
-        "noSessionPersistence": true,
-        "strictMcpConfig": true,
-        "projectSettingsOnly": true,
-        "teamEnvRemoved": true
-      },
-      "guard": {
-        "allowedCalls": 1
-      },
-      "observation": "idle-observed",
-      "outcome": "received",
-      "receipt": {
-        "status": "reported-success",
-        "success": true,
-        "queuedUnread": true,
-        "errno": null
-      }
-    },
-    {
       "scenario": "peer-subagent",
       "auth": false,
       "model": "haiku",
       "platform": "darwin",
-      "sourceSha256": "f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f",
+      "sourceSha256": "e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec",
       "events": [
         {
           "kind": "sender-result",
@@ -917,6 +931,20 @@
           "requestObserved": true,
           "resultPendingAtSend": true,
           "childRequestObserved": true
+        },
+        {
+          "kind": "receiver-marker",
+          "frameType": "assistant",
+          "subtype": null,
+          "phase": "after-tool",
+          "elapsedFromSendMs": 21856
+        },
+        {
+          "kind": "marker-other",
+          "frameType": "result",
+          "subtype": "success",
+          "phase": "after-tool",
+          "elapsedFromSendMs": 23918
         }
       ],
       "socket": null,
@@ -963,10 +991,12 @@
         "teamEnvRemoved": true
       },
       "guard": {
-        "allowedCalls": 1
+        "allowedCalls": 1,
+        "health": "ok"
       },
-      "observation": "marker-timeout",
-      "outcome": "no-receiver-evidence",
+      "observation": "marker-observed",
+      "turnStatus": "completed",
+      "outcome": "received",
       "receipt": {
         "status": "reported-success",
         "success": true,

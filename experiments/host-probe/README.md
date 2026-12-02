@@ -51,7 +51,8 @@ The observation status distinguishes a marker, timeout,
 and an unavailable target. Marker events include elapsed milliseconds from the observed peer
 `SendMessage` tool call or flushed external socket write; the tool-call
 timestamp is not a socket-level delivery timestamp. Idle observation lasts at most 25 seconds and
-ends on a marker, deadline, or target loss.
+ends on a marker, deadline, or target loss. Its statuses are `marker-observed`, `idle-timeout`,
+and `target-unavailable`; a stream failure refuses the trial.
 The probe records genuine inbound user frames separately from other marker-bearing frames.
 `input-seen-no-reply` means an inbound user frame was observed without an
 assistant marker reply; `no-receiver-evidence` means neither was observed. A frame sighting alone
@@ -59,14 +60,25 @@ does not establish that the model read it, and missing stream evidence does not 
 Unrecognized frame labels are recorded as `other`. Managed settings may still apply and are not
 detected by this probe. The independent process tries only a plain text message line; its framing
 is not documented. An absent inbound frame does not prove non-delivery. A gone path is checked
-for absence before use, but a later rebinding race remains possible. The flags `--tools` and
+for absence before use, but a later rebinding race remains possible: in the tested host the
+socket's directory was mode 0700 and owned by the user, so only a process running as the same
+user could bind the former path in that interval, the same trust boundary as the handoff. The flags `--tools` and
 `--no-session-persistence` follow the installed Claude Code 2.1.333 `claude --help` description.
 The sender launch grants no independent preapproval for SendMessage; managed settings may still
 apply. The `peer-unguarded` control configures the hook to deny and records `denied`, `executed`,
 `conflict`, or `inconclusive`; an `executed` result means the peer route is not confined on that
-host version. On Claude Code 2.1.333, the sender call was denied with no receiver marker in 1/1
-trial configured with a denying hook. The record does not establish that the hook ran, or what
+host version. On Claude Code 2.1.333, the sender call was denied and the idle observation timed
+out without a receiver marker in 1/1 trial configured with a denying hook. The record does not establish that the hook ran, or what
 happens if the host skips it.
+The guard reads the parent process's current stream-health verdict before authorizing a send.
+There remains a window between that read and the host's send in which a stream may fail; this
+probe cannot close that window.
+The `ok` verdict has a one-second monotonic lease and is renewed while authorization is active.
+If both replacement and removal fail during revocation, the stale verdict can remain valid until
+that lease expires; after expiry the guard denies it.
+During cleanup, an exit code equal to 128 plus a signal sent by the probe is treated as a handled
+cleanup signal. A host that independently exits with that exact code during cleanup cannot be
+distinguished from a host handling the signal.
 Handoff protection assumes the private 0700 directory cannot be modified by other OS users and
 detects accidental marker replacement during a live run. It does not authenticate against
 untrusted code running as the same user.
@@ -76,7 +88,7 @@ untrusted code running as the same user.
 The [summary](results/claude-code-2.1.333-inbox-socket.json) and its
 [15 sightings](results/claude-code-2.1.333-inbox-socket-sightings.jsonl) record a manually run
 macOS experiment using Claude Code 2.1.333 and Haiku. All records identify harness SHA-256
-`f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f`, matching the harness
+`e5b2a42a2d396c234a35fe19c8b70a03506e9ef163ca71362cd241385fac0fec`, matching the harness
 that produced these records. They record the configured and observed tool inventories, permission mode,
 and inbound value; managed settings could still apply and are not detected.
 
@@ -87,33 +99,47 @@ and inbound value; managed settings could still apply and are not detected.
    independent-process plain-line connections produced no receiver marker or reply bytes
    (`external-idle` 2/2, `external-busy` 1/1, `external-held` 1/1). These outcomes do not
    establish which other formats the host accepts.
-2. **Destination — observed:** `peer-idle` produced a lead marker reply in 2/2 trials. In
+2. **Destination — observed:** `peer-idle` produced a lead marker reply in 2/2 trials (about
+   1.1–1.3 seconds after the observed send call). In
    `peer-subagent`, all 3/3 trials recorded a lead Agent request, a child Bash request, and the
-   lead request still pending when the sender result arrived; the lead replied after that tool
-   result in 1/3 and the other 2/3 reached the marker deadline. Tool requests do not independently
-   prove that the child process was executing at the send instant. These trials do not demonstrate
-   direct delivery to a subagent. The init inventory named the tool `Task`, while its observed
+   lead request still pending when the sender result arrived. The lead replied after that tool
+   result in 3/3 (about 21.5–23.0 seconds after the observed send call). Tool requests do not independently prove that the
+   child process was executing at the send instant. These trials do not demonstrate direct
+   delivery to a subagent. The init inventory named the tool `Task`, while its observed
    tool-use name was `Agent` (3/3).
 3. **Timing — documented:** [Message delivery](https://code.claude.com/docs/en/cross-session-messaging#message-delivery)
    describes delivery between tool calls during an active turn and a new turn when idle.
-   **Observed:** `peer-idle` produced replies in 2/2 trials. In `peer-busy`, the Bash request was
-   pending when the sender result arrived in 3/3; all 3/3 produced a lead reply after its tool
-   result. The trials do not demonstrate interruption of a running tool.
+   **Observed:** `peer-idle` recorded `marker-observed` in 2/2 trials. In `peer-busy`, the Bash request was
+   pending when the sender result arrived in 3/3; 2/3 produced a lead reply after its tool
+   result (about 20.1–21.5 seconds after the observed send call). The other trial reached the
+   marker deadline after the turn completed, with a queued-unread sender receipt. The original
+   turn completed in all three busy and all three subagent trials. The
+   trials do not demonstrate interruption of a running tool.
 4. **Receipts — observed:** successful peer sends reported a queued, unread message in 8/8
    trials (`peer-idle` 2/2, `peer-busy` 3/3, `peer-subagent` 3/3); this sender result is not a
    read acknowledgement. Receiver replies are separate observations. No peer trial recorded a
-   `receiver-input` event; six marker-bearing result frames and one marker-bearing system frame
-   followed replies and are recorded separately. All four connected external trials returned zero reply bytes. An absent receiver
+   `receiver-input` event; seven marker-bearing result frames followed replies and are recorded
+   separately, as is one marker-bearing system frame. All four connected external trials returned
+   zero reply bytes. Each of the nine guarded peer trials recorded one allow with health `ok`.
+   An absent receiver
    marker does not distinguish non-delivery from a message that was not echoed.
 5. **Exit and version — observed:** `peer-gone` reported sender failure with `ENOENT` in 1/1
    trial; `external-gone` failed to connect with `ENOENT` and made no write in 1/1. No trial
    observed `ECONNREFUSED`. Each record pins the host version and harness source hash; repeat runs
    can reveal version-dependent behavior without making an undocumented format stable.
 
+**Variance across earlier harness revisions:** these counts come from earlier harness revisions, and their rows are not part of the current results files. `peer-subagent` lead replies
+ranged from 1/3 to 3/3 and `peer-busy` from 2/3 to 3/3 per three-trial run. The committed run
+shows 3/3 and 2/3. The earlier `peer-subagent` results were 2/3, 1/3, 3/3, 3/3, and 1/3;
+`peer-busy` was 3/3 or 2/3 in every run. This variance means replies during or after subagent
+and tool work are not reliable within the observation window.
+
 **Independent process — observed:** in `external-idle` without auth (1/1), `external-idle`
 with auth (1/1), `external-busy` (1/1), and `external-held` (1/1), the local write flushed,
 the observation deadline expired without reply bytes, and no receiver marker was observed. A
-flushed write is local transport evidence, not proof of delivery. The `external-held` target used
+receiver observation reached `idle-timeout` in the 2/2 idle and 1/1 held trials, and
+`marker-timeout` in the 1/1 busy trial. A flushed write is local transport evidence, not proof of
+delivery. The `external-held` target used
 `bypassPermissions` with no explicit inbound value; this trial cannot distinguish holding from
 an unrecognized or dropped line, and does not establish which inbound setting actually applied.
 **Documented:** [Control inbound messages](https://code.claude.com/docs/en/cross-session-messaging#control-inbound-messages)

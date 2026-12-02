@@ -156,19 +156,19 @@ describe('inbox probe boundaries', () => {
       .mockImplementationOnce(async predicate => { target.events.push({ kind: 'turn-result', at: 25_000 }); return predicate(); })
       .mockImplementationOnce(async predicate => { target.events.push({ kind: 'marker', at: 70_000 }); return predicate(); });
     const result = await observeBusy(target, 1, 2, 1000, { wait, now: () => 25_000 });
-    expect(result).toEqual({ status: 'marker-observed', markerDeadline: 85_000 });
+    expect(result).toEqual({ status: 'marker-observed', turnStatus: 'completed', markerDeadline: 85_000 });
     expect(wait.mock.calls[0][2]).toBe(120_000);
     expect(wait.mock.calls[1][2]).toBe(60_000);
   });
   it('retains markers seen during the turn and distinguishes incomplete observation', async () => {
     const target = { events: [{ kind: 'marker', at: 200 }, { kind: 'turn-result', at: 300 }] };
     const wait = vi.fn(async predicate => Boolean(predicate()));
-    expect(await observeBusy(target, 0, 0, 100, { wait, now: () => 301 })).toEqual({ status: 'marker-observed', markerDeadline: 60_300 });
+    expect(await observeBusy(target, 0, 0, 100, { wait, now: () => 301 })).toEqual({ status: 'marker-observed', turnStatus: 'completed', markerDeadline: 60_300 });
     const pending = { events: [], exited: false };
-    expect(await observeBusy(pending, 0, 0, 100, { wait: async () => false, now: () => 0 })).toEqual({ status: 'turn-timeout', markerDeadline: 0 });
+    expect(await observeBusy(pending, 0, 0, 100, { wait: async () => false, now: () => 0 })).toEqual({ status: 'turn-timeout', turnStatus: 'timeout', markerDeadline: 0 });
     const finished = { events: [{ kind: 'turn-result', at: 300 }], exited: false };
     const waitResult = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-    expect(await observeBusy(finished, 0, 0, 100, { wait: waitResult, now: () => 301 })).toEqual({ status: 'marker-timeout', markerDeadline: 60_300 });
+    expect(await observeBusy(finished, 0, 0, 100, { wait: waitResult, now: () => 301 })).toEqual({ status: 'marker-timeout', turnStatus: 'completed', markerDeadline: 60_300 });
   });
   it('records elapsed time from the observed send and excludes markers outside the window', () => {
     expect(receiverSightings([{ kind: 'tool-result', relevant: true, at: 20_000 }, { kind: 'marker', at: 26_500 }, { kind: 'marker', at: 90_000 }], true, 1000, 80_000)).toEqual([

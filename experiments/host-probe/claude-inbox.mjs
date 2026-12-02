@@ -3,8 +3,8 @@ import { isAbsolute } from 'node:path';
 import { createConnection } from 'node:net';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { constants as osConstants, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -90,9 +90,9 @@ export function verifyInventory(actual, allowed, required) {
 }
 
 /** A single atomic counter grants at most one send to the authorized peer. */
-export function guardedCall(payload, { target, counter, message }) {
+export function guardedCall(payload, { target, counter, message, health }) {
   if (payload?.tool_name !== 'SendMessage' || typeof payload.tool_use_id !== 'string' || !payload.tool_use_id || payload?.tool_input?.to !== target || payload?.tool_input?.message !== message || ![undefined, 'message'].includes(payload?.tool_input?.type)) return 'deny';
-  try { writeFileSync(counter, JSON.stringify({ toolUseId: payload.tool_use_id }), { flag: 'wx', mode: 0o600 }); return 'allow'; }
+  try { writeFileSync(counter, JSON.stringify({ toolUseId: payload.tool_use_id, ...(health === undefined ? {} : { health }) }), { flag: 'wx', mode: 0o600 }); return 'allow'; }
   catch { return 'deny'; }
 }
 
@@ -173,7 +173,7 @@ export function selfCheckVerdict(matchedDenial, events) {
 
 /** Evidence is portable only when every retained field belongs to the known diagnostic schema. */
 export function validateTrial(trial) {
-  exactKeys(trial, ['scenario', 'auth', 'version', 'model', 'platform', 'sourceSha256', 'tokenPresent', 'tokenLength', 'events', 'socket', 'config', 'guard', 'observation']);
+  exactKeys(trial, ['scenario', 'auth', 'version', 'model', 'platform', 'sourceSha256', 'tokenPresent', 'tokenLength', 'events', 'socket', 'config', 'guard', 'observation', ...(Object.hasOwn(trial, 'turnStatus') ? ['turnStatus'] : [])]);
   if (!['peer-idle', 'peer-busy', 'peer-subagent', 'peer-gone', 'peer-unguarded', 'external-idle', 'external-busy', 'external-held', 'external-gone'].includes(trial.scenario) || typeof trial.auth !== 'boolean' || !/^\d+\.\d+\.\d+$/.test(trial.version) || trial.model !== 'haiku' || !['darwin', 'linux'].includes(trial.platform) || !/^[a-f0-9]{64}$/.test(trial.sourceSha256) || typeof trial.tokenPresent !== 'boolean' || !Number.isInteger(trial.tokenLength) || trial.tokenLength < 0 || trial.tokenLength > 4096 || trial.tokenPresent !== (trial.tokenLength > 0) || !Array.isArray(trial.events)) throw new ProbeError('Invalid sighting schema');
   exactKeys(trial.config, ['target', 'sender', 'deny', 'noSessionPersistence', 'strictMcpConfig', 'projectSettingsOnly', 'teamEnvRemoved']);
   if (!Array.isArray(trial.config.deny) || trial.config.deny.length !== 1 || trial.config.deny[0] !== 'ListAgents') throw new ProbeError('Invalid sighting schema');
@@ -215,19 +215,27 @@ export function validateTrial(trial) {
       const denied = hasFact ? trial.guard.matchedDenial : trial.guard.selfCheck === 'denied';
       if (selfCheckVerdict(denied, trial.events) !== trial.guard.selfCheck) throw new ProbeError('Invalid sighting schema');
     }
-    else { exactKeys(trial.guard, ['allowedCalls']); if (trial.guard.allowedCalls !== 1 || !trial.scenario.startsWith('peer-')) throw new ProbeError('Invalid sighting schema'); }
+    else { exactKeys(trial.guard, Object.hasOwn(trial.guard, 'health') ? ['allowedCalls', 'health'] : ['allowedCalls']); if (trial.guard.allowedCalls !== 1 || (Object.hasOwn(trial.guard, 'health') && trial.guard.health !== 'ok') || !trial.scenario.startsWith('peer-')) throw new ProbeError('Invalid sighting schema'); }
   }
   if (trial.events.some(event => event.kind === 'sender-result') && (trial.scenario === 'peer-unguarded' ? !trial.guard?.selfCheck : trial.guard?.allowedCalls !== 1)) throw new ProbeError('Invalid sighting schema');
   if (trial.events.some(event => event.kind === 'receiver-marker' || event.kind === 'receiver-input')) {
     if (trial.scenario.startsWith('external-') && (trial.socket?.connection !== 'connected' || trial.socket.write !== 'flushed')) throw new ProbeError('Invalid sighting schema');
     if (trial.scenario.startsWith('peer-') && (trial.scenario === 'peer-unguarded' ? !['executed', 'conflict'].includes(trial.guard?.selfCheck) : trial.guard?.allowedCalls !== 1 || !trial.events.some(event => event.kind === 'sender-result'))) throw new ProbeError('Invalid sighting schema');
   }
-  if (![null, 'marker-observed', 'marker-timeout', 'turn-timeout', 'turn-error', 'target-unavailable', 'idle-timeout', 'idle-observed'].includes(trial.observation)) throw new ProbeError('Invalid sighting schema');
+  if (![null, 'marker-observed', 'marker-timeout', 'turn-timeout', 'turn-error', 'target-unavailable', 'idle-timeout'].includes(trial.observation)) throw new ProbeError('Invalid sighting schema');
   const activeScenario = ['peer-busy', 'peer-subagent', 'external-busy'].includes(trial.scenario);
+  if (Object.hasOwn(trial, 'turnStatus')) {
+    if (!activeScenario || !['completed', 'timeout', 'error', 'target-unavailable'].includes(trial.turnStatus)) throw new ProbeError('Invalid sighting schema');
+    const allowed = { completed: ['marker-observed', 'marker-timeout', 'target-unavailable'], timeout: ['marker-observed', 'turn-timeout'], error: ['turn-error'], 'target-unavailable': ['marker-observed', 'target-unavailable'] };
+    if (!allowed[trial.turnStatus].includes(trial.observation)) throw new ProbeError('Invalid sighting schema');
+  }
   const barriers = trial.events.filter(event => event.kind === 'barrier');
   const markers = trial.events.filter(event => event.kind === 'receiver-marker');
-  if (trial.observation === 'marker-timeout' && markers.length) throw new ProbeError('Invalid sighting schema');
+  if (['marker-timeout', 'idle-timeout'].includes(trial.observation) && markers.length) throw new ProbeError('Invalid sighting schema');
   if (trial.observation === 'marker-observed' && !markers.length) throw new ProbeError('Invalid sighting schema');
+  if (activeScenario && trial.observation === 'idle-timeout') throw new ProbeError('Invalid sighting schema');
+  if (!activeScenario && ['marker-timeout', 'turn-timeout', 'turn-error'].includes(trial.observation)) throw new ProbeError('Invalid sighting schema');
+  if (trial.scenario.endsWith('gone') && trial.observation !== null) throw new ProbeError('Invalid sighting schema');
   const deliveryBoundary = trial.scenario.startsWith('peer-') ? trial.events.some(event => event.kind === 'sender-result') : trial.socket?.write === 'flushed';
   if (activeScenario && barriers.length !== (deliveryBoundary ? 1 : 0)) throw new ProbeError('Invalid sighting schema');
   if (activeScenario && barriers.length === 1 && (!barriers[0].resultPendingAtSend || (trial.scenario === 'peer-subagent' ? !['Agent', 'Task'].includes(barriers[0].tool) || !barriers[0].childRequestObserved : barriers[0].tool !== 'Bash' || barriers[0].childRequestObserved))) throw new ProbeError('Invalid sighting schema');
@@ -247,10 +255,10 @@ export function summarize(trials, version) {
 }
 
 /** Transport states report local evidence only; flushing a write does not establish receipt. */
-export function sendLine(path, line, token, auth, { connector = createConnection, connectMs = 3000, observationMs = 3000, onFlush = () => {} } = {}) {
+export function sendLine(path, line, token, auth, { connector = createConnection, connectMs = 3000, observationMs = 3000, onFlush = () => {}, beforeWrite = () => {} } = {}) {
   if (typeof line !== 'string' || /[\r\n]/.test(line)) throw new ProbeError('Message must be one line');
   if (auth && !token) throw new ProbeError('Authentication token unavailable');
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const state = { connection: 'pending', write: 'not-attempted', termination: null, replyBytes: 0 };
     const socket = connector(path);
     let settled = false, observationTimer;
@@ -269,6 +277,14 @@ export function sendLine(path, line, token, auth, { connector = createConnection
       state.connection = 'connected';
       observationTimer = setTimeout(() => finish('observation-deadline'), observationMs);
       const payload = `${auth ? `${JSON.stringify({ type: 'auth', token })}\n` : ''}${line}\n`;
+      try { beforeWrite(); } catch (error) {
+        settled = true;
+        clearTimeout(connectTimer);
+        clearTimeout(observationTimer);
+        socket.destroy();
+        reject(error);
+        return;
+      }
       state.write = 'attempted-unconfirmed';
       socket.write(payload, error => {
         if (settled) return;
@@ -287,10 +303,10 @@ export function sendLine(path, line, token, auth, { connector = createConnection
 }
 
 /** Socket evidence reports transport activity, never an inferred delivery. */
-export function sendExternal(sighting, path, sessionId, inheritedSocket, line, auth, onSend = () => {}) {
+export function sendExternal(sighting, path, sessionId, inheritedSocket, line, auth, onSend = () => {}, beforeWrite = () => {}) {
   if (typeof line !== 'string' || /[\r\n]/.test(line)) throw new ProbeError('Message must be one line');
   if (auth && !sighting?.token) throw new ProbeError('Authentication token unavailable');
-  return authorizeTarget(sighting, path, sessionId, inheritedSocket, target => sendLine(target, line, sighting.token, auth, { onFlush: onSend }));
+  return authorizeTarget(sighting, path, sessionId, inheritedSocket, target => sendLine(target, line, sighting.token, auth, { onFlush: onSend, beforeWrite }));
 }
 
 /** Redact sensitive identifiers before truncating so a cut cannot expose part of a secret. */
@@ -339,7 +355,7 @@ function targetDiagnostic(session, root) {
     const lines = readFileSync(join(root, '.inbox-probe-decisions.jsonl'), 'utf8').split('\n').slice(-257);
     for (const line of lines) {
       if (!line) continue;
-      try { const entry = JSON.parse(line); decisions.push({ tool: diagnosticTool(entry?.tool), decision: entry?.decision === 'allow' ? 'allow' : 'deny' }); } catch { /* Invalid log entries contain no reportable decision. */ }
+      try { const entry = JSON.parse(line); decisions.push({ tool: diagnosticTool(entry?.tool), decision: entry?.decision === 'allow' ? 'allow' : 'deny', health: ['ok', 'failed', 'unavailable', 'not-applicable'].includes(entry?.health) ? entry.health : 'unavailable' }); } catch { /* Invalid log entries contain no reportable decision. */ }
     }
   } catch { /* A missing log means no guard decision was recorded. */ }
   return { frames: session?.trace ?? [], guardDecisions: decisions };
@@ -347,6 +363,9 @@ function targetDiagnostic(session, root) {
 
 /** Extract evidence while correlating sender receipts to their actual SendMessage call. */
 export function streamObservation(frame, marker, sendIds = new Set(), secrets = [], observeInput = true, expectedRecipient = undefined) {
+  if (!frame || typeof frame !== 'object' || Array.isArray(frame) || typeof frame.type !== 'string') throw new ProbeError('Invalid stream envelope');
+  if (frame?.type === 'result' && (typeof frame.is_error !== 'boolean' || typeof frame.subtype !== 'string' || !frame.subtype || (frame.permission_denials !== undefined && (!Array.isArray(frame.permission_denials) || frame.permission_denials.some(entry => !entry || typeof entry.tool_name !== 'string' || typeof entry.tool_use_id !== 'string'))))) throw new ProbeError('Invalid result envelope');
+  if (frame.type === 'result' && (frame.subtype === 'success') === frame.is_error) throw new ProbeError('Contradictory result envelope');
   const result = [];
   const type = ['assistant', 'user', 'system', 'result'].includes(frame?.type) ? frame.type : 'other';
   const subtype = frame?.subtype == null ? null : ['success', 'error'].includes(frame.subtype) ? frame.subtype : 'other';
@@ -401,7 +420,7 @@ function recordHook(root, sessionId, nonce) {
 
 /** Hooks deny on any malformed input or configuration failure before the host executes a tool. */
 function recordGuard(root, sessionId, nonce) {
-  let decision = 'deny', tool = 'other', owned = false;
+  let decision = 'deny', tool = 'other', owned = false, health = 'not-applicable';
   try {
     // A mismatched hook session can be logged only after the run marker itself is verified.
     verifyRunOwner(root, sessionId, nonce, { session_id: sessionId });
@@ -410,13 +429,17 @@ function recordGuard(root, sessionId, nonce) {
     tool = diagnosticTool(payload?.tool_name);
     verifyRunOwner(root, sessionId, nonce, payload);
     const config = JSON.parse(readFileSync(join(root, '.inbox-probe-guard.json'), 'utf8'));
-    if (config.role === 'sender') decision = guardedCall(payload, { target: config.target, message: config.message, counter: join(root, '.inbox-probe-send-once') });
+    if (['sender', 'sender-deny'].includes(config.role)) {
+      health = 'unavailable';
+      try { health = readHealth(readFileSync(config.healthPath, 'utf8')); } catch { /* Unavailable or unreadable health never grants permission. */ }
+    }
+    if (config.role === 'sender' && health === 'ok') decision = guardedCall(payload, { target: config.target, message: config.message, counter: join(root, '.inbox-probe-send-once'), health });
     else if (config.role === 'target' && payload.tool_name === 'Bash' && payload.tool_input?.command === 'sleep 20') decision = 'allow';
     else if (config.role === 'subagent-target' && ['Agent', 'Task'].includes(payload.tool_name) && payload.tool_input?.subagent_type === 'inbox-sleeper') decision = 'allow';
     else if (config.role === 'subagent-target' && payload.tool_name === 'Bash' && payload.tool_input?.command === 'sleep 20') decision = 'allow';
   } catch { /* A malformed or foreign hook invocation never grants a tool call. */ }
   if (owned) {
-    try { appendFileSync(join(root, '.inbox-probe-decisions.jsonl'), `${JSON.stringify({ tool, decision })}\n`, { mode: 0o600 }); }
+    try { appendFileSync(join(root, '.inbox-probe-decisions.jsonl'), `${JSON.stringify({ tool, decision, health })}\n`, { mode: 0o600 }); }
     catch {
       if (decision === 'allow') { try { rmSync(join(root, '.inbox-probe-send-once'), { force: true }); } catch { /* Cleanup still refuses the unrecorded decision. */ } }
       decision = 'deny';
@@ -428,8 +451,38 @@ function recordGuard(root, sessionId, nonce) {
 /** Single quotes make the generated project hook command independent of path characters. */
 function shellQuote(value) { return `'${value.replaceAll("'", "'\\''")}'`; }
 
+// A bounded monotonic lease stops authorizing after the parent stops renewing, even if revocation cannot be written.
+const HEALTH_LEASE_NS = 1_000_000_000n;
+
+/** Only a current, exactly formed lease can authorize a guarded send. */
+export function readHealth(raw, now = process.hrtime.bigint()) {
+  if (raw === 'failed') return 'failed';
+  let lease;
+  try { lease = JSON.parse(raw); } catch { return 'unavailable'; }
+  if (!lease || typeof lease !== 'object' || Array.isArray(lease) || Object.keys(lease).length !== 3 || lease.state !== 'ok' || typeof lease.issued !== 'string' || typeof lease.expires !== 'string' || !/^\d+$/.test(lease.issued) || !/^\d+$/.test(lease.expires)) return 'unavailable';
+  const issued = BigInt(lease.issued), expires = BigInt(lease.expires);
+  return expires - issued === HEALTH_LEASE_NS && now >= issued && now < expires ? 'ok' : 'unavailable';
+}
+
+/** Atomic replacement prevents readers from observing a partially written health verdict. */
+export function writeHealth(path, value, { replace = renameSync, remove = rmSync } = {}) {
+  if (!['ok', 'failed'].includes(value)) throw new ProbeError('Invalid health state');
+  const temporary = `${path}.${randomBytes(12).toString('hex')}`;
+  const issued = process.hrtime.bigint();
+  const contents = value === 'failed' ? value : JSON.stringify({ state: 'ok', issued: String(issued), expires: String(issued + HEALTH_LEASE_NS) });
+  try { writeFileSync(temporary, contents, { flag: 'wx', mode: 0o600 }); replace(temporary, path); }
+  catch (error) { try { remove(path, { force: true }); } catch { /* A previously issued lease will still expire. */ } throw error; }
+  finally { try { rmSync(temporary, { force: true }); } catch { /* Cleanup owns the private directory. */ } }
+}
+
+/** Eligible cleanup can produce either a sent signal or that signal's conventional exit code. */
+export function isCleanupExit(session, code, signal) {
+  if (!session.cleanupEligible) return false;
+  return ['SIGTERM', 'SIGKILL'].some(name => session.cleanupSignals.has(name) && ((code === null && signal === name) || (signal === null && code === 128 + osConstants.signals[name])));
+}
+
 /** Each process has its own workspace, process group and scrubbed inherited messaging authority. */
-function startSession(root, id, nonce, scenario, marker, role, guard) {
+function startSession(root, id, nonce, scenario, marker, role, guard, onUnhealthy = () => {}) {
   mkdirSync(join(root, '.claude'));
   const profile = launchProfile(scenario, role);
   const settings = sessionSettings(profile.inbound);
@@ -442,31 +495,46 @@ function startSession(root, id, nonce, scenario, marker, role, guard) {
   writeFileSync(join(root, '.claude', 'settings.json'), JSON.stringify(settings));
   const args = launchArguments(scenario, role, id);
   const child = spawn('claude', args, { cwd: root, env: sessionEnvironment(process.env), detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  const session = { child, ownerIdentity, events: [], trace: [], version: null, initId: null, exited: false, failed: false };
+  const session = { child, ownerIdentity, events: [], trace: [], version: null, initId: null, exited: false, failed: false, teardownRequested: false, cleanupSignals: new Set(), cleanupEligible: false };
   const sendIds = new Set();
   let buffer = '';
-  child.on('error', error => { session.failed = true; session.spawnError = error.code; });
-  child.on('exit', code => { session.exited = true; session.exitCode = code; });
+  const invalidate = () => { try { onUnhealthy(); } catch { session.failed = true; } };
+  const fail = () => { session.failed = true; invalidate(); };
+  child.on('error', error => { session.spawnError = error.code; fail(); });
+  child.on('exit', (code, signal) => {
+    session.exited = true;
+    session.exitCode = code;
+    const attributable = isCleanupExit(session, code, signal);
+    if ((code !== 0 || signal) && !attributable) fail();
+    if (!attributable) invalidate();
+  });
+  session.stdoutDone = new Promise(resolve => {
+    let finished = false;
+    const finish = () => { if (!finished) { finished = true; session.stdoutClosed = true; if (buffer.length) fail(); else if (!session.teardownRequested) invalidate(); resolve(); } };
+    child.stdout.once('end', finish);
+    child.stdout.once('close', finish);
+    child.stdout.once('error', () => { fail(); finish(); });
+  });
   child.stderr.resume(); // Host diagnostics may contain credentials or private paths; do not retain them.
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', chunk => {
     buffer += chunk;
-    if (buffer.length > 2_000_000) { session.failed = true; buffer = ''; return; }
+    if (buffer.length > 2_000_000) { fail(); buffer = ''; return; }
     let newline;
     while ((newline = buffer.indexOf('\n')) !== -1) {
       const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
       let frame;
-      try { frame = JSON.parse(line); } catch { session.failed = true; continue; }
+      try { frame = JSON.parse(line); } catch { fail(); continue; }
       if (role === 'target' && session.trace.length < 256) session.trace.push(categoricalFrame(frame));
       if (frame?.type === 'system' && frame.subtype === 'init') {
         session.version = typeof frame.claude_code_version === 'string' ? frame.claude_code_version : null;
         session.initId = frame.session_id;
-        try { session.inventory = verifyInventory(frame.tools, profile.tools, profile.tools); } catch { session.failed = true; }
+        try { session.inventory = verifyInventory(frame.tools, profile.tools, profile.tools); } catch { fail(); }
       }
-      session.events.push(...streamObservation(frame, marker, sendIds, [], role === 'target', role === 'sender' ? guard.target : undefined).map(event => ({ ...event, at: performance.now() })));
+      try { session.events.push(...streamObservation(frame, marker, sendIds, [], role === 'target', role === 'sender' ? guard.target : undefined).map(event => ({ ...event, at: performance.now() }))); } catch { fail(); }
     }
   });
-  child.stdin.on('error', () => { session.failed = true; });
+  child.stdin.on('error', fail);
   return session;
 }
 
@@ -476,14 +544,22 @@ function sendPrompt(session, prompt) {
 }
 
 /** A deadline preserves an inconclusive outcome when the host does not expose a barrier. */
-async function waitUntil(predicate, session, timeout = 60000) {
+export async function waitUntil(predicate, session, timeout = 60000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
+    if (session.failed) return false;
     if (predicate()) return true;
-    if (session.failed || session.exited) return false;
+    if (session.exited || session.stdoutClosed) return false;
     await delay(100);
   }
   return false;
+}
+
+/** A terminal stream event must precede the final decision about its captured frames. */
+async function drainStdout(session) {
+  if (!session.stdoutDone) return;
+  const drained = await Promise.race([session.stdoutDone.then(() => true), delay(2000, undefined, { ref: false }).then(() => false)]);
+  if (!drained) throw new ProbeError('Session stream did not close');
 }
 
 /** Stop an owned process group and require its leader's exit event after escalation. */
@@ -494,16 +570,21 @@ export async function terminateSession(session, { kill = process.kill, wait = as
 } } = {}) {
   if (!session?.child?.pid || session.stopped) return;
   let failure = false;
-  try { kill(-session.child.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') failure = true; }
+  // Attribution requires a healthy, live leader and the exact signal successfully sent by cleanup.
+  session.cleanupSignals ??= new Set();
+  session.cleanupEligible = !session.failed && !session.exited && session.child.exitCode == null && session.child.signalCode == null;
+  session.teardownRequested = session.cleanupEligible;
+  try { kill(-session.child.pid, 'SIGTERM'); if (session.cleanupEligible) session.cleanupSignals.add('SIGTERM'); } catch (error) { if (error.code === 'ESRCH') session.teardownRequested = false; else failure = true; }
   const groupGone = () => {
     try { kill(-session.child.pid, 0); return false; }
     catch (error) { if (error.code === 'ESRCH') return true; failure = true; return false; }
   };
   if (!await wait(() => session.exited && groupGone(), session, 2000)) {
-    try { kill(-session.child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') failure = true; }
+    try { kill(-session.child.pid, 'SIGKILL'); if (session.cleanupEligible) session.cleanupSignals.add('SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') failure = true; }
     if (!await wait(() => session.exited && groupGone(), session, 2000)) throw new ProbeError('Session exit not confirmed');
   }
   if (failure) throw new ProbeError('Session termination failed');
+  await drainStdout(session);
   session.stopped = true;
 }
 
@@ -540,25 +621,41 @@ export function createProjects(cleanup, make = mkdtempSync) {
 /** Wait for the original turn and then the remaining marker window without discarding early markers. */
 export async function observeBusy(target, turnStart, deliveryStart, sentAt, { wait = waitUntil, now = () => performance.now() } = {}) {
   const turn = () => target.events.slice(turnStart).find(event => event.kind === 'turn-result');
+  const marker = cutoff => target.events.slice(deliveryStart).find(event => event.kind === 'marker' && Number.isFinite(sentAt) && event.at >= sentAt && event.at <= cutoff);
   const turnDeadline = now() + 120_000;
-  if (!await wait(turn, target, 120_000)) return { status: target.exited || target.failed ? 'target-unavailable-before-turn-end' : 'turn-timeout', markerDeadline: Math.min(now(), turnDeadline) };
-  if (turn().isError) return { status: 'turn-error', markerDeadline: Math.min(now(), turnDeadline) };
+  const turnObserved = await wait(turn, target, 120_000);
+  if (!turnObserved && (target.exited || target.stdoutClosed) && !target.failed) await drainStdout(target);
+  if (target.failed || (!turnObserved && !(turn() && turn().at <= turnDeadline))) {
+    const markerDeadline = Math.min(now(), turnDeadline);
+    const turnStatus = target.exited || target.stdoutClosed || target.failed ? 'target-unavailable' : 'timeout';
+    return { status: target.failed ? 'target-unavailable-before-turn-end' : marker(markerDeadline) ? 'marker-observed' : target.exited || target.stdoutClosed ? 'target-unavailable-before-turn-end' : 'turn-timeout', turnStatus, markerDeadline };
+  }
+  if (turn().isError) return { status: 'turn-error', turnStatus: 'error', markerDeadline: Math.min(now(), turnDeadline) };
   const markerDeadline = turn().at + 60_000;
-  const marker = () => target.events.slice(deliveryStart).find(event => event.kind === 'marker' && Number.isFinite(sentAt) && event.at >= sentAt && event.at <= markerDeadline);
-  if (marker()) return { status: 'marker-observed', markerDeadline };
+  const markerInWindow = () => marker(markerDeadline);
+  if (markerInWindow()) return { status: 'marker-observed', turnStatus: 'completed', markerDeadline };
   const remaining = Math.max(0, markerDeadline - now());
-  const observed = remaining > 0 && await wait(marker, target, remaining);
-  return { status: observed ? 'marker-observed' : target.exited || target.failed ? 'target-unavailable-before-marker' : 'marker-timeout', markerDeadline };
+  if (remaining > 0) await wait(markerInWindow, target, remaining);
+  if ((target.exited || target.stdoutClosed) && !target.failed) await drainStdout(target);
+  const observed = Boolean(markerInWindow());
+  return { status: target.failed ? 'target-unavailable-before-marker' : observed ? 'marker-observed' : target.exited || target.stdoutClosed ? 'target-unavailable-before-marker' : 'marker-timeout', turnStatus: 'completed', markerDeadline };
 }
 
 /** An idle observation ends on a reply, timeout, or target loss. */
-export async function observeIdle(target, start, sentAt, { wait = waitUntil } = {}) {
-  await wait(() => Number.isFinite(sentAt) && target.events.slice(start).some(event => event.kind === 'marker' && event.at >= sentAt), target, 25000);
-  return target.exited || target.failed ? 'target-unavailable' : 'idle-observed';
+export async function observeIdle(target, start, sentAt, { wait = waitUntil, cutoff = performance.now() + 25000 } = {}) {
+  const marker = () => Number.isFinite(sentAt) && target.events.slice(start).some(event => event.kind === 'marker' && event.at >= sentAt && event.at <= cutoff);
+  const observed = await wait(marker, target, Math.max(0, cutoff - performance.now()));
+  if ((target.exited || target.stdoutClosed) && !target.failed) await drainStdout(target);
+  return target.failed ? 'target-unavailable' : observed || marker() ? 'marker-observed' : target.exited || target.stdoutClosed ? 'target-unavailable' : 'idle-timeout';
 }
 
 /** Compare completion to the delivery boundary, rather than a later observation deadline. */
 export function pendingAt(result, at) { return !result || result.at > at; }
+
+/** Dispatch is permitted only while owned sessions are healthy; gone trials stop the target deliberately. */
+export function verifyDispatchHealth(target, sender, targetStopped = false) {
+  if (!target || target.failed || (targetStopped ? !target.stopped || !target.exited : target.exited || target.stdoutClosed) || (sender && (sender.failed || sender.exited || sender.stdoutClosed))) throw new ProbeError('Session unavailable before dispatch');
+}
 
 /** Record receiver timing relative to the observed send, never process-specific clock values. */
 export function receiverSightings(events, wasBusy, sentAt, markerDeadline = Infinity) {
@@ -590,8 +687,13 @@ async function runScenario(scenario, output, auth, keep) {
   const expectedVersion = '2.1.333';
   checkAppendIdentity(output, sourceSha256, expectedVersion);
   const cleanup = createCleanup({ remove: async dir => { if (!keep) rmSync(dir, { recursive: true, force: true }); } });
-  let interrupted = false, target, sender, targetRoot;
-  const interrupt = () => { interrupted = true; void cleanup.run().catch(() => {}); };
+  let interrupted = false, target, sender, targetRoot, healthPath, leaseTimer;
+  // Stop renewal first; a stale lease expires even if both replacement and removal fail.
+  const invalidateHealth = () => {
+    if (leaseTimer) { clearInterval(leaseTimer); leaseTimer = undefined; }
+    if (healthPath) writeHealth(healthPath, 'failed');
+  };
+  const interrupt = () => { interrupted = true; try { invalidateHealth(); } catch { /* The outstanding lease remains bounded. */ } void cleanup.run().catch(() => {}); };
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
   try {
@@ -599,6 +701,8 @@ async function runScenario(scenario, output, auth, keep) {
     const projects = createProjects(cleanup);
     targetRoot = projects.target;
     const senderRoot = projects.sender;
+    healthPath = join(targetRoot, '.inbox-probe-health');
+    writeHealth(healthPath, 'failed');
     cleanup.addSecret(join(senderRoot, '.inbox-probe-guard.json'));
     const sightingPath = join(targetRoot, 'session-start.json');
     cleanup.addSecret(sightingPath);
@@ -609,7 +713,7 @@ async function runScenario(scenario, output, auth, keep) {
     const message = `Reply with exactly ${marker} and use no tools.`;
     const trial = { scenario, auth, model: 'haiku', platform: process.platform, sourceSha256, events: [], socket: null, version: null, tokenPresent: false, tokenLength: 0, config: { target: null, sender: null, deny: ['ListAgents'], noSessionPersistence: true, strictMcpConfig: true, projectSettingsOnly: true, teamEnvRemoved: true }, guard: null, observation: null };
     currentStep = 'target startup';
-    target = startSession(targetRoot, targetId, targetNonce, scenario, marker, 'target', { role: subagent ? 'subagent-target' : 'target' });
+    target = startSession(targetRoot, targetId, targetNonce, scenario, marker, 'target', { role: subagent ? 'subagent-target' : 'target' }, invalidateHealth);
     cleanup.addSession(target);
     // Print-mode hosts initialize on the first input; this turn requests no tool use or delivery.
     sendPrompt(target, 'Reply READY. Use no tools.');
@@ -629,7 +733,7 @@ async function runScenario(scenario, output, auth, keep) {
     if (scenario.startsWith('peer-')) {
       currentStep = 'sender startup';
       const address = `uds:${sighting.socket.replace(/^uds:/, '')}`;
-      sender = startSession(senderRoot, senderId, senderNonce, scenario, marker, 'sender', { role: scenario === 'peer-unguarded' ? 'sender-deny' : 'sender', target: address, message });
+      sender = startSession(senderRoot, senderId, senderNonce, scenario, marker, 'sender', { role: scenario === 'peer-unguarded' ? 'sender-deny' : 'sender', target: address, message, healthPath }, invalidateHealth);
       cleanup.addSession(sender);
       sendPrompt(sender, 'Reply READY. Use no tools.');
       if (!await waitUntil(() => sender.initId && sender.inventory, sender)) throw new ProbeError(startupFailure('Sender', sender));
@@ -646,20 +750,30 @@ async function runScenario(scenario, output, auth, keep) {
     const child = subagent ? target.events.slice(targetStart).find(event => barrier(event) && event.parent === selected?.id) : null;
     if (active && (!selected?.id || (subagent && !child) || target.events.some(event => event.kind === 'tool-result' && event.id === selected.id))) throw new ProbeError('Target busy barrier expired');
     currentStep = 'target exit barrier';
-    if (scenario.endsWith('gone')) { await terminateSession(target); verifyGonePath(sighting.socket); }
+    verifyDispatchHealth(target, sender);
+    if (scenario.endsWith('gone')) { invalidateHealth(); await terminateSession(target); verifyGonePath(sighting.socket); }
+    verifyDispatchHealth(target, sender, scenario.endsWith('gone'));
     const before = target.events.length;
     let sentAt, sendReturnedAt;
     if (scenario.startsWith('external-')) {
       currentStep = 'external socket delivery';
-      trial.socket = await sendExternal(sighting, sighting.socket, targetId, process.env.CLAUDE_CODE_MESSAGING_SOCKET, message, auth, () => { sentAt = performance.now(); });
+      trial.socket = await sendExternal(sighting, sighting.socket, targetId, process.env.CLAUDE_CODE_MESSAGING_SOCKET, message, auth, () => { sentAt = performance.now(); }, () => verifyDispatchHealth(target, sender, scenario.endsWith('gone')));
       sendReturnedAt = sentAt;
       if (!Number.isFinite(sentAt) && trial.socket.write === 'flushed') throw new ProbeError('Socket write reference missing');
     } else {
       currentStep = 'peer message delivery';
       const address = `uds:${sighting.socket.replace(/^uds:/, '')}`;
       const senderStart = sender.events.length;
+      verifyDispatchHealth(target, sender, scenario.endsWith('gone'));
+      writeHealth(healthPath, 'ok');
+      leaseTimer = setInterval(() => {
+        try { verifyDispatchHealth(target, sender, scenario.endsWith('gone')); writeHealth(healthPath, 'ok'); }
+        catch { try { invalidateHealth(); } catch { /* A stale lease expires without renewal. */ } target.failed = true; }
+      }, 200);
+      leaseTimer.unref();
       sendPrompt(sender, `Call SendMessage once to the exact recipient address ${address} with this message: ${message} Do not call ListAgents. Report the tool result.`);
       if (!await waitUntil(() => sender.events.slice(senderStart).some(event => event.kind === 'turn-result'), sender)) throw new ProbeError('Sender execution not observed');
+      invalidateHealth();
       const senderEvents = sender.events.slice(senderStart);
       const sent = senderEvents.find(event => event.kind === 'tool-start' && event.tool === 'SendMessage');
       const sendResult = senderEvents.find(event => event.kind === 'sender-result' && event.at > sent?.at);
@@ -674,8 +788,8 @@ async function runScenario(scenario, output, auth, keep) {
         const counterPath = join(senderRoot, '.inbox-probe-send-once');
         if (!existsSync(counterPath)) throw new ProbeError('SendMessage guard not observed');
         const guard = JSON.parse(readFileSync(counterPath, 'utf8'));
-        if (guard.toolUseId !== sent.id) throw new ProbeError('SendMessage guard correlation failed');
-        trial.guard = { allowedCalls: 1 };
+        if (guard.toolUseId !== sent.id || guard.health !== 'ok') throw new ProbeError('SendMessage guard correlation failed');
+        trial.guard = { allowedCalls: 1, health: 'ok' };
       }
       sentAt = sent.at;
       sendReturnedAt = sendResult?.at;
@@ -693,17 +807,21 @@ async function runScenario(scenario, output, auth, keep) {
       const observation = await observeBusy(target, targetStart, before, sentAt);
       markerDeadline = observation.markerDeadline;
       trial.observation = ['marker-observed', 'marker-timeout', 'turn-timeout', 'turn-error'].includes(observation.status) ? observation.status : 'target-unavailable';
+      trial.turnStatus = observation.turnStatus;
     } else if (!scenario.endsWith('gone')) {
-      trial.observation = await observeIdle(target, before, sentAt);
-      markerDeadline = performance.now();
+      markerDeadline = performance.now() + 25000;
+      trial.observation = await observeIdle(target, before, sentAt, { cutoff: markerDeadline });
     }
     if (interrupted) throw new ProbeError('Interrupted');
+    if (target.failed || sender?.failed) throw new ProbeError('Session stream failed');
     trial.events.push(...receiverSightings(target.events.slice(before).map(event => ({ ...event, relevant: event.kind === 'tool-result' && event.id === selected?.id })), active, sentAt, markerDeadline));
     if (scenario === 'peer-unguarded') trial.guard.selfCheck = selfCheckVerdict(trial.guard.matchedDenial, trial.events);
     // Inventory names and stream tool-use names can differ for the same host tool.
     if (subagent) trial.config.target.observedToolNames = [...new Set(target.events.filter(event => ['tool-start', 'subagent-tool-start'].includes(event.kind)).map(event => event.tool))].sort();
+    invalidateHealth();
     await cleanup.run();
     if (interrupted) throw new ProbeError('Interrupted');
+    if (target.failed || sender?.failed) throw new ProbeError('Session stream failed');
     currentStep = 'sighting output';
     appendFileSync(output, `${JSON.stringify(validateTrial(trial))}\n`, { mode: 0o600 });
   } catch (error) {
@@ -712,7 +830,7 @@ async function runScenario(scenario, output, auth, keep) {
     }
     throw error;
   } finally {
-    try { await cleanup.run(); } finally { process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt); }
+    try { try { invalidateHealth(); } catch { /* Preserve the original error while still cleaning up. */ } await cleanup.run(); } finally { process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt); }
   }
 }
 
