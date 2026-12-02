@@ -1,5 +1,138 @@
 # Host probe (generalized binding-probe harness)
 
+## Claude Code inbox socket diagnostic
+
+`claude-inbox.mjs` starts isolated Claude Code sessions and uses their own SessionStart hook to
+identify the target socket. It does not accept a socket address from the command line. The peer
+cases ask a second session to use `SendMessage`; the external cases send a single plain-text line,
+optionally preceded by the documented auth line. A successful connection is not proof of delivery.
+The authenticated case is separate because Claude Code may use the token for own-child verification.
+
+Run from this directory on macOS or Linux with a working Claude login and network access. Each
+scenario appends a redacted JSON line to the named file; choose a **new, nonexistent** sightings
+filename for each complete run. The examples below use `../../scratch/claude-inbox-538.jsonl`.
+Do not copy a token-bearing temporary SessionStart file into the results. The tool removes that
+file even with `--keep`; without `--keep` it removes both temporary project directories as well.
+
+```sh
+npx vitest run --config vitest.config.ts
+INBOX_SOCKET_TESTS=1 npx vitest run --config vitest.config.ts
+node claude-inbox.mjs peer-idle ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-idle ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-busy ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-busy ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-busy ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-subagent ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-subagent ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-subagent ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-gone ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs peer-unguarded ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs external-idle ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs external-idle ../../scratch/claude-inbox-538.jsonl --auth
+node claude-inbox.mjs external-busy ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs external-held ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs external-gone ../../scratch/claude-inbox-538.jsonl
+node claude-inbox.mjs summarize ../../scratch/claude-inbox-538.jsonl ../../scratch/claude-inbox-538.json
+```
+
+Each successful scenario appends exactly one record with the source SHA-256, platform, validated
+host version, model, launch configuration, token presence and length, transport and observed
+marker/tool outcomes. A nonzero exit may indicate a startup, ownership, timing or sender barrier,
+cleanup failure, interruption, or output filesystem error: do not
+interpret missing evidence as rejection or a held message. The summary rejects mixed or missing
+versions. Inspect the JSONL for private data before sharing it. These are experiments, not a
+supported delivery implementation. The subagent case requires a visible child Bash tool event;
+if the host does not expose that event, the scenario stops without claiming a subagent was running.
+Peer records include structured facts from the correlated `SendMessage` result; they contain no
+receipt text. A sender result is not independent proof of receiver delivery.
+Busy and subagent cases wait up to 120 seconds for the in-flight turn to end, then observe for a
+marker for up to 60 seconds after that end. Observation ends on a marker, deadline, or target loss.
+The observation status distinguishes a marker, timeout,
+and an unavailable target. Marker events include elapsed milliseconds from the observed peer
+`SendMessage` tool call or flushed external socket write; the tool-call
+timestamp is not a socket-level delivery timestamp. Idle observation lasts at most 25 seconds and
+ends on a marker, deadline, or target loss.
+The probe records genuine inbound user frames separately from other marker-bearing frames.
+`input-seen-no-reply` means an inbound user frame was observed without an
+assistant marker reply; `no-receiver-evidence` means neither was observed. A frame sighting alone
+does not establish that the model read it, and missing stream evidence does not prove non-delivery.
+Unrecognized frame labels are recorded as `other`. Managed settings may still apply and are not
+detected by this probe. The independent process tries only a plain text message line; its framing
+is not documented. An absent inbound frame does not prove non-delivery. A gone path is checked
+for absence before use, but a later rebinding race remains possible. The flags `--tools` and
+`--no-session-persistence` follow the installed Claude Code 2.1.333 `claude --help` description.
+The sender launch grants no independent preapproval for SendMessage; managed settings may still
+apply. The `peer-unguarded` control configures the hook to deny and records `denied`, `executed`,
+`conflict`, or `inconclusive`; an `executed` result means the peer route is not confined on that
+host version. On Claude Code 2.1.333, the sender call was denied with no receiver marker in 1/1
+trial configured with a denying hook. The record does not establish that the hook ran, or what
+happens if the host skips it.
+Handoff protection assumes the private 0700 directory cannot be modified by other OS users and
+detects accidental marker replacement during a live run. It does not authenticate against
+untrusted code running as the same user.
+
+### Claude Code 2.1.333 findings
+
+The [summary](results/claude-code-2.1.333-inbox-socket.json) and its
+[15 sightings](results/claude-code-2.1.333-inbox-socket-sightings.jsonl) record a manually run
+macOS experiment using Claude Code 2.1.333 and Haiku. All records identify harness SHA-256
+`f70802b828a44a07caf5f9d50110406bce6b9612faa569ab17cb90f73de3255f`, matching the harness
+that produced these records. They record the configured and observed tool inventories, permission mode,
+and inbound value; managed settings could still apply and are not detected.
+
+1. **Interface — documented:** [Message another session](https://code.claude.com/docs/en/cross-session-messaging#message-another-session)
+   describes `SendMessage` for peer messaging. [The session's inbox socket](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket)
+   documents the socket and optional macOS/Linux auth line, including a script posting to its
+   own session. It does not specify the external message-line wire format. **Observed:** four
+   independent-process plain-line connections produced no receiver marker or reply bytes
+   (`external-idle` 2/2, `external-busy` 1/1, `external-held` 1/1). These outcomes do not
+   establish which other formats the host accepts.
+2. **Destination — observed:** `peer-idle` produced a lead marker reply in 2/2 trials. In
+   `peer-subagent`, all 3/3 trials recorded a lead Agent request, a child Bash request, and the
+   lead request still pending when the sender result arrived; the lead replied after that tool
+   result in 1/3 and the other 2/3 reached the marker deadline. Tool requests do not independently
+   prove that the child process was executing at the send instant. These trials do not demonstrate
+   direct delivery to a subagent. The init inventory named the tool `Task`, while its observed
+   tool-use name was `Agent` (3/3).
+3. **Timing — documented:** [Message delivery](https://code.claude.com/docs/en/cross-session-messaging#message-delivery)
+   describes delivery between tool calls during an active turn and a new turn when idle.
+   **Observed:** `peer-idle` produced replies in 2/2 trials. In `peer-busy`, the Bash request was
+   pending when the sender result arrived in 3/3; all 3/3 produced a lead reply after its tool
+   result. The trials do not demonstrate interruption of a running tool.
+4. **Receipts — observed:** successful peer sends reported a queued, unread message in 8/8
+   trials (`peer-idle` 2/2, `peer-busy` 3/3, `peer-subagent` 3/3); this sender result is not a
+   read acknowledgement. Receiver replies are separate observations. No peer trial recorded a
+   `receiver-input` event; six marker-bearing result frames and one marker-bearing system frame
+   followed replies and are recorded separately. All four connected external trials returned zero reply bytes. An absent receiver
+   marker does not distinguish non-delivery from a message that was not echoed.
+5. **Exit and version — observed:** `peer-gone` reported sender failure with `ENOENT` in 1/1
+   trial; `external-gone` failed to connect with `ENOENT` and made no write in 1/1. No trial
+   observed `ECONNREFUSED`. Each record pins the host version and harness source hash; repeat runs
+   can reveal version-dependent behavior without making an undocumented format stable.
+
+**Independent process — observed:** in `external-idle` without auth (1/1), `external-idle`
+with auth (1/1), `external-busy` (1/1), and `external-held` (1/1), the local write flushed,
+the observation deadline expired without reply bytes, and no receiver marker was observed. A
+flushed write is local transport evidence, not proof of delivery. The `external-held` target used
+`bypassPermissions` with no explicit inbound value; this trial cannot distinguish holding from
+an unrecognized or dropped line, and does not establish which inbound setting actually applied.
+**Documented:** [Control inbound messages](https://code.claude.com/docs/en/cross-session-messaging#control-inbound-messages)
+describes hold, accept, refuse, and permission-mode defaults when no explicit value applies;
+[The session's inbox socket](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket)
+describes own-child verification and the token's platform-dependent role. The authenticated case
+therefore cannot be assumed equivalent to an unverified sender.
+
+**Recommendation:** the tested independent-process plain-line route has not established delivery,
+so these observations do not support adopting it for AgentMon delivery. Further evaluation would
+need a documented external message format and evidence of receipt; the peer observations do not
+establish an independent-process route.
+
+Idle trials had a 25-second observation window. Busy and subagent trials waited for the original
+turn, then observed until a marker, target loss, or the deadline 60 seconds after the turn ended.
+Managed settings remain undetected; the probe
+tries only a plain message line; and an absent gone socket can be rebound after the check. These
+observations apply to the tested host, configuration, and windows.
+
 Generalizes [`experiments/channel-probe`](../channel-probe/README.md) into a reusable, per-host
 diagnostic required by [`docs/specs/006-agent-integration.md`](../../docs/specs/006-agent-integration.md)
 §11.6: before a host's cells in the §11.3 adapter matrix move from _(probe)_ to _current_, a probe run
