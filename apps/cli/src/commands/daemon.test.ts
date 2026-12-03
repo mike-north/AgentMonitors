@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentMonitorRuntime } from '@agentmonitors/core';
@@ -16,16 +17,20 @@ import {
 import { callDaemon, daemonAvailable } from '../daemon-ipc.js';
 import * as daemonIpc from '../daemon-ipc.js';
 import { daemonCommand } from './daemon.js';
-import { transportRegistryDir } from '../transport-heartbeat.js';
+import {
+  readTransportHeartbeatsResult,
+  transportRegistryDir,
+} from '../transport-heartbeat.js';
 import type { SpawnedDaemon } from '../detached-spawn.js';
 
-// Spies (not fully mocks — real fs behavior passes through) on `node:fs` so a
-// single test below can assert `readdirSync` is never called with the
-// transport registry path. Declared with `vi.mock(..., { spy: true })` (hoisted
-// by vitest to the top of the module) since ESM module namespaces are otherwise
-// non-configurable and cannot be `vi.spyOn`'d directly per-test.
-vi.mock('node:fs', { spy: true });
-vi.mock('../daemon-ipc.js', { spy: true });
+// Configurable exports let each case instrument real calls or replace IPC at
+// the daemon boundary, with teardown restoring the shared implementations.
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof fs>()),
+}));
+vi.mock('../daemon-ipc.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof daemonIpc>()),
+}));
 
 const tempRoots: string[] = [];
 
@@ -37,6 +42,7 @@ function tempDir(): string {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -191,109 +197,65 @@ describe('runLoop — idle-reaping errors do not crash the daemon (issue #398)',
   });
 });
 
-// ---------------------------------------------------------------------------
-// PR #461 review finding 4: the reaper's channel-heartbeat check must not scan
-// the machine-wide transport registry at all when reaping is disabled
-// (`--reap-after-ms 0`) — `shouldReap` short-circuits on that case regardless
-// of `channelAttached`, so the registry `readdirSync` is pure wasted I/O with
-// a disabled reaper. Asserted via a spy on the real `readdirSync` rather than
-// a fake/mocked registry: the property under test is "is the directory read
-// at all", not the read's result.
-// ---------------------------------------------------------------------------
-describe('runLoop — reap registry scan runs only when the lease could matter (PR #461 finding 4)', () => {
-  it('never reads the transport registry directory when reaping is disabled', async () => {
+describe('runLoop — reap registry scan runs only when the lease could matter', () => {
+  /** Observe real registry reads after a full loop iteration with a lead session open. */
+  async function observeRegistryReads(reapAfterMs: number): Promise<number> {
     const dir = tempDir();
     const monitorsDir = path.join(dir, '.claude', 'monitors');
     mkdirSync(monitorsDir, { recursive: true });
     const socketPath = path.join(dir, 'agentmon.sock');
+    vi.stubEnv('XDG_DATA_HOME', dir);
     const registryDir = transportRegistryDir();
-    const readdirSpy = vi.mocked(readdirSync);
+    mkdirSync(registryDir, { recursive: true, mode: 0o700 });
+    const readdirSpy = vi.spyOn(fs, 'readdirSync');
+
+    // Prove the reader reaches this directory before asserting an absence.
+    readTransportHeartbeatsResult();
+    expect(readdirSpy).toHaveBeenCalledWith(registryDir);
     readdirSpy.mockClear();
 
-    const loopPromise = runLoop(
-      monitorsDir,
-      dir,
-      20,
-      socketPath,
-      0,
-      ':memory:',
+    // Codex delivery also uses the registry. Isolate reads made by the reaper.
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    let ticksStarted = 0;
+    vi.spyOn(daemonIpc, 'createDaemonServer').mockImplementation(
+      ({ runtime, onStop }) => ({
+        listen: async () => {
+          runtime.openSession({
+            adapter: 'claude-code',
+            hostSessionId: 'active-session',
+            agentIdentity: 'claude',
+            workspacePath: dir,
+            hookStatePath: path.join(dir, 'hook-state.json'),
+          });
+          const tick = runtime.tick.bind(runtime);
+          vi.spyOn(runtime, 'tick').mockImplementation(async (...args) => {
+            ticksStarted += 1;
+            try {
+              return await tick(...args);
+            } finally {
+              // A second tick proves the first iteration reached the reaper.
+              if (ticksStarted === 2) {
+                onStop();
+              }
+            }
+          });
+        },
+        close: () => Promise.resolve(),
+      }),
     );
 
-    try {
-      const deadline = Date.now() + 2000;
-      // Give the loop a few iterations' worth of time to prove the absence,
-      // not just the first tick.
-      while (
-        Date.now() < deadline &&
-        !(await daemonAvailable(socketPath).catch(() => false))
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    await runLoop(monitorsDir, dir, 20, socketPath, reapAfterMs, ':memory:');
+    expect(ticksStarted).toBe(2);
+    return readdirSpy.mock.calls.filter(([entry]) => entry === registryDir)
+      .length;
+  }
 
-      const registryReads = readdirSpy.mock.calls.filter(
-        (call) => call[0] === registryDir,
-      );
-      expect(registryReads).toHaveLength(0);
-    } finally {
-      await callDaemon('stop', {}, { socketPath }).catch(() => undefined);
-      await loopPromise;
-      // `vi.restoreAllMocks()` in the top-level `afterEach` restores the
-      // `readdirSync` spy after this test — no manual restore needed here.
-    }
+  it('never reads the transport registry directory when reaping is disabled', async () => {
+    await expect(observeRegistryReads(0)).resolves.toBe(0);
   });
 
   it('observes channel evidence while a session is active (reaping enabled)', async () => {
-    const dir = tempDir();
-    const monitorsDir = path.join(dir, '.claude', 'monitors');
-    mkdirSync(monitorsDir, { recursive: true });
-    const socketPath = path.join(dir, 'agentmon.sock');
-    const registryDir = transportRegistryDir();
-    const readdirSpy = vi.mocked(readdirSync);
-
-    // Active sessions still need their channel evidence recorded for later.
-    const loopPromise = runLoop(
-      monitorsDir,
-      dir,
-      20,
-      socketPath,
-      60_000,
-      ':memory:',
-    );
-
-    try {
-      const deadline = Date.now() + 2000;
-      while (
-        Date.now() < deadline &&
-        !(await daemonAvailable(socketPath).catch(() => false))
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-
-      // Open an ACTIVE session for this workspace, so `openCount > 0`.
-      await callDaemon(
-        'session.open',
-        {
-          adapter: 'claude-code',
-          hostSessionId: 'active-session',
-          agentIdentity: 'claude',
-          workspacePath: dir,
-          hookStatePath: path.join(dir, 'hook-state.json'),
-        },
-        { socketPath },
-      );
-
-      // Count only reads after the session is open.
-      readdirSpy.mockClear();
-      await vi.waitFor(() =>
-        expect(
-          readdirSpy.mock.calls.some((call) => call[0] === registryDir),
-        ).toBe(true),
-      );
-    } finally {
-      await callDaemon('stop', {}, { socketPath }).catch(() => undefined);
-      await loopPromise;
-    }
+    await expect(observeRegistryReads(60_000)).resolves.toBeGreaterThan(0);
   });
 });
 
