@@ -11,6 +11,18 @@ import { appendDaemonCrashStage, workspaceChannelRoute } from './verify.js';
 vi.mock('../transport-heartbeat.js', { spy: true });
 
 describe('workspaceChannelRoute', () => {
+  it('reports unavailable when a channel record cannot be read after listing the registry', () => {
+    const read = vi.mocked(readTransportHeartbeatsResult);
+    read.mockReturnValueOnce({
+      records: [],
+      readFailed: false,
+      unreadableChannelRecord: true,
+    });
+    expect(workspaceChannelRoute(process.cwd(), new Date())).toBe(
+      'unavailable',
+    );
+  });
+
   it.each([
     [true, 'unavailable'],
     [false, 'not-running'],

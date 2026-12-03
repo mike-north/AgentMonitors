@@ -37,7 +37,7 @@ export interface ChannelPushConfirmationQuery {
   deliveryId: string;
   /** The Claude Code session the channel is bound to. */
   hostSessionId: string;
-  /** The MCP server name Claude Code records as the channel origin. */
+  /** The configured MCP server name, before any host-added plugin namespace. */
   serverName: string;
 }
 
@@ -48,7 +48,7 @@ export interface ChannelPushScanResult {
   /**
    * Bytes of complete (newline-terminated) lines consumed from the start of
    * the slice. A trailing partial line is left unconsumed so the caller can
-   * re-read it once the host finishes writing it.
+   * keep it until the host finishes writing it.
    */
   consumedBytes: number;
 }
@@ -73,31 +73,52 @@ const channelEntry = z.object({
   isMeta: z.literal(true),
   sessionId: z.string(),
   origin: z.object({ kind: z.literal('channel'), server: z.string() }),
-  message: z.object({ content: z.string() }),
+  message: z.object({ role: z.literal('user'), content: z.string() }),
 });
 
 /**
- * Read the exact delivery attribute from the host's opening tag. Walk each
- * quoted attribute so matching text inside a value or joined to another token
- * cannot supply evidence.
+ * Claude Code records standalone servers by their configured name and adds
+ * a plugin namespace to servers loaded through a plugin.
  */
-function openingTagMatches(content: string, deliveryId: string): boolean {
-  if (!content.startsWith('<channel ')) return false;
+function serverIdentityMatches(origin: string, configured: string): boolean {
+  if (origin === configured) return true;
+  const pluginPrefix = /^plugin:[^:]+:/.exec(origin);
+  return (
+    pluginPrefix !== null && origin.slice(pluginPrefix[0].length) === configured
+  );
+}
+
+/**
+ * Match the complete host wrapper and its exact source and delivery
+ * attributes. Walk each quoted attribute so text inside a value or joined
+ * to another token cannot supply evidence.
+ */
+function channelTagMatches(
+  content: string,
+  deliveryId: string,
+  originServer: string,
+): boolean {
+  if (!content.startsWith('<channel ') || !content.endsWith('</channel>'))
+    return false;
   const tagEnd = content.indexOf('>');
   if (tagEnd < 0) return false;
   const openingTag = content.slice(0, tagEnd).replace(/[ \t]+$/, '');
   const attribute = /[ \t]+([^\s"'=<>]+)="([^"\r\n]*)"/y;
   attribute.lastIndex = '<channel'.length;
   let foundId: string | undefined;
+  let foundSource: string | undefined;
   while (attribute.lastIndex < openingTag.length) {
     const match = attribute.exec(openingTag);
     if (!match) return false;
     if (match[1] === CHANNEL_DELIVERY_ID_META_KEY) {
       if (foundId !== undefined) return false;
       foundId = match[2];
+    } else if (match[1] === 'source') {
+      if (foundSource !== undefined) return false;
+      foundSource = match[2];
     }
   }
-  return foundId === deliveryId;
+  return foundId === deliveryId && foundSource === originServer;
 }
 
 /**
@@ -141,8 +162,12 @@ export function scanClaudeTranscriptForChannelPush(
       if (
         parsed.success &&
         parsed.data.sessionId === query.hostSessionId &&
-        parsed.data.origin.server === query.serverName &&
-        openingTagMatches(parsed.data.message.content, query.deliveryId)
+        serverIdentityMatches(parsed.data.origin.server, query.serverName) &&
+        channelTagMatches(
+          parsed.data.message.content,
+          query.deliveryId,
+          parsed.data.origin.server,
+        )
       ) {
         return { confirmed: true, consumedBytes: lineEnd + 1 };
       }

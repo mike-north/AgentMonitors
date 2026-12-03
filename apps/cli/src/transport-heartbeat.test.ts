@@ -1070,8 +1070,29 @@ describe('readTransportHeartbeatsResult (PR #461 finding 1)', () => {
 
     const result = readTransportHeartbeatsResult();
     expect(result.readFailed).toBe(false);
+    expect(result).not.toHaveProperty('unreadableChannelRecord');
     expect(result.records).toHaveLength(1);
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'reports a channel record whose file cannot be opened in a readable registry',
+    () => {
+      writeTransportHeartbeat({
+        transport: 'channel',
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+      });
+      const [name] = readdirSync(transportRegistryDir());
+      if (!name) throw new Error('The channel heartbeat was not written');
+      chmodSync(path.join(transportRegistryDir(), name), 0o000);
+
+      expect(readTransportHeartbeatsResult()).toEqual({
+        records: [],
+        readFailed: false,
+        unreadableChannelRecord: true,
+      });
+    },
+  );
 
   it('readTransportHeartbeats() stays contract-unchanged: [] on a directory-level read failure', () => {
     mkdirSync(path.dirname(transportRegistryDir()), { recursive: true });

@@ -170,8 +170,7 @@ export type ChannelDeliveryOutcome =
   | 'idle'
   /**
    * No usable host evidence source for this session (006 §4.5.2), so nothing
-   * was reserved or pushed: a push that could never be confirmed would only be
-   * released again. The hook path delivers.
+   * was reserved or pushed. Pending monitor work remains eligible for hooks.
    */
   | 'no-confirmation-source'
   /** The host confirmed the push and the claim was committed (deduped from the hook path). */
@@ -179,10 +178,10 @@ export type ChannelDeliveryOutcome =
   /** A claim was reserved but the push rejected; the reservation was released. */
   | 'push-failed'
   /**
-   * The push call resolved, but the host never confirmed it within the bound
+   * The push was attempted, but the host never confirmed it within the bound
    * (006 §4.5.2) — typically a host that loaded the channel without a
    * listener and dropped the event (006 §12.6). The reservation was released,
-   * so the rows return to pending and the hook path delivers them. If the host
+   * so monitor work returns to pending and installed hooks can claim it. If the host
    * did surface it after all, the result is a duplicate, never a loss (PP1).
    */
   | 'unconfirmed'
@@ -233,11 +232,12 @@ export function reserveSizedChannelDelivery(
  * 1. Mint a delivery id and start a confirmation with `confirmer` BEFORE
  *    reserving. If there is no confirmer, or it has no usable evidence source
  *    for this session, nothing is reserved or pushed
- *    (`'no-confirmation-source'`) — the hook path delivers.
+ *    (`'no-confirmation-source'`). Pending work remains eligible for hooks.
  * 2. Reserve the pending `turn-interruptible` delivery, which leases the rows
  *    so the hook transport will not double-surface them (006 §4.5).
  * 3. Prepare any rendered direct-post offers before pushing the claim with
  *    its delivery id. Preparation consumes those offers durably (006 §4.5.1).
+ *    Attempt the push even if the confirmation source has since been lost.
  *    A rejected push RELEASES the monitor reservation (`'push-failed'`).
  * 4. Bound the send and host confirmation by one deadline. Confirmed → COMMIT (the rows
  *    become claimed, deduped from the hook path). Not confirmed within the
@@ -578,7 +578,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
       case 'unconfirmed':
         route.unconfirmed('unconfirmed-push');
         process.stderr.write(
-          'agentmonitors channel: the host did not confirm a push; the hook path delivers for the rest of this channel process.\n',
+          'agentmonitors channel: the host did not confirm a push; this channel process will stop pushing. An installed hook route can still deliver pending monitor work.\n',
         );
         return;
       case 'surfaced':
@@ -595,9 +595,8 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   const poll = async (): Promise<void> => {
     try {
       const boundSession = await resolveSession();
-      // Unproven for the rest of this process after an unconfirmed push: the
-      // hook path delivers everything, exactly as in hooks-only mode (006
-      // §4.5.2), and nothing is reserved here.
+      // An unconfirmed push stops further reservations by this process.
+      // Installed hooks can still claim pending monitor work (006 §4.5.2).
       if (route.canPush) {
         const outcome = await runChannelDeliveryCycle(
           boundSession,

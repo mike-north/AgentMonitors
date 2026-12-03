@@ -52,15 +52,15 @@ so it does not exercise the new precedence one way or the other).
 
 ## What this recipe proves
 
-| Recipe step(s)          | Proves                                                                                                                                                                           | Governing spec                                |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
-| 1–6 (setup)             | A monitor fires and materializes a durable event in a real, plugin-installed session                                                                                             | [002 §§1–9](../specs/002-runtime-delivery.md) |
-| 7–9 (channel push)      | The channel server pushes a `<channel source="agentmonitors" ...>` event carrying the field schema in [006 §4.2](../specs/006-agent-integration.md#42-notification-field-schema) | 006 §4.1–§4.2                                 |
-| 10 (dedup)              | The same event is **not** re-delivered via the hook path after the channel already claimed it                                                                                    | 006 §4.5                                      |
-| 11–12 (ack)             | `agentmon_ack` acknowledges the event in-session and `events list` reflects the acknowledged state                                                                               | 006 §4.3                                      |
-| 12a–12c (push failure)  | A transient channel disconnect does **not** consume the delivery: the event stays `unread`/unclaimed and the hook path still surfaces it (reserve → release fallback)            | 006 §4.5.1 (issue #300)                       |
-| 13–16 (blocked channel) | With the MCP server disabled, hook delivery still occurs and the channel's absence is a silent no-op                                                                             | 006 §6 / NP-CH                                |
-| 17–22 (confirmation)    | Claude Code records a channel-origin user entry for an accepted push, and the channel commits on a matching entry                                                                | 006 §4.5.2 / §12.6 (issue #535)               |
+| Recipe step(s)          | Proves                                                                                                                                                                                                | Governing spec                                |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| 1–6 (setup)             | A monitor fires and materializes a durable event in a real, plugin-installed session                                                                                                                  | [002 §§1–9](../specs/002-runtime-delivery.md) |
+| 7–9 (channel push)      | The channel server pushes a `<channel source="plugin:agentmonitors:agentmonitors" ...>` event carrying the field schema in [006 §4.2](../specs/006-agent-integration.md#42-notification-field-schema) | 006 §4.1–§4.2                                 |
+| 10 (dedup)              | The same event is **not** re-delivered via the hook path after the channel already claimed it                                                                                                         | 006 §4.5                                      |
+| 11–12 (ack)             | `agentmon_ack` acknowledges the event in-session and `events list` reflects the acknowledged state                                                                                                    | 006 §4.3                                      |
+| 12a–12c (push failure)  | A transient channel disconnect does **not** consume the delivery: the event stays `unread`/unclaimed and the hook path still surfaces it (reserve → release fallback)                                 | 006 §4.5.1 (issue #300)                       |
+| 13–16 (blocked channel) | With the MCP server disabled, hook delivery still occurs and the channel's absence is a silent no-op                                                                                                  | 006 §6 / NP-CH                                |
+| 17–22 (confirmation)    | Claude Code records a channel-origin user entry for an accepted push, and the channel commits on a matching entry                                                                                     | 006 §4.5.2 / §12.6 (issue #535)               |
 
 ## Prerequisites
 
@@ -226,7 +226,7 @@ monitor's own `notify.settle-for` from step 2. Since step 7 already confirmed ma
 roughly `trigger + 10s`, allow at least another **15s** (five polls at the channel's default 3s
 cadence, [005 §13](../specs/005-cli-reference.md)) — i.e. **~25–30s total from step 6** — before
 expecting the push. No action is required from you: the channel server pushes automatically. Ask
-Claude to quote the exact `<channel source="agentmonitors" ...>` tag it received (or, if you are
+Claude to quote the exact `<channel source="plugin:agentmonitors:agentmonitors" ...>` tag it received (or, if you are
 the agent running this recipe yourself, read it directly out of your own context — this is the
 identical mechanism that delivers this repo's own `agentmonitors` monitors into a live session).
 
@@ -235,7 +235,7 @@ identical mechanism that delivers this repo's own `agentmonitors` monitors into 
 "Stage-1 coverage" note):
 
 ```text
-<channel source="agentmonitors" monitor_id="watch-file" urgency="high"
+<channel source="plugin:agentmonitors:agentmonitors" monitor_id="watch-file" urgency="high"
          event_id="<ULID>" event_count="1" lifecycle="turn-interruptible"
          delivery_id="<hex id>">
 1. File changed: <absolute-path-to>/watched.txt
@@ -478,6 +478,7 @@ done
   Its `message.content` begins `<channel source="amprobe" delivery_id="<id>">`. In the same
   transcript, inspect the queue-operation entries by session id. On Claude Code 2.1.335 the
   `enqueue` and `dequeue` entries carry no content or delivery id. Claude replies `probe seen`.
+  A server loaded by `--strict-mcp-config` uses the bare configured name in both fields.
 
 **Failure mode:** if run A writes a matching channel-origin user entry, stop and report the Claude
 Code version and transcript evidence from both sessions. If run B writes no matching entry, check
@@ -501,6 +502,8 @@ prompt surfaces the event through the `UserPromptSubmit` hook.
 **21. The plugin, flagged.** Restart with the flag from step 4 and repeat steps 6–9.
 
 **Expected observation:** the event becomes `"deliveryState": "claimed"` within ~5s of the push,
+`origin.server` and the wrapper's `source` in the host transcript both read
+`plugin:agentmonitors:agentmonitors`,
 `doctor`'s `channel:` row ends with `route=confirmed(<ISO time>)` with no `[channel-route-unproven]`
 line, and step 10's replayed hook payload produces empty stdout (dedup).
 
@@ -543,6 +546,11 @@ When a step doesn't match its expected observation, capture these before filing:
 
 The December 3 run covered the standalone host probe. Parts A and B and the plugin steps in
 Part C still need an end-to-end run in Claude Code.
+
+In the flagged standalone run, Claude Code used the bare name `amprobe` in both
+`origin.server` and the wrapper's `source`. Inspection of Claude Code 2.1.335's plugin loading
+and channel rendering shows that the installed AgentMon plugin uses
+`plugin:agentmonitors:agentmonitors` in both fields. The plugin rows below record live runs only.
 
 | Date       | Claude Code version | `agentmonitors` CLI version | Plugin version | Step 1–4 (setup) | Step 5–9 (push) | Step 10 (dedup) | Step 11–12 (ack) | Step 12a–12c (push failure) | Step 13–16 (blocked channel) | Step 17–19 (probe A/B) | Step 20–22 (confirmation) | Notes                                                                                                                                             |
 | ---------- | ------------------- | --------------------------- | -------------- | ---------------- | --------------- | --------------- | ---------------- | --------------------------- | ---------------------------- | ---------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |

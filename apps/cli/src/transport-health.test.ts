@@ -652,6 +652,13 @@ describe('computeTransportHealth', () => {
       );
       expect(health.deliveryWillReachThisSession).toBe('none');
       expect(health.deliverable).toBe(false);
+      const problem = find(health.transports, 'channel').problems.find(
+        (candidate) => candidate.code === 'channel-route-unproven',
+      );
+      expect(problem?.detail).not.toContain('hook path delivers');
+      expect(problem?.remediation).not.toContain(
+        'hook transport keeps delivering',
+      );
     });
 
     it('requires a restart when a previously confirmed channel loses its transcript', () => {

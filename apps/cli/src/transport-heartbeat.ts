@@ -572,12 +572,16 @@ export interface ReadTransportHeartbeatsResult {
   /**
    * Whether the registry DIRECTORY itself failed to read (e.g. a transient
    * `EMFILE`/`EACCES`) — as opposed to the directory reading fine but
-   * containing zero, malformed, or future-schema files, none of which are a
-   * read failure. A caller that must not mistake "I couldn't prove there's no
-   * live transport" for "there is no live transport" (the daemon's reap check
-   * and doctor) must preserve this distinction.
+   * containing zero, malformed, or future-schema files. The daemon's reap
+   * check and doctor distinguish an unreadable directory from an empty one.
    */
   readFailed: boolean;
+  /**
+   * A channel file was listed but could not be read. Its workspace and
+   * liveness are unknown, so absence of a readable record cannot prove that
+   * no channel is running.
+   */
+  unreadableChannelRecord?: true;
 }
 
 /**
@@ -588,8 +592,8 @@ export interface ReadTransportHeartbeatsResult {
  * than throwing: one corrupt record must not blind a caller to every other
  * transport on the machine. A missing registry directory is simply an empty,
  * successful result — the ordinary state before any transport has ever run.
- * Only a failure to list the directory itself (permissions, too-many-open-
- * files, etc.) is reported via `readFailed`.
+ * Directory listing failures and unreadable channel files are reported
+ * separately. Valid records remain available even if a sibling cannot be read.
  *
  * **Pure — never mutates, never reaps** (issue #425 review, round 6). This
  * function takes no `now` and has no GC side effect; a stale-past-TTL record
@@ -620,12 +624,23 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
     return { records: [], readFailed: code !== 'ENOENT' };
   }
   const records: TransportHeartbeat[] = [];
+  let unreadableChannelRecord = false;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
+    let record: string;
     try {
-      const parsed: unknown = JSON.parse(
-        readRegularRecord(path.join(transportRegistryDir(), name)),
-      );
+      record = readRegularRecord(path.join(transportRegistryDir(), name));
+    } catch (error) {
+      // A channel can shut down between listing and opening its record.
+      if (
+        name.startsWith('channel-') &&
+        (error as NodeJS.ErrnoException).code !== 'ENOENT'
+      )
+        unreadableChannelRecord = true;
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(record);
       if (
         isTransportHeartbeat(parsed) &&
         parsed.schemaVersion === TRANSPORT_HEARTBEAT_SCHEMA_VERSION
@@ -637,7 +652,11 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
       continue;
     }
   }
-  return { records, readFailed: false };
+  return {
+    records,
+    readFailed: false,
+    ...(unreadableChannelRecord ? { unreadableChannelRecord: true } : {}),
+  };
 }
 
 /**

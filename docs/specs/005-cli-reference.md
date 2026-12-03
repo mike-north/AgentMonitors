@@ -2528,6 +2528,7 @@ the transport is not `healthy`. That code does **not** fail the `transport:chann
 passes with the note `(route unproven, so not counted as listening)`: an
 unproven route is the ordinary state of a session started without the development-channels flag.
 If no other transport listens, the verdict is `via none` and `delivery-verdict` fails instead.
+The delivery verdict reports hook reach from the hook route evidence for the active sessions.
 The remediation for an unconfirmed or failed push names
 `claude --dangerously-load-development-channels plugin:agentmonitors@agentmonitors`.
 If a previously confirmed channel loses its transcript, the channel stops pushing and the
@@ -3167,8 +3168,9 @@ line naming the failing stage (and, for `daemon-died`, the daemon's own output).
 stderr; the report goes to stdout.
 
 The report ends with the workspace's channel route (issue #535, 006 §4.5.2), read from live
-channel heartbeats. It reports `not running`, `unproven`, or `confirmed`. A registry read failure
-reports `unavailable`. This line makes no claim about hook installation or delivery. On a **PASS**
+channel heartbeats. It reports `not running`, `unproven`, or `confirmed`. If a registry listing
+or a channel record cannot be read and no readable heartbeat proves confirmation, it reports
+`unavailable`. This line makes no claim about hook installation or delivery. On a **PASS**
 it adds ` This pass does not by itself prove the channel route.` The verification exercises its
 own delivery session.
 

@@ -86,7 +86,7 @@ export type TransportProblemCode =
    * The channel server is running, but no push from it has been confirmed by
    * the host (006 §4.5.2): no push yet, no session transcript to confirm
    * against, or the host did not confirm a push. Disqualifies the channel as a
-   * listening method; the hook path delivers meanwhile.
+   * listening method. Hook coverage is determined independently.
    */
   | 'channel-route-unproven'
   /**
@@ -204,8 +204,8 @@ function isAdvisoryProblem(
  * Whether a problem fails its transport's own `doctor` check. Every problem
  * that disqualifies a transport from listening does, except
  * `channel-route-unproven`: an unproven route is the ordinary state of a
- * session started without a channel listener, and the hook path delivers
- * meanwhile (006 §4.5.2). It removes the channel from the reach, so if no
+ * session started without a channel listener (006 §4.5.2). It removes the
+ * channel from the reach, so if no
  * other transport listens the delivery verdict fails instead; it never fails
  * the channel row by itself.
  */
@@ -925,7 +925,7 @@ function heartbeatProblems(
         `session is not an active lead session here. It is somebody else's ` +
         `listener: nothing it receives reaches the session being diagnosed.`,
       remediation:
-        'Start a Claude Code session in this workspace with the AgentMon plugin loaded as a channel, or rely on the hook transport, which delivers without one.',
+        'Start a Claude Code session in this workspace with the AgentMon plugin loaded as a channel, or install the hook transport for this workspace.',
     });
   }
 
@@ -973,8 +973,8 @@ function heartbeatProblems(
 
   if (transport === 'channel' && !stale) {
     // Evidence, not "connected" (006 §4.5.2): only a push the host confirmed
-    // proves this channel reaches the session. Anything else is unproven, and
-    // the hook path delivers meanwhile.
+    // proves this channel reaches the session. Hook reach is evaluated
+    // separately for each recipient.
     const route = channelRouteOf(heartbeat);
     if (route.state !== 'confirmed') {
       // Evidence loss after confirmation stops this process even if the
@@ -990,19 +990,19 @@ function heartbeatProblems(
         code: 'channel-route-unproven',
         detail:
           `${session}The channel server is running, but its route is unproven: ` +
-          `${unprovenReason(route.evidence)}. ` +
+          `${unprovenReason(route.evidence)}.` +
           (stuck
-            ? 'The hook path delivers for the rest of this channel process.'
-            : 'The hook path delivers until a push is confirmed.'),
+            ? ' This route will stay unproven for the rest of this channel process.'
+            : ''),
         remediation: lostTranscript
           ? 'Start a new Claude Code session in this workspace to restart the channel server after the transcript becomes readable.'
           : stuck
-            ? `Start Claude Code with \`claude ${CHANNEL_DEV_FLAG}\` (or add the plugin to the approved channel allowlist) so the host registers the channel; the hook transport keeps delivering meanwhile.`
+            ? `Start Claude Code with \`claude ${CHANNEL_DEV_FLAG}\` (or add the plugin to the approved channel allowlist) so the host registers the channel.`
             : route.evidence === 'unreported'
-              ? 'Start a new Claude Code session so the channel server respawns on the current build; the hook transport keeps delivering meanwhile.'
+              ? 'Start a new Claude Code session so the channel server respawns on the current build.'
               : 'No action needed: the first delivery the host confirms proves the route. If it stays unproven, start Claude Code with `claude ' +
                 CHANNEL_DEV_FLAG +
-                '`; the hook transport keeps delivering meanwhile.',
+                '`.',
       });
     }
   }

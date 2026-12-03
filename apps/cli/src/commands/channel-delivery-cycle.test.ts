@@ -13,7 +13,13 @@
  * branch: it tests the CLI's handling of `DeliveryClaim | null`, not an
  * approximation of the daemon.
  */
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
@@ -246,6 +252,57 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
       expect(releaseMock).toHaveBeenCalledTimes(confirmed ? 0 : 1);
     },
   );
+
+  it('attempts to send a prepared post after the transcript rotates and releases the unconfirmed reservation', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'channel-cycle-'));
+    const transcript = path.join(dir, 'host.jsonl');
+    writeFileSync(transcript, '');
+    try {
+      const claim: DeliveryClaim = {
+        ...CLAIM,
+        events: [
+          makeEvent({ monitorId: POST_MONITOR_ID, eventId: 'post' }),
+          makeEvent({ eventId: 'monitor' }),
+        ],
+      };
+      reserveMock.mockResolvedValue({ reservationId: 'r-1', claim });
+      prepareMock.mockImplementation(() => {
+        renameSync(transcript, path.join(dir, 'rotated.jsonl'));
+        writeFileSync(transcript, '');
+        return Promise.resolve(true);
+      });
+      releaseMock.mockResolvedValue(undefined);
+      const push = vi.fn(
+        (_claim: DeliveryClaim, _deferred: boolean, deliveryId: string) => {
+          writeFileSync(transcript, channelTranscriptLine('host', deliveryId));
+          return Promise.resolve();
+        },
+      );
+      const confirmer = createTranscriptConfirmer('host', 'agentmonitors', {
+        resolveTranscriptPath: () => transcript,
+      });
+
+      await expect(
+        runChannelDeliveryCycle('session-1', '/sock', push, confirmer),
+      ).resolves.toBe('unconfirmed');
+      expect(prepareMock).toHaveBeenCalledExactlyOnceWith(
+        'r-1',
+        '/sock',
+        ['post'],
+        undefined,
+      );
+      expect(push).toHaveBeenCalledExactlyOnceWith(
+        claim,
+        false,
+        expect.stringMatching(/^[0-9a-f]{32}$/),
+      );
+      expect(prepareMock).toHaveBeenCalledBefore(push);
+      expect(releaseMock).toHaveBeenCalledExactlyOnceWith('r-1', '/sock');
+      expect(commitMock).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('reports "idle" and never pushes when nothing is reserved', async () => {
     reserveMock.mockResolvedValue(null);
     const push = vi.fn(okPush);

@@ -16,14 +16,15 @@
  *   never through a symlink.
  * - **Only appended bytes.** The read offset is the file's size just before
  *   the push; nothing earlier is ever read.
- * - **Bounded.** At most {@link CHANNEL_CONFIRM_MAX_SCAN_BYTES} are scanned and
+ * - **Bounded.** At most {@link CHANNEL_CONFIRM_MAX_SCAN_BYTES} are read and
  *   send and confirmation share {@link CHANNEL_CONFIRM_BOUND_MS}, well
  *   inside the delivery reservation's ceiling.
  * - **Nothing kept.** Bytes are scanned and dropped; nothing from the
  *   transcript is stored, logged or returned.
  *
- * A missing source prevents a send. An evidence failure after sending leaves
- * the push unconfirmed and returns the monitor work to the hook path (PP1).
+ * A source that cannot be opened prevents delivery preparation. Once work
+ * is prepared, the push is attempted even if the evidence source is lost.
+ * Missing evidence leaves the push unconfirmed and monitor work pending (PP1).
  */
 
 import {
@@ -48,7 +49,7 @@ export const CHANNEL_CONFIRM_BOUND_MS = 5_000;
 export const CHANNEL_CONFIRM_POLL_MS = 200;
 
 /**
- * Upper bound on transcript bytes scanned for one push. A busy session can
+ * Upper bound on transcript bytes read for one push. A busy session can
  * append large tool results while the push is in flight; past this cap the
  * push is treated as unconfirmed rather than reading without limit.
  */
@@ -218,7 +219,6 @@ export function createTranscriptConfirmer(
         async wait(push) {
           if (closed) return 'unconfirmed';
           const startSize = transcriptSize(fd, transcriptPath);
-          if (startSize === undefined) return 'unconfirmed';
           const deadline = now() + boundMs;
           const withinDeadline = () => !closed && now() < deadline;
           const attempt = async (): Promise<ChannelPushResult> => {
@@ -227,39 +227,49 @@ export function createTranscriptConfirmer(
             } catch {
               return withinDeadline() ? 'push-failed' : 'unconfirmed';
             }
+            // Preparation already granted permission to send the payload.
+            // Transcript loss can prevent confirmation, even before the send.
+            if (startSize === undefined) return 'unconfirmed';
             let offset = startSize;
-            let scanned = 0;
+            // Only a newline completes a record. Keep its unfinished bytes
+            // across polls and read forward from the last byte seen.
+            const partial: Buffer[] = [];
             // A late send or delayed poll cannot revive the reservation.
-            while (withinDeadline()) {
+            while (offset - startSize < maxScanBytes && withinDeadline()) {
               const appended = readAppended(
                 fd,
                 transcriptPath,
                 offset,
-                maxScanBytes - scanned,
+                maxScanBytes - (offset - startSize),
               );
               if (appended === undefined) return 'unconfirmed';
-              const result = scanClaudeTranscriptForChannelPush(appended, {
-                deliveryId,
-                hostSessionId,
-                serverName,
-              });
-              if (result.confirmed) {
-                const size = transcriptSize(fd, transcriptPath);
-                return size !== undefined &&
-                  size >= offset + result.consumedBytes &&
-                  withinDeadline()
-                  ? 'confirmed'
-                  : 'unconfirmed';
+              offset += appended.length;
+              const completeBytes = appended.lastIndexOf(0x0a) + 1;
+              if (completeBytes > 0) {
+                const complete = appended.subarray(0, completeBytes);
+                const lines =
+                  partial.length === 0
+                    ? complete
+                    : Buffer.concat([...partial, complete]);
+                partial.length = 0;
+                const result = scanClaudeTranscriptForChannelPush(lines, {
+                  deliveryId,
+                  hostSessionId,
+                  serverName,
+                });
+                if (result.confirmed) {
+                  const size = transcriptSize(fd, transcriptPath);
+                  return size !== undefined &&
+                    size >= offset &&
+                    withinDeadline()
+                    ? 'confirmed'
+                    : 'unconfirmed';
+                }
               }
-              offset += result.consumedBytes;
-              scanned += result.consumedBytes;
-              // A partial line that fills the remaining budget cannot complete.
-              if (
-                scanned >= maxScanBytes ||
-                (result.consumedBytes === 0 &&
-                  appended.length >= maxScanBytes - scanned)
-              )
-                return 'unconfirmed';
+              if (completeBytes < appended.length) {
+                partial.push(appended.subarray(completeBytes));
+              }
+              if (offset - startSize >= maxScanBytes) return 'unconfirmed';
               const remaining = deadline - now();
               if (remaining <= 0) return 'unconfirmed';
               await sleep(Math.min(pollMs, remaining));

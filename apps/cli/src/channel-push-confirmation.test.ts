@@ -8,6 +8,7 @@
 import {
   appendFileSync,
   mkdtempSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -19,12 +20,14 @@ import {
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTranscriptConfirmer } from './channel-push-confirmation.js';
 import { channelTranscriptLine } from './claude-channel-transcript.test-support.js';
 
 const SESSION = 'b7f2c1d0-0000-4000-8000-000000000001';
 const ID = '00112233445566778899aabbccddeeff';
+
+vi.mock('node:fs', { spy: true });
 
 let dir: string;
 let transcript: string;
@@ -87,15 +90,22 @@ afterEach(() => {
 });
 
 describe('createTranscriptConfirmer (006 §4.5.2)', () => {
-  it('confirms once the host appends the channel-origin entry for this push', async () => {
-    const pending = confirmer({
-      onPoll: (poll) => {
-        if (poll === 2) appendFileSync(transcript, channelEntry(ID));
-      },
-    }).begin(ID);
-    expect(pending).toBeDefined();
-    await expect(pending?.wait()).resolves.toBe(true);
-  });
+  it.each(['agentmonitors', 'plugin:agentmonitors:agentmonitors'])(
+    'confirms once the host appends the entry with source %s for this push',
+    async (serverName) => {
+      const pending = confirmer({
+        onPoll: (poll) => {
+          if (poll === 2)
+            appendFileSync(
+              transcript,
+              channelTranscriptLine(SESSION, ID, serverName),
+            );
+        },
+      }).begin(ID);
+      expect(pending).toBeDefined();
+      await expect(pending?.wait()).resolves.toBe(true);
+    },
+  );
 
   it('does not confirm from entries written before the push began', async () => {
     appendFileSync(transcript, channelEntry(ID));
@@ -139,6 +149,24 @@ describe('createTranscriptConfirmer (006 §4.5.2)', () => {
       },
     }).begin(ID);
     await expect(pending?.wait()).resolves.toBe(true);
+  });
+
+  it('reads each byte of a partial transcript line only once across polls', async () => {
+    const line = channelEntry(ID);
+    const read = vi.mocked(readSync);
+    read.mockClear();
+    const pending = confirmer({
+      maxScanBytes: Buffer.byteLength(line),
+      onPoll: (poll) => {
+        if (poll === 1) appendFileSync(transcript, line.slice(0, 30));
+        if (poll === 4) appendFileSync(transcript, line.slice(30));
+      },
+    }).begin(ID);
+    await expect(pending?.wait()).resolves.toBe(true);
+    expect(read.mock.results.map((result) => result.value)).toEqual([
+      30,
+      Buffer.byteLength(line) - 30,
+    ]);
   });
 
   it('has no evidence source when no transcript path is recorded', () => {

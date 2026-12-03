@@ -503,7 +503,8 @@ becomes eligible only at its next deadline. A consumed final offer has no next d
 Session-scoped unread history retains the full post.
 
 A crash or lost permission reply between consuming the offer and writing output can skip that
-presentation. A failed or unconfirmed channel push also leaves any prepared offers consumed.
+presentation. If the transcript is lost after the channel opens it and obtains a delivery,
+the channel still attempts the push. A failed or unconfirmed push leaves prepared offers consumed.
 Later scheduled offers and unread history remain available. The direct-post integration tests exercise
 a lost hook commit, a failed hook write with a reopened database, and a successfully presented
 truncated post.
@@ -541,11 +542,14 @@ conversation.
   push in a channel-origin user entry. The separate `enqueue` and `dequeue` queue operations
   carry no message content. In the unflagged probe the host wrote no transcript. Confirmation
   uses a complete line appended **after** the push began whose JSON entry has:
-  - `type: "user"`, `isMeta: true`, and `sessionId` equal to the channel's bound host session;
-  - `origin.kind: "channel"` and `origin.server` equal to the channel's MCP server name
-    (`agentmonitors` for the shipped server);
-  - string `message.content` starting with `<channel `, whose opening tag carries the exact
-    `delivery_id="<id>"` attribute token for this push's identifier.
+  - `type: "user"`, `message.role: "user"`, `isMeta: true`, and `sessionId` equal to the channel's
+    bound host session.
+  - `origin.kind: "channel"` and `origin.server` equal to the bare configured MCP server name, or
+    `plugin:<plugin>:<configured server name>` for a server loaded from a plugin. The standalone
+    probe uses `amprobe`. The shipped plugin uses `plugin:agentmonitors:agentmonitors`.
+  - String `message.content` wrapped in `<channel …>…</channel>`. The opening tag must carry
+    one `source` attribute equal to `origin.server` and one exact `delivery_id="<id>"` attribute
+    for this push's identifier.
 
   The transcript format is undocumented host behaviour, so parsing it belongs to the Claude adapter
   (`libs/core/src/adapter/`), never to the runtime core.
@@ -562,7 +566,8 @@ conversation.
   transcript read-only and without blocking, refusing symlinks and non-regular files. It reads
   through the same descriptor, starting at the size immediately before the send. Only complete
   lines containing the delivery id are parsed, regardless of JSON key order. The scan reads at
-  most 8 MiB of appended transcript and retains no transcript content. A changed file identity,
+  most 8 MiB of appended transcript in total. It buffers an incomplete final line across polls,
+  resumes at the next unread byte, and discards transcript contents after confirmation ends. A changed file identity,
   truncation below the read offset, missing path, or read error leaves the push unconfirmed.
 - **No evidence means unproven, never loss.** If no transcript location is recorded or the file
   cannot be opened when the push would start, the channel does not push: it leaves the rows to the
@@ -570,7 +575,7 @@ conversation.
   its route **unproven** for the rest of its process and stops pushing, so a session without a
   listener is not re-pushed every poll and a session whose evidence cannot be read does not see each
   event twice. Losing the evidence source after a confirmed push also stops pushing. The hook path
-  delivers everything while the route is unproven, exactly as hooks-only mode does. A new channel
+  can deliver pending monitor work while the channel route is unproven if a hook route is available. A new channel
   process starts unproven again and proves the route on its first confirmed push, even when the
   daemon's commit reply is lost.
 - **Other hosts.** A host adapter with no confirmation source never confirms, so its channel route
@@ -581,7 +586,8 @@ conversation.
   and `lastConfirmedAt`. `doctor` reports a running channel as listening only while its route is
   confirmed. It raises `channel-route-unproven` otherwise and calls for a restart if a formerly
   confirmed process loses its evidence source ([005 §15](./005-cli-reference.md)). `verify`
-  reports _confirmed_, _unproven_, _not running_, or _unavailable_ if the registry cannot be read.
+  reports _confirmed_, _unproven_, _not running_, or _unavailable_ if a registry listing or a
+  channel record cannot be read and there is no readable confirmation.
   Its pass is evidence from the verification session alone.
 
 ### 4.6 Content safety
@@ -2136,7 +2142,8 @@ A heartbeat therefore never proves the route. The route is proven per push from 
 ([§4.5.2](#452-commit-only-on-host-confirmed-surfacing), issue #535): the channel commits only a push
 the host confirmed, and the heartbeat reports the route's state. Until a push is confirmed, the
 health surface treats the channel as **not listening** and raises `channel-route-unproven` with the
-dev-flag remediation; the hook path delivers meanwhile. A model-facing probe is ruled out (§4.5.2).
+dev-flag remediation. Delivery can continue through an installed hook route. A model-facing probe
+is ruled out (§4.5.2).
 
 ### 12.7 A hold's `claimedEventIds` is optional, and neither its absence nor emptiness is ever an ack-all fallback (issue #425 review, rounds 7–8)
 

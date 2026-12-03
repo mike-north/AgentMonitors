@@ -74,6 +74,60 @@ describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
     expect(result.consumedBytes).toBe(input.length);
   });
 
+  it('confirms the installed plugin using the host-qualified server identity', () => {
+    const server = 'plugin:agentmonitors:agentmonitors';
+    const input = bytes(
+      channelEntry(
+        `<channel source="${server}" delivery_id="${ID}">update</channel>`,
+        { origin: { kind: 'channel', server } },
+      ),
+    );
+    expect(
+      scanClaudeTranscriptForChannelPush(input, {
+        ...query,
+        serverName: 'agentmonitors',
+      }).confirmed,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['another plugin name', 'plugin:another-plugin:amprobe', true],
+    ['an empty plugin name', 'plugin::amprobe', false],
+    ['an extra namespace segment', 'plugin:another:plugin:amprobe', false],
+    ['a different configured server', 'plugin:another:other', false],
+  ] as const)(
+    'checks the configured server with %s',
+    (_case, server, expected) => {
+      const input = bytes(
+        channelEntry(
+          `<channel source="${server}" delivery_id="${ID}">update</channel>`,
+          { origin: { kind: 'channel', server } },
+        ),
+      );
+      expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
+        expected,
+      );
+    },
+  );
+
+  it.each([
+    ['missing source', `<channel delivery_id="${ID}">update</channel>`],
+    [
+      'different source',
+      `<channel source="other" delivery_id="${ID}">update</channel>`,
+    ],
+    ['duplicate source', channelTag(` source="other" delivery_id="${ID}"`)],
+    [
+      'missing closing tag',
+      `<channel source="${SERVER}" delivery_id="${ID}">update`,
+    ],
+  ] as const)('does not confirm a wrapper with %s', (_case, content) => {
+    expect(
+      scanClaudeTranscriptForChannelPush(bytes(channelEntry(content)), query)
+        .confirmed,
+    ).toBe(false);
+  });
+
   it('does not confirm a channel entry for a different delivery_id', () => {
     const input = bytes(channelEntry(channelTag(` delivery_id="${OTHER_ID}"`)));
     expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
@@ -137,6 +191,15 @@ describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
     ['different session', { sessionId: 'other' }],
     ['missing session', { sessionId: undefined }],
     ['non-meta entry', { isMeta: false }],
+    [
+      'non-user message role',
+      {
+        message: {
+          role: 'assistant',
+          content: channelTag(` delivery_id="${ID}"`),
+        },
+      },
+    ],
     [
       'structured content',
       {

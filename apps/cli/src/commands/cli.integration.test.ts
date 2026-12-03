@@ -8977,7 +8977,11 @@ describe('channel serve host confirmation (issue #535)', () => {
         ids.push(id);
         appendFileSync(
           f.transcriptPath,
-          channelTranscriptLine(f.hostSessionId, id),
+          channelTranscriptLine(
+            f.hostSessionId,
+            id,
+            'plugin:agentmonitors:agentmonitors',
+          ),
         );
       });
 
