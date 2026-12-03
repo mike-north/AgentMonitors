@@ -8885,7 +8885,17 @@ describe('channel serve host confirmation (issue #535)', () => {
     await client.connect(
       new StdioClientTransport({
         command: 'node',
-        args: [CLI_PATH, 'channel', 'serve', '--poll-ms', '300'],
+        // Launch the server the way the shipped plugin does (.mcp.json), so the
+        // host-recorded origin it must match is the plugin-qualified name.
+        args: [
+          CLI_PATH,
+          'channel',
+          'serve',
+          '--host-server-name',
+          'plugin:agentmonitors:agentmonitors',
+          '--poll-ms',
+          '300',
+        ],
         cwd: f.ws,
         env: {
           ...Object.fromEntries(
