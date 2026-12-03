@@ -1,75 +1,72 @@
-/**
- * Identify literal block lines for entry framing and conservative navigation checks.
- * This is not a Markdown renderer: the stored text is never replaced by these lines.
- * Backtick/tilde fences, including quoted/list fences, and indented code protect examples
- * from structural checks. Column-zero `##` lines outside those blocks delimit entries.
- */
+/** Read specification history with the same GFM grammar in validation and navigation checks. */
+import { marked } from 'marked';
 
-/** Strip only the requested quote containers, retaining literal `>` characters in code. */
-function unquote(line, limit = Infinity) {
-  let depth = 0;
-  while (depth < limit && /^ {0,3}>[ \t]?/u.test(line)) {
-    line = line.replace(/^ {0,3}>[ \t]?/u, '');
-    depth++;
-  }
-  return { line, depth };
+/** A level-two heading is reserved for an entry, even when nested in a container. @internal */
+export function isEntryHeading(token) {
+  return token?.type === 'heading' && token.depth === 2;
 }
 
-/** Keep source line boundaries while omitting literal block content. @internal */
-export function scanCodeLines(text) {
-  let fence;
-  let listIndent = 0;
-  const lines = text.split(/\r?\n/u).map((raw) => {
-    if (fence) {
-      const quoted = unquote(raw, fence.depth);
-      if (
-        raw.trim() &&
-        (quoted.depth < fence.depth || !quoted.line.startsWith(fence.indent))
-      ) {
-        fence = undefined;
-      } else {
-        const content = quoted.line.slice(fence.indent.length);
-        if (
-          new RegExp(
-            `^ {0,3}${fence.marker}{${fence.length},}[ \\t]*$`,
-            'u',
-          ).test(content)
-        ) {
-          fence = undefined;
-        }
-        return '';
-      }
-    }
-    const quoted = unquote(raw);
-    const list = /^ {0,3}(?:[-+*]|\d+[.)])[ \t]+/u.exec(quoted.line)?.[0] ?? '';
-    if (list) listIndent = list.length;
-    if (/^(?: {4}|\t)/u.test(quoted.line)) {
-      if (
-        !listIndent ||
-        !quoted.line.startsWith(' '.repeat(listIndent)) ||
-        quoted.line.startsWith(' '.repeat(listIndent + 4))
-      )
-        return '';
-      return raw;
-    }
-    if (quoted.line.trim() && !list) listIndent = 0;
-    const content = quoted.line.slice(list.length);
-    const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(content);
-    if (opening && !(opening[1][0] === '`' && opening[2].includes('`'))) {
-      fence = {
-        marker: opening[1][0],
-        length: opening[1].length,
-        depth: quoted.depth,
-        indent: ' '.repeat(list.length),
-      };
-      return '';
-    }
-    return raw;
+/** Find headings in the index and entry bodies, including nested headings. @internal */
+export function entryHeadings(tokens) {
+  const headings = [];
+  marked.walkTokens(tokens, (token) => {
+    if (isEntryHeading(token)) headings.push(token);
   });
-  return { lines, unclosedFence: Boolean(fence) };
+  return headings;
 }
 
-/** Expose prose lines while preserving their original positions. @internal */
-export function nonCodeLines(text) {
-  return scanCodeLines(text).lines;
+/** Render parsed Markdown and record destinations only when the renderer emits them. */
+class HistoryRenderer extends marked.Renderer {
+  /** Preserve the order of visible link and image destinations, including repeated ones. */
+  destinations = [];
+
+  /** A raw anchor must close before the entry ends. */
+  anchorOpen = false;
+
+  link(token) {
+    this.destinations.push(token.href);
+    return super.link(token);
+  }
+
+  image(token) {
+    this.destinations.push(token.href);
+    return super.image(token);
+  }
+
+  /** Keep raw HTML bounded where the Markdown lexer treats it as opaque. */
+  html(token) {
+    const tag = token.text.trim();
+    if (/^<!--(?!>|->)(?:(?!--)[\s\S])*-->$/u.test(tag)) return token.text;
+
+    const anchor =
+      /^<a[ \t\r\n\f]+href=(?:"([^"]*)"|'([^']*)')[ \t\r\n\f]*>$/iu.exec(tag);
+    if (anchor && !this.anchorOpen) {
+      this.anchorOpen = true;
+      this.destinations.push(anchor[1] ?? anchor[2]);
+      return token.text;
+    }
+    if (this.anchorOpen && /^<\/a[ \t\r\n\f]*>$/iu.test(tag)) {
+      this.anchorOpen = false;
+      return token.text;
+    }
+    const image =
+      /^<img[ \t\r\n\f]+src=(?:"([^"]*)"|'([^']*)')(?:[ \t\r\n\f]+alt=(?:"[^"]*"|'[^']*'))?[ \t\r\n\f]*\/?>$/iu.exec(
+        tag,
+      );
+    if (image) {
+      this.destinations.push(image[1] ?? image[2]);
+      return token.text;
+    }
+    throw new Error(
+      'expected a closed HTML comment, an anchor with a quoted href, or an image with a quoted src',
+    );
+  }
+}
+
+/** Render content for comparison without changing the bytes written to history. @internal */
+export function renderHistory(tokens) {
+  const renderer = new HistoryRenderer();
+  const html = marked.parser(tokens, { ...marked.defaults, renderer });
+  if (renderer.anchorOpen) throw new Error('unclosed HTML anchor');
+  return { html, destinations: renderer.destinations };
 }

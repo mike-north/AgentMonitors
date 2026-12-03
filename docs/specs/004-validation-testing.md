@@ -1405,25 +1405,27 @@ calendar date, the title nonempty, and the date/title pair unique.
 
 `pnpm specs:changelog` validates and concatenates entry files into the ignored
 `docs/specs/changelog/HISTORY.generated.md` view, descending by date, then ascending
-by filename for equal dates. Assembly copies the stored bytes without interpreting
-or rewriting any Markdown. Links in entries and the generated view share the same
-directory base, including relative HTML destinations. Reference labels detected in
-different entries must be distinct, ignoring case and runs of whitespace. A bracketed
-label outside code may not rely on a definition in another entry; the check treats
-bracketed text conservatively as a possible reference. Fenced code blocks must be
-closed within their entry. The reserved output file is excluded from entry input.
-Generated history is never edited or committed.
+by filename for equal dates. It writes the validated entry bytes unchanged. Links
+in entries and the generated view share the same directory base. The reserved output
+file is excluded from entry input. Generated history is never edited or committed.
 
-The single-entry heading check ignores fenced and indented code while rejecting
-another column-zero `## ` heading outside code. The one-time migration adjusted only
-relative link prefixes for relocated historical files. Tests compare the historical
-fixture with exactly that prefix substitution, and separately assert that assembly
-equals the ordered entry file bytes. A conservative, check-only navigation extractor
-reports unsupported link-like syntax instead of silently skipping it; it never
-participates in assembly.
+Validation parses GitHub Flavored Markdown for each entry and the assembled history.
+Each entry begins with its only level-two heading. Optional ATX closing hashes are
+excluded from the title used for uniqueness. The assembled view must show those
+headings exactly once in assembly order and render each entry as it renders on its own,
+with the same link destinations in the same order. A reference definition can share
+a label with one in another entry when both entries render unchanged. Raw HTML is
+limited to closed comments, paired anchors with quoted `href`, and images with quoted
+`src` and optional quoted `alt`. These forms can be checked within an entry even
+when the Markdown parser passes the HTML through as opaque text.
+
+The one-time migration adjusted only relative link prefixes for relocated historical
+files. Tests compare the historical fixture with exactly that prefix substitution,
+and separately assert that assembly equals the ordered entry file bytes. Navigation
+tests check relative destinations emitted from parsed links and images in both views.
 `pnpm check:spec-changelog`, included in `pnpm check` through
 `check:workspace`, rejects invalid entries, duplicate identities, and dated entry
-headings reintroduced into the stable `spec-changelog.md` index.
+headings parsed in the stable `spec-changelog.md` index.
 `scripts/spec-changelog.test.ts` checks preservation of migrated entries,
 ordering, rejection cases, and conflict-free merging of independent entry files.
 

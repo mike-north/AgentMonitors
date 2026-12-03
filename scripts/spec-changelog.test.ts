@@ -15,8 +15,9 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { marked } from 'marked';
 import { describe, expect, it } from 'vitest';
-import { nonCodeLines } from './lib/spec-changelog-code.mjs';
+import { renderHistory } from './lib/spec-changelog-code.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const script = path.join(root, 'scripts/spec-changelog.mjs');
@@ -57,113 +58,21 @@ function run(dir: string, mode = '--check') {
   });
 }
 
-/**
- * Conservative check-only extraction: ordinary inline Markdown destinations (including
- * titles/angles/images), reference definitions and quoted HTML href/src attributes.
- * Literal blocks and same-line code spans are excluded. Unsupported escaping/entities,
- * unresolved references and leftover link-like markers are reported, never silently ignored.
- * This check does not participate in assembly or change stored Markdown.
- */
+/** Inspect the destinations emitted by the renderer, preserving order and repeated links. */
 function classifyLinks(text: string): {
   targets: string[];
   unclassified: string[];
 } {
   const targets: string[] = [];
   const unclassified: string[] = [];
-  const definitions = new Set<string>();
-  const normalize = (label: string): string =>
-    label.trim().replace(/\s+/gu, ' ').toLowerCase();
-  let prose = nonCodeLines(text)
-    .map((line) => {
-      // Match equal-length backtick runs on this line, not prefixes of a longer closing run.
-      let masked = '';
-      let cursor = 0;
-      while (cursor < line.length) {
-        if (line[cursor] !== '`' || (cursor > 0 && line[cursor - 1] === '\\')) {
-          masked += line[cursor++];
-          continue;
-        }
-        let end = cursor;
-        while (line[end] === '`') end++;
-        const length = end - cursor;
-        let close = end;
-        let closing: number | undefined;
-        while (close < line.length) {
-          const next = line.indexOf('`', close);
-          if (next < 0) break;
-          let after = next;
-          while (line[after] === '`') after++;
-          if (after - next === length) {
-            closing = after;
-            break;
-          }
-          close = after;
-        }
-        if (closing !== undefined) {
-          masked += ' '.repeat(closing - cursor);
-          cursor = closing;
-        } else {
-          masked += line.slice(cursor, end);
-          cursor = end;
-        }
-      }
-      return masked;
-    })
-    .join('\n');
-  const classify = (destination: string): void => {
+  for (const destination of renderHistory(marked.lexer(text)).destinations) {
     if (!destination || /^(?:[a-z][a-z\d+.-]*:|\/|#|\?)/iu.test(destination))
-      return;
-    if (/\\|&(?:#\d+|#x[\da-f]+|[a-z][\da-z]+);/iu.test(destination)) {
-      unclassified.push(`escaped/entity destination: ${destination}`);
-      return;
+      continue;
+    if (/&(?:#\d+|#x[\da-f]+|[a-z][\da-z]+);/iu.test(destination)) {
+      unclassified.push(`entity in destination: ${destination}`);
+    } else {
+      targets.push(destination);
     }
-    targets.push(destination);
-  };
-  prose = prose.replace(
-    /^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]+)>|(\S+))[^\n]*$/gmu,
-    (
-      _match: string,
-      label: string,
-      angle: string | undefined,
-      bare: string | undefined,
-    ) => {
-      definitions.add(normalize(label));
-      classify(angle ?? bare ?? '');
-      return '';
-    },
-  );
-  prose = prose.replace(
-    /\]\(\s*(?:<([^<>\n]*)>|((?:\\.|[^\\()\s]|\([^()\s]*\))*))(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\)))?\s*\)/gu,
-    (_match: string, angle: string | undefined, bare: string | undefined) => {
-      classify(angle ?? bare ?? '');
-      return '';
-    },
-  );
-  prose = prose.replace(
-    /\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/giu,
-    (
-      _match: string,
-      double: string | undefined,
-      single: string | undefined,
-    ) => {
-      classify(double ?? single ?? '');
-      return '';
-    },
-  );
-  prose = prose.replace(
-    /!?\[([^\x5b\]\n]+)\]\[([^\x5b\]\n]*)\]/gu,
-    (match: string, label: string, reference: string) => {
-      if (!definitions.has(normalize(reference || label)))
-        unclassified.push(match);
-      return '';
-    },
-  );
-  for (const match of prose.matchAll(
-    /\]\(|\]\[|^ {0,3}\[[^\]\n]+\]:|\b(?:href|src|srcset|action|poster)\s*=/gimu,
-  )) {
-    unclassified.push(
-      prose.slice(match.index, match.index + 100).split('\n')[0],
-    );
   }
   return { targets, unclassified };
 }
@@ -203,20 +112,24 @@ describe('spec changelog', () => {
     ['full reference', '[See][spec]'],
     ['collapsed reference', '[spec][]'],
     ['shortcut reference', '[spec]'],
-    ['case and whitespace', '[See][  SOME\n LABEL ]'],
-    ['Unicode case folding', '[Straße]'],
+    ['case and whitespace', '[See][SOME  LABEL]'],
+    ['Unicode case folding', '[École]'],
     ['unmatched code delimiter', '`\n\n[spec]'],
-  ])('rejects a %s resolved only by another entry', (_name, use) => {
+    ['indented paragraph continuation', 'Details follow\n    [spec]'],
+    ['escaped backticks', '\\` [spec] \\`'],
+  ])('rejects cross-entry reference resolution in %s', (_name, use) => {
     const dir = fixture();
     entry(dir, 'one.md', `## 2026-12-03 — One\n\n${use}\n`);
     entry(
       dir,
       'two.md',
-      '## 2026-12-02 — Two\n\n[spec]: ../target.md\n\n[some label]: ../target.md\n\n[STRASSE]: ../target.md\n',
+      '## 2026-12-02 — Two\n\n[spec]: ../target.md\n\n[some label]: ../target.md\n\n[ÉCOLE]: ../target.md\n',
     );
     const result = run(dir);
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('reference');
+    expect(result.stderr).toContain(
+      'one.md: assembled content or links differ',
+    );
   });
 
   it('allows locally defined references and labels in code', () => {
@@ -230,7 +143,7 @@ describe('spec changelog', () => {
     expect(run(dir).status).toBe(0);
   });
 
-  it('rejects reference labels shared by different entries regardless of case or whitespace', () => {
+  it('rejects a local reference whose destination changes after assembly', () => {
     const dir = fixture();
     entry(
       dir,
@@ -244,17 +157,62 @@ describe('spec changelog', () => {
     );
     const result = run(dir);
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('reference');
+    expect(result.stderr).toContain(
+      'two.md: assembled content or links differ',
+    );
   });
 
-  it.each(['```md\nExample\n', '~~~\nExample\n', '- ```md\n  Example\n'])(
-    'rejects an unclosed fence',
+  it('accepts an inline link that shares a label with an independent local reference', () => {
+    const dir = fixture();
+    const one = '## 2026-12-03 — One\n\n[spec](../005-cli-reference.md)\n';
+    const two =
+      '## 2026-12-02 — Two\n\n[Details][spec]\n\n[spec]: ../004-validation-testing.md\n';
+    entry(dir, 'one.md', one);
+    entry(dir, 'two.md', two);
+    const result = run(dir, '--assemble');
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(one + two);
+  });
+
+  it('allows repeated reference definitions when both entries render the same links', () => {
+    const dir = fixture();
+    const body = '\n[Contract][spec]\n\n[spec]: ../004-validation-testing.md\n';
+    const one = `## 2026-12-03 — One\n${body}`;
+    const two = `## 2026-12-02 — Two\n${body}`;
+    entry(dir, 'one.md', one);
+    entry(dir, 'two.md', two);
+    const result = run(dir, '--assemble');
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(one + two);
+  });
+
+  it('rejects an HTML comment that consumes the next entry heading', () => {
+    const dir = fixture();
+    entry(dir, 'one.md', '## 2026-12-03 — One\n\n<!-- example\n');
+    entry(dir, 'two.md', '## 2026-12-02 — Two\n\nBody\n');
+    const result = run(dir);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('one.md');
+  });
+
+  it('rejects an open raw HTML block even if a following heading is lexed as Markdown', () => {
+    const dir = fixture();
+    entry(dir, 'one.md', '## 2026-12-03 — One\n\n<details>\n\n');
+    entry(dir, 'two.md', '## 2026-12-02 — Two\n\nBody\n');
+    const result = run(dir);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('one.md');
+  });
+
+  it.each(['```md\nExample\n', '~~~\nExample\n'])(
+    'rejects a fence that consumes the following entry',
     (body) => {
       const dir = fixture();
       entry(dir, 'one.md', `## 2026-12-03 — One\n\n${body}`);
       entry(dir, 'two.md', '## 2026-12-02 — Two\n\nBody\n');
-      expect(run(dir).status).toBe(1);
-      expect(run(dir).stderr).toContain('fence');
+      const result = run(dir);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('one.md');
     },
   );
 
@@ -266,12 +224,40 @@ describe('spec changelog', () => {
         dir,
       ),
     ).toEqual(['Missing: ../missing.md']);
+    expect(
+      navigationProblems(
+        '100. More details\n         [Spec](../missing.md)\n',
+        dir,
+      ),
+    ).toEqual(['Missing: ../missing.md']);
   });
 
   it('keeps indented code inside a list out of navigation checks', () => {
     expect(
       relativeLinks('100. Details\n\n         [Example](../literal.md)\n'),
     ).toEqual([]);
+  });
+
+  it('accepts literal fence punctuation in an indented list code block', () => {
+    const dir = fixture();
+    const one = '## 2026-12-03 — One\n\n-     ```md\n';
+    const two = '## 2026-12-02 — Two\n\nBody\n';
+    entry(dir, 'one.md', one);
+    entry(dir, 'two.md', two);
+    const result = run(dir, '--assemble');
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(one + two);
+  });
+
+  it('accepts a code fence that ends with its list item without consuming the following entry', () => {
+    const dir = fixture();
+    const one = '## 2026-12-03 — One\n\n- ```md\n  Example\n';
+    const two = '## 2026-12-02 — Two\n\nBody\n';
+    entry(dir, 'one.md', one);
+    entry(dir, 'two.md', two);
+    const result = run(dir, '--assemble');
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(one + two);
   });
 
   it('directs contributors to add entry files in the interaction and reliability specifications', () => {
@@ -365,16 +351,12 @@ describe('spec changelog', () => {
     expect(run(dir).status).toBe(0);
   });
 
-  it('reports all unclassified link-like syntax instead of ignoring it', () => {
-    const result = classifyLinks(
-      '[Entity](../a&amp;b.md) <a href=../target.md> <img srcset="../a.png 1x"> [Unknown][missing]',
-    );
-    expect(result.unclassified).toEqual([
-      'escaped/entity destination: ../a&amp;b.md',
-      '[Unknown][missing]',
-      'href=../target.md> <img srcset="../a.png 1x"> ',
-      'srcset="../a.png 1x"> ',
-    ]);
+  it('checks rendered links and images in order and ignores unused definitions', () => {
+    expect(
+      relativeLinks(
+        '[Text][missing] [Spec][spec] <img src="../raw.png" alt="Diagram"> ![Diagram](../diagram.png) [Again][spec]\n\n[spec]: ../spec.md\n[unused]: ../unused.md\n',
+      ),
+    ).toEqual(['../spec.md', '../raw.png', '../diagram.png', '../spec.md']);
   });
 
   it('assembles exactly the ordered entry file bytes and nothing else', () => {
@@ -447,14 +429,14 @@ describe('spec changelog', () => {
     expect(run(dir, '--assemble').stdout).toBe(text);
   });
 
-  it('reports unsupported link escaping while assembly keeps the exact source', () => {
+  it('checks escaped link destinations while assembly keeps the exact source', () => {
     const dir = fixture();
     const text =
       '## 2026-11-25 — Escaping\n\n[Entity](../a&amp;b.md "Title") [Escape](../a\\(b\\).md)\n';
-    expect(classifyLinks(text).unclassified).toEqual([
-      'escaped/entity destination: ../a&amp;b.md',
-      'escaped/entity destination: ../a\\(b\\).md',
-    ]);
+    expect(classifyLinks(text)).toEqual({
+      targets: ['../a(b).md'],
+      unclassified: ['entity in destination: ../a&amp;b.md'],
+    });
     entry(dir, 'escaping.md', text);
     expect(run(dir, '--assemble').stdout).toBe(text);
   });
@@ -681,23 +663,33 @@ describe('spec changelog', () => {
     expect(result.stderr).toContain('invalid.md');
   });
 
-  it('rejects the same date and title in different files', () => {
-    const dir = fixture();
-    entry(dir, 'one.md', '## 2026-11-24 — Same\n\nOne body.\n');
-    entry(dir, 'two.md', '## 2026-11-24 — Same\n\nDifferent body.\n');
-    expect(run(dir).status).toBe(1);
-    expect(run(dir).stderr).toContain('duplicate');
-  });
+  it.each(['', ' ###'])(
+    'rejects a duplicate date and title with closing suffix %j',
+    (suffix) => {
+      const dir = fixture();
+      entry(dir, 'one.md', '## 2026-11-24 — Same\n\nOne body.\n');
+      entry(
+        dir,
+        'two.md',
+        `## 2026-11-24 — Same${suffix}\n\nDifferent body.\n`,
+      );
+      expect(run(dir).status).toBe(1);
+      expect(run(dir).stderr).toContain('duplicate');
+    },
+  );
 
-  it('rejects a legacy dated heading in the index', () => {
-    const dir = fixture();
-    writeFileSync(
-      path.join(dir, 'docs/specs/spec-changelog.md'),
-      '# Spec Changelog\n\n## 2026-11-24 — Legacy\n',
-    );
-    expect(run(dir).status).toBe(1);
-    expect(run(dir).stderr).toContain('spec-changelog.md');
-  });
+  it.each(['## ', '##\t', '  ## '])(
+    'rejects a legacy dated heading starting with %j in the index',
+    (prefix) => {
+      const dir = fixture();
+      writeFileSync(
+        path.join(dir, 'docs/specs/spec-changelog.md'),
+        `# Spec Changelog\n\n${prefix}2026-11-24 — Legacy\n`,
+      );
+      expect(run(dir).status).toBe(1);
+      expect(run(dir).stderr).toContain('spec-changelog.md');
+    },
+  );
 
   it('merges two branches that each add exactly one file and validates their result', () => {
     const dir = fixture();
