@@ -2368,8 +2368,9 @@ Each `monitor:<id>` line embeds the per-monitor rollup (below).
 
 With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. With no
 active lead, the delivery verdict is `idle` unless registry inspection or the final recipient
-snapshot failed. With active Claude leads only, the verdict stays `idle` when monitoring is enabled,
-no readable transport record exists for the workspace, and there is no blocking pipeline problem.
+snapshot failed. In a Claude-only workspace with no transport record (only Claude leads are active,
+monitoring is enabled, no readable transport record exists for the workspace, and there is no
+blocking pipeline problem), the verdict stays `idle`.
 The `heartbeat-newer-schema` advisory can be present without causing a nonzero exit.
 
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
