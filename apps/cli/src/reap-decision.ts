@@ -27,11 +27,13 @@ export interface ShouldReapInput {
    * This is derived from the heartbeat's owner-declared TTL lease
    * (`isHeartbeatStale`), NOT a static "a channel exists" flag: when the
    * channel process dies without cleanup, its lease expires within the TTL and
-   * this flips to `false`, so reaping resumes and an orphaned server (issue
-   * #426) can never pin the daemon alive forever. The caller does the I/O
-   * (reading and staleness-checking the registry); this function stays pure.
+   * this flips to `false`. Recent evidence may still grant the bounded grace
+   * represented by `channelProtectedUntil`. The caller reads the registry;
+   * this function stays pure.
    */
   channelAttached: boolean;
+  /** Earliest time recent matching channel evidence permits reaping, if any. */
+  channelProtectedUntil?: number;
   /** Whether at least one session has ever been open during this daemon's lifetime. */
   hasSeenSession: boolean;
   /** Timestamp (ms) when the daemon first became idle in the current idle run, or null if active. */
@@ -111,7 +113,9 @@ export function shouldReap(s: ShouldReapInput): ShouldReapOutput {
     : Math.max(s.reapAfterMs, s.bootGraceMs);
 
   return {
-    reap: idleMs >= requiredIdleMs,
+    reap:
+      idleMs >= requiredIdleMs &&
+      s.now >= (s.channelProtectedUntil ?? -Infinity),
     nextIdleSince: idleSince,
     nextHasSeenSession: s.hasSeenSession,
   };
