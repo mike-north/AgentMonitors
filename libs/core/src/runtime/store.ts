@@ -3099,9 +3099,11 @@ export class RuntimeStore {
       .map(rowToSession);
   }
 
+  /** Read deliverable unread projections, optionally scoped to a workspace and global events. */
   unreadEventsForSession(
     sessionId: string,
     urgency?: 'low' | 'normal' | 'high',
+    workspacePath?: string,
   ): MonitorEventRecord[] {
     const rows = asInternalDb(this.db)
       .select({
@@ -3114,6 +3116,7 @@ export class RuntimeStore {
         and(
           unreadProjection(sessionId),
           urgency ? eq(monitorEvents.urgency, urgency) : undefined,
+          eventWorkspaceCondition(workspacePath),
         ),
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
@@ -3133,9 +3136,11 @@ export class RuntimeStore {
       .map(({ eventId }) => eventId);
   }
 
+  /** Read claimable projections with the same optional event scope as unread projections. */
   pendingEventsForSession(
     sessionId: string,
     urgency?: 'low' | 'normal' | 'high',
+    workspacePath?: string,
   ): MonitorEventRecord[] {
     const conditions = [eq(sessionEventState.sessionId, sessionId)];
     if (urgency) conditions.push(eq(monitorEvents.urgency, urgency));
@@ -3150,6 +3155,7 @@ export class RuntimeStore {
       .where(
         and(
           ...conditions,
+          eventWorkspaceCondition(workspacePath),
           isNull(sessionEventState.acknowledgedAt),
           or(
             and(

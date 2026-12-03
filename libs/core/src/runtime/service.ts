@@ -782,6 +782,7 @@ function toDeliveryEventSummary(
   const diffText = perRecipientDiffs.get(event.id) ?? event.diffText;
   return {
     eventId: event.id,
+    workspacePath: event.workspacePath,
     wakeOnDelivery: event.wakeOnDelivery ?? false,
     monitorId: event.monitorId,
     title: event.title,
@@ -2909,7 +2910,8 @@ export class AgentMonitorRuntime {
       // Explain absent reminders without changing state. Old claims explain
       // silence only when no fresh work remains; a reservation explains a
       // temporary same-band hold. Counts are session-scoped across monitors,
-      // restricted to sessions this monitor still projects unread work into.
+      // restricted to sessions this monitor still projects unread work into and
+      // events in this workspace or the global scope.
       const reminderSessionIds = new Set(
         projections
           .filter(
@@ -2927,16 +2929,27 @@ export class AgentMonitorRuntime {
           reminderCounts.push({
             sessionId,
             urgency,
-            unreadCount: this.store.unreadEventsForSession(sessionId, urgency)
-              .length,
+            unreadCount: this.store.unreadEventsForSession(
+              sessionId,
+              urgency,
+              workspacePath,
+            ).length,
             // Lease-aware (issue #300): a row reserved by an in-flight channel
             // push is not independently claimable, so it must not count as
             // pending here or the reminder-suppression diagnosis would disagree
             // with what a real claim would decide.
-            pendingCount: this.pendingForClaim(sessionId, urgency).length,
+            pendingCount: this.pendingForClaim(
+              sessionId,
+              urgency,
+              workspacePath,
+            ).length,
             // Split out from claimedCount (round 10): a leased row is NOT a
             // durable claim and must never be reported as one an ack can clear.
-            leasedCount: this.leasedPendingCount(sessionId, urgency),
+            leasedCount: this.leasedPendingCount(
+              sessionId,
+              urgency,
+              workspacePath,
+            ),
           });
         }
       }
@@ -3714,8 +3727,13 @@ export class AgentMonitorRuntime {
   private pendingForClaim(
     sessionId: string,
     urgency?: Urgency,
+    workspacePath?: string,
   ): MonitorEventRecord[] {
-    const pending = this.store.pendingEventsForSession(sessionId, urgency);
+    const pending = this.store.pendingEventsForSession(
+      sessionId,
+      urgency,
+      workspacePath,
+    );
     const reserved = this.reservations.reservedEventIds(sessionId);
     if (reserved.size === 0) return pending;
     return pending.filter((event) => !reserved.has(event.id));
@@ -3771,11 +3789,15 @@ export class AgentMonitorRuntime {
    * again) and must never be presented as something an `events ack` can or
    * should clear.
    */
-  private leasedPendingCount(sessionId: string, urgency?: Urgency): number {
+  private leasedPendingCount(
+    sessionId: string,
+    urgency?: Urgency,
+    workspacePath?: string,
+  ): number {
     const reserved = this.reservations.reservedEventIds(sessionId);
     if (reserved.size === 0) return 0;
     return this.store
-      .pendingEventsForSession(sessionId, urgency)
+      .pendingEventsForSession(sessionId, urgency, workspacePath)
       .filter((event) => reserved.has(event.id)).length;
   }
 
@@ -4141,18 +4163,30 @@ export class AgentMonitorRuntime {
    * same urgency band. Claimed rows are reported only when no fresh work is
    * pending. They remain unread, but do not hold newer observations hostage to
    * acknowledgment. The post-compact recap still re-shows unread work.
+   * When provided, workspacePath restricts diagnostic evidence to that workspace
+   * and global events; omission retains the session-wide view.
    */
   diagnoseHookDelivery(
     sessionId: string,
     lifecycle: DeliveryLifecycle,
+    workspacePath?: string,
   ): HookDeliveryDiagnosis {
     const now = this.deliveryDecisionNow();
-    const unreadLow = this.store.unreadEventsForSession(sessionId, 'low');
-    const unreadNormal = this.store.unreadEventsForSession(sessionId, 'normal');
+    const unreadLow = this.store.unreadEventsForSession(
+      sessionId,
+      'low',
+      workspacePath,
+    );
+    const unreadNormal = this.store.unreadEventsForSession(
+      sessionId,
+      'normal',
+      workspacePath,
+    );
     const unreadCounts = {
       low: unreadLow.length,
       normal: unreadNormal.length,
-      high: this.store.unreadEventsForSession(sessionId, 'high').length,
+      high: this.store.unreadEventsForSession(sessionId, 'high', workspacePath)
+        .length,
     };
     const sessionUnreadCounts = {
       ...unreadCounts,
@@ -4179,7 +4213,11 @@ export class AgentMonitorRuntime {
     if (lifecycle === 'turn-interruptible') {
       // Lease-aware (issue #300): exclude rows reserved by an in-flight channel
       // push so this diagnosis matches what a real claim would surface.
-      const pendingHigh = this.pendingForClaim(sessionId, 'high');
+      const pendingHigh = this.pendingForClaim(
+        sessionId,
+        'high',
+        workspacePath,
+      );
       const settledHighCount = pendingHigh.filter((event) =>
         isSettledHigh(event, now.getTime()),
       ).length;
@@ -4192,8 +4230,16 @@ export class AgentMonitorRuntime {
         );
         if (settleHold) holds.push(settleHold);
       }
-      const pendingNormal = this.pendingForClaim(sessionId, 'normal');
-      const leasedNormal = this.leasedPendingCount(sessionId, 'normal');
+      const pendingNormal = this.pendingForClaim(
+        sessionId,
+        'normal',
+        workspacePath,
+      );
+      const leasedNormal = this.leasedPendingCount(
+        sessionId,
+        'normal',
+        workspacePath,
+      );
       // Claimed-ids must be derived from the store's actually-claimed set
       // (`pendingEventsForSession`, unaffected by an in-flight channel lease),
       // not from `pendingForClaim` (lease-filtered): a reserved event is unread
@@ -4206,6 +4252,7 @@ export class AgentMonitorRuntime {
       const unclaimedNormal = this.store.pendingEventsForSession(
         sessionId,
         'normal',
+        workspacePath,
       );
       // A due normal reminder waits only for a concurrent high settle window.
       // A reservation instead explains its own temporary hold; claimed rows
@@ -4227,13 +4274,21 @@ export class AgentMonitorRuntime {
         );
       if (normalHold) holds.push(normalHold);
     } else if (lifecycle === 'turn-idle') {
-      const pendingLow = this.pendingForClaim(sessionId, 'low');
-      const leasedLow = this.leasedPendingCount(sessionId, 'low');
+      const pendingLow = this.pendingForClaim(sessionId, 'low', workspacePath);
+      const leasedLow = this.leasedPendingCount(
+        sessionId,
+        'low',
+        workspacePath,
+      );
       // See the `normal` branch above: claimed-ids must come from the
       // lease-unaware store set, not the lease-filtered `pendingForClaim`,
       // and the lease count is threaded separately so a pure lease reads as
       // reserved-in-flight rather than a claim.
-      const unclaimedLow = this.store.pendingEventsForSession(sessionId, 'low');
+      const unclaimedLow = this.store.pendingEventsForSession(
+        sessionId,
+        'low',
+        workspacePath,
+      );
       const lowHold = classifyReminderHold(
         'low',
         unreadCounts.low,

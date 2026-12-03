@@ -392,15 +392,17 @@ it('preserves wire key order and the retry presentation order in populated expla
     materializationRetries: presentedRetries,
   };
 
+  const workspacePath = path.resolve('workspace');
+  const wireReport = { ...report, workspacePath };
   await withDaemonPeer(
-    { 'monitor.explain': report },
+    { 'monitor.explain': wireReport },
     async (root, socketPath, requests) => {
       const decoded = await callDaemon(
         'monitor.explain',
-        { monitorId: 'heartbeat', monitorsDir: root, workspacePath: root },
+        { monitorId: 'heartbeat', monitorsDir: root, workspacePath },
         { socketPath },
       );
-      expect(JSON.stringify(decoded)).toBe(JSON.stringify(report));
+      expect(JSON.stringify(decoded)).toBe(JSON.stringify(wireReport));
       const expected = {
         json: JSON.stringify(presentedReport, null, 2),
         toon: renderToon(presentedReport),
@@ -413,6 +415,8 @@ it('preserves wire key order and the retry presentation order in populated expla
             'monitor',
             'explain',
             'heartbeat',
+            '--workspace',
+            workspacePath,
             '--socket',
             socketPath,
             '--format',

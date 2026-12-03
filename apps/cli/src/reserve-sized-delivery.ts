@@ -41,6 +41,8 @@ export interface DeliveryLease {
   release: () => Promise<void>;
   /** Remove the reservation from deadline cleanup after commit or release. */
   untrack: () => void;
+  /** Producer workspace of each event still settled beyond the reservation. */
+  deferredWorkspaces?: (string | null | undefined)[];
 }
 
 /** A lease accepted by the transport's sizing callbacks. @internal */
@@ -113,10 +115,14 @@ export async function reserveDeliveryWithCleanup(
     const stillSettled = await deadlineWait(
       previewSettledHighDeliveryClient(sessionId, socketPath),
     );
-    const moreDeferred = stillSettled.some(
-      (event) => !reservedIds.has(event.eventId),
-    );
-    return { ...lease, moreDeferred };
+    const deferredWorkspaces = stillSettled
+      .filter((event) => !reservedIds.has(event.eventId))
+      .map((event) => event.workspacePath);
+    return {
+      ...lease,
+      moreDeferred: deferredWorkspaces.length > 0,
+      deferredWorkspaces,
+    };
   } catch (error) {
     return discardInvalidLease(lease, error);
   }

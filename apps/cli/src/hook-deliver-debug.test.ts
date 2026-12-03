@@ -413,10 +413,10 @@ describe('hook-deliver-debug line formatters', () => {
         },
       ],
     };
-    expect(describeClaim(claim)).toContain('mode=delivery');
-    expect(describeClaim(claim)).toContain('urgency=high');
-    expect(describeClaim(claim)).toContain('events=1');
-    expect(describeClaim(null)).toContain('claim: null');
+    expect(describeClaim(claim, 1)).toContain('mode=delivery');
+    expect(describeClaim(claim, 1)).toContain('urgency=high');
+    expect(describeClaim(claim, 1)).toContain('events=1');
+    expect(describeClaim(null, 0)).toContain('claim: null');
   });
 
   it('describeOutput distinguishes an emitted payload from nothing to emit, and reflects the format', () => {
