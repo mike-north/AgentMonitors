@@ -12,7 +12,6 @@ export const serialTestFiles = [
   'src/commands/daemon-ingress-kill-fault.integration.test.ts',
   'src/commands/daemon-retry-kill-fault.integration.test.ts',
   'src/commands/verify.integration.test.ts',
-  'src/commands/cli.docker.test.ts',
   // Waits for a real channel subprocess to exit on its own.
   'src/channel-shutdown.integration.test.ts',
   // Installed hooks and daemon IPC require the serial subprocess budget.
