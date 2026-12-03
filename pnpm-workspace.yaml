@@ -28,6 +28,9 @@ overrides:
   '@hono/node-server@2>hono': ^4.13.11
   # express-rate-limit 8 accepts the patched 10.x address parser.
   express-rate-limit@8>ip-address: ^10.7.4
+  # MCP's stdio transport spawns via cross-spawn 7; command injection on
+  # Windows batch files (GHSA-ghv9-86vm-4v8m), patched >=7.1.0.
+  '@modelcontextprotocol/sdk@1>cross-spawn': ^7.1.2
   # gray-matter requires js-yaml 3; Markdoc requires 4. Keep both compatible
   # security floors for GHSA-52cp-r559-cp3m and GHSA-5p4m-2wfm-xmqj.
   gray-matter@4>js-yaml: ^3.15.2

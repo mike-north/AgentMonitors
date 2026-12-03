@@ -84,10 +84,9 @@ Inspect the changed file.
       [
         cli,
         ...command,
-        '--workspace',
-        workspace,
-        '--dir',
-        dir,
+        ...(command[0] === 'events'
+          ? []
+          : ['--workspace', workspace, '--dir', dir]),
         '--socket',
         socket,
         '--format',
@@ -363,6 +362,106 @@ it('keeps downstream stages pending for held work despite a quiet latest tick', 
       'debounce is holding 1 observation(s)',
     );
   } finally {
+    await f.stop();
+  }
+});
+
+it('reports malformed notify state and event tags in doctor text and JSON', async () => {
+  const f = await fixture('debounce');
+  try {
+    const db = createDb(f.databasePath);
+    try {
+      db.$client
+        .prepare(
+          `
+        INSERT INTO monitor_state (id, monitor_id, workspace_path, notify_state, updated_at)
+        VALUES ('broken-row', 'broken', ?, 'null', 1)
+      `,
+        )
+        .run(f.workspace);
+      db.$client
+        .prepare(
+          `
+        INSERT INTO monitor_events (id, monitor_id, workspace_path, source_name, urgency, title, tags, created_at)
+        VALUES ('broken-tags', 'held', ?, 'file-fingerprint', 'normal', 'Malformed tags', ' {', 1)
+      `,
+        )
+        .run(f.workspace);
+    } finally {
+      db.$client.close();
+    }
+
+    expect(JSON.parse(f.run(['doctor']))).toMatchObject({
+      checks: expect.arrayContaining([
+        expect.objectContaining({ name: 'notify-state', status: 'fail' }),
+        expect.objectContaining({ name: 'event-tags', status: 'fail' }),
+      ]),
+      notifyStateErrors: [{ monitorId: 'broken', workspacePath: f.workspace }],
+      eventTagErrors: [
+        {
+          eventId: 'broken-tags',
+          monitorId: 'held',
+          workspacePath: f.workspace,
+        },
+      ],
+    });
+    const text = f.run(['doctor'], 'text');
+    expect(text).toContain('Invalid notify state for monitor "broken"');
+    expect(text).toContain('Invalid tags for event "broken-tags"');
+    expect(text).toContain(f.workspace);
+  } finally {
+    await f.stop();
+  }
+});
+
+it('lists a malformed tags diagnostic beside readable events in text and JSON', async () => {
+  const f = await fixture('debounce');
+  const db = createDb(f.databasePath);
+  try {
+    const store = new RuntimeStore(db);
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry());
+    const session = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'event-history',
+        workspacePath: f.workspace,
+      }),
+    );
+    const insert = (title: string) =>
+      store.insertEvent({
+        workspacePath: f.workspace,
+        monitorId: 'held',
+        sourceName: 'file-fingerprint',
+        urgency: 'normal',
+        title,
+        body: '',
+        summary: '',
+        payload: {},
+        snapshotMetadata: {},
+        snapshotText: null,
+        diffText: null,
+        objectKey: null,
+        baselineStrategy: null,
+        tags: ['alpha'],
+        queryScope: {},
+        createdAt: new Date(),
+      });
+    const healthy = insert('Readable sibling');
+    const broken = insert('Malformed tags');
+    db.$client
+      .prepare('UPDATE monitor_events SET tags = ? WHERE id = ?')
+      .run(' {', broken.id);
+    const command = ['events', 'list', '--session', session.id];
+
+    expect(JSON.parse(f.run(command))).toMatchObject([
+      { id: broken.id, tagsError: expect.stringContaining(broken.id) },
+      { id: healthy.id, tags: ['alpha'] },
+    ]);
+    expect(f.run(command, 'text')).toContain(
+      `Invalid tags for event "${broken.id}"`,
+    );
+    expect(f.run(command, 'text')).toContain('Readable sibling');
+  } finally {
+    db.$client.close();
     await f.stop();
   }
 });

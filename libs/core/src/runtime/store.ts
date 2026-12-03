@@ -9,6 +9,7 @@ import {
   desc,
   eq,
   gt,
+  gte,
   inArray,
   isNotNull,
   isNull,
@@ -111,6 +112,8 @@ import {
 } from './message-policy.js';
 import { registerStoreWriter } from './store-writer.js';
 import { isVerifyScratchObjectKey } from './verify-scratch-key.js';
+import { readNotifyState } from './notify-state-reader.js';
+import { eventTagsError, readEventTags } from './event-tags.js';
 
 type InternalInboxDb = BetterSQLite3Database<
   typeof import('../inbox/schema.js')
@@ -139,6 +142,14 @@ function rowToSession(
     role: row.role,
     ...(row.workspacePath ? { workspacePath: row.workspacePath } : {}),
     hookStatePath: row.hookStatePath,
+    ...(row.controlSocketPath && row.threadId
+      ? {
+          transportBinding: {
+            controlSocketPath: row.controlSocketPath,
+            threadId: row.threadId,
+          },
+        }
+      : {}),
     status: row.status,
     baselineAt: row.baselineAt,
     lastActiveAt: row.lastActiveAt,
@@ -151,6 +162,7 @@ function rowToSession(
 
 function rowToEvent(
   row: typeof monitorEvents.$inferSelect,
+  tags = readEventTags(row.tags),
 ): MonitorEventRecord {
   return {
     id: row.id,
@@ -167,11 +179,23 @@ function rowToEvent(
     diffText: row.diffText ?? null,
     objectKey: row.objectKey ?? null,
     baselineStrategy: row.baselineStrategy ?? null,
+    wakeOnDelivery: row.wakeOnDelivery,
     queryScope: parseJson(row.queryScope, {}),
-    tags: parseJson(row.tags, []),
+    ...(tags === undefined
+      ? { tags: [], tagsError: eventTagsError(row.id) }
+      : { tags }),
     createdAt: row.createdAt,
     definitionFingerprint: row.definitionFingerprint ?? null,
+    acquiredAt: row.acquiredAt ?? null,
   };
+}
+
+/** A damaged event stays pending while readable siblings can be selected. */
+function readDeliveryEvent(
+  row: typeof monitorEvents.$inferSelect,
+): MonitorEventRecord | undefined {
+  const tags = readEventTags(row.tags);
+  return tags === undefined ? undefined : rowToEvent(row, tags);
 }
 
 function rowToEphemeralMonitor(
@@ -370,6 +394,15 @@ function monitorStateKey(monitorId: string, workspacePath: string | null) {
   );
 }
 
+function eventWorkspaceCondition(workspacePath?: string | null) {
+  if (workspacePath === undefined) return undefined;
+  if (workspacePath === null) return isNull(monitorEvents.workspacePath);
+  return or(
+    eq(monitorEvents.workspacePath, workspacePath),
+    isNull(monitorEvents.workspacePath),
+  );
+}
+
 /**
  * The per-recipient `net`-collapse grouping key for an event (002 §1.1.7): the
  * `(monitorId, objectKey, workspacePath)` 3-tuple — the SAME key used by
@@ -491,6 +524,15 @@ function notNetSuppressed() {
   return isNull(sessionEventState.netSuppressedAt);
 }
 
+function unreadProjection(sessionId: string) {
+  return and(
+    eq(sessionEventState.sessionId, sessionId),
+    isNull(sessionEventState.acknowledgedAt),
+    notInterpretSuppressed(),
+    notNetSuppressed(),
+  );
+}
+
 function scopeMatches(
   eventScope: Record<string, string | string[]>,
   requested: Record<string, string> | undefined,
@@ -553,6 +595,18 @@ export class RuntimeStore {
   }
 
   openSession(input: OpenSessionInput): AgentSessionRecord {
+    const binding = input.transportBinding;
+    if (
+      binding != null &&
+      (typeof binding.controlSocketPath !== 'string' ||
+        binding.controlSocketPath.length === 0 ||
+        typeof binding.threadId !== 'string' ||
+        binding.threadId.length === 0)
+    ) {
+      throw new Error(
+        'A transport binding requires a control socket path and thread id',
+      );
+    }
     const db = asInternalDb(this.db);
     const existing = db
       .select()
@@ -567,12 +621,29 @@ export class RuntimeStore {
 
     const now = new Date();
     if (existing) {
+      // Preservation is evaluated against the row at update time, so another
+      // connection's invalidation or replacement cannot be overwritten by a
+      // value observed before this statement acquired its write lock.
+      const sameWorkspace =
+        input.workspacePath === undefined
+          ? sql`1`
+          : sql`${agentSessions.workspacePath} IS ${input.workspacePath}`;
+      const preserve = sql`${sameWorkspace} AND ${agentSessions.controlSocketPath} IS NOT NULL AND ${agentSessions.controlSocketPath} != '' AND ${agentSessions.threadId} IS NOT NULL AND ${agentSessions.threadId} != ''`;
       db.update(agentSessions)
         .set({
           agentIdentity: input.agentIdentity,
-          role: input.role ?? existing.role,
-          workspacePath: input.workspacePath ?? existing.workspacePath,
+          role: input.role ?? sql`${agentSessions.role}`,
+          workspacePath:
+            input.workspacePath ?? sql`${agentSessions.workspacePath}`,
           hookStatePath: input.hookStatePath,
+          controlSocketPath:
+            binding === undefined
+              ? sql`CASE WHEN ${preserve} THEN ${agentSessions.controlSocketPath} ELSE NULL END`
+              : (binding?.controlSocketPath ?? null),
+          threadId:
+            binding === undefined
+              ? sql`CASE WHEN ${preserve} THEN ${agentSessions.threadId} ELSE NULL END`
+              : (binding?.threadId ?? null),
           status: 'active',
           lastActiveAt: now,
           dormantAt: null,
@@ -595,6 +666,8 @@ export class RuntimeStore {
             role: input.role ?? 'lead',
             workspacePath: input.workspacePath ?? null,
             hookStatePath: input.hookStatePath,
+            controlSocketPath: binding?.controlSocketPath ?? null,
+            threadId: binding?.threadId ?? null,
             status: 'active',
             baselineAt: now,
             lastActiveAt: now,
@@ -621,6 +694,31 @@ export class RuntimeStore {
       throw new Error(`Session not found: ${id}`);
     }
     return rowToSession(row);
+  }
+
+  /** Bind only the still-active lead in the verified workspace, without touching session liveness. */
+  setSessionTransportBinding(
+    sessionId: string,
+    workspacePath: string,
+    binding: AgentSessionRecord['transportBinding'] | null,
+  ): boolean {
+    return (
+      asInternalDb(this.db)
+        .update(agentSessions)
+        .set({
+          controlSocketPath: binding?.controlSocketPath ?? null,
+          threadId: binding?.threadId ?? null,
+        })
+        .where(
+          and(
+            eq(agentSessions.id, sessionId),
+            eq(agentSessions.workspacePath, workspacePath),
+            eq(agentSessions.role, 'lead'),
+            eq(agentSessions.status, 'active'),
+          ),
+        )
+        .run().changes === 1
+    );
   }
 
   /** Look up one session by id, or `null` if it does not exist (non-throwing). */
@@ -914,7 +1012,7 @@ export class RuntimeStore {
         ? { lastObservationAt: row.lastObservationAt }
         : {}),
       sourceState: parseJson(row.sourceState, {}),
-      notifyState: parseJson(row.notifyState, {}),
+      notifyState: readNotifyState(row.notifyState, monitorId, workspacePath),
     };
   }
 
@@ -1828,9 +1926,11 @@ export class RuntimeStore {
             diffText: input.diffText,
             objectKey: input.objectKey,
             baselineStrategy: input.baselineStrategy,
+            wakeOnDelivery: input.wakeOnDelivery ?? false,
             queryScope: JSON.stringify(input.queryScope),
             tags: JSON.stringify(input.tags),
             createdAt: input.createdAt,
+            acquiredAt: input.acquiredAt ?? null,
             definitionFingerprint: input.definitionFingerprint,
           })
           .run();
@@ -2134,7 +2234,9 @@ export class RuntimeStore {
     if (!row) {
       throw new Error(`Event not found: ${id}`);
     }
-    return rowToEvent(row);
+    const tags = readEventTags(row.tags);
+    if (tags === undefined) throw new Error(eventTagsError(id));
+    return rowToEvent(row, tags);
   }
 
   listEvents(query: EventQuery = {}): MonitorEventRecord[] {
@@ -2150,16 +2252,34 @@ export class RuntimeStore {
     // DB is global; the same monitorId can exist in multiple workspaces, so a
     // workspace-scoped caller (e.g. `monitor explain`) must not see another
     // workspace's events (issue #94 review, comment 3408123729).
-    if (query.workspacePath !== undefined) {
-      const workspaceCondition = or(
-        eq(monitorEvents.workspacePath, query.workspacePath),
-        isNull(monitorEvents.workspacePath),
-      );
-      if (workspaceCondition) conditions.push(workspaceCondition);
-    }
+    const workspaceCondition = eventWorkspaceCondition(query.workspacePath);
+    if (workspaceCondition) conditions.push(workspaceCondition);
 
     const nowMs = Date.now();
-    let rows = query.sessionId
+    const requestedTags = query.tags;
+    const requestedScope = query.scope;
+    const matchesEvent = (row: typeof monitorEvents.$inferSelect): boolean => {
+      if (
+        requestedScope &&
+        !scopeMatches(parseJson(row.queryScope, {}), requestedScope)
+      )
+        return false;
+      if (!requestedTags?.length) return true;
+      const tags = readEventTags(row.tags);
+      return (
+        tags !== undefined && requestedTags.every((tag) => tags.includes(tag))
+      );
+    };
+    if (query.sessionId && query.sinceBaseline) {
+      conditions.push(
+        gte(
+          monitorEvents.createdAt,
+          this.getSessionById(query.sessionId).baselineAt,
+        ),
+      );
+    }
+
+    return query.sessionId
       ? asInternalDb(this.db)
           .select({
             event: monitorEvents,
@@ -2183,6 +2303,7 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
+          .filter(({ event }) => matchesEvent(event))
           .map((row) => {
             const messageState = messageStateForProjection(row.state, nowMs);
             return {
@@ -2226,24 +2347,8 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
-          .map(rowToEvent);
-
-    if (query.tags?.length) {
-      rows = rows.filter((row) =>
-        query.tags?.every((tag) => row.tags.includes(tag)),
-      );
-    }
-
-    if (query.scope) {
-      rows = rows.filter((row) => scopeMatches(row.queryScope, query.scope));
-    }
-
-    if (query.sessionId && query.sinceBaseline) {
-      const session = this.getSessionById(query.sessionId);
-      rows = rows.filter((row) => row.createdAt >= session.baselineAt);
-    }
-
-    return rows;
+          .filter(matchesEvent)
+          .map((row) => rowToEvent(row));
   }
 
   saveSnapshot(input: {
@@ -2906,14 +3011,15 @@ export class RuntimeStore {
     workspacePath?: string,
   ): MonitorDeliveryProjection[] {
     const conditions = [eq(monitorEvents.monitorId, monitorId)];
-    // Scope to the requested workspace's sessions plus workspace-agnostic
-    // (global) sessions. The inbox DB is global and the same monitorId can exist
-    // in multiple workspaces, so an unscoped query overcounts projections from
-    // other workspaces' sessions (issue #94 review, comment 3408123736).
+    // A global recipient can have projections for the same monitor ID in
+    // multiple workspaces, so apply workspace scope to both joined rows.
     if (workspacePath !== undefined) {
-      const workspaceCondition = or(
-        eq(agentSessions.workspacePath, workspacePath),
-        isNull(agentSessions.workspacePath),
+      const workspaceCondition = and(
+        or(
+          eq(agentSessions.workspacePath, workspacePath),
+          isNull(agentSessions.workspacePath),
+        ),
+        eventWorkspaceCondition(workspacePath),
       );
       if (workspaceCondition) conditions.push(workspaceCondition);
     }
@@ -2993,12 +3099,12 @@ export class RuntimeStore {
       .map(rowToSession);
   }
 
+  /** Read deliverable unread projections, optionally scoped to a workspace and global events. */
   unreadEventsForSession(
     sessionId: string,
     urgency?: 'low' | 'normal' | 'high',
+    workspacePath?: string,
   ): MonitorEventRecord[] {
-    const conditions = [eq(sessionEventState.sessionId, sessionId)];
-    if (urgency) conditions.push(eq(monitorEvents.urgency, urgency));
     const rows = asInternalDb(this.db)
       .select({
         event: monitorEvents,
@@ -3008,20 +3114,33 @@ export class RuntimeStore {
       .innerJoin(monitorEvents, eq(sessionEventState.eventId, monitorEvents.id))
       .where(
         and(
-          ...conditions,
-          isNull(sessionEventState.acknowledgedAt),
-          notInterpretSuppressed(),
-          notNetSuppressed(),
+          unreadProjection(sessionId),
+          urgency ? eq(monitorEvents.urgency, urgency) : undefined,
+          eventWorkspaceCondition(workspacePath),
         ),
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
-    return rows.map((row) => rowToEvent(row.event));
+    return rows
+      .map(({ event }) => readDeliveryEvent(event))
+      .filter((event) => event !== undefined);
   }
 
+  /** Select acknowledgement candidates using only the recipient's projections. @internal */
+  unreadEventIdsForSession(sessionId: string): string[] {
+    return asInternalDb(this.db)
+      .select({ eventId: sessionEventState.eventId })
+      .from(sessionEventState)
+      .where(unreadProjection(sessionId))
+      .all()
+      .map(({ eventId }) => eventId);
+  }
+
+  /** Read claimable projections with the same optional event scope as unread projections. */
   pendingEventsForSession(
     sessionId: string,
     urgency?: 'low' | 'normal' | 'high',
+    workspacePath?: string,
   ): MonitorEventRecord[] {
     const conditions = [eq(sessionEventState.sessionId, sessionId)];
     if (urgency) conditions.push(eq(monitorEvents.urgency, urgency));
@@ -3036,6 +3155,7 @@ export class RuntimeStore {
       .where(
         and(
           ...conditions,
+          eventWorkspaceCondition(workspacePath),
           isNull(sessionEventState.acknowledgedAt),
           or(
             and(
@@ -3056,15 +3176,16 @@ export class RuntimeStore {
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
-    return rows.map(({ event, state }) => {
-      const record = rowToEvent(event);
+    return rows.flatMap(({ event, state }) => {
+      const record = readDeliveryEvent(event);
+      if (!record) return [];
       const messageState = messageStateForProjection(state, nowMs);
       if (messageState === 'needs-attention') {
         record.title = 'Message needs-attention (acknowledgement required)';
       } else if (state.messageDueAtMs !== null) {
         record.title = 'Message resurfaced (acknowledgement required)';
       }
-      return record;
+      return [record];
     });
   }
 
@@ -3097,15 +3218,16 @@ export class RuntimeStore {
    * blast radius to those rows and CANNOT touch a real, pre-existing event that
    * merely shares the same watched path (e.g. an earlier unacked delete on a
    * literal-glob monitor). `monitorId` is applied as a defense-in-depth guard so
-   * a stray id belonging to another monitor is ignored rather than deleted.
+   * a stray id belonging to another monitor is ignored. A workspace string
+   * selects events in that workspace plus global events, as in
+   * {@link listEvents}. An explicit null selects global events only.
    *
    * This is a targeted retraction of KNOWN-synthetic events — a file verify
    * itself created and deleted — NOT a general delivery-suppression path; never
    * point it at real monitored events.
    *
-   * @returns the removed event ids (only those that existed and matched
-   *   `monitorId`) and the (deduped) lead-session ids whose projections were
-   *   deleted, so the caller can refresh their hook-state.
+   * @returns the removed event ids and the (deduped) lead-session ids whose
+   *   projections were deleted, so the caller can refresh their hook-state.
    */
   retractObjectEvents(input: {
     workspacePath?: string | null;
@@ -3117,9 +3239,6 @@ export class RuntimeStore {
     if (input.eventIds.length === 0) {
       return { removedEventIds: [], affectedSessionIds: [] };
     }
-    // Resolve the caller's candidate ids to the rows that actually exist AND
-    // belong to this monitor. Deleting only these (never a broad key sweep) is
-    // what keeps a real historical event at the same path from being swept.
     const removedEventIds = db
       .select({ id: monitorEvents.id })
       .from(monitorEvents)
@@ -3127,6 +3246,7 @@ export class RuntimeStore {
         and(
           eq(monitorEvents.monitorId, input.monitorId),
           inArray(monitorEvents.id, input.eventIds),
+          eventWorkspaceCondition(input.workspacePath),
         ),
       )
       .all()
@@ -3603,6 +3723,8 @@ export class RuntimeStore {
       // including when a prior claim has re-anchored it since the caller's read.
       // Supplied text is never authoritative; stale, forged or foreign overlays
       // cannot replace persisted artifacts or the requested recipient's state.
+      // A reservation already selected these identities. Tags can become
+      // unreadable before commit without changing which endpoint was rendered.
       return {
         ...rowToEvent(row.event),
         ...(projectionDiff != null && requestsRecipientDiff

@@ -133,6 +133,7 @@ export type {
 export { SourceRegistry } from './observation/registry.js';
 export { generateMonitorSchema } from './observation/schema-generator.js';
 export { displayObjectKey } from './observation/display.js';
+export { canonicalizeJson } from './observation/json-comparison.js';
 export type {
   ChangeKind,
   JsonSchema,
@@ -292,6 +293,7 @@ export type {
   ObservationHistoryRecord,
   ObservationOutcome,
   OpenSessionInput,
+  TransportBinding,
   PendingDebounceState,
   PendingRollupState,
   RuntimeStatus,
@@ -317,6 +319,7 @@ export {
 
 // Adapters
 export { claudeCodeAdapter } from './adapter/claude.js';
+export { codexAdapter } from './adapter/codex.js';
 export type { AgentRuntimeAdapter } from './adapter/types.js';
 export { createClaudeInterpretAdapter } from './adapter/interpret.js';
 export type {

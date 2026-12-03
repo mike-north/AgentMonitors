@@ -130,8 +130,8 @@ its own checked-in API report. If you change a package's **public** API surface,
 - `apps/cli` (`@agentmonitors/cli`, bin `agentmonitors`) — command surface + the daemon and its
   Unix-socket IPC layer. Thin wrapper over core (per AP6: CLI must not invent behavior the core
   doesn't define). See [`docs/specs/005-cli-reference.md`](docs/specs/005-cli-reference.md).
-- `plugins/source-*` — the three bundled observation sources (`file-fingerprint`, `api-poll`,
-  `schedule`), each a separately published package implementing the source contract.
+- `plugins/source-*` — [bundled observation sources](docs/specs/003-source-plugins.md), each a
+  separately published package implementing the source contract.
 - `apps/website` — public docs site (excluded from `build`/`check`; lags the specs).
 
 ### The core pipeline (read `libs/core/src/runtime/service.ts`)

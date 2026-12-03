@@ -455,11 +455,12 @@ delta for an away recipient).
 
 **Event order and equal-time endpoints.** Event delivery, `net` endpoint selection,
 claimed cursor advancement and event listings order by persisted observation `created_at`
-first, then private SQLite `monitor_events.sequence`. Timestamps remain second-precision;
+first, then private SQLite `monitor_events.sequence`. Observation timestamps remain second-precision;
 this does not recover discarded millisecond observation ordering. The sequence resolves
 only equal persisted timestamps by committed materialization order across writers. A
 later insertion with an earlier observation timestamp does not displace a newer-observed
-endpoint. Public event IDs and `MonitorEventRecord` shapes are unchanged.
+endpoint. Public event IDs and the ordering-related `MonitorEventRecord` fields are unchanged;
+the record also carries the separate acquisition field described in §9.1.
 
 The pure collapse decision consumes candidates already in canonical equal-time order.
 Store pending/unread queries establish this order; preview filtering and transport caps
@@ -883,6 +884,17 @@ same serialized source state. Not-due rollup checks also read and decide under t
 write lock (§4.4), but acquire no source observations and preserve the fresh source checkpoint/time.
 
 Transaction composition is package-private and accepts only implementation-owned synchronous work.
+Both `runRuntimeTransaction` and `withStoreWriter` reject callbacks with `unknown` or `any` return
+types and inferred return branches with a `then` member. The overload assignability check can
+also reject an earlier overload that returns a promise, even when the final overload is synchronous.
+Runtime checks reject returned thenables before commit when TypeScript hides the actual result.
+This applies to an explicit `() => void` type argument, a callback already typed as `() => void`
+or `() => object`, and an earlier promise or thenable overload that later synchronous signatures
+hide. Examples include an earlier promise union or optional `then` member, and an earlier promise
+overload alongside a later `never` signature. Effects scheduled through `queueMicrotask` or a
+discarded promise fall outside the return type. The `@agentmonitors/core:check` target verifies the
+callback types in `writer-callback.type-test.ts`, and `notify-policy-edit.test.ts` verifies runtime
+rejection and rollback at both entry points.
 The exported RuntimeStore API does not expose an executable transaction callback. This does not
 claim that SQLite cancels asynchronous JavaScript effects. Watch batches use the same admission boundary under §2.4.
 
@@ -1204,6 +1216,13 @@ rollup window flush (§4.4), the due check or `observe()`, the runtime drains th
 3. A failed attempt advances the row's persisted backoff and records an `errored` history row,
    and the drain stops: a younger row never completes ahead of an older one.
 4. A `pending` row that is not yet due, or a `terminal` row, stops the drain without an attempt.
+
+Malformed notify state **MUST NOT** prevent an otherwise eligible drain. For example, a due
+retry still materializes from its stored envelope after reopening a database with an invalid
+suppression timestamp on that monitor. Tick and watch startup then leave the malformed row
+intact and refuse newer notify processing or source input for that route. Startup publishes
+the committed retry in hook state even if the watcher cannot start.
+Verified by `libs/core/src/runtime/retry-drain.test.ts`.
 
 Before steps 2–4 apply to a row, a row whose observation is a verify artifact with cleanup
 authority in effect (§2.8) is dropped rather than drained: it is removed from the outbox, whatever
@@ -1531,11 +1550,29 @@ This split is important: source plugins own change-detection state, while the ru
 `(monitorId, workspacePath)`, never `monitorId` alone. The global database can
 hold the same monitor id in unrelated workspaces, so every runtime read/write of
 monitor state names its workspace scope (the tick loop, `ingest()`,
-`scheduleForMonitor()`, the watch path, and `explain`/`doctor` all thread it
+the watch path, and `explain`/`doctor` all thread it
 through). See the [`monitor_state` schema](#monitor_state) for the key, the
 NULL-safe uniqueness, and the one-time re-baseline migration.
 
 **Restart-safety / upgrade backfill (issue #109):** When a persisted `notifyState.pendingDebounce` or `notifyState.pendingRollup` batch is hydrated on daemon restart, envelopes written before the range-urgency upgrade may lack an `effectiveUrgency` field. The runtime **MUST** backfill it on hydration using `effectiveObservationUrgency(monitor, observation)` so that the materialized `monitor_events.urgency` row is never written with an undefined value. `effectiveObservationUrgency` degrades cleanly when the hydrated monitor snapshot itself lacks `urgencyMax` (old monitor): the `URGENCY_BY_RANK[NaN] ?? lo` fallback returns the monitor's base urgency. The `pendingRollup` batch survives daemon restarts and flushes on the next window opening (BP1; [§4.4](#44-scheduled-rollup-pace-mode-current)).
+
+**Malformed notify state (_current_).** A state read **MUST** validate the persisted runtime-owned
+fields, including the structure of held batches and each held observation's title and timestamp.
+Invalid JSON, JSON `null`, and an invalid state
+shape **MUST** produce a diagnostic naming the monitor and workspace and leave the row intact.
+`doctor` **MUST** continue to report readable holds in the same workspace, including after reopening
+the database. `monitor explain` reports malformed state as a notify-stage failure. For example, if
+`broken` has a truncated JSON cell and `held` has a valid debounce batch, `doctor` reports the
+diagnostic for `broken` alongside the accepted observations for `held`. Explain retains the
+monitor's persisted observations, events, and projections. When the definition is missing or
+rejected, this fallback retains only projections of events from the requested workspace or
+workspace-agnostic events, for recipients in the requested workspace or global sessions. The
+displayed event history limit applies only to events. Tick and watch startup isolate a malformed
+read to its route even if the workspace scan saw readable state. The runtime continues
+to treat plugin-owned `sourceState` as opaque JSON.
+
+Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and
+`libs/core/src/runtime/persisted-json-isolation.test.ts`.
 
 Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/inbox/schema.ts` — `monitorState` table (lines 98–105).
 
@@ -1709,9 +1746,11 @@ Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle bra
 
 ### 4.3 Debounce semantics
 
-For `debounce`: incoming observations are accumulated in a pending batch; each new observation resets the batch's `dueAt` time to `observedAt + settle-for`; a later runtime tick at or after that due time flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
+For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation (§4.1) and policy edits (§4.6) may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
 
 Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush path (lines 499–508) and accumulation paths (lines 540–561).
+
+For example, a source returning at 12:00:05.123 with a 15-second debounce has a natural deadline of 12:00:20.123, regardless of when its tick began. `poll-admission.test.ts` checks delayed acquisition, the deadline, and reopening the store.
 
 The pending debounce state uses the `PendingDebounceState` shape: `{ observations: StoredObservationEnvelope[]; dueAt: string }`.
 
@@ -2144,6 +2183,21 @@ JSON.
 
 Each emitted observation becomes one row in the `monitor_events` table. The runtime **MUST** persist at least: `id`, `workspacePath`, `monitorId`, `sourceName`, `urgency`, `title`, `body`, `summary`, `payload`, `snapshotMetadata`, `snapshotText`, `diffText`, `objectKey`, `queryScope`, `tags`, `createdAt`.
 
+**Event tags (_current_).** The reader **MUST** accept JSON arrays of strings, including the
+legacy `[]` default. An event tag filter **MUST** match whole array elements. For example, a malformed
+cell containing the JSON string `"alpha"` cannot match a filter for `alp`. Scope and session-baseline
+predicates run before reading tags. History **MUST** return all matching rows and identify any
+included event with damaged tags via `tagsError`. The `tags` array is empty on a diagnostic record
+for compatibility with consumers of the event type. A direct lookup of that single event reports
+its ID in an error.
+Delivery selection **MUST** leave events with unreadable tags pending and continue to select readable
+siblings, including when the delivery has space for only one event. If a cell is damaged after a
+reservation, commit still accounts for the event identities already selected, including the net
+endpoint and its suppressed siblings. `doctor` reports damaged tags on events visible to
+workspace-level history and retains its monitor rollups. These reads leave the stored event and its
+tags intact.
+Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and `persisted-json-isolation.test.ts`.
+
 The event row, every matching lead-session projection, any first-recipient cursor seed, and the
 event's snapshot form one synchronous durable materialization unit. They **MUST** commit in one
 immediate SQLite transaction or all roll back. Optional Interpret work begins only after that
@@ -2439,6 +2493,11 @@ dormancy trigger by inactivity**:
   explicit close. This releases the session's session-scoped resources — notably its **ephemeral
   monitors**, which are reaped ([007 §4.4](./007-agent-facing-interaction.md)) — so a vanished
   session cannot keep firing watches indefinitely.
+- If retirement encounters malformed notify state, the tick **MUST** report the affected monitor and
+  workspace, roll back that owner's retirement, and skip its ephemeral evaluations for that tick.
+  Other owners can retire and other monitors can proceed. For example, a stale owner with an invalid
+  suppression timestamp cannot prevent a second stale owner from retiring or a persistent monitor
+  from releasing its due debounce batch. Verified by `persisted-json-columns.test.ts`.
 - This is a **per-session** transition and **MUST NOT** be conflated with the daemon-wide idle
   self-termination of [§10.2](#102-daemon-run--continuous-loop--unix-socket-server), which stops the
   whole daemon only after **all** of a workspace's sessions are inactive for `--reap-after-ms`. One
@@ -2533,6 +2592,11 @@ accounted for, including routes observed for a global owner. Already materialize
 Repeated retirement preserves the first receipt. Receipts survive database reopen and are listed
 independently of active declarations; they do not depend on observation-history retention.
 
+Before replacing a hold with a receipt, retirement **MUST** validate its captured monitor, route,
+pacing semantics, and effective urgency when present. An unreadable timestamp or incomplete capture rolls back retirement and
+keeps the original row for diagnosis. Legacy envelopes that lack optional range-urgency fields
+remain valid. Verified by `libs/core/src/runtime/held-notify-report.test.ts`.
+
 Admission re-reads the ephemeral declaration and its declaring session under the immediate SQLite
 writer transaction, before changing notify state, the source checkpoint or observation clock, or
 materializing events. Both records must still be active and belong together. A result returned by
@@ -2558,6 +2622,10 @@ For each projected event, the runtime tracks session-specific delivery state via
 - **Acknowledged:** `acknowledgedAt IS NOT NULL`. The session explicitly marked the event read.
 
 This distinction matters because a claimed event may still need user or agent attention later.
+
+Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
+It therefore acknowledges projections for malformed tags as well as readable siblings, while
+preserving the existing exclusions for active reservations and suppressed projections.
 
 Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/inbox/schema.ts` — `sessionEventState` columns (lines 86–96).
 
@@ -2677,6 +2745,10 @@ The runtime supports three delivery lifecycles as the `DeliveryLifecycle` union 
 
 Verified: `libs/core/src/runtime/types.ts` — `DeliveryLifecycle` (lines 18–22).
 
+The runtime may receive a delivery-decision clock for deterministic evaluation. It applies to
+eligibility previews, claims, reservations and diagnosis; reservation expiry still uses wall time.
+When no clock is supplied, delivery eligibility uses the current time.
+
 `AgentLifecycleEvent` is a broader union that also includes `session-opened`, `session-dormant`, `turn-ended`, and `pre-compact`. These additional events are used by the adapter hook map but do not correspond to delivery claim points.
 
 Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent` (lines 9–16).
@@ -2708,6 +2780,10 @@ urgency edits, multiple monitors sharing an object key, independent reminder coa
 ### 9.1 High urgency
 
 At `turn-interruptible`, the runtime **MUST** deliver all pending high-urgency events that have aged past the 15-second settle window (`DEFAULT_HIGH_URGENCY_SETTLE_MS`). The delivery payload **MUST** summarize the concrete events (titles and summaries), not just emit a generic reminder. The `DeliveryClaim` will have `mode: 'delivery'` and include a populated `events` array.
+
+For a poll with a recorded acquisition time, the age window starts when `observe()` returned, persisted separately at millisecond precision and retained across restart and materialization retry. The tick remains the event's observation time for provenance, ordering, cursors and history. Older events have no acquisition time: their source delay cannot be recovered, so the runtime uses the final millisecond of the recorded observation second as the best available bound. For example, a legacy event recorded at 12:00:00 is eligible at 12:00:15.999, not 12:00:15.998. The acquisition guarantee applies to observations recorded with the new timestamp; the legacy rule does not compensate for source delay. Hook-state eligibility and delivery diagnosis use the same origin. Direct posts retain their immediate eligibility (§7.2).
+
+An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `poll-admission.test.ts` checks this boundary for two recipients after reopening; `delivery-clock.test.ts` covers the legacy boundary and the shared decision surfaces.
 
 Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, and `diffText`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
 
@@ -2793,6 +2869,8 @@ reminder to a later call:
   reminder is being withheld by a concurrent unsettled high-urgency event, and independently still
   reports `no-new-work` only when no fresh work remains, and `reserved-in-flight`
   while a same-band reservation is active. Older claims do not withhold a fresh reminder.
+  The actual claim is session-wide. If work from another workspace is the only blocker for a
+  local reminder, hook debug omits that hold.
 
 Verified: `libs/core/src/runtime/service.ts` — `decideDelivery()`'s `turn-interruptible` branch computes `normalReminderDue` before the settled-high branch; when both are due it folds `normalPending` into the high branch's `candidates`, appends `COALESCED_NORMAL_SUFFIX` to the claim's `message`, and sets `coalescedReminder`; when a fully-due reminder exists but `highUnread.length > 0` with nothing settled, it returns no delivery (withheld) rather than firing the reminder standalone. `previewCoalescedReminder` (core) / `previewCoalescedReminderClient` (CLI) mirror the same due-check read-only for transport sizing. `diagnoseHookDelivery`'s `classifyCoalescingWithheldHold` (`hook-delivery-diagnosis.ts`) reports the withheld-by-settle-window case; `classifyReminderHold` is now evaluated unconditionally (not gated on `settledHighCount === 0`). `renderHookDelivery` (`apps/cli/src/hook-deliver-render.ts`) and `renderChannelEvent` (`apps/cli/src/channel-render.ts`) render `claim.coalescedReminder` as a cap-reserved footer after the packed event block(s). Proven by the "coalesces a due normal-urgency reminder..." / "holds a due normal-urgency reminder while a sibling high-urgency event is still inside its settle window, then coalesces both once it settles (issue #441 review finding 1)" / urgency-mixing-guard cases in `libs/core/src/runtime/service.test.ts`; the `previewCoalescedReminder` cases in `libs/core/src/runtime/hook-cap-redelivery.test.ts`; the withheld/fresh-batch-alongside-settled-high cases in `libs/core/src/runtime/diagnose-hook-delivery.test.ts` and `hook-delivery-diagnosis.test.ts`; and the reminder-footer rendering/sizing cases in `apps/cli/src/hook-deliver-render.test.ts` and `apps/cli/src/channel-render.test.ts`.
 
@@ -3014,9 +3092,31 @@ Verified: `apps/cli/src/input-limits.test.ts`,
 `apps/cli/src/input-limits.integration.test.ts` (spawned daemon, two sessions,
 raw sockets, exact boundaries), and `apps/cli/src/daemon-ipc.test.ts`.
 
+**Method contracts (_current_).** Each dispatched method MUST use its entry in
+`apps/cli/src/daemon-methods.ts` for server-side parameter validation and
+client-side reply decoding. The CLI client derives its parameter and return types
+from the method name. A request chosen from several methods MUST carry the
+parameters for the selected method in the same tuple. The wire remains JSON.
+For example, `session.list` row `baselineAt` and `events.list` row `createdAt`
+travel as ISO strings and reach the CLI client as `Date` objects. Populated
+`acquiredAt` values follow the same rule and explicit `null` stays `null`. Legacy
+optional fields may be absent, and empty delivery claims remain `null`. A
+legacy `hook.reserve` reply containing only `reservationId` and `claim` MUST
+remain usable for delivery and commit.
+
+Reply decoding MUST preserve the relative wire order of retained object keys
+at every level. CLI presentation applies its existing field order after
+decoding. For example, a live `monitor explain` report renders event keys in
+wire order and projects retry records with `lastError` after `updatedAt` in
+both JSON and TOON.
+
+Verified by the CLI's `tsc` check of `apps/cli/src/daemon-ipc.type-test.ts` and
+the socket tests in `apps/cli/src/daemon-ipc.test.ts` and
+`apps/cli/src/daemon-client-compat.integration.test.ts`.
+
 ### 10.5 Exposed socket commands
 
-The daemon socket exposes the following commands (the `DaemonMethod` enum):
+The daemon socket exposes the following commands from the method table:
 
 | Method                           | Description                                                                                                        |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -3028,6 +3128,7 @@ The daemon socket exposes the following commands (the `DaemonMethod` enum):
 | `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                 |
 | `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                |
 | `events.ack`                     | Acknowledges events for a session                                                                                  |
+| `events.retractObject`           | Retracts explicit event IDs for a monitor and returns the number of rows removed                                   |
 | `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`                      |
 | `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                           |
 | `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                      |
@@ -3035,7 +3136,28 @@ The daemon socket exposes the following commands (the `DaemonMethod` enum):
 | `verifyArtifacts.register`       | Registers exact ownership of a verify scratch artifact before it is created (§2.8); returns `VerifyArtifactRecord` |
 | `verifyArtifacts.requestCleanup` | The owner's cleanup request after its proof (§2.8); returns `VerifyArtifactCleanupResult`                          |
 
-Verified: `apps/cli/src/daemon-ipc.ts` — `daemonMethodSchema` (lines 51–78); `handleRequest()` (lines 698–916).
+**Event workspace filtering (_current_).** Like in-process `runtime.listEvents`,
+`events.list` with a `workspacePath` string MUST return only matching rows whose
+workspace path equals that string or is `NULL` (global). Omitting `workspacePath`
+applies no workspace predicate. For example, if rows in workspaces A and B and a
+global row all match the monitor ID and object key, a sessionless query scoped to
+A returns the A row and the global row. The same query without a workspace
+returns all three.
+
+The complete dispatch table is in `apps/cli/src/daemon-methods.ts`.
+The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
+and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
+
+**Explicit-ID retraction (_current_).** `events.retractObject` MUST apply the same
+event workspace predicate as `events.list` to the supplied IDs for the requested
+monitor. A supplied `workspacePath` string matches rows in that workspace and
+global (`NULL`) rows. Omitting `workspacePath` applies no workspace predicate.
+For example, given IDs for workspace A, workspace B, and a global row for the
+same monitor, a request scoped to A removes the A and global rows, returns
+`{ removed: 2 }`, and leaves the B row intact.
+
+Verified: `libs/core/src/runtime/store.ts` (`retractObjectEvents`) and the socket
+regression test in `apps/cli/src/daemon-ipc.test.ts`.
 
 ### 10.6 CLI commands that round-trip through the socket
 
@@ -3167,29 +3289,57 @@ outcomes (Refs #574).
 
 The method MUST NOT mutate runtime state. **It MUST scope to the requested workspace.** The inbox DB
 is global (not per-workspace), so the same `monitorId` can exist in multiple workspaces; the
-materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events)
-and the delivery stage filters projections to that workspace's sessions (plus global sessions), so
-one workspace's report never counts another workspace's events or projections. If events exist but
-there is no lead session matching the workspace (including global sessions), the delivery stage
-reports that no lead session is registered. If the daemon socket is unavailable, the CLI does **not**
-fabricate a scheduling failure: because `explainMonitor` is a pure read over the persisted store, the
+materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events).
+The explain delivery stage and the doctor delivery rollup MUST scope projections to both sides:
+the event must belong to the requested workspace or have no workspace, and the recipient must
+belong to the requested workspace or be global. For example, a global lead's projection of a
+workspace B event is excluded from diagnostics for workspace A, while its projections of workspace
+A and workspace-agnostic events are included. Verified by `explain-projection-workspace.test.ts`
+(Refs #725).
+
+_Current._ Explain's reminder counts and workspace-requested hook diagnoses MUST count only
+the session's events in that workspace and workspace-agnostic events, including claimed,
+pending and reserved work. For example, a global session's workspace B event cannot add a
+low-urgency hold to workspace A, while a workspace-agnostic event remains visible in both.
+An unscoped hook diagnosis retains its session-wide view. The event's stored workspace provides
+the scope, including after reopening existing databases. `workspace-diagnosis.test.ts` checks
+both workspace reports and global events after reopening (Refs #748).
+
+Scoped `hook.diagnose`, `monitor.explain` and `doctor.report` daemon replies confirm the applied
+`workspacePath`. An empty workspace path is rejected in the request. A missing or different
+confirmation fails `monitor explain` and `doctor` with a restart message and no local database
+read. Hook debug reports the diagnosis error on stderr after attempting delivery. Unscoped
+legacy hook requests retain their original reply shape.
+
+Delivery event summaries carry the stored producer workspace so hook debug can count the
+workspace and global events in the reservation and settled-event recheck. A null workspace
+denotes a global event. A missing workspace leaves the event out of those counts. Workspace
+metadata affects diagnostics only. Delivery selection, sizing and stdout remain session-wide.
+The cap diagnostic uses the recheck's same remainder predicate as the pending-work marker. It
+reports scoped reservation and remainder counts when the remainder includes scoped events; otherwise
+it reports deferral without counts. The earlier sizing preview does not supply diagnostic counts.
+
+If events exist but there is no lead session matching the workspace (including global sessions),
+the delivery stage reports that no lead session is registered. If the daemon socket is unavailable,
+the CLI does **not** fabricate a scheduling failure: because `explainMonitor` is a pure read over the persisted store, the
 CLI runs the **same** method in-process against the local SQLite DB (`explainMonitorInProcess`) and
 returns the real per-stage diagnosis built from the last persisted tick (#150). A monitor that fired
 before the daemon stopped is therefore diagnosed truthfully — never reported as a false scheduling
 failure. Only when the daemon is unreachable **and** the store holds no persisted state for the
 monitor (no `observation_history` and no `monitor_events` rows) does the CLI emit an actionable
 remediation message instead of a report ([005 §6](./005-cli-reference.md)). The in-process fallback
-fires **only** for a genuine connection failure (socket refused/absent or request timeout); a
-daemon-side application error is surfaced verbatim rather than masked as "daemon not running".
+fires **only** when a connection failure prevents the request from being sent (socket refused or
+absent, or connection timeout). If no reply arrives after sending, the command exits 1
+with the daemon connection error.
 
 ## 11. Agent Integration (Adapters)
 
 ### 11.1 The `AgentRuntimeAdapter` contract
 
-Every agent integration is defined as an `AgentRuntimeAdapter` object with four members:
+Every host integration is defined as an `AgentRuntimeAdapter` object with five members:
 
 - `name: string` — unique identifier for the adapter
-- `hookEventMap: Record<AgentLifecycleEvent, string>` — maps each `AgentLifecycleEvent` to the string hook name used by the target agent runtime
+- `hookEventMap: Partial<Record<AgentLifecycleEvent, string>>` — maps supported lifecycle events to host hook names for bookkeeping; unsupported points are omitted and a mapping does not guarantee advisory injection
 - `defaultHookStatePath(input): string` — computes the default path for the hook-state file
 - `createSessionInput(input): OpenSessionInput` — builds the `OpenSessionInput` to pass to `runtime.openSession()`
 - `materializeHookState(state): Record<string, unknown>` — serializes `SessionHookState` to a JSON-serializable object for writing to disk
@@ -3198,7 +3348,7 @@ Verified: `libs/core/src/adapter/types.ts` — `AgentRuntimeAdapter` interface (
 
 ### 11.2 The `claudeCodeAdapter`
 
-The only built-in adapter is `claudeCodeAdapter` (name: `'claude-code'`). It is registered by default in `AgentMonitorRuntime` and is the adapter used by all CLI commands.
+The built-in exports are `claudeCodeAdapter` (name: `'claude-code'`) and `codexAdapter` (name: `'codex'`). `claudeCodeAdapter` is registered by default in `AgentMonitorRuntime` and is the adapter used by the current CLI commands.
 
 The `hookEventMap` maps delivery and session lifecycle events to Claude Code hook names:
 
@@ -3218,7 +3368,7 @@ The delivery lifecycles (`turn-interruptible` → `PreToolUse`, `turn-idle` → 
 
 ### 11.3 Hook-state path derivation
 
-The default hook-state path is derived by `defaultHookStatePath()`:
+The Claude default hook-state path is derived by `defaultHookStatePath()`:
 
 ```text
 <workspace-or-cwd>/.agentmonitors/sessions/<encoded-host-session-id>/hook-state.json
@@ -3226,9 +3376,13 @@ The default hook-state path is derived by `defaultHookStatePath()`:
 
 `<workspace-or-cwd>` is `input.workspacePath` if provided, otherwise `process.cwd()`.
 
+Codex uses the separate `.agentmonitors/codex-sessions/` directory with the
+same encoded ID and filename. The directories keep projections isolated when
+both hosts use the same session ID. Explicit hook-state paths remain caller-owned.
+
 `<encoded-host-session-id>` is the `hostSessionId` with each character that is not in `[A-Za-z0-9_-]` replaced by `~<hex-codepoint>` (zero-padded to 2 digits). The strings `.` and `..` are additionally escaped to prevent path traversal. An empty encoded result becomes `_empty`.
 
-Verified: `libs/core/src/adapter/claude.ts` — `safeSessionPathSegment()` (lines 4–27); `defaultHookStatePath()` (lines 40–49).
+Verified: `libs/core/src/adapter/hook-state-path.ts` and the host adapters.
 
 > **Status: current** (Refs #336). `.agentmonitors/` is host-agnostic runtime state, not
 > source-controlled project content: `defaultHookStatePath()` derives its location, and `refreshHookState()` creates it (via `writeJsonAtomic()`'s parent-`mkdir`) the moment a session
@@ -3247,7 +3401,44 @@ Verified: `libs/core/src/adapter/claude.ts` — `safeSessionPathSegment()` (line
 
 `materializeHookState()` passes through all `SessionHookState` fields unchanged. The on-disk JSON object therefore contains: `sessionId`, `updatedAt`, `unread` (with `low`, `normal`, `high`, `total`), `hasPendingHigh`, `hasPendingNormal`, `hasPendingLow`, `latestHighTitles`.
 
-Verified: `libs/core/src/adapter/claude.ts` — `materializeHookState()` (lines 71–81).
+Verified: `libs/core/src/adapter/claude.ts` and `libs/core/src/adapter/codex.ts` — `materializeHookState()`.
+
+### 11.5 Codex adapter (_target_)
+
+The lifecycle mapping and hook-state projection are implemented in
+`libs/core/src/adapter/codex.ts`. Active steering, reservation-wide wake decisions,
+and control binding verification are current. On Codex 0.172.0, the transport MUST release idle
+work to hooks. `wake-on-delivery` has no effect on that version. Safe idle injection and waking
+remain target for a host that enforces idle acceptance.
+Session records can persist a verified control socket
+path and thread identity as a complete binding. Omission preserves a binding on
+same-workspace refresh; a workspace change without a fresh binding or an explicit
+null clears it. Materialized monitor events retain their revision's
+`wake-on-delivery` permission, with legacy events defaulting to false.
+
+A second, Codex adapter serves CLI and desktop with the lifecycle and fallback contract in
+[006 §11.3](./006-agent-integration.md#113-the-matrix) and
+[§11.4](./006-agent-integration.md#114-cli-vs-desktop-surfaces). Its app-server transport is
+specified in [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+Push requires a lead session's hook ID and workspace to be verified against a loaded thread on the
+shared control socket at session open and revalidated on reconnect; other sessions retain hooks.
+The runtime supplies each live reservation's wake decision under the canonical permission and
+revision rules in [001 §3.8](./001-monitor-definition.md#38-wake-on-delivery-target); the decision
+does not change urgency or settling.
+
+At an idle boundary the transport requests `turn-interruptible` through the shared reservation path
+first, so the runtime decides settled high and normal work using §9.1, §9.2 and
+[§9.1.1](#911-cross-monitor-coalescing-window-issue-441), including withholding normal while high
+settles and combining a due normal reminder with settled high. After resolving that reservation, a
+transport with host-enforced idle injection MUST recheck that the thread is idle before requesting
+`turn-idle` through the same path for low work (§9.3). On Codex 0.172.0 the transport uses the
+original idle observation to request `turn-idle` and releases any resulting reservation to hooks.
+A null decision does not authorize inventing a claim. During an active turn, a
+normal-only reservation MUST be released immediately and MUST NOT be re-attempted for push until
+idle, leaving its rows available to hooks. Only settled high and its coalesced normal reminder may
+push mid-turn. Standalone normal and low may push on Codex only when the host enforces idle
+acceptance. Claude can surface standalone normal mid-turn. The hosts share urgency, settling,
+coalescing and claim-state semantics, while this push timing differs. Idle injection does not wake.
 
 ## 12. Relationship to the Legacy Inbox Model
 
@@ -3318,27 +3509,28 @@ Verified: `libs/core/src/inbox/schema.ts` (entire file); `libs/core/src/inbox/db
 
 Corresponds to the `monitorEvents` Drizzle table. One row per materialized observation. Rows are immutable after insertion.
 
-| Column                   | Type                     | Notes                                           |
-| ------------------------ | ------------------------ | ----------------------------------------------- |
-| `sequence`               | INTEGER PK AUTOINCREMENT | Private equal-time materialization tie-break    |
-| `id`                     | TEXT NOT NULL UNIQUE     | Public ULID identity                            |
-| `workspace_path`         | TEXT nullable            | Path to the workspace; `NULL` for global events |
-| `monitor_id`             | TEXT NOT NULL            | Stable monitor identifier                       |
-| `source_name`            | TEXT NOT NULL            | Source plugin name                              |
-| `urgency`                | TEXT NOT NULL            | `low \| normal \| high`                         |
-| `title`                  | TEXT NOT NULL            |                                                 |
-| `body`                   | TEXT NOT NULL            | Defaults to `''`                                |
-| `summary`                | TEXT NOT NULL            | Defaults to `''`                                |
-| `payload`                | TEXT NOT NULL            | JSON; defaults to `{}`                          |
-| `snapshot_metadata`      | TEXT NOT NULL            | JSON; defaults to `{}`                          |
-| `snapshot_text`          | TEXT nullable            | Full snapshot content if provided               |
-| `diff_text`              | TEXT nullable            | Line-level diff vs. previous snapshot           |
-| `object_key`             | TEXT nullable            | Snapshot and diff keying                        |
-| `query_scope`            | TEXT NOT NULL            | JSON; defaults to `{}`                          |
-| `tags`                   | TEXT NOT NULL            | JSON array; defaults to `[]`                    |
-| `created_at`             | INTEGER NOT NULL         | Observation timestamp                           |
-| `admission_sequence`     | INTEGER nullable         | Retry admission position; see below (§2)        |
-| `definition_fingerprint` | TEXT nullable            | Observing definition's fingerprint (§5.3)       |
+| Column                   | Type                     | Notes                                                                                                          |
+| ------------------------ | ------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `sequence`               | INTEGER PK AUTOINCREMENT | Private equal-time materialization tie-break                                                                   |
+| `id`                     | TEXT NOT NULL UNIQUE     | Public ULID identity                                                                                           |
+| `workspace_path`         | TEXT nullable            | Path to the workspace; `NULL` for global events                                                                |
+| `monitor_id`             | TEXT NOT NULL            | Stable monitor identifier                                                                                      |
+| `source_name`            | TEXT NOT NULL            | Source plugin name                                                                                             |
+| `urgency`                | TEXT NOT NULL            | `low \| normal \| high`                                                                                        |
+| `title`                  | TEXT NOT NULL            |                                                                                                                |
+| `body`                   | TEXT NOT NULL            | Defaults to `''`                                                                                               |
+| `summary`                | TEXT NOT NULL            | Defaults to `''`                                                                                               |
+| `payload`                | TEXT NOT NULL            | JSON; defaults to `{}`                                                                                         |
+| `snapshot_metadata`      | TEXT NOT NULL            | JSON; defaults to `{}`                                                                                         |
+| `snapshot_text`          | TEXT nullable            | Full snapshot content if provided                                                                              |
+| `diff_text`              | TEXT nullable            | Line-level diff vs. previous snapshot                                                                          |
+| `object_key`             | TEXT nullable            | Snapshot and diff keying                                                                                       |
+| `query_scope`            | TEXT NOT NULL            | JSON; defaults to `{}`                                                                                         |
+| `tags`                   | TEXT NOT NULL            | JSON array; defaults to `[]`                                                                                   |
+| `created_at`             | INTEGER NOT NULL         | Observation timestamp                                                                                          |
+| `acquired_at_ms`         | INTEGER nullable         | Poll source-return time in epoch milliseconds; separate from `created_at`, NULL for legacy and non-poll events |
+| `admission_sequence`     | INTEGER nullable         | Retry admission position; see below (§2)                                                                       |
+| `definition_fingerprint` | TEXT nullable            | Observing definition's fingerprint (§5.3)                                                                      |
 
 `admission_sequence` is set only on an event completed from the retry outbox: the position its
 retry reserved in the materialization order when it was queued (`0` for a retry queued before

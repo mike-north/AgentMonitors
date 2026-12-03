@@ -1,0 +1,26 @@
+/**
+ * Package-relative paths shared by the parallel and serial Vitest configs.
+ * @internal
+ */
+export const serialTestFiles = [
+  'src/concurrent-spawn.test.ts',
+  'src/input-limits.integration.test.ts',
+  'src/detached-spawn.test.ts',
+  'src/commands/daemon-detach.integration.test.ts',
+  'src/commands/daemon-crash-recovery.integration.test.ts',
+  'src/commands/daemon-restart-sweep.integration.test.ts',
+  'src/commands/daemon-ingress-kill-fault.integration.test.ts',
+  'src/commands/daemon-retry-kill-fault.integration.test.ts',
+  'src/commands/verify.integration.test.ts',
+  // Waits for a real channel subprocess to exit on its own.
+  'src/channel-shutdown.integration.test.ts',
+  // Installed hooks and daemon IPC require the serial subprocess budget.
+  'src/delivery-parity.integration.test.ts',
+  'src/commands/transport-health.integration.test.ts',
+  'src/commands/held-notify.integration.test.ts',
+  // Preset subprocess captures share the daemon suites' CPU-isolation need.
+  'src/commands/pr-alerting-presets.test.ts',
+  // Caller-exit timing is measured in a real subprocess.
+  'src/commands/source-command-lifetime.test.ts',
+  'src/commands/daemon-reaper-lease.integration.test.ts',
+];

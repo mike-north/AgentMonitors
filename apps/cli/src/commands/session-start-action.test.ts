@@ -49,7 +49,7 @@ vi.mock('../runtime-client.js', () => ({
   listSessionsClient: vi.fn(),
   openSessionClient: vi.fn(),
   previewCoalescedReminderClient: vi.fn().mockResolvedValue(undefined),
-  previewSettledHighDeliveryClient: vi.fn(),
+  previewSettledHighDeliveryClient: vi.fn().mockResolvedValue([]),
   releaseDeliveryClient: vi.fn(),
   reserveDeliveryClient: vi.fn(),
 }));

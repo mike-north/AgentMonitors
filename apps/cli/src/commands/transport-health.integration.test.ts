@@ -16,7 +16,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writeLocalState } from '../local-state.js';
 import { callDaemon } from '../daemon-ipc.js';
-import type { HookDeliveryDiagnosis } from '@agentmonitors/core';
+import { ensurePrivateDir } from '@agentmonitors/core';
 
 /**
  * Delivery-transport health, driven through the real CLI (issue #425).
@@ -320,14 +320,14 @@ This monitor fires on a schedule.
     return { dir, monitorsRoot, dataHome, socketPath, env };
   }
 
-  /** Seed a heartbeat exactly as a transport process would have written one. */
+  /** Seed a record in a private registry, retaining overrides for diagnostic cases. */
   function seedHeartbeat(
     fixture: TransportFixture,
     transport: 'hook' | 'channel',
     overrides: Record<string, unknown> = {},
   ): void {
     const registry = path.join(fixture.dataHome, 'agentmonitors', 'transports');
-    mkdirSync(registry, { recursive: true });
+    ensurePrivateDir(registry);
     const hostSessionId =
       (overrides['hostSessionId'] as string) ?? HOST_SESSION;
     const record = {
@@ -453,7 +453,7 @@ This monitor fires on a schedule.
       expect(result.stdout).not.toContain('[workspace-mismatch]');
       expect(result.stdout).not.toContain('NOT deliverable');
 
-      // Delivery success cannot conceal a failed workspace configuration check.
+      // Disabling the workspace makes a previously observed hook unusable.
       writeLocalState(fixture.dir, {
         enabled: false,
         socket: fixture.socketPath,
@@ -465,9 +465,19 @@ This monitor fires on a schedule.
       );
       expect(disabled.exitCode).toBe(1);
       expect(JSON.parse(disabled.stdout)).toMatchObject({
-        deliverable: true,
+        deliverable: false,
         checks: expect.arrayContaining([
           expect.objectContaining({ name: 'project-enabled', status: 'fail' }),
+          expect.objectContaining({ name: 'delivery-verdict', status: 'fail' }),
+        ]),
+        transports: expect.arrayContaining([
+          expect.objectContaining({
+            name: 'hook',
+            healthy: false,
+            problems: expect.arrayContaining([
+              expect.objectContaining({ code: 'hook-workspace-disabled' }),
+            ]),
+          }),
         ]),
       });
     } finally {
@@ -788,7 +798,7 @@ This monitor fires on a schedule.
         } | null;
       };
       const diagnose = () =>
-        callDaemon<HookDeliveryDiagnosis>(
+        callDaemon(
           'hook.diagnose',
           {
             sessionId,

@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Database as BetterSQLiteClient } from 'better-sqlite3';
+import Database, { type Database as BetterSQLiteClient } from 'better-sqlite3';
 import { createDb } from '../inbox/db.js';
 import * as monitorScanning from '../parser/scan-monitors.js';
 import { SourceRegistry } from '../observation/registry.js';
@@ -397,7 +397,7 @@ describe('retained-work diagnostics', () => {
  * the bounded corruption boundary rejects an unsupported status explicitly.
  */
 describe('#495 malformed persisted retry status', () => {
-  /** Own every connection and directory, including connections opened after reopen. */
+  /** Own the writer and its on-disk database. */
   function diskFixture() {
     const directory = mkdtempSync(path.join(tmpdir(), 'retry-status-owned-'));
     directories.push(directory);
@@ -412,7 +412,7 @@ describe('#495 malformed persisted retry status', () => {
       });
       return { client, store: new RuntimeStore(db) };
     };
-    return { ...reopen(), reopen };
+    return { ...reopen(), databasePath };
   }
 
   /** Include raw envelope/error bytes as well as every durable column. */
@@ -424,9 +424,30 @@ describe('#495 malformed persisted retry status', () => {
       .all();
   }
 
+  it('makes a nonterminal failure visible to an independent reader before the writer closes', () => {
+    const { store, databasePath } = diskFixture();
+    const readerDb = createDb(databasePath);
+    const readerClient = (
+      readerDb as unknown as { $client: BetterSQLiteClient }
+    ).$client;
+    cleanups.push(() => readerClient.close());
+    const reader = new RuntimeStore(readerDb);
+    const row = seed(store, '/workspace', false);
+    const failedAt = new Date('2026-10-31T12:00:02Z');
+    store.markMaterializationRetryFailed(row.id, 'new failure', failedAt);
+
+    // Read the supported row before any later write can commit its diagnostics.
+    expect(reader.getMaterializationRetry(row.id)).toMatchObject({
+      status: 'pending',
+      attemptCount: 1,
+      lastError: 'new failure',
+      nextAttemptAt: new Date('2026-10-31T12:00:07Z'),
+    });
+  });
+
   for (const status of ['records', 'bytes', 'blocked']) {
-    it(`rejects persisted ${status} without changing retained rows across reopen`, () => {
-      const { client, store, reopen } = diskFixture();
+    it(`rejects persisted ${status} without changing independently readable retained rows`, () => {
+      const { client, store, databasePath } = diskFixture();
       seed(store, '/workspace', false);
       const damaged = seed(store, '/workspace', true);
       const other = seed(store, '/other', false);
@@ -437,6 +458,10 @@ describe('#495 malformed persisted retry status', () => {
         )
         .run(status, damaged.id);
       const before = durableRows(client);
+      // A separate reader must see the committed bytes while the writer is open.
+      const reader = new Database(databasePath, { readonly: true });
+      cleanups.push(() => reader.close());
+      expect(durableRows(reader)).toEqual(before);
       console.info(
         'persisted-status durable before',
         JSON.stringify({ status, rows: before }),
@@ -466,20 +491,17 @@ describe('#495 malformed persisted retry status', () => {
           records: [{ id: global.id, status: 'terminal' }],
         },
       );
-      client.close();
-      const reopened = reopen();
-      expect(durableRows(reopened.client)).toEqual(before);
       try {
         expect(() =>
-          reopened.store.materializationRetrySummary('retained', '/workspace'),
+          store.materializationRetrySummary('retained', '/workspace'),
         ).toThrow(
           'Cannot summarize materialization retries: unsupported persisted status.',
         );
       } finally {
         // Even a failing rejection assertion must check retained evidence.
-        const after = durableRows(reopened.client);
+        const after = durableRows(reader);
         console.info(
-          'persisted-status durable after reopen',
+          'persisted-status independently readable after diagnosis',
           JSON.stringify({ status, rows: after }),
         );
         expect(after).toEqual(before);

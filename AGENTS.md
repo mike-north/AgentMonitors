@@ -10,7 +10,7 @@ Agent Monitors is a **local-first monitoring system for agentic coding tools**: 
 external changes (file edits, API responses, schedules) into durable, queryable work signals and
 delivers them into tracked agent sessions. A pnpm + Nx monorepo: `libs/core` (`@agentmonitors/core`,
 the host-agnostic engine), `apps/cli` (`@agentmonitors/cli`, bin `agentmonitors`, + the daemon/IPC
-layer), and `plugins/source-*` (the three bundled observation sources).
+layer), and `plugins/source-*` ([bundled observation sources](docs/specs/003-source-plugins.md)).
 
 ## Specifications — consult, don't eagerly read
 

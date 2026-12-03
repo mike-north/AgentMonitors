@@ -388,9 +388,11 @@ describe('hook-deliver-debug line formatters', () => {
   });
 
   it('describeCapDeferral names the deferred-by-cap hold (issue #299 + #334)', () => {
-    const msg = describeCapDeferral(5, 3);
+    const msg = describeCapDeferral(2, 3);
     expect(msg).toContain('deferred-by-cap');
-    expect(msg).toContain('2 of 5');
+    expect(msg).toContain(
+      '2 scoped settled event(s) pending beyond the reservation; 3 scoped event(s) reserved',
+    );
   });
 
   it('describeClaim summarizes a non-null claim, and names null explicitly', () => {
@@ -413,10 +415,10 @@ describe('hook-deliver-debug line formatters', () => {
         },
       ],
     };
-    expect(describeClaim(claim)).toContain('mode=delivery');
-    expect(describeClaim(claim)).toContain('urgency=high');
-    expect(describeClaim(claim)).toContain('events=1');
-    expect(describeClaim(null)).toContain('claim: null');
+    expect(describeClaim(claim, 1)).toContain('mode=delivery');
+    expect(describeClaim(claim, 1)).toContain('urgency=high');
+    expect(describeClaim(claim, 1)).toContain('events=1');
+    expect(describeClaim(null, 0)).toContain('claim: null');
   });
 
   it('describeOutput distinguishes an emitted payload from nothing to emit, and reflects the format', () => {

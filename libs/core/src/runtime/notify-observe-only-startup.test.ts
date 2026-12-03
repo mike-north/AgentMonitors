@@ -15,6 +15,7 @@ import { SourceRegistry } from '../observation/registry.js';
 import type { JsonSchema, ObservationResult } from '../observation/types.js';
 import { validateWatchScope } from '../schema/validate-scope.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 
 /** Source barriers control actual observations, not runtime/admission implementations. */
@@ -326,9 +327,12 @@ async function fixture(mode: 'watch' | 'poll' | 'none') {
         text('healthy', 'healthy', '', 'Healthy'),
       );
     },
-    owners: () =>
-      (runtime as unknown as { notifyPolicyUsers: Map<string, unknown> })
-        .notifyPolicyUsers,
+    ownerCount: () => sourceAdmissionFor(runtime).snapshot().length,
+    hasOwner: (workspacePath: string) =>
+      sourceAdmissionFor(runtime).hasOwners({
+        workspacePath,
+        monitorId: 'held',
+      }),
     async reopen() {
       for (const handle of handles.splice(0)) await handle.stop();
       await Promise.allSettled(tasks);
@@ -428,7 +432,7 @@ for (const failure of ['scope', 'sqlite'] as const) {
       expect(f.oldPollCalls).toBe(0);
       expect(f.healthyFactories).toBe(1);
       await f.reopen();
-      expect(f.owners().size).toBe(0);
+      expect(f.ownerCount()).toBe(0);
     },
   );
 }
@@ -474,7 +478,7 @@ it('tick-rejected scope blocks an existing watcher with held work and drains it 
   expect(f.observeOnlyCalls).toBe(0);
   expect(f.oldPollCalls).toBe(0);
   await f.reopen();
-  expect(f.owners().size).toBe(0);
+  expect(f.ownerCount()).toBe(0);
 });
 
 for (const via of ['tick', 'rescan'] as const) {
@@ -539,7 +543,7 @@ for (const via of ['tick', 'rescan'] as const) {
       expect(f.observeOnlyCalls).toBe(0);
       expect(f.oldPollCalls).toBe(0);
       await f.reopen();
-      expect(f.owners().size).toBe(0);
+      expect(f.ownerCount()).toBe(0);
     },
   );
 }
@@ -602,7 +606,7 @@ for (const blocked of [false, true]) {
       expect(f.oldPollCalls).toBe(2);
       expect(f.observeOnlyCalls).toBe(0);
       expect(f.factories).toBe(0);
-      expect(f.owners().size).toBe(0);
+      expect(f.ownerCount()).toBe(0);
       await f.reopen();
     },
   );
@@ -631,7 +635,7 @@ it('unowned observe-only scope stays untouched even when another local watcher i
       .prepare("SELECT * FROM monitor_state WHERE monitor_id = 'held'")
       .get(),
   ).toEqual(before);
-  expect(f.owners().has(JSON.stringify([f.root, 'held']))).toBe(false);
+  expect(f.hasOwner(f.root)).toBe(false);
   expect(f.observeOnlyCalls).toBe(0);
   expect(f.oldPollCalls).toBe(0);
   expect(f.factories).toBe(0);
@@ -659,8 +663,8 @@ it('same-ID foreign live ownership cannot cause startup to reconcile an unowned 
   expect(local.errors).toEqual([]);
   expect(local.handle.monitorIds).toEqual([]);
   expect(f.state()).toEqual(before);
-  expect(f.owners().has(JSON.stringify([f.root, 'held']))).toBe(false);
-  expect(f.owners().has(JSON.stringify([foreign, 'held']))).toBe(true);
+  expect(f.hasOwner(f.root)).toBe(false);
+  expect(f.hasOwner(foreign)).toBe(true);
   expect(f.observeOnlyCalls).toBe(0);
   expect(f.oldPollCalls).toBe(0);
   await f.reopen();
