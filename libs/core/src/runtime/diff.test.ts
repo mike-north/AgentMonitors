@@ -551,10 +551,12 @@ describe('buildJsonDiff — performance (issue #437 review)', () => {
       'map',
       Symbol.iterator,
     ] as const;
-    const originals = prototypeMethods.map((name) => ({
-      name,
-      descriptor: Object.getOwnPropertyDescriptor(Array.prototype, name)!,
-    }));
+    const originals = prototypeMethods.map((name) => {
+      const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, name);
+      if (!descriptor)
+        throw new Error(`Array.prototype has no ${String(name)}`);
+      return { name, descriptor };
+    });
     try {
       for (const { name, descriptor } of originals) {
         const original = descriptor.value as (...args: unknown[]) => unknown;
