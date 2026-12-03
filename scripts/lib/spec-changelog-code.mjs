@@ -16,9 +16,10 @@ function unquote(line, limit = Infinity) {
 }
 
 /** Keep source line boundaries while omitting literal block content. @internal */
-export function nonCodeLines(text) {
+export function scanCodeLines(text) {
   let fence;
-  return text.split(/\r?\n/u).map((raw) => {
+  let listIndent = 0;
+  const lines = text.split(/\r?\n/u).map((raw) => {
     if (fence) {
       const quoted = unquote(raw, fence.depth);
       if (
@@ -40,8 +41,18 @@ export function nonCodeLines(text) {
       }
     }
     const quoted = unquote(raw);
-    if (/^(?: {4}|\t)/u.test(quoted.line)) return '';
     const list = /^ {0,3}(?:[-+*]|\d+[.)])[ \t]+/u.exec(quoted.line)?.[0] ?? '';
+    if (list) listIndent = list.length;
+    if (/^(?: {4}|\t)/u.test(quoted.line)) {
+      if (
+        !listIndent ||
+        !quoted.line.startsWith(' '.repeat(listIndent)) ||
+        quoted.line.startsWith(' '.repeat(listIndent + 4))
+      )
+        return '';
+      return raw;
+    }
+    if (quoted.line.trim() && !list) listIndent = 0;
     const content = quoted.line.slice(list.length);
     const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(content);
     if (opening && !(opening[1][0] === '`' && opening[2].includes('`'))) {
@@ -55,4 +66,10 @@ export function nonCodeLines(text) {
     }
     return raw;
   });
+  return { lines, unclosedFence: Boolean(fence) };
+}
+
+/** Expose prose lines while preserving their original positions. @internal */
+export function nonCodeLines(text) {
+  return scanCodeLines(text).lines;
 }

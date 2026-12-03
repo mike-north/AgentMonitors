@@ -199,6 +199,92 @@ function navigationProblems(text: string, base: string): string[] {
 }
 
 describe('spec changelog', () => {
+  it.each([
+    ['full reference', '[See][spec]'],
+    ['collapsed reference', '[spec][]'],
+    ['shortcut reference', '[spec]'],
+    ['case and whitespace', '[See][  SOME\n LABEL ]'],
+    ['Unicode case folding', '[Straße]'],
+    ['unmatched code delimiter', '`\n\n[spec]'],
+  ])('rejects a %s resolved only by another entry', (_name, use) => {
+    const dir = fixture();
+    entry(dir, 'one.md', `## 2026-12-03 — One\n\n${use}\n`);
+    entry(
+      dir,
+      'two.md',
+      '## 2026-12-02 — Two\n\n[spec]: ../target.md\n\n[some label]: ../target.md\n\n[STRASSE]: ../target.md\n',
+    );
+    const result = run(dir);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('reference');
+  });
+
+  it('allows locally defined references and labels in code', () => {
+    const dir = fixture();
+    entry(
+      dir,
+      'one.md',
+      '## 2026-12-03 — One\n\n[local][local]\n\n[local]: ../target.md\n\n`[other]`\n\n```md\n[other]\n```\n',
+    );
+    entry(dir, 'two.md', '## 2026-12-02 — Two\n\n[other]: ../target.md\n');
+    expect(run(dir).status).toBe(0);
+  });
+
+  it('rejects reference labels shared by different entries regardless of case or whitespace', () => {
+    const dir = fixture();
+    entry(
+      dir,
+      'one.md',
+      '## 2026-12-03 — One\n\n[See][some label]\n\n[Some  Label]: ../one.md\n',
+    );
+    entry(
+      dir,
+      'two.md',
+      '## 2026-12-02 — Two\n\n[See][some label]\n\n[some label]: ../two.md\n',
+    );
+    const result = run(dir);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('reference');
+  });
+
+  it.each(['```md\nExample\n', '~~~\nExample\n', '- ```md\n  Example\n'])(
+    'rejects an unclosed fence',
+    (body) => {
+      const dir = fixture();
+      entry(dir, 'one.md', `## 2026-12-03 — One\n\n${body}`);
+      entry(dir, 'two.md', '## 2026-12-02 — Two\n\nBody\n');
+      expect(run(dir).status).toBe(1);
+      expect(run(dir).stderr).toContain('fence');
+    },
+  );
+
+  it('checks links in ordered list continuation lines', () => {
+    const dir = fixture();
+    expect(
+      navigationProblems(
+        '100. More details\n     [Spec](../missing.md)\n',
+        dir,
+      ),
+    ).toEqual(['Missing: ../missing.md']);
+  });
+
+  it('keeps indented code inside a list out of navigation checks', () => {
+    expect(
+      relativeLinks('100. Details\n\n         [Example](../literal.md)\n'),
+    ).toEqual([]);
+  });
+
+  it('directs contributors to add entry files in the interaction and reliability specifications', () => {
+    for (const name of [
+      '007-agent-facing-interaction.md',
+      '008-reliability-process-hygiene.md',
+    ]) {
+      const text = readFileSync(path.join(root, 'docs/specs', name), 'utf8');
+      expect(text).toContain('entry file under `docs/specs/changelog/`');
+      expect(text).not.toMatch(/\[spec-changelog\.md\]\([^)]*\) entry/u);
+    }
+  });
+
   it('accepts a fenced heading and link as literal entry content', () => {
     const dir = fixture();
     const text =
@@ -579,6 +665,7 @@ describe('spec changelog', () => {
     ['malformed date', '## 2026-1-02 — Title\n', 'date'],
     ['impossible date', '## 2026-02-30 — Title\n', 'date'],
     ['empty title', '## 2026-11-24 —   \n', 'title'],
+    ['closing sequence as title', '## 2026-11-24 — ###\n', 'title'],
     ['missing title', '## 2026-11-24\n', 'title'],
     [
       'second entry',

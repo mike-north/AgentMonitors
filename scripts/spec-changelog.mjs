@@ -11,10 +11,34 @@
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { nonCodeLines } from './lib/spec-changelog-code.mjs';
+import { scanCodeLines } from './lib/spec-changelog-code.mjs';
 
 /** Reserved local output; excluding it prevents generated history from consuming itself. */
 const HISTORY_FILE = 'HISTORY.generated.md';
+
+/** Fold labels conservatively so case, whitespace, and escaped punctuation cannot hide a match. */
+function referenceKey(label) {
+  return label
+    .replace(/\n {0,3}>[ \t]?/gu, '\n')
+    .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/gu, '$1')
+    .trim()
+    .replace(/\s+/gu, ' ')
+    .toLowerCase()
+    .toUpperCase()
+    .toLowerCase();
+}
+
+/** Mask matched code spans while retaining line boundaries and unmatched backticks as prose. */
+function maskCodeSpans(text) {
+  return text
+    .split(/(\n[ \t]*\n)/u)
+    .map((part) =>
+      part.replace(/(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/gu, (match) =>
+        match.replace(/[^\n]/gu, ' '),
+      ),
+    )
+    .join('');
+}
 
 /** Reject old-branch insertions before reading entries, so they cannot disappear from history. */
 function readEntries(root) {
@@ -30,7 +54,8 @@ function readEntries(root) {
   }
   const directory = path.join(specs, 'changelog');
   const identities = new Set();
-  return readdirSync(directory)
+  const referenceOwners = new Map();
+  const entries = readdirSync(directory)
     .filter((name) => name !== HISTORY_FILE)
     .sort()
     .map((name) => {
@@ -50,19 +75,31 @@ function readEntries(root) {
         throw new Error(`${name}: expected a valid YYYY-MM-DD date`);
       }
       const title = /^## \d{4}-\d{2}-\d{2} — (.*)$/u.exec(heading)?.[1];
-      if (!title?.trim()) {
+      if (!title?.trim() || /^#+[ \t]*$/u.test(title.trim())) {
         throw new Error(
           `${name}: expected a nonempty title after the date and em dash`,
         );
       }
-      if (
-        nonCodeLines(text.slice(rawHeading.length + 1)).some((line) =>
-          /^## /u.test(line),
-        )
-      ) {
+      const { lines, unclosedFence } = scanCodeLines(
+        text.slice(rawHeading.length + 1),
+      );
+      if (unclosedFence) throw new Error(`${name}: unclosed code fence`);
+      if (lines.some((line) => /^## /u.test(line))) {
         throw new Error(
           `${name}: only one second-level entry heading is allowed`,
         );
+      }
+      const prose = maskCodeSpans([heading, ...lines].join('\n'));
+      // Reference definitions share one namespace when entries are assembled.
+      for (const match of prose.matchAll(/(?=\[((?:\\.|[^\]\\[])+)\]:)/gu)) {
+        const label = match[1];
+        if (!label) continue;
+        const key = referenceKey(label);
+        const owner = referenceOwners.get(key);
+        if (owner && owner !== name) {
+          throw new Error(`${name}: reference label also defined in ${owner}`);
+        }
+        referenceOwners.set(key, name);
       }
       const identity = `${date}\n${title.trim()}`;
       if (identities.has(identity)) {
@@ -73,9 +110,20 @@ function readEntries(root) {
       if (!text.endsWith('\n')) {
         throw new Error(`${name}: entry must end with a newline`);
       }
-      return { date, text };
+      return { date, text, name, prose };
     })
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  // Treat every bracketed label as a possible reference, including ordinary prose and
+  // inline link text. This intentionally errs on the side of rejecting ambiguity.
+  for (const { name, prose } of entries) {
+    for (const match of prose.matchAll(/(?=\[((?:\\.|[^\]\\[])+)\])/gu)) {
+      const owner = referenceOwners.get(referenceKey(match[1]));
+      if (owner && owner !== name) {
+        throw new Error(`${name}: reference label is defined in ${owner}`);
+      }
+    }
+  }
+  return entries;
 }
 
 /** Both modes validate the complete input; assembly cannot silently omit an invalid entry. */

@@ -1407,8 +1407,11 @@ calendar date, the title nonempty, and the date/title pair unique.
 `docs/specs/changelog/HISTORY.generated.md` view, descending by date, then ascending
 by filename for equal dates. Assembly copies the stored bytes without interpreting
 or rewriting any Markdown. Links in entries and the generated view share the same
-directory base, including relative HTML destinations. Reference definitions are
-ordinary recorded content. The reserved output file is excluded from entry input.
+directory base, including relative HTML destinations. Reference labels detected in
+different entries must be distinct, ignoring case and runs of whitespace. A bracketed
+label outside code may not rely on a definition in another entry; the check treats
+bracketed text conservatively as a possible reference. Fenced code blocks must be
+closed within their entry. The reserved output file is excluded from entry input.
 Generated history is never edited or committed.
 
 The single-entry heading check ignores fenced and indented code while rejecting
