@@ -41,8 +41,12 @@ import {
   CHANNEL_CONFIRM_BOUND_MS,
   createTranscriptConfirmer,
   type ChannelPushConfirmer,
-  type PendingChannelConfirmation,
 } from '../channel-push-confirmation.js';
+import {
+  confirmation,
+  confirmingHost as confirming,
+  unconfirmingHost as neverConfirming,
+} from '../channel-push-confirmation.test-support.js';
 import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import {
   buildChannelTruncatedMarker,
@@ -82,37 +86,6 @@ const RESERVATION: DeliveryReservation = {
 };
 
 const okPush = () => Promise.resolve();
-
-/** Fake host evidence while preserving the send-before-confirm contract. */
-function confirmation(
-  read: () => Promise<boolean>,
-): PendingChannelConfirmation {
-  return {
-    close: vi.fn(),
-    async wait(push) {
-      try {
-        await push();
-      } catch {
-        return 'push-failed';
-      }
-      return (await read()) ? 'confirmed' : 'unconfirmed';
-    },
-  };
-}
-
-/**
- * A host that confirms every push (006 §4.5.2). The confirmation seam is what
- * these branching tests hold constant; the transcript reader itself is
- * covered in `channel-push-confirmation.test.ts` and end to end in the
- * integration suite.
- */
-const confirming: ChannelPushConfirmer = {
-  begin: () => confirmation(() => Promise.resolve(true)),
-};
-/** A host that never confirms: the push resolves, no evidence appears. */
-const neverConfirming: ChannelPushConfirmer = {
-  begin: () => confirmation(() => Promise.resolve(false)),
-};
 
 function makeEvent(
   overrides: Partial<DeliveryEventSummary> = {},

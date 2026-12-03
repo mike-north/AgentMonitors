@@ -1,4 +1,5 @@
 /** Exercise the hook boundary and durable delivery state for both host adapters. */
+import { confirmingHost } from './channel-push-confirmation.test-support.js';
 import { spawn } from 'node:child_process';
 import {
   mkdirSync,
@@ -369,7 +370,7 @@ describe.each(hosts)(
               async (claim) => {
                 claims.push({ urgency: claim.urgency, message: claim.message });
               },
-              { begin: () => ({ wait: () => Promise.resolve(true) }) },
+              confirmingHost,
             ),
           ).toBe('surfaced');
           expect(claims).toEqual([
