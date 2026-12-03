@@ -15,6 +15,8 @@ Doctor reports unknown heartbeat evidence on rows without readable records when 
 contains a newer format. The format advisory appears once in text output, and each route keeps
 its own guidance. In an enabled Claude-only workspace with no readable record, the advisory can
 coexist with an idle delivery verdict when no pipeline problem blocks delivery.
+With an active lead and reach `none`, the verdict also reports unknown transport state while
+preserving blocking diagnoses and status.
 
 ## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
 

@@ -1499,6 +1499,9 @@ function buildVerdict(
     return `delivery to active sessions in this workspace → unverified: delivery diagnosis could not be determined for every active lead.${mutedClause}`;
   }
   if (reach === 'none') {
+    if (input.newerSchemaPresent) {
+      return `delivery to active sessions in this workspace → via none: transport state is unknown because newer-format evidence cannot be interpreted.${mutedClause}`;
+    }
     return `delivery to active sessions in this workspace → via none: no delivery transport is listening for this workspace.${mutedClause}`;
   }
   const base = `delivery to active sessions in this workspace → via ${reach}`;

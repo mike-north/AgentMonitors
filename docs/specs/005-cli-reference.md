@@ -2493,7 +2493,10 @@ value, not from a real suppression. See 006 §12.7.
 and do not count against a transport's `healthy` field, its check status, or the overall
 `deliverable` verdict. Text output shows the newer-format advisory once below the transport rows.
 When the advisory is present, rows without readable records report unknown heartbeat evidence and
-retain their route guidance. `channel-lead-uncovered` is advisory only when fresh, correctly bound
+retain their route guidance.
+When reach is `none` with an active lead, the delivery verdict likewise describes transport state
+as unknown; blocking diagnoses and the reach and status remain unchanged.
+`channel-lead-uncovered` is advisory only when fresh, correctly bound
 hook heartbeats cover every session missing a channel heartbeat; without that
 evidence, it remains blocking. `version-skew` was blocking through issue #373; it was made
 informational because the hook transport's heartbeat legitimately carries the pre-upgrade CLI version

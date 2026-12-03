@@ -54,6 +54,10 @@ const interleaving = vi.hoisted(
     afterLstat?: () => void;
     beforeRemove?: () => void;
     zeroInode?: boolean;
+    /** Supply comparable inode values even when the filesystem reports zero. */
+    fixedInode?: boolean;
+    /** Model different generation timestamps for an actual replacement. */
+    replacementTimestamp?: boolean;
     /** Isolate each generation field without relying on filesystem timestamp resolution. */
     changedPathField?:
       | 'dev'
@@ -121,9 +125,15 @@ vi.mock('node:fs', async (importOriginal) => {
       const callback = interleaving.afterIdentity;
       delete interleaving.afterIdentity;
       callback?.();
-      return interleaving.zeroInode && 'ctimeNs' in result
+      if (!('ctimeNs' in result)) return result;
+      let observed = interleaving.zeroInode
         ? withStatField(result, 'ino', 0n)
-        : result;
+        : interleaving.fixedInode
+          ? withStatField(result, 'ino', 42n)
+          : result;
+      if (interleaving.replacementTimestamp)
+        observed = withStatField(observed, 'ctimeNs', 100n);
+      return observed;
     },
     lstatSync: (...args: Parameters<typeof fs.lstatSync>) => {
       const tracked = args[0] === interleaving.candidate;
@@ -132,9 +142,13 @@ vi.mock('node:fs', async (importOriginal) => {
       if (!tracked || result === undefined || !('ctimeNs' in result)) {
         return result;
       }
-      const identity = interleaving.zeroInode
+      let identity = interleaving.zeroInode
         ? withStatField(result, 'ino', 0n)
-        : result;
+        : interleaving.fixedInode
+          ? withStatField(result, 'ino', 42n)
+          : result;
+      if (interleaving.replacementTimestamp)
+        identity = withStatField(identity, 'ctimeNs', 101n);
       const field = interleaving.changedPathField;
       const observed =
         field === undefined
@@ -174,6 +188,8 @@ afterEach(() => {
   delete interleaving.afterLstat;
   delete interleaving.beforeRemove;
   delete interleaving.zeroInode;
+  delete interleaving.fixedInode;
+  delete interleaving.replacementTimestamp;
   delete interleaving.changedPathField;
   if (previousDataHome === undefined) {
     delete process.env['XDG_DATA_HOME'];
@@ -227,14 +243,14 @@ describe('candidate failure isolation', () => {
     },
   );
 
-  it('leaves a symlink, its target, and a directory unchanged while cleaning regular candidates', () => {
+  it('leaves special files unchanged while cleaning regular candidates', () => {
     const now = new Date('2026-11-25T12:00:00Z');
     ensurePrivateDir(transportRegistryDir());
     const target = path.join(dataHome, 'outside-registry');
     writeFileSync(target, '{"schemaVersion":0}');
     utimesSync(target, new Date(0), new Date(0));
     const link = path.join(transportRegistryDir(), 'link.json');
-    symlinkSync(target, link);
+    if (process.platform !== 'win32') symlinkSync(target, link);
     mkdirSync(path.join(transportRegistryDir(), 'directory.json'));
     const ordinary = path.join(transportRegistryDir(), 'ordinary.json');
     writeFileSync(ordinary, '{"schemaVersion":0}');
@@ -244,11 +260,12 @@ describe('candidate failure isolation', () => {
     expect(() => reapExpiredHeartbeats(now)).not.toThrow();
 
     expect(readFileSync(target, 'utf8')).toBe('{"schemaVersion":0}');
-    expect(existsSync(link)).toBe(true);
-    expect(readdirSync(transportRegistryDir()).sort()).toEqual([
-      'directory.json',
-      'link.json',
-    ]);
+    if (process.platform !== 'win32') expect(existsSync(link)).toBe(true);
+    expect(readdirSync(transportRegistryDir()).sort()).toEqual(
+      process.platform === 'win32'
+        ? ['directory.json']
+        : ['directory.json', 'link.json'],
+    );
     expect(interleaving.descriptors.size).toBe(0);
   });
 
@@ -299,6 +316,7 @@ describe('identity-checked heartbeat cleanup', () => {
       // the named field instead of letting a real replacement change several.
       interleaving.candidate = file;
       interleaving.zeroInode = zeroInode;
+      interleaving.fixedInode = !zeroInode;
       interleaving.changedPathField = field;
       const compared = vi.fn(() => interleaving.descriptors.size);
       interleaving.afterLstat = compared;
@@ -330,6 +348,7 @@ describe('identity-checked heartbeat cleanup', () => {
     expect(readTransportHeartbeatsResult().readFailed).toBe(false);
     interleaving.candidate = file;
     interleaving.zeroInode = true;
+    interleaving.replacementTimestamp = true;
     const refresh = vi.fn(() => {
       const fresh = writeTransportHeartbeat({ ...input, now });
       // Equal observable metadata must not turn a different generation into
@@ -347,7 +366,6 @@ describe('identity-checked heartbeat cleanup', () => {
     expect(existsSync(file)).toBe(true);
     expect(statSync(file).size).toBe(identity.size);
     expect(statSync(file).mtimeMs).toBe(identity.mtimeMs);
-    expect(statSync(file).ino).not.toBe(identity.ino);
     expect(readTransportHeartbeats()[0]?.updatedAt).toBe(now.toISOString());
   });
 

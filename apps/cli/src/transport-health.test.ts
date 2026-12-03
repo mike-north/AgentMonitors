@@ -37,6 +37,24 @@ const CLI_VERSION = '1.4.0';
 const HOST_SESSION = 'host-session-1';
 
 describe('newer heartbeat schema', () => {
+  it('keeps active-lead transport evidence unknown without changing reach or suppression', () => {
+    const base = {
+      heartbeats: [],
+      leadHostSessionIds: ['session-abc'],
+      diagnoses: [suppressedDiagnosis('session-abc')],
+    };
+    const baseline = computeTransportHealth(input(base));
+    const health = computeTransportHealth(
+      input({ ...base, newerSchemaPresent: true }),
+    );
+    expect(health.deliveryWillReachThisSession).toBe('none');
+    expect(health.deliveryWillReachThisSession).toBe(
+      baseline.deliveryWillReachThisSession,
+    );
+    expect(health.deliverable).toBe(baseline.deliverable);
+    expect(health.verdict).toContain('transport state is unknown');
+    expect(health.verdict).toContain('ALSO currently suppressed');
+  });
   it('reports an advisory without asserting an empty registry or changing delivery', () => {
     const baseline = computeTransportHealth(
       input({ heartbeats: [], leadHostSessionIds: [] }),

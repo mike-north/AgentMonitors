@@ -347,7 +347,11 @@ describe('doctor delivery-transport health (issue #425)', () => {
         );
       }
       expect(payload.checks).toContainEqual(
-        expect.objectContaining({ name: 'delivery-verdict', status: 'idle' }),
+        expect.objectContaining({
+          name: 'delivery-verdict',
+          status: 'idle',
+          detail: expect.stringContaining('transport state is unknown'),
+        }),
       );
       expect(existsSync(file)).toBe(true);
     } finally {
