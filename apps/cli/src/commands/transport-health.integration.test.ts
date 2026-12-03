@@ -11,6 +11,7 @@ import {
   readdirSync,
   rmSync,
   renameSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,6 +19,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writeLocalState } from '../local-state.js';
 import { callDaemon } from '../daemon-ipc.js';
+import { UNREADABLE_HEARTBEAT_REAP_AGE_MS } from '../transport-heartbeat.js';
 import { ensurePrivateDir } from '@agentmonitors/core';
 
 /**
@@ -252,6 +254,114 @@ afterAll(() => {
 // @see docs/specs/006-agent-integration.md §12 (transport health)
 // @see docs/specs/005-cli-reference.md §15 (doctor)
 describe('doctor delivery-transport health (issue #425)', () => {
+  it('keeps unreadable files and reports newer formats without changing exit status', () => {
+    const fixture = transportFixture('schema');
+    const args = ['doctor', '--workspace', fixture.dir];
+    const registry = path.join(fixture.dataHome, 'agentmonitors', 'transports');
+    ensurePrivateDir(registry);
+    /** Seed both sides of the cleanup age threshold for each unreadable format. */
+    const seedUnreadable = (kind: string, content: string): string[] =>
+      [0, UNREADABLE_HEARTBEAT_REAP_AGE_MS + 60_000].map((age) => {
+        const file = path.join(registry, `${kind}-${age}.json`);
+        writeFileSync(file, content);
+        const mtime = new Date(Date.now() - age);
+        utimesSync(file, mtime, mtime);
+        return file;
+      });
+    const files = [
+      ...seedUnreadable('older', '{"schemaVersion":0}'),
+      ...seedUnreadable('bad-shape', '{}'),
+      ...seedUnreadable('non-json', 'not json'),
+    ];
+    const baseline = runWithEnv(args, fixture.env, fixture.dir);
+    expect(baseline.stdout).not.toContain('[registry-unverified]');
+    expect(baseline.stdout).not.toContain('[heartbeat-newer-schema]');
+    expect(baseline.stdout).toMatch(/^ {2}hook: not reporting$/m);
+    expect(baseline.stdout).toMatch(/^ {2}channel: not reporting$/m);
+    expect(baseline.exitCode).toBe(0);
+    files.push(...seedUnreadable('newer', '{"schemaVersion":99}'));
+    const result = runWithEnv(args, fixture.env, fixture.dir);
+    expect(result.stdout).not.toContain('[registry-unverified]');
+    expect
+      .soft(result.stdout.match(/\[heartbeat-newer-schema\]/g))
+      .toHaveLength(1);
+    expect.soft(result.stdout.match(/newer record format/g)).toHaveLength(1);
+    expect.soft(result.stdout.match(/Upgrade this CLI/g)).toHaveLength(1);
+    expect(result.stdout).toContain('this CLI cannot read');
+    expect
+      .soft(result.stdout)
+      .toMatch(/^ {2}hook: unknown \(newer heartbeat format\)$/m);
+    expect
+      .soft(result.stdout)
+      .toMatch(/^ {2}channel: unknown \(newer heartbeat format\)$/m);
+    expect(result.stdout).not.toMatch(
+      /no .*transport has (ever )?reported in/i,
+    );
+    expect(result.exitCode).toBe(baseline.exitCode);
+    for (const file of files) expect(existsSync(file)).toBe(true);
+  });
+  it('keeps newer-schema diagnostics advisory with an active lead session', async () => {
+    const fixture = transportFixture('schema-lead');
+    const daemon = await startDaemon(
+      fixture.monitorsRoot,
+      fixture.dir,
+      fixture.env,
+      fixture.socketPath,
+    );
+    try {
+      openLeadSession(fixture);
+      const args = ['doctor', '--workspace', fixture.dir, '--format', 'json'];
+      const registry = path.join(
+        fixture.dataHome,
+        'agentmonitors',
+        'transports',
+      );
+      ensurePrivateDir(registry);
+      writeFileSync(path.join(registry, 'older.json'), '{"schemaVersion":0}');
+      writeFileSync(path.join(registry, 'malformed.json'), 'not json');
+      const baseline = runWithEnv(args, fixture.env, fixture.dir);
+      expect(baseline.stdout).not.toContain('registry-unverified');
+      expect(baseline.stdout).not.toContain('heartbeat-newer-schema');
+      expect(baseline.exitCode).toBe(0);
+      const file = path.join(registry, 'channel-newer.json');
+      writeFileSync(file, '{"schemaVersion":99}');
+
+      const result = runWithEnv(args, fixture.env, fixture.dir);
+
+      expect(result.stdout).not.toContain('registry-unverified');
+      expect(result.exitCode).toBe(baseline.exitCode);
+      expect(result.stdout.match(/heartbeat-newer-schema/g)).toHaveLength(1);
+      expect(result.stdout).toContain('newer record format');
+      expect(result.stdout).toContain('this CLI cannot read');
+      expect(result.stdout).not.toMatch(
+        /no .*transport has (ever )?reported in/i,
+      );
+      const payload = JSON.parse(result.stdout) as {
+        checks: { name: string; status: string; detail: string }[];
+      };
+      for (const name of ['transport:hook', 'transport:channel']) {
+        expect(payload.checks).toContainEqual(
+          expect.objectContaining({
+            name,
+            status: 'idle',
+            detail: expect.stringContaining('heartbeat evidence is unknown'),
+          }),
+        );
+      }
+      expect(payload.checks).toContainEqual(
+        expect.objectContaining({
+          name: 'delivery-verdict',
+          status: 'idle',
+          detail: expect.stringContaining('transport state is unknown'),
+        }),
+      );
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
+  }, 30_000);
+
   const SCHEDULE_MONITOR = `---
 name: Heartbeat
 watch:

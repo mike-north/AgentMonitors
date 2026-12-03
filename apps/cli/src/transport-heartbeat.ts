@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  type BigIntStats,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -76,7 +77,15 @@ import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
  * @see ../../../docs/specs/006-agent-integration.md §12 (transport health)
  */
 
-/** Record schema version — bumped only on an incompatible field change. */
+/**
+ * Bump on incompatible field changes. Readers accept only the current shape
+ * and version through {@link canReadHeartbeatRecord}; older and malformed
+ * records are skipped, while newer versions also produce a health advisory.
+ * No read migrates or deletes files. Write-path cleanup retains all unreadable
+ * records until their mtime age exceeds {@link UNREADABLE_HEARTBEAT_REAP_AGE_MS}.
+ * Cleanup checks the opened file's identity against the path before unlinking;
+ * this check does not synchronize concurrent writers (see {@link reapHeartbeatFileIfExpired}).
+ */
 export const TRANSPORT_HEARTBEAT_SCHEMA_VERSION = 1;
 
 /** Registry namespaces distinguish Codex push from both host hook and Claude channel. */
@@ -158,6 +167,16 @@ export const CODEX_PUSH_VERIFICATION_TTL_MS = CHANNEL_HEARTBEAT_TTL_MS;
  * seen the hook transport recently enough that we can say it is wired up".
  */
 export const HOOK_HEARTBEAT_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Retain unreadable evidence for two hook leases before write-path cleanup.
+ * Uninterpretable payloads cannot supply a trusted timestamp or lease; their
+ * filesystem mtime is the retention clock, including after a schema bump.
+ * Cleanup reads mtime from the opened file and checks path identity before
+ * unlinking; it creates no additional registry files.
+ * @internal
+ */
+export const UNREADABLE_HEARTBEAT_REAP_AGE_MS = 2 * HOOK_HEARTBEAT_TTL_MS;
 
 /** The machine-wide transport registry directory. */
 export function transportRegistryDir(): string {
@@ -274,22 +293,35 @@ export interface WriteHeartbeatInput {
 function readExistingLastDeliveryAt(target: string): string | undefined {
   try {
     const parsed: unknown = JSON.parse(readRegularRecord(target));
-    return isTransportHeartbeat(parsed) ? parsed.lastDeliveryAt : undefined;
+    return canReadHeartbeatRecord(parsed) ? parsed.lastDeliveryAt : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** Open without following links or waiting on special files, then trust only regular files. */
+/** Read a regular heartbeat without retaining its file identity. */
 function readRegularRecord(filePath: string): string {
+  return withRegularRecord(filePath, (content) => content);
+}
+
+/**
+ * Open without following links or waiting on special files. Read only from a
+ * regular descriptor and keep it pinned while the caller uses its observation.
+ */
+function withRegularRecord<T>(
+  filePath: string,
+  useRecord: (content: string, identity: BigIntStats) => T,
+): T {
   const fd = openSync(
     filePath,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
-    if (!fstatSync(fd).isFile())
+    const identity = fstatSync(fd, { bigint: true });
+    if (!identity.isFile()) {
       throw new Error('Heartbeat is not a regular file');
-    return readFileSync(fd, 'utf8');
+    }
+    return useRecord(readFileSync(fd, 'utf8'), identity);
   } finally {
     closeSync(fd);
   }
@@ -566,14 +598,33 @@ export function isChannelRouteSnapshot(
   );
 }
 
+/**
+ * The sole interpretation gate for persisted heartbeat payloads.
+ * Shape validity alone never establishes compatibility with this CLI.
+ * @internal
+ */
+export function canReadHeartbeatRecord(
+  value: unknown,
+): value is TransportHeartbeat {
+  return (
+    isTransportHeartbeat(value) &&
+    value.schemaVersion === TRANSPORT_HEARTBEAT_SCHEMA_VERSION
+  );
+}
+
 /** Result of a registry scan that distinguishes "empty" from "unreadable". */
 export interface ReadTransportHeartbeatsResult {
   records: TransportHeartbeat[];
+  /** Registry-wide evidence only: unreadable payloads cannot establish binding. */
+  newerSchemaPresent: boolean;
   /**
    * Whether the registry DIRECTORY itself failed to read (e.g. a transient
    * `EMFILE`/`EACCES`) — as opposed to the directory reading fine but
-   * containing zero, malformed, or future-schema files. The daemon's reap
-   * check and doctor distinguish an unreadable directory from an empty one.
+   * containing zero, malformed, or future-schema files, none of which are a
+   * read failure. A caller that must not mistake "I couldn't prove there's no
+   * live transport" for "there is no live transport" (the daemon's reap check
+   * and doctor) must preserve this distinction. Newer-format evidence is
+   * reported separately by `newerSchemaPresent`.
    */
   readFailed: boolean;
   /**
@@ -621,10 +672,15 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
     // proven empty, which callers that fail closed (the reaper) must be able
     // to tell apart from "confirmed nothing here".
     const code = (error as NodeJS.ErrnoException).code;
-    return { records: [], readFailed: code !== 'ENOENT' };
+    return {
+      records: [],
+      newerSchemaPresent: false,
+      readFailed: code !== 'ENOENT',
+    };
   }
   const records: TransportHeartbeat[] = [];
   let unreadableChannelRecord = false;
+  let newerSchemaPresent = false;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     let record: string;
@@ -641,11 +697,24 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
     }
     try {
       const parsed: unknown = JSON.parse(record);
-      if (
-        isTransportHeartbeat(parsed) &&
-        parsed.schemaVersion === TRANSPORT_HEARTBEAT_SCHEMA_VERSION
-      ) {
+      if (canReadHeartbeatRecord(parsed)) {
         records.push(parsed);
+      } else if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        'schemaVersion' in parsed
+      ) {
+        // Only the format marker is understood; no transport, lease or binding
+        // from an incompatible payload is trusted as current-schema evidence.
+        const version = parsed.schemaVersion;
+        if (
+          typeof version === 'number' &&
+          Number.isInteger(version) &&
+          version > TRANSPORT_HEARTBEAT_SCHEMA_VERSION
+        ) {
+          newerSchemaPresent = true;
+        }
       }
     } catch {
       // Per-file parse failure stays skipped — not a registry-level failure.
@@ -654,6 +723,7 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
   }
   return {
     records,
+    newerSchemaPresent,
     readFailed: false,
     ...(unreadableChannelRecord ? { unreadableChannelRecord: true } : {}),
   };
@@ -663,14 +733,16 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
  * Read every heartbeat in the machine-wide registry.
  *
  * A wrapper for callers that intentionally treat a registry-level read failure
- * as no records. Doctor and the reaper need the finer-grained result.
+ * as no records. Doctor preserves failure and newer-format evidence; cleanup
+ * reads files separately to age unreadable payloads by filesystem mtime.
  */
 export function readTransportHeartbeats(): TransportHeartbeat[] {
   return readTransportHeartbeatsResult().records;
 }
 
 /**
- * Reap records whose lease expired as of `now`. **Write path only.**
+ * Reap expired leases and unreadable files past the mtime retention age.
+ * **Write path only.** Temporary files are excluded by the read-path pattern.
  *
  * Deliberately NOT folded into {@link readTransportHeartbeats} (issue #425
  * review). Reaping during a read made the diagnostic destroy its own evidence:
@@ -701,18 +773,60 @@ export function reapExpiredHeartbeats(now: Date): void {
     if (!name.endsWith('.json')) continue;
     const filePath = path.join(transportRegistryDir(), name);
     try {
-      const parsed: unknown = JSON.parse(readRegularRecord(filePath));
-      if (
-        isTransportHeartbeat(parsed) &&
-        parsed.schemaVersion === TRANSPORT_HEARTBEAT_SCHEMA_VERSION &&
-        isHeartbeatStale(parsed, now)
-      ) {
-        rmSync(filePath, { force: true });
-      }
+      reapHeartbeatFileIfExpired(filePath, now);
     } catch {
       continue;
     }
   }
+}
+
+/**
+ * Read and age one opened file, then compare its path's stat observations before
+ * unlinking. The descriptor pins the judged inode. When both observations have
+ * non-zero inode numbers, device/inode comparison identifies that file exactly.
+ * Device, size and mtime always participate; if either inode is zero, ctime and
+ * birthtime are compared too, with zero birthtime agreeing only with zero.
+ *
+ * Without inode identity this is best-effort: absent, synthesized or coarse
+ * timestamps can match across different files. A heartbeat published between
+ * cleanup's first read and its final path check can therefore be removed.
+ * Bigint stats retain reported precision; they cannot supply missing identity.
+ * Even with exact inode identity, publication after lstat but before rmSync
+ * remains a race. In every case cleanup creates no files or alternate names,
+ * and the next heartbeat write recreates a removed record. A failed unlink
+ * leaves the original path available to subsequent passes.
+ */
+function reapHeartbeatFileIfExpired(filePath: string, now: Date): void {
+  withRegularRecord(filePath, (content, identity) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      // Invalid JSON and unreadable payloads share the mtime retention rule.
+      parsed = undefined;
+    }
+    const expired = canReadHeartbeatRecord(parsed)
+      ? isHeartbeatStale(parsed, now)
+      : BigInt(now.getTime()) * 1_000_000n - identity.mtimeNs >
+        BigInt(UNREADABLE_HEARTBEAT_REAP_AGE_MS) * 1_000_000n;
+    if (!expired) {
+      return;
+    }
+
+    const current = lstatSync(filePath, { bigint: true });
+    if (
+      identity.dev !== current.dev ||
+      identity.size !== current.size ||
+      identity.mtimeNs !== current.mtimeNs ||
+      (identity.ino !== 0n && current.ino !== 0n
+        ? identity.ino !== current.ino
+        : identity.ctimeNs !== current.ctimeNs ||
+          identity.birthtimeNs !== current.birthtimeNs)
+    ) {
+      return;
+    }
+    rmSync(filePath, { force: true });
+  });
 }
 
 /**

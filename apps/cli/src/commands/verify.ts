@@ -1655,16 +1655,16 @@ export const verifyCommand = new Command('verify')
  * The workspace's channel route as the channel servers report it (006
  * §4.5.2): `confirmed` if any live channel for this workspace has had a push
  * confirmed by the host, `unproven` if one is running without that, and
- * `not-running` if none is present. An unreadable registry or channel file
- * leaves the route `unavailable` unless a readable record proves it confirmed.
- * The observation is read-only.
+ * `not-running` if none is present. When the registry cannot establish a
+ * channel's presence or route because evidence is unreadable or uses a newer
+ * format, report `unavailable` unless a readable record proves confirmation.
  * @internal
  */
 export function workspaceChannelRoute(
   workspace: string,
   now: Date,
 ): VerifyChannelRoute {
-  const { records, readFailed, unreadableChannelRecord } =
+  const { records, readFailed, newerSchemaPresent, unreadableChannelRecord } =
     readTransportHeartbeatsResult();
   if (readFailed) return 'unavailable';
   const live = records.filter(
@@ -1675,6 +1675,6 @@ export function workspaceChannelRoute(
   );
   if (live.some((heartbeat) => channelRouteOf(heartbeat).state === 'confirmed'))
     return 'confirmed';
-  if (unreadableChannelRecord) return 'unavailable';
+  if (newerSchemaPresent || unreadableChannelRecord) return 'unavailable';
   return live.length === 0 ? 'not-running' : 'unproven';
 }

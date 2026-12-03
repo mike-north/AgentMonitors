@@ -41,6 +41,55 @@ const CONFIRMED_ROUTE = {
   lastConfirmedAt: '2026-07-19T11:59:50.000Z',
 } as const;
 
+describe('newer heartbeat schema', () => {
+  it('keeps active-lead transport evidence unknown without changing reach or suppression', () => {
+    const base = {
+      heartbeats: [],
+      leadHostSessionIds: ['session-abc'],
+      diagnoses: [suppressedDiagnosis('session-abc')],
+    };
+    const baseline = computeTransportHealth(input(base));
+    const health = computeTransportHealth(
+      input({ ...base, newerSchemaPresent: true }),
+    );
+    expect(health.deliveryWillReachThisSession).toBe('none');
+    expect(health.deliveryWillReachThisSession).toBe(
+      baseline.deliveryWillReachThisSession,
+    );
+    expect(health.deliverable).toBe(baseline.deliverable);
+    expect(health.verdict).toContain('transport state is unknown');
+    expect(health.verdict).toContain('ALSO currently suppressed');
+  });
+  it('reports an advisory without asserting an empty registry or changing delivery', () => {
+    const baseline = computeTransportHealth(
+      input({ heartbeats: [], leadHostSessionIds: [] }),
+    );
+    const health = computeTransportHealth(
+      input({
+        heartbeats: [],
+        leadHostSessionIds: [],
+        newerSchemaPresent: true,
+      }),
+    );
+    expect(health.pipelineProblems).toContainEqual(
+      expect.objectContaining({
+        code: 'heartbeat-newer-schema',
+        detail: expect.stringContaining('newer record format'),
+      }),
+    );
+    expect(
+      health.pipelineProblems.find(
+        (problem) => problem.code === 'heartbeat-newer-schema',
+      )?.detail,
+    ).toContain('this CLI cannot read');
+    expect(health.verdict).not.toContain('no transport has reported in');
+    expect(health.deliverable).toBe(baseline.deliverable);
+    expect(health.deliveryWillReachThisSession).toBe(
+      baseline.deliveryWillReachThisSession,
+    );
+  });
+});
+
 it.each([
   [undefined, false, 'missing'],
   ['/other/daemon.sock', false, 'different'],

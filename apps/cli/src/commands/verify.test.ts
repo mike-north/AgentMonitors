@@ -15,9 +15,22 @@ describe('workspaceChannelRoute', () => {
     const read = vi.mocked(readTransportHeartbeatsResult);
     read.mockReturnValueOnce({
       records: [],
+      newerSchemaPresent: false,
       readFailed: false,
       unreadableChannelRecord: true,
     });
+    expect(workspaceChannelRoute(process.cwd(), new Date())).toBe(
+      'unavailable',
+    );
+  });
+
+  it('reports unavailable when a newer heartbeat has unknown transport and binding', () => {
+    vi.mocked(readTransportHeartbeatsResult).mockReturnValueOnce({
+      records: [],
+      newerSchemaPresent: true,
+      readFailed: false,
+    });
+
     expect(workspaceChannelRoute(process.cwd(), new Date())).toBe(
       'unavailable',
     );
@@ -30,7 +43,11 @@ describe('workspaceChannelRoute', () => {
     'distinguishes registry read failure (%s) from absence',
     (readFailed, expected) => {
       const read = vi.mocked(readTransportHeartbeatsResult);
-      read.mockReturnValueOnce({ records: [], readFailed });
+      read.mockReturnValueOnce({
+        records: [],
+        newerSchemaPresent: false,
+        readFailed,
+      });
       expect(workspaceChannelRoute(process.cwd(), new Date())).toBe(expected);
     },
   );
