@@ -5,9 +5,25 @@ import { copyFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { readCommandMarks } from './command-process-marks.js';
 import { CommandProcessJournal } from './command-process-journal.js';
+import { withDarwinCommandMarkReader } from './darwin-command-marks.js';
+
+// Real kernel reads must not turn scheduling delays into ownership uncertainty.
+vi.mock(import('./darwin-command-marks.js'), async (importOriginal) => {
+  const original = await importOriginal();
+  return {
+    ...original,
+    withDarwinCommandMarkReader: <T>(
+      operation: () => Promise<T>,
+      tokens: Parameters<typeof original.withDarwinCommandMarkReader>[1] = [],
+    ) =>
+      original.withDarwinCommandMarkReader(operation, tokens, {
+        timeoutMs: null,
+      }),
+  };
+});
 
 const children: ChildProcess[] = [];
 afterEach(async () => {
@@ -51,7 +67,9 @@ it.skipIf(process.platform !== 'darwin').each([false, true])(
     const original = process.env.PATH;
     process.env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
     try {
-      const reading = await readCommandMarks(pids);
+      const reading = await withDarwinCommandMarkReader(() =>
+        readCommandMarks(pids),
+      );
       expect(reading.supported).toBe(true);
       if (!reading.supported) throw new Error(reading.reason);
       expect([...reading.marks]).toEqual(
@@ -90,7 +108,9 @@ it.skipIf(process.platform !== 'darwin').each(['retitled', 'empty-argv0'])(
       children.push(child);
       await once(child, 'message');
       if (child.pid === undefined) throw new Error('Missing owned fixture PID');
-      const reading = await readCommandMarks([child.pid]);
+      const reading = await withDarwinCommandMarkReader(() =>
+        readCommandMarks([child.pid]),
+      );
       expect(reading.supported).toBe(true);
       if (!reading.supported) throw new Error(reading.reason);
       expect(
@@ -168,7 +188,9 @@ it.skipIf(process.platform !== 'darwin')(
           (emptyFirst ? empty : ordinary).push(child.pid);
         }
       }
-      const reading = await readCommandMarks([...ordinary, ...empty]);
+      const reading = await withDarwinCommandMarkReader(() =>
+        readCommandMarks([...ordinary, ...empty]),
+      );
       expect(reading.supported).toBe(true);
       if (!reading.supported) throw new Error(reading.reason);
       expect([...reading.marks.keys()].sort()).toEqual([...ordinary].sort());
