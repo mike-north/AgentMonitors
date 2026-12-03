@@ -430,9 +430,9 @@ function diffJsonArrayByKey(
  * every remaining element in the bucket, so a large duplicate-value bucket
  * (many elements canonicalizing to the same string) degenerates to `O(M^2)`
  * on its own — a daemon-tick stall proportional to duplicate count, not just
- * array length (issue #437 follow-up review). Since every element in a
- * bucket is deep-equal by construction (same canonical string), which
- * physical element is matched first is immaterial to the emitted diff.
+ * array length (issue #437 follow-up review). Buckets retain original elements
+ * so added values preserve their own key order, even when canonical strings
+ * match; consuming from the end preserves the order of the remaining values.
  */
 function diffJsonArrayByDeepEquality(
   sink: DiffEntrySink,
