@@ -19,6 +19,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const CLI_PATH = path.resolve(import.meta.dirname, '../../dist/index.cjs');
+/** Both ends resolve this short socket name from the test workspace. */
+const socketPath = 's.sock';
 /** A rejected command must exit unaided within the existing CLI startup budget. */
 const EXIT_BUDGET_MS = 15_000;
 
@@ -75,22 +77,54 @@ const OPTIONS = [
 ];
 
 let root: string;
-let socketPath: string;
-let server: net.Server;
+let server: net.Server | undefined;
 let connections: number;
 /** Requests admitted by the fake peer, used to verify default query limits. */
 let requests: unknown[];
 
-beforeEach(async () => {
+beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), 'am-numeric-'));
-  socketPath = 's.sock';
   connections = 0;
   requests = [];
+  mkdirSync(path.join(root, '.claude'), { recursive: true });
+  writeFileSync(
+    path.join(root, '.claude/agentmonitors.local.md'),
+    '---\nenabled: true\n---\n',
+  );
+});
+
+/**
+ * Bind and unlink the socket relative to the owned workspace. The cwd change
+ * covers only the synchronous socket operation, so case execution and runner
+ * teardown keep their original cwd even if the operation throws.
+ */
+function inWorkspace(operation: () => void): void {
+  const cwd = process.cwd();
+  process.chdir(root);
+  try {
+    operation();
+  } finally {
+    process.chdir(cwd);
+  }
+}
+
+/** Start a peer for cases that need to observe IPC. */
+async function startPeer() {
   // A valid reply makes accepted daemon options exit without starting a daemon.
-  server = net.createServer((socket) => {
+  const peer = net.createServer((socket) => {
     connections += 1;
-    socket.on('data', (data: Buffer) => {
-      const request: unknown = JSON.parse(data.toString());
+    // The daemon reads one newline-delimited frame per connection. Decode
+    // across chunk boundaries, including a split UTF-8 character.
+    socket.setEncoding('utf8');
+    let frame = '';
+    let received = false;
+    socket.on('data', (chunk: string) => {
+      if (received) return;
+      frame += chunk;
+      const newline = frame.indexOf('\n');
+      if (newline === -1) return;
+      received = true;
+      const request: unknown = JSON.parse(frame.slice(0, newline));
       requests.push(request);
       if (typeof request === 'object' && request !== null && 'id' in request) {
         const result =
@@ -119,25 +153,25 @@ beforeEach(async () => {
       }
     });
   });
-  await new Promise<void>((resolve, reject) =>
-    server
-      .once('error', reject)
-      .listen(
-        path.relative(process.cwd(), path.join(root, socketPath)),
-        resolve,
-      ),
-  );
-  mkdirSync(path.join(root, '.claude'), { recursive: true });
-  // Existing coordination bytes must survive rejection unchanged. A missing
-  // monitor also makes premature verification discovery visible in its error.
-  writeFileSync(
-    path.join(root, '.claude/agentmonitors.local.md'),
-    '---\nenabled: true\n---\n',
-  );
-});
+  server = peer;
+  await new Promise<void>((resolve, reject) => {
+    peer.once('error', reject);
+    inWorkspace(() => {
+      peer.listen(socketPath, resolve);
+    });
+  });
+}
 
 afterEach(async () => {
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  const peer = server;
+  server = undefined;
+  if (peer) {
+    await new Promise<void>((resolve) => {
+      inWorkspace(() => {
+        peer.close(() => resolve());
+      });
+    });
+  }
 });
 
 /** Capture names and regular-file bytes without trying to read the peer socket. */
@@ -194,6 +228,50 @@ async function invoke(args: string[]) {
 }
 
 describe('bounded numeric CLI options', () => {
+  it.each(OPTIONS)(
+    'rejects a malformed $flag before a valid repetition',
+    async ({ command, flag, min, max, formats }) => {
+      writeFileSync(
+        path.join(root, '.claude/agentmonitors.local.md'),
+        '---\nenabled: true\nclaim-ttl-ms: invalid\n---\n',
+      );
+      const json = formats.includes('json');
+      const before = filesystemSnapshot();
+      const result = await invoke([
+        ...command,
+        flag,
+        '1.5',
+        flag,
+        String(min),
+        ...(json ? ['--format', 'json'] : []),
+      ]);
+      const message = `${flag} must be a whole number from ${String(min)} to ${String(max)} (got "1.5").`;
+      expect(result).toEqual({
+        code: 1,
+        stdout: json ? `${JSON.stringify({ error: message })}\n` : '',
+        stderr: json ? '' : `Error: ${message}\n`,
+      });
+      expect(filesystemSnapshot()).toEqual(before);
+    },
+  );
+
+  it('reports the first malformed value across timer flags in argument order', async () => {
+    const result = await invoke([
+      'daemon',
+      'run',
+      '--reap-after-ms',
+      '1.5',
+      '--poll-ms',
+      '1junk',
+    ]);
+    expect(result).toEqual({
+      code: 1,
+      stdout: '',
+      stderr:
+        'Error: --reap-after-ms must be a whole number from 0 to 2147483647 (got "1.5").\n',
+    });
+  });
+
   for (const option of OPTIONS) {
     describe(`${option.command.join(' ')} ${option.flag}`, () => {
       for (const format of option.formats) {
@@ -205,6 +283,7 @@ describe('bounded numeric CLI options', () => {
         ])(
           `rejects %s in ${format} before resolving state`,
           async (raw) => {
+            await startPeer();
             writeFileSync(
               path.join(root, '.claude/agentmonitors.local.md'),
               '---\nenabled: true\nclaim-ttl-ms: invalid\n---\n',
@@ -264,6 +343,7 @@ describe('bounded numeric CLI options', () => {
   ])(
     'passes omitted query defaults to the daemon: $command',
     async ({ command, params }) => {
+      await startPeer();
       const result = await invoke([
         ...command,
         '--socket',
@@ -284,6 +364,8 @@ describe('bounded numeric CLI options', () => {
             }),
           }),
         ]);
+      } else {
+        expect(requests[0]).not.toHaveProperty('params.workspacePath');
       }
     },
   );
@@ -294,6 +376,7 @@ describe('bounded numeric CLI options', () => {
   ])(
     'accepts boundary %s %s and proceeds to daemon availability',
     async (flag, raw) => {
+      await startPeer();
       const result = await invoke([
         'daemon',
         'run',

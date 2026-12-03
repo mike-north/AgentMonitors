@@ -633,6 +633,8 @@ dry-run, including genuine quiet/no-change runs where the source matched its sco
 `monitor explain --history-limit` / `--event-limit`, and `monitor history --limit`
 accept only plain decimal digits within their inclusive option-table ranges. Fractions,
 signs, exponent notation, partly numeric strings and out-of-range values are rejected.
+Every occurrence is checked in command-line order. The first invalid value is reported.
+If all values are valid, the last occurrence of each flag takes effect.
 Omission keeps each documented default, including the monitor-derived verification budget.
 The row-count cap of `1000` applies at the CLI boundary; IPC limits are unchanged.
 

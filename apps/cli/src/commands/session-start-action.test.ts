@@ -153,9 +153,9 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
         .mockImplementation(() => undefined);
       try {
         await runSessionStartAction();
-        expect(spawnDetachedDaemon).toHaveBeenCalledWith(
-          expect.not.objectContaining({ reapAfterMs: value }),
-        );
+        const spawnCalls = vi.mocked(spawnDetachedDaemon).mock.calls;
+        expect(spawnCalls).toHaveLength(1);
+        expect(spawnCalls[0]?.[0]).not.toHaveProperty('reapAfterMs');
         expect(openSessionClientMock).toHaveBeenCalled();
         expect(diagnostic).toHaveBeenCalledWith(
           expect.stringContaining(`reap-after-ms ${String(value)}`),

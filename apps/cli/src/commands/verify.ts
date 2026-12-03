@@ -24,7 +24,12 @@ import {
   type Urgency,
 } from '@agentmonitors/core';
 import { reportError } from '../output.js';
-import { MAX_TIMER_DELAY_MS, parseIntegerOption } from '../integer-option.js';
+import {
+  collectIntegerOption,
+  type IntegerOptionInput,
+  MAX_TIMER_DELAY_MS,
+  parseIntegerOptions,
+} from '../integer-option.js';
 import { registerCoreSources } from '../sources.js';
 import { cliEntry } from '../detached-spawn.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
@@ -1525,6 +1530,7 @@ export const verifyCommand = new Command('verify')
   .option(
     '--timeout-ms <ms>',
     'Override the post-trigger detection budget in milliseconds; default is derived from the monitor interval + settle',
+    collectIntegerOption,
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -1540,7 +1546,7 @@ export const verifyCommand = new Command('verify')
         manual?: boolean;
         triggerCmd?: string;
         useWorkspaceDaemon?: boolean;
-        timeoutMs?: string;
+        timeoutMs?: IntegerOptionInput;
         format: string;
       },
     ) => {
@@ -1549,15 +1555,19 @@ export const verifyCommand = new Command('verify')
       // omitted cap still uses the monitor-derived detection budget.
       let overrideMs: number | undefined;
       if (options.timeoutMs !== undefined) {
-        const timeout = parseIntegerOption('--timeout-ms', options.timeoutMs, {
-          min: 1,
-          max: MAX_TIMER_DELAY_MS,
+        const timeout = parseIntegerOptions({
+          timeoutMs: {
+            flag: '--timeout-ms',
+            raw: options.timeoutMs,
+            min: 1,
+            max: MAX_TIMER_DELAY_MS,
+          },
         });
         if (!timeout.ok) {
           reportError(timeout.message, json);
           return;
         }
-        overrideMs = timeout.value;
+        overrideMs = timeout.values.timeoutMs;
       }
       const workspace = path.resolve(options.workspace);
       const monitorsDir = options.dir

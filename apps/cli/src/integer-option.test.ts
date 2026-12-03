@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { CHANNEL_POLL_MS_RANGE } from './commands/channel.js';
-import { MAX_TIMER_DELAY_MS, parseIntegerOption } from './integer-option.js';
+import {
+  collectIntegerOption,
+  MAX_TIMER_DELAY_MS,
+  parseIntegerOption,
+  parseIntegerOptions,
+} from './integer-option.js';
 
 /**
  * Tests for strict bounded-integer flag parsing, exercised through the
@@ -62,5 +67,18 @@ describe('parseIntegerOption (channel serve --poll-ms range)', () => {
         '--poll-ms must be a whole number from 100 to 2147483647 (got "5\\n00").',
       );
     }
+  });
+});
+
+describe('bounded option occurrences', () => {
+  it('uses the last valid occurrence and keeps omitted defaults', () => {
+    const first = collectIntegerOption('4', '10');
+    const overrides = collectIntegerOption('0', first);
+    expect(
+      parseIntegerOptions({
+        reap: { flag: '--reap', raw: overrides, min: 0, max: 10 },
+        limit: { flag: '--limit', raw: '50', min: 1, max: 1000 },
+      }),
+    ).toEqual({ ok: true, values: { reap: 0, limit: 50 } });
   });
 });

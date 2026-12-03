@@ -23,7 +23,11 @@ import {
   retryRecordLines,
 } from '../retry-diagnostics.js';
 import { reportError } from '../output.js';
-import { parseIntegerOption } from '../integer-option.js';
+import {
+  collectIntegerOption,
+  type IntegerOptionInput,
+  parseIntegerOptions,
+} from '../integer-option.js';
 import { requireFile } from '../validation.js';
 import { appendErrorHints } from '../command-hints.js';
 import { monitorRetryCommand } from './monitor-retry.js';
@@ -549,8 +553,18 @@ monitorTestCommand
   )
   .option('--workspace <path>', 'Workspace path used by the daemon')
   .option('--socket <path>', 'Unix domain socket path for the daemon')
-  .option('--history-limit <n>', 'Observation history rows to include', '10')
-  .option('--event-limit <n>', 'Materialized event rows to include', '10')
+  .option(
+    '--history-limit <n>',
+    'Observation history rows to include',
+    collectIntegerOption,
+    '10',
+  )
+  .option(
+    '--event-limit <n>',
+    'Materialized event rows to include',
+    collectIntegerOption,
+    '10',
+  )
   .addOption(
     new Option('--format <format>', 'Output format')
       .choices(['toon', 'json', 'text'])
@@ -564,8 +578,8 @@ monitorTestCommand
         dir: string;
         workspace?: string;
         socket?: string;
-        historyLimit: string;
-        eventLimit: string;
+        historyLimit: IntegerOptionInput;
+        eventLimit: IntegerOptionInput;
         format: string | undefined;
       },
     ) => {
@@ -574,28 +588,25 @@ monitorTestCommand
       const toon = format === 'toon';
       // Query limits are CLI policy, checked before local-state reads or IPC.
       // Both online and persisted-state paths must receive the same exact cap.
-      const history = parseIntegerOption(
-        '--history-limit',
-        options.historyLimit,
-        {
+      const limits = parseIntegerOptions({
+        historyLimit: {
+          flag: '--history-limit',
+          raw: options.historyLimit,
           min: 1,
           max: 1000,
         },
-      );
-      if (!history.ok) {
-        reportError(history.message, json);
-        return;
-      }
-      const events = parseIntegerOption('--event-limit', options.eventLimit, {
-        min: 1,
-        max: 1000,
+        eventLimit: {
+          flag: '--event-limit',
+          raw: options.eventLimit,
+          min: 1,
+          max: 1000,
+        },
       });
-      if (!events.ok) {
-        reportError(events.message, json);
+      if (!limits.ok) {
+        reportError(limits.message, json);
         return;
       }
-      const historyLimit = history.value;
-      const eventLimit = events.value;
+      const { historyLimit, eventLimit } = limits.values;
       const monitorsDir = path.resolve(options.dir);
       const workspacePath = path.resolve(options.workspace ?? process.cwd());
       // Auto-discover the SAME per-workspace socket `doctor`/`daemon
@@ -780,7 +791,7 @@ const monitorHistoryCommand = monitorTestCommand
     '--workspace <path>',
     'Scope history to one workspace (the same monitor id can exist in several)',
   )
-  .option('--limit <n>', 'Maximum rows to return', '50')
+  .option('--limit <n>', 'Maximum rows to return', collectIntegerOption, '50')
   .addOption(
     new Option('--format <format>', 'Output format')
       .choices(['toon', 'json', 'text'])
@@ -793,7 +804,7 @@ const monitorHistoryCommand = monitorTestCommand
       options: {
         socket?: string;
         workspace?: string;
-        limit: string;
+        limit: IntegerOptionInput;
         format: string | undefined;
       },
     ) => {
@@ -801,15 +812,14 @@ const monitorHistoryCommand = monitorTestCommand
       const json = format === 'json';
       const toon = format === 'toon';
       // Reject malformed limits before socket discovery or offline DB access.
-      const parsedLimit = parseIntegerOption('--limit', options.limit, {
-        min: 1,
-        max: 1000,
+      const parsedLimit = parseIntegerOptions({
+        limit: { flag: '--limit', raw: options.limit, min: 1, max: 1000 },
       });
       if (!parsedLimit.ok) {
         reportError(parsedLimit.message, json);
         return;
       }
-      const limit = parsedLimit.value;
+      const { limit } = parsedLimit.values;
       const query = {
         ...(monitorId ? { monitorId } : {}),
         // Opt-in workspace scoping (issue #345 / #307). Omitted → list across

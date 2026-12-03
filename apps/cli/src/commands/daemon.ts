@@ -19,7 +19,12 @@ import {
 import { createRuntime } from '../runtime.js';
 import { CodexDelivery, codexControlSocketPath } from '../codex-delivery.js';
 import { reportError } from '../output.js';
-import { MAX_TIMER_DELAY_MS, parseIntegerOption } from '../integer-option.js';
+import {
+  collectIntegerOption,
+  type IntegerOptionInput,
+  MAX_TIMER_DELAY_MS,
+  parseIntegerOptions,
+} from '../integer-option.js';
 import {
   callDaemon,
   createDaemonServer,
@@ -723,11 +728,17 @@ daemonCommand
     'Workspace path for session projection (defaults to the current working directory)',
     process.cwd(),
   )
-  .option('--poll-ms <ms>', 'Polling interval in milliseconds', '30000')
+  .option(
+    '--poll-ms <ms>',
+    'Polling interval in milliseconds',
+    collectIntegerOption,
+    '30000',
+  )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--reap-after-ms <ms>',
     'Stop the daemon after this many ms of idle (no active sessions). Set 0 to disable.',
+    collectIntegerOption,
     String(DEFAULT_REAP_AFTER_MS),
   )
   .option(
@@ -758,9 +769,9 @@ Foreground vs background:
       monitorsDir: string,
       options: {
         workspace: string;
-        pollMs: string;
+        pollMs: IntegerOptionInput;
         socket?: string;
-        reapAfterMs: string;
+        reapAfterMs: IntegerOptionInput;
         detach?: boolean;
         log?: string;
       },
@@ -768,24 +779,25 @@ Foreground vs background:
       // Admit both timer values before resolving state or contacting a daemon.
       // Zero is meaningful only for idle reaping; timer overflow must never
       // turn the observation cadence into Node's 1 ms fallback.
-      const poll = parseIntegerOption('--poll-ms', options.pollMs, {
-        min: 1,
-        max: MAX_TIMER_DELAY_MS,
+      const timers = parseIntegerOptions({
+        pollMs: {
+          flag: '--poll-ms',
+          raw: options.pollMs,
+          min: 1,
+          max: MAX_TIMER_DELAY_MS,
+        },
+        reapAfterMs: {
+          flag: '--reap-after-ms',
+          raw: options.reapAfterMs,
+          min: 0,
+          max: MAX_TIMER_DELAY_MS,
+        },
       });
-      if (!poll.ok) {
-        reportError(poll.message, false);
+      if (!timers.ok) {
+        reportError(timers.message, false);
         return;
       }
-      const reap = parseIntegerOption('--reap-after-ms', options.reapAfterMs, {
-        min: 0,
-        max: MAX_TIMER_DELAY_MS,
-      });
-      if (!reap.ok) {
-        reportError(reap.message, false);
-        return;
-      }
-      const pollMs = poll.value;
-      const reapAfterMs = reap.value;
+      const { pollMs, reapAfterMs } = timers.values;
       // Resolve to an absolute, normalized path the SAME way `doctor` and
       // `session open` do (issue #335), so an unresolved relative value
       // cannot silently diverge from what those commands compute.
