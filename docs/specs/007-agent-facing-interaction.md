@@ -14,7 +14,7 @@
 > 2026-06-19 strategy call (Epic #259), not behavior that ships today. Each rule **MUST** be moved
 > to _current_ status, with `verified:` references to the implementing code and tests, when it
 > ships; retire the matching [roadmap.md](./roadmap.md) gap and add a
-> [spec-changelog.md](./spec-changelog.md) entry at that time ([004 §5–§6](./004-validation-testing.md)).
+> entry file under `docs/specs/changelog/` at that time ([004 §5–§6](./004-validation-testing.md)).
 > Where this document extends a surface that is already _current_ (e.g. the daemon IPC of
 > [002 §10](./002-runtime-delivery.md), the delivery transports of [006](./006-agent-integration.md)),
 > that underlying surface stays current; only the **new** agent-facing additions are target.
