@@ -51,6 +51,7 @@ import {
 import {
   computeTransportHealth,
   disqualifiesFromListening,
+  isAdvisoryProblem,
   isSharedProblem,
   type DeliveryTransportHealth,
   type TransportStatus,
@@ -750,6 +751,9 @@ function transportChecks(
   const anyConfigured = health.transports.some(
     (transport) => transport.configured,
   );
+  const newerSchema = health.pipelineProblems.find(
+    (problem) => problem.code === 'heartbeat-newer-schema',
+  );
 
   for (const transport of health.transports) {
     const name = `transport:${transport.name}`;
@@ -765,9 +769,13 @@ function transportChecks(
       checks.push({
         name,
         status: hasLeadSession ? 'idle' : 'skip',
-        detail: hasLeadSession
-          ? `No ${transport.name} transport has reported in for this workspace. Either it has not run yet (the hook transport records itself on the first prompt of a session; the channel is optional), or it is running under a different HOME/data root and is invisible from here.`
-          : `No ${transport.name} transport has reported in (expected when no agent session is currently open).`,
+        // The pipeline advisory explains the format once. Each row still
+        // tells the reader how to check the route they intend to use.
+        detail: newerSchema
+          ? `${transport.name} heartbeat evidence is unknown for this workspace.`
+          : hasLeadSession
+            ? `No ${transport.name} transport has reported in for this workspace. Either it has not run yet (the hook transport records itself on the first prompt of a session; the channel is optional), or it is running under a different HOME/data root and is invisible from here.`
+            : `No ${transport.name} transport has reported in (expected when no agent session is currently open).`,
         // Idle is not the same as "nothing to do" — the reader who hits this
         // first (every fresh setup) still needs a concrete next step, not a
         // bare status glyph (005 §15).
@@ -819,10 +827,15 @@ function transportChecks(
   const suppression = health.pipelineProblems.find(
     (problem) => problem.code === 'reminders-suppressed',
   );
+  // Upgrading interprets the advisory evidence. The verdict points to
+  // actions that can restore delivery.
+  const deliveryRemediation = health.remediation.filter(
+    (step) => step !== newerSchema?.remediation,
+  );
 
   // `idle` only when there is genuinely nothing to judge: no session open, or
-  // a session whose transports have not reported in AND no pipeline-level
-  // problem. A pipeline problem (muted reminders, a down daemon) is a real,
+  // a session with no readable transport record and no blocking pipeline
+  // problem. A blocking problem (muted reminders, a down daemon) is a real,
   // live degradation that must fail even before a transport registers —
   // otherwise the worst case, suppression on a workspace with no heartbeat yet,
   // would exit 0 while nothing can ever arrive.
@@ -835,7 +848,9 @@ function transportChecks(
     (!anyConfigured &&
       (workspaceEnabled || !hasLeadSession) &&
       health.codexRoutes.length === 0 &&
-      health.pipelineProblems.length === 0);
+      health.pipelineProblems.every((problem) =>
+        isAdvisoryProblem(problem.code),
+      ));
   checks.push({
     name: 'delivery-verdict',
     status: idleVerdict ? 'idle' : health.deliverable ? 'pass' : 'fail',
@@ -854,8 +869,8 @@ function transportChecks(
             (health.uncoveredRemediation.length > 0
               ? health.uncoveredRemediation.join(' ')
               : undefined) ??
-            (health.remediation.length > 0
-              ? health.remediation.join(' ')
+            (deliveryRemediation.length > 0
+              ? deliveryRemediation.join(' ')
               : health.codexRoutes.length > 0
                 ? 'Submit a prompt in the Codex session and check that its hook is installed.'
                 : 'Open a Claude Code session in this workspace so a delivery transport registers itself.'),
@@ -872,8 +887,13 @@ function transportChecks(
  */
 function renderTransportSection(health: DeliveryTransportHealth): string[] {
   const lines: string[] = ['Delivery transports:'];
+  const newerSchemaPresent = health.pipelineProblems.some(
+    (problem) => problem.code === 'heartbeat-newer-schema',
+  );
   for (const transport of health.transports) {
-    lines.push(`  ${transportLine(transport, health.registryUnverified)}`);
+    lines.push(
+      `  ${transportLine(transport, health.registryUnverified, newerSchemaPresent)}`,
+    );
     for (const problem of transport.problems) {
       // Pipeline-wide problems are printed once below the rows (from
       // `pipelineProblems`), so a single down daemon does not read as one
@@ -894,12 +914,19 @@ function renderTransportSection(health: DeliveryTransportHealth): string[] {
   return lines;
 }
 
+/** Use readable route evidence when available; newer records have no known route binding. */
 function transportLine(
   transport: TransportStatus,
   registryUnverified: boolean,
+  newerSchemaPresent: boolean,
 ): string {
   if (!transport.configured) {
-    return `${transport.name}: ${registryUnverified ? 'unverified (registry unavailable)' : 'not reporting'}`;
+    const state = registryUnverified
+      ? 'unverified (registry unavailable)'
+      : newerSchemaPresent
+        ? 'unknown (newer heartbeat format)'
+        : 'not reporting';
+    return `${transport.name}: ${state}`;
   }
   if (
     transport.name === 'hook' &&
@@ -1419,6 +1446,7 @@ export const doctorCommand = new Command('doctor')
           // found no record and exited 0 with nothing actually recovered —
           // and contradicted 005 §15's "diagnoses only, never mutates".
           heartbeats: registry.records,
+          newerSchemaPresent: registry.newerSchemaPresent,
           ...(registry.readFailed
             ? {
                 registryFailure: {

@@ -25,7 +25,7 @@
 > verification set cited in §9–§10, tracked in milestones M0, M1 and M3). Rules marked **current**
 > are already enforced and cite their proving tests. When a target rule ships, move it to
 > _current_ with `verified:` references, and add a
-> [spec-changelog.md](./spec-changelog.md) entry
+> entry file under `docs/specs/changelog/`
 > ([004 §5–§6](./004-validation-testing.md)).
 
 ## 1. Overview
