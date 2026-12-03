@@ -1,5 +1,78 @@
 # @agentmonitors/core
 
+## 0.17.0
+
+### Minor Changes
+
+- 6ccf217: Start poll debounce and high-urgency delivery windows when the source returns, preserving the acquisition time across restarts and retries.
+
+  Expose the recorded acquisition time in machine-readable event output.
+
+- 94bdbe8: The Claude Code channel opens the session transcript before reserving work. Once the channel prepares a delivery, it attempts the send even if the transcript is lost. The send and confirmation share a five-second deadline. The channel commits monitor claims when it finds the host's channel-origin user entry for the exact configured host server identity and the push's `delivery_id`. The shipped plugin configures its plugin-qualified identity explicitly. An unconfirmed push leaves monitor work eligible for installed hooks and stops delivery through that channel process. Claude's `session start` and `hook deliver` handlers supply the transcript path.
+
+  `doctor` reports the channel route and counts a channel as listening while the route is confirmed. If a previously confirmed process loses its transcript, `doctor` calls for a restart. `verify` reports the route as unavailable if it cannot read the registry or a channel record and has no readable confirmation.
+
+  `@agentmonitors/core` adds `scanClaudeTranscriptForChannelPush`, `isClaudeTranscriptPathForSession`, `isChannelDeliveryId`, and `CHANNEL_DELIVERY_ID_META_KEY` for matching Claude Code transcript evidence.
+
+- 07ac70e: Add `codexAdapter`, a built-in host adapter for Codex sessions that maps the lifecycle hooks Codex fires and shares the hook-state path rules with the Claude Code adapter. Sessions can now carry a verified `TransportBinding` (control socket and thread id) that survives restarts and is cleared when the workspace changes or the binding is invalidated. Monitors accept a `wake-on-delivery` frontmatter boolean (default `false`); each materialized event records the value from the monitor revision that produced it. Adapter lifecycle maps may now omit points a host does not provide.
+- a35a733: Add direct session messages with optional required acknowledgement. Unacknowledged messages can
+  resurface on a configurable schedule and remain visible as needs-attention when the budget is spent.
+- 4835da7: Expose the versioned source-neutral external-event envelope and its JSON value types, strict
+  validator, semantic identity helpers, immutable limits, and structured validation errors.
+  The validator returns canonical JSON; general encoding remains internal. The v1 schema is
+  an additive interoperability contract; durable receipt and runtime ingestion APIs remain target behavior.
+- 71d6428: Record durable counts for accepted notify work discarded when an ephemeral monitor is cancelled or its session retires. Show terminal dispositions in doctor and monitor explain after restart.
+
+  Serialize notify admission with declaration and owner retirement so outstanding observations cannot recreate held work. Keep existing holds visible in diagnostics even beside an older disposition.
+
+- 88162f9: Return unacknowledged claims to pending after a restart-safe claim TTL, defaulting to 30 minutes. Configure the shipped runtime with claim-ttl-ms in the workspace coordination file, or use RuntimeStore's claimTtlMs constructor option. Preserve first-surfaced history, recipient cursors and independent delivery reservations.
+
+  Keep lifecycle coordination independent of unapplied claim policy, and resolve offline history policy from its storage workspace without changing audit query scope.
+
+  Preserve the complete claim policy field line, including whitespace, across coordination rewrites.
+
+- 643286b: Deliver settled high-urgency work into verified Codex lead sessions during an active turn. Reserve work through the shared delivery lifecycle so failed pushes leave monitor events available to hooks. Doctor reports Codex control binding status, and reservations carry their expiry and the wake permission of the entire batch.
+- 1dba02c: Export `canonicalizeJson` from core so API and command polling share one implementation for comparing parsed JSON. Object key order is ignored recursively, and array order remains significant.
+
+### Patch Changes
+
+- d95bbb9: Commit delivery bookkeeping atomically, including the deadline clear for a presented truncated post.
+  Count net-suppressed projections separately in doctor and monitor explain for sessions whose current role is lead.
+  Doctor marks delivery counts unavailable when an older daemon omits the suppressed count.
+- e964ce0: Support Codex hook session registration and advisory delivery.
+- 69febbf: Allow delivery eligibility to use an injected decision clock while keeping reservation expiry on wall time.
+- 2983eb9: Record a tick whose retry drain completes retained work as `triggered` in monitor history. The tick's single history row now counts the drained events in `emitted`, so `agentmonitors monitor history` shows that a retried event was eventually emitted instead of `no-change`. When the source matched no files or rebaselined on that tick, the row keeps that outcome as `sourceOutcome`, and `agentmonitors monitor explain` still reports it.
+- 258a26d: `monitor explain` no longer reports a recorded loss or a retry-drain report as a failed source call. Right after a terminal retry is skipped, after a span whose only observations a hold refused, after a failed retry attempt, or while a monitor is paused behind a terminal retry, the Observation stage now says which stage owns the row, and the verdict falls on Materialization. Materialization's retained-work reasons end with the oldest retry's last error. A genuine source failure still fails the Observation stage.
+- f235e53: `monitor explain` reports rows suppressed by the net collapse under their own `netSuppressed`
+  delivery count instead of folding them into `claimed` or `acknowledged`, so the counts match what
+  a session was actually shown. The net collapse no longer marks rows an earlier claim already
+  surfaced as suppressed when a later recap folds them into a newer endpoint; those rows stay
+  unread until acknowledged. A recap that re-shows an already-claimed endpoint keeps its delta
+  instead of rendering it with no diff.
+- 2d023f5: A recipient's per-object cursor no longer moves backward when a claim surfaces only events older than one it was already shown, such as a normal event claimed after a newer high event or a recap of older unread rows. The next delta now always starts from the newest event the recipient has seen. A repeat claim keeps the projection's first claim time and updates only the last-claim fields. Existing databases gain two cursor columns on open, filled from each cursor's baseline event.
+- a35a733: Prioritize due posts in bounded recaps and recover committed post IDs after interrupted replies with workspace-scoped request keys.
+
+  Keep post retries on the original workspace and daemon endpoint, including when the recipient moves.
+
+- a35a733: Keep direct posts eligible when a bounded recap omits them. Return the committed event ID and warn separately when hook-state refresh fails.
+- 7b978c6: High-urgency interrupts no longer become eligible before their full settle window has elapsed since the recorded observation time; they may become eligible up to a second later than before.
+- e375797: Scope reminder diagnostics to the requested workspace while retaining global events.
+  Explain and doctor require live workspace confirmation and request a daemon restart when it is
+  unavailable. If the initial request is sent and the selected daemon does not reply, both commands
+  exit with a connection error. Hook debug reports workspace and global events without delaying
+  delivery output.
+- afc9a6f: Apply workspace scope to both events and recipients in monitor explain and doctor delivery diagnostics.
+- 8c2e8b1: Report malformed persisted notify state with its monitor and workspace. `doctor` keeps reporting valid held batches alongside the diagnostic, and `monitor explain` reports a failure at the notify stage. The stored state stays intact. Event tag filters require exact membership in a valid JSON string array.
+
+  Isolate malformed notify state to its owner during inactivity retirement. Delivery can claim valid siblings when an event has malformed tags, and `doctor` reports the affected event in its workspace diagnostics.
+
+  Report malformed tags on individual history results and acknowledge unread projections independently of tag decoding. Preserve the chosen event set when committing a reservation. Keep persisted history visible in `monitor explain` and continue sibling work when a later notify read encounters corruption.
+
+  Drain eligible outbox retries before refusing malformed notify state. Validate held observations and their captured monitor before replacing a batch with a retirement receipt.
+
+- a35a733: Reject conflicting post keys, prevent duplicate presentation of a post offer after a restart, and preserve the claim timing of monitor events omitted from a recap. Keep truncated posts available in unread history and stop resurfacing them after successful output.
+- 49e54f1: Limit explicit-ID event retraction to the requesting workspace and global events when a workspace is supplied. Events in other workspaces are preserved and excluded from the removal count.
+
 ## 0.16.0
 
 ### Minor Changes

@@ -1,5 +1,35 @@
 # @agentmonitors/source-incoming-changes
 
+## 0.4.3
+
+### Patch Changes
+
+- Updated dependencies [6ccf217]
+- Updated dependencies [d95bbb9]
+- Updated dependencies [94bdbe8]
+- Updated dependencies [07ac70e]
+- Updated dependencies [e964ce0]
+- Updated dependencies [69febbf]
+- Updated dependencies [2983eb9]
+- Updated dependencies [a35a733]
+- Updated dependencies [258a26d]
+- Updated dependencies [f235e53]
+- Updated dependencies [4835da7]
+- Updated dependencies [71d6428]
+- Updated dependencies [88162f9]
+- Updated dependencies [2d023f5]
+- Updated dependencies [a35a733]
+- Updated dependencies [643286b]
+- Updated dependencies [a35a733]
+- Updated dependencies [7b978c6]
+- Updated dependencies [e375797]
+- Updated dependencies [afc9a6f]
+- Updated dependencies [8c2e8b1]
+- Updated dependencies [1dba02c]
+- Updated dependencies [a35a733]
+- Updated dependencies [49e54f1]
+  - @agentmonitors/core@0.17.0
+
 ## 0.4.2
 
 ### Patch Changes
