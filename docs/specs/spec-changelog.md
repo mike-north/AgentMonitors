@@ -9,6 +9,12 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-12-03 — Bounded Docker smoke discovery (004 §2.10)
+
+The Docker install smoke records a skip when its reachability probe fails or exceeds
+its five-second deadline, which terminates the client with SIGKILL. The serial CI job
+includes the uncached smoke.
+
 ## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
 
 The cap diagnostic follows the delivery's post-reservation recheck, including a count-free
@@ -261,6 +267,12 @@ events from every workspace.
 
 `api-poll` and `command-poll` use core's `canonicalizeJson` to compare parsed JSON.
 Object key order is ignored recursively, and array order remains significant.
+
+## 2026-11-25 — Uncached Docker install smoke (004 §2.10 and §2.14)
+
+CI and `pnpm verify` run the live Docker install smoke as `test:docker-smoke` immediately after
+`test:serial`. The smoke checks Docker reachability on every invocation and never replays a cached
+result. The serial daemon suite remains cached with the standard test environment fingerprint.
 
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 

@@ -7,12 +7,6 @@
       "{workspaceRoot}/experiments/host-probe/results/codex-cli-0.172.0.json",
       "{workspaceRoot}/scripts/owned-test-group.mjs",
       "{workspaceRoot}/scripts/owned-worker-terminated.mjs"
-    ],
-    "dockerSmokeInputs": [
-      "{workspaceRoot}/package.json",
-      "{workspaceRoot}/pnpm-lock.yaml",
-      "{workspaceRoot}/pnpm-workspace.yaml",
-      "{workspaceRoot}/apps/*/package.json"
     ]
   },
   "targets": {
@@ -34,10 +28,12 @@
         "{projectRoot}/src/serial-test-files.test-support.ts",
         "^production",
         "testIsolation",
-        "dockerEnvironment",
-        "repoFixtureInputs",
-        "dockerSmokeInputs"
+        "testEnvironment",
+        "repoFixtureInputs"
       ]
+    },
+    "test:docker-smoke": {
+      "cache": false
     }
   }
 }
