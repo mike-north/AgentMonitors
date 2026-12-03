@@ -172,6 +172,21 @@ describe('manual daemon failure classification', () => {
   it.each([
     {
       cwd: '/work',
+      socket: '47123',
+      check: "agentmonitors session list --socket '47123'",
+    },
+    {
+      cwd: '/work',
+      socket: '0x10',
+      check: "agentmonitors session list --socket '0x10'",
+    },
+    {
+      cwd: '/work',
+      socket: '-1',
+      check: "agentmonitors session list --socket '/work/-1'",
+    },
+    {
+      cwd: '/work',
       socket: 'link/../daemon.sock',
       check: "agentmonitors session list --socket '/work/link/../daemon.sock'",
     },

@@ -61,7 +61,8 @@ export interface ManualDaemonMutation {
 
 /** Keep the check on the same endpoint even when pasted in another directory. */
 function socketInspectionCommand(command: string, socket: string): string {
-  if (path.isAbsolute(socket)) {
+  // Node treats strings coercible to nonnegative numbers as TCP ports.
+  if (Number(socket) >= 0 || path.isAbsolute(socket)) {
     return `${command} --socket ${shellSingleQuote(socket)}`;
   }
 
