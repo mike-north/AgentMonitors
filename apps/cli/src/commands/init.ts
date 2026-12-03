@@ -3,6 +3,7 @@ import path from 'node:path';
 import * as readline from 'node:readline/promises';
 import { Command, Option } from 'commander';
 import { readLocalState } from '../local-state.js';
+import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
 import { validateCommand } from './validate.js';
 
@@ -1313,6 +1314,7 @@ type MonitorOutcome =
 interface BootstrapOptions {
   dir: string;
   type: string;
+  host?: string;
   enableOnly?: boolean;
   yes?: boolean;
 }
@@ -1326,6 +1328,21 @@ interface BootstrapOptions {
 async function runBootstrap(options: BootstrapOptions): Promise<void> {
   const cwd = process.cwd();
 
+  let codexChanged = false;
+  if (options.host === 'codex') {
+    codexChanged = installCodexHooks(cwd);
+    console.log(
+      codexChanged
+        ? 'Installed Codex workspace hooks in .codex/hooks.json.'
+        : 'Codex workspace hooks are already installed.',
+    );
+    console.log(
+      'Accept the folder-trust prompt in the Codex TUI for this workspace so project hooks can load.',
+    );
+    console.log(
+      'Review and approve the workspace hooks in the Codex TUI. Codex will ask for approval again when hook commands change.',
+    );
+  }
   const enableStatus = ensureEnabled(cwd);
   const gitignoreStatus = ensureGitignore(cwd);
 
@@ -1363,6 +1380,7 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
   const nothingChanged =
     enableStatus === 'already-enabled' &&
     gitignoreStatus === 'present' &&
+    !codexChanged &&
     monitor.kind !== 'created';
 
   if (nothingChanged) {
@@ -1408,12 +1426,18 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
   }
 
   console.log('\nWhat happens next');
-  console.log(
-    "  • If you're using the AgentMon Claude Code plugin, monitoring starts automatically",
-  );
-  console.log(
-    '    the next time you open a Claude Code session (SessionStart lazy-boots the daemon).',
-  );
+  if (options.host === 'codex') {
+    console.log(
+      '  • Codex SessionStart registers the session and starts the daemon when needed.',
+    );
+  } else {
+    console.log(
+      "  • If you're using the AgentMon Claude Code plugin, monitoring starts automatically",
+    );
+    console.log(
+      '    the next time you open a Claude Code session (SessionStart lazy-boots the daemon).',
+    );
+  }
   // Point manual users at the backgrounded form (issue #389 P1). The bare
   // `daemon run` this used to print occupies the terminal it was started
   // from, leaving the reader to discover `& disown` and log redirection.
@@ -1468,6 +1492,12 @@ export const initCommand = new Command('init')
   .option('--dir <dir>', 'Base directory for monitors', '.claude/monitors')
   .addOption(
     new Option(
+      '--host <host>',
+      'Install workspace hooks for the selected host',
+    ).choices(['codex']),
+  )
+  .addOption(
+    new Option(
       '--type <type>',
       'Observation source type, or a ready-made preset (pr-review: PRs awaiting your review; my-prs: CI/review/state changes on your own PRs — both auto-scoped to the current repo)',
     )
@@ -1510,6 +1540,7 @@ export const initCommand = new Command('init')
       options: {
         dir: string;
         type: string;
+        host?: string;
         enableOnly?: boolean;
         yes?: boolean;
         glob: string[];
@@ -1524,6 +1555,8 @@ export const initCommand = new Command('init')
       // than surviving as the template's literal placeholder (issue #375).
       // `--name` still overrides.
       if (name !== undefined) {
+        if (options.host)
+          throw new Error('--host is only supported for project bootstrap');
         // `urgency`/`globs`/`name` are all built conditionally (not `field:
         // value ?? undefined`) because `exactOptionalPropertyTypes` treats an
         // explicit `undefined` value differently from an absent key.

@@ -61,7 +61,7 @@ vi.mock('../runtime-client.js', () => ({
   diagnoseHookDeliveryClient: vi.fn(),
   listSessionsClient: vi.fn(),
   previewCoalescedReminderClient: vi.fn().mockResolvedValue(undefined),
-  previewSettledHighDeliveryClient: vi.fn(),
+  previewSettledHighDeliveryClient: vi.fn().mockResolvedValue([]),
   releaseDeliveryClient: vi.fn(),
   reserveDeliveryClient: vi.fn(),
 }));

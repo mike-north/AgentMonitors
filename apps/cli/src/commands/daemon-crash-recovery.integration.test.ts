@@ -10,8 +10,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import type { DeliveryClaim, MonitorEventRecord } from '@agentmonitors/core';
 import { callDaemon } from '../daemon-ipc.js';
+import type { DaemonMethod, DaemonParams } from '../daemon-methods.js';
 import { writeLocalState } from '../local-state.js';
 
 /** Built CLI is the same executable users run; no runtime or SQLite mocks. */
@@ -154,11 +154,10 @@ it('preserves unread work across SIGKILL and serves it to the same resumed sessi
 
   // Pin every IPC request at this boundary so no caller can fall back to a
   // real user's default workspace socket.
-  const rpc = <T>(
-    method: Parameters<typeof callDaemon>[0],
-    params: Record<string, unknown> = {},
-  ): Promise<T> =>
-    callDaemon<T>(method, params, { socketPath: socket, timeoutMs: 1_000 });
+  const rpc = <M extends DaemonMethod>(
+    method: M,
+    params: DaemonParams<NoInfer<M>>,
+  ) => callDaemon(method, params, { socketPath: socket, timeoutMs: 1_000 });
 
   const start = async (): Promise<OwnedDaemon> => {
     const child = spawn(
@@ -208,7 +207,7 @@ it('preserves unread work across SIGKILL and serves it to the same resumed sessi
     }
     await until(daemon, 'daemon readiness', async () => {
       try {
-        const status = await rpc<{ pid: number }>('status');
+        const status = await rpc('status', {});
         return status.pid === child.pid;
       } catch {
         return false;
@@ -225,10 +224,10 @@ it('preserves unread work across SIGKILL and serves it to the same resumed sessi
     hookStatePath: path.join(workspace, 'hook-state.json'),
   };
   const first = await start();
-  const session = await rpc<{ id: string }>('session.open', sessionParams);
+  const session = await rpc('session.open', sessionParams);
   writeFileSync(watched, 'durable unread change');
   const unread = () =>
-    rpc<MonitorEventRecord[]>('events.list', {
+    rpc('events.list', {
       sessionId: session.id,
       unreadOnly: true,
     });
@@ -256,10 +255,10 @@ it('preserves unread work across SIGKILL and serves it to the same resumed sessi
 
   const restarted = await start();
   expect(restarted.child.pid).not.toBe(first.child.pid);
-  const resumed = await rpc<{ id: string }>('session.open', sessionParams);
+  const resumed = await rpc('session.open', sessionParams);
   expect(resumed.id).toBe(session.id);
   expect(await unread()).toEqual(before);
-  const claim = await rpc<DeliveryClaim | null>('hook.claim', {
+  const claim = await rpc('hook.claim', {
     sessionId: resumed.id,
     lifecycle: 'turn-interruptible',
   });

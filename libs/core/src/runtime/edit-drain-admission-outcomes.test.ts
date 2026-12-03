@@ -28,6 +28,7 @@ import type {
   ObservationSource,
 } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 import { MATERIALIZATION_RETRY_MAX_RECORDS } from './types.js';
 
@@ -434,12 +435,16 @@ describe('a rejected scope with held work and an outstanding drop', () => {
       for (let n = 0; n < 64; n++) await Promise.resolve();
       // The waiting batch is parked at the closed gate, not admitted and not
       // failed: the watcher is alive (no error) and the source is not pulled again.
-      const gate = f.runtime as unknown as {
-        watchPolicyWaiters: Map<string, Set<() => void>>;
-      };
       expect(errors).toEqual([]);
       expect(
-        gate.watchPolicyWaiters.has(JSON.stringify([f.root, MONITOR_ID])),
+        sourceAdmissionFor(f.runtime)
+          .snapshot()
+          .some(
+            ({ scope, waiting }) =>
+              scope.workspacePath === f.root &&
+              scope.monitorId === MONITOR_ID &&
+              waiting,
+          ),
       ).toBe(true);
       expect(f.pulled).toHaveLength(2);
       expect(f.queue).toHaveLength(1);
@@ -512,11 +517,15 @@ describe('a refusal at hold acceptance is a drop, not held work', () => {
       await vi.waitFor(() =>
         expect(f.state().sourceState).toEqual({ cursor: 2 }),
       );
-      const gate = f.runtime as unknown as {
-        watchPolicyWaiters: Map<string, Set<() => void>>;
-      };
       expect(
-        gate.watchPolicyWaiters.has(JSON.stringify([f.root, MONITOR_ID])),
+        sourceAdmissionFor(f.runtime)
+          .snapshot()
+          .some(
+            ({ scope, waiting }) =>
+              scope.workspacePath === f.root &&
+              scope.monitorId === MONITOR_ID &&
+              waiting,
+          ),
       ).toBe(false);
       expect(f.held()).toEqual(['after']);
       expect(errors).toHaveLength(1);

@@ -32,6 +32,30 @@ Check the modified files and report changes.
 `;
 
 describe('parseMonitor', () => {
+  it.each([
+    ['', false],
+    ['wake-on-delivery: true\n', true],
+    ['wake-on-delivery: false\n', false],
+  ])('parses wake permission %s', (field, expected) => {
+    const result = parseMonitor(
+      `---\nwatch: {type: schedule}\n${field}---\n`,
+      '/monitors/a/MONITOR.md',
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok)
+      expect(result.monitor.frontmatter.wakeOnDelivery).toBe(expected);
+  });
+  it.each(['null', 'yes', '"true"', '1'])(
+    'rejects non-boolean wake permission %s',
+    (value) => {
+      expect(
+        parseMonitor(
+          `---\nwatch: {type: schedule}\nwake-on-delivery: ${value}\n---\n`,
+          '/monitors/a/MONITOR.md',
+        ).ok,
+      ).toBe(false);
+    },
+  );
   // 001 §5.1: YAML timestamps are scalars, even when the YAML loader
   // represents them as Date objects. They must not become empty declarations.
   it.each([

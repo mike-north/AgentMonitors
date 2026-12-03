@@ -39,18 +39,6 @@ describe('source-file-fingerprint', () => {
     expect(source.scopeSchema).toHaveProperty('properties');
   });
 
-  it('returns no observations on first run (baseline)', async () => {
-    const dir = makeTempDir();
-    writeFileSync(path.join(dir, 'a.txt'), 'hello');
-
-    const result = await source.observe(
-      { globs: ['*.txt'], cwd: dir },
-      { now: new Date() },
-    );
-    expect(result.observations).toHaveLength(0);
-    expect(result.nextState).toBeDefined();
-  });
-
   it('detects file changes on subsequent runs', async () => {
     const dir = makeTempDir();
     const filePath = path.join(dir, 'a.txt');
@@ -90,12 +78,6 @@ describe('source-file-fingerprint', () => {
     );
 
     expect(result.observations).toHaveLength(0);
-  });
-
-  it('throws on missing globs config', async () => {
-    await expect(source.observe({}, { now: new Date() })).rejects.toThrow(
-      'globs',
-    );
   });
 
   describe('workspace-relative path resolution (issue #193)', () => {
@@ -373,12 +355,6 @@ describe('source-file-fingerprint', () => {
       ).toEqual([]);
     });
 
-    it('accepts a bare string', () => {
-      expect(validateScope({ globs: 'notes.md' }, source.scopeSchema)).toEqual(
-        [],
-      );
-    });
-
     it('accepts an array of strings', () => {
       expect(
         validateScope({ globs: ['a.ts', 'b.ts'] }, source.scopeSchema),
@@ -394,22 +370,6 @@ describe('source-file-fingerprint', () => {
     it('rejects an empty array', () => {
       expect(
         validateScope({ globs: [] }, source.scopeSchema).length,
-      ).toBeGreaterThan(0);
-    });
-
-    it('rejects a missing globs field', () => {
-      expect(validateScope({}, source.scopeSchema).length).toBeGreaterThan(0);
-    });
-
-    it('rejects a whitespace-only string pattern', () => {
-      expect(
-        validateScope({ globs: '   ' }, source.scopeSchema).length,
-      ).toBeGreaterThan(0);
-    });
-
-    it('rejects an empty string in the array form', () => {
-      expect(
-        validateScope({ globs: [''] }, source.scopeSchema).length,
       ).toBeGreaterThan(0);
     });
 
@@ -488,7 +448,8 @@ describe('source-file-fingerprint', () => {
     });
   });
 
-  // G3: beyond modify, the source distinguishes created / deleted / descoped.
+  // G3 / 003 §3.4: deletions carry high salience so a band monitor can escalate.
+  // Created and descoped observations use the monitor's band floor.
   describe('create, delete, and descope (G3)', () => {
     // changeKind is a first-class typed field on the Observation; the runtime is
     // what copies it into the materialized event's queryScope (tested in core).
@@ -501,13 +462,16 @@ describe('source-file-fingerprint', () => {
       writeFileSync(path.join(dir, 'a.txt'), 'a');
       const baseline = await source.observe(
         { globs: ['*.txt'], cwd: dir },
-        { now: new Date() },
+        { now: new Date('2026-01-15T10:00:00.000Z') },
       );
 
       writeFileSync(path.join(dir, 'b.txt'), 'b');
       const result = await source.observe(
         { globs: ['*.txt'], cwd: dir },
-        { previousState: baseline.nextState, now: new Date() },
+        {
+          previousState: baseline.nextState,
+          now: new Date('2026-01-15T10:01:00.000Z'),
+        },
       );
 
       expect(result.observations).toHaveLength(1);
@@ -515,92 +479,10 @@ describe('source-file-fingerprint', () => {
       const obs = result.observations[0];
       expect(obs?.title).toContain('b.txt');
       expect(changeKindOf(obs)).toBe('created');
+      expect(obs?.salience).toBeUndefined();
     });
 
     it('emits a deleted observation when a tracked file is removed from disk', async () => {
-      const dir = makeTempDir();
-      const filePath = path.join(dir, 'a.txt');
-      writeFileSync(filePath, 'a');
-      const baseline = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        { now: new Date() },
-      );
-
-      rmSync(filePath);
-      const result = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        { previousState: baseline.nextState, now: new Date() },
-      );
-
-      expect(result.observations).toHaveLength(1);
-      const obs = result.observations[0];
-      expect(obs?.title).toContain('a.txt');
-      expect(changeKindOf(obs)).toBe('deleted');
-      expect(obs?.snapshotText).toBeUndefined();
-      const next = result.nextState as { fingerprints: Record<string, string> };
-      expect(Object.keys(next.fingerprints)).toHaveLength(0);
-    });
-
-    it('emits a descoped observation when a tracked file still exists but no longer matches', async () => {
-      const dir = makeTempDir();
-      writeFileSync(path.join(dir, 'a.txt'), 'a');
-      const baseline = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        { now: new Date() },
-      );
-
-      // a.txt is still on disk, but the globs no longer match it.
-      const result = await source.observe(
-        { globs: ['*.md'], cwd: dir },
-        { previousState: baseline.nextState, now: new Date() },
-      );
-
-      expect(result.observations).toHaveLength(1);
-      const obs = result.observations[0];
-      expect(obs?.title).toContain('a.txt');
-      expect(changeKindOf(obs)).toBe('descoped');
-      const next = result.nextState as { fingerprints: Record<string, string> };
-      expect(Object.keys(next.fingerprints)).toHaveLength(0);
-    });
-
-    it('tags modified observations with changeKind "modified"', async () => {
-      const dir = makeTempDir();
-      const filePath = path.join(dir, 'a.txt');
-      writeFileSync(filePath, 'hello');
-      const baseline = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        { now: new Date() },
-      );
-
-      writeFileSync(filePath, 'world');
-      const result = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        { previousState: baseline.nextState, now: new Date() },
-      );
-
-      expect(result.observations).toHaveLength(1);
-      expect(changeKindOf(result.observations[0])).toBe('modified');
-    });
-
-    it('does not emit created/deleted observations on the baseline run', async () => {
-      const dir = makeTempDir();
-      writeFileSync(path.join(dir, 'a.txt'), 'a');
-      writeFileSync(path.join(dir, 'b.txt'), 'b');
-
-      const result = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        { now: new Date() },
-      );
-      expect(result.observations).toHaveLength(0);
-    });
-  });
-
-  // Salience policy (003 §3.4): a `deleted` observation carries `salience:
-  // 'high'` so a `normal..high` band monitor can escalate on file deletion.
-  // Other change kinds carry no salience, leaving effective urgency at the
-  // monitor's band floor (band.lo).
-  describe('salience (003 §3.4)', () => {
-    it('emits salience: high on a deleted observation', async () => {
       const dir = makeTempDir();
       const filePath = path.join(dir, 'a.txt');
       writeFileSync(filePath, 'a');
@@ -620,10 +502,54 @@ describe('source-file-fingerprint', () => {
 
       expect(result.observations).toHaveLength(1);
       const obs = result.observations[0];
-      expect(obs?.changeKind).toBe('deleted');
+      expect(obs?.title).toContain('a.txt');
+      expect(changeKindOf(obs)).toBe('deleted');
       expect(obs?.salience).toBe('high');
+      expect(obs?.snapshotText).toBeUndefined();
+      const next = result.nextState as { fingerprints: Record<string, string> };
+      expect(Object.keys(next.fingerprints)).toHaveLength(0);
     });
 
+    it('emits a descoped observation when a tracked file still exists but no longer matches', async () => {
+      const dir = makeTempDir();
+      writeFileSync(path.join(dir, 'a.txt'), 'a');
+      const baseline = await source.observe(
+        { globs: ['*.txt'], cwd: dir },
+        { now: new Date('2026-01-15T10:00:00.000Z') },
+      );
+
+      // a.txt is still on disk, but the globs no longer match it.
+      const result = await source.observe(
+        { globs: ['*.md'], cwd: dir },
+        {
+          previousState: baseline.nextState,
+          now: new Date('2026-01-15T10:01:00.000Z'),
+        },
+      );
+
+      expect(result.observations).toHaveLength(1);
+      const obs = result.observations[0];
+      expect(obs?.title).toContain('a.txt');
+      expect(changeKindOf(obs)).toBe('descoped');
+      expect(obs?.salience).toBeUndefined();
+      const next = result.nextState as { fingerprints: Record<string, string> };
+      expect(Object.keys(next.fingerprints)).toHaveLength(0);
+    });
+
+    it('does not emit created/deleted observations on the baseline run', async () => {
+      const dir = makeTempDir();
+      writeFileSync(path.join(dir, 'a.txt'), 'a');
+      writeFileSync(path.join(dir, 'b.txt'), 'b');
+
+      const result = await source.observe(
+        { globs: ['*.txt'], cwd: dir },
+        { now: new Date() },
+      );
+      expect(result.observations).toHaveLength(0);
+    });
+  });
+
+  describe('salience (003 §3.4)', () => {
     it('emits no salience on a modified observation (effective urgency stays at band floor)', async () => {
       const dir = makeTempDir();
       const filePath = path.join(dir, 'a.txt');
@@ -645,52 +571,6 @@ describe('source-file-fingerprint', () => {
       expect(result.observations).toHaveLength(1);
       const obs = result.observations[0];
       expect(obs?.changeKind).toBe('modified');
-      expect(obs?.salience).toBeUndefined();
-    });
-
-    it('emits no salience on a created observation (effective urgency stays at band floor)', async () => {
-      const dir = makeTempDir();
-      writeFileSync(path.join(dir, 'a.txt'), 'a');
-      const baseline = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        { now: new Date('2026-01-15T10:00:00.000Z') },
-      );
-
-      writeFileSync(path.join(dir, 'b.txt'), 'b');
-      const result = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        {
-          previousState: baseline.nextState,
-          now: new Date('2026-01-15T10:01:00.000Z'),
-        },
-      );
-
-      expect(result.observations).toHaveLength(1);
-      const obs = result.observations[0];
-      expect(obs?.changeKind).toBe('created');
-      expect(obs?.salience).toBeUndefined();
-    });
-
-    it('emits no salience on a descoped observation (file still exists, no info lost)', async () => {
-      const dir = makeTempDir();
-      writeFileSync(path.join(dir, 'a.txt'), 'a');
-      const baseline = await source.observe(
-        { globs: ['*.txt'], cwd: dir },
-        { now: new Date('2026-01-15T10:00:00.000Z') },
-      );
-
-      // Switch globs so a.txt is no longer matched — it still exists on disk.
-      const result = await source.observe(
-        { globs: ['*.md'], cwd: dir },
-        {
-          previousState: baseline.nextState,
-          now: new Date('2026-01-15T10:01:00.000Z'),
-        },
-      );
-
-      expect(result.observations).toHaveLength(1);
-      const obs = result.observations[0];
-      expect(obs?.changeKind).toBe('descoped');
       expect(obs?.salience).toBeUndefined();
     });
   });

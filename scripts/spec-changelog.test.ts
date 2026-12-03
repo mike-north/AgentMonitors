@@ -90,10 +90,7 @@ function classifyLinks(text: string): {
         let closing: number | undefined;
         while (close < line.length) {
           const next = line.indexOf('`', close);
-          if (next < 0) {
-            close = line.length;
-            break;
-          }
+          if (next < 0) break;
           let after = next;
           while (line[after] === '`') after++;
           if (after - next === length) {
@@ -154,7 +151,7 @@ function classifyLinks(text: string): {
     },
   );
   prose = prose.replace(
-    /!?\[([^\[\]\n]+)\]\[([^\[\]\n]*)\]/gu,
+    /!?\[([^\x5b\]\n]+)\]\[([^\x5b\]\n]*)\]/gu,
     (match: string, label: string, reference: string) => {
       if (!definitions.has(normalize(reference || label)))
         unclassified.push(match);
@@ -487,7 +484,7 @@ describe('spec changelog', () => {
     // Six later records on main supplement the original 387; preserve all of them.
     expect(
       entryNames(path.join(root, 'docs/specs/changelog')).filter((name) =>
-        /^\d{4}-\d{2}-\d{2}-\d{4}-/u.test(name),
+        /^\d{4}-\d{2}-\d{2}-\d{4}-(?!0000-main-)/u.test(name),
       ),
     ).toHaveLength(393);
     const assembled = run(root, '--assemble');
@@ -515,6 +512,52 @@ describe('spec changelog', () => {
     expect(new Set(historical.map((part) => part.split('\n')[0])).size).toBe(
       393,
     );
+  });
+
+  it('preserves every entry added to main after the original split', () => {
+    const original = gunzipSync(
+      readFileSync(
+        path.join(import.meta.dirname, 'fixtures/spec-changelog-main.md.gz'),
+      ),
+    ).toString('utf8');
+    const old = gunzipSync(
+      readFileSync(
+        path.join(
+          import.meta.dirname,
+          'fixtures/spec-changelog-before-split.md.gz',
+        ),
+      ),
+    ).toString('utf8');
+    const oldHeadings = new Set(
+      datedEntries(old).map((part) => part.split('\n')[0]),
+    );
+    const added = datedEntries(original).filter(
+      (part) => !oldHeadings.has(part.split('\n')[0]),
+    );
+    const assembled = run(root, '--assemble');
+    expect(assembled.status, assembled.stderr).toBe(0);
+    const actual = datedEntries(assembled.stdout);
+    for (const part of added) {
+      const relocated = part.replace(
+        /(\]\()(\.\.?\/)/gu,
+        (_match: string, opening: string, prefix: string) =>
+          opening + (prefix === './' ? '../' : '../../'),
+      );
+      expect(
+        actual.filter((item) => item.split('\n')[0] === part.split('\n')[0]),
+      ).toEqual([relocated]);
+    }
+    expect(added.length).toBeGreaterThan(0);
+    const headings = new Set(
+      datedEntries(original).map((part) => part.split('\n')[0]),
+    );
+    const actualHeadings = actual
+      .filter((part) => headings.has(part.split('\n')[0]))
+      .map((part) => part.split('\n')[0]);
+    const expectedHeadings = datedEntries(original)
+      .toSorted((a, b) => b.slice(3, 13).localeCompare(a.slice(3, 13)))
+      .map((part) => part.split('\n')[0]);
+    expect(actualHeadings).toEqual(expectedHeadings);
   });
 
   it('orders dates descending and equal dates by filename, retaining subsections and references', () => {

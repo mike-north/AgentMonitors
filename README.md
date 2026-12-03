@@ -6,7 +6,9 @@ agent when they change, at the right moment in its session. Observations are dur
 isn't lost to a single prompt or a missed hook. Everything runs on your machine; nothing is sent to
 a cloud service.
 
-Claude Code is the first supported host.
+Claude Code and the Codex CLI TUI support hook delivery. A Codex TUI connected with
+`--remote` to the shared daemon also supports app-server push during active turns. Codex desktop
+hook delivery has not yet been verified.
 
 📖 **Full docs: [agentmonitors.io](https://agentmonitors.io)** ·
 [Getting started](https://agentmonitors.io/docs/getting-started) ·
@@ -40,6 +42,10 @@ In Claude Code, add this repo as a plugin marketplace and install the plugin:
 
 The plugin wires Claude Code's lifecycle hooks to the CLI, so once a project is enabled you don't
 have to start daemons or run delivery commands by hand — monitors just show up in your sessions.
+
+For Codex, run `agentmonitors init --host codex` in the workspace, accept folder trust in the TUI,
+and approve the individual hooks. See [Codex workspace hooks](https://agentmonitors.io/docs/agent-integration#codex-workspace-hooks)
+for setup and shared-daemon details.
 
 ## Use it
 

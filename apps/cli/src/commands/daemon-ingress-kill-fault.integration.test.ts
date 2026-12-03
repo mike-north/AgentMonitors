@@ -12,7 +12,6 @@ import { stripVTControlCharacters } from 'node:util';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { createVitest } from 'vitest/node';
-import type { MonitorEventRecord } from '@agentmonitors/core';
 import {
   epoch,
   fixture,
@@ -237,10 +236,10 @@ for (const source of ['poll', 'watch'] satisfies Source[])
               await f.flush(restarted, epoch + 300_000);
               await f.flush(restarted, epoch + 360_000);
               for (const lead of [leadA, leadB]) {
-                const events = await f.rpc<MonitorEventRecord[]>(
-                  'events.list',
-                  { sessionId: lead.id, unreadOnly: true },
-                );
+                const events = await f.rpc('events.list', {
+                  sessionId: lead.id,
+                  unreadOnly: true,
+                });
                 // events.list is newest-first; its reverse is persisted monitor order.
                 expect(
                   events.map((event) => event.snapshotText).reverse(),

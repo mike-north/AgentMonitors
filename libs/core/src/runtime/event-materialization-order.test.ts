@@ -396,12 +396,20 @@ describe('durable equal-time event order', () => {
     expect(migratedRows.map((row) => row['definition_fingerprint'])).toEqual(
       migratedRows.map(() => null),
     );
+    expect(migratedRows.map((row) => row['wake_on_delivery'])).toEqual(
+      migratedRows.map(() => 0),
+    );
+    expect(migratedRows.map((row) => row['acquired_at_ms'])).toEqual(
+      migratedRows.map(() => null),
+    );
     expect(
       migratedRows.map(
         ({
           sequence: _sequence,
           admission_sequence: _admission,
           definition_fingerprint: _f,
+          wake_on_delivery: _wake,
+          acquired_at_ms: _acquired,
           ...row
         }) => row,
       ),

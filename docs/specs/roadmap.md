@@ -272,23 +272,13 @@ Interpret → Deliver → [React]`:
 - **Proof:** integration test that a change transitions armed → pending → received across three
   distinct, separately-asserted states ([007 §6](./007-agent-facing-interaction.md)).
 
-### G19 — Codex host adapter (CLI + desktop) (P3)
-
-- **Current:** `claudeCodeAdapter` is the only `AgentRuntimeAdapter`.
-- **Target:** a Codex adapter satisfying the multi-host contract of
-  [006 §11](./006-agent-integration.md) — lifecycle mapping, session identity, workspace binding,
-  delivery-surface state, portable baseline + any additive transport — with delivery semantics
-  invariant vs Claude (§11.5).
-- **Governs:** AP3, AP6, PP4, NP5 ([000](./000-principles.md)),
-  [006 §11](./006-agent-integration.md).
-- **Files (anticipated):** `libs/core/src/adapter/codex.ts`, activation packaging, a
-  binding-probe artifact under `experiments/`.
-- **Proof:** an integration test driving Codex's real lifecycle-hook command/stdin contract end to
-  end plus a probe artifact pinning the identity/workspace signals ([006 §11.6](./006-agent-integration.md)).
+> G19 (Codex host adapter) shipped for the CLI TUI; see [006 §11](./006-agent-integration.md).
+> Desktop hook delivery remains a target pending separate validation. The [live acceptance record](../work-records/2026-11-29-codex-live-acceptance.md)
+> records the verified TUI push and explicit acknowledgement, and the desktop limitation.
 
 ### G20 — Cursor host adapter (CLI + IDE) (P3)
 
-- **Current:** `claudeCodeAdapter` is the only `AgentRuntimeAdapter`.
+- **Current:** Claude Code and Codex adapters are implemented; Cursor has no adapter.
 - **Target:** a Cursor adapter satisfying [006 §11](./006-agent-integration.md), with an internal
   CLI-vs-IDE surface branch only if the two surfaces' mechanisms diverge (§11.4).
 - **Governs:** AP3, AP6, PP4, NP5 ([000](./000-principles.md)),

@@ -11,6 +11,13 @@ import { once } from 'node:events';
 import { expect, it } from 'vitest';
 import { writeLocalState } from '../local-state.js';
 import type { HeldNotifyWork, MonitorExplainReport } from '@agentmonitors/core';
+import {
+  AgentMonitorRuntime,
+  RuntimeStore,
+  SourceRegistry,
+  createDb,
+  claudeCodeAdapter,
+} from '@agentmonitors/core';
 
 /** The published command bundle, built by Nx before this serial suite runs. */
 const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
@@ -77,10 +84,9 @@ Inspect the changed file.
       [
         cli,
         ...command,
-        '--workspace',
-        workspace,
-        '--dir',
-        dir,
+        ...(command[0] === 'events'
+          ? []
+          : ['--workspace', workspace, '--dir', dir]),
         '--socket',
         socket,
         '--format',
@@ -132,6 +138,9 @@ Inspect the changed file.
     throw error;
   }
   return {
+    workspace,
+    dir,
+    databasePath: db,
     run,
     until,
     explain: () =>
@@ -155,6 +164,75 @@ Inspect the changed file.
     stop,
   };
 }
+
+it('prints a cancelled hold receipt in both built commands and output formats', async () => {
+  const f = await fixture('debounce');
+  const db = createDb(f.databasePath);
+  try {
+    const store = new RuntimeStore(db);
+    const registry = new SourceRegistry();
+    registry.register({
+      name: 'receipt-source',
+      scopeSchema: { type: 'object' },
+      async observe() {
+        return {
+          observations: [{ title: 'Accepted' }, { title: 'Also accepted' }],
+        };
+      },
+    });
+    const runtime = new AgentMonitorRuntime(store, registry);
+    const session = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'receipt-owner',
+        workspacePath: f.workspace,
+      }),
+    );
+    const monitor = runtime.declareEphemeralMonitor({
+      sessionId: session.id,
+      source: 'receipt-source',
+      scope: {},
+      urgency: 'high',
+    });
+    // This runtime admits only the declaration; the daemon owns file observation.
+    const declarationDir = path.join(f.workspace, 'declarations');
+    mkdirSync(declarationDir);
+    await runtime.tick(declarationDir, f.workspace);
+    expect(
+      store.getMonitorState(monitor.id, f.workspace).notifyState.pendingDebounce
+        ?.observations,
+    ).toHaveLength(2);
+    runtime.cancelEphemeralMonitor(session.id, monitor.id);
+    for (const command of [['doctor'], ['monitor', 'explain', monitor.id]]) {
+      const json = f.run(command);
+      const text = f.run(command, 'text');
+      expect(json).toContain('discarded-on-cancel');
+      expect(text).toContain('discarded-on-cancel');
+      expect(text).toContain('2 accepted observation(s)');
+      expect(json + text).not.toContain('no future tick releases this work');
+      expect(json + text).not.toContain(
+        'no future tick will release this work',
+      );
+      const report = JSON.parse(json);
+      if (command[0] === 'doctor') {
+        expect(report.heldNotifyDispositions).toEqual([
+          expect.objectContaining({ monitorId: monitor.id, observations: 2 }),
+        ]);
+        expect(report.heldNotifyWork).toEqual([]);
+      } else {
+        expect(
+          report.stages.find((stage: { id: string }) => stage.id === 'notify')
+            .details,
+        ).toMatchObject({
+          disposition: 'discarded-on-cancel',
+          observations: 2,
+        });
+      }
+    }
+  } finally {
+    db.$client.close();
+    await f.stop();
+  }
+});
 
 for (const strategy of ['debounce', 'rollup'] as const) {
   it(`reports rejected-definition ${strategy} work in explain and doctor, then releases after repair`, async () => {
@@ -284,6 +362,106 @@ it('keeps downstream stages pending for held work despite a quiet latest tick', 
       'debounce is holding 1 observation(s)',
     );
   } finally {
+    await f.stop();
+  }
+});
+
+it('reports malformed notify state and event tags in doctor text and JSON', async () => {
+  const f = await fixture('debounce');
+  try {
+    const db = createDb(f.databasePath);
+    try {
+      db.$client
+        .prepare(
+          `
+        INSERT INTO monitor_state (id, monitor_id, workspace_path, notify_state, updated_at)
+        VALUES ('broken-row', 'broken', ?, 'null', 1)
+      `,
+        )
+        .run(f.workspace);
+      db.$client
+        .prepare(
+          `
+        INSERT INTO monitor_events (id, monitor_id, workspace_path, source_name, urgency, title, tags, created_at)
+        VALUES ('broken-tags', 'held', ?, 'file-fingerprint', 'normal', 'Malformed tags', ' {', 1)
+      `,
+        )
+        .run(f.workspace);
+    } finally {
+      db.$client.close();
+    }
+
+    expect(JSON.parse(f.run(['doctor']))).toMatchObject({
+      checks: expect.arrayContaining([
+        expect.objectContaining({ name: 'notify-state', status: 'fail' }),
+        expect.objectContaining({ name: 'event-tags', status: 'fail' }),
+      ]),
+      notifyStateErrors: [{ monitorId: 'broken', workspacePath: f.workspace }],
+      eventTagErrors: [
+        {
+          eventId: 'broken-tags',
+          monitorId: 'held',
+          workspacePath: f.workspace,
+        },
+      ],
+    });
+    const text = f.run(['doctor'], 'text');
+    expect(text).toContain('Invalid notify state for monitor "broken"');
+    expect(text).toContain('Invalid tags for event "broken-tags"');
+    expect(text).toContain(f.workspace);
+  } finally {
+    await f.stop();
+  }
+});
+
+it('lists a malformed tags diagnostic beside readable events in text and JSON', async () => {
+  const f = await fixture('debounce');
+  const db = createDb(f.databasePath);
+  try {
+    const store = new RuntimeStore(db);
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry());
+    const session = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'event-history',
+        workspacePath: f.workspace,
+      }),
+    );
+    const insert = (title: string) =>
+      store.insertEvent({
+        workspacePath: f.workspace,
+        monitorId: 'held',
+        sourceName: 'file-fingerprint',
+        urgency: 'normal',
+        title,
+        body: '',
+        summary: '',
+        payload: {},
+        snapshotMetadata: {},
+        snapshotText: null,
+        diffText: null,
+        objectKey: null,
+        baselineStrategy: null,
+        tags: ['alpha'],
+        queryScope: {},
+        createdAt: new Date(),
+      });
+    const healthy = insert('Readable sibling');
+    const broken = insert('Malformed tags');
+    db.$client
+      .prepare('UPDATE monitor_events SET tags = ? WHERE id = ?')
+      .run(' {', broken.id);
+    const command = ['events', 'list', '--session', session.id];
+
+    expect(JSON.parse(f.run(command))).toMatchObject([
+      { id: broken.id, tagsError: expect.stringContaining(broken.id) },
+      { id: healthy.id, tags: ['alpha'] },
+    ]);
+    expect(f.run(command, 'text')).toContain(
+      `Invalid tags for event "${broken.id}"`,
+    );
+    expect(f.run(command, 'text')).toContain('Readable sibling');
+  } finally {
+    db.$client.close();
     await f.stop();
   }
 });

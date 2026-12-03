@@ -1,7 +1,8 @@
 /**
- * Retry diagnostics cross the real JSONL socket and built CLI boundaries. The
- * owned static server supplies distinctive metadata, so SQLite fallback cannot
- * accidentally satisfy wire-date, compatibility, privacy, or rendering checks.
+ * Wire retry diagnostics cross the real JSONL socket and built CLI boundaries.
+ * The owned static server supplies distinctive metadata, so SQLite fallback
+ * cannot accidentally satisfy wire-date, compatibility, privacy, or rendering
+ * checks. Offline retained-work cases also check durable state after CLI exit.
  */
 import { execFile, spawn } from 'node:child_process';
 import {
@@ -29,9 +30,9 @@ import {
   RuntimeStore,
   SourceRegistry,
 } from '@agentmonitors/core';
-import type { Database } from 'better-sqlite3';
+import Sqlite, { type Database } from 'better-sqlite3';
 import fileFingerprintSource from '@agentmonitors/source-file-fingerprint';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { normalizeUnretainedObservationLoss } from './retry-diagnostics.js';
 import { doctorReportClient, explainMonitorClient } from './runtime-client.js';
 import { writeLocalState } from './local-state.js';
@@ -57,10 +58,17 @@ const recordKeys = [
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 const execute = promisify(execFile);
+let cliCompileCache: string;
 let root: string;
 let socketPath: string;
 let requests: { method: string; params: Record<string, unknown> }[];
 let server: net.Server | undefined;
+
+beforeAll(() => {
+  // Child processes can reuse compiled code for the shared CLI bundle.
+  cliCompileCache = mkdtempSync(path.join(tmpdir(), 'cli-cache-'));
+  return () => rmSync(cliCompileCache, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   // A short owned path respects macOS's Unix socket pathname limit.
@@ -185,7 +193,7 @@ function reports(): {
   };
 }
 
-/** A real owned socket records every requested method and serializes Dates naturally. */
+/** Serve the fixture only for its workspace, with the same scope confirmation as a live daemon. */
 async function serve(fixture: ReturnType<typeof reports>): Promise<void> {
   server = net.createServer((socket) => {
     let buffer = '';
@@ -193,10 +201,24 @@ async function serve(fixture: ReturnType<typeof reports>): Promise<void> {
     socket.on('data', (chunk) => {
       buffer += chunk;
       if (!buffer.includes('\n')) return;
-      const request = JSON.parse(buffer.slice(0, buffer.indexOf('\n')));
+      const request = JSON.parse(
+        buffer.slice(0, buffer.indexOf('\n')),
+      ) as (typeof requests)[number] & { id: string };
       requests.push(request);
+      const { workspacePath } = request.params;
+      if (workspacePath !== fixture.doctor.workspacePath) {
+        socket.end(
+          JSON.stringify({
+            id: request.id,
+            error: 'Requested workspace does not match the diagnostic fixture.',
+          }) + '\n',
+        );
+        return;
+      }
       const result =
-        request.method === 'monitor.explain' ? fixture.explain : fixture.doctor;
+        request.method === 'monitor.explain'
+          ? { ...fixture.explain, workspacePath }
+          : { ...fixture.doctor, workspacePath };
       socket.end(JSON.stringify({ id: request.id, result }) + '\n');
     });
   });
@@ -274,6 +296,7 @@ async function run(
           XDG_DATA_HOME: path.join(root, 'data'),
           AGENTMONITORS_DB: db,
           AGENTMONITORS_SOCKET: socketPath,
+          NODE_COMPILE_CACHE: cliCompileCache,
         },
       },
     );
@@ -528,10 +551,7 @@ it.each([
       },
       socketPath,
     );
-    expect(report).toEqual({
-      ...fixture.explain,
-      generatedAt: updated.toISOString(),
-    });
+    expect(report).toEqual(fixture.explain);
     for (const format of ['json', 'toon'] as const) {
       const output = await run('explain', format);
       expect(output.code).toBe(0);
@@ -675,12 +695,63 @@ it.each(['json', 'text'] as const)(
       expect(doctor.stdout).toContain('bytes=321');
       expect(doctor.stdout).not.toContain('explicitly re-arm');
     }
+    // Spec 005: doctor refreshes its report after delivery diagnoses, so a
+    // reachable daemon receives a second `doctor.report`.
     expect(requests.map((r) => r.method)).toEqual([
       'monitor.explain',
+      'doctor.report',
       'doctor.report',
     ]);
   },
 );
+
+it('renders attached, orphan, and ephemeral retry records in doctor JSON presentation order', async () => {
+  const fixture = reports();
+  const retry = {
+    id: 'pending-retry',
+    status: 'pending' as const,
+    attemptCount: 2,
+    nextAttemptAt: next,
+    lastError: 'Materialization failed.',
+    createdAt: created,
+    updatedAt: updated,
+  };
+  for (const group of [
+    ...fixture.doctor.monitors,
+    ...(fixture.doctor.orphanedMonitorWork ?? []),
+    ...(fixture.doctor.ephemeralMonitorWork ?? []),
+  ]) {
+    group.materializationRetries = {
+      pending: 1,
+      terminal: 0,
+      bytes: 321,
+      records: [retry],
+    };
+  }
+  await serve(fixture);
+  const output = await run('doctor', 'json');
+  expect(output.code).toBe(1);
+  const report = JSON.parse(output.stdout);
+  for (const records of [
+    report.monitors[0].materializationRetries.records,
+    report.orphanedMonitorWork[0].materializationRetries.records,
+    report.ephemeralMonitorWork[0].materializationRetries.records,
+  ]) {
+    expect(JSON.stringify(records)).toBe(
+      JSON.stringify([
+        {
+          id: 'pending-retry',
+          status: 'pending',
+          attemptCount: 2,
+          nextAttemptAt: next.toISOString(),
+          createdAt: created.toISOString(),
+          updatedAt: updated.toISOString(),
+          lastError: 'Materialization failed.',
+        },
+      ]),
+    );
+  }
+});
 
 it.each(['all-omitted', 'orphans-omitted'] as const)(
   'supports older daemon fields: %s for both clients and CLI formats',
@@ -723,7 +794,9 @@ it.each(['all-omitted', 'orphans-omitted'] as const)(
           });
       }
     }
-    expect(requests).toHaveLength(6);
+    // Two direct client calls, then per format one explain and two doctor
+    // reports (spec 005: doctor refreshes its report after delivery diagnoses).
+    expect(requests).toHaveLength(8);
   },
 );
 
@@ -742,7 +815,15 @@ it.each(['text', 'json'] as const)(
     delete row.materializationRetries;
     row.id = 'dup';
     fixture.doctor.monitors = [row, { ...row }];
-    fixture.doctor.duplicateIds = ['dup'];
+    fixture.doctor.duplicateIds = [
+      {
+        id: 'dup',
+        filePaths: [
+          path.join(root, 'a', 'MONITOR.md'),
+          path.join(root, 'b', 'MONITOR.md'),
+        ],
+      },
+    ];
     fixture.doctor.orphanedMonitorWork = [
       {
         monitorId: 'dup',
@@ -787,7 +868,19 @@ it('carries doctor scope flags into retained-work explain remediation', async ()
   fixture.doctor.workspacePath = otherWorkspace;
   fixture.doctor.monitorsDir = path.join(otherWorkspace, 'custom-monitors');
   await serve(fixture);
-  const result = await run('doctor', 'text');
+  const result = await runFrom(
+    [
+      'doctor',
+      '--workspace',
+      otherWorkspace,
+      '--dir',
+      fixture.doctor.monitorsDir,
+      '--format',
+      'text',
+    ],
+    root,
+    ':memory:',
+  );
   expect(result.code).toBe(1);
   const scoped = `agentmonitors monitor explain --workspace '/tmp/other ws'\\''s' --dir '/tmp/other ws'\\''s/custom-monitors' -- wire-monitor`;
   expect(result.stdout).toContain(scoped);
@@ -805,7 +898,15 @@ it('names re-arm and skip for the terminal retry that pauses each outbox, in tex
   const fixture = reports();
   const otherWorkspace = "/tmp/other ws's";
   fixture.doctor.workspacePath = otherWorkspace;
+  fixture.doctor.monitorsDir = path.join(otherWorkspace, '.claude', 'monitors');
   await serve(fixture);
+  const args = [
+    'doctor',
+    '--workspace',
+    otherWorkspace,
+    '--dir',
+    fixture.doctor.monitorsDir,
+  ];
   const scope = `--workspace '/tmp/other ws'\\''s'`;
   const expected = {
     'monitor:wire-monitor': ['wire-monitor', 'attached-terminal'],
@@ -816,10 +917,12 @@ it('names re-arm and skip for the terminal retry that pauses each outbox, in tex
     ],
   };
 
-  const text = await run('doctor', 'text');
+  const text = await runFrom([...args, '--format', 'text'], root, ':memory:');
   expect(text.code).toBe(1);
   expect(text.stdout).not.toContain('does not yet provide a retry action');
-  const json = JSON.parse((await run('doctor', 'json')).stdout) as {
+  const json = JSON.parse(
+    (await runFrom([...args, '--format', 'json'], root, ':memory:')).stdout,
+  ) as {
     checks: { name: string; remediation?: string | null }[];
   };
   for (const [name, [monitorId, retryId]] of Object.entries(expected)) {
@@ -843,10 +946,11 @@ it('names re-arm and skip for the terminal retry that pauses each outbox, in tex
  */
 it('keeps the explain remediation bare when doctor uses the invoking workspace defaults', async () => {
   const fixture = reports();
-  fixture.doctor.workspacePath = realpathSync(root);
-  fixture.doctor.monitorsDir = path.resolve(root, '.claude/monitors');
+  const cwd = realpathSync(root);
+  fixture.doctor.workspacePath = cwd;
+  fixture.doctor.monitorsDir = path.join(cwd, '.claude', 'monitors');
   await serve(fixture);
-  const result = await run('doctor', 'text');
+  const result = await runFrom(['doctor', '--format', 'text'], cwd, ':memory:');
   expect(result.stdout).toContain(
     '`agentmonitors monitor explain -- wire-monitor`',
   );
@@ -973,7 +1077,15 @@ it.each(['text', 'json'] as const)(
     delete row.materializationRetries;
     row.id = 'dup2';
     fixture.doctor.monitors = [row, { ...row }];
-    fixture.doctor.duplicateIds = ['dup2'];
+    fixture.doctor.duplicateIds = [
+      {
+        id: 'dup2',
+        filePaths: [
+          path.join(root, 'a', 'MONITOR.md'),
+          path.join(root, 'b', 'MONITOR.md'),
+        ],
+      },
+    ];
     fixture.doctor.orphanedMonitorWork = [
       {
         monitorId: 'other',
@@ -1017,6 +1129,7 @@ it.each([
 ] as const)(
   'keeps local retained work visible exactly once for %s definitions without mutations',
   async (kind) => {
+    const startedAt = performance.now();
     const monitors = path.join(root, 'monitors');
     const definition =
       '---\nwatch:\n  type: schedule\n  cron: "* * * * *"\n  timezone: UTC\nurgency: normal\n---\nCurrent instruction';
@@ -1087,7 +1200,7 @@ it.each([
         .run(unsafeError);
       // Diagnostics must leave every durable state surface untouched, including
       // private envelopes, observation checkpoints, and recipient work.
-      const snapshot = () =>
+      const snapshot = (database: Database) =>
         Object.fromEntries(
           [
             'materialization_retry_outbox',
@@ -1099,13 +1212,40 @@ it.each([
             'session_object_cursor',
           ].map((table) => [
             table,
-            client.prepare(`SELECT * FROM ${table} ORDER BY id`).all(),
+            database.prepare(`SELECT * FROM ${table} ORDER BY id`).all(),
           ]),
         );
-      const before = snapshot();
-      for (const format of ['text', 'json'] as const) {
-        const explain = await run('explain', format, dbPath, 'retained');
-        const doctor = await run('doctor', format, dbPath);
+      const before = snapshot(client);
+      // The subprocesses can overlap because each diagnoses its own copy.
+      const databases = {
+        text: { explain: dbPath, doctor: path.join(root, 'doctor-text.db') },
+        json: {
+          explain: path.join(root, 'explain-json.db'),
+          doctor: path.join(root, 'doctor-json.db'),
+        },
+      };
+      for (const copy of [
+        databases.text.doctor,
+        databases.json.explain,
+        databases.json.doctor,
+      ]) {
+        await client.backup(copy);
+      }
+      const reports = (['text', 'json'] as const).map((format) => ({
+        format,
+        explain: run('explain', format, databases[format].explain, 'retained'),
+        doctor: run('doctor', format, databases[format].doctor),
+      }));
+      // Keep the fixture until every child exits, even if a command fails.
+      await Promise.allSettled(
+        reports.flatMap(({ explain, doctor }) => [explain, doctor]),
+      );
+      for (const {
+        format,
+        explain: explainRun,
+        doctor: doctorRun,
+      } of reports) {
+        const [explain, doctor] = await Promise.all([explainRun, doctorRun]);
         expect(explain.code).toBe(0);
         expect(doctor.code).toBe(1);
         for (const output of [explain.stdout, doctor.stdout]) {
@@ -1148,11 +1288,27 @@ it.each([
             for (const record of s.records)
               expect(Object.keys(record).sort()).toEqual(recordKeys);
         }
-        expect(snapshot()).toEqual(before);
+        for (const [command, file] of Object.entries(databases[format])) {
+          const diagnosedDb = new Sqlite(file, { readonly: true });
+          try {
+            expect(
+              snapshot(diagnosedDb),
+              `${command} ${format} changed durable state`,
+            ).toEqual(before);
+          } finally {
+            diagnosedDb.close();
+          }
+        }
         expect(store.listEvents()).toEqual([]);
       }
     } finally {
       client.close();
+    }
+    // Vitest's default reporter omits timings for fast passing cases.
+    if (process.env['CI']) {
+      console.info(
+        `Offline retained-work diagnostics (${kind}) took ${Math.ceil(performance.now() - startedAt)} ms`,
+      );
     }
   },
 );

@@ -136,14 +136,13 @@ Ordered by what to lead with, NOT equal weight:
 The no-loop magic depends on a **persistent harness** — the **hooks** that agentic coding tools share,
 backed by a local daemon. So:
 
-- **Supported:** the hook-capable agentic coding tools — **Claude Code, Codex (CLI and macOS desktop
-  app), and Cursor.** Each is a thin adapter over the same daemon + hook/channel model; the core is
-  host-agnostic.
+- **Supported:** Claude Code and the Codex CLI TUI use hooks. A Codex `--remote` TUI connected to
+  the shared daemon also supports active-turn push. Codex desktop hook delivery is not yet verified.
 - **Deferred (harness-less hosted web — ChatGPT/Claude on the web):** the only path is an
   agent-waking loop, which contradicts the thesis — **not marketed.** See issue #126.
 
-Site language: lead with the shared **hook mechanism**, not a single vendor — _"Works wherever your
-agent has hooks — Claude Code, Codex, and Cursor."_ No "coming soon: web."
+Site language: name the supported surfaces and distinguish hook delivery from shared-daemon push.
+No "coming soon: web."
 
 ## 6. Voice & honesty guardrails
 

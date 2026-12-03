@@ -418,6 +418,52 @@ const legacyEventsDDL = `CREATE TABLE monitor_events (
   query_scope TEXT NOT NULL DEFAULT '{}', tags TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL
 )`;
+
+it('adds nullable acquisition time without rewriting earlier event rows', () => {
+  const filename = tempDbPath();
+  const raw = new Database(filename);
+  // The immediately preceding event shape, without invoking the migration under test.
+  raw.exec(`CREATE TABLE monitor_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+    workspace_path TEXT, monitor_id TEXT NOT NULL, source_name TEXT NOT NULL,
+    urgency TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '{}',
+    snapshot_metadata TEXT NOT NULL DEFAULT '{}', snapshot_text TEXT, diff_text TEXT,
+    object_key TEXT, baseline_strategy TEXT, wake_on_delivery INTEGER NOT NULL DEFAULT 0,
+    query_scope TEXT NOT NULL DEFAULT '{}', tags TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL, admission_sequence INTEGER, definition_fingerprint TEXT
+  )`);
+  raw
+    .prepare(
+      "INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at) VALUES ('old', 'm', 's', 'high', 'old event', 1)",
+    )
+    .run();
+  raw.close();
+  for (const opening of [1, 2]) {
+    const db = createDb(filename);
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    migrationClients.add(client);
+    expect(
+      client
+        .prepare(
+          'SELECT id, title, created_at, acquired_at_ms FROM monitor_events WHERE id = ?',
+        )
+        .get('old'),
+      `open ${opening}`,
+    ).toEqual({
+      id: 'old',
+      title: 'old event',
+      created_at: 1,
+      acquired_at_ms: null,
+    });
+    expect(new RuntimeStore(db).listEvents()[0]).toMatchObject({
+      id: 'old',
+      createdAt: new Date(1000),
+      acquiredAt: null,
+    });
+    client.close();
+  }
+});
 const legacySnapshotsDDL = `CREATE TABLE monitor_snapshots (
   id TEXT PRIMARY KEY, workspace_path TEXT, monitor_id TEXT NOT NULL,
   object_key TEXT NOT NULL, event_id TEXT NOT NULL, content TEXT NOT NULL,
@@ -758,10 +804,14 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
               sequence: _sequence,
               admission_sequence: admissionSequence,
               definition_fingerprint: fingerprint,
+              wake_on_delivery: wakeOnDelivery,
+              acquired_at_ms: acquiredAt,
               ...publicRow
             } = row;
             expect(admissionSequence ?? null).toBeNull();
             expect(fingerprint ?? null).toBeNull();
+            expect(acquiredAt ?? null).toBeNull();
+            if (table === 'monitor_events') expect(wakeOnDelivery).toBe(0);
             return publicRow;
           }),
         ).toEqual(
@@ -772,6 +822,8 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
               sequence: _sequence,
               admission_sequence: _admissionSequence,
               definition_fingerprint: _fingerprint,
+              wake_on_delivery: _wakeOnDelivery,
+              acquired_at_ms: _acquiredAt,
               ...publicRow
             } = row;
             return publicRow;
@@ -1286,4 +1338,119 @@ describe('ordering migration keeps definition_fingerprint (#451 + #534)', () => 
         .map(({ name }) => name),
     ).toContain('idx_monitor_events_object_sequence');
   });
+});
+
+it('preserves pre-post projections and recovers keyed posts after reopening', () => {
+  const dbPath = tempDbPath();
+  const legacy = new Database(dbPath);
+  migrationClients.add(legacy);
+  legacy.exec(legacyEventsDDL);
+  legacy.exec(`
+    CREATE TABLE session_event_state (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      first_notified_at INTEGER,
+      acknowledged_at INTEGER,
+      last_claim_at INTEGER,
+      last_claim_lifecycle TEXT,
+      interpret_decision TEXT,
+      interpret_reason TEXT,
+      interpret_digest TEXT,
+      net_suppressed_at INTEGER,
+      diff_text TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )
+  `);
+  for (const [id, firstNotifiedAt, acknowledgedAt] of [
+    ['pending', null, null],
+    ['claimed', 2, null],
+    ['acknowledged', 2, 3],
+  ] as const) {
+    legacy
+      .prepare(
+        `
+      INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at)
+      VALUES (?, 'release', 'schedule', 'normal', 'Release', 1)
+    `,
+      )
+      .run(id);
+    legacy
+      .prepare(
+        `
+      INSERT INTO session_event_state (
+        id, session_id, event_id, first_notified_at, acknowledged_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 1, 3)
+    `,
+      )
+      .run(
+        `projection-${id}`,
+        retainedSessionId,
+        id,
+        firstNotifiedAt,
+        acknowledgedAt,
+      );
+  }
+  legacy.close();
+
+  const store = new RuntimeStore(createDb(dbPath));
+  expect(
+    store.pendingEventsForSession(retainedSessionId).map(({ id }) => id),
+  ).toEqual(['pending', 'claimed']);
+  expect(
+    store.unreadEventsForSession(retainedSessionId).map(({ id }) => id),
+  ).toEqual(['pending', 'claimed']);
+  expect(
+    store
+      .listEvents({ sessionId: retainedSessionId })
+      .map((event) => [event.id, event.deliveryState, event.messageState]),
+  ).toEqual([
+    ['acknowledged', 'acknowledged', undefined],
+    ['claimed', 'unread', undefined],
+    ['pending', 'unread', undefined],
+  ]);
+
+  const open = (workspacePath: string, hostSessionId: string) =>
+    store.openSession({
+      adapter: 'test',
+      hostSessionId,
+      agentIdentity: hostSessionId,
+      hookStatePath: path.join(workspacePath, `${hostSessionId}.json`),
+      workspacePath,
+    }).id;
+  const workspace = path.dirname(dbPath);
+  const recipient = open(workspace, 'recipient');
+  const sibling = open(workspace, 'sibling');
+  const otherWorkspace = open(path.join(workspace, 'other'), 'other');
+  const first = store.insertMessageOnce(
+    recipient,
+    'Original',
+    100,
+    1,
+    'request',
+  );
+  expect(first.created).toBe(true);
+  store.closeSession(recipient);
+
+  const reopened = new RuntimeStore(createDb(dbPath));
+  expect(
+    reopened.insertMessageOnce(recipient, 'Original', 100, 1, 'request'),
+  ).toEqual({ eventId: first.eventId, created: false });
+  expect(() =>
+    reopened.insertMessageOnce(sibling, 'Original', 100, 1, 'request'),
+  ).toThrow('This request key is already used for a different post');
+  expect(
+    reopened.insertMessageOnce(
+      otherWorkspace,
+      'Independent',
+      100,
+      1,
+      'request',
+    ),
+  ).toMatchObject({ created: true });
+  expect(reopened.pendingEventsForSession(recipient)).toMatchObject([
+    { id: first.eventId, body: 'Original' },
+  ]);
+  expect(reopened.pendingEventsForSession(sibling)).toEqual([]);
 });

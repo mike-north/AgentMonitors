@@ -53,9 +53,11 @@ export function describePayload(payload: HookPayload): string {
 }
 
 /** The payload carried no `session_id` — not a real Claude Code hook call. */
-export function describeNoSessionId(): string {
+export function describeNoSessionId(
+  host: 'claude' | 'codex' = 'claude',
+): string {
   return line(
-    'no session_id in the stdin payload — not a Claude Code hook invocation ' +
+    `no session_id in the stdin payload — not a ${host === 'codex' ? 'Codex' : 'Claude Code'} hook invocation ` +
       '(or the payload is malformed); nothing to resolve.',
   );
 }
@@ -187,38 +189,44 @@ export function describeDiagnosisFailure(error: unknown): string {
 }
 
 /**
- * Settled high-urgency events existed but some were deferred by the
- * transport's 4000-char `additionalContext` cap (issue #299, 006 §5.5) — a
- * hold reason owned by the hook-deliver transport itself, not the runtime.
+ * Describe the rechecked settled remainder and scoped reservation without
+ * attributing the selection to a particular lifecycle or size limit.
  */
 export function describeCapDeferral(
-  previewCount: number,
-  claimedCount: number,
+  deferredCount: number,
+  reservedCount: number,
 ): string {
+  if (deferredCount === 0) {
+    return line(
+      'held (high, deferred-by-cap): the output marker was shown because work was deferred; it remains eligible for delivery.',
+    );
+  }
   return line(
-    `held (high, deferred-by-cap): ${String(previewCount - claimedCount)} of ` +
-      `${String(previewCount)} settled high-urgency event(s) deferred by the ` +
-      '4000-char context cap; will redeliver at the next context event.',
+    `held (high, deferred-by-cap): ${String(deferredCount)} scoped settled event(s) pending beyond the reservation; ` +
+      `${String(reservedCount)} scoped event(s) reserved for delivery. Pending work remains eligible for delivery.`,
   );
 }
 
-/** Summarizes what `claimDelivery` actually returned. */
-export function describeClaim(claim: DeliveryClaim | null): string {
+/** Summarizes the workspace-visible events in a delivery reservation. */
+export function describeClaim(
+  claim: DeliveryClaim | null,
+  scopedCount: number,
+): string {
   return line(
     claim
-      ? `claim: mode=${claim.mode}${claim.urgency ? ` urgency=${claim.urgency}` : ''} events=${String(claim.events.length)}`
+      ? `claim: mode=${claim.mode}${claim.urgency ? ` urgency=${claim.urgency}` : ''} events=${String(scopedCount)}`
       : 'claim: null — nothing to deliver at this lifecycle right now (see hold reasons above, if any).',
   );
 }
 
-/** Whether the render step will emit anything to stdout, and how large. */
+/** Whether the hook wrote to stdout and which format it used. */
 export function describeOutput(
   output: unknown,
   format: string | undefined,
 ): string {
   return line(
     output
-      ? `stdout: emitting ${format === 'text' ? 'text (additionalContext only)' : 'hook wire JSON'} (${String(Buffer.byteLength(JSON.stringify(output), 'utf8'))} bytes).`
+      ? `stdout: emitted ${format === 'text' ? 'text (additionalContext only)' : 'hook wire JSON'}.`
       : 'stdout: nothing to emit (render produced no output — null claim, or an empty reminder).',
   );
 }

@@ -8,6 +8,7 @@ import { createDb } from '../inbox/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { Observation, ObservationSource } from '../observation/types.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
+import { runRuntimeTransaction } from './runtime-transaction.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
 import { withStoreWriter } from './store-writer.js';
@@ -798,12 +799,113 @@ it('edit writer refuses an externally owned transaction and rolls back an async 
   }
   const before = f.state();
   expect(() =>
+    // @ts-expect-error: Exercise the runtime guard with an untyped caller's callback.
     withStoreWriter(f.current.store, () => {
       f.current.store.setMonitorState('held', f.root, { notifyState: {} });
       return Promise.resolve();
     }),
   ).toThrow('synchronous');
   expect(f.state()).toEqual(before);
+});
+
+function writerGuardFixture() {
+  const f = fixture(policies.rollup);
+  const before = f.state();
+
+  return {
+    get store() {
+      return f.current.store;
+    },
+    write() {
+      expect(f.current.client.inTransaction).toBe(true);
+      f.current.store.setMonitorState('held', f.root, {
+        sourceState: { cursor: 1 },
+      });
+      expect(f.state().sourceState).toEqual({ cursor: 1 });
+      return Promise.resolve(1);
+    },
+    expectRollbacks(edit: () => unknown, transaction: () => unknown) {
+      expect(edit).toThrow('writer callback must be synchronous');
+      expect(f.current.client.inTransaction).toBe(false);
+      f.restart();
+      expect(f.state()).toEqual(before);
+      expect(transaction).toThrow(
+        'Transaction function cannot return a promise',
+      );
+      expect(f.current.client.inTransaction).toBe(false);
+      f.restart();
+      expect(f.state()).toEqual(before);
+    },
+  };
+}
+
+it('writer guards roll back writes when a callback is already typed as returning void', () => {
+  const f = writerGuardFixture();
+  const write: () => void = f.write;
+  f.expectRollbacks(
+    () => withStoreWriter(f.store, write),
+    () => runRuntimeTransaction(f.store, write),
+  );
+});
+
+it('writer guards roll back writes when the call supplies an explicit void callback type', () => {
+  const f = writerGuardFixture();
+  f.expectRollbacks(
+    () => withStoreWriter<() => void>(f.store, f.write),
+    () => runRuntimeTransaction<() => void>(f.store, f.write),
+  );
+});
+
+it('writer guards roll back writes when a callback return is already widened to object', () => {
+  const f = writerGuardFixture();
+  const write: () => object = f.write;
+  f.expectRollbacks(
+    () => withStoreWriter(f.store, write),
+    () => runRuntimeTransaction(f.store, write),
+  );
+});
+
+it('writer guards roll back writes when later overloads hide a promise union', () => {
+  const f = writerGuardFixture();
+  function write(): number | Promise<number>;
+  function write(): number;
+  function write(): string;
+  function write(): number | string | Promise<number> {
+    return f.write();
+  }
+  f.expectRollbacks(
+    () => withStoreWriter(f.store, write),
+    () => runRuntimeTransaction(f.store, write),
+  );
+});
+
+it('writer guards roll back writes when later overloads hide an optional then member', () => {
+  const f = writerGuardFixture();
+  type OptionalThen = Partial<Pick<Promise<number>, 'then'>>;
+  function write(): OptionalThen;
+  function write(): number;
+  function write(): string;
+  function write(): number | string | OptionalThen {
+    return f.write();
+  }
+  f.expectRollbacks(
+    () => withStoreWriter(f.store, write),
+    () => runRuntimeTransaction(f.store, write),
+  );
+});
+
+it('writer guards roll back writes when a later never overload obscures a promise match', () => {
+  const f = writerGuardFixture();
+  function write(): Promise<number>;
+  function write(): never;
+  function write(): number;
+  function write(): number | Promise<number> {
+    return f.write();
+  }
+  f.expectRollbacks(
+    () => withStoreWriter(f.store, write),
+    () => runRuntimeTransaction(f.store, write),
+  );
 });
 
 it('another policy edit after a failed drain retains original captures across restart', async () => {
