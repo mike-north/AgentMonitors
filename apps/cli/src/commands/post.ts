@@ -8,10 +8,9 @@ import {
 import { escapeShellPath } from '../delivery-event-render.js';
 import { MAX_TIMER_DELAY_MS, parseIntegerOption } from '../integer-option.js';
 import {
-  manualDaemonErrorMessage,
+  reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
-import { reportError } from '../output.js';
 
 export const postCommand = new Command('post')
   .description('Post a message to a session')
@@ -78,7 +77,12 @@ export const postCommand = new Command('post')
             socketPath,
             'session.list',
             {},
-          );
+          ).catch((error: unknown) => {
+            if (error instanceof DaemonConnectionError) {
+              throw new DaemonConnectionError(error.message);
+            }
+            throw error;
+          });
           const recipient = sessions.find(({ id }) => id === options.session);
           if (!recipient)
             throw new Error(`Unknown session: ${options.session}`);
@@ -115,7 +119,7 @@ export const postCommand = new Command('post')
           );
         }
       } catch (error) {
-        reportError(manualDaemonErrorMessage(error), false);
+        reportManualDaemonError(error, false);
       }
     },
   );
