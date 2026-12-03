@@ -125,6 +125,7 @@ describe('AgentMonitorRuntime.doctorReport', () => {
       unread: 1,
       claimed: 0,
       acknowledged: 0,
+      netSuppressed: 0,
     });
     expect(monitor?.materializationRetries).toEqual({
       pending: 0,
@@ -271,6 +272,7 @@ describe('AgentMonitorRuntime.doctorReport', () => {
       unread: 0,
       claimed: 0,
       acknowledged: 0,
+      netSuppressed: 0,
     });
   });
 

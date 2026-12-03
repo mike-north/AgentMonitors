@@ -12,8 +12,7 @@ import {
   runCodexHook,
 } from '../codex-hook-deadline.js';
 import type { DeliveryClaim, DeliveryLifecycle } from '@agentmonitors/core';
-import { POST_MONITOR_ID } from '@agentmonitors/core';
-import { reportError } from '../output.js';
+import { POST_MONITOR_ID, shellSingleQuote } from '@agentmonitors/core';
 import {
   claimDeliveryClient,
   commitDeliveryClient,
@@ -40,8 +39,7 @@ import {
 import { readHookPayload } from '../hook-payload.js';
 import { writeTransportHeartbeat } from '../transport-heartbeat.js';
 import {
-  isManualDaemonConnectionError,
-  manualDaemonErrorMessage,
+  reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
 import {
@@ -115,10 +113,10 @@ hookCommand
         }
         console.log(claim.message);
       } catch (error) {
-        reportError(
-          manualDaemonErrorMessage(error),
-          !isManualDaemonConnectionError(error) && options.format === 'json',
-        );
+        reportManualDaemonError(error, options.format === 'json', {
+          action: 'Hook claim',
+          checkCommand: `agentmonitors events list --session ${shellSingleQuote(options.session)}`,
+        });
       }
     },
   );
