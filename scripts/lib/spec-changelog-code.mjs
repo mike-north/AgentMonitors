@@ -36,10 +36,13 @@ class HistoryRenderer extends marked.Renderer {
   /** Keep raw HTML bounded where the Markdown lexer treats it as opaque. */
   html(token) {
     const tag = token.text.trim();
-    if (/^<!--(?!>|->)(?:(?!--)[\s\S])*-->$/u.test(tag)) return token.text;
+    if (/^(?:<!--(?!>|->)(?:(?!--)[\s\S])*-->[ \t\r\n\f]*)+$/u.test(tag))
+      return token.text;
 
     const anchor =
-      /^<a[ \t\r\n\f]+href=(?:"([^"]*)"|'([^']*)')[ \t\r\n\f]*>$/iu.exec(tag);
+      /^<a[ \t\r\n\f]+href[ \t\r\n\f]*=[ \t\r\n\f]*(?:"([^"]*)"|'([^']*)')[ \t\r\n\f]*>$/iu.exec(
+        tag,
+      );
     if (anchor && !this.anchorOpen) {
       this.anchorOpen = true;
       this.destinations.push(anchor[1] ?? anchor[2]);
@@ -50,7 +53,7 @@ class HistoryRenderer extends marked.Renderer {
       return token.text;
     }
     const image =
-      /^<img[ \t\r\n\f]+src=(?:"([^"]*)"|'([^']*)')(?:[ \t\r\n\f]+alt=(?:"[^"]*"|'[^']*'))?[ \t\r\n\f]*\/?>$/iu.exec(
+      /^<img[ \t\r\n\f]+src[ \t\r\n\f]*=[ \t\r\n\f]*(?:"([^"]*)"|'([^']*)')(?:[ \t\r\n\f]+alt[ \t\r\n\f]*=[ \t\r\n\f]*(?:"[^"]*"|'[^']*'))?[ \t\r\n\f]*\/?>$/iu.exec(
         tag,
       );
     if (image) {

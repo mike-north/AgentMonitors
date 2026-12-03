@@ -20,6 +20,41 @@ const HISTORY_FILE = 'HISTORY.generated.md';
 /** Identify calendar-date prefixes in the index and in the parsed title of an entry. */
 const HEADING_DATE = /^(\d{4}-\d{2}-\d{2})(?:\s|$)/u;
 
+/** Match the Unicode case and whitespace rules of GFM reference labels. */
+function referenceKey(label) {
+  return label
+    .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/gu, '$1')
+    .trim()
+    .replace(/\s+/gu, ' ')
+    .toLowerCase()
+    .toUpperCase()
+    .toLowerCase();
+}
+
+/** Collect unresolved reference candidates without treating links or code as prose. */
+function referenceUses(tokens) {
+  const uses = new Set();
+  const excluded = new WeakSet();
+  marked.walkTokens(tokens, (token) => {
+    if ((token.type === 'link' || token.type === 'image') && token.tokens) {
+      marked.walkTokens(token.tokens, (child) => excluded.add(child));
+    }
+    if (
+      token.type !== 'text' ||
+      token.tokens ||
+      token.escaped ||
+      excluded.has(token)
+    )
+      return;
+    for (const match of token.raw.matchAll(
+      /(?<!\\)\[((?:\\.|[^[\]\\])+?)\](?:\[((?:\\.|[^[\]\\])*)\])?/gu,
+    )) {
+      uses.add(referenceKey(match[2] || match[1]));
+    }
+  });
+  return uses;
+}
+
 /** Keep renderer errors attributable to the affected entry. */
 function renderEntry(tokens, name) {
   try {
@@ -66,6 +101,8 @@ function readEntry(directory, name) {
     title,
     heading: heading.text,
     html: renderEntry(tokens, name),
+    definitions: new Set(Object.keys(tokens.links).map(referenceKey)),
+    uses: referenceUses(tokens),
   };
 }
 
@@ -100,6 +137,18 @@ function assemble(entries) {
     throw new Error(
       `${entries.at(-1).name}: unexpected second-level heading in assembled history`,
     );
+  }
+  for (const entry of entries) {
+    for (const label of entry.uses) {
+      if (entry.definitions.has(label)) continue;
+      const owner = entries.find(
+        (other) => other !== entry && other.definitions.has(label),
+      );
+      if (owner)
+        throw new Error(
+          `${entry.name}: reference label is defined in ${owner.name}`,
+        );
+    }
   }
   return history;
 }

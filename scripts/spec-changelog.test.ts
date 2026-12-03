@@ -108,6 +108,34 @@ function navigationProblems(text: string, base: string): string[] {
 }
 
 describe('spec changelog', () => {
+  it.each(['[ẞ]', '[Straße]'])(
+    'rejects Unicode-folded cross-entry reference %s',
+    (use) => {
+      const dir = fixture();
+      entry(dir, 'one.md', `## 2026-12-03 — One\n\n${use}\n`);
+      entry(
+        dir,
+        'two.md',
+        '## 2026-12-02 — Two\n\n[SS]: ../target.md\n\n[STRASSE]: ../target.md\n',
+      );
+      expect(run(dir).status).toBe(1);
+    },
+  );
+
+  it.each([
+    '<a href = "../004-validation-testing.md">Contract</a>',
+    '<img src = "../image.png" alt = "Diagram">',
+    '<!-- first --> <!-- second -->',
+  ])('accepts bounded HTML %s', (body) => {
+    const dir = fixture();
+    const one = `## 2026-12-03 — One\n\n${body}\n\n`;
+    const two = '## 2026-12-02 — Two\n\nBody\n';
+    entry(dir, 'one.md', one);
+    entry(dir, 'two.md', two);
+    const result = run(dir, '--assemble');
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe(one + two);
+  });
   it.each([
     ['full reference', '[See][spec]'],
     ['collapsed reference', '[spec][]'],
