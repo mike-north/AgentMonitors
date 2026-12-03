@@ -193,7 +193,7 @@ function reports(): {
   };
 }
 
-/** A real owned socket records every requested method and serializes Dates naturally. */
+/** Serve the fixture only for its workspace, with the same scope confirmation as a live daemon. */
 async function serve(fixture: ReturnType<typeof reports>): Promise<void> {
   server = net.createServer((socket) => {
     let buffer = '';
@@ -201,10 +201,24 @@ async function serve(fixture: ReturnType<typeof reports>): Promise<void> {
     socket.on('data', (chunk) => {
       buffer += chunk;
       if (!buffer.includes('\n')) return;
-      const request = JSON.parse(buffer.slice(0, buffer.indexOf('\n')));
+      const request = JSON.parse(
+        buffer.slice(0, buffer.indexOf('\n')),
+      ) as (typeof requests)[number] & { id: string };
       requests.push(request);
+      const { workspacePath } = request.params;
+      if (workspacePath !== fixture.doctor.workspacePath) {
+        socket.end(
+          JSON.stringify({
+            id: request.id,
+            error: 'Requested workspace does not match the diagnostic fixture.',
+          }) + '\n',
+        );
+        return;
+      }
       const result =
-        request.method === 'monitor.explain' ? fixture.explain : fixture.doctor;
+        request.method === 'monitor.explain'
+          ? { ...fixture.explain, workspacePath }
+          : { ...fixture.doctor, workspacePath };
       socket.end(JSON.stringify({ id: request.id, result }) + '\n');
     });
   });
@@ -854,7 +868,19 @@ it('carries doctor scope flags into retained-work explain remediation', async ()
   fixture.doctor.workspacePath = otherWorkspace;
   fixture.doctor.monitorsDir = path.join(otherWorkspace, 'custom-monitors');
   await serve(fixture);
-  const result = await run('doctor', 'text');
+  const result = await runFrom(
+    [
+      'doctor',
+      '--workspace',
+      otherWorkspace,
+      '--dir',
+      fixture.doctor.monitorsDir,
+      '--format',
+      'text',
+    ],
+    root,
+    ':memory:',
+  );
   expect(result.code).toBe(1);
   const scoped = `agentmonitors monitor explain --workspace '/tmp/other ws'\\''s' --dir '/tmp/other ws'\\''s/custom-monitors' -- wire-monitor`;
   expect(result.stdout).toContain(scoped);
@@ -872,7 +898,15 @@ it('names re-arm and skip for the terminal retry that pauses each outbox, in tex
   const fixture = reports();
   const otherWorkspace = "/tmp/other ws's";
   fixture.doctor.workspacePath = otherWorkspace;
+  fixture.doctor.monitorsDir = path.join(otherWorkspace, '.claude', 'monitors');
   await serve(fixture);
+  const args = [
+    'doctor',
+    '--workspace',
+    otherWorkspace,
+    '--dir',
+    fixture.doctor.monitorsDir,
+  ];
   const scope = `--workspace '/tmp/other ws'\\''s'`;
   const expected = {
     'monitor:wire-monitor': ['wire-monitor', 'attached-terminal'],
@@ -883,10 +917,12 @@ it('names re-arm and skip for the terminal retry that pauses each outbox, in tex
     ],
   };
 
-  const text = await run('doctor', 'text');
+  const text = await runFrom([...args, '--format', 'text'], root, ':memory:');
   expect(text.code).toBe(1);
   expect(text.stdout).not.toContain('does not yet provide a retry action');
-  const json = JSON.parse((await run('doctor', 'json')).stdout) as {
+  const json = JSON.parse(
+    (await runFrom([...args, '--format', 'json'], root, ':memory:')).stdout,
+  ) as {
     checks: { name: string; remediation?: string | null }[];
   };
   for (const [name, [monitorId, retryId]] of Object.entries(expected)) {
@@ -910,10 +946,11 @@ it('names re-arm and skip for the terminal retry that pauses each outbox, in tex
  */
 it('keeps the explain remediation bare when doctor uses the invoking workspace defaults', async () => {
   const fixture = reports();
-  fixture.doctor.workspacePath = realpathSync(root);
-  fixture.doctor.monitorsDir = path.resolve(root, '.claude/monitors');
+  const cwd = realpathSync(root);
+  fixture.doctor.workspacePath = cwd;
+  fixture.doctor.monitorsDir = path.join(cwd, '.claude', 'monitors');
   await serve(fixture);
-  const result = await run('doctor', 'text');
+  const result = await runFrom(['doctor', '--format', 'text'], cwd, ':memory:');
   expect(result.stdout).toContain(
     '`agentmonitors monitor explain -- wire-monitor`',
   );

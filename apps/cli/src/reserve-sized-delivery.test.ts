@@ -29,6 +29,7 @@ const socketPath = '/sock';
 const cap = 100;
 const events: DeliveryEventSummary[] = ['a', 'b', 'c'].map((eventId) => ({
   eventId,
+  workspacePath: eventId === 'c' ? null : '/workspace',
   monitorId: 'monitor-1',
   title: 'Monitor update',
   summary: 'Monitor update',
@@ -147,6 +148,7 @@ describe('reserveSizedDelivery', () => {
       untrack: expect.any(Function),
       moreDeferred: true,
       previewCount: 3,
+      deferredWorkspaces: [null],
     });
     expect(reserve.mock.calls.map((call) => call[3])).toEqual([3, 2]);
     expect(release.mock.calls).toEqual([['oversized', socketPath]]);
@@ -177,6 +179,7 @@ describe('reserveSizedDelivery', () => {
       untrack: expect.any(Function),
       moreDeferred: true,
       previewCount: 1,
+      deferredWorkspaces: ['/workspace', null],
     });
     expect(renderReminderFooter.mock.calls).toEqual([
       ['Preview footer', sessionId, socketPath],
@@ -205,6 +208,7 @@ describe('reserveSizedDelivery', () => {
       untrack: expect.any(Function),
       moreDeferred: false,
       previewCount: 3,
+      deferredWorkspaces: [],
     });
     expect(preview).toHaveBeenCalledTimes(2);
     expect(fit).not.toHaveBeenCalled();

@@ -1,4 +1,5 @@
 /** Hook commands resolve host sessions and surface reserved work through host wire formats. */
+import path from 'node:path';
 import { Command, Option } from 'commander';
 import {
   guardCodexStderr,
@@ -280,11 +281,12 @@ export interface HookDeliveryFlowResult {
   /** Whether more settled high-urgency work remains pending beyond this delivery. */
   moreDeferred: boolean;
   /**
-   * The settled high-urgency preview count at the moment this reservation
-   * was accepted (see {@link SizedHookDelivery.previewCount}) — for
-   * `--debug`'s `describeCapDeferral` line only.
+   * The settled high-urgency sizing preview count. Undefined for lifecycles
+   * that do not use the bounded high-urgency reservation.
    */
   previewCount: number | undefined;
+  /** Producer workspaces of the settled events deferred past the reservation. */
+  deferredWorkspaces?: (string | null | undefined)[];
   /** The reservation's own (not-yet-committed) claim `output` was rendered from — for `--debug` only. */
   reservedClaim: DeliveryClaim;
   /**
@@ -384,6 +386,9 @@ export async function reserveRenderAndCommitHookDelivery(
       output: rendered?.output ?? null,
       moreDeferred: sized.moreDeferred,
       previewCount: sized.previewCount,
+      ...(sized.deferredWorkspaces
+        ? { deferredWorkspaces: sized.deferredWorkspaces }
+        : {}),
       reservedClaim: sized.reservation.claim,
       commitSent: () => commitSent,
       ...(postIds.length > 0
@@ -707,8 +712,10 @@ Diagnosis:
           else process.stderr.write(text);
         };
         const debugEnabled = options.debug === true;
+        // Defer diagnostic writes until the hook has finished its delivery work.
+        const debugLines: string[] = [];
         const debug = (msg: string): void => {
-          if (debugEnabled) diagnostic(`${msg}\n`);
+          if (debugEnabled) debugLines.push(msg);
         };
 
         // Hook failures must be
@@ -772,12 +779,13 @@ Diagnosis:
           // Resolve the socket: explicit flag → .local.md socket → give up.
           // The workspace comes from the payload's cwd, then CLAUDE_PROJECT_DIR,
           // then the process cwd.
-          const workspacePath =
+          const workspacePath = path.resolve(
             payload.cwd ??
-            (options.host === 'claude'
-              ? process.env['CLAUDE_PROJECT_DIR']
-              : undefined) ??
-            process.cwd();
+              (options.host === 'claude'
+                ? process.env['CLAUDE_PROJECT_DIR']
+                : undefined) ??
+              process.cwd(),
+          );
           const state = readLocalState(workspacePath);
           debug(describeWorkspace(workspacePath, state.enabled, state.socket));
           if (!state.enabled) {
@@ -855,22 +863,24 @@ Diagnosis:
             sessionId: match.id,
           });
 
-          // Pending-by-urgency counts + per-band hold reasons (issue #334). Pure
-          // read (never claims/mutates); computed ONLY when --debug is set, so
-          // the non-debug path makes no extra daemon round trip.
-          if (debugEnabled) {
+          // Read current workspace holds only after the delivery attempt so a
+          // slow diagnosis cannot spend time needed to write or commit work.
+          const debugDiagnosis = async (): Promise<void> => {
             try {
-              const diagnosis = await diagnoseHookDeliveryClient(
-                match.id,
-                lifecycle,
-                socketPath,
+              const diagnosis = await deadlineWait(
+                diagnoseHookDeliveryClient(
+                  match.id,
+                  lifecycle,
+                  socketPath,
+                  workspacePath,
+                ),
               );
               debug(describeUnreadCounts(diagnosis));
               for (const holdLine of describeHolds(diagnosis)) debug(holdLine);
             } catch (diagnosisError) {
               debug(describeDiagnosisFailure(diagnosisError));
             }
-          }
+          };
 
           // The shared reservation loop checks what fits before this hook
           // renders and writes the delivery (006 §5.5).
@@ -885,23 +895,17 @@ Diagnosis:
           );
 
           if (!flow) {
-            debug(describeClaim(null));
-            debug(describeOutput(null, options.format));
+            if (debugEnabled) {
+              await debugDiagnosis();
+              debug(describeClaim(null, 0));
+              debug(describeOutput(null, options.format));
+            }
             return;
           }
 
           try {
-            const { output, moreDeferred, previewCount, reservedClaim } = flow;
-            if (
-              moreDeferred &&
-              previewCount !== undefined &&
-              reservedClaim.events.length > 0
-            ) {
-              debug(
-                describeCapDeferral(previewCount, reservedClaim.events.length),
-              );
-            }
-            debug(describeOutput(output, options.format));
+            const { output, previewCount, reservedClaim, deferredWorkspaces } =
+              flow;
 
             // Write (if there is anything to write) THEN commit — never the
             // reverse (issue #442, PR #442 round-9 review). The write itself is
@@ -932,8 +936,6 @@ Diagnosis:
               // and can re-deliver. Prepared direct-post offers stay consumed.
               debug(describeCommitLapsed());
             }
-            debug(describeClaim(claim ?? reservedClaim));
-
             // Refresh the heartbeat, recording a delivery timestamp ONLY when
             // `output` was non-null (issue #425 review). `lastDelivery` is what
             // separates "the transport runs" from "the transport delivers": a
@@ -957,6 +959,28 @@ Diagnosis:
               sessionId: match.id,
               ...(output !== null ? { lastDeliveryAt: new Date() } : {}),
             });
+            if (debugEnabled) {
+              await debugDiagnosis();
+              // Claim and cap evidence comes from the delivery replies. An
+              // omitted workspace on an older reply cannot establish scope.
+              const inScope = (eventWorkspace: string | null | undefined) =>
+                eventWorkspace === workspacePath || eventWorkspace === null;
+              const reserved = reservedClaim.events.filter((event) =>
+                inScope(event.workspacePath),
+              ).length;
+              const deferred = deferredWorkspaces?.filter(inScope).length ?? 0;
+              if (
+                previewCount !== undefined &&
+                deferred > 0 &&
+                reservedClaim.events.length > 0
+              ) {
+                debug(describeCapDeferral(reserved + deferred, reserved));
+              }
+              if (reserved > 0) {
+                debug(describeClaim(reservedClaim, reserved));
+              }
+              debug(describeOutput(output, options.format));
+            }
           } catch (error) {
             // Any failure after reservation but before commit handoff still
             // owes a release; sent commits retain their uncertain outcome.
@@ -975,6 +999,8 @@ Diagnosis:
           // the user's session (BP2 / always-exit-0 contract). Debug mode still
           // names it on stderr — stdout stays untouched either way.
           debug(describeInternalError(error));
+        } finally {
+          for (const line of debugLines) diagnostic(`${line}\n`);
         }
       };
       if (options.host === 'codex') await runCodexHook(execute);

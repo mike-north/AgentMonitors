@@ -204,23 +204,26 @@ export function describeCapDeferral(
   );
 }
 
-/** Summarizes what `claimDelivery` actually returned. */
-export function describeClaim(claim: DeliveryClaim | null): string {
+/** Summarizes the workspace-visible events in a delivery reservation. */
+export function describeClaim(
+  claim: DeliveryClaim | null,
+  scopedCount: number,
+): string {
   return line(
     claim
-      ? `claim: mode=${claim.mode}${claim.urgency ? ` urgency=${claim.urgency}` : ''} events=${String(claim.events.length)}`
+      ? `claim: mode=${claim.mode}${claim.urgency ? ` urgency=${claim.urgency}` : ''} events=${String(scopedCount)}`
       : 'claim: null — nothing to deliver at this lifecycle right now (see hold reasons above, if any).',
   );
 }
 
-/** Whether the render step will emit anything to stdout, and how large. */
+/** Whether the hook wrote to stdout and which format it used. */
 export function describeOutput(
   output: unknown,
   format: string | undefined,
 ): string {
   return line(
     output
-      ? `stdout: emitting ${format === 'text' ? 'text (additionalContext only)' : 'hook wire JSON'} (${String(Buffer.byteLength(JSON.stringify(output), 'utf8'))} bytes).`
+      ? `stdout: emitted ${format === 'text' ? 'text (additionalContext only)' : 'hook wire JSON'}.`
       : 'stdout: nothing to emit (render produced no output — null claim, or an empty reminder).',
   );
 }

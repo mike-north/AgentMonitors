@@ -232,6 +232,8 @@ export interface MonitorEventRecord {
 }
 
 export interface DeliveryEventSummary {
+  /** Producer workspace for diagnostics. Null is global and omission leaves scope unknown. */
+  workspacePath?: string | null;
   /** Event permission only; a reservation must account for every row before waking. */
   wakeOnDelivery?: boolean;
   eventId: string;

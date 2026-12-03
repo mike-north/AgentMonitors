@@ -5,6 +5,7 @@ import {
   diagnoseHookDeliveryClient,
   doctorReportClient,
   doctorReportInProcess,
+  UnconfirmedWorkspaceScopeError,
 } from '../runtime-client.js';
 import { doctorCommand, gatherDeliveryDiagnoses } from './doctor.js';
 import { hostModeForRoute } from '../codex-host-mode.js';
@@ -24,6 +25,61 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { writeLocalState } from '../local-state.js';
+
+it.each(['report', 'delivery diagnosis', 'final report'] as const)(
+  'exits with a restart error if the live %s cannot confirm scope',
+  async (source) => {
+    const session = leadSession('claude');
+    const report = {
+      generatedAt: new Date(),
+      monitorsDir: '/a/monitors',
+      workspacePath: '/a',
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [session],
+      hasLeadSession: true,
+    };
+    const error = new UnconfirmedWorkspaceScopeError();
+    const reportClient = vi.mocked(doctorReportClient);
+    reportClient.mockReset().mockResolvedValue(report);
+    mockedDiagnose.mockReset().mockResolvedValue({
+      sessionId: session.id,
+      lifecycle: 'turn-idle',
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    });
+    if (source === 'report') reportClient.mockRejectedValueOnce(error);
+    if (source === 'delivery diagnosis')
+      mockedDiagnose.mockRejectedValueOnce(error);
+    if (source === 'final report') {
+      reportClient.mockResolvedValueOnce(report).mockRejectedValueOnce(error);
+    }
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const offline = vi.mocked(doctorReportInProcess);
+    offline.mockClear();
+    const prior = process.exitCode;
+    process.exitCode = 0;
+    try {
+      await doctorCommand.parseAsync(
+        ['--workspace', '/a', '--socket', SOCKET, '--format', 'json'],
+        { from: 'user' },
+      );
+      expect.soft(process.exitCode).toBe(1);
+      expect.soft(offline).not.toHaveBeenCalled();
+      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toEqual({
+        error: expect.stringMatching(
+          /too old for workspace-scoped diagnostics.*restart/i,
+        ),
+      });
+    } finally {
+      log.mockRestore();
+      process.exitCode = prior;
+    }
+  },
+);
 
 it.each(['codex-hook', 'claude-hook', 'codex-push'] as const)(
   'classifies %s after disabling a workspace with a fresh hook heartbeat',
@@ -292,12 +348,7 @@ it('refreshes after a diagnosis connection failure and drops the closed lead', a
   }
 });
 
-it.each([
-  'connection lost',
-  'timeout',
-  'unsupported',
-  'unexpected error',
-] as const)(
+it.each(['connection lost', 'timeout', 'unexpected error'] as const)(
   'fails when the final snapshot %s after an empty live report',
   async (failure) => {
     const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-empty-'));
@@ -317,11 +368,9 @@ it.each([
     vi.mocked(doctorReportClient)
       .mockResolvedValueOnce(report)
       .mockRejectedValueOnce(
-        failure === 'unsupported'
-          ? new DaemonUnsupportedRequestError(failure)
-          : failure === 'unexpected error'
-            ? new Error(failure)
-            : new DaemonConnectionError(failure),
+        failure === 'unexpected error'
+          ? new Error(failure)
+          : new DaemonConnectionError(failure),
       );
     vi.spyOn(
       heartbeatRegistry,
@@ -468,7 +517,7 @@ it('drops a closed lead and its old failed diagnosis from the final verdict', as
   }
 });
 
-it('fails closed if the final recipient snapshot cannot be obtained', async () => {
+it('requests a restart when the daemon rejects the final report method', async () => {
   const workspace = tmpdir();
   const session = leadSession('claude');
   const report = {
@@ -500,12 +549,12 @@ it('fails closed if the final recipient snapshot cannot be obtained', async () =
       { from: 'user' },
     );
     const result = JSON.parse(String(log.mock.lastCall?.[0]));
-    expect(result.verdict).toContain('recipient');
-    expect(
-      result.checks.find(
-        (entry: { name: string }) => entry.name === 'delivery-verdict',
-      ).status,
-    ).toBe('fail');
+    expect(result).toEqual({
+      error: expect.stringMatching(
+        /too old for workspace-scoped diagnostics.*restart/i,
+      ),
+    });
+    expect(process.exitCode).toBe(1);
   } finally {
     process.exitCode = prior;
     log.mockRestore();
@@ -1285,6 +1334,34 @@ function leadSession(id: string): AgentSessionRecord {
 const SOCKET = '/tmp/agentmonitors-doctor-test.sock';
 
 describe('gatherDeliveryDiagnoses', () => {
+  it('requests each diagnosis for the workspace being inspected', async () => {
+    mockedDiagnose.mockImplementation((sessionId, lifecycle) =>
+      Promise.resolve({
+        sessionId,
+        lifecycle,
+        unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+        holds: [],
+      }),
+    );
+    await gatherDeliveryDiagnoses(
+      [leadSession('session-a')],
+      SOCKET,
+      '/workspace-a',
+    );
+    expect(mockedDiagnose).toHaveBeenCalledWith(
+      'session-a',
+      'turn-interruptible',
+      SOCKET,
+      '/workspace-a',
+    );
+    expect(mockedDiagnose).toHaveBeenCalledWith(
+      'session-a',
+      'turn-idle',
+      SOCKET,
+      '/workspace-a',
+    );
+  });
+
   it('collects a diagnosis for every lead session at both lifecycles', async () => {
     mockedDiagnose.mockImplementation((sessionId, lifecycle) =>
       Promise.resolve({

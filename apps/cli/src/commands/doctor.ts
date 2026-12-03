@@ -28,6 +28,7 @@ import {
   diagnoseHookDeliveryClient,
   doctorReportClient,
   doctorReportInProcess,
+  UnconfirmedWorkspaceScopeError,
   type CliDoctorReport,
 } from '../runtime-client.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
@@ -363,12 +364,8 @@ function buildChecks(
   // killed out from under a live session. That must be a genuine `fail` (and
   // drive a non-zero exit), not the idle wording, which would be actively
   // misleading here.
-  // The underlying connection failure's own message (timeout vs. ECONNREFUSED
-  // vs. a version-skewed daemon's rejection — see `DaemonConnectionError` and
-  // `DaemonUnsupportedRequestError`) is threaded through verbatim so a reader
-  // can tell "nothing is listening yet" apart from "something answered but
-  // wasn't a compatible daemon" instead of collapsing both to one generic
-  // sentence.
+  // Keep the connection error so the report can distinguish a timeout from
+  // an absent socket.
   const daemonErrorClause = daemonErrorMessage
     ? ` (${daemonErrorMessage})`
     : '';
@@ -1143,9 +1140,8 @@ interface DeliveryDiagnosisResult {
   connectionError?: string;
   /**
    * Ids of lead sessions for which at least one lifecycle's diagnosis could
-   * not be obtained (e.g. an older daemon that rejects `hook.diagnose` as
-   * unsupported — `DaemonUnsupportedRequestError`, issue #382 — or a
-   * transient connection failure mid-report).
+   * not be obtained because of an operational error, such as a transient
+   * connection failure mid-report.
    */
   unavailableSessionIds: string[];
 }
@@ -1159,17 +1155,9 @@ interface DeliveryDiagnosisResult {
  * only one would silently miss the other band's suppression, which is the exact
  * class of blind spot this surface exists to close.
  *
- * A per-call diagnosis failure does not abort the whole report — `doctor` is a
- * read-only diagnostic, and one unavailable sub-answer must not take down
- * every other check — but it is NOT silently swallowed either: before this fix,
- * a thrown `hook.diagnose` (e.g. `DaemonUnsupportedRequestError` from an older
- * daemon build) left `diagnoses` looking identical to "no suppression is
- * active", so `computeTransportHealth` reported `deliverable: true` even
- * though whether reminders were suppressed was never actually answered — a
- * false green (issue #425 review, round 4). Every failed lifecycle now records
- * its session id in `unavailableSessionIds`, which the caller threads into
- * {@link computeTransportHealth} as an explicit, named advisory so `deliverable`
- * can never read `true` while the check was skipped.
+ * A daemon that cannot confirm scope invalidates the report. Operational
+ * failures record their session in `unavailableSessionIds` so
+ * {@link computeTransportHealth} cannot report confirmed delivery for it.
  *
  * Takes the caller's ACTIVE lead sessions, not the whole report (issue #425
  * review, round 5): `MonitorDoctorReport.leadSessions` includes sessions a
@@ -1185,6 +1173,7 @@ interface DeliveryDiagnosisResult {
 export async function gatherDeliveryDiagnoses(
   leadSessions: readonly AgentSessionRecord[],
   socketPath: string,
+  workspacePath?: string,
 ): Promise<DeliveryDiagnosisResult> {
   const unavailableSessionIds = new Set<string>();
   let connectionError: string | undefined;
@@ -1201,8 +1190,15 @@ export async function gatherDeliveryDiagnoses(
           session.id,
           lifecycle,
           socketPath,
+          workspacePath,
         );
       } catch (error) {
+        if (
+          error instanceof UnconfirmedWorkspaceScopeError ||
+          error instanceof DaemonUnsupportedRequestError
+        ) {
+          throw error;
+        }
         if (error instanceof DaemonConnectionError)
           connectionError = error.message;
         unavailableSessionIds.add(session.id);
@@ -1268,11 +1264,8 @@ export const doctorCommand = new Command('doctor')
         // same SQLite file can lag behind a live writer connection's commits
         // (WAL visibility across processes is not instantaneous the way
         // same-connection reads are), which under-reported `last-observed`/
-        // `last-event`/delivery counts after a real delivery. Only fall back
-        // to the in-process read — mirroring `monitor explain`/`monitor
-        // history` — when the daemon is genuinely unreachable; a daemon-side
-        // application error must still surface verbatim, not be masked as
-        // "daemon not running".
+        // `last-event`/delivery counts after a real delivery. The offline read
+        // is available only if the initial request could not be sent.
         let daemonRunning: boolean;
         // Captured only on the fallback path, so it can be threaded into the
         // `daemon-reachable` detail (issue #382) — undefined on the happy
@@ -1286,17 +1279,13 @@ export const doctorCommand = new Command('doctor')
           );
           daemonRunning = true;
         } catch (error) {
-          // A `DaemonUnsupportedRequestError` (issue #382) means a daemon
-          // answered but is an older build that predates `doctor.report` —
-          // version skew, not a genuine "daemon is down" — but the fallback
-          // path is identical either way: neither call produced a usable
-          // report, so read the same persisted state `monitor
-          // explain`/`history` fall back to.
-          if (
-            !(error instanceof DaemonConnectionError) &&
-            !(error instanceof DaemonUnsupportedRequestError)
-          ) {
-            throw error;
+          if (!(error instanceof DaemonConnectionError)) throw error;
+          if (error.requestSent) {
+            reportError(
+              `The selected daemon did not reply after the request was sent. ${error.message}`,
+              json,
+            );
+            return;
           }
           daemonRunning = false;
           daemonErrorMessage = error.message;
@@ -1327,7 +1316,11 @@ export const doctorCommand = new Command('doctor')
         // fallback state cannot compute it. When it is unavailable the surface
         // reports the down daemon instead, which is the dominant problem anyway.
         const diagnosisResult = daemonRunning
-          ? await gatherDeliveryDiagnoses(activeLeadSessions, socketPath)
+          ? await gatherDeliveryDiagnoses(
+              activeLeadSessions,
+              socketPath,
+              workspace,
+            )
           : { diagnoses: [], unavailableSessionIds: [] };
         const initiallyDiagnosed = new Set(
           activeLeadSessions.map((session) => session.id),
@@ -1354,11 +1347,17 @@ export const doctorCommand = new Command('doctor')
               (session) => session.status === 'active',
             );
           } catch (error) {
+            if (
+              error instanceof UnconfirmedWorkspaceScopeError ||
+              error instanceof DaemonUnsupportedRequestError
+            ) {
+              throw error;
+            }
             recipientSnapshotUnavailable = true;
             if (error instanceof DaemonConnectionError) {
               daemonRunning = false;
               daemonErrorMessage = error.message;
-            } else if (!(error instanceof DaemonUnsupportedRequestError)) {
+            } else {
               daemonErrorMessage =
                 error instanceof Error ? error.message : String(error);
             }
@@ -1479,7 +1478,12 @@ export const doctorCommand = new Command('doctor')
           process.exitCode = 1;
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message =
+          error instanceof DaemonUnsupportedRequestError
+            ? new UnconfirmedWorkspaceScopeError().message
+            : error instanceof Error
+              ? error.message
+              : String(error);
         reportError(message, json);
       }
     },

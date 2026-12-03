@@ -34,6 +34,27 @@ import type {
 import { createRuntime } from './runtime.js';
 import { callDaemon, type DaemonStatusResult } from './daemon-ipc.js';
 
+/** A live diagnostic reply did not confirm the workspace it covered. @internal */
+export class UnconfirmedWorkspaceScopeError extends Error {
+  override readonly name = 'UnconfirmedWorkspaceScopeError';
+
+  constructor() {
+    super(
+      'The daemon is too old for workspace-scoped diagnostics. Restart it and try again.',
+    );
+  }
+}
+
+/** An explicit workspace must match the scope reported by the daemon. */
+function requireWorkspaceScope(
+  requested: string | undefined,
+  confirmed: string | undefined,
+): void {
+  if (requested !== undefined && confirmed !== requested) {
+    throw new UnconfirmedWorkspaceScopeError();
+  }
+}
+
 export type {
   CliDoctorReport,
   DaemonDeliveryReservation,
@@ -331,20 +352,26 @@ export async function previewCoalescedReminderClient(
 
 /**
  * Diagnose (read-only) why a `claimDelivery(sessionId, lifecycle)` call would
- * or would not surface anything right now (issue #334). Used exclusively by
- * `hook deliver --debug` to write a stderr diagnosis alongside the unchanged
- * stdout contract — never called on the non-debug path.
+ * or would not surface anything right now. Doctor checks current suppression
+ * and hook debug reads it after its delivery attempt.
  */
 export async function diagnoseHookDeliveryClient(
   sessionId: string,
   lifecycle: DeliveryLifecycle,
   socketPath?: string,
+  workspacePath?: string,
 ): Promise<HookDeliveryDiagnosis> {
-  return await callDaemon(
+  const reply = await callDaemon(
     'hook.diagnose',
-    { sessionId, lifecycle },
+    {
+      sessionId,
+      lifecycle,
+      ...(workspacePath === undefined ? {} : { workspacePath }),
+    },
     socketPath ? { socketPath } : {},
   );
+  requireWorkspaceScope(workspacePath, reply.workspacePath);
+  return reply;
 }
 
 export async function listObservationHistoryClient(
@@ -362,11 +389,13 @@ export async function explainMonitorClient(
   input: MonitorExplainInput,
   socketPath?: string,
 ): Promise<MonitorExplainReport> {
-  const report = await callDaemon(
+  const { workspacePath, ...report } = await callDaemon(
     'monitor.explain',
     input,
     socketPath ? { socketPath } : {},
   );
+  // The confirmation is IPC metadata and does not belong to the CLI report.
+  requireWorkspaceScope(input.workspacePath, workspacePath);
   // Keep the CLI's retry projection in both copies of the summary.
   return {
     ...report,
@@ -634,9 +663,11 @@ export async function doctorReportClient(
     input,
     socketPath ? { socketPath } : {},
   );
+  requireWorkspaceScope(input.workspacePath, report.workspacePath);
   // Preserve the doctor CLI's established diagnostic projections after decoding.
   return {
     ...report,
+    workspacePath: input.workspacePath,
     monitors: report.monitors.map((monitor) => ({
       ...monitor,
       ...presentMonitorWork(monitor),

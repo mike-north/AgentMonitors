@@ -142,6 +142,7 @@ const unreadCounts = z.looseObject({
 export const deliveryEventReply: z.ZodType<DeliveryEventSummary> =
   z.looseObject({
     eventId: z.string(),
+    workspacePath: z.string().nullable().exactOptional(),
     monitorId: z.string(),
     title: z.string(),
     summary: z.string(),
@@ -182,30 +183,32 @@ export const deliveryReservationReply: z.ZodType<DaemonDeliveryReservation> =
   });
 
 /** @internal */
-export const hookDiagnosisReply: z.ZodType<HookDeliveryDiagnosis> =
-  z.looseObject({
-    sessionId: z.string(),
-    lifecycle,
-    unreadCounts,
-    holds: z.array(
-      z.looseObject({
-        urgency,
-        reason: z.enum([
-          'settle-window',
-          'no-new-work',
-          'already-claimed',
-          'coalesced-until-ack',
-          'reserved-in-flight',
-        ]),
-        unreadCount: z.number(),
-        pendingCount: z.number(),
-        leasedCount: z.number().exactOptional(),
-        settleRemainingMs: z.number().exactOptional(),
-        claimedEventIds: strings.exactOptional(),
-        message: z.string(),
-      }),
-    ),
-  });
+export const hookDiagnosisReply: z.ZodType<
+  HookDeliveryDiagnosis & { workspacePath?: string }
+> = z.looseObject({
+  sessionId: z.string(),
+  lifecycle,
+  workspacePath: z.string().exactOptional(),
+  unreadCounts,
+  holds: z.array(
+    z.looseObject({
+      urgency,
+      reason: z.enum([
+        'settle-window',
+        'no-new-work',
+        'already-claimed',
+        'coalesced-until-ack',
+        'reserved-in-flight',
+      ]),
+      unreadCount: z.number(),
+      pendingCount: z.number(),
+      leasedCount: z.number().exactOptional(),
+      settleRemainingMs: z.number().exactOptional(),
+      claimedEventIds: strings.exactOptional(),
+      message: z.string(),
+    }),
+  ),
+});
 
 /** @internal */
 export const historyReply: z.ZodType<ObservationHistoryRecord> = z.looseObject({
@@ -288,8 +291,11 @@ const projection = z.looseObject({
   netSuppressed: z.boolean().exactOptional(),
 });
 /** @internal */
-export const explainReply: z.ZodType<MonitorExplainReport> = z.looseObject({
+export const explainReply: z.ZodType<
+  MonitorExplainReport & { workspacePath?: string }
+> = z.looseObject({
   monitorId: z.string(),
+  workspacePath: z.string().exactOptional(),
   generatedAt: timestamp,
   monitor: monitorIdentity.extend({ filePath: z.string() }).exactOptional(),
   stages: z.array(
@@ -358,6 +364,11 @@ export type CliDoctorReport = MonitorDoctorReport & {
   codexDelivery?: readonly CodexSessionDeliveryStatus[];
 };
 
+/** A reply can predate scope confirmation, which the client checks before use. @internal */
+export type DoctorWireReport = Omit<CliDoctorReport, 'workspacePath'> & {
+  workspacePath?: string;
+};
+
 const codexDeliveryStatus = z.looseObject({
   hostSessionId: z.string(),
   attachment: z.enum(['shared daemon', 'unknown']),
@@ -397,7 +408,7 @@ function hasMonitorWork(group: {
 }
 
 /** Filter after decoding so each work group keeps its wire key order. @internal */
-export function removeEmptyMonitorWork(report: CliDoctorReport): void {
+export function removeEmptyMonitorWork(report: DoctorWireReport): void {
   if (report.orphanedMonitorWork !== undefined) {
     report.orphanedMonitorWork =
       report.orphanedMonitorWork.filter(hasMonitorWork);
@@ -432,10 +443,10 @@ const heldNotifyWork = z.looseObject({
 });
 
 /** @internal */
-export const doctorReply: z.ZodType<CliDoctorReport> = z.looseObject({
+export const doctorReply: z.ZodType<DoctorWireReport> = z.looseObject({
   generatedAt: timestamp,
   monitorsDir: z.string(),
-  workspacePath: z.string(),
+  workspacePath: z.string().exactOptional(),
   monitorsDirExists: z.boolean(),
   monitors: z.array(
     monitorIdentity

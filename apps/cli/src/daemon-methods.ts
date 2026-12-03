@@ -142,6 +142,7 @@ const hookPreparePostsParamsSchema = hookReservationParamsSchema.extend({
 const hookDiagnoseParamsSchema = z.object({
   sessionId: z.string(),
   lifecycle: deliveryLifecycleSchema,
+  workspacePath: z.string().min(1).optional(),
 });
 const historyListParamsSchema = z.object({
   monitorId: z.string().optional(),
@@ -155,7 +156,7 @@ const monitorExplainParamsSchema = z.object({
   // same default `tick()` uses) so every stage of the report reads ONE
   // consistent workspace scope (issue #345 / #307). See
   // `AgentMonitorRuntime.explainMonitor`.
-  workspacePath: z.string().optional(),
+  workspacePath: z.string().min(1).optional(),
   historyLimit: z.number().int().positive().optional(),
   eventLimit: z.number().int().positive().optional(),
 });
@@ -202,7 +203,7 @@ const doctorReportParamsSchema = z.object({
   // exact scope it wants). Unlike `monitorExplainParamsSchema.workspacePath`
   // above, which is optional and defaults internally, a live-daemon doctor
   // read requires the caller to be explicit.
-  workspacePath: z.string(),
+  workspacePath: z.string().min(1),
   historyLimit: z.number().int().positive().optional(),
 });
 
@@ -326,6 +327,7 @@ export const daemonMethods = {
         hostSessionId: params.hostSessionId,
         agentIdentity: params.agentIdentity,
         hookStatePath: params.hookStatePath,
+        // An empty legacy workspace leaves the lead's existing scope intact.
         ...(params.workspacePath
           ? { workspacePath: params.workspacePath }
           : {}),
@@ -477,8 +479,16 @@ export const daemonMethods = {
   'hook.diagnose': method(
     hookDiagnoseParamsSchema,
     hookDiagnosisReply,
-    (params, { runtime }) =>
-      runtime.diagnoseHookDelivery(params.sessionId, params.lifecycle),
+    (params, { runtime }) => ({
+      ...runtime.diagnoseHookDelivery(
+        params.sessionId,
+        params.lifecycle,
+        params.workspacePath,
+      ),
+      ...(params.workspacePath === undefined
+        ? {}
+        : { workspacePath: params.workspacePath }),
+    }),
   ),
   'history.list': method(
     historyListParamsSchema,
@@ -495,8 +505,8 @@ export const daemonMethods = {
   'monitor.explain': method(
     monitorExplainParamsSchema,
     explainReply,
-    (params, { runtime }) =>
-      runtime.explainMonitor({
+    async (params, { runtime }) => ({
+      ...(await runtime.explainMonitor({
         monitorId: params.monitorId,
         monitorsDir: params.monitorsDir,
         ...(params.workspacePath
@@ -504,7 +514,11 @@ export const daemonMethods = {
           : {}),
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
         ...(params.eventLimit ? { eventLimit: params.eventLimit } : {}),
-      }),
+      })),
+      ...(params.workspacePath === undefined
+        ? {}
+        : { workspacePath: params.workspacePath }),
+    }),
   ),
   'retry.rearm': method(
     retryRearmParamsSchema,

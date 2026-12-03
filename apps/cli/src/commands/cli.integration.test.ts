@@ -4,7 +4,11 @@
  * These tests spawn the built CLI as a subprocess and verify
  * stdout, stderr, and exit codes.
  */
-import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
+import {
+  execFile,
+  execFileSync,
+  type ExecFileSyncOptions,
+} from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -476,17 +480,10 @@ async function startDaemon(
   );
 }
 
-/**
- * Stands in for an OLD daemon build that predates a method the CLI now sends
- * (e.g. `doctor.report`, issue #382): its own request schema rejects the
- * request, so it can only reply with the legacy unparseable-request sentinel
- * `{ id: 'invalid', error: 'Invalid JSON request.' }` for EVERY request,
- * regardless of what was actually sent. Used to prove `doctor` falls back to
- * reading persisted state instead of crashing on this exact string.
- */
-function startLegacyUnsupportedDaemon(socketPath: string): {
-  close: () => Promise<void>;
-} {
+/** Serve the legacy response for a method the daemon does not support. */
+async function startLegacyUnsupportedDaemon(
+  socketPath: string,
+): Promise<{ close: () => Promise<void> }> {
   const server = net.createServer((socket) => {
     let buffer = '';
     socket.setEncoding('utf-8');
@@ -498,7 +495,10 @@ function startLegacyUnsupportedDaemon(socketPath: string): {
       );
     });
   });
-  server.listen(socketPath);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolve);
+  });
   return {
     close: () =>
       new Promise<void>((resolve, reject) => {
@@ -5699,15 +5699,7 @@ Handle it.
     }
   });
 
-  // --- Negative: version-skew daemon (issue #382) ---------------------------
-  // A still-running OLDER daemon build predates `doctor.report` (or any method
-  // added after it shipped): its own request schema rejects the request, so it
-  // can only ever answer with the legacy unparseable-request sentinel
-  // (`{ id: 'invalid', error: 'Invalid JSON request.' }`). Pre-fix, `doctor`
-  // rethrew that string as a fatal crash instead of falling back to reading
-  // persisted state — this proves the fallback now works and the raw sentinel
-  // text never reaches the user.
-  it('falls back to persisted state without crashing when the daemon rejects doctor.report as unsupported (version skew)', async () => {
+  it('requests a restart when the selected daemon predates workspace-scoped doctor reports', async () => {
     const dir = path.join(tempDir, 'doctor-version-skew');
     const monitorsRoot = path.join(dir, '.claude', 'monitors');
     writeDoctorMonitor(monitorsRoot, 'heartbeat', FIRING_SCHEDULE);
@@ -5717,9 +5709,7 @@ Handle it.
     const socketPath = doctorSocket('version-skew');
     const env = { AGENTMONITORS_DB: dbPath, AGENTMONITORS_SOCKET: socketPath };
 
-    // Materialize an observation + event into the file DB in-process, exactly
-    // like the "daemon down" test above — this is the persisted state the
-    // fallback must read once it gives up on the (fake, old) live daemon.
+    // Persist local work so a successful report would expose a database substitution.
     const once = runWithEnv(
       ['daemon', 'once', monitorsRoot, '--workspace', dir],
       env,
@@ -5727,25 +5717,26 @@ Handle it.
     );
     expect(once.exitCode).toBe(0);
 
-    const legacyDaemon = startLegacyUnsupportedDaemon(socketPath);
+    const legacyDaemon = await startLegacyUnsupportedDaemon(socketPath);
     try {
-      const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+      // The CLI must let this process service the socket while it waits.
+      const result = await new Promise((resolve) => {
+        execFile(
+          process.execPath,
+          [CLI_PATH, 'doctor', '--workspace', dir],
+          { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8' },
+          (error, stdout, stderr) =>
+            resolve({ exitCode: error?.code ?? 0, stdout, stderr }),
+        );
+      });
 
-      // The literal string a pre-fix `doctor` crashed with must never reach
-      // the user — it must be caught and classified, not rethrown verbatim.
-      expect(result.stdout).not.toContain('Invalid JSON request.');
-      expect(result.stderr).not.toContain('Invalid JSON request.');
-      expect(result.exitCode).toBe(0);
-      // No lead session was opened, so daemon-reachable and lead-session are
-      // both `idle`, same as the "daemon down" scenario above — an old,
-      // incompatible daemon is treated the same as an unreachable one.
-      expect(result.stdout).toContain('◇ daemon-reachable');
-      expect(result.stdout).not.toContain('✗ daemon-reachable');
-      expect(result.stdout).toContain('showing persisted state');
-      // The rollup is still shown from the last tick, proving the fallback
-      // actually read real persisted state rather than failing silently.
-      expect(result.stdout).toContain('monitor:heartbeat');
-      expect(result.stdout).not.toContain('last-observed=never');
+      expect(result).toEqual({
+        exitCode: 1,
+        stdout: '',
+        stderr: expect.stringMatching(
+          /too old for workspace-scoped diagnostics.*restart/i,
+        ),
+      });
     } finally {
       await legacyDaemon.close();
     }
@@ -10893,7 +10884,7 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
       // Only the debug run writes diagnosis — to stderr, never stdout.
       expect(plain.stderr).toBe('');
       expect(debugRun.stderr).not.toBe('');
-      expect(debugRun.stderr).toContain('claim: mode=delivery');
+      expect(debugRun.stderr).toContain('high=0 normal=1 low=0 (total 1)');
     } finally {
       daemon.stop();
       await daemon.waitForExit();

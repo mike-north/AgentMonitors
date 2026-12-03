@@ -966,11 +966,16 @@ non-`ok` stage. The severity order is `failure` > `pending` > `healthy` > `ok`. 
 `ok` observation stage never masks a downstream `failure` or `pending` (#149). A fully idle
 monitor (all stages `healthy`) reports a `healthy` verdict.
 
-**No-daemon fallback (#150):** if the daemon is not reachable (a genuine connection failure — socket
-refused/absent or request timeout), `monitor explain` runs the **same** `explainMonitor` in-process
+**Live workspace confirmation:** the selected daemon must confirm the requested workspace.
+An unsupported method or missing or different confirmation causes exit 1 with a message to
+restart the daemon. A reply that fails this check cannot trigger a local SQLite read.
+
+**No-daemon fallback (#150):** if the request cannot be sent (socket refused or absent, or connection
+timeout), `monitor explain` runs the **same** `explainMonitor` in-process
 against the persisted SQLite store — the same workspace-resolved db (issue #374, `resolveWorkspaceDbPath()`)
 `doctor` reads — exactly as `daemon once` runs a tick in-process. A read-only diagnosis tool must not
 require a live daemon: the data from the last tick is already in the DB.
+If no reply arrives after sending, explain reports the connection error and exits 1.
 **Crucially, a daemon connection failure is NOT itself reported as a stage `failure`** — unlike the
 pre-#150 behaviour which fabricated a `✗ Scheduling: failure` verdict, the in-process path runs the
 full pipeline read and produces real stage statuses from persisted state.
@@ -1966,6 +1971,13 @@ failure modes for the command most often run by an invisible hook system, and un
 a flag (blind DX study S3 F3). `--debug` writes a parallel, step-by-step diagnosis to **stderr only**;
 **stdout's contract does not change in any mode** — a hook wired without `--debug` behaves exactly as
 before, and running the identical payload with and without `--debug` produces byte-identical stdout.
+The hook normalizes the workspace path before lookup. Debug lines are written after the delivery
+attempt, and no debug daemon request runs before stdout is written. The read-only diagnosis uses
+the workspace and global events at the time of the query, after any delivery commit. It requires
+daemon confirmation of scope (002 §10.7). Claim and cap details use workspace and global events from
+the existing reservation and settled-event recheck. A delivery reply with unknown event scope
+contributes no claim or cap count. Eventless reminders carry no event scope, so debug reports their
+stdout outcome without a claim summary.
 
 **Four branches also write to stderr WITHOUT `--debug`.** Every other quiet-return branch resolves
 itself (the ~15s high-urgency claim-settle window) or is a genuinely idle, non-actionable state.
@@ -2038,8 +2050,8 @@ distinct, unprefixed line format from the always-on warning above). The diagnosi
    this is the same branch that already warned on stderr unconditionally above — `--debug` adds the
    known-session count for extra context).
 3. On successful resolution: the resolved AgentMon session id, workspace, and status.
-4. **Unread (unacknowledged) event counts by urgency** — includes claimed-but-unacknowledged events — for the resolved session at the resolved lifecycle (a read-only
-   query; never claims).
+4. **Unread (unacknowledged) event counts by urgency**, including claimed-but-unacknowledged events,
+   from the scoped read after the delivery attempt.
 5. **Per-band hold reasons** for anything not yet deliverable, naming the mechanism:
    - `settle-window` — pending high-urgency events exist but none has aged past the 15s claim-time
      settle window yet (002 §9.1).
@@ -2050,7 +2062,8 @@ distinct, unprefixed line format from the always-on warning above). The diagnosi
    - `deferred-by-cap` — settled high-urgency events existed but some were deferred by the transport's
      4000-char `additionalContext` cap (issue #299, §12.2's redelivery guarantee); they will redeliver
      at the next context event.
-6. The actual `claimDelivery` result (mode/urgency/event count, or `null`).
+6. The reservation mode, urgency and count when the reservation includes workspace or global
+   events, or a null claim when nothing was reserved.
 7. Whether anything was emitted to stdout, and in which format.
 
 Every untrusted stdin field interpolated into a `--debug` line — `session_id`, `hook_event_name`, and
@@ -2290,18 +2303,13 @@ Each entry also includes `hostMode` with `mode` (`shared-daemon`, `embedded`, or
 See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
 
 `doctor` prefers the **live daemon's own connection** when one is reachable: it calls `doctor.report`
-over the daemon socket (the same transport `monitor explain`/`monitor history` use), falling back to
-an **in-process** read of the persisted SQLite store when the daemon is unreachable
-(`DaemonConnectionError`) **or** when a reachable daemon answers that it does not understand the
-request at all (`DaemonUnsupportedRequestError`) — mirroring `monitor explain`'s #150 no-daemon read
-and `daemon status`'s in-process fallback. The latter case (issue #382) covers version skew: a still-
-running daemon build that predates `doctor.report` (or any request method added after it shipped)
-can only answer with the socket protocol's legacy unparseable-request sentinel
-(`{ id: "invalid", error: "Invalid JSON request." }`, optionally paired with a newer daemon's
-`code: "unsupported_request"`); `doctor` recognizes that sentinel precisely — never a loose
-substring match, so a genuine daemon-side application error is never misclassified — and falls back
-the same way it would for an unreachable daemon, rather than surfacing the raw sentinel text as a
-fatal crash. This ordering is deliberate (issue #373): a separate reader connection opened
+over the daemon socket (the same transport `monitor explain`/`monitor history` use). An
+**in-process** read of the persisted SQLite store is available when the initial request cannot be
+sent. If the initial request is sent and no reply arrives, doctor reports the connection error and
+exits 1. The initial and refreshed live reports and
+every live delivery diagnosis must confirm the requested workspace. An unsupported method or missing
+or different confirmation causes exit 1 with a message to restart the daemon.
+A separate reader connection opened
 fresh against the same on-disk SQLite file as a live writer's connection can observe that writer's
 commits with a lag — WAL visibility across processes is not the same immediacy guarantee as reads on
 the writer's own connection — so an in-process-always read could freeze the per-monitor rollup
@@ -2374,10 +2382,7 @@ session is actively open with no daemon behind it — almost always a mid-sessio
 someone killed — so `daemon-reachable` is `fail` (non-zero exit) instead, and its `detail` names the
 registered lead session rather than using the "expected when no agent session is currently open"
 wording (which would be actively misleading in that case). Where the underlying connection error is
-available, `detail` also distinguishes _why_ the daemon looks unreachable — a timeout ("daemon
-present but not answering") reads differently from no daemon process at all, and a version-skewed
-daemon that answered but rejected the request as unsupported (see "Transport and data source" above)
-is called out by name rather than folded into either. Only the exit-code weight and status glyph
+available, `detail` distinguishes a timeout from an absent or refused socket. Only the exit-code weight and status glyph
 changed for the idle case (prior to issue #373, both checks were unconditionally classified `fail` and
 forced a non-zero exit even when nothing was actually broken — issue #331 had fixed the wording but
 not the exit code). A down daemon does not stop the rest of the diagnosis either way — the per-monitor
@@ -2459,13 +2464,10 @@ field, but the workspace verdict fails because hook and channel evidence is unve
 
 **`delivery-diagnosis-unavailable` (issue #425 review, round 4).** `doctor` asks the daemon's
 `hook.diagnose` RPC, per lead session, whether reminders are currently suppressed
-(`reminders-suppressed` above). That call can itself fail — e.g. an older daemon build that predates
-`hook.diagnose` and rejects it as unsupported, or a connection error mid-report — and before this fix
-a failed call was silently dropped, leaving the returned diagnosis set indistinguishable from "the
-check ran and found nothing suppressed". `deliverable` then read `true` even though whether a
-suppression was active had never actually been answered — a false green. `delivery-diagnosis-unavailable`
-makes that distinction explicit and, unlike the advisory codes below, IS blocking: `deliverable`
-can never be `true` while it is present, precisely because "unknown" must not be reported as "healthy".
+(`reminders-suppressed` above). An operational failure during that check, such as a connection error,
+produces a blocking `delivery-diagnosis-unavailable` finding. `deliverable` is false while the finding
+is present. A daemon that cannot confirm scope instead causes the command to exit with a restart
+message.
 
 **A hold with untrustworthy `claimedEventIds` is also `delivery-diagnosis-unavailable` (issue #425
 review, rounds 7–8).** `HookDeliveryHold.claimedEventIds` (round 6, above) is optional on the

@@ -2869,6 +2869,8 @@ reminder to a later call:
   reminder is being withheld by a concurrent unsettled high-urgency event, and independently still
   reports `no-new-work` only when no fresh work remains, and `reserved-in-flight`
   while a same-band reservation is active. Older claims do not withhold a fresh reminder.
+  The actual claim is session-wide. If work from another workspace is the only blocker for a
+  local reminder, hook debug omits that hold.
 
 Verified: `libs/core/src/runtime/service.ts` — `decideDelivery()`'s `turn-interruptible` branch computes `normalReminderDue` before the settled-high branch; when both are due it folds `normalPending` into the high branch's `candidates`, appends `COALESCED_NORMAL_SUFFIX` to the claim's `message`, and sets `coalescedReminder`; when a fully-due reminder exists but `highUnread.length > 0` with nothing settled, it returns no delivery (withheld) rather than firing the reminder standalone. `previewCoalescedReminder` (core) / `previewCoalescedReminderClient` (CLI) mirror the same due-check read-only for transport sizing. `diagnoseHookDelivery`'s `classifyCoalescingWithheldHold` (`hook-delivery-diagnosis.ts`) reports the withheld-by-settle-window case; `classifyReminderHold` is now evaluated unconditionally (not gated on `settledHighCount === 0`). `renderHookDelivery` (`apps/cli/src/hook-deliver-render.ts`) and `renderChannelEvent` (`apps/cli/src/channel-render.ts`) render `claim.coalescedReminder` as a cap-reserved footer after the packed event block(s). Proven by the "coalesces a due normal-urgency reminder..." / "holds a due normal-urgency reminder while a sibling high-urgency event is still inside its settle window, then coalesces both once it settles (issue #441 review finding 1)" / urgency-mixing-guard cases in `libs/core/src/runtime/service.test.ts`; the `previewCoalescedReminder` cases in `libs/core/src/runtime/hook-cap-redelivery.test.ts`; the withheld/fresh-batch-alongside-settled-high cases in `libs/core/src/runtime/diagnose-hook-delivery.test.ts` and `hook-delivery-diagnosis.test.ts`; and the reminder-footer rendering/sizing cases in `apps/cli/src/hook-deliver-render.test.ts` and `apps/cli/src/channel-render.test.ts`.
 
@@ -3295,6 +3297,25 @@ workspace B event is excluded from diagnostics for workspace A, while its projec
 A and workspace-agnostic events are included. Verified by `explain-projection-workspace.test.ts`
 (Refs #725).
 
+_Current._ Explain's reminder counts and workspace-requested hook diagnoses MUST count only
+the session's events in that workspace and workspace-agnostic events, including claimed,
+pending and reserved work. For example, a global session's workspace B event cannot add a
+low-urgency hold to workspace A, while a workspace-agnostic event remains visible in both.
+An unscoped hook diagnosis retains its session-wide view. The event's stored workspace provides
+the scope, including after reopening existing databases. `workspace-diagnosis.test.ts` checks
+both workspace reports and global events after reopening (Refs #748).
+
+Scoped `hook.diagnose`, `monitor.explain` and `doctor.report` daemon replies confirm the applied
+`workspacePath`. An empty workspace path is rejected in the request. A missing or different
+confirmation fails `monitor explain` and `doctor` with a restart message and no local database
+read. Hook debug reports the diagnosis error on stderr after attempting delivery. Unscoped
+legacy hook requests retain their original reply shape.
+
+Delivery event summaries carry the stored producer workspace so hook debug can count the
+workspace and global events in the reservation and settled-event recheck. A null workspace
+denotes a global event. A missing workspace leaves the event out of those counts. Workspace
+metadata affects diagnostics only. Delivery selection, sizing and stdout remain session-wide.
+
 If events exist but there is no lead session matching the workspace (including global sessions),
 the delivery stage reports that no lead session is registered. If the daemon socket is unavailable,
 the CLI does **not** fabricate a scheduling failure: because `explainMonitor` is a pure read over the persisted store, the
@@ -3304,8 +3325,9 @@ before the daemon stopped is therefore diagnosed truthfully — never reported a
 failure. Only when the daemon is unreachable **and** the store holds no persisted state for the
 monitor (no `observation_history` and no `monitor_events` rows) does the CLI emit an actionable
 remediation message instead of a report ([005 §6](./005-cli-reference.md)). The in-process fallback
-fires **only** for a genuine connection failure (socket refused/absent or request timeout); a
-daemon-side application error is surfaced verbatim rather than masked as "daemon not running".
+fires **only** when a connection failure prevents the request from being sent (socket refused or
+absent, or connection timeout). If no reply arrives after sending, the command exits 1
+with the daemon connection error.
 
 ## 11. Agent Integration (Adapters)
 

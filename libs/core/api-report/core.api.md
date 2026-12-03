@@ -27,7 +27,7 @@ export class AgentMonitorRuntime {
     closeSession(sessionId: string, now?: Date): AgentSessionRecord;
     commitDelivery(reservationId: string, presentedEventIds?: readonly string[]): DeliveryClaim | null;
     declareEphemeralMonitor(input: DeclareEphemeralMonitorInput): EphemeralMonitorRecord;
-    diagnoseHookDelivery(sessionId: string, lifecycle: DeliveryLifecycle): HookDeliveryDiagnosis;
+    diagnoseHookDelivery(sessionId: string, lifecycle: DeliveryLifecycle, workspacePath?: string): HookDeliveryDiagnosis;
     doctorReport(input: DoctorReportInput): Promise<MonitorDoctorReport>;
     // (undocumented)
     explainMonitor(input: MonitorExplainInput): Promise<MonitorExplainReport>;
@@ -307,6 +307,7 @@ export interface DeliveryEventSummary {
     // (undocumented)
     urgency: Urgency;
     wakeOnDelivery?: boolean;
+    workspacePath?: string | null;
 }
 
 // @public (undocumented)
@@ -1723,8 +1724,7 @@ export class RuntimeStore {
     // @internal
     outstandingUnretainedObservationLoss(monitorId: string, workspacePath: string): UnretainedObservationLoss | undefined;
     pendingEventIdsOutsideDefinition(monitorId: string, workspacePath: string | null, currentFingerprint: string): string[];
-    // (undocumented)
-    pendingEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high'): MonitorEventRecord[];
+    pendingEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high', workspacePath?: string): MonitorEventRecord[];
     perRecipientDiffsForAllSessions(sessionIds: string[], eventId: string): Map<string, string>;
     perRecipientDiffsForSession(sessionId: string, eventIds: string[]): Map<string, string>;
     // (undocumented)
@@ -1842,8 +1842,7 @@ export class RuntimeStore {
     touchSession(sessionId: string): void;
     // @internal
     unreadEventIdsForSession(sessionId: string): string[];
-    // (undocumented)
-    unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high'): MonitorEventRecord[];
+    unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high', workspacePath?: string): MonitorEventRecord[];
     // @internal
     unretainedObservationMonitorIds(workspacePath: string): string[];
     // (undocumented)

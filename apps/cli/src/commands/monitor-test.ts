@@ -27,7 +27,10 @@ import { requireFile } from '../validation.js';
 import { appendErrorHints } from '../command-hints.js';
 import { monitorRetryCommand } from './monitor-retry.js';
 import { renderToon, resolveFormat } from '../toon-format.js';
-import { DaemonConnectionError } from '../daemon-ipc.js';
+import {
+  DaemonConnectionError,
+  DaemonUnsupportedRequestError,
+} from '../daemon-ipc.js';
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { readLocalState } from '../local-state.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
@@ -36,6 +39,7 @@ import {
   explainMonitorInProcess,
   listObservationHistoryClient,
   listObservationHistoryInProcess,
+  UnconfirmedWorkspaceScopeError,
 } from '../runtime-client.js';
 
 /**
@@ -606,14 +610,22 @@ monitorTestCommand
         }
         printExplainText(report);
       } catch (err) {
+        if (err instanceof DaemonUnsupportedRequestError) {
+          reportError(new UnconfirmedWorkspaceScopeError().message, json);
+          return;
+        }
         const message = err instanceof Error ? err.message : String(err);
-        // Only fall back to the "daemon unavailable" diagnosis when the daemon
-        // was genuinely unreachable (connection refused / no socket / timeout).
-        // A daemon-side application error (e.g. an explain failure or a method
-        // error) must be surfaced verbatim — masking it as "daemon not running"
-        // hides the real failure (issue #94 review, comment 3408123745).
         if (!(err instanceof DaemonConnectionError)) {
           reportError(`Explain failed: ${message}`, json);
+          return;
+        }
+        // Once the request is sent, the local database cannot substitute for
+        // the store served by the selected daemon.
+        if (err.requestSent) {
+          reportError(
+            `The selected daemon did not reply after the request was sent. ${message}`,
+            json,
+          );
           return;
         }
         // The daemon is unreachable. A read-only diagnosis tool must not require
