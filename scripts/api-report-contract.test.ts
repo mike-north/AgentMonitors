@@ -3,7 +3,13 @@
  * the command, resolved Extractor configuration and task ordering together so a
  * report check cannot become a second writer of published declarations.
  */
-import { readFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
 import path from 'node:path';
 import { ExtractorConfig } from '@microsoft/api-extractor';
 import { describe, expect, it } from 'vitest';
@@ -26,6 +32,33 @@ function readJson(relativePath: string) {
 }
 
 describe('API report build ownership', () => {
+  it('rejects a candidate folder that aliases the tracked report folder', () => {
+    const fixture = mkdtempSync(
+      path.join(
+        process.env.AGENTMONITORS_TEST_TEMP_ROOT ?? root,
+        'report-alias-',
+      ),
+    );
+    try {
+      const tracked = path.join(root, 'libs/core/api-report');
+      const alias = path.join(fixture, 'alias');
+      symlinkSync(tracked, alias, 'dir');
+      expect(() =>
+        assertDistinctReports(
+          path.join(tracked, 'core.api.md'),
+          path.join(alias, 'core.api.md'),
+        ),
+      ).toThrow();
+      expect(() =>
+        assertDistinctReports(
+          path.join(tracked, 'future', 'core.api.md'),
+          path.join(alias, 'future', 'core.api.md'),
+        ),
+      ).toThrow();
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
   it.each(['check:api-report', 'fix:api-report'] as const)(
     'requires the workspace %s command to dispatch its package target',
     (target) => {
@@ -67,10 +100,10 @@ describe('API report build ownership', () => {
           `${pkg.name.split('/').pop()}.api.md`,
         ),
       );
-      expect(report.reportTempFilePath).not.toBe(report.reportFilePath);
+      assertDistinctReports(report.reportFilePath, report.reportTempFilePath);
       const candidateFromDist = path.relative(
-        path.join(root, dir, 'dist'),
-        report.reportTempFilePath,
+        resolveExistingAncestor(path.join(root, dir, 'dist')),
+        resolveExistingAncestor(report.reportTempFilePath),
       );
       expect(candidateFromDist.startsWith(`..${path.sep}`)).toBe(true);
       const build = reportConfig(dir, 'build');
@@ -102,6 +135,25 @@ describe('API report build ownership', () => {
     expect(reportLeg).not.toContain('--parallel=1');
   });
 });
+
+/** A candidate must not overwrite the tracked report before comparison. */
+function assertDistinctReports(tracked: string, candidate: string): void {
+  expect(resolveExistingAncestor(candidate)).not.toBe(
+    resolveExistingAncestor(tracked),
+  );
+}
+
+/** Resolve aliases even when the final report or its parent has not been created. */
+function resolveExistingAncestor(filePath: string): string {
+  try {
+    return realpathSync(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const parent = path.dirname(filePath);
+    if (parent === filePath) throw error;
+    return path.join(resolveExistingAncestor(parent), path.basename(filePath));
+  }
+}
 
 /** Resolve inherited settings without requiring build artifacts for a config-only test. */
 function reportConfig(dir: string, mode: 'report' | 'build'): ExtractorConfig {
