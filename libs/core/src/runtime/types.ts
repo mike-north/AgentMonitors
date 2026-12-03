@@ -536,7 +536,11 @@ export interface MonitorExplainReport {
  * acknowledges it), so they are counted independently rather than collapsed.
  */
 export interface DoctorDeliveryCounts {
-  /** Unsuppressed, unacknowledged projections without a current claim. */
+  /**
+   * Unsuppressed, unacknowledged projections without a current claim. This
+   * includes previously surfaced monitor projections whose claim TTL has
+   * expired: they return to unread and keep their first-surfaced history.
+   */
   unread: number;
   /** Unsuppressed projections with a current claim awaiting acknowledgement. */
   claimed: number;
