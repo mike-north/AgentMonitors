@@ -592,7 +592,7 @@ parity guard pins the excluded workflow's known `pnpm check:dependency-audit` co
 and rejects unfamiliar executable steps/contexts rather than silently excluding additions.
 
 The uncached `test:docker-smoke` target runs the live Docker install smoke immediately after
-`test:serial` in CI and `pnpm verify`. It records a skip when Docker does not answer the reachability probe within five seconds or the probe fails.
+`test:serial` in CI and `pnpm verify`. It records a skip when the reachability probe fails or exceeds its five-second deadline. The probe terminates the client with SIGKILL at the deadline, including when it ignores SIGTERM.
 Report this as unverified Docker coverage when running locally without Docker. CI's Ubuntu
 runner normally executes it.
 

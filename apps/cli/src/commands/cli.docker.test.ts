@@ -9,15 +9,15 @@ import {
   assertSmokeContainerSuccess,
 } from './fixtures/smoke-container.js';
 
-const dockerAvailable = probeDocker();
+const dockerProbe = probeDocker();
 const dockerScriptPath = path.join(
   __dirname,
   'fixtures',
   'cli-docker-smoke.sh',
 );
 
-describe.skipIf(!dockerAvailable)(
-  'Docker runtime smoke (skipped when Docker does not answer within 5 seconds)',
+describe.skipIf(dockerProbe !== 'available')(
+  `Docker runtime smoke${dockerProbe === 'available' ? '' : ` (skipped: Docker probe ${dockerProbe === 'timed-out' ? 'timed out' : 'failed'})`}`,
   () => {
     it(
       'installs real Claude Code in a clean home directory and exercises AgentMon end-to-end',

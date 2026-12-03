@@ -2,14 +2,25 @@
 import { execFileSync } from 'node:child_process';
 
 /**
- * A failed or timed-out daemon probe means the smoke cannot run.
+ * Distinguish an unavailable daemon from a probe that exceeded its deadline.
  * @internal
  */
-export function probeDocker(run: typeof execFileSync = execFileSync): boolean {
+export function probeDocker(
+  run: typeof execFileSync = execFileSync,
+  timeout = 5_000,
+): 'available' | 'failed' | 'timed-out' {
   try {
-    run('docker', ['info'], { stdio: 'ignore', timeout: 5_000 });
-    return true;
-  } catch {
-    return false;
+    run('docker', ['info'], {
+      stdio: 'ignore',
+      timeout,
+      killSignal: 'SIGKILL',
+    });
+    return 'available';
+  } catch (error) {
+    return error instanceof Error &&
+      'code' in error &&
+      error.code === 'ETIMEDOUT'
+      ? 'timed-out'
+      : 'failed';
   }
 }

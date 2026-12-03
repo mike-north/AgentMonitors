@@ -72,7 +72,7 @@ publish. Nx dependency ordering and caching still apply; use
 CI-only coverage: GitHub checkout/toolchain setup and change filters; Windows native
 installation on a Windows runner; the separately filtered website build/link job.
 The uncached `pnpm test:docker-smoke` runs the live install smoke and records a skip if the Docker
-reachability probe fails or does not answer within five seconds. Report the skip as unverified Docker coverage. `apps/website` remains
+reachability probe fails or exceeds its five-second deadline, which terminates the client with SIGKILL. Report the skip as unverified Docker coverage. `apps/website` remains
 excluded from root build/check/format/lint; its CI link check does not validate copy-paste
 commands or semantic documentation correctness. Website changes need separate verification.
 The independent live advisory audit runs separately via `pnpm check:dependency-audit`;

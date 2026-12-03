@@ -11,8 +11,9 @@ Agent Monitors spec set in `docs/specs/`.
 
 ## 2026-12-03 — Bounded Docker smoke discovery (004 §2.10)
 
-The Docker install smoke records a skip when its reachability probe fails or does not
-answer within five seconds. The serial CI job includes the uncached smoke.
+The Docker install smoke records a skip when its reachability probe fails or exceeds
+its five-second deadline, which terminates the client with SIGKILL. The serial CI job
+includes the uncached smoke.
 
 ## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
 

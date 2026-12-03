@@ -164,8 +164,30 @@ it('resolves the live Docker install smoke to cache: false', () => {
         encoding: 'utf8',
       },
     ),
-  ) as { targets: Record<string, { cache?: boolean }> };
+  ) as {
+    targets: Record<
+      string,
+      {
+        cache?: boolean;
+        executor?: string;
+        options?: { script?: string };
+        defaultConfiguration?: string;
+        configurations?: Record<string, { script?: string }>;
+      }
+    >;
+  };
   expect(project.targets['test:docker-smoke']?.cache).toBe(false);
+  const smoke = project.targets['test:docker-smoke'];
+  expect(smoke?.executor).toBe('nx:run-script');
+  expect(smoke?.options?.script).toBe('test:docker-smoke');
+  for (const configuration of Object.values(smoke?.configurations ?? {})) {
+    expect(configuration.script ?? smoke?.options?.script).toBe(
+      'test:docker-smoke',
+    );
+  }
+  if (smoke?.defaultConfiguration) {
+    expect(smoke.configurations?.[smoke.defaultConfiguration]).toBeDefined();
+  }
   expect(project.targets['test:serial']?.cache).toBe(true);
 }, 30_000);
 
