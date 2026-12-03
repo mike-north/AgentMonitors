@@ -542,7 +542,7 @@ The partial-test notice calls out this facility-dependent coverage. A reported s
 **Current, normative:** `test`, `serial-tests`, and `script-tests` run in parallel on
 separate Ubuntu runners on every PR. Each has a 30-minute timeout and MUST run
 without `if` or `needs`. The `test` job runs workspace checks, API-report validation,
-the fast suite, and both packaging suites. `serial-tests` runs the serial daemon suite
+the fast suite, and both packaging suites. `serial-tests` runs the serial daemon suite and Docker install smoke
 with its Nx build prerequisites, and `script-tests` runs the build script suite
 after building the workspace packages that its tests import.
 
@@ -592,7 +592,7 @@ parity guard pins the excluded workflow's known `pnpm check:dependency-audit` co
 and rejects unfamiliar executable steps/contexts rather than silently excluding additions.
 
 The uncached `test:docker-smoke` target runs the live Docker install smoke immediately after
-`test:serial` in CI and `pnpm verify`. It self-skips without a reachable Docker daemon.
+`test:serial` in CI and `pnpm verify`. It records a skip when Docker does not answer the reachability probe within five seconds or the probe fails.
 Report this as unverified Docker coverage when running locally without Docker. CI's Ubuntu
 runner normally executes it.
 

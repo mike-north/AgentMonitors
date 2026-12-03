@@ -56,7 +56,8 @@ concurrent packaging/API-report builds from writing the same outputs.
 
 CI-only coverage consists of GitHub checkout/toolchain setup and change filters, Windows
 native installation, and the separately filtered website build/link job. Docker smoke is
-run by the uncached `pnpm test:docker-smoke` and self-skips without a reachable Docker daemon.
+run by the uncached `pnpm test:docker-smoke` and records a skip if the Docker reachability probe
+fails or does not answer within five seconds.
 Report the skip as unverified Docker coverage. `apps/website` stays excluded from root
 build/check/format/lint. Its existing CI link check does not prove copy-paste commands or
 semantic documentation correctness; verify website changes separately. The human decision
