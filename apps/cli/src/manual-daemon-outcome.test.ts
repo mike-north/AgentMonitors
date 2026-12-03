@@ -4,6 +4,7 @@
  * uses its real IPC deadline; the peer reads one request and withholds a reply.
  */
 import { spawn } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,10 +14,21 @@ import { writeLocalState } from './local-state.js';
 
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 
+/**
+ * A short, unused Unix socket path for one fixture peer. Each call binds inside
+ * its own fresh directory, so no other case, process or test-harness entry in
+ * the shared temp root can already occupy the name, and the relative spelling
+ * keeps the CLI's argument below its socket-path length limit.
+ */
+function fixtureSocketPath(): string {
+  const directory = mkdtempSync(path.join(tmpdir(), 'k'));
+  return path.relative(process.cwd(), path.join(directory, 'd'));
+}
+
 /** Diagnostics identify the contacted socket even when coordination now selects another. */
 it('names the contacted workspace socket after coordination changes before a missing reply', async () => {
   const workspace = tmpdir();
-  const socketPath = path.relative(process.cwd(), path.join(workspace, 'c'));
+  const socketPath = fixtureSocketPath();
   writeLocalState(workspace, { enabled: true, socket: socketPath });
   let received = false;
   const sockets = new Set<net.Socket>();
@@ -166,8 +178,8 @@ it.each([
 ])(
   'executes the printed watch %s check against its original daemon',
   async (_name, args) => {
-    const first = path.relative(process.cwd(), path.join(tmpdir(), 'x'));
-    const second = path.relative(process.cwd(), path.join(tmpdir(), 'y'));
+    const first = fixtureSocketPath();
+    const second = fixtureSocketPath();
     const methods: string[] = [];
     const otherMethods: string[] = [];
     const peer = (seen: string[]) =>
@@ -225,7 +237,7 @@ it.each([
 
 /** A failed recipient lookup never sent a post. */
 it('preserves the unreachable-daemon error for an unanswered post recipient lookup', async () => {
-  const socketPath = path.relative(process.cwd(), path.join(tmpdir(), 'p'));
+  const socketPath = fixtureSocketPath();
   const methods: string[] = [];
   const server = net.createServer((socket) => {
     socket.setEncoding('utf8');
@@ -263,10 +275,7 @@ describe.each(['text', 'json'])(
     it.each(commands)(
       '$method reports an unknown outcome after a written request',
       async ({ args, method, ...mutation }) => {
-        const socketPath = path.relative(
-          process.cwd(),
-          path.join(tmpdir(), 's'),
-        );
+        const socketPath = fixtureSocketPath();
         const methods: string[] = [];
         const sockets = new Set<net.Socket>();
         const server = net.createServer((socket) => {
@@ -327,7 +336,7 @@ describe.each(['text', 'json'])(
         const result = await run([
           ...args,
           '--socket',
-          path.relative(process.cwd(), path.join(tmpdir(), 'a')),
+          fixtureSocketPath(),
           ...(method === 'events.ack' ? [] : ['--format', format]),
         ]);
         expect(result.stderr).toBe(`Error: ${NO_WORKSPACE_DAEMON_MESSAGE}\n`);
