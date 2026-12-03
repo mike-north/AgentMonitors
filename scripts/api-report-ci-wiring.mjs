@@ -42,6 +42,25 @@ export const CI_WORKFLOW_PATH = join(
 export const REQUIRED_JOB_ID = 'test';
 
 /**
+ * Require each workspace report command to run its corresponding target on
+ * the package projects. Keeping the accepted command shape narrow ensures a
+ * successful no-op cannot stand in for dispatching the report tasks.
+ *
+ * @internal
+ * @param {Record<string, string>} scripts
+ * @param {'check:api-report' | 'fix:api-report'} target
+ */
+export function assertRootApiReportDispatch(scripts, target) {
+  const command = scripts[target];
+  const expected = `NX_TUI=false nx run-many --target=${target} --exclude=agentmonitors-workspace`;
+  if (command !== expected && command !== `${expected} --parallel=1`) {
+    throw new Error(
+      `Root ${target} must dispatch the ${target} package target`,
+    );
+  }
+}
+
+/**
  * @typedef {{ run?: string; uses?: string; name?: string; if?: unknown; 'continue-on-error'?: unknown }} WorkflowStep
  * @typedef {{ if?: unknown; steps?: WorkflowStep[] }} WorkflowJob
  * @typedef {{ jobs?: Record<string, WorkflowJob> }} CiWorkflow

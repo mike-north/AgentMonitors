@@ -37,7 +37,7 @@ pnpm build          # build all publishable packages (excludes workspace root + 
 pnpm test           # fast package suites only; prints omitted suites (not the pre-push gate)
 pnpm check          # package checks (excludes website) + workspace checks + aipm validation
 pnpm check:api-report   # validate every checked-in api-report/*.api.md against the compiled surface (CI; no --local)
-pnpm fix:api-report     # regenerate api-report/*.api.md + dist rollups locally (--local; commit the diff)
+pnpm fix:api-report     # regenerate reports in api-report/*.api.md locally (--local; commit the diff)
 pnpm audit:prod             # pnpm audit --prod --audit-level high (raw report)
 pnpm check:dependency-audit # production + resolved bundled code, gated by scripts/audit-allowlist.json (CI: .github/workflows/dependency-audit.yml)
 pnpm fix:lint-ts    # eslint --fix

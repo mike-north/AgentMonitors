@@ -855,10 +855,8 @@ function isTerminatingCommand(words) {
  * backgrounded list and may still be running when the foreground
  * continuation proceeds).
  *
- * Mirrors the split delimiters (though not the guaranteed/unguaranteed
- * distinction) in `api-report-ci-wiring.mjs`'s `splitChainedCommands` —
- * kept local so this module has no import-time dependency on that one's
- * internals.
+ * Command boundaries and execution guarantees are both needed to determine
+ * whether cleanup is certain to run before the script exits.
  *
  * @param {string} script
  * @returns {ChainedCommand[]}

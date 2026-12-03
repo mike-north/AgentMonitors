@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { ExtractorConfig } from '@microsoft/api-extractor';
 import { describe, expect, it } from 'vitest';
+import { assertRootApiReportDispatch } from './api-report-ci-wiring.mjs';
 
 /** Published TypeScript entry points that participate in report validation. */
 const packageDirs = [
@@ -25,6 +26,26 @@ function readJson(relativePath: string) {
 }
 
 describe('API report build ownership', () => {
+  it.each(['check:api-report', 'fix:api-report'] as const)(
+    'requires the workspace %s command to dispatch its package target',
+    (target) => {
+      expect(() =>
+        assertRootApiReportDispatch({ [target]: 'echo done' }, target),
+      ).toThrow();
+      expect(() =>
+        assertRootApiReportDispatch(readJson('package.json').scripts, target),
+      ).not.toThrow();
+    },
+  );
+
+  it('describes build and report ownership in the command summary', () => {
+    const summary = readFileSync(path.join(root, 'CLAUDE.md'), 'utf8')
+      .split('\n')
+      .find((line) => line.startsWith('pnpm fix:api-report '));
+    expect(summary).toContain('reports');
+    expect(summary).not.toContain('rollups');
+  });
+
   it.each(packageDirs)(
     '%s checks existing declarations without emitting rollups',
     (dir) => {
