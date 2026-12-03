@@ -2059,9 +2059,14 @@ distinct, unprefixed line format from the always-on warning above). The diagnosi
      suppressed because some or all of the band's unread events are already claimed. This is the SAME
      vocabulary `monitor explain`'s reminder-suppression diagnosis uses (002 §10.7, issue #333), so the
      two surfaces agree on what to call it.
-   - `deferred-by-cap` — settled high-urgency events existed but some were deferred by the transport's
-     4000-char `additionalContext` cap (issue #299, §12.2's redelivery guarantee); they will redeliver
-     at the next context event.
+   - `deferred-by-cap` — the post-reservation recheck found settled high-urgency work beyond the
+     reservation, the same condition that adds the pending-work marker to output. When stdout was
+     written, this diagnostic is recorded once the commit attempt finishes, whether the commit
+     succeeds, lapses, fails or times out, so it appears before items 4 and 5. Counts
+     separately report workspace and global settled events pending beyond the reservation and events
+     reserved for delivery, never the earlier sizing preview or an assumed cause of deferral.
+     If the remainder has no events with known in-scope workspace, the diagnostic reports that work
+     was deferred without counts. Pending work remains eligible for delivery.
 6. The reservation mode, urgency and count when the reservation includes workspace or global
    events, or a null claim when nothing was reserved.
 7. Whether anything was emitted to stdout, and in which format.

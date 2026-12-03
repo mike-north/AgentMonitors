@@ -48,8 +48,6 @@ export interface DeliveryLease {
 /** A lease accepted by the transport's sizing callbacks. @internal */
 export interface SizedDelivery extends DeliveryLease {
   moreDeferred: boolean;
-  /** Settled high-urgency event count from the accepted attempt's sizing preview. */
-  previewCount: number;
 }
 
 async function discardLease(lease: DeliveryLease): Promise<void> {
@@ -148,13 +146,12 @@ export async function reserveSizedDelivery(
         previewCoalescedReminderClient(sessionId, socketPath),
       ]),
     );
-    const previewCount = preview.length;
     // Keep a measured cap even if the next preview races empty. On the last
     // attempt the renderer's single-event truncation ensures forward progress.
     let maxEvents = forcedCap;
     if (attempt === MAX_RESERVE_ATTEMPTS) {
       maxEvents = 1;
-    } else if (previewCount > 0) {
+    } else if (preview.length > 0) {
       const footer = renderReminderFooter(reminder, sessionId, socketPath);
       const packedCount = pack(preview, cap - footer.length);
       maxEvents = Math.max(1, Math.min(packedCount, forcedCap ?? packedCount));
@@ -170,7 +167,7 @@ export async function reserveSizedDelivery(
     const claim = lease.reservation.claim;
     const { events, coalescedReminder } = claim;
     if (events.length === 0) {
-      return { ...lease, previewCount };
+      return lease;
     }
 
     let claimFit: ReturnType<DeliverySizing['fit']>;
@@ -185,7 +182,7 @@ export async function reserveSizedDelivery(
     } catch (error) {
       return discardInvalidLease(lease, error);
     }
-    if (claimFit.fits) return { ...lease, previewCount };
+    if (claimFit.fits) return lease;
 
     // Retry only after release succeeds so an oversized lease cannot be lost.
     await discardLease(lease);

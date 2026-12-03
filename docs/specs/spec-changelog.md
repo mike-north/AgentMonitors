@@ -9,6 +9,15 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
+
+The cap diagnostic follows the delivery's post-reservation recheck, including a count-free
+message when only foreign or unknown-scope work remains. Its counts use the reservation and
+recheck rather than the earlier sizing preview, and it is recorded after the commit attempt
+finishes whenever stdout was written. 006 now describes `deferred-by-cap` without assuming the
+character cap caused it and states that `hook.diagnose` runs after the delivery attempt;
+delivery output is unchanged.
+
 ## 2026-12-02 — Workspace-scoped reminder diagnosis (002 §10.7, 005 §§6, 12.2.1, 15) — Refs #748
 
 Explain and workspace-requested hook diagnoses now count only workspace-local and global

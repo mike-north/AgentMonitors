@@ -245,8 +245,6 @@ for (const name of ['pre-compact', 'post-compact']) {
 /** The result of a successful {@link reserveSizedHookDelivery} call. */
 export interface SizedHookDelivery extends DeliveryLease {
   moreDeferred: boolean;
-  /** Sizing preview count for the debug deferral message. */
-  previewCount: number | undefined;
 }
 
 export async function reserveSizedHookDelivery(
@@ -261,7 +259,7 @@ export async function reserveSizedHookDelivery(
       lifecycle,
       socketPath,
     );
-    return lease ? { ...lease, previewCount: undefined } : null;
+    return lease;
   }
 
   return reserveSizedDelivery(sessionId, socketPath, {
@@ -280,11 +278,6 @@ export interface HookDeliveryFlowResult {
   output: HookDeliveryOutput | null;
   /** Whether more settled high-urgency work remains pending beyond this delivery. */
   moreDeferred: boolean;
-  /**
-   * The settled high-urgency sizing preview count. Undefined for lifecycles
-   * that do not use the bounded high-urgency reservation.
-   */
-  previewCount: number | undefined;
   /** Producer workspaces of the settled events deferred past the reservation. */
   deferredWorkspaces?: (string | null | undefined)[];
   /** The reservation's own (not-yet-committed) claim `output` was rendered from — for `--debug` only. */
@@ -385,7 +378,6 @@ export async function reserveRenderAndCommitHookDelivery(
     return {
       output: rendered?.output ?? null,
       moreDeferred: sized.moreDeferred,
-      previewCount: sized.previewCount,
       ...(sized.deferredWorkspaces
         ? { deferredWorkspaces: sized.deferredWorkspaces }
         : {}),
@@ -904,7 +896,7 @@ Diagnosis:
           }
 
           try {
-            const { output, previewCount, reservedClaim, deferredWorkspaces } =
+            const { output, moreDeferred, reservedClaim, deferredWorkspaces } =
               flow;
 
             // Write (if there is anything to write) THEN commit — never the
@@ -916,14 +908,36 @@ Diagnosis:
             // write failure — synchronous OR the awaited async rejection — releases
             // the reservation instead of committing (nothing durably claimed; rows
             // stay pending) — see `writeAndCommitHookDelivery`.
-            const claim = await writeAndCommitHookDelivery(flow, (toWrite) =>
-              writeStreamChunk(
-                process.stdout,
-                options.format === 'text' && options.host === 'claude'
-                  ? toWrite.hookSpecificOutput.additionalContext
-                  : serializeHookOutput(toWrite, options.host),
-              ),
-            );
+            // Only a flag is set between the write and the commit handoff, so
+            // --debug adds no work inside the Codex commit window. The cap
+            // diagnostic follows what stdout showed, whatever the commit does.
+            const progress = { stdoutWritten: false };
+            let claim: Awaited<ReturnType<typeof writeAndCommitHookDelivery>>;
+            try {
+              claim = await writeAndCommitHookDelivery(
+                flow,
+                async (toWrite) => {
+                  await writeStreamChunk(
+                    process.stdout,
+                    options.format === 'text' && options.host === 'claude'
+                      ? toWrite.hookSpecificOutput.additionalContext
+                      : serializeHookOutput(toWrite, options.host),
+                  );
+                  progress.stdoutWritten = true;
+                },
+              );
+            } finally {
+              if (debugEnabled && moreDeferred && progress.stdoutWritten) {
+                const inScope = (eventWorkspace: string | null | undefined) =>
+                  eventWorkspace === workspacePath || eventWorkspace === null;
+                const reserved = reservedClaim.events.filter((event) =>
+                  inScope(event.workspacePath),
+                ).length;
+                const deferred =
+                  deferredWorkspaces?.filter(inScope).length ?? 0;
+                debug(describeCapDeferral(deferred, reserved));
+              }
+            }
             if (!claim) {
               // `commit()` resolved null: the reservation's lease expired before
               // commit could land (or the daemon restarted and dropped its
@@ -968,14 +982,6 @@ Diagnosis:
               const reserved = reservedClaim.events.filter((event) =>
                 inScope(event.workspacePath),
               ).length;
-              const deferred = deferredWorkspaces?.filter(inScope).length ?? 0;
-              if (
-                previewCount !== undefined &&
-                deferred > 0 &&
-                reservedClaim.events.length > 0
-              ) {
-                debug(describeCapDeferral(reserved + deferred, reserved));
-              }
               if (reserved > 0) {
                 debug(describeClaim(reservedClaim, reserved));
               }

@@ -117,7 +117,6 @@ describe('writeAndCommitHookDelivery ordering (issue #442, round-9 review)', () 
     return {
       output,
       moreDeferred: false,
-      previewCount: undefined,
       reservedClaim: claimWith([makeEvent()]),
       commit: vi.fn().mockResolvedValue(claimWith([makeEvent()])),
       release: vi.fn().mockResolvedValue(undefined),

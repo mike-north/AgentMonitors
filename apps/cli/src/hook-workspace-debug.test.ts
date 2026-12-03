@@ -4,7 +4,10 @@ import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
 
 const daemon = vi.hoisted(() => ({
   requests: [] as string[],
+  /** Commit handoffs and cap-diagnostic formatting, in the order they happen. */
+  order: [] as string[],
   diagnosisWorkspaces: [] as (string | undefined)[],
+  commitStarted: undefined as (() => void) | undefined,
   reply: (_method: string, _params: { workspacePath?: string }): unknown =>
     undefined,
 }));
@@ -32,12 +35,27 @@ vi.mock('./daemon-ipc.js', () => ({
   resolveSocketPath: (socket: string) => socket,
   callDaemon: async (method: string, params: { workspacePath?: string }) => {
     daemon.requests.push(method);
+    if (method === 'hook.commit') daemon.order.push(method);
     if (method === 'hook.diagnose') {
       daemon.diagnosisWorkspaces.push(params.workspacePath);
     }
     return daemon.reply(method, params);
   },
 }));
+
+vi.mock('./hook-deliver-debug.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('./hook-deliver-debug.js')>();
+  return {
+    ...actual,
+    describeCapDeferral: (
+      ...args: Parameters<typeof actual.describeCapDeferral>
+    ) => {
+      daemon.order.push('cap-diagnostic');
+      return actual.describeCapDeferral(...args);
+    },
+  };
+});
 
 import { hookCommand } from './commands/hook.js';
 
@@ -57,6 +75,9 @@ function serve(
   reserved: DeliveryEventSummary[],
   deferred: DeliveryEventSummary[],
   foreignHold = false,
+  settlesAfterPreview = false,
+  dropCommit = false,
+  stallCommit = false,
 ): void {
   const counts = { high: 0, normal: 0, low: 0, total: 0 };
   const claim: DeliveryClaim = {
@@ -82,7 +103,9 @@ function serve(
           },
         ];
       case 'hook.preview': {
-        const result = previewed ? deferred : [...reserved, ...deferred];
+        const result = previewed
+          ? deferred
+          : [...reserved, ...(settlesAfterPreview ? [] : deferred)];
         previewed = true;
         return result;
       }
@@ -91,7 +114,16 @@ function serve(
       case 'hook.reserve':
         return reserved.length ? { reservationId: 'lease', claim } : null;
       case 'hook.commit':
+        if (stallCommit) {
+          daemon.commitStarted?.();
+          return new Promise(() => {
+            /* The reply does not arrive before the deadline. */
+          });
+        }
+        if (dropCommit) throw new Error('commit reply dropped');
         return claim;
+      case 'hook.release':
+        return null;
       case 'hook.diagnose':
         return {
           sessionId: 's',
@@ -120,14 +152,16 @@ function serve(
   };
 }
 
-async function deliver(debug: boolean) {
+async function deliver(debug: boolean, failWrite = false) {
   daemon.requests.length = 0;
+  daemon.order.length = 0;
   daemon.diagnosisWorkspaces.length = 0;
   let stdout = '';
   let stderr = '';
   let beforeOutput: string[] = [];
   vi.spyOn(process.stdout, 'write').mockImplementation((chunk, callback) => {
     beforeOutput = [...daemon.requests];
+    if (failWrite) throw new Error('stdout failed');
     stdout += String(chunk);
     if (typeof callback === 'function') callback();
     return true;
@@ -161,7 +195,7 @@ it('uses the same daemon requests before writing identical Codex stdout with deb
   expect(debug.requests).toEqual([...plain.requests, 'hook.diagnose']);
   expect(daemon.diagnosisWorkspaces).toEqual(['/a']);
   expect(debug.stderr).toContain(
-    '1 of 2 settled high-urgency event(s) deferred',
+    '1 scoped settled event(s) pending beyond the reservation; 1 scoped event(s) reserved',
   );
 });
 
@@ -173,13 +207,98 @@ it('omits the settle hold caused entirely by another workspace', async () => {
   expect(result.stderr).not.toContain('settle-window');
 });
 
-it.each([
-  { label: 'one foreign event', deferred: [] },
-  { label: 'foreign cap deferral', deferred: [event('second', '/b')] },
-])('omits claim counts and cap holds for $label', async ({ deferred }) => {
-  serve([event('first', '/b')], deferred);
+it('omits claim counts and cap holds for one foreign event', async () => {
+  serve([event('first', '/b')], []);
   const result = await deliver(true);
   expect(result.stdout).toContain('Observed change');
   expect(result.stderr).toContain('high=0 normal=0 low=0 (total 0)');
   expect(result.stderr).not.toMatch(/events=|deferred-by-cap/);
+});
+
+it.each([
+  {
+    workspace: '/a',
+    diagnostic:
+      '1 scoped settled event(s) pending beyond the reservation; 1 scoped event(s) reserved',
+  },
+  { workspace: '/b', diagnostic: 'work was deferred' },
+])(
+  'reports the rechecked remainder in $workspace when it settles after sizing',
+  async ({ workspace, diagnostic }) => {
+    const reserved = [event('first', '/a')];
+    const deferred = [event('second', workspace)];
+    serve(reserved, deferred, false, true);
+    const plain = await deliver(false);
+    serve(reserved, deferred, false, true);
+    const debug = await deliver(true);
+
+    expect(plain.stdout).toContain('more monitor updates are pending');
+    expect(debug.stdout).toBe(plain.stdout);
+    expect(debug.beforeOutput).toEqual(plain.beforeOutput);
+    expect(debug.stderr).toContain('deferred-by-cap');
+    expect(debug.stderr).toContain(diagnostic);
+    if (workspace === '/b') expect(debug.stderr).not.toMatch(/\d+ scoped/);
+  },
+);
+
+it('reports the pending marker after the commit reply is dropped', async () => {
+  const reserved = [event('first', '/a')];
+  const deferred = [event('second', '/a')];
+  serve(reserved, deferred, false, true, true);
+  const plain = await deliver(false);
+  serve(reserved, deferred, false, true, true);
+  const debug = await deliver(true);
+
+  expect(plain.stdout).toContain('more monitor updates are pending');
+  expect(debug.stdout).toBe(plain.stdout);
+  expect(debug.beforeOutput).toEqual(plain.beforeOutput);
+  expect(debug.requests).toContain('hook.commit');
+  expect(debug.stderr).toContain('deferred-by-cap');
+});
+
+// The Codex commit window starts when stdout completes; debug work inside it
+// could push a commit past the work cutoff that the plain hook would meet.
+it('formats the deferral diagnostic only after the commit is handed off', async () => {
+  serve([event('first', '/a')], [event('second', '/a')], false, true);
+  const result = await deliver(true);
+  expect(result.stdout).toContain('more monitor updates are pending');
+  expect(daemon.order).toEqual(['hook.commit', 'cap-diagnostic']);
+});
+
+it('omits the deferral diagnostic when stdout fails', async () => {
+  serve([event('first', '/a')], [event('second', '/a')], false, true);
+  const result = await deliver(true, true);
+  expect(result.stdout).toBe('');
+  expect(result.requests).not.toContain('hook.commit');
+  expect(result.stderr).not.toContain('deferred-by-cap');
+});
+
+it('reports the pending marker when the commit reaches the Codex deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    let notifyCommit = () => {
+      /* Replaced by the promise resolver before delivery starts. */
+    };
+    const commitStarted = new Promise<void>((resolve) => {
+      notifyCommit = resolve;
+    });
+    daemon.commitStarted = notifyCommit;
+    serve(
+      [event('first', '/a')],
+      [event('second', '/a')],
+      false,
+      true,
+      false,
+      true,
+    );
+    const pending = deliver(true);
+    await commitStarted;
+    await vi.advanceTimersByTimeAsync(2000);
+    const result = await pending;
+    expect(result.stdout).toContain('more monitor updates are pending');
+    expect(result.stderr).toContain('deferred-by-cap');
+  } finally {
+    daemon.commitStarted = undefined;
+    vi.useRealTimers();
+  }
 });
