@@ -21,6 +21,7 @@ import type {
 } from '../observation/types.js';
 import type { MonitorDefinition } from '../schema/types.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 import type { EphemeralMonitorRecord } from './types.js';
 
@@ -628,11 +629,11 @@ function fixture(watched = false) {
       return runtime.prepareNotifyPolicy(monitor, root, acc);
     },
     policies() {
-      return (
-        current.runtime as unknown as {
-          watchPolicies: Map<string, MonitorDefinition | null>;
-        }
-      ).watchPolicies;
+      return new Map(
+        sourceAdmissionFor(current.runtime)
+          .snapshot()
+          .map(({ scope, policy }) => [scope, policy]),
+      );
     },
   };
 }
@@ -750,24 +751,15 @@ for (const action of ['blocked', 'abort', 'newer'] as const) {
     await f.tick();
     const captured = deferred<undefined>();
     const resume = deferred<undefined>();
-    const runtime = f.current.runtime as unknown as {
-      waitForWatchDefinition(
-        id: string,
-        workspace: string,
-        signal: AbortSignal,
-      ): Promise<MonitorDefinition | undefined>;
-    };
-    const original = runtime.waitForWatchDefinition.bind(runtime);
-    let first = true;
-    runtime.waitForWatchDefinition = async (...args) => {
-      const result = await original(...args);
-      if (first) {
-        first = false;
+    const admission = sourceAdmissionFor(f.current.runtime);
+    const wait = admission.waitForWatchDefinition.bind(admission);
+    vi.spyOn(admission, 'waitForWatchDefinition').mockImplementationOnce(
+      async (...args) => {
+        await wait(...args);
         captured.resolve(undefined);
         await resume.promise;
-      }
-      return result;
-    };
+      },
+    );
     const handle = await f.watch();
     await captured.promise;
     let stopping: Promise<void> | undefined;

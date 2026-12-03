@@ -1,4 +1,5 @@
 import { displayObjectKey } from './display.js';
+import { sortKeys } from './json-comparison.js';
 import type { ChangeKind, Observation } from './types.js';
 
 /**
@@ -221,24 +222,6 @@ function removeDottedPath(value: unknown, path: string): void {
     // key without tripping @typescript-eslint/no-dynamic-delete.
     Reflect.deleteProperty(current as Record<string, unknown>, last);
   }
-}
-
-/**
- * Recursively sort object keys so content comparison is key-order insensitive.
- * Exported for reuse by `runtime/diff.ts`'s `json-diff` canonicalization
- * (issue #437 review) — core-internal only, not part of the public API
- * surface (not re-exported from `index.ts`).
- */
-export function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value !== null && typeof value === 'object') {
-    const sorted: Record<string, unknown> = {};
-    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
-      sorted[k] = sortKeys((value as Record<string, unknown>)[k]);
-    }
-    return sorted;
-  }
-  return value;
 }
 
 /**

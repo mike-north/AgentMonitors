@@ -973,6 +973,18 @@ describe('renderHookDelivery post-compact recap marker (issue #442, round-9 revi
     expect(ctx).not.toContain('[truncated');
   });
 
+  it('keeps the recap truncation and settled-work notices distinct within the cap', () => {
+    const out = renderHookDelivery(
+      makeRecapClaim({ events: [recapEvent({ body: 'x'.repeat(10_000) })] }),
+      'SessionStart',
+      { moreDeferred: true },
+    );
+    const ctx = out?.hookSpecificOutput.additionalContext ?? '';
+    expect(ctx.length).toBeLessThanOrEqual(4000);
+    expect(ctx).toContain('posts follow their delivery schedule');
+    expect(ctx).toContain('more monitor updates are pending');
+  });
+
   it('a non-recap (turn-interruptible) claim keeps the ordinary markers unchanged', () => {
     // Regression guard: the lifecycle-aware branch must not alter behavior
     // for the non-recap lifecycles already covered above.

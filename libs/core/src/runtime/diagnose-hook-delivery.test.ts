@@ -93,6 +93,58 @@ const SETTLE_MS = 15_000;
 const NOW = new Date('2026-07-14T12:00:00.000Z');
 
 describe('diagnoseHookDelivery', () => {
+  it('waits through the last possible millisecond of a persisted observation for every recipient', () => {
+    vi.useFakeTimers();
+    const observed = new Date('2026-07-14T12:00:00.999Z');
+    vi.setSystemTime(observed);
+    const h = setup();
+    const first = openLead(h, 'precision-first');
+    const second = openLead(h, 'precision-second');
+    materialize(h, 'high', 'precision', 'object', observed);
+    vi.setSystemTime(observed.getTime() + SETTLE_MS - 1);
+    for (const session of [first, second]) {
+      expect(h.runtime.claimDelivery(session, 'turn-interruptible')).toBeNull();
+      expect(
+        h.runtime.diagnoseHookDelivery(session, 'turn-interruptible').holds[0],
+      ).toMatchObject({ reason: 'settle-window', settleRemainingMs: 1 });
+    }
+    vi.setSystemTime(observed.getTime() + SETTLE_MS);
+    for (const session of [first, second]) {
+      expect(
+        h.runtime.claimDelivery(session, 'turn-interruptible')?.urgency,
+      ).toBe('high');
+    }
+  });
+
+  it('retains the conservative boundary for a legacy whole-second row after reopening', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const workspace = mkdtempSync(path.join(tmpdir(), 'agentmon-reopen-'));
+    tempDirs.push(workspace);
+    const dbPath = path.join(workspace, 'agentmon.db');
+    const db = createDb(dbPath);
+    const store = new RuntimeStore(db);
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry(), [
+      claudeCodeAdapter,
+    ]);
+    const h = { workspace, store, runtime };
+    const session = openLead(h, 'legacy-reopen');
+    materialize(h, 'high', 'legacy', 'object', NOW);
+    db.$client.close();
+    const reopenedDb = createDb(dbPath);
+    const reopened = new AgentMonitorRuntime(
+      new RuntimeStore(reopenedDb),
+      new SourceRegistry(),
+      [claudeCodeAdapter],
+    );
+    vi.setSystemTime(NOW.getTime() + SETTLE_MS + 998);
+    expect(reopened.claimDelivery(session, 'turn-interruptible')).toBeNull();
+    vi.setSystemTime(NOW.getTime() + SETTLE_MS + 999);
+    expect(reopened.claimDelivery(session, 'turn-interruptible')?.urgency).toBe(
+      'high',
+    );
+    reopenedDb.$client.close();
+  });
   it('reports empty unread counts and no holds for a session with nothing pending', () => {
     const h = setup();
     const session = openLead(h, 'sess-empty');
@@ -127,7 +179,7 @@ describe('diagnoseHookDelivery', () => {
       reason: 'settle-window',
       unreadCount: 1,
       pendingCount: 1,
-      settleRemainingMs: 10_000,
+      settleRemainingMs: 10_999,
       // Nothing is claimed yet — the hold is purely "not aged in".
       claimedEventIds: [],
     });
@@ -142,7 +194,13 @@ describe('diagnoseHookDelivery', () => {
     vi.setSystemTime(NOW);
     const h = setup();
     const session = openLead(h, 'sess-settled');
-    materialize(h, 'high', 'mon', 'obj-a', new Date(NOW.getTime() - SETTLE_MS));
+    materialize(
+      h,
+      'high',
+      'mon',
+      'obj-a',
+      new Date(NOW.getTime() - SETTLE_MS - 1_000),
+    );
 
     const diagnosis = h.runtime.diagnoseHookDelivery(
       session,
@@ -222,7 +280,7 @@ describe('diagnoseHookDelivery', () => {
       'high',
       'mon-h',
       'obj-h',
-      new Date(NOW.getTime() - SETTLE_MS),
+      new Date(NOW.getTime() - SETTLE_MS - 1_000),
     );
     expect(
       h.runtime.diagnoseHookDelivery(session, 'turn-interruptible').holds,
@@ -330,7 +388,7 @@ describe('diagnoseHookDelivery', () => {
     // Once the push fails/releases and the high settles, the SAME reminder
     // coalesces into the now-settled high delivery in ONE call.
     h.runtime.releaseDelivery(reservation.reservationId);
-    vi.setSystemTime(new Date(NOW.getTime() + SETTLE_MS));
+    vi.setSystemTime(new Date(NOW.getTime() + SETTLE_MS + 999));
     const claim = h.runtime.claimDelivery(session, 'turn-interruptible');
     expect(claim?.urgency).toBe('high');
     expect(claim?.events).toHaveLength(1);

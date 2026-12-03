@@ -33,7 +33,7 @@ export const CI_WORKFLOW_PATH = join(
 
 /**
  * The job in `ci.yml` that must run `check:api-report`. This must be the
- * always-runs "Check And Test" job (no `pull_request`-path filter, no
+ * always-runs "Workspace Checks and Tests" job (no `pull_request`-path filter, no
  * `if:` condition) — not one of the path-filtered jobs (e.g.
  * `release-collateral-changed`, `publish-dry-run`) that can legitimately
  * skip on a PR that doesn't touch publishable packages. A path-filtered job

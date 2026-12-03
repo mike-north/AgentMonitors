@@ -26,6 +26,7 @@ import { claudeCodeAdapter } from '../adapter/claude.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { Observation, ObservationResult } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 
 /** Only the named filesystem location is faulted; all other I/O remains actual. */
@@ -976,21 +977,22 @@ for (const missingCode of ['ENOENT', 'ENOTDIR'] as const) {
   );
 }
 
-/** Read-only ownership inspection accepts the former count representation for parent negative runs. */
+/** Read-only inspection of the scoped owner and all retained definitions. */
 function liveOwnership(f: Awaited<ReturnType<typeof fixture>>) {
-  const metadata = f.runtime as unknown as {
-    notifyPolicyUsers: Map<
-      string,
-      number | { users: number; currentPath?: string }
-    >;
-    watchPolicies: Map<string, unknown>;
-  };
-  const value = metadata.notifyPolicyUsers.get(JSON.stringify([f.root, 'b']));
+  const states = sourceAdmissionFor(f.runtime).snapshot();
+  const state = states.find(
+    ({ scope }) => scope.workspacePath === f.root && scope.monitorId === 'b',
+  );
   return {
-    users: typeof value === 'number' ? value : (value?.users ?? 0),
-    currentPath: typeof value === 'object' ? value.currentPath : undefined,
-    owners: metadata.notifyPolicyUsers,
-    policies: metadata.watchPolicies,
+    users: state?.users ?? 0,
+    currentPath: state?.currentPath,
+    owners: new Map(
+      states.map(({ scope, users, currentPath }) => [
+        scope,
+        { users, currentPath },
+      ]),
+    ),
+    policies: new Map(states.map(({ scope, policy }) => [scope, policy])),
   };
 }
 

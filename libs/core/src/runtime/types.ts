@@ -28,7 +28,19 @@ export type AgentSessionStatus = 'active' | 'dormant';
 export type DeliveryMode = 'delivery' | 'recap';
 export type UrgencyCounts = Record<Urgency, number>;
 
+/**
+ * A transport endpoint and its verified target for one session and workspace.
+ *
+ * @public
+ */
+export interface TransportBinding {
+  controlSocketPath: string;
+  threadId: string;
+}
+
 export interface OpenSessionInput {
+  /** Set a verified binding, clear it with null, or omit it to preserve an unchanged workspace binding. */
+  transportBinding?: TransportBinding | null;
   adapter: string;
   hostSessionId: string;
   workspacePath?: string;
@@ -38,6 +50,8 @@ export interface OpenSessionInput {
 }
 
 export interface AgentSessionRecord {
+  /** Verified endpoint and target; absence leaves delivery to other surfaces. */
+  transportBinding?: TransportBinding;
   id: string;
   adapter: string;
   hostSessionId: string;
@@ -151,6 +165,10 @@ export interface PostMessageInput {
 }
 
 export interface MonitorEventRecord {
+  /** Source acquisition instant for pacing, absent on legacy and non-poll events. */
+  acquiredAt?: Date | null;
+  /** Permission captured from the monitor revision; absent permission is false. */
+  wakeOnDelivery?: boolean;
   /** Present on posted messages in a session-scoped event list. */
   messageState?: MessageState;
   id: string;
@@ -174,7 +192,10 @@ export interface MonitorEventRecord {
    */
   baselineStrategy: 'incremental' | 'net' | null;
   queryScope: Record<string, string | string[]>;
+  /** Empty when `tagsError` reports an unreadable persisted cell. */
   tags: string[];
+  /** Diagnostic for a malformed tags cell on an event returned in history. */
+  tagsError?: string;
   createdAt: Date;
   /**
    * A short content fingerprint of the parts of the monitor's definition that
@@ -211,6 +232,10 @@ export interface MonitorEventRecord {
 }
 
 export interface DeliveryEventSummary {
+  /** Producer workspace for diagnostics. Null is global and omission leaves scope unknown. */
+  workspacePath?: string | null;
+  /** Event permission only; a reservation must account for every row before waking. */
+  wakeOnDelivery?: boolean;
   eventId: string;
   monitorId: string;
   title: string;
@@ -331,6 +356,10 @@ export interface DeliveryClaim {
 export interface DeliveryReservation {
   reservationId: string;
   claim: DeliveryClaim;
+  /** Wake consent for the entire leased row set, including rows represented by reminders. */
+  canWake: boolean;
+  /** Epoch milliseconds when the reservation ceases to exclude competing surfaces. */
+  expiresAt: number;
 }
 
 export interface SessionEventFilter {
@@ -652,6 +681,19 @@ export interface MonitorDoctorReport {
   heldNotifyWork?: HeldNotifyWork[];
   /** Terminal discards, including declarations no longer discovered as active. */
   heldNotifyDispositions?: HeldNotifyDisposition[];
+  /** Malformed persisted notify rows in this workspace. */
+  notifyStateErrors?: {
+    monitorId: string;
+    workspacePath: string;
+    error: string;
+  }[];
+  /** Malformed tags on events visible to a workspace-level read. */
+  eventTagErrors?: {
+    eventId: string;
+    monitorId: string;
+    workspacePath: string | null;
+    error: string;
+  }[];
   generatedAt: Date;
   monitorsDir: string;
   /**
@@ -811,6 +853,8 @@ export interface NotifyRuntimeState {
 }
 
 export interface StoredObservationEnvelope {
+  /** Milliseconds at source return, preserved across holds and retries. */
+  acquiredAtMs?: number | undefined;
   monitor: MonitorDefinition;
   observation: Observation;
   observedAt: Date;
@@ -1076,6 +1120,8 @@ export interface MaterializationRetrySummary {
 }
 
 export interface ProcessObservationInput {
+  /** Original acquisition instant, when the observation came from a poll. */
+  acquiredAtMs?: number | undefined;
   monitor: MonitorDefinition;
   sourceName: string;
   observation: Observation;
@@ -1295,24 +1341,6 @@ export interface ObservationHistoryQuery {
    */
   workspacePath?: string;
   limit?: number;
-}
-
-export interface ObservationCycleResult {
-  observations: Observation[];
-  nextState?: unknown;
-}
-
-export interface MonitorObservationResult {
-  monitor: MonitorDefinition;
-  sourceName: string;
-  observations: Observation[];
-  nextState?: unknown;
-  observedAt: Date;
-}
-
-export interface MonitorSchedulingMetadata {
-  monitor: MonitorDefinition;
-  nextPollMs: number;
 }
 
 /**

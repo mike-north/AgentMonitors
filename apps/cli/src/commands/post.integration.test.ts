@@ -10,11 +10,7 @@ import {
   RuntimeStore,
   SourceRegistry,
 } from '@agentmonitors/core';
-import type {
-  DeliveryClaim,
-  MonitorEventRecord,
-  PostMessageInput,
-} from '@agentmonitors/core';
+import type { DeliveryClaim, PostMessageInput } from '@agentmonitors/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -62,24 +58,16 @@ it('surfaces unacknowledged posts on schedule and stops after needs-attention', 
     await server.listen();
     const post = async (input: Omit<PostMessageInput, 'sessionId'>) =>
       (
-        await callDaemon<{ eventId: string }>(
+        await callDaemon(
           'messages.post',
           { sessionId: session, ...input },
           { socketPath },
         )
       ).eventId;
     const claim = (id = session, lifecycle = 'turn-interruptible') =>
-      callDaemon<DeliveryClaim | null>(
-        'hook.claim',
-        { sessionId: id, lifecycle },
-        { socketPath },
-      );
+      callDaemon('hook.claim', { sessionId: id, lifecycle }, { socketPath });
     const list = () =>
-      callDaemon<MonitorEventRecord[]>(
-        'events.list',
-        { sessionId: session },
-        { socketPath },
-      );
+      callDaemon('events.list', { sessionId: session }, { socketPath });
     const policy = {
       requireAck: true,
       resurfaceAfterMs: 100,
@@ -373,16 +361,13 @@ it('returns the committed post ID when hook-state refresh fails', async () => {
       expect(result.stderr).toContain(
         'Warning: post committed, but hook-state refresh failed',
       );
-      const ipcResult = await callDaemon<{
-        eventId: string;
-        hookStateRefreshError?: string;
-      }>(
+      const ipcResult = await callDaemon(
         'messages.post',
         { sessionId, body: 'Check refresh error field' },
         { socketPath },
       );
       expect(ipcResult.hookStateRefreshError).toMatch(/EISDIR/);
-      const events = await callDaemon<{ id: string; body: string }[]>(
+      const events = await callDaemon(
         'events.list',
         { sessionId },
         { socketPath },
@@ -528,7 +513,7 @@ it.each(['hook', 'channel'])(
       const start = Date.UTC(2026, 0, 1);
       vi.setSystemTime(start);
       const post = (endpoint: string) =>
-        callDaemon<{ eventId: string }>('messages.postScoped', input, {
+        callDaemon('messages.postScoped', input, {
           socketPath: endpoint,
         });
       const { eventId } = await post(socketPath);
@@ -570,7 +555,7 @@ it.each(['hook', 'channel'])(
         socketPath: restartedSocket,
       });
       const claim = () =>
-        callDaemon<DeliveryClaim | null>(
+        callDaemon(
           'hook.claim',
           { sessionId, lifecycle: 'turn-interruptible' },
           { socketPath: restartedSocket },
@@ -674,7 +659,7 @@ it.each([50, 8000])(
         socketPath: restartedSocket,
       });
       const claim = () =>
-        callDaemon<DeliveryClaim | null>(
+        callDaemon(
           'hook.claim',
           { sessionId, lifecycle: 'turn-interruptible' },
           { socketPath: restartedSocket },
