@@ -37,7 +37,7 @@ export interface ChannelPushConfirmationQuery {
   deliveryId: string;
   /** The Claude Code session the channel is bound to. */
   hostSessionId: string;
-  /** The configured MCP server name, before any host-added plugin namespace. */
+  /** The exact identity assigned to this server by the host. */
   serverName: string;
 }
 
@@ -75,18 +75,6 @@ const channelEntry = z.object({
   origin: z.object({ kind: z.literal('channel'), server: z.string() }),
   message: z.object({ role: z.literal('user'), content: z.string() }),
 });
-
-/**
- * Claude Code records standalone servers by their configured name and adds
- * a plugin namespace to servers loaded through a plugin.
- */
-function serverIdentityMatches(origin: string, configured: string): boolean {
-  if (origin === configured) return true;
-  const pluginPrefix = /^plugin:[^:]+:/.exec(origin);
-  return (
-    pluginPrefix !== null && origin.slice(pluginPrefix[0].length) === configured
-  );
-}
 
 /**
  * Match the complete host wrapper and its exact source and delivery
@@ -162,7 +150,7 @@ export function scanClaudeTranscriptForChannelPush(
       if (
         parsed.success &&
         parsed.data.sessionId === query.hostSessionId &&
-        serverIdentityMatches(parsed.data.origin.server, query.serverName) &&
+        parsed.data.origin.server === query.serverName &&
         channelTagMatches(
           parsed.data.message.content,
           query.deliveryId,

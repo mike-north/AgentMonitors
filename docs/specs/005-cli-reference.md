@@ -2132,10 +2132,10 @@ turn-interruptible deliveries (settled high-urgency events, and coalesced normal
 session as `<channel source="agentmonitors" …>` events. Intended to be spawned by Claude Code via a
 channel plugin, not run by hand.
 
-**Usage:** `agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-id <id>] [--workspace <path>]`
+**Usage:** `agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-id <id>] [--host-server-name <name>] [--workspace <path>]`
 
 - `--socket` — daemon Unix socket path. `channel serve` is spawned **automatically** by the
-  plugin's `.mcp.json` (no flags at all — like a hook), so its precedence is _not_ the same as
+  plugin's `.mcp.json` (without a socket flag), so its precedence is _not_ the same as
   `resolveManualDaemonSocketPath` (issue #335), which the manually-typed `session`/`events`/`hook`/
   `daemon` commands use. Instead: an explicit `--socket` wins outright; otherwise an **enabled**
   `--workspace` (see below) uses its persisted-or-derived per-workspace socket — the same socket
@@ -2158,6 +2158,8 @@ channel plugin, not run by hand.
   `Error: --poll-ms must be a whole number from 100 to 2147483647 (got "<value>").`, to stderr and
   exits `1`. An explicit `0` is an error, never the default.
 - `--host-session-id` — host session id (default: `$CLAUDE_CODE_SESSION_ID`).
+- `--host-server-name` — exact host-assigned server identity used for transcript confirmation
+  (default: `agentmonitors`). The shipped plugin sets `plugin:agentmonitors:agentmonitors`.
 - `--workspace` — workspace path (default: `$CLAUDE_PROJECT_DIR`).
 
 **Behavior:** declares the `claude/channel` capability **and `tools`**, and connects over stdio. If a

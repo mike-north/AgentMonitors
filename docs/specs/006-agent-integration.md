@@ -544,9 +544,9 @@ conversation.
   uses a complete line appended **after** the push began whose JSON entry has:
   - `type: "user"`, `message.role: "user"`, `isMeta: true`, and `sessionId` equal to the channel's
     bound host session.
-  - `origin.kind: "channel"` and `origin.server` equal to the bare configured MCP server name, or
-    `plugin:<plugin>:<configured server name>` for a server loaded from a plugin. The standalone
-    probe uses `amprobe`. The shipped plugin uses `plugin:agentmonitors:agentmonitors`.
+  - `origin.kind: "channel"` and `origin.server` exactly equal to the host-assigned identity
+    configured with `--host-server-name` (default `agentmonitors`). The standalone probe uses
+    `amprobe`. The shipped plugin explicitly configures `plugin:agentmonitors:agentmonitors`.
   - String `message.content` wrapped in `<channel …>…</channel>`. The opening tag must carry
     one `source` attribute equal to `origin.server` and one exact `delivery_id="<id>"` attribute
     for this push's identifier.

@@ -42,26 +42,32 @@ function confirmer(
     boundMs?: number;
     maxScanBytes?: number;
     onPoll?: (poll: number) => void;
+    serverName?: string;
     resolveTranscriptPath?: () => string | undefined;
   } = {},
 ) {
   let clock = 0;
   let polls = 0;
-  const reader = createTranscriptConfirmer(SESSION, 'agentmonitors', {
-    resolveTranscriptPath: options.resolveTranscriptPath ?? (() => transcript),
-    boundMs: options.boundMs ?? 1_000,
-    pollMs: 100,
-    ...(options.maxScanBytes !== undefined
-      ? { maxScanBytes: options.maxScanBytes }
-      : {}),
-    now: () => clock,
-    sleep: (ms) => {
-      clock += ms;
-      polls += 1;
-      options.onPoll?.(polls);
-      return Promise.resolve();
+  const reader = createTranscriptConfirmer(
+    SESSION,
+    options.serverName ?? 'agentmonitors',
+    {
+      resolveTranscriptPath:
+        options.resolveTranscriptPath ?? (() => transcript),
+      boundMs: options.boundMs ?? 1_000,
+      pollMs: 100,
+      ...(options.maxScanBytes !== undefined
+        ? { maxScanBytes: options.maxScanBytes }
+        : {}),
+      now: () => clock,
+      sleep: (ms) => {
+        clock += ms;
+        polls += 1;
+        options.onPoll?.(polls);
+        return Promise.resolve();
+      },
     },
-  });
+  );
   return {
     begin(deliveryId: string) {
       const pending = reader.begin(deliveryId);
@@ -94,6 +100,7 @@ describe('createTranscriptConfirmer (006 §4.5.2)', () => {
     'confirms once the host appends the entry with source %s for this push',
     async (serverName) => {
       const pending = confirmer({
+        serverName,
         onPoll: (poll) => {
           if (poll === 2)
             appendFileSync(
@@ -104,6 +111,23 @@ describe('createTranscriptConfirmer (006 §4.5.2)', () => {
       }).begin(ID);
       expect(pending).toBeDefined();
       await expect(pending?.wait()).resolves.toBe(true);
+    },
+  );
+
+  it.each(['agentmonitors', 'plugin:other:agentmonitors'])(
+    'does not confirm %s for the shipped plugin identity',
+    async (serverName) => {
+      const pending = confirmer({
+        serverName: 'plugin:agentmonitors:agentmonitors',
+        onPoll: (poll) => {
+          if (poll === 2)
+            appendFileSync(
+              transcript,
+              channelTranscriptLine(SESSION, ID, serverName),
+            );
+        },
+      }).begin(ID);
+      await expect(pending?.wait()).resolves.toBe(false);
     },
   );
 

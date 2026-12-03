@@ -42,7 +42,7 @@ socket always behaved exactly as specified (confirmed with an explicit `--socket
 
 **As of this fix, `channel serve` resolves the same per-workspace socket `session start` binds to**,
 for an **enabled** workspace — ahead of `AGENTMONITORS_SOCKET` too, since `channel serve` is spawned
-automatically (no flags) and must not let a stale env var from a different workspace cross-connect
+automatically without a socket flag and must not let a stale env var from a different workspace cross-connect
 it to the wrong daemon (006 §4.1) — so the plugin's real, unmodified `.mcp.json` (no `--socket`
 flag) works with zero extra configuration. **Step 3's pre-seed workaround is no longer required** —
 skip it for a clean run with the plugin's default configuration, which is the way to confirm the
@@ -417,6 +417,10 @@ agentmonitors daemon status --format json
 and hook-state transport are completely unaffected by the missing channel.
 
 ## Part C — host confirmation of a channel push (006 §4.5.2, issue #535)
+
+The shipped plugin explicitly passes its host-assigned identity,
+`plugin:agentmonitors:agentmonitors`, with `--host-server-name`; confirmation requires that exact
+identity in both the transcript origin and wrapper source. Standalone servers default to `agentmonitors`.
 
 A channel push that resolves is not evidence: a host that loaded the channel server without a
 channel listener drops the event and still reports success (006 §12.6). The channel therefore

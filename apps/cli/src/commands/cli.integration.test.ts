@@ -8718,7 +8718,15 @@ describe('channel serve workspace-socket resolution (issue #358)', () => {
       };
       const transport = new StdioClientTransport({
         command: 'node',
-        args: [CLI_PATH, 'channel', 'serve', '--poll-ms', '300'],
+        args: [
+          CLI_PATH,
+          'channel',
+          'serve',
+          '--poll-ms',
+          '300',
+          '--host-server-name',
+          'plugin:agentmonitors:agentmonitors',
+        ],
         cwd: ws,
         env: {
           ...Object.fromEntries(

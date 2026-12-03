@@ -79,6 +79,7 @@ export const CHANNEL_POLL_MS_RANGE: IntegerOptionRange = {
 interface ChannelServeOptions {
   socket?: string;
   pollMs: string;
+  hostServerName: string;
   hostSessionId?: string;
   workspace?: string;
 }
@@ -104,6 +105,11 @@ channelCommand
   .option(
     '--host-session-id <id>',
     'Host session id (default: $CLAUDE_CODE_SESSION_ID)',
+  )
+  .option(
+    '--host-server-name <name>',
+    'Host-assigned channel server identity',
+    CHANNEL_SERVER_NAME,
   )
   .option('--workspace <path>', 'Workspace path (default: $CLAUDE_PROJECT_DIR)')
   .action(async (options: ChannelServeOptions) => {
@@ -522,7 +528,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // recorded for this host session.
   const confirmer = createTranscriptConfirmer(
     hostSessionId,
-    CHANNEL_SERVER_NAME,
+    options.hostServerName,
   );
   // Set the instant EOF/shutdown begins (before the heartbeat record is
   // removed) and checked by every heartbeat write below. Without this, a poll

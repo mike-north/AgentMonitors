@@ -85,13 +85,13 @@ describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
     expect(
       scanClaudeTranscriptForChannelPush(input, {
         ...query,
-        serverName: 'agentmonitors',
+        serverName: server,
       }).confirmed,
     ).toBe(true);
   });
 
   it.each([
-    ['another plugin name', 'plugin:another-plugin:amprobe', true],
+    ['another plugin name', 'plugin:another-plugin:amprobe', false],
     ['an empty plugin name', 'plugin::amprobe', false],
     ['an extra namespace segment', 'plugin:another:plugin:amprobe', false],
     ['a different configured server', 'plugin:another:other', false],
@@ -107,6 +107,34 @@ describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
       expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
         expected,
       );
+    },
+  );
+
+  it.each([
+    [
+      'plugin:agentmonitors:agentmonitors',
+      'plugin:agentmonitors:agentmonitors',
+      true,
+    ],
+    ['plugin:agentmonitors:agentmonitors', 'plugin:other:agentmonitors', false],
+    ['plugin:agentmonitors:agentmonitors', 'agentmonitors', false],
+    ['agentmonitors', 'agentmonitors', true],
+    ['agentmonitors', 'plugin:agentmonitors:agentmonitors', false],
+  ] as const)(
+    'matches configured identity %s against %s',
+    (configured, server, expected) => {
+      const input = bytes(
+        channelEntry(
+          `<channel source="${server}" delivery_id="${ID}">update</channel>`,
+          { origin: { kind: 'channel', server } },
+        ),
+      );
+      expect(
+        scanClaudeTranscriptForChannelPush(input, {
+          ...query,
+          serverName: configured,
+        }).confirmed,
+      ).toBe(expected);
     },
   );
 
