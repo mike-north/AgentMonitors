@@ -42,6 +42,9 @@ export const agentSessions = sqliteTable('agent_sessions', {
   role: text('role', { enum: agentSessionRole }).notNull().default('lead'),
   workspacePath: text('workspace_path'),
   hookStatePath: text('hook_state_path').notNull(),
+  // A verified transport binding, independent of the host adapter.
+  controlSocketPath: text('control_socket_path'),
+  threadId: text('thread_id'),
   status: text('status', { enum: agentSessionStatus }).notNull(),
   baselineAt: integer('baseline_at', { mode: 'timestamp' }).notNull(),
   lastActiveAt: integer('last_active_at', { mode: 'timestamp' }).notNull(),
@@ -68,6 +71,8 @@ export const agentSessions = sqliteTable('agent_sessions', {
  * Public event IDs remain stable references for projections and delivery state.
  */
 export const monitorEvents = sqliteTable('monitor_events', {
+  /** Acquisition clock for pacing; null for events written before it was recorded. */
+  acquiredAt: integer('acquired_at_ms', { mode: 'timestamp_ms' }),
   sequence: integer('sequence').primaryKey({ autoIncrement: true }),
   id: text('id').notNull().unique(),
   workspacePath: text('workspace_path'),
@@ -89,6 +94,10 @@ export const monitorEvents = sqliteTable('monitor_events', {
   baselineStrategy: text('baseline_strategy', {
     enum: ['incremental', 'net'],
   }),
+  // Permission belongs to the event revision, not the current monitor.
+  wakeOnDelivery: integer('wake_on_delivery', { mode: 'boolean' })
+    .notNull()
+    .default(false),
   queryScope: text('query_scope').notNull().default('{}'),
   tags: text('tags').notNull().default('[]'),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
@@ -181,13 +190,31 @@ export const interpretDecisionValues = [
 ] as const;
 export type InterpretDecision = (typeof interpretDecisionValues)[number];
 
+/**
+ * Durable mapping from a workspace request key to the original post ID.
+ * @internal
+ */
+export const postRequests = sqliteTable('post_requests', {
+  workspacePath: text('workspace_path').notNull(),
+  requestKey: text('request_key').notNull(),
+  eventId: text('event_id').notNull(),
+});
+
 export const sessionEventState = sqliteTable('session_event_state', {
   id: text('id').primaryKey(),
   sessionId: text('session_id').notNull(),
   eventId: text('event_id').notNull(),
   firstNotifiedAt: integer('first_notified_at', { mode: 'timestamp' }),
+  // Start of the current durable claim cycle, independent of first-surfaced
+  // history and recap metadata. Milliseconds preserve exact TTL boundaries.
+  claimStartedAt: integer('claim_started_at_ms', { mode: 'timestamp_ms' }),
   acknowledgedAt: integer('acknowledged_at', { mode: 'timestamp' }),
   lastClaimAt: integer('last_claim_at', { mode: 'timestamp' }),
+  // NULL identifies monitor work. Zero identifies a post with no ack policy.
+  messageRetryMs: integer('message_retry_ms'),
+  messageMaxResurfaces: integer('message_max_resurfaces').notNull().default(0),
+  messageClaims: integer('message_claims').notNull().default(0),
+  messageDueAtMs: integer('message_due_at_ms'),
   lastClaimLifecycle: text('last_claim_lifecycle'),
   // The PER-RECIPIENT delta (G10, 002 §1.1.2): the diff of this event's shaped
   // artifact against THIS session's own baseline cursor at projection time.

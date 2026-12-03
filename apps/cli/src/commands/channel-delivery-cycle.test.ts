@@ -14,6 +14,7 @@
  * approximation of the daemon.
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { POST_MONITOR_ID } from '@agentmonitors/core';
 import type {
   DeliveryClaim,
   DeliveryEventSummary,
@@ -23,6 +24,7 @@ import type {
 vi.mock('../runtime-client.js', () => ({
   reserveDeliveryClient: vi.fn(),
   commitDeliveryClient: vi.fn(),
+  preparePostDeliveryClient: vi.fn(),
   releaseDeliveryClient: vi.fn(),
   previewCoalescedReminderClient: vi.fn(),
   previewSettledHighDeliveryClient: vi.fn(),
@@ -43,6 +45,7 @@ import {
 import {
   reserveDeliveryClient,
   commitDeliveryClient,
+  preparePostDeliveryClient,
   releaseDeliveryClient,
   previewCoalescedReminderClient,
   previewSettledHighDeliveryClient,
@@ -50,6 +53,7 @@ import {
 
 const reserveMock = vi.mocked(reserveDeliveryClient);
 const commitMock = vi.mocked(commitDeliveryClient);
+const prepareMock = vi.mocked(preparePostDeliveryClient);
 const releaseMock = vi.mocked(releaseDeliveryClient);
 const previewMock = vi.mocked(previewSettledHighDeliveryClient);
 const previewReminderMock = vi.mocked(previewCoalescedReminderClient);
@@ -102,6 +106,7 @@ function makeEvent(
 beforeEach(() => {
   reserveMock.mockReset();
   commitMock.mockReset();
+  prepareMock.mockReset();
   releaseMock.mockReset();
   // Most branching tests below are not about the settled-high preview/packing
   // path (issue #442) — default to "nothing settled" so `maxEvents` is
@@ -113,6 +118,48 @@ beforeEach(() => {
 });
 
 describe('runChannelDeliveryCycle branching (issue #300)', () => {
+  it.each([false, true])(
+    'prepares a direct-post offer before pushing and commits only with confirmation (%s)',
+    async (confirmed) => {
+      const claim: DeliveryClaim = {
+        ...CLAIM,
+        events: [
+          makeEvent({ monitorId: POST_MONITOR_ID, eventId: 'post' }),
+          makeEvent({ eventId: 'monitor' }),
+        ],
+      };
+      reserveMock.mockResolvedValue({ reservationId: 'r-1', claim });
+      prepareMock.mockResolvedValue(true);
+      commitMock.mockResolvedValue(claim);
+      releaseMock.mockResolvedValue(undefined);
+      const push = vi.fn(okPush);
+      const confirm = vi.fn(() => Promise.resolve(confirmed));
+
+      const outcome = await runChannelDeliveryCycle(
+        'session-1',
+        '/sock',
+        push,
+        {
+          begin: () => ({ wait: confirm }),
+        },
+      );
+
+      expect(outcome).toBe(confirmed ? 'surfaced' : 'unconfirmed');
+      expect(prepareMock).toHaveBeenCalledWith(
+        'r-1',
+        '/sock',
+        ['post'],
+        undefined,
+      );
+      expect(prepareMock).toHaveBeenCalledBefore(push);
+      expect(push).toHaveBeenCalledBefore(confirm);
+      if (confirmed) {
+        expect(confirm).toHaveBeenCalledBefore(commitMock);
+      }
+      expect(commitMock).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+      expect(releaseMock).toHaveBeenCalledTimes(confirmed ? 0 : 1);
+    },
+  );
   it('reports "idle" and never pushes when nothing is reserved', async () => {
     reserveMock.mockResolvedValue(null);
     const push = vi.fn(okPush);
@@ -271,6 +318,24 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
       runChannelDeliveryCycle('session-1', '/sock', okPush, confirming),
     ).rejects.toThrow('daemon unreachable');
   });
+
+  it('records host confirmation before a commit whose outcome is unknown', async () => {
+    reserveMock.mockResolvedValue(RESERVATION);
+    commitMock.mockRejectedValue(new Error('commit reply lost'));
+    const recordConfirmation = vi.fn();
+
+    await expect(
+      runChannelDeliveryCycle(
+        'session-1',
+        '/sock',
+        okPush,
+        confirming,
+        recordConfirmation,
+      ),
+    ).rejects.toThrow('commit reply lost');
+    expect(recordConfirmation).toHaveBeenCalledBefore(commitMock);
+    expect(releaseMock).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -316,6 +381,7 @@ describe('runChannelDeliveryCycle bounded reservation (006 §5.5, issue #442)', 
       reservationId: 'r-1',
       claim: firstClaim,
     });
+    previewMock.mockResolvedValueOnce(events.slice(2));
     commitMock.mockResolvedValueOnce(firstClaim);
     const pushed: { events: DeliveryEventSummary[]; moreDeferred: boolean }[] =
       [];
@@ -445,6 +511,7 @@ describe('reserveSizedChannelDelivery race handling (issue #442)', () => {
       reservationId: 'r-oversized',
       claim: oversizedClaim,
     });
+    previewMock.mockResolvedValueOnce([]);
     releaseMock.mockResolvedValueOnce(undefined);
 
     // Attempt 2: the retry previews again (the rows are still pending — they
@@ -455,6 +522,7 @@ describe('reserveSizedChannelDelivery race handling (issue #442)', () => {
       reservationId: 'r-sized',
       claim: sizedClaim,
     });
+    previewMock.mockResolvedValueOnce(bigEvents.slice(2));
 
     const result = await reserveSizedChannelDelivery('session-1', '/sock');
 
@@ -517,6 +585,7 @@ describe('reserveSizedChannelDelivery race handling (issue #442)', () => {
       reservationId: 'r-substituted',
       claim: substitutedClaim,
     });
+    previewMock.mockResolvedValueOnce([]);
     releaseMock.mockResolvedValueOnce(undefined);
 
     // Attempt 2: retry, now correctly bounded to 1 of the (still pending)
@@ -529,6 +598,7 @@ describe('reserveSizedChannelDelivery race handling (issue #442)', () => {
       reservationId: 'r-fixed',
       claim: fixedClaim,
     });
+    previewMock.mockResolvedValueOnce(substitutedBigEvents.slice(1));
 
     const result = await reserveSizedChannelDelivery('session-1', '/sock');
 
@@ -672,18 +742,18 @@ describe('reserveSizedChannelDelivery actual-claim fit vs. renderer budget (issu
       reservationId: 'r-boundary',
       claim: mismatchedClaim,
     });
+    previewMock.mockResolvedValueOnce([thirdEvent]);
     releaseMock.mockResolvedValueOnce(undefined);
 
     // Retry: the rows are still pending (released, not claimed) and this
     // time size/reserve correctly to a single event.
-    previewMock.mockResolvedValueOnce([
-      boundaryEvents[0] as DeliveryEventSummary,
-    ]);
+    previewMock.mockResolvedValueOnce([...boundaryEvents, thirdEvent]);
     const fixedClaim = claimWith([boundaryEvents[0] as DeliveryEventSummary]);
     reserveMock.mockResolvedValueOnce({
       reservationId: 'r-fixed',
       claim: fixedClaim,
     });
+    previewMock.mockResolvedValueOnce([...boundaryEvents.slice(1), thirdEvent]);
 
     const result = await reserveSizedChannelDelivery('session-1', '/sock');
 
@@ -711,12 +781,8 @@ describe('reserveSizedChannelDelivery actual-claim fit vs. renderer budget (issu
 });
 
 // ---------------------------------------------------------------------------
-// PR #442 round-4 review: a stale settled-high preview that seeded
-// `moreDeferred: true` must not be applied to a REMINDER reservation
-// (`claim.events: []`) that `reserveDelivery` legitimately returns instead —
-// the previewed rows raced to another transport's lease/claim before reserve
-// ran, and `renderChannelEvent` renders the reminder's `message` directly,
-// never consulting `moreDeferred`/`resolveChannelClaimFit` on that path.
+// Reminder-only claims use the settled preview after reservation and skip
+// the event fit check.
 // ---------------------------------------------------------------------------
 describe('reserveSizedChannelDelivery eventless reminder claim (issue #442, round-4 review)', () => {
   const REMINDER_CLAIM: DeliveryClaim = {
@@ -728,6 +794,26 @@ describe('reserveSizedChannelDelivery eventless reminder claim (issue #442, roun
     unreadCounts: { low: 0, normal: 2, high: 1, total: 3 },
     events: [],
   };
+
+  it('marks a reminder when a competing reservation releases settled work', async () => {
+    const highEvent = makeEvent();
+    reserveMock.mockImplementationOnce(async () => {
+      // The high event was leased when this reminder was reserved.
+      previewMock.mockResolvedValue([highEvent]);
+      return { reservationId: 'r-reminder', claim: REMINDER_CLAIM };
+    });
+
+    const result = await reserveSizedChannelDelivery('session-1', '/sock');
+    if (!result) throw new Error('Expected a channel reservation');
+    const { content } = renderChannelEvent(result.reservation.claim, {
+      moreDeferred: result.moreDeferred,
+    });
+    expect(content).toContain(REMINDER_CLAIM.message);
+    expect(content).toContain(CHANNEL_DEFERRED_MARKER.trim());
+    expect(reserveMock.mock.calls).toEqual([
+      ['session-1', 'turn-interruptible', '/sock', undefined],
+    ]);
+  });
 
   it('accepts a reminder claim with events: [] on the first reservation, without releasing or retrying, even when the stale high preview set moreDeferred', async () => {
     // Two oversized high events in the preview force `moreDeferred: true` and
@@ -758,13 +844,11 @@ describe('reserveSizedChannelDelivery eventless reminder claim (issue #442, roun
     expect(result).not.toBeNull();
     expect(result?.reservation.reservationId).toBe('r-reminder');
     expect(result?.reservation.claim.events).toEqual([]);
-    // The stale high-preview's moreDeferred must not leak into the accepted
-    // reminder result: renderChannelEvent's reminder branch ignores it, so it
-    // would only ever cause a spurious release/retry loop here.
+    // The settled preview after reservation is empty.
     expect(result?.moreDeferred).toBe(false);
     expect(releaseMock).not.toHaveBeenCalled();
     expect(reserveMock).toHaveBeenCalledTimes(1);
-    expect(previewMock).toHaveBeenCalledTimes(1);
+    expect(previewMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -795,6 +879,30 @@ describe('reserveSizedChannelDelivery candidate-set growth race (issue #442, rou
       events: surfaced,
     };
   }
+
+  it('omits the deferral marker when another caller reserves the over-cap remainder', async () => {
+    const body = 'x'.repeat(Math.floor(MAX_CHANNEL_CONTENT * 0.6));
+    const first = makeEvent({ eventId: 'e1', monitorId: 'm1', body });
+    const second = makeEvent({ eventId: 'e2', monitorId: 'm2', body });
+    previewMock.mockResolvedValueOnce([first, second]);
+    reserveMock.mockImplementationOnce(async () => {
+      // The other caller has leased e2, and this reservation leases e1.
+      previewMock.mockResolvedValue([]);
+      return { reservationId: 'r-1', claim: claimWith([first]) };
+    });
+
+    const result = await reserveSizedChannelDelivery('session-1', '/sock');
+
+    expect(reserveMock.mock.calls).toEqual([
+      ['session-1', 'turn-interruptible', '/sock', 1],
+    ]);
+    if (!result) throw new Error('Expected a channel reservation');
+    const { content } = renderChannelEvent(result.reservation.claim, {
+      moreDeferred: result.moreDeferred,
+    });
+    expect(content).toContain(body);
+    expect(content).not.toContain(CHANNEL_DEFERRED_MARKER.trim());
+  });
 
   it('sets moreDeferred when a second event settles between the sizing preview and the reservation', async () => {
     const firstEvent = makeEvent({ eventId: 'e1', monitorId: 'm1' });
@@ -1107,6 +1215,7 @@ describe('reserveSizedChannelDelivery moreDeferred flip after acceptance (issue 
       reservationId: 'r-2',
       claim: retryClaim,
     });
+    previewMock.mockResolvedValueOnce([b, thirdEvent]);
 
     const result = await reserveSizedChannelDelivery('session-1', '/sock');
 
@@ -1200,5 +1309,32 @@ describe('reserveSizedChannelDelivery post-reservation preview failure (issue #4
     expect(push).not.toHaveBeenCalled();
     expect(commitMock).not.toHaveBeenCalled();
     expect(releaseMock).toHaveBeenCalledWith('r-1', '/sock');
+  });
+
+  it('propagates the recheck failure when releasing the reservation also fails', async () => {
+    const onlyEvent = makeEvent();
+    const recheckError = new Error('settled-event recheck timed out');
+    const releaseError = new Error('release connection refused');
+    previewMock
+      .mockResolvedValueOnce([onlyEvent])
+      .mockRejectedValueOnce(recheckError);
+    reserveMock.mockResolvedValueOnce({
+      reservationId: 'r-1',
+      claim: claimWith([onlyEvent]),
+    });
+    releaseMock.mockRejectedValueOnce(releaseError);
+    const push = vi.fn(okPush);
+
+    await expect(
+      runChannelDeliveryCycle('session-1', '/sock', push, confirming),
+    ).rejects.toMatchObject({
+      message: recheckError.message,
+      cause: recheckError,
+      errors: [recheckError, releaseError],
+    });
+    expect(releaseMock.mock.calls).toEqual([['r-1', '/sock']]);
+    expect(reserveMock).toHaveBeenCalledTimes(1);
+    expect(push).not.toHaveBeenCalled();
+    expect(commitMock).not.toHaveBeenCalled();
   });
 });

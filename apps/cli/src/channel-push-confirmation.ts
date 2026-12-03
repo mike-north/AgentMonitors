@@ -161,7 +161,7 @@ export function createTranscriptConfirmer(
   const maxScanBytes = options.maxScanBytes ?? CHANNEL_CONFIRM_MAX_SCAN_BYTES;
   const resolvePath = options.resolveTranscriptPath ?? readHostTranscriptPath;
   const sleep = options.sleep ?? defaultSleep;
-  const now = options.now ?? Date.now;
+  const now = options.now ?? (() => performance.now());
 
   return {
     begin(deliveryId) {
@@ -175,7 +175,8 @@ export function createTranscriptConfirmer(
           const deadline = now() + boundMs;
           let offset = startSize;
           let scanned = 0;
-          for (;;) {
+          // A delayed poll cannot prove the host accepted the push in time.
+          while (now() < deadline) {
             const appended = readAppended(
               transcriptPath,
               offset,
@@ -186,7 +187,7 @@ export function createTranscriptConfirmer(
               deliveryId,
               hostSessionId,
             });
-            if (result.confirmed) return true;
+            if (result.confirmed) return now() < deadline;
             offset += result.consumedBytes;
             scanned += result.consumedBytes;
             // A partial line that already fills the remaining budget can never
@@ -198,9 +199,11 @@ export function createTranscriptConfirmer(
             ) {
               return false;
             }
-            if (now() >= deadline) return false;
-            await sleep(pollMs);
+            const remaining = deadline - now();
+            if (remaining <= 0) return false;
+            await sleep(Math.min(pollMs, remaining));
           }
+          return false;
         },
       };
     },

@@ -38,6 +38,11 @@ export interface DeliveryReservationPlan {
   claim: DeliveryClaim;
   /** Epoch ms after which the lease is void and the rows return to the hook path. */
   expiresAt: number;
+  reservedAtMs: number;
+  /** True once the transport has permission to present its direct posts. */
+  postsPrepared?: boolean;
+  /** End this post’s resurfacing when the transport commits successful output. */
+  truncatedPostId?: string;
 }
 
 /**
@@ -69,17 +74,26 @@ export class DeliveryReservationRegistry {
   ) {}
 
   /**
-   * Record a reservation over `candidates` and return its opaque id. The rows
+   * Record a reservation over `candidates` and return its opaque ID and original deadline. The rows
    * are leased (hidden from the claim decision) until the reservation is
    * committed, released, or expires.
    */
-  add(plan: Omit<DeliveryReservationPlan, 'expiresAt'>): string {
+  add(plan: Omit<DeliveryReservationPlan, 'expiresAt'>): {
+    reservationId: string;
+    expiresAt: number;
+  } {
     const reservationId = ulid();
-    this.reservations.set(reservationId, {
-      ...plan,
-      expiresAt: this.now() + this.ttlMs,
-    });
-    return reservationId;
+    const expiresAt = this.now() + this.ttlMs;
+    this.reservations.set(reservationId, { ...plan, expiresAt });
+    return { reservationId, expiresAt };
+  }
+
+  /** Read a live reservation without releasing its lease. */
+  get(reservationId: string): DeliveryReservationPlan | undefined {
+    const plan = this.reservations.get(reservationId);
+    if (plan && plan.expiresAt > this.now()) return plan;
+    this.reservations.delete(reservationId);
+    return undefined;
   }
 
   /**
@@ -88,10 +102,8 @@ export class DeliveryReservationRegistry {
    * committed — the rows may have re-delivered via the hook path).
    */
   take(reservationId: string): DeliveryReservationPlan | undefined {
-    const plan = this.reservations.get(reservationId);
+    const plan = this.get(reservationId);
     this.reservations.delete(reservationId);
-    if (!plan) return undefined;
-    if (plan.expiresAt <= this.now()) return undefined;
     return plan;
   }
 

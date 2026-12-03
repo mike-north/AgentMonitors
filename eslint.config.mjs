@@ -107,5 +107,36 @@ export default tseslint.config(
       },
     },
   },
+  // Owned CommonJS child-process fixtures (spawned or preloaded by the Codex hook
+  // tests). Outside every tsconfig project, so lint them without type info and
+  // with the Node CommonJS globals they use.
+  {
+    files: ['apps/cli/src/fixtures/codex-*.cjs'],
+    ...tseslint.configs.disableTypeChecked,
+    rules: {
+      ...tseslint.configs.disableTypeChecked.rules,
+      '@typescript-eslint/no-require-imports': 'off',
+    },
+  },
+  {
+    files: ['apps/cli/src/fixtures/codex-*.cjs'],
+    languageOptions: {
+      parserOptions: {
+        projectService: false,
+      },
+      globals: {
+        require: 'readonly',
+        module: 'readonly',
+        __dirname: 'readonly',
+        __filename: 'readonly',
+        console: 'readonly',
+        process: 'readonly',
+        setTimeout: 'readonly',
+        clearTimeout: 'readonly',
+        setImmediate: 'readonly',
+        queueMicrotask: 'readonly',
+      },
+    },
+  },
   eslintConfigPrettier,
 );

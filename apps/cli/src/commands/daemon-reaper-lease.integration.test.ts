@@ -5,6 +5,9 @@ import {
   mkdtempSync,
   rmSync,
   writeFileSync,
+  chmodSync,
+  readdirSync,
+  statSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -45,6 +48,29 @@ const CLI_PATH = path.resolve(
 
 /** Short reap window so the tests observe reaping in seconds, not minutes. */
 const REAP_AFTER_MS = 1_000;
+
+it.skipIf(process.platform === 'win32')(
+  'tightens a legacy empty registry at daemon start and allows idle reaping',
+  async () => {
+    const registry = path.join(dataHome, 'agentmonitors', 'transports');
+    mkdirSync(registry, { recursive: true, mode: 0o755 });
+    chmodSync(registry, 0o755);
+    const daemon = await startDaemon();
+    let reaped = false;
+    try {
+      expect(statSync(registry).mode & 0o777).toBe(0o700);
+      expect(readdirSync(registry)).toEqual([]);
+      openThenCloseSession('legacy-registry');
+      const exit = await daemon.waitForExit(8_000);
+      reaped = exit !== null;
+      expect(exit).toBe(0);
+    } finally {
+      if (!reaped) daemon.stop();
+      await daemon.waitForExit(5_000);
+    }
+  },
+  30000,
+);
 
 let workspace: string;
 let dataHome: string;

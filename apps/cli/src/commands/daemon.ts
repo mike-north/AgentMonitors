@@ -17,6 +17,7 @@ import {
   sendVerifiedSignal,
 } from '@agentmonitors/core';
 import { createRuntime } from '../runtime.js';
+import { CodexDelivery, codexControlSocketPath } from '../codex-delivery.js';
 import { reportError } from '../output.js';
 import {
   callDaemon,
@@ -30,6 +31,7 @@ import { daemonStatusClient, daemonTickClient } from '../runtime-client.js';
 import { shouldReap, BOOT_GRACE_MS } from '../reap-decision.js';
 import {
   heartbeatMatchesBinding,
+  initializeTransportRegistry,
   isHeartbeatStale,
   readTransportHeartbeatsResult,
 } from '../transport-heartbeat.js';
@@ -39,6 +41,8 @@ import { workspacePaths } from '../workspace-paths.js';
 import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
 
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
+/** Push readiness and host lifecycle polling are independent of source observation cadence. */
+const CODEX_POLL_MS = 3000;
 
 /**
  * `daemon status` reads either the live daemon's own `status` response
@@ -51,8 +55,8 @@ const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
  */
 function isLiveDaemonStatus(
   status: RuntimeStatus | DaemonStatusResult,
-): status is DaemonStatusResult {
-  return 'pid' in status;
+): status is Required<DaemonStatusResult> {
+  return 'pid' in status && 'reapAfterMs' in status;
 }
 
 /**
@@ -396,27 +400,39 @@ async function runOwnedLoop(
   dbPath: string,
   journal: CommandProcessJournal,
 ): Promise<void> {
+  // The daemon reads the registry for idle leases, so it initializes owned legacy directories before scanning.
+  initializeTransportRegistry();
   // Source cancellation is independent of the tick await: shutdown must end
   // in-flight command groups before the observation can hold the loop open.
   const shutdown = new AbortController();
-  const runtime = createRuntime(dbPath, journal, shutdown.signal);
+  const runtime = createRuntime(
+    dbPath,
+    journal,
+    shutdown.signal,
+    workspacePath,
+  );
   let stopping = false;
   let wakeLoop: (() => void) | undefined;
-  const server = createDaemonServer({
-    runtime,
-    socketPath,
-    reapAfterMs,
-    onStop: () => {
-      stopping = true;
-      shutdown.abort();
-      wakeLoop?.();
-    },
+  const codex = new CodexDelivery(runtime, {
+    workspacePath,
+    daemonSocketPath: socketPath,
+    controlSocketPath: codexControlSocketPath(),
   });
   const stop = () => {
     stopping = true;
     shutdown.abort();
+    void codex.close().catch(() => {
+      console.error('AgentMon could not stop Codex delivery cleanly.');
+    });
     wakeLoop?.();
   };
+  const server = createDaemonServer({
+    runtime,
+    socketPath,
+    reapAfterMs,
+    codexDeliveryStatus: (session) => codex.status(session),
+    onStop: stop,
+  });
   const isStoppingRequested = () => stopping;
 
   let idleSince: number | null = null;
@@ -426,6 +442,15 @@ async function runOwnedLoop(
   process.on('SIGTERM', stop);
   await server.listen();
   console.log(`AgentMon daemon listening on ${socketPath}`);
+  const pollCodex = () => {
+    if (!stopping)
+      void codex.poll().catch(() => {
+        console.error('AgentMon could not poll Codex delivery.');
+      });
+  };
+  const codexTimer = setInterval(pollCodex, CODEX_POLL_MS);
+  codexTimer.unref();
+  pollCodex();
 
   // Start continuous watchers for any watch-capable sources (G5). Watched
   // monitors are driven by their watcher; the tick loop below skips them. New
@@ -601,10 +626,18 @@ async function runOwnedLoop(
       });
     }
   } finally {
+    clearInterval(codexTimer);
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
-    if (watchHandle) await watchHandle.stop();
-    await server.close();
+    try {
+      await codex.close();
+    } finally {
+      try {
+        if (watchHandle) await watchHandle.stop();
+      } finally {
+        await server.close();
+      }
+    }
   }
 }
 
@@ -981,6 +1014,9 @@ daemonCommand
             resolveWorkspaceDbPath(
               process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
             ),
+            undefined,
+            undefined,
+            process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
           ).status();
       const payload = {
         running,

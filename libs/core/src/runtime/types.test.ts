@@ -7,9 +7,8 @@
  * (`notifier.ts`, `/^(?<digits>\d+)(?<unit>[smhd])$/`) has no sub-second unit.
  * If the constant were ever changed to a non-multiple of 1000 (e.g. 15_500),
  * that formatting would silently produce an unparseable string like
- * `"15.5s"`, which `parseDuration` throws on at runtime. These tests pin both
- * the produced string's parseability and the constant's invariant so that
- * regression is caught here instead of in a running daemon.
+ * `"15.5s"`, which `parseDuration` throws on at runtime. Asserting that the
+ * string parses back to the constant also enforces the whole-second invariant.
  *
  * @see docs/specs/002-runtime-delivery.md §9.1 (high-urgency debounce settle)
  */
@@ -37,16 +36,6 @@ describe('defaultNotifyConfigForUrgency', () => {
     expect(() => parseDuration(notify?.['settle-for'] ?? '')).not.toThrow();
     expect(parseDuration(notify?.['settle-for'] ?? '')).toBe(
       schedulingDefaults.highUrgencyDefaultDebounceSettleMs,
-    );
-  });
-
-  it('pins highUrgencyDefaultDebounceSettleMs to an exact multiple of 1000ms', () => {
-    // parseDuration's grammar (notifier.ts) has no sub-second unit, so the
-    // "${ms / 1000}s" formatting in defaultNotifyConfigForUrgency requires
-    // this constant to stay a whole number of seconds. A regression here
-    // (e.g. 15_500) would silently produce an invalid duration string.
-    expect(schedulingDefaults.highUrgencyDefaultDebounceSettleMs % 1000).toBe(
-      0,
     );
   });
 

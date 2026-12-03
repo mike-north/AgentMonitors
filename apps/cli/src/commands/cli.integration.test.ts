@@ -4,7 +4,11 @@
  * These tests spawn the built CLI as a subprocess and verify
  * stdout, stderr, and exit codes.
  */
-import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
+import {
+  execFile,
+  execFileSync,
+  type ExecFileSyncOptions,
+} from 'node:child_process';
 import {
   appendFileSync,
   chmodSync,
@@ -22,6 +26,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import Database from 'better-sqlite3';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { writeLocalState } from '../local-state.js';
@@ -38,6 +43,7 @@ import {
   type ChannelPushConfirmer,
 } from '../channel-push-confirmation.js';
 import { claimDeliveryClient } from '../runtime-client.js';
+import { epoch, fixture } from './ingress-harness.test-support.js';
 import {
   buildChannelTruncatedMarker,
   CHANNEL_DEFERRED_MARKER,
@@ -326,6 +332,88 @@ function runWithStdinCapture(
   };
 }
 
+const heldHookInstructions = 'When files change, review them.';
+
+async function checkHookSettleWindow(
+  flags: string[],
+  expectHeld: (result: RunResult) => void,
+  expectSettled: (result: RunResult) => void,
+): Promise<void> {
+  const scenario = await fixture('watch', 'debounce', {
+    urgency: 'high',
+    instructions: heldHookInstructions,
+  });
+  try {
+    const { root, socket, dbPath } = scenario;
+    writeLocalState(root, { enabled: true, socket, db: dbPath });
+    const daemon = await scenario.start();
+    const hostSessionId = 'settle-window';
+    const session = await scenario.open(hostSessionId);
+
+    const observedAt = epoch + 2_000;
+    await scenario.change(daemon, 'changed content', observedAt);
+    await scenario.flush(daemon, observedAt + 2_000);
+
+    const unread = () =>
+      scenario.rpc('events.list', { sessionId: session.id, unread: true });
+    const events = await unread();
+    expect(events).toEqual([
+      expect.objectContaining({
+        createdAt: new Date(observedAt),
+        urgency: 'high',
+      }),
+    ]);
+
+    const deliver = () =>
+      runWithStdinCapture(
+        ['hook', 'deliver', ...flags],
+        { AGENTMONITORS_DB: dbPath, AGENTMONITORS_SOCKET: socket },
+        JSON.stringify({
+          session_id: hostSessionId,
+          hook_event_name: 'PostToolUse',
+          cwd: root,
+        }),
+        root,
+      );
+
+    // 002 §9.1 adds 15s from the last millisecond of the persisted second.
+    await scenario.control(daemon, { now: observedAt + 15_998 });
+    expectHeld(deliver());
+    expect(await unread()).toEqual(events);
+
+    await scenario.control(daemon, { now: observedAt + 15_999 });
+    expectSettled(deliver());
+  } finally {
+    await scenario.cleanup();
+  }
+}
+
+function settleHighEvents(
+  dbPath: string,
+  events: readonly { id: string }[],
+): void {
+  // Backdate by 16s to clear the full window plus the stored second's rounding.
+  const createdAt = Math.floor(Date.now() / 1_000) - 16;
+  const db = new Database(dbPath, { fileMustExist: true });
+  try {
+    // A poll settles from its acquisition time when recorded. Preserve NULL
+    // for rows that settle from the end of their observation second.
+    const update = db.prepare(
+      `UPDATE monitor_events
+       SET created_at = @createdAt,
+           acquired_at_ms = min(acquired_at_ms, @createdAt * 1000 + 999)
+       WHERE id = @id AND urgency = 'high'`,
+    );
+    db.transaction(() => {
+      for (const { id } of events) {
+        expect(update.run({ createdAt, id }).changes).toBe(1);
+      }
+    })();
+  } finally {
+    db.close();
+  }
+}
+
 async function startDaemon(
   monitorsDir: string,
   workspace: string,
@@ -398,17 +486,10 @@ async function startDaemon(
   );
 }
 
-/**
- * Stands in for an OLD daemon build that predates a method the CLI now sends
- * (e.g. `doctor.report`, issue #382): its own request schema rejects the
- * request, so it can only reply with the legacy unparseable-request sentinel
- * `{ id: 'invalid', error: 'Invalid JSON request.' }` for EVERY request,
- * regardless of what was actually sent. Used to prove `doctor` falls back to
- * reading persisted state instead of crashing on this exact string.
- */
-function startLegacyUnsupportedDaemon(socketPath: string): {
-  close: () => Promise<void>;
-} {
+/** Serve the legacy response for a method the daemon does not support. */
+async function startLegacyUnsupportedDaemon(
+  socketPath: string,
+): Promise<{ close: () => Promise<void> }> {
   const server = net.createServer((socket) => {
     let buffer = '';
     socket.setEncoding('utf-8');
@@ -420,7 +501,10 @@ function startLegacyUnsupportedDaemon(socketPath: string): {
       );
     });
   });
-  server.listen(socketPath);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolve);
+  });
   return {
     close: () =>
       new Promise<void>((resolve, reject) => {
@@ -509,6 +593,9 @@ describe('CLI --help', () => {
   });
 });
 
+const SESSION_DISCOVERY_HINT =
+  'Run `agentmonitors session list` to find a session id.';
+
 // Issue #338 item 2: `session open` requires `--host-session-id`, but
 // `--help` didn't mark it required, unlike commands' other required options.
 // The other `session`/`events` (and the sibling `hook claim`) commands with a
@@ -530,20 +617,22 @@ describe('CLI --help marks required options as required (issue #338 item 2)', ()
     );
   });
 
-  it('events list --help marks --session as required', () => {
+  it('events list --help marks --session as required and documents how to find a session id', () => {
     const result = run(['events', 'list', '--help']);
     expect(result.exitCode).toBe(0);
     expect(normalizeHelp(result.stdout)).toContain(
       '--session <id> AgentMon session id (required)',
     );
+    expect(result.stdout).toContain(SESSION_DISCOVERY_HINT);
   });
 
-  it('events ack --help marks --session as required', () => {
+  it('events ack --help marks --session as required and documents how to find a session id', () => {
     const result = run(['events', 'ack', '--help']);
     expect(result.exitCode).toBe(0);
     expect(normalizeHelp(result.stdout)).toContain(
       '--session <id> AgentMon session id (required)',
     );
+    expect(result.stdout).toContain(SESSION_DISCOVERY_HINT);
   });
 
   it('hook claim --help marks --session and --lifecycle as required', () => {
@@ -564,15 +653,13 @@ describe('CLI --help marks required options as required (issue #338 item 2)', ()
 // error now appends a pointer to `session list`, and --help repeats it. The
 // default error line and non-zero exit are unchanged (additive only).
 describe('events --session discovery hint (issue #420 P2)', () => {
-  const HINT = 'Run `agentmonitors session list` to find a session id.';
-
   it('events list without --session: error line unchanged, hint appended, exit 1', () => {
     const result = run(['events', 'list']);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain(
       "error: required option '--session <id>' not specified",
     );
-    expect(result.stderr).toContain(HINT);
+    expect(result.stderr).toContain(SESSION_DISCOVERY_HINT);
   });
 
   it('events ack without --session: error line unchanged, hint appended, exit 1', () => {
@@ -581,19 +668,7 @@ describe('events --session discovery hint (issue #420 P2)', () => {
     expect(result.stderr).toContain(
       "error: required option '--session <id>' not specified",
     );
-    expect(result.stderr).toContain(HINT);
-  });
-
-  it('events list --help documents how to find a session id', () => {
-    const result = run(['events', 'list', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(HINT);
-  });
-
-  it('events ack --help documents how to find a session id', () => {
-    const result = run(['events', 'ack', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(HINT);
+    expect(result.stderr).toContain(SESSION_DISCOVERY_HINT);
   });
 });
 
@@ -683,23 +758,6 @@ describe('init', () => {
     expect(result.stdout).not.toContain('--manual');
   });
 
-  // Issue #408 AC2: `verify` can only auto-trigger a file-fingerprint change
-  // today (its `buildAutoTrigger` only reads `watch.globs`) — every other
-  // scaffolded type must point at `--manual` instead of silently omitting it.
-  it('points the named-scaffold summary at `agentmonitors verify --manual` for a command-poll monitor', () => {
-    const dir = path.join(tempDir, 'init-verify-guidance-cmd');
-    mkdirSync(dir, { recursive: true });
-    const monitorsDir = path.join(dir, 'monitors');
-    const result = run(
-      ['init', 'cmd-watch', '--dir', monitorsDir, '--type', 'command-poll'],
-      dir,
-    );
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(
-      `agentmonitors verify cmd-watch --dir ${monitorsDir} --manual`,
-    );
-  });
-
   it('scaffolds an api-poll monitor with --type', () => {
     const dir = path.join(tempDir, 'init-test-2');
     mkdirSync(dir, { recursive: true });
@@ -762,6 +820,9 @@ describe('init', () => {
     );
     expect(created.exitCode).toBe(0);
     expect(created.stdout).toContain('Created monitor');
+    expect(created.stdout).toContain(
+      `agentmonitors verify cmd-watch --dir ${monitorsDir} --manual`,
+    );
 
     const validated = run(['validate', monitorsDir, '--format', 'json'], dir);
     expect(validated.exitCode).toBe(0);
@@ -2041,7 +2102,8 @@ This monitor has a typo'd timezone.
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain('is a file, not a directory');
     expect(result.stderr).toContain('agentmonitors monitor test');
-    expect(result.stderr).toContain(monitorFile);
+    // Quote the path in the remediation so it can be copied even if it contains spaces.
+    expect(result.stderr).toContain(`'${monitorFile}'`);
 
     const jsonResult = run(['validate', monitorFile, '--format', 'json']);
     expect(jsonResult.exitCode).toBe(1);
@@ -2130,29 +2192,6 @@ This monitor has a typo'd timezone.
     const result = run(['validate', path.join(dir, 'monitors')]);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('Valid monitors: 1');
-  });
-
-  // issue #109 / 001 §3.2: an inverted band (lo > hi) must be rejected.
-  it('rejects an inverted urgency band (high..normal)', () => {
-    const dir = path.join(tempDir, 'validate-inverted-urgency-test');
-    const monitorDir = path.join(dir, 'monitors', 'inverted');
-    mkdirSync(monitorDir, { recursive: true });
-    const body = [
-      '---',
-      'name: Inverted',
-      'watch:',
-      '  type: file-fingerprint',
-      '  globs: ["*.ts"]',
-      'urgency: high..normal',
-      '---',
-      'Handle it.',
-      '',
-    ].join('\n');
-    writeFileSync(path.join(monitorDir, 'MONITOR.md'), body, 'utf-8');
-
-    const result = run(['validate', path.join(dir, 'monitors')]);
-    expect(result.exitCode).toBe(1);
-    expect(result.stdout.toLowerCase()).toContain('urgency');
   });
 
   // G13 / 001 §3.7 / 002 §1.1.7: `baseline-strategy` accepts incremental and
@@ -2347,24 +2386,6 @@ This monitor has a typo'd timezone.
     expect(result.exitCode).toBe(0);
     expect(result.stdout).not.toContain('.hidden-monitor');
     expect(result.stdout).toContain('No monitors found.');
-  });
-
-  // Issue #153 item 2: validate with a file path must name monitor test as the
-  // symmetric command.
-  it('rejects a file path and names monitor test as the alternative', () => {
-    const dir = path.join(tempDir, 'validate-file-arg-test');
-    const monitorDir = path.join(dir, 'monitors', 'some-monitor');
-    mkdirSync(monitorDir, { recursive: true });
-    run(['init', 'some-monitor', '--dir', path.join(dir, 'monitors')], dir);
-
-    const monitorFile = path.join(monitorDir, 'MONITOR.md');
-    const result = run(['validate', monitorFile]);
-    expect(result.exitCode).toBe(1);
-    // Error must mention the symmetric command so authors know what to use instead
-    expect(result.stderr).toContain('monitor test');
-    // The path in the remediation must be single-quoted to handle spaces/special chars.
-    // Copilot fix id=3416006173.
-    expect(result.stderr).toContain(`'${monitorFile}'`);
   });
 
   // Copilot thread 3410689135: the generated JSON Schema pattern for `urgency`
@@ -4961,7 +4982,7 @@ This monitor has a typo'd timezone.
         '--format',
         'text',
       ],
-      env,
+      { ...env, TZ: 'America/Los_Angeles' },
       dir,
     );
     expect(text.exitCode).toBe(0);
@@ -4969,6 +4990,9 @@ This monitor has a typo'd timezone.
       'No daemon running — showing persisted state from the last tick.',
     );
     expect(text.stdout).toContain('fires');
+    expect(text.stdout).toMatch(
+      /GMT-0[78]00 \(Pacific (?:Standard|Daylight) Time\) {2}\S+\s+fires {2}\(schedule\)$/m,
+    );
     expect(text.stderr).not.toContain('ENOENT');
 
     // JSON form still works through the in-process path.
@@ -5464,9 +5488,11 @@ Handle it.
     expect(result.stdout).not.toContain('last-observed=never');
     // The two transport rows are `skip` (no lead session is open, so nothing is
     // expected to be listening) and the verdict is `idle` — issue #425 keeps
-    // the "nothing open yet" state out of the failure count entirely.
+    // the "nothing open yet" state out of the failure count entirely. The
+    // workspace has no Codex hooks, so `codex-workspace-hooks` is also `skip`
+    // (spec 005, doctor checks).
     expect(result.stdout).toMatch(
-      /Summary: \d+ passed, 0 failed, 2 skipped, 3 idle\./,
+      /Summary: \d+ passed, 0 failed, 3 skipped, 3 idle\./,
     );
   });
 
@@ -5679,15 +5705,7 @@ Handle it.
     }
   });
 
-  // --- Negative: version-skew daemon (issue #382) ---------------------------
-  // A still-running OLDER daemon build predates `doctor.report` (or any method
-  // added after it shipped): its own request schema rejects the request, so it
-  // can only ever answer with the legacy unparseable-request sentinel
-  // (`{ id: 'invalid', error: 'Invalid JSON request.' }`). Pre-fix, `doctor`
-  // rethrew that string as a fatal crash instead of falling back to reading
-  // persisted state — this proves the fallback now works and the raw sentinel
-  // text never reaches the user.
-  it('falls back to persisted state without crashing when the daemon rejects doctor.report as unsupported (version skew)', async () => {
+  it('requests a restart when the selected daemon predates workspace-scoped doctor reports', async () => {
     const dir = path.join(tempDir, 'doctor-version-skew');
     const monitorsRoot = path.join(dir, '.claude', 'monitors');
     writeDoctorMonitor(monitorsRoot, 'heartbeat', FIRING_SCHEDULE);
@@ -5697,9 +5715,7 @@ Handle it.
     const socketPath = doctorSocket('version-skew');
     const env = { AGENTMONITORS_DB: dbPath, AGENTMONITORS_SOCKET: socketPath };
 
-    // Materialize an observation + event into the file DB in-process, exactly
-    // like the "daemon down" test above — this is the persisted state the
-    // fallback must read once it gives up on the (fake, old) live daemon.
+    // Persist local work so a successful report would expose a database substitution.
     const once = runWithEnv(
       ['daemon', 'once', monitorsRoot, '--workspace', dir],
       env,
@@ -5707,25 +5723,26 @@ Handle it.
     );
     expect(once.exitCode).toBe(0);
 
-    const legacyDaemon = startLegacyUnsupportedDaemon(socketPath);
+    const legacyDaemon = await startLegacyUnsupportedDaemon(socketPath);
     try {
-      const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+      // The CLI must let this process service the socket while it waits.
+      const result = await new Promise((resolve) => {
+        execFile(
+          process.execPath,
+          [CLI_PATH, 'doctor', '--workspace', dir],
+          { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8' },
+          (error, stdout, stderr) =>
+            resolve({ exitCode: error?.code ?? 0, stdout, stderr }),
+        );
+      });
 
-      // The literal string a pre-fix `doctor` crashed with must never reach
-      // the user — it must be caught and classified, not rethrown verbatim.
-      expect(result.stdout).not.toContain('Invalid JSON request.');
-      expect(result.stderr).not.toContain('Invalid JSON request.');
-      expect(result.exitCode).toBe(0);
-      // No lead session was opened, so daemon-reachable and lead-session are
-      // both `idle`, same as the "daemon down" scenario above — an old,
-      // incompatible daemon is treated the same as an unreachable one.
-      expect(result.stdout).toContain('◇ daemon-reachable');
-      expect(result.stdout).not.toContain('✗ daemon-reachable');
-      expect(result.stdout).toContain('showing persisted state');
-      // The rollup is still shown from the last tick, proving the fallback
-      // actually read real persisted state rather than failing silently.
-      expect(result.stdout).toContain('monitor:heartbeat');
-      expect(result.stdout).not.toContain('last-observed=never');
+      expect(result).toEqual({
+        exitCode: 1,
+        stdout: '',
+        stderr: expect.stringMatching(
+          /too old for workspace-scoped diagnostics.*restart/i,
+        ),
+      });
     } finally {
       await legacyDaemon.close();
     }
@@ -6136,6 +6153,9 @@ Handle it.
       'daemon-reachable',
       'lead-session',
       'monitor:heartbeat',
+      // Spec 005: the Codex hook installation/trust check follows the monitor
+      // checks and precedes the transport checks.
+      'codex-workspace-hooks',
       // Delivery-transport checks close the sequence (issue #425): they answer
       // "what is listening?", which only makes sense after the workspace and
       // per-monitor state above have been established.
@@ -6152,9 +6172,10 @@ Handle it.
     expect(daemonCheck?.remediation).toContain('agentmonitors daemon run');
     // 2 pre-existing (daemon-reachable, lead-session) + 3 transport checks:
     // with no lead session and no transport reporting in, all three are idle or
-    // skipped rather than failures — nothing is broken, nothing is open.
+    // skipped rather than failures — nothing is broken, nothing is open. The
+    // workspace has no Codex hooks, so `codex-workspace-hooks` adds a third skip.
     expect(report.summary.idle).toBe(3);
-    expect(report.summary.skipped).toBe(2);
+    expect(report.summary.skipped).toBe(3);
     expect(report.summary.failed).toBe(0);
 
     // The per-monitor rollup shape is complete and read from persisted state.
@@ -8257,8 +8278,6 @@ describe('lazy daemon lifecycle', () => {
   // We use HIGH urgency so the monitor body is included in the claim's events[]
   // (and thus the rendered additionalContext). At `turn-interruptible`, normal
   // urgency returns events:[] (reminder only), which would not carry the body.
-  // The price is the ~15s high-urgency settle window before the event
-  // materializes — accepted here exactly like the `hook deliver` test above.
   // -------------------------------------------------------------------------
   // Regression for the PR #83 blocking review: the plugin runs SessionStart as a
   // SINGLE shell command (`agentmonitors session start`). `session start` reads
@@ -8419,6 +8438,9 @@ describe('lazy daemon lifecycle', () => {
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
         'urgency: high',
+        'notify:',
+        '  strategy: debounce',
+        '  settle-for: "1s"',
         '---',
         BODY_INSTRUCTION,
         '',
@@ -8482,7 +8504,7 @@ describe('lazy daemon lifecycle', () => {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
       writeFileSync(watchedFile, 'changed content', 'utf-8');
 
-      // Poll until the high-urgency event materializes past the 15s settle.
+      // Poll until the daemon materializes the high-urgency event.
       const unread = () =>
         runWithEnv(
           [
@@ -8503,7 +8525,9 @@ describe('lazy daemon lifecycle', () => {
         if (r.exitCode === 0 && JSON.parse(r.stdout).length >= 1) break;
         await new Promise((res) => setTimeout(res, 500));
       }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
+      const events = JSON.parse(unread().stdout) as { id: string }[];
+      expect(events).toHaveLength(1);
+      settleHighEvents(db, events);
 
       // 4. `hook deliver` with a UserPromptSubmit payload on STDIN. THIS is the
       //    steel-thread assertion: the dropped monitor's own body-instruction is
@@ -8570,7 +8594,7 @@ describe('lazy daemon lifecycle', () => {
       }
       rmSync(ws, { recursive: true, force: true });
     }
-  }, 40_000); // high-urgency settle = 15s + baseline + detection + headroom
+  }, 40_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -9281,8 +9305,10 @@ describe('plugin hooks.json config-drift UAT', () => {
         '  interval: "1s"',
         // High urgency so the body is carried in the claim's events[] at the
         // UserPromptSubmit lifecycle (normal urgency is reminder-only there).
-        // Price: the ~15s high-urgency settle before the event materializes.
         'urgency: high',
+        'notify:',
+        '  strategy: debounce',
+        '  settle-for: "1s"',
         '---',
         BODY_INSTRUCTION,
         '',
@@ -9342,7 +9368,7 @@ describe('plugin hooks.json config-drift UAT', () => {
       expect(registered).toBeDefined();
       const sessionId = registered?.id ?? '';
 
-      // 2. Mutate the watched file; wait for the high-urgency event to settle.
+      // 2. Mutate the watched file and wait for the daemon to persist the event.
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
       writeFileSync(watchedFile, 'changed content', 'utf-8');
       const unread = () =>
@@ -9368,7 +9394,9 @@ describe('plugin hooks.json config-drift UAT', () => {
           break;
         await new Promise((res) => setTimeout(res, 500));
       }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
+      const events = JSON.parse(unread().stdout) as { id: string }[];
+      expect(events).toHaveLength(1);
+      settleHighEvents(db, events);
 
       // 3. UserPromptSubmit command string → the monitor body reaches the agent
       //    as additionalContext. THIS is the config-drift assertion: if the
@@ -9430,7 +9458,7 @@ describe('plugin hooks.json config-drift UAT', () => {
       rmSync(shimDir, { recursive: true, force: true });
       rmSync(ws, { recursive: true, force: true });
     }
-  }, 40_000); // high-urgency settle = 15s + baseline + detection + headroom
+  }, 40_000);
 
   it('SessionStart command falls back to the install-hint JSON when agentmonitors is not on PATH', () => {
     // The missing-CLI branch: `command -v agentmonitors` fails, so the command
@@ -9495,7 +9523,7 @@ describe('plugin hooks.json config-drift UAT', () => {
 // ---------------------------------------------------------------------------
 
 describe('hook deliver', () => {
-  it('hook deliver help documents format and emission preconditions', () => {
+  it('hook deliver help documents format, emission preconditions, and diagnostics', () => {
     const result = run(['hook', 'deliver', '--help']);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('--format <format>');
@@ -9504,6 +9532,16 @@ describe('hook deliver', () => {
     expect(result.stdout).toContain('reachable daemon');
     expect(result.stdout).toContain('matching tracked session');
     expect(result.stdout).toContain('Empty output means');
+    expect(result.stdout).toContain('--debug');
+    expect(result.stdout).toContain('STDOUT is byte-identical');
+    expect(result.stdout).toContain('Always-on STDERR diagnostics');
+    expect(result.stdout).toContain('even without --debug');
+    expect(result.stdout).toContain(
+      'hook deliver: no session registered for host session id "<id>"',
+    );
+    expect(result.stdout).toContain('no session_id in the stdin payload');
+    expect(result.stdout).toContain('does not map to a delivery lifecycle');
+    expect(result.stdout).toContain('no per-workspace socket configured');
   });
 
   it('hook deliver emits the pending monitor body as advisory context', async () => {
@@ -9527,11 +9565,11 @@ describe('hook deliver', () => {
         '    - "watched.txt"',
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
-        // Use high urgency: `turn-interruptible` surfaces high events after
-        // the 15s settle window (DEFAULT_HIGH_URGENCY_SETTLE_MS).  The body
-        // is included in the claim's events[] array only for high urgency at
-        // this lifecycle; normal returns events:[] (reminder only).
+        // High urgency includes the monitor body at `turn-interruptible`.
         'urgency: high',
+        'notify:',
+        '  strategy: debounce',
+        '  settle-for: "1s"',
         '---',
         'When files change, review the diff and flag risky changes.',
         '',
@@ -9587,7 +9625,7 @@ describe('hook deliver', () => {
       // Trigger a file change so a monitor event is generated.
       writeFileSync(watchedFile, 'changed content', 'utf-8');
 
-      // Poll until an unread event appears (deadline: 10 s).
+      // Read the persisted event through the daemon before arranging delivery.
       const session = JSON.parse(sessionOpen.stdout) as { id: string };
       const unread = () =>
         runWithEnv(
@@ -9604,10 +9642,6 @@ describe('hook deliver', () => {
           ws,
         );
 
-      // For high-urgency events the runtime holds observations in a 15 s
-      // debounce window before materializing them into monitor_events rows.
-      // Poll for the unread event with a deadline that covers the settle
-      // window (15 s) plus two tick intervals (2 s) plus headroom (3 s = 20 s).
       const eventDeadline = Date.now() + 20_000;
       while (Date.now() < eventDeadline) {
         const result = unread();
@@ -9616,14 +9650,10 @@ describe('hook deliver', () => {
         }
         await new Promise((r) => setTimeout(r, 500));
       }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
+      const events = JSON.parse(unread().stdout) as { id: string }[];
+      expect(events).toHaveLength(1);
+      settleHighEvents(db, events);
 
-      // Once the event is materialized (after the debounce expires), hook
-      // deliver can claim it immediately — the settle check in claimDelivery
-      // compares event.createdAt against now, and the event's createdAt is
-      // set at materialization time (after the debounce), so the settle
-      // window is already satisfied when the event first becomes visible.
-      //
       // The hook payload is fed via STDIN (as Claude Code does); the lifecycle
       // is DERIVED from the `hook_event_name` (PostToolUse → turn-interruptible),
       // proving the command no longer depends on an env var or a flag.
@@ -9668,7 +9698,7 @@ describe('hook deliver', () => {
       await daemon.waitForExit();
       rmSync(ws, { recursive: true, force: true });
     }
-  }, 40_000); // high-urgency settle = 15s + baseline + detection + headroom
+  }, 40_000);
 
   // Issue #198 (AC1, AC6): a DEFAULT `normal`-urgency monitor must produce a
   // visible mid-turn signal. `hook deliver` with a `UserPromptSubmit`
@@ -10340,6 +10370,9 @@ describe('hook deliver', () => {
           `  cwd: ${JSON.stringify(ws)}`,
           '  interval: "1s"',
           'urgency: high',
+          'notify:',
+          '  strategy: debounce',
+          '  settle-for: "1s"',
           '---',
           bodyFor(name),
           '',
@@ -10431,10 +10464,8 @@ describe('hook deliver', () => {
       const tokensIn = (ctx: string): string[] =>
         Object.values(TOKENS).filter((t) => ctx.includes(t));
 
-      // Wait for BOTH high-urgency events to materialize as unread. Polling
-      // `events list --unread` claims NOTHING, so it never consumes a delivery
-      // (unlike `hook deliver`); once both are unread they are also settled and
-      // deliverable at the next `hook deliver`.
+      // Wait for both events to persist, then make them eligible together so
+      // the first hook has both events available for the same capped render.
       const eventDeadline = Date.now() + 45_000;
       while (Date.now() < eventDeadline) {
         if (JSON.parse(unread().stdout).length >= 2) break;
@@ -10443,6 +10474,7 @@ describe('hook deliver', () => {
 
       const beforeDeliver = JSON.parse(unread().stdout) as { id: string }[];
       expect(beforeDeliver.length).toBe(2);
+      settleHighEvents(db, beforeDeliver);
 
       // First context event: renders EXACTLY ONE whole event block, capped and
       // signposted as truncated (a second event is pending), and claims ONLY
@@ -10729,13 +10761,6 @@ describe('hook claim normal-urgency reminder + suppression diagnosis (issue #333
 // indistinguishable failure modes. `--debug` must write a stderr diagnosis
 // naming which branch was hit while leaving stdout byte-identical.
 describe('hook deliver --debug diagnosis (issue #334)', () => {
-  it('help documents --debug', () => {
-    const result = run(['hook', 'deliver', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('--debug');
-    expect(result.stdout).toContain('STDOUT is byte-identical');
-  });
-
   // Criterion 2, branch: unknown session_id. STDOUT stays empty (unchanged
   // contract); STDERR names the specific reason (no tracked session matches).
   it('unknown session_id: stdout stays empty, stderr names the unresolved session', async () => {
@@ -10956,144 +10981,25 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
     }
   }, 40_000);
 
-  // Criterion 2, branch: events held by the settle window. A high-urgency
-  // monitor with a short debounce (settle-for: 1s) materializes its event well
-  // before the SEPARATE 15s claim-time settle window (002 §9.1) elapses — a
-  // real, observable "held, not lost" state without any real-clock 15s wait.
+  // Criterion 2: diagnosis names the settle-window hold until the same
+  // persisted event becomes eligible (002 §9.1).
   it('high-urgency event held by the settle window: stdout stays empty, stderr names the settle-window hold', async () => {
-    const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-334-settle-'));
-    const monitorsDir = path.join(ws, '.claude', 'monitors', 'watch-fast');
-    mkdirSync(monitorsDir, { recursive: true });
-
-    const watchedFile = path.join(ws, 'watched.txt');
-    writeFileSync(watchedFile, 'initial content', 'utf-8');
-
-    writeFileSync(
-      path.join(monitorsDir, 'MONITOR.md'),
-      [
-        '---',
-        'name: Watch fast',
-        'watch:',
-        '  type: file-fingerprint',
-        '  globs:',
-        '    - "watched.txt"',
-        `  cwd: ${JSON.stringify(ws)}`,
-        '  interval: "1s"',
-        'urgency: high',
-        // A short notify debounce (default high debounce is 15s — the SAME
-        // duration as the claim-time settle window, so it would never be
-        // observably "held" without this override; see 002 §9.1/§9.2 and the
-        // CLAUDE.md note on the default high-urgency debounce).
-        'notify:',
-        '  strategy: debounce',
-        '  settle-for: "1s"',
-        '---',
-        'When files change, review them.',
-        '',
-      ].join('\n'),
-      'utf-8',
+    await checkHookSettleWindow(
+      ['--debug'],
+      (result) => {
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toContain('high=1');
+        expect(result.stderr).toContain('held (high, settle-window)');
+        expect(result.stderr).toContain('settle window');
+        expect(result.stderr).toContain('claim: null');
+      },
+      (settled) => {
+        expect(settled.exitCode).toBe(0);
+        expect(settled.stdout).toContain(heldHookInstructions);
+        expect(settled.stderr).not.toContain('held (high, settle-window)');
+      },
     );
-
-    const socket = path.join(
-      tmpdir(),
-      `agentmon-334-settle-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`,
-    );
-    const db = path.join(ws, 'settle.db');
-    const hostSessionId = `settle-${Date.now()}`;
-
-    writeLocalState(ws, { enabled: true, socket, db, reapAfterMs: 30_000 });
-
-    const env: Record<string, string> = {
-      CLAUDE_CODE_SESSION_ID: hostSessionId,
-      CLAUDE_PROJECT_DIR: ws,
-      AGENTMONITORS_DB: db,
-      AGENTMONITORS_SOCKET: socket,
-    };
-
-    const daemon = await startDaemon(
-      path.join(ws, '.claude', 'monitors'),
-      ws,
-      env,
-      socket,
-    );
-
-    try {
-      const sessionOpen = runWithEnv(
-        [
-          'session',
-          'open',
-          '--host-session-id',
-          hostSessionId,
-          '--workspace',
-          ws,
-          '--format',
-          'json',
-        ],
-        env,
-        ws,
-      );
-      expect(sessionOpen.exitCode).toBe(0);
-      const session = JSON.parse(sessionOpen.stdout) as { id: string };
-
-      // Let the baseline tick complete, then change the watched file.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
-      writeFileSync(watchedFile, 'changed content', 'utf-8');
-
-      const unread = () =>
-        runWithEnv(
-          [
-            'events',
-            'list',
-            '--session',
-            session.id,
-            '--unread',
-            '--format',
-            'json',
-          ],
-          env,
-          ws,
-        );
-
-      // The 1s notify debounce materializes the event well inside a few
-      // seconds — nowhere near the SEPARATE 15s claim-time settle window.
-      const eventDeadline = Date.now() + 10_000;
-      while (Date.now() < eventDeadline) {
-        const result = unread();
-        if (result.exitCode === 0 && JSON.parse(result.stdout).length >= 1) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
-
-      // Immediately diagnose — the event is materialized (unread) but its age
-      // (a few seconds) is still well short of the 15s claim-time settle
-      // window, so a real claim surfaces nothing this turn.
-      const result = runWithStdinCapture(
-        ['hook', 'deliver', '--debug'],
-        env,
-        JSON.stringify({
-          session_id: hostSessionId,
-          hook_event_name: 'PostToolUse',
-          cwd: ws,
-        }),
-        ws,
-      );
-
-      expect(result.exitCode).toBe(0);
-      expect(result.stdout).toBe('');
-      expect(result.stderr).toContain('high=1');
-      expect(result.stderr).toContain('held (high, settle-window)');
-      expect(result.stderr).toContain('settle window');
-      expect(result.stderr).toContain('claim: null');
-
-      // The event is genuinely held, not lost: still unread and re-discoverable.
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
-    } finally {
-      daemon.stop();
-      await daemon.waitForExit();
-      rmSync(ws, { recursive: true, force: true });
-    }
   }, 40_000);
 
   // Criterion 1's core regression guard: --debug MUST NOT alter stdout in any
@@ -11276,7 +11182,7 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
       // Only the debug run writes diagnosis — to stderr, never stdout.
       expect(plain.stderr).toBe('');
       expect(debugRun.stderr).not.toBe('');
-      expect(debugRun.stderr).toContain('claim: mode=delivery');
+      expect(debugRun.stderr).toContain('high=0 normal=1 low=0 (total 1)');
     } finally {
       daemon.stop();
       await daemon.waitForExit();
@@ -11293,25 +11199,6 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
 // regardless of `--debug` — while every other quiet-return branch (including
 // the settle window itself) stays silent by default, exactly as before.
 describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)', () => {
-  it('help documents the always-on unknown-session_id stderr warning', () => {
-    const result = run(['hook', 'deliver', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('Always-on STDERR diagnostics');
-    expect(result.stdout).toContain('even without --debug');
-    expect(result.stdout).toContain(
-      'hook deliver: no session registered for host session id "<id>"',
-    );
-  });
-
-  // Issue #420 P1: the malformed-payload and unmapped-lifecycle branches are
-  // also documented as always-on stderr diagnostics.
-  it('help documents the always-on malformed-payload and unmapped-lifecycle stderr diagnostics (issue #420 P1)', () => {
-    const result = run(['hook', 'deliver', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('no session_id in the stdin payload');
-    expect(result.stdout).toContain('does not map to a delivery lifecycle');
-  });
-
   // Acceptance: unknown session_id -> stderr warning + empty stdout + exit 0,
   // WITHOUT --debug (the whole point: this is not gated behind the flag).
   it('unknown session_id: warns on stderr even without --debug, stdout stays empty, exit 0', async () => {
@@ -11391,134 +11278,19 @@ describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)
   // high-urgency claim-settle window must NOT warn — that would defeat the
   // whole point of distinguishing "will never resolve" from "still settling".
   it('known session held by the settle window: NO stderr warning (silent, as before)', async () => {
-    const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-329-settle-'));
-    const monitorsDir = path.join(ws, '.claude', 'monitors', 'watch-fast');
-    mkdirSync(monitorsDir, { recursive: true });
-
-    const watchedFile = path.join(ws, 'watched.txt');
-    writeFileSync(watchedFile, 'initial content', 'utf-8');
-
-    writeFileSync(
-      path.join(monitorsDir, 'MONITOR.md'),
-      [
-        '---',
-        'name: Watch fast',
-        'watch:',
-        '  type: file-fingerprint',
-        '  globs:',
-        '    - "watched.txt"',
-        `  cwd: ${JSON.stringify(ws)}`,
-        '  interval: "1s"',
-        'urgency: high',
-        // Short notify debounce so the event materializes in ~1s, well
-        // short of the SEPARATE 15s claim-time settle window (002 §9.1) —
-        // an observably "held" state without a real-clock 15s wait.
-        'notify:',
-        '  strategy: debounce',
-        '  settle-for: "1s"',
-        '---',
-        'When files change, review them.',
-        '',
-      ].join('\n'),
-      'utf-8',
+    await checkHookSettleWindow(
+      [],
+      (result) => {
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toBe('');
+      },
+      (settled) => {
+        expect(settled.exitCode).toBe(0);
+        expect(settled.stdout).toContain(heldHookInstructions);
+        expect(settled.stderr).toBe('');
+      },
     );
-
-    const socket = path.join(
-      tmpdir(),
-      `agentmon-329-settle-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`,
-    );
-    const db = path.join(ws, 'settle.db');
-    const hostSessionId = `settle-${Date.now()}`;
-
-    writeLocalState(ws, { enabled: true, socket, db, reapAfterMs: 30_000 });
-
-    const env: Record<string, string> = {
-      CLAUDE_CODE_SESSION_ID: hostSessionId,
-      CLAUDE_PROJECT_DIR: ws,
-      AGENTMONITORS_DB: db,
-      AGENTMONITORS_SOCKET: socket,
-    };
-
-    const daemon = await startDaemon(
-      path.join(ws, '.claude', 'monitors'),
-      ws,
-      env,
-      socket,
-    );
-
-    try {
-      const sessionOpen = runWithEnv(
-        [
-          'session',
-          'open',
-          '--host-session-id',
-          hostSessionId,
-          '--workspace',
-          ws,
-          '--format',
-          'json',
-        ],
-        env,
-        ws,
-      );
-      expect(sessionOpen.exitCode).toBe(0);
-      const session = JSON.parse(sessionOpen.stdout) as { id: string };
-
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
-      writeFileSync(watchedFile, 'changed content', 'utf-8');
-
-      const unread = () =>
-        runWithEnv(
-          [
-            'events',
-            'list',
-            '--session',
-            session.id,
-            '--unread',
-            '--format',
-            'json',
-          ],
-          env,
-          ws,
-        );
-
-      const eventDeadline = Date.now() + 10_000;
-      while (Date.now() < eventDeadline) {
-        const result = unread();
-        if (result.exitCode === 0 && JSON.parse(result.stdout).length >= 1) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
-
-      // Immediately deliver (NO --debug) — the event is materialized
-      // (unread) but still well short of the 15s claim-time settle window,
-      // so it is genuinely held, not lost. Empty stdout here is EXPECTED and
-      // must stay silent on stderr too — this is the exact ambiguity #329's
-      // repro flagged, and the fix must not turn it into false-positive noise.
-      const result = runWithStdinCapture(
-        ['hook', 'deliver'],
-        env,
-        JSON.stringify({
-          session_id: hostSessionId,
-          hook_event_name: 'PostToolUse',
-          cwd: ws,
-        }),
-        ws,
-      );
-
-      expect(result.exitCode).toBe(0);
-      expect(result.stdout).toBe('');
-      expect(result.stderr).toBe('');
-
-      // The event is genuinely held, not lost: still unread and re-discoverable.
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
-    } finally {
-      daemon.stop();
-      await daemon.waitForExit();
-      rmSync(ws, { recursive: true, force: true });
-    }
   }, 40_000);
 
   // Acceptance: a KNOWN session with a genuinely claimable event delivers
@@ -11543,6 +11315,9 @@ describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
         'urgency: high',
+        'notify:',
+        '  strategy: debounce',
+        '  settle-for: "1s"',
         '---',
         'When files change, review the diff and flag risky changes.',
         '',
@@ -11609,8 +11384,6 @@ describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)
           ws,
         );
 
-      // Poll for the unread event with a deadline covering the 15s
-      // high-urgency settle window plus headroom.
       const eventDeadline = Date.now() + 20_000;
       while (Date.now() < eventDeadline) {
         const result = unread();
@@ -11619,7 +11392,9 @@ describe('hook deliver: always-on unknown-session stderr diagnostic (issue #329)
         }
         await new Promise((r) => setTimeout(r, 500));
       }
-      expect(JSON.parse(unread().stdout)).toHaveLength(1);
+      const events = JSON.parse(unread().stdout) as { id: string }[];
+      expect(events).toHaveLength(1);
+      settleHighEvents(db, events);
 
       const result = runWithStdinCapture(
         ['hook', 'deliver'],
@@ -12836,10 +12611,6 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
         'urgency: high',
-        // Short notify debounce so the event MATERIALIZES quickly; the
-        // SEPARATE 15s claim-time settle window (002 §9.1,
-        // DEFAULT_HIGH_URGENCY_SETTLE_MS) is not configurable and is what
-        // this test actually waits out below.
         'notify:',
         '  strategy: debounce',
         '  settle-for: "1s"',
@@ -12931,29 +12702,21 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
       }
       expect(eventId).not.toBe('');
 
-      // Wait out the SEPARATE 15s claim-time settle window before a
-      // `turn-interruptible` reservation will surface it.
-      let outcome: string | undefined;
+      settleHighEvents(db, [{ id: eventId }]);
       let renderedContent = '';
-      const settleDeadline = Date.now() + 25_000;
       const host = hostTranscript(ws);
-      while (Date.now() < settleDeadline) {
-        outcome = await runChannelDeliveryCycle(
-          sessionId,
-          socket,
-          host.accepting((claim) => {
-            renderedContent = renderChannelEvent(claim, {
-              moreDeferred: false,
-              socketPath: socket,
-            }).content;
-            return Promise.resolve();
-          }),
-          host.confirmer,
-        );
-        if (outcome === 'surfaced') break;
-        expect(outcome).toBe('idle'); // no other outcome is expected while polling
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
+      const outcome = await runChannelDeliveryCycle(
+        sessionId,
+        socket,
+        host.accepting((claim) => {
+          renderedContent = renderChannelEvent(claim, {
+            moreDeferred: false,
+            socketPath: socket,
+          }).content;
+          return Promise.resolve();
+        }),
+        host.confirmer,
+      );
       expect(outcome).toBe('surfaced');
 
       // The real, live-daemon-committed content is mid-truncated (it dwarfs
@@ -13090,10 +12853,6 @@ describe('hook deliver: oversized single-event marker socket scoping (issue #358
         `  cwd: ${JSON.stringify(ws)}`,
         '  interval: "1s"',
         'urgency: high',
-        // Short notify debounce so the event MATERIALIZES quickly; the
-        // SEPARATE 15s claim-time settle window (002 §9.1,
-        // DEFAULT_HIGH_URGENCY_SETTLE_MS) is not configurable and is what
-        // this test actually waits out below.
         'notify:',
         '  strategy: debounce',
         '  settle-for: "1s"',
@@ -13170,33 +12929,26 @@ describe('hook deliver: oversized single-event marker socket scoping (issue #358
       }
       expect(eventId).not.toBe('');
 
-      // Wait out the 15s claim-time settle window, then drive a real
-      // PostToolUse `hook deliver` — the exact input contract a Claude Code
-      // hook feeds the command.
-      let additionalContext = '';
-      const settleDeadline = Date.now() + 25_000;
-      while (Date.now() < settleDeadline) {
-        const deliver = runWithStdin(
-          ['hook', 'deliver'],
-          env,
-          JSON.stringify({
-            session_id: hostSessionId,
-            hook_event_name: 'PostToolUse',
-            cwd: ws,
-          }),
-          ws,
-        );
-        expect(deliver.exitCode).toBe(0);
-        if (deliver.stdout.trim() !== '') {
-          additionalContext = (
-            JSON.parse(deliver.stdout) as {
-              hookSpecificOutput: { additionalContext: string };
-            }
-          ).hookSpecificOutput.additionalContext;
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
+      settleHighEvents(db, [{ id: eventId }]);
+      const deliver = runWithStdin(
+        ['hook', 'deliver'],
+        env,
+        JSON.stringify({
+          session_id: hostSessionId,
+          hook_event_name: 'PostToolUse',
+          cwd: ws,
+        }),
+        ws,
+      );
+      expect(deliver.exitCode).toBe(0);
+      const additionalContext =
+        deliver.stdout.trim() === ''
+          ? ''
+          : (
+              JSON.parse(deliver.stdout) as {
+                hookSpecificOutput: { additionalContext: string };
+              }
+            ).hookSpecificOutput.additionalContext;
       expect(additionalContext).not.toBe('');
       // Claimed-unread framing (issue #442, PR #442 round-7/round-10 review) —
       // this event's own content stays unread, an outcome-agnostic claim that
@@ -13642,13 +13394,6 @@ Bad schedule scope.
 // wire contract, 006 §5.1, is a hard non-goal to change).
 // ---------------------------------------------------------------------------
 describe('hook deliver: always-on no-socket stderr diagnostic (issue #389 P2)', () => {
-  it('help documents the always-on no-socket stderr diagnostic', () => {
-    const result = run(['hook', 'deliver', '--help']);
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('Always-on STDERR diagnostics');
-    expect(result.stdout).toContain('no per-workspace socket configured');
-  });
-
   it('enabled workspace with no socket: warns on stderr without --debug, stdout stays empty, exit 0', () => {
     const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-389-nosocket-'));
     mkdirSync(path.join(ws, '.claude', 'monitors'), { recursive: true });

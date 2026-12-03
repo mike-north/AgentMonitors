@@ -28,9 +28,26 @@ import {
   claudeCodeAdapter,
   createDb,
 } from '@agentmonitors/core';
-import { afterEach, describe, expect, it } from 'vitest';
-import { renderChannelEvent } from './channel-render.js';
-import { renderHookDelivery } from './hook-deliver-render.js';
+import type { DeliveryClaim } from '@agentmonitors/core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  MAX_CHANNEL_CONTENT,
+  renderChannelEvent,
+  renderChannelReminderFooter,
+  resolveChannelClaimFit,
+} from './channel-render.js';
+import { runChannelDeliveryCycle } from './commands/channel.js';
+import {
+  reserveRenderAndCommitHookDelivery,
+  writeAndCommitHookDelivery,
+} from './commands/hook.js';
+import { createDaemonServer } from './daemon-ipc.js';
+import {
+  MAX_ADDITIONAL_CONTEXT,
+  renderHookDelivery,
+  renderHookReminderFooter,
+  resolveHookClaimFit,
+} from './hook-deliver-render.js';
 
 const tempRoots: string[] = [];
 
@@ -99,7 +116,8 @@ interface Harness {
     urgency: 'low' | 'normal' | 'high',
     objectKey: string,
     createdAt?: Date,
-  ) => void;
+    body?: string,
+  ) => string;
 }
 
 function buildHarness(hostSessionId: string): Harness {
@@ -118,14 +136,19 @@ function buildHarness(hostSessionId: string): Harness {
     store,
     sessionId: session.id,
     workspacePath,
-    emit: (urgency, objectKey, createdAt = new Date()) => {
+    emit: (
+      urgency,
+      objectKey,
+      createdAt = new Date(),
+      body = `Review the change in ${objectKey}.`,
+    ) =>
       store.insertEvent({
         workspacePath,
         monitorId: 'docs-monitor',
         sourceName: 'manual',
         urgency,
         title: `Change in ${objectKey}`,
-        body: `Review the change in ${objectKey}.`,
+        body,
         summary: `Change in ${objectKey}`,
         payload: {},
         snapshotMetadata: {},
@@ -135,8 +158,7 @@ function buildHarness(hostSessionId: string): Harness {
         queryScope: { doc: objectKey },
         tags: ['docs'],
         createdAt,
-      });
-    },
+      }).id,
   };
 }
 
@@ -370,6 +392,248 @@ describe('fresh reminder batches survive older unacknowledged work', () => {
       h.runtime.commitDelivery(reserved.reservationId);
       expect(h.store.unreadEventsForSession(h.sessionId)).toHaveLength(2);
       expect(h.runtime.claimDelivery(h.sessionId, lifecycle)).toBeNull();
+    },
+  );
+});
+
+const reminderSizingCases = [
+  { transport: 'hook', bodyLength: 1_721, ackInstruction: 'events ack' },
+  { transport: 'channel', bodyLength: 9_842, ackInstruction: 'agentmon_ack' },
+] as const;
+
+interface RenderedDelivery {
+  reserved: DeliveryClaim;
+  text: string;
+  moreDeferred: boolean;
+}
+
+async function deliverText(
+  transport: (typeof reminderSizingCases)[number]['transport'],
+  { runtime, sessionId }: Harness,
+  socketPath: string,
+): Promise<RenderedDelivery> {
+  const server = createDaemonServer({ runtime, socketPath });
+  await server.listen();
+  try {
+    if (transport === 'hook') {
+      const flow = await reserveRenderAndCommitHookDelivery(
+        sessionId,
+        'turn-interruptible',
+        socketPath,
+        'UserPromptSubmit',
+      );
+      if (!flow) throw new Error('Expected a hook delivery');
+      let text = '';
+      await writeAndCommitHookDelivery(flow, (output) => {
+        text = output.hookSpecificOutput.additionalContext;
+      });
+      return {
+        reserved: flow.reservedClaim,
+        text,
+        moreDeferred: flow.moreDeferred,
+      };
+    }
+
+    let delivery: RenderedDelivery | undefined;
+    const outcome = await runChannelDeliveryCycle(
+      sessionId,
+      socketPath,
+      (claim, moreDeferred) => {
+        const { content } = renderChannelEvent(claim, {
+          moreDeferred,
+          socketPath,
+        });
+        delivery = { reserved: claim, text: content, moreDeferred };
+        return Promise.resolve();
+      },
+      { begin: () => ({ wait: () => Promise.resolve(true) }) },
+    );
+    expect(outcome).toBe('surfaced');
+    if (!delivery) throw new Error('Expected a channel delivery');
+    return delivery;
+  } finally {
+    await server.close();
+  }
+}
+
+describe('coalesced reminder sizing (issue #719)', () => {
+  it.each(reminderSizingCases)(
+    '$transport renders every reserved event and claims only surfaced work with a due reminder',
+    async ({ transport, bodyLength, ackInstruction }) => {
+      const h = buildHarness(`reminder-sizing-${transport}`);
+      const firstBody = 'a'.repeat(bodyLength);
+      const secondBody = 'b'.repeat(bodyLength);
+      const firstId = h.emit('high', 'first', SETTLED, firstBody);
+      const secondId = h.emit('high', 'second', SETTLED, secondBody);
+      const reminderId = h.emit('normal', 'reminder');
+      const socketPath = path.join(h.workspacePath, 'sizing.sock');
+      const { reserved, text } = await deliverText(transport, h, socketPath);
+
+      expect(text).toContain(`${expectedReminder()} Run `);
+      expect(text.slice(text.lastIndexOf(expectedReminder()))).toContain(
+        ackInstruction,
+      );
+      const renderedIds = [
+        { id: firstId, body: firstBody },
+        { id: secondId, body: secondBody },
+      ]
+        .filter(({ body }) => text.includes(body))
+        .map(({ id }) => id);
+      const committedIds = h.store
+        .listDeliveryProjectionsForMonitor('docs-monitor', h.workspacePath)
+        .filter(({ firstNotifiedAt }) => firstNotifiedAt !== undefined)
+        .map(({ eventId }) => eventId);
+      expect
+        .soft(reserved.events.map(({ eventId }) => eventId))
+        .toEqual(renderedIds);
+      expect
+        .soft(new Set(committedIds))
+        .toEqual(new Set([...renderedIds, reminderId]));
+      expect(renderedIds).toEqual([firstId]);
+      expect(
+        h.store.pendingEventsForSession(h.sessionId).map(({ id }) => id),
+      ).toEqual([secondId]);
+    },
+  );
+
+  it.each(
+    reminderSizingCases.flatMap((settings) => [
+      { ...settings, remainder: 'pending' },
+      { ...settings, remainder: 'leased' },
+    ]),
+  )(
+    '$transport renders every event from the retried reservation with the remainder $remainder',
+    async ({ transport, bodyLength, ackInstruction, remainder }) => {
+      const h = buildHarness(`reminder-race-${transport}`);
+      const socketPath = path.join(h.workspacePath, 'sizing.sock');
+      const firstBody = 'a'.repeat(300);
+      const secondBody = 'b'.repeat(bodyLength);
+      const thirdBody = 'c'.repeat(bodyLength);
+      const firstId = h.emit(
+        'high',
+        'first',
+        new Date(SETTLED.getTime() - 2_000),
+        firstBody,
+      );
+      const secondId = h.emit(
+        'high',
+        'second',
+        new Date(SETTLED.getTime() - 1_000),
+        secondBody,
+      );
+      const thirdId = h.emit('high', 'third', SETTLED, thirdBody);
+      const preview = h.runtime.previewSettledHighDelivery.bind(h.runtime);
+      const reserve = h.runtime.reserveDelivery.bind(h.runtime);
+      const snapshots: string[][] = [];
+      vi.spyOn(h.runtime, 'previewSettledHighDelivery').mockImplementation(
+        (sessionId) => {
+          const events = preview(sessionId);
+          snapshots.push(events.map(({ eventId }) => eventId));
+          return events;
+        },
+      );
+
+      let reminderId: string | undefined;
+      let oversizedReservationId: string | undefined;
+      const releaseSpy = vi.spyOn(h.runtime, 'releaseDelivery');
+      const reserveSpy = vi
+        .spyOn(h.runtime, 'reserveDelivery')
+        .mockImplementation((sessionId, lifecycle, maxEvents) => {
+          if (reserveSpy.mock.calls.length === 1) {
+            const competing = reserve(sessionId, lifecycle, 1);
+            expect(
+              competing?.claim.events.map(({ eventId }) => eventId),
+            ).toEqual([firstId]);
+            reminderId = h.emit('normal', 'reminder');
+            const oversized = reserve(sessionId, lifecycle, maxEvents);
+            if (!oversized) throw new Error('Expected the first reservation');
+            oversizedReservationId = oversized.reservationId;
+            expect(
+              oversized.claim.events.map(({ eventId }) => eventId),
+            ).toEqual([secondId, thirdId]);
+            expect(oversized.claim.coalescedReminder).toBe(expectedReminder());
+
+            const events = oversized.claim.events;
+            const isHook = transport === 'hook';
+            const cap = isHook ? MAX_ADDITIONAL_CONTEXT : MAX_CHANNEL_CONTENT;
+            const renderFooter = isHook
+              ? renderHookReminderFooter
+              : renderChannelReminderFooter;
+            const footer = renderFooter(
+              expectedReminder(),
+              sessionId,
+              socketPath,
+            );
+            const fits = (budget: number) =>
+              isHook
+                ? resolveHookClaimFit(
+                    events,
+                    sessionId,
+                    socketPath,
+                    false,
+                    budget,
+                  ).fits
+                : resolveChannelClaimFit(events, false, budget).fits;
+            expect(fits(cap - `\n\n${expectedReminder()}`.length)).toBe(true);
+            expect(fits(cap - footer.length)).toBe(false);
+            return oversized;
+          }
+
+          const retry = reserve(sessionId, lifecycle, maxEvents);
+          if (remainder === 'leased') {
+            const competing = reserve(sessionId, lifecycle, 1);
+            expect(
+              competing?.claim.events.map(({ eventId }) => eventId),
+            ).toEqual([thirdId]);
+          }
+          return retry;
+        });
+
+      const { reserved, text, moreDeferred } = await deliverText(
+        transport,
+        h,
+        socketPath,
+      );
+      const pendingIds = remainder === 'pending' ? [thirdId] : [];
+      const renderedIds = [
+        { id: firstId, body: firstBody },
+        { id: secondId, body: secondBody },
+        { id: thirdId, body: thirdBody },
+      ]
+        .filter(({ body }) => text.includes(body))
+        .map(({ id }) => id);
+      const committedIds = h.store
+        .listDeliveryProjectionsForMonitor('docs-monitor', h.workspacePath)
+        .filter(({ firstNotifiedAt }) => firstNotifiedAt !== undefined)
+        .map(({ eventId }) => eventId);
+      expect
+        .soft(reserved.events.map(({ eventId }) => eventId))
+        .toEqual(renderedIds);
+      expect
+        .soft(new Set(committedIds))
+        .toEqual(new Set([...renderedIds, reminderId]));
+      expect
+        .soft(text.includes('more monitor updates are pending'))
+        .toBe(remainder === 'pending');
+      expect(reserveSpy.mock.calls.map(([, , maxEvents]) => maxEvents)).toEqual(
+        [2, 1],
+      );
+      expect(releaseSpy.mock.calls).toEqual([[oversizedReservationId]]);
+      expect(snapshots).toEqual([
+        [firstId, secondId, thirdId],
+        [],
+        [secondId, thirdId],
+        pendingIds,
+      ]);
+      expect(renderedIds).toEqual([secondId]);
+      expect(text).toContain(`${expectedReminder()} Run `);
+      expect(text.slice(text.lastIndexOf(expectedReminder()))).toContain(
+        ackInstruction,
+      );
+      expect(preview(h.sessionId).map(({ eventId }) => eventId)).toEqual(
+        pendingIds,
+      );
+      expect(moreDeferred).toBe(remainder === 'pending');
     },
   );
 });

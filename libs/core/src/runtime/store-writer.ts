@@ -5,7 +5,22 @@
  */
 import type { Database } from 'better-sqlite3';
 import type { InboxDb } from '../inbox/db.js';
-import { runRuntimeTransaction } from './runtime-transaction.js';
+import { eventTagsError, readEventTags } from './event-tags.js';
+import { POST_MONITOR_ID } from './message-policy.js';
+import {
+  EPHEMERAL_MONITOR_ID_PREFIX,
+  type MonitorDoctorReport,
+} from './types.js';
+import {
+  runRuntimeTransaction,
+  type SynchronousWriterCallback,
+  type WriterCallbackResult,
+} from './runtime-transaction.js';
+import type { PolicyNotifyState } from './notify-policy.js';
+import {
+  InvalidNotifyStateError,
+  readNotifyState,
+} from './notify-state-reader.js';
 
 /** Store lifetime owns the binding; transaction support never retains a dead store. */
 const connections = new WeakMap<object, Database>();
@@ -37,35 +52,113 @@ export function storeWriter(store: object): Database {
  * failed drain cannot expose recipients of events it never committed.
  * @internal
  */
-export function withStoreWriter<T>(store: object, action: () => T): T {
+export function withStoreWriter<Callback extends () => unknown>(
+  store: object,
+  action: SynchronousWriterCallback<Callback>,
+): WriterCallbackResult<Callback> {
   const client = storeWriter(store);
   if (client.inTransaction) {
     throw new Error('Notify edit requires an owned writer transaction.');
   }
-  const synchronous = (): T => {
-    const result = action();
-    if (result && typeof result === 'object' && 'then' in result) {
-      throw new Error('Notify edit writer callback must be synchronous.');
-    }
-    return result;
-  };
-  // The runtime guard rejects a thenable before COMMIT; the runner's
-  // compile-time Promise exclusion cannot be proven for an unconstrained `T`.
-  return runRuntimeTransaction(
-    store,
-    synchronous as Parameters<typeof runRuntimeTransaction<T>>[1],
-  );
+  return runRuntimeTransaction<Callback>(store, action, 'notify-edit');
 }
 
-/** Enumerate only this workspace's persisted holds, including missing definitions. @internal */
-export function heldMonitorIds(store: object, workspacePath: string): string[] {
-  // Row shape is fixed by the selected SQLite columns, rather than user input.
+/** Decode each route independently, including routes with no authored definition. @internal */
+export function* workspaceNotifyStates(
+  store: object,
+  workspacePath: string,
+): IterableIterator<{
+  monitorId: string;
+  state: PolicyNotifyState | InvalidNotifyStateError;
+  lastObservationAt?: Date;
+}> {
   const rows = storeWriter(store)
     .prepare(
-      "SELECT monitor_id FROM monitor_state WHERE workspace_path = ? AND (json_array_length(notify_state, '$.pendingDebounce.observations') > 0 OR json_array_length(notify_state, '$.pendingRollup.observations') > 0)",
+      'SELECT monitor_id, notify_state, last_observation_at FROM monitor_state WHERE workspace_path = ? ORDER BY monitor_id',
     )
-    .all(workspacePath) as { monitor_id: string }[];
-  return rows.map((row) => row.monitor_id);
+    .iterate(workspacePath) as Iterable<{
+    monitor_id: string;
+    notify_state: string;
+    last_observation_at: number | null;
+  }>;
+  for (const row of rows) {
+    let state: PolicyNotifyState | InvalidNotifyStateError;
+    try {
+      state = readNotifyState(row.notify_state, row.monitor_id, workspacePath);
+    } catch (error) {
+      if (!(error instanceof InvalidNotifyStateError)) throw error;
+      state = error;
+    }
+    yield {
+      monitorId: row.monitor_id,
+      state,
+      ...(row.last_observation_at === null
+        ? {}
+        : {
+            lastObservationAt: new Date(row.last_observation_at * 1000),
+          }),
+    };
+  }
+}
+
+/** Read timestamps and tag diagnostics using the session-less event scope. @internal */
+export function workspaceEventDiagnostics(
+  store: object,
+  workspacePath: string,
+): {
+  lastEvents: Map<string, Date>;
+  eventTagErrors: NonNullable<MonitorDoctorReport['eventTagErrors']>;
+} {
+  const rows = storeWriter(store)
+    .prepare(
+      `
+    SELECT id, monitor_id, workspace_path, created_at, tags FROM monitor_events
+    WHERE (workspace_path = ? OR workspace_path IS NULL)
+      AND monitor_id NOT LIKE ? AND monitor_id != ?
+    ORDER BY sequence
+  `,
+    )
+    .iterate(
+      workspacePath,
+      `${EPHEMERAL_MONITOR_ID_PREFIX}%`,
+      POST_MONITOR_ID,
+    ) as Iterable<{
+    id: string;
+    monitor_id: string;
+    workspace_path: string | null;
+    created_at: number;
+    tags: string;
+  }>;
+  const lastEvents = new Map<string, Date>();
+  const eventTagErrors: NonNullable<MonitorDoctorReport['eventTagErrors']> = [];
+  for (const row of rows) {
+    const timestamp = row.created_at * 1000;
+    const lastEventAt = lastEvents.get(row.monitor_id);
+    if (!lastEventAt || timestamp > lastEventAt.getTime()) {
+      lastEvents.set(row.monitor_id, new Date(timestamp));
+    }
+    if (readEventTags(row.tags) === undefined) {
+      eventTagErrors.push({
+        eventId: row.id,
+        monitorId: row.monitor_id,
+        workspacePath: row.workspace_path,
+        error: eventTagsError(row.id),
+      });
+    }
+  }
+  return { lastEvents, eventTagErrors };
+}
+
+/** Enumerate every persisted route for a declaration, including global owners' workspaces. @internal */
+export function monitorStateRoutes(
+  store: object,
+  monitorId: string,
+): (string | null)[] {
+  // Only fixed schema columns are decoded; source and envelope data stay in the store.
+  const rows = storeWriter(store)
+    .prepare('SELECT workspace_path FROM monitor_state WHERE monitor_id = ?')
+    .all(monitorId) as { workspace_path: string | null }[];
+  return rows.map((row) => row.workspace_path);
 }
 
 /**

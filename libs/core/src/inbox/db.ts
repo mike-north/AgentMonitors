@@ -272,6 +272,9 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
     'registration_sequence',
     'INTEGER',
   );
+  // An unbound session has no transport endpoint; old rows remain unbound.
+  addColumnIfMissing(sqlite, 'agent_sessions', 'control_socket_path', 'TEXT');
+  addColumnIfMissing(sqlite, 'agent_sessions', 'thread_id', 'TEXT');
 
   // Workspace-namespacing migration for `monitor_state` (issue #345 / #307).
   // Rebuilds the table under the `(monitor_id, workspace_path)` key while
@@ -408,6 +411,13 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   // missing so the per-recipient `net` collapse can read each event's strategy
   // at claim time; legacy rows keep NULL and are treated as `incremental`.
   addColumnIfMissing(sqlite, 'monitor_events', 'baseline_strategy', 'TEXT');
+  // Legacy events never grant permission to wake a session.
+  addColumnIfMissing(
+    sqlite,
+    'monitor_events',
+    'wake_on_delivery',
+    'INTEGER NOT NULL DEFAULT 0',
+  );
   const retainedTriggers = suspendMaterializationMigrationTriggers(sqlite);
   migrateEventMaterializationOrder(sqlite);
   // Additive migration (002 §2, unretained admission outcomes), after the order
@@ -417,6 +427,8 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   // outbox records where its observation was admitted. Older rows keep NULL
   // (admitted where they committed).
   addColumnIfMissing(sqlite, 'monitor_events', 'admission_sequence', 'INTEGER');
+  // Earlier rows lack acquisition provenance and retain their legacy timing rule.
+  addColumnIfMissing(sqlite, 'monitor_events', 'acquired_at_ms', 'INTEGER');
   // Additive migration (issue #451): a `monitor_events` table created before
   // this column existed lacks `definition_fingerprint`. Add it if missing so
   // `monitor explain` can detect pending events that predate the monitor's
@@ -483,6 +495,15 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   `);
 
   db.run(sql`
+    CREATE TABLE IF NOT EXISTS post_requests (
+      workspace_path TEXT NOT NULL,
+      request_key TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      PRIMARY KEY (workspace_path, request_key)
+    )
+  `);
+
+  db.run(sql`
     CREATE TABLE IF NOT EXISTS session_event_state (
       id TEXT PRIMARY KEY,
       session_id TEXT NOT NULL,
@@ -512,6 +533,31 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   );
   addColumnIfMissing(sqlite, 'session_event_state', 'interpret_reason', 'TEXT');
   addColumnIfMissing(sqlite, 'session_event_state', 'interpret_digest', 'TEXT');
+
+  addColumnIfMissing(
+    sqlite,
+    'session_event_state',
+    'message_retry_ms',
+    'INTEGER',
+  );
+  addColumnIfMissing(
+    sqlite,
+    'session_event_state',
+    'message_max_resurfaces',
+    'INTEGER NOT NULL DEFAULT 0',
+  );
+  addColumnIfMissing(
+    sqlite,
+    'session_event_state',
+    'message_claims',
+    'INTEGER NOT NULL DEFAULT 0',
+  );
+  addColumnIfMissing(
+    sqlite,
+    'session_event_state',
+    'message_due_at_ms',
+    'INTEGER',
+  );
 
   // Per-recipient baseline cursor + per-recipient delta (G10, 002 §1.1.2).
   db.run(sql`
@@ -571,6 +617,21 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
         session_id, monitor_id, object_key, COALESCE(workspace_path, '')
       )
   `);
+
+  // Bootstrap once from the original claim, never the last recap. Subsequent
+  // opens must preserve a later re-claim's cycle start. The surrounding schema
+  // transaction makes column creation and backfill atomic across openers.
+  if (!tableHasColumn(sqlite, 'session_event_state', 'claim_started_at_ms')) {
+    addColumnIfMissing(
+      sqlite,
+      'session_event_state',
+      'claim_started_at_ms',
+      'INTEGER',
+    );
+    sqlite.exec(`UPDATE session_event_state
+      SET claim_started_at_ms = first_notified_at * 1000
+      WHERE first_notified_at IS NOT NULL`);
+  }
 
   // Additive migration (G10, 002 §1.1.2): a `session_event_state` table created
   // before G10 lacks the per-recipient `diff_text` column. Add it if missing so
@@ -669,6 +730,7 @@ const MONITOR_EVENT_COLUMNS: readonly ColumnDefinition[] = [
   { name: 'diff_text', definition: 'TEXT' },
   { name: 'object_key', definition: 'TEXT' },
   { name: 'baseline_strategy', definition: 'TEXT' },
+  { name: 'wake_on_delivery', definition: 'INTEGER NOT NULL DEFAULT 0' },
   { name: 'query_scope', definition: "TEXT NOT NULL DEFAULT '{}'" },
   { name: 'tags', definition: "TEXT NOT NULL DEFAULT '[]'" },
   { name: 'created_at', definition: 'INTEGER NOT NULL' },

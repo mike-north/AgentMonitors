@@ -1,7 +1,6 @@
 /**
- * The Claude Code hook payload AgentMon reads from STDIN. Claude Code delivers
- * hook input as a JSON object on stdin (NOT environment variables); there is no
- * `CLAUDE_CODE_SESSION_ID` env var in a real hook invocation. Only the fields
+ * The hook payload AgentMon reads from STDIN. Hosts deliver
+ * hook input as a JSON object on stdin. Only the fields
  * the CLI consumes are typed; everything else is ignored.
  *
  * The same payload drives `hook deliver`, `session start`, and `session end` —
@@ -24,14 +23,16 @@ export interface HookPayload {
 }
 
 /**
- * Read ALL of stdin and parse it as a Claude Code hook payload (JSON). The read
+ * Read stdin and parse a host hook payload (JSON). The read
  * is **non-blocking against a missing stdin**: if stdin is a TTY (interactive /
  * no piped payload) we resolve `{}` immediately without consuming the stream, so
  * the command never hangs waiting for input that will not arrive. Any empty or
- * unparseable payload also resolves to `{}` — the caller treats a payload with
- * no `session_id` as "not a Claude session" and quietly exits 0.
+ * unparseable payload also resolves to `{}`. A supplied deadline bounds an
+ * incomplete stream; a partial payload is never accepted.
  */
-export async function readHookPayload(): Promise<HookPayload> {
+export async function readHookPayload(
+  timeoutMs?: number,
+): Promise<HookPayload> {
   const stdin = process.stdin;
   // No piped input (interactive TTY) → don't wait on the stream at all.
   if (stdin.isTTY) return {};
@@ -39,21 +40,46 @@ export async function readHookPayload(): Promise<HookPayload> {
   const raw = await new Promise<string>((resolve) => {
     let data = '';
     let settled = false;
-    const finish = (): void => {
+    const timer =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            finish(false);
+          }, timeoutMs);
+    const finish = (complete: boolean): void => {
       if (settled) return;
       settled = true;
-      resolve(data);
+      if (timer) clearTimeout(timer);
+      stdin.removeListener('data', onData);
+      stdin.removeListener('end', onEnd);
+      stdin.removeListener('error', onFailure);
+      stdin.removeListener('close', onFailure);
+      if (!complete) stdin.pause();
+      resolve(complete ? data : '');
+    };
+    const onData = (chunk: string): void => {
+      data += chunk;
+    };
+    const onEnd = (): void => {
+      finish(true);
+    };
+    const onFailure = (): void => {
+      finish(false);
     };
     stdin.setEncoding('utf8');
-    stdin.on('data', (chunk: string) => {
-      data += chunk;
-    });
-    stdin.on('end', finish);
+    stdin.on('data', onData);
+    stdin.on('end', onEnd);
     // If the stream errors or is otherwise unreadable, fall back to empty
     // rather than hanging or throwing.
-    stdin.on('error', finish);
+    stdin.on('error', onFailure);
+    stdin.on('close', onFailure);
   });
 
+  return parseHookPayload(raw);
+}
+
+/** Extract only host identity, workspace, and event strings from untrusted JSON. */
+export function parseHookPayload(raw: string): HookPayload {
   const trimmed = raw.trim();
   if (trimmed === '') return {};
   try {
@@ -63,7 +89,7 @@ export async function readHookPayload(): Promise<HookPayload> {
     // ignore everything else. A non-string `session_id` (e.g. `123`) must NOT
     // pass through — it would be truthy yet collapse hook-state paths and risk
     // session collisions. Coercing a non-string field to absent makes the caller
-    // treat it as "not a Claude session" and quietly exit.
+    // treat it as an invalid host session and quietly exit.
     const record = parsed as Record<string, unknown>;
     const pickString = (key: string): string | undefined => {
       const value = record[key];

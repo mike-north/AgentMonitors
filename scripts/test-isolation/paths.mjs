@@ -47,6 +47,7 @@ export function isolatedEnvironment(root, toolRoot = root) {
     AGENTMONITORS_DB: undefined,
     AGENTMONITORS_SOCKET: undefined,
     CLAUDE_PROJECT_DIR: undefined,
+    CODEX_HOME: undefined,
   };
 }
 

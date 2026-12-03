@@ -92,6 +92,16 @@ describe('createTranscriptConfirmer (006 §4.5.2)', () => {
     await expect(pending?.wait()).resolves.toBe(false);
   });
 
+  it('rejects an enqueue first observed after the confirmation deadline', async () => {
+    const pending = confirmer({
+      boundMs: 150,
+      onPoll: (poll) => {
+        if (poll === 2) appendFileSync(transcript, enqueueLine(ID));
+      },
+    }).begin(ID);
+    await expect(pending?.wait()).resolves.toBe(false);
+  });
+
   it('times out unconfirmed when the host writes nothing (no listener)', async () => {
     const pending = confirmer({ boundMs: 500 }).begin(ID);
     await expect(pending?.wait()).resolves.toBe(false);

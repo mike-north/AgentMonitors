@@ -174,6 +174,9 @@ const eventsListCommand = eventsCommand
             event.summary && event.summary !== event.title
               ? `  ${singleLineSafe(event.summary)}`
               : '';
+          const diagnostic = event.tagsError
+            ? `  ${singleLineSafe(event.tagsError)}`
+            : '';
           // Every human-text field below is untrusted (title, monitorId) --
           // sanitized via `singleLineSafe` so a hostile payload cannot forge an
           // extra row or emit a raw terminal escape sequence (issue #449
@@ -181,7 +184,7 @@ const eventsListCommand = eventsCommand
           // logic must not be fooled by two distinct strings that happen to
           // collapse to the same sanitized text).
           console.log(
-            `${event.id}  ${singleLineSafe(event.monitorId)}  ${event.urgency}  ${event.deliveryState ?? 'unread'}  ${singleLineSafe(event.title)}${detail}`,
+            `${event.id}  ${singleLineSafe(event.monitorId)}  ${event.urgency}  ${event.messageState ?? event.deliveryState ?? 'unread'}  ${singleLineSafe(event.title)}${detail}${diagnostic}`,
           );
         }
       } catch (error) {
