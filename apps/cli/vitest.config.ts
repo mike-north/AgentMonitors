@@ -8,7 +8,11 @@ export default defineConfig({
     // A suite that discovers zero test files MUST fail rather than report a
     // false green (issue #288) — see scripts/vitest-pass-with-no-tests.test.ts.
     passWithNoTests: false,
-    // Run tests that need CPU isolation via vitest.serial.config.ts.
-    exclude: [...configDefaults.exclude, ...serialTestFiles],
+    // CPU-isolated suites run in their own serial and uncached smoke targets.
+    exclude: [
+      ...configDefaults.exclude,
+      ...serialTestFiles,
+      'src/commands/cli.docker.test.ts',
+    ],
   },
 });

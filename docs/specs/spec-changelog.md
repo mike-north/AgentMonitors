@@ -15,6 +15,12 @@ Mutation inspection commands include the contacted socket and the owning session
 The check preserves the socket's original directory for relative paths. The exit-code table
 scopes both connection-failure rows to manual commands, with separate retry and diagnostic JSON routing.
 
+## 2026-12-03 — Bounded Docker smoke discovery (004 §2.10)
+
+The Docker install smoke records a skip when its reachability probe fails or exceeds
+its five-second deadline, which terminates the client with SIGKILL. The serial CI job
+includes the uncached smoke.
+
 ## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
 
 The cap diagnostic follows the delivery's post-reservation recheck, including a count-free
@@ -276,6 +282,12 @@ remediation; the latter uses exit 3 and stderr text, with inspection commands fo
 Read-only commands identify the unanswered socket as resolved for that request, independent of
 later workspace coordination edits. Retry repairs also use exit 3 for unknown
 outcomes while retaining their output routing and prohibition on in-process writes.
+
+## 2026-11-25 — Uncached Docker install smoke (004 §2.10 and §2.14)
+
+CI and `pnpm verify` run the live Docker install smoke as `test:docker-smoke` immediately after
+`test:serial`. The smoke checks Docker reachability on every invocation and never replays a cached
+result. The serial daemon suite remains cached with the standard test environment fingerprint.
 
 ## 2026-11-25 — Skipped truncated posts keep scheduled offers (002 §7.2, 006 §4.5)
 
