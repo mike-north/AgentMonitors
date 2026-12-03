@@ -8,6 +8,7 @@ import {
   chmodSync,
   readdirSync,
   statSync,
+  symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -290,7 +291,7 @@ function unreadEventCount(hostSessionId: string): number {
 }
 
 describe('daemon reaper heartbeat lease (issue #435 Option A)', () => {
-  it('a live channel heartbeat keeps a dormant-session daemon alive AND still ticking', async () => {
+  it('a live channel heartbeat through a socket symlink keeps a dormant-session daemon alive and ticking', async () => {
     const daemon = await startDaemon();
     try {
       const hostSessionId = 'idle-listener';
@@ -298,7 +299,13 @@ describe('daemon reaper heartbeat lease (issue #435 Option A)', () => {
       // A fresh channel heartbeat (updatedAt = now, 30s TTL) — the idle
       // listener's channel server is alive. One seed stays non-stale for the
       // whole short test; no refresh loop needed.
-      seedChannelHeartbeat(hostSessionId, new Date());
+      const socketLink = path.join(workspace, 'socket-link');
+      symlinkSync(path.dirname(socketPath), socketLink);
+      seedChannelHeartbeat(
+        hostSessionId,
+        new Date(),
+        path.join(socketLink, path.basename(socketPath)),
+      );
 
       // Wait well past the 1s reap window (5x). Without Option A the daemon
       // would have reaped seconds ago (dormant session, openCount 0).

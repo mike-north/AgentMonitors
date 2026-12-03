@@ -14,6 +14,8 @@ import {
   waitForDetachIdentityProof,
 } from './daemon.js';
 import { callDaemon, daemonAvailable } from '../daemon-ipc.js';
+import * as daemonIpc from '../daemon-ipc.js';
+import { daemonCommand } from './daemon.js';
 import { transportRegistryDir } from '../transport-heartbeat.js';
 import type { SpawnedDaemon } from '../detached-spawn.js';
 
@@ -23,6 +25,7 @@ import type { SpawnedDaemon } from '../detached-spawn.js';
 // by vitest to the top of the module) since ESM module namespaces are otherwise
 // non-configurable and cannot be `vi.spyOn`'d directly per-test.
 vi.mock('node:fs', { spy: true });
+vi.mock('../daemon-ipc.js', { spy: true });
 
 const tempRoots: string[] = [];
 
@@ -38,6 +41,45 @@ afterEach(() => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it('accepts a short positive reap interval at daemon admission', async () => {
+  vi.spyOn(daemonIpc, 'daemonAvailable').mockResolvedValue(true);
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {
+    // Capture admission diagnostics without printing them.
+  });
+  const previousExitCode = process.exitCode;
+  try {
+    await daemonCommand.parseAsync(['run', '--reap-after-ms', '1'], {
+      from: 'user',
+    });
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('daemon is already running'),
+    );
+  } finally {
+    process.exitCode = previousExitCode;
+  }
+});
+
+it.each(['0', '40000'])(
+  'accepts reap interval %s at daemon admission',
+  async (value) => {
+    vi.spyOn(daemonIpc, 'daemonAvailable').mockResolvedValue(true);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Capture admission diagnostics without printing them.
+    });
+    const previousExitCode = process.exitCode;
+    try {
+      await daemonCommand.parseAsync(['run', '--reap-after-ms', value], {
+        from: 'user',
+      });
+      expect(error).toHaveBeenCalledWith(
+        expect.stringContaining('daemon is already running'),
+      );
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+  },
+);
 
 /** Validation skips must remain visible even when a continuous tick emits nothing. */
 it('logs the config diagnostic for an otherwise silent continuous tick', async () => {
@@ -201,12 +243,7 @@ describe('runLoop — reap registry scan runs only when the lease could matter (
     }
   });
 
-  // The other half of the same finding (PR #461 thread 3632150387): the scan is
-  // ALSO wasted while a session is active. `shouldReap` short-circuits to
-  // `reap: false` on `openCount > 0` before it ever consults `channelAttached`,
-  // so a channel lease cannot change the outcome then — reading the registry
-  // every tick with an active session is pure I/O for a value that is ignored.
-  it('never reads the transport registry directory while a session is active (reaping enabled)', async () => {
+  it('observes channel evidence while a session is active (reaping enabled)', async () => {
     const dir = tempDir();
     const monitorsDir = path.join(dir, '.claude', 'monitors');
     mkdirSync(monitorsDir, { recursive: true });
@@ -214,8 +251,7 @@ describe('runLoop — reap registry scan runs only when the lease could matter (
     const registryDir = transportRegistryDir();
     const readdirSpy = vi.mocked(readdirSync);
 
-    // Reaping ENABLED this time — so only an open session, not `reapAfterMs`,
-    // can gate the scan away.
+    // Active sessions still need their channel evidence recorded for later.
     const loopPromise = runLoop(
       monitorsDir,
       dir,
@@ -247,16 +283,13 @@ describe('runLoop — reap registry scan runs only when the lease could matter (
         { socketPath },
       );
 
-      // Clear only AFTER the session is open, so startup reads (unrelated) do
-      // not count; then prove the reaper does not touch the registry across
-      // several subsequent ticks while the session stays active.
+      // Count only reads after the session is open.
       readdirSpy.mockClear();
-      await new Promise((resolve) => setTimeout(resolve, 200));
-
-      const registryReads = readdirSpy.mock.calls.filter(
-        (call) => call[0] === registryDir,
+      await vi.waitFor(() =>
+        expect(
+          readdirSpy.mock.calls.some((call) => call[0] === registryDir),
+        ).toBe(true),
       );
-      expect(registryReads).toHaveLength(0);
     } finally {
       await callDaemon('stop', {}, { socketPath }).catch(() => undefined);
       await loopPromise;

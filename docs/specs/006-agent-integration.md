@@ -1921,7 +1921,9 @@ report a perfectly healthy setup as dead during any human pause.
 opportunistically on the WRITE path only (never on read, per the paragraph above); a record found
 expired-past-its-own-TTL is still returned to whichever reader observed it in the meantime (so the ONE
 report that catches it still reports `heartbeat-stale` accurately, potentially across many `doctor`
-runs), but its backing file is removed the next time ANY transport on the machine writes a heartbeat.
+runs), but its backing file is removed on a subsequent transport write. A readable channel record
+is retained until its lease has been stale for the channel TTL plus one refresh period, so another
+transport's write cannot erase evidence needed by the daemon's reaping grace.
 Without this, an uncleanly-killed transport's file would sit on disk forever — every subsequent
 `doctor` run in that workspace would fail `[heartbeat-stale]` permanently, even long after no lead
 session was ever open again, which is precisely the "cry wolf on nothing actually open" outcome the
@@ -2151,18 +2153,18 @@ workspace counts as reaper activity**, so the daemon stays alive and ticking whi
 is attached, even after the session it serves has gone dormant. The reaping contract itself lives in
 [002 §10.2](./002-runtime-delivery.md); the properties that matter to the channel transport are:
 
-- **It is the TTL lease, not a registration flag.** Staleness is re-evaluated against `now` on every
-  reap check, so a channel server that dies uncleanly stops counting within its (short, tens-of-
-  seconds) TTL and reaping resumes. An orphaned channel server (issue #426) can therefore never pin
-  the daemon alive forever — the whole reason the channel's TTL is short (§12.2) rather than the
-  hook's day-long one.
+- **The grace is bounded.** Staleness is re-evaluated on every reap check. Once a matching heartbeat
+  has been stale for the channel TTL plus one refresh period, it no longer prevents reaping; the
+  ordinary idle interval and boot grace still apply. Evidence observed by the daemon remains effective
+  until that deadline even if the record is removed. A channel never observed and with no record adds
+  no delay to ordinary reaping.
 - **Only the `channel` transport qualifies.** A `hook` heartbeat's 24h TTL would keep the daemon
   alive for a day after a session ended; the hook path is self-healing and needs no persistent
   daemon between prompts, so it never exempts.
 - **The channel writer must keep the lease fresh.** `channel serve` already rewrites its heartbeat on
   every poll (default 3s) — an order of magnitude inside the 30s TTL — and removes it on clean
-  shutdown, so an attached, healthy channel continuously renews the lease while a cleanly-closed one
-  releases it immediately (§12.2.1).
+  shutdown, so an attached, healthy channel continuously renews the lease (§12.2.1). Previously
+  observed evidence remains subject to the same bounded grace after clean shutdown.
 - **The heartbeat must name THIS daemon's own socket, not merely this workspace.** Two daemon
   instances can independently resolve the same `workspacePath` (e.g. a stale/orphaned daemon left
   from a prior boot). The reaper therefore compares `heartbeat.socketPath` against its own socket
@@ -2182,7 +2184,9 @@ is attached, even after the session it serves has gone dormant. The reaping cont
 - **The workspace/socket binding comparison is one shared predicate** (`heartbeatMatchesBinding`,
   `apps/cli/src/transport-heartbeat.ts`), used both here and by `transport-health`'s binding checks,
   so "does this heartbeat belong to this daemon/workspace" cannot silently diverge between the two
-  call sites.
+  call sites. Existing workspace and socket paths resolve through symlinks on both sides; if
+  resolution fails, the absolute normalized spelling is used. This also applies to older records.
+  Every positive reap interval remains valid; zero disables reaping.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 

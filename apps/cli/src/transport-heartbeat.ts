@@ -7,6 +7,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   type BigIntStats,
 } from 'node:fs';
@@ -146,6 +147,15 @@ export interface TransportHeartbeat {
  * dead within a single agent turn rather than after minutes of silence.
  */
 export const CHANNEL_HEARTBEAT_TTL_MS = 30_000;
+
+/** Refresh cadence leaves two opportunities to renew before the channel lease expires. */
+export const CHANNEL_HEARTBEAT_REFRESH_MS = Math.floor(
+  CHANNEL_HEARTBEAT_TTL_MS / 3,
+);
+
+/** Retain stale channel evidence for a lease and refresh period before reaping. */
+export const CHANNEL_REAP_STALE_GRACE_MS =
+  CHANNEL_HEARTBEAT_TTL_MS + CHANNEL_HEARTBEAT_REFRESH_MS;
 
 /** A Codex turn observation cannot outlive its push heartbeat lease. */
 export const CODEX_PUSH_VERIFICATION_TTL_MS = CHANNEL_HEARTBEAT_TTL_MS;
@@ -728,7 +738,10 @@ function reapHeartbeatFileIfExpired(filePath: string, now: Date): void {
       parsed = undefined;
     }
     const expired = canReadHeartbeatRecord(parsed)
-      ? isHeartbeatStale(parsed, now)
+      ? isHeartbeatStale(parsed, now) &&
+        (parsed.transport !== 'channel' ||
+          (channelReapProtectionUntil(parsed, now) ?? -Infinity) <
+            now.getTime())
       : BigInt(now.getTime()) * 1_000_000n - identity.mtimeNs >
         BigInt(UNREADABLE_HEARTBEAT_REAP_AGE_MS) * 1_000_000n;
     if (!expired) {
@@ -759,9 +772,34 @@ function reapHeartbeatFileIfExpired(filePath: string, now: Date): void {
  */
 export const HEARTBEAT_FUTURE_TOLERANCE_MS = 5_000;
 
-/** Compare socket spellings using the same lexical identity as heartbeat binding. */
+/** Bound reaping after a channel lease lapses without trusting invalid future timestamps. */
+export function channelReapProtectionUntil(
+  heartbeat: TransportHeartbeat,
+  now: Date,
+): number | undefined {
+  if (heartbeat.transport !== 'channel') return undefined;
+  const updatedAt = Date.parse(heartbeat.updatedAt);
+  if (
+    !Number.isFinite(updatedAt) ||
+    updatedAt - now.getTime() > HEARTBEAT_FUTURE_TOLERANCE_MS
+  )
+    return undefined;
+  return updatedAt + heartbeat.ttlMs + CHANNEL_REAP_STALE_GRACE_MS;
+}
+
+/** Resolve existing identities while preserving a usable spelling for missing paths. */
+function bindingPath(value: string): string {
+  const resolved = path.resolve(value);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/** Compare socket spellings using the same identity as heartbeat binding. */
 export function socketPathsMatch(left: string, right: string): boolean {
-  return path.resolve(left) === path.resolve(right);
+  return bindingPath(left) === bindingPath(right);
 }
 
 /**
@@ -771,20 +809,17 @@ export function socketPathsMatch(left: string, right: string): boolean {
  * daemon/workspace" (issue #435 review, PR #461): the daemon's reap check and
  * `transport-health`'s socket-mismatch check each independently compared
  * `workspacePath`/`socketPath`, one via `path.resolve` on both sides and the
- * other via raw string equality, which meant a trailing slash or a `./`
- * segment could make the same binding look matched in one place and
- * mismatched in the other. `path.resolve` is applied to both sides on both
- * fields so that kind of textual noise never causes a false mismatch.
- * Symlink/realpath resolution is deliberately NOT applied here — a workspace
- * or socket path reached through a symlink is tracked as a separate concern.
+ * other via raw string equality. Existing paths are resolved through symlinks
+ * on both sides; missing or inaccessible paths retain their resolved spelling.
+ * Resolution at comparison also supports records written by older processes.
  */
 export function heartbeatMatchesBinding(
   heartbeat: TransportHeartbeat,
   binding: { workspacePath: string; socketPath: string },
 ): boolean {
   return (
-    path.resolve(heartbeat.workspacePath) ===
-      path.resolve(binding.workspacePath) &&
+    bindingPath(heartbeat.workspacePath) ===
+      bindingPath(binding.workspacePath) &&
     socketPathsMatch(heartbeat.socketPath, binding.socketPath)
   );
 }

@@ -16,6 +16,7 @@ import os from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import { ensurePrivateDir } from '@agentmonitors/core';
+import { shouldReap } from './reap-decision.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CHANNEL_HEARTBEAT_TTL_MS,
@@ -23,6 +24,7 @@ import {
   TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
   UNREADABLE_HEARTBEAT_REAP_AGE_MS,
   canReadHeartbeatRecord,
+  channelReapProtectionUntil,
   heartbeatMatchesBinding,
   initializeTransportRegistry,
   isHeartbeatStale,
@@ -286,9 +288,11 @@ describe('candidate failure isolation', () => {
       if (!name) throw new Error('missing heartbeat');
 
       expect(readTransportHeartbeatsResult().readFailed).toBe(false);
-      reapExpiredHeartbeats(new Date(now.getTime() + ttlMs));
+      const grace =
+        CHANNEL_HEARTBEAT_TTL_MS + Math.floor(CHANNEL_HEARTBEAT_TTL_MS / 3);
+      reapExpiredHeartbeats(new Date(now.getTime() + ttlMs + grace));
       expect(readdirSync(transportRegistryDir())).toEqual([name]);
-      reapExpiredHeartbeats(new Date(now.getTime() + ttlMs + 1));
+      reapExpiredHeartbeats(new Date(now.getTime() + ttlMs + grace + 1));
       expect(readdirSync(transportRegistryDir())).toEqual([]);
     },
   );
@@ -333,7 +337,7 @@ describe('identity-checked heartbeat cleanup', () => {
 
   it('retains an equal-size equal-mtime replacement published before lstat when inode numbers are unavailable', () => {
     const now = new Date('2026-11-25T12:00:00Z');
-    const old = new Date(now.getTime() - CHANNEL_HEARTBEAT_TTL_MS - 1000);
+    const old = new Date(now.getTime() - 3 * CHANNEL_HEARTBEAT_TTL_MS);
     const input = {
       transport: 'channel' as const,
       workspacePath: WORKSPACE,
@@ -1220,6 +1224,23 @@ describe('heartbeat key collisions (issue #425 review)', () => {
 });
 
 describe('opportunistic registry GC (issue #425 review)', () => {
+  it('retains a stale channel record throughout the reap protection window', () => {
+    const now = new Date('2026-07-19T11:00:00.000Z');
+    writeTransportHeartbeat({
+      transport: 'channel',
+      workspacePath: WORKSPACE,
+      socketPath: SOCKET,
+      now,
+    });
+    const deadline =
+      now.getTime() +
+      2 * CHANNEL_HEARTBEAT_TTL_MS +
+      CHANNEL_HEARTBEAT_TTL_MS / 3;
+    reapExpiredHeartbeats(new Date(deadline - 1));
+    expect(readTransportHeartbeats()).toHaveLength(1);
+    reapExpiredHeartbeats(new Date(deadline + 1));
+    expect(readTransportHeartbeats()).toHaveLength(0);
+  });
   it('reaps an expired-past-TTL record from disk while still reporting it for THIS read', () => {
     const writtenAt = new Date('2026-07-19T11:00:00.000Z');
     writeTransportHeartbeat({
@@ -1584,6 +1605,96 @@ describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
         socketPath: SOCKET,
       }),
     ).toBe(true);
+  });
+
+  it('keeps a channel attached through symlinked workspace and socket paths', () => {
+    const real = path.join(dataHome, 'real');
+    const link = path.join(dataHome, 'link');
+    mkdirSync(real);
+    symlinkSync(real, link);
+    const socket = path.join(real, 'daemon.sock');
+    writeFileSync(socket, 'socket identity');
+    const attached = heartbeatMatchesBinding(
+      heartbeat({
+        workspacePath: link,
+        socketPath: path.join(link, 'daemon.sock'),
+      }),
+      { workspacePath: real, socketPath: socket },
+    );
+    expect(
+      shouldReap({
+        openCount: 0,
+        channelAttached: attached,
+        hasSeenSession: true,
+        idleSince: 0,
+        now: 100_000,
+        reapAfterMs: 40_000,
+        bootGraceMs: 0,
+      }).reap,
+    ).toBe(false);
+  });
+
+  it('compares missing paths by their resolved spelling without throwing', () => {
+    const missing = path.join(dataHome, 'missing');
+    expect(
+      heartbeatMatchesBinding(
+        heartbeat({ workspacePath: missing, socketPath: missing }),
+        {
+          workspacePath: path.join(dataHome, '.', 'missing'),
+          socketPath: missing,
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it('derives bounded channel protection from the declared lease and rejects invalid timestamps', () => {
+    const now = new Date('2026-07-19T12:01:00.000Z');
+    expect(channelReapProtectionUntil(heartbeat(), now)).toBe(
+      Date.parse('2026-07-19T12:00:00.000Z') +
+        2 * CHANNEL_HEARTBEAT_TTL_MS +
+        Math.floor(CHANNEL_HEARTBEAT_TTL_MS / 3),
+    );
+    expect(
+      channelReapProtectionUntil(heartbeat({ updatedAt: 'bad' }), now),
+    ).toBeUndefined();
+    expect(
+      channelReapProtectionUntil(
+        heartbeat({ updatedAt: '2099-01-01T00:00:00.000Z' }),
+        now,
+      ),
+    ).toBeUndefined();
+    expect(
+      channelReapProtectionUntil(heartbeat({ transport: 'hook' }), now),
+    ).toBeUndefined();
+  });
+
+  it('keeps a stale matching channel from reaping until its grace expires', () => {
+    const record = heartbeat();
+    const now =
+      Date.parse(record.updatedAt) +
+      CHANNEL_HEARTBEAT_TTL_MS +
+      CHANNEL_HEARTBEAT_TTL_MS / 3;
+    expect(
+      heartbeatMatchesBinding(record, {
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+      }),
+    ).toBe(true);
+    const until = channelReapProtectionUntil(record, new Date(now));
+    expect(until).toBeDefined();
+    if (until === undefined) throw new Error('missing channel protection');
+    const input = {
+      openCount: 0,
+      channelAttached: false,
+      channelProtectedUntil: until,
+      hasSeenSession: true,
+      idleSince: now - 1000,
+      now,
+      reapAfterMs: 1,
+      bootGraceMs: 0,
+    };
+    expect(shouldReap(input).reap).toBe(false);
+    expect(shouldReap({ ...input, now: until }).reap).toBe(true);
   });
 
   it('matches through a trailing slash on either side', () => {

@@ -1418,7 +1418,7 @@ and `unref`'d, so it outlives the shell that started it; `daemon stop` reaches i
 
 **Signal handling:** `SIGINT` and `SIGTERM` trigger a graceful stop (closes the socket, exits the loop).
 
-**Idle reaping:** after each tick, counts active sessions for the workspace. If none have been active continuously for `--reap-after-ms` ms, the daemon stops itself. Disabled when `--reap-after-ms 0`.
+**Idle reaping:** after each tick, counts active sessions for the workspace. If none have been active continuously for `--reap-after-ms` ms, the daemon stops itself, subject to the channel heartbeat and boot grace described in [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a). Zero disables reaping; any positive interval is accepted. Recent matching channel evidence grants a bounded grace even after its lease expires.
 
 **Stdout per tick (when events emitted _or_ one or more monitors errored):**
 `Emitted <n> event(s) from <n> monitor(s).` — when one or more monitors' `observe()` errored, the
@@ -2548,9 +2548,10 @@ a bare status glyph.
 on the **write path only** — never on read. `doctor` (and every other reader) only ever reads the
 registry; a record found to be expired past its own declared TTL is reported accurately in that run's
 verdict (`[heartbeat-stale]`) but is never removed as a side effect of being read. Reaping instead
-happens the next time a transport actually WRITES a heartbeat (`writeTransportHeartbeat`, e.g. the
+happens on a subsequent transport heartbeat write (`writeTransportHeartbeat`, e.g. the
 next `channel serve` poll or `hook deliver` invocation anywhere on the machine) — a live process
-re-registering is the genuine reconciliation event; a bystander's read is not. Without this, a
+re-registering is the genuine reconciliation event; a bystander's read is not. Stale channel
+records remain until their reaping grace expires (006 §12.8). Without cleanup, a
 transport that dies without cleanup (SIGKILL, host crash — the exact case the TTL exists for) would
 leave its record on disk forever, and every future `doctor` run in that workspace would report
 `[heartbeat-stale]` permanently, including with no lead session ever open again — directly
