@@ -66,7 +66,9 @@ it('scopes explain and hook counts for a shared session while retaining global e
 }) => {
   const root = mkdtempSync(path.join(tmpdir(), 'workspace-diagnosis-'));
   const dbPath = path.join(root, 'state.db');
-  const workspaces = [path.join(root, 'a'), path.join(root, 'b')];
+  const workspaceA = path.join(root, 'a');
+  const workspaceB = path.join(root, 'b');
+  const workspaces = [workspaceA, workspaceB];
   for (const workspace of workspaces) {
     const dir = path.join(workspace, 'monitors', 'shared');
     mkdirSync(dir, { recursive: true });
@@ -110,8 +112,8 @@ it('scopes explain and hook counts for a shared session while retaining global e
       queryScope: {},
       createdAt: new Date(),
     });
-  const a = insert(workspaces[0]!, 'normal');
-  const b = insert(workspaces[1]!, 'low');
+  const a = insert(workspaceA, 'normal');
+  const b = insert(workspaceB, 'low');
   const global = insert(null, 'normal');
   runtime.claimDelivery(session.id, 'turn-interruptible');
   runtime.claimDelivery(session.id, 'turn-idle');
