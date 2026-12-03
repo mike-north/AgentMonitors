@@ -79,7 +79,7 @@ const perPrJobs: Readonly<Record<string, readonly string[]>> = {
     'pnpm test:standalone-consumer',
     'pnpm test:e2e-fresh-install-hooks',
   ],
-  'serial-tests': ['pnpm test:serial'],
+  'serial-tests': ['pnpm test:serial', 'pnpm test:docker-smoke'],
   'script-tests': ['pnpm build', 'pnpm test:scripts'],
 };
 
@@ -90,6 +90,7 @@ const localOrder = [
   'pnpm check:api-report',
   'pnpm test',
   'pnpm test:serial',
+  'pnpm test:docker-smoke',
   'pnpm test:scripts',
   'pnpm test:standalone-consumer',
   'pnpm test:e2e-fresh-install-hooks',
@@ -270,6 +271,7 @@ describe('local verification gate (issue #458)', () => {
 
   it.each([
     'test:serial',
+    'test:docker-smoke',
     'test:standalone-consumer',
     'check:api-report',
     'test:scripts',
@@ -359,6 +361,7 @@ describe('local verification gate (issue #458)', () => {
     expect(notice).toMatch(/^echo '[^']+'$/);
     for (const name of [
       'test:serial',
+      'test:docker-smoke',
       'test:scripts',
       'test:standalone-consumer',
       'test:e2e-fresh-install-hooks',
