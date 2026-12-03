@@ -50,10 +50,9 @@ function contentValue(value: string): string {
 export const MAX_CHANNEL_CONTENT = 20_000;
 
 /**
- * Appended to `content` when the channel deferred some settled high-urgency
- * events beyond this push's ceiling (`options.moreDeferred` on
- * {@link renderChannelEvent}) — the deferred events stay pending and
- * re-deliver on a later poll (006 §5.5). Deliberately bracket-free (no
+ * Appended to `content` when settled high-urgency work remains pending after
+ * the push's reservation. It can surface on a later poll (006 §5.5).
+ * Deliberately bracket-free (no
  * `<`/`>`/`[`/`]`) so it never needs `contentValue` sanitization itself: a
  * marker that had to be stripped of its own punctuation would render
  * confusingly (e.g. missing brackets around a command name).
@@ -191,6 +190,21 @@ function buildChannelReminderActionStep(
 }
 
 /**
+ * Render the coalesced reminder footer used to size and emit a channel delivery.
+ *
+ * @internal
+ */
+export function renderChannelReminderFooter(
+  reminder: string | undefined,
+  sessionId: string,
+  socketPath?: string,
+): string {
+  return reminder
+    ? `\n\n${contentValue(reminder)}${buildChannelReminderActionStep(sessionId, socketPath)}`
+    : '';
+}
+
+/**
  * How many WHOLE high-urgency event blocks (from `events`, oldest-first) a
  * channel push can render under {@link MAX_CHANNEL_CONTENT} (006 §5.5). Mirrors
  * the hook-deliver transport's `packEventsUnderCap` (`hook-deliver-render.ts`,
@@ -285,12 +299,9 @@ export function resolveChannelClaimFit(
 /** Optional signals for {@link renderChannelEvent}. */
 export interface RenderChannelEventOptions {
   /**
-   * The channel deferred additional settled high-urgency events beyond the
-   * ones in this claim (`packChannelEventsUnderCap` sized the claim to fewer
-   * than the full settled-high preview): they were left unclaimed to re-deliver
-   * on a later poll, so the rendered `content` MUST carry
-   * {@link CHANNEL_DEFERRED_MARKER} even though every event IN this claim
-   * fits.
+   * Settled high-urgency work remains unreserved after this delivery's
+   * reservation. The output carries {@link CHANNEL_DEFERRED_MARKER}, including
+   * for a reminder-only claim.
    */
   moreDeferred?: boolean;
   /**
@@ -386,6 +397,20 @@ export function renderChannelEvent(
   content: string;
   meta: Record<string, string>;
 } {
+  const { content, meta } = renderChannelEventWithCoverage(claim, options);
+  return { content, meta };
+}
+
+/** Render a channel push and identify the event whose body was truncated. */
+export function renderChannelEventWithCoverage(
+  claim: DeliveryClaim,
+  options: RenderChannelEventOptions = {},
+): {
+  content: string;
+  meta: Record<string, string>;
+  presentedCount: number;
+  truncatedEventId?: string;
+} {
   // Body-injection claim → render the concrete event blocks (title + monitor
   // body + bounded change summary), matching the hook path. Reminder claim (no
   // events) → the coalesced advisory message, kept generic. Boundedness is
@@ -394,8 +419,10 @@ export function renderChannelEvent(
   // defense-in-depth ceiling enforcement (issue #442): sizing upstream cannot
   // rule out every over-cap case (see the doc comment above).
   let content: string;
+  let presentedCount = 0;
+  let truncatedEventId: string | undefined;
+  const moreDeferred = options.moreDeferred ?? false;
   if (claim.events.length > 0) {
-    const moreDeferred = options.moreDeferred ?? false;
     const blocks = claim.events.map((event) =>
       buildEventBlock(event, contentValue),
     );
@@ -412,12 +439,11 @@ export function renderChannelEvent(
     // pointing at the `agentmon_ack` MCP tool — never the hook's CLI ack verb),
     // exactly as the reminder-only branch below does, so the coalesced reminder
     // is self-sufficient and actionable on the channel surface too.
-    const reminderFooter = claim.coalescedReminder
-      ? `\n\n${contentValue(claim.coalescedReminder)}${buildChannelReminderActionStep(
-          claim.sessionId,
-          options.socketPath,
-        )}`
-      : '';
+    const reminderFooter = renderChannelReminderFooter(
+      claim.coalescedReminder,
+      claim.sessionId,
+      options.socketPath,
+    );
     const effectiveCap = MAX_CHANNEL_CONTENT - reminderFooter.length;
     const fit = resolveChannelClaimFit(
       claim.events,
@@ -426,11 +452,13 @@ export function renderChannelEvent(
     );
     if (fit.whole.includedCount === blocks.length && !moreDeferred) {
       // Every claimed block fits and nothing was deferred → no marker.
+      presentedCount = fit.whole.includedCount;
       content = fit.whole.text + reminderFooter;
     } else if (fit.reserved.includedCount >= 1) {
       // A marker is needed (some claimed blocks did not fit here, and/or the
       // caller deferred more): repack reserving marker room so no INCLUDED
       // block is cut.
+      presentedCount = fit.reserved.includedCount;
       content = fit.reserved.text + CHANNEL_DEFERRED_MARKER + reminderFooter;
     } else {
       // Even the first block alone exceeds (cap − marker): mid-truncate it
@@ -464,6 +492,8 @@ export function renderChannelEvent(
       // {@link MAX_CHANNEL_CONTENT} by `appendMarkerWithinCap`'s
       // marker-length budget, which is computed from the COMBINED marker's
       // actual length.
+      presentedCount = 1;
+      truncatedEventId = claim.events[0]?.eventId;
       const firstBlock = blocks[0] ?? '';
       const truncatedMarker = buildChannelTruncatedMarker(
         claim.sessionId,
@@ -492,11 +522,13 @@ export function renderChannelEvent(
       claim.sessionId,
       options.socketPath,
     );
-    content = truncateWithMarker(
-      `${contentValue(claim.message)}${actionStep}`,
-      MAX_CHANNEL_CONTENT,
-      buildChannelTruncatedMarker(claim.sessionId, options.socketPath),
-    );
+    const pendingSuffix = moreDeferred ? CHANNEL_DEFERRED_MARKER : '';
+    content =
+      truncateWithMarker(
+        `${contentValue(claim.message)}${actionStep}`,
+        MAX_CHANNEL_CONTENT - pendingSuffix.length,
+        buildChannelTruncatedMarker(claim.sessionId, options.socketPath),
+      ) + pendingSuffix;
   }
 
   // A reminder claim carries no concrete events (`events: []`), so `event_count`
@@ -553,5 +585,10 @@ export function renderChannelEvent(
     }
   }
 
-  return { content, meta };
+  return {
+    content,
+    meta,
+    presentedCount,
+    ...(truncatedEventId ? { truncatedEventId } : {}),
+  };
 }

@@ -18,6 +18,7 @@ import type {
   ObservationSource,
 } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 
 /** Promise barriers expose actual source pulls and polling without timing guesses. */
@@ -149,14 +150,16 @@ function fixture() {
       `---\nwatch:\n  type: batch-teardown\n  interval: 1h\nbaseline-strategy: incremental\n${policy}---\nCaptured handling\n`,
     );
   edit('notify:\n  strategy: debounce\n  settle-for: 1h\n');
-  const key = JSON.stringify([root, 'held']);
-  const internals = runtime as unknown as {
-    activeWatchers: Map<string, symbol>;
-    watchPolicies: Map<string, unknown>;
-    watchPolicyWaiters: Map<string, Set<() => void>>;
-    retainNotifyPolicy(id: string, workspace: string): void;
-    releaseNotifyPolicy(id: string, workspace: string): void;
-  };
+  const scope = { workspacePath: root, monitorId: 'held' };
+  const admission = sourceAdmissionFor(runtime);
+  const ownership = () =>
+    admission
+      .snapshot()
+      .find(
+        ({ scope: candidate }) =>
+          scope.workspacePath === candidate.workspacePath &&
+          scope.monitorId === candidate.monitorId,
+      );
   function watched(index: number) {
     const entry = sources[index];
     if (!entry) throw new Error('Source is not ready');
@@ -165,7 +168,7 @@ function fixture() {
   return {
     root,
     dir,
-    key,
+    scope,
     runtime,
     registry,
     source,
@@ -178,7 +181,8 @@ function fixture() {
     errors,
     pollStarted,
     pollResult,
-    internals,
+    admission,
+    ownership,
     watched,
     get calls() {
       return calls;
@@ -225,7 +229,7 @@ function fixture() {
       throw new Error(`Timed out waiting for ${label}`);
     },
     /** A batch is parked on the closed gate, not merely slow to be pulled. */
-    gated: () => internals.watchPolicyWaiters.has(key),
+    gated: () => ownership()?.waiting === true,
     /** Answer the outstanding pull with a baseline-only batch. */
     send(cursor: number, index = 0) {
       const entry = watched(index);
@@ -281,7 +285,7 @@ for (const ending of ['completion', 'error'] as const) {
       expect(f.state().sourceState).toEqual({ cursor: 1 });
       expect(f.readPersisted().sourceState).toEqual({ cursor: 1 });
       expect(f.watched(0).pulls).toBe(1);
-      const reservedWhileWaiting = f.internals.activeWatchers.has(f.key);
+      const reservedWhileWaiting = Boolean(f.ownership()?.watch);
       // A due poll cannot overtake the waiting batch's baseline while the edit stays blocked.
       expect((await f.tick()).erroredObservations).toHaveLength(1);
       expect(f.calls).toBe(1);
@@ -310,13 +314,13 @@ for (const ending of ['completion', 'error'] as const) {
       expect(f.state().sourceState).toEqual({ cursor: 111 });
       expect(f.readPersisted().sourceState).toEqual({ cursor: 111 });
       // Admission alone does not hand over the scope; the source still owns it.
-      const reservedAfterAdmission = f.internals.activeWatchers.has(f.key);
+      const reservedAfterAdmission = Boolean(f.ownership()?.watch);
       f.finish(ending === 'error');
       await f.until(
-        () => !f.internals.activeWatchers.has(f.key),
+        () => f.ownership()?.watch === undefined,
         'the ended watcher to release its scope',
       );
-      expect(f.internals.watchPolicies.size).toBe(0);
+      expect(f.admission.snapshot().length).toBe(0);
       if (successor === 'poll') {
         // The admitted empty batch counts as an observation; make the scope due again.
         vi.setSystemTime(new Date('2026-03-20T09:00:01Z'));
@@ -340,9 +344,9 @@ for (const ending of ['completion', 'error'] as const) {
         expect(replacement.monitorIds).toEqual(['held']);
         await f.until(() => f.sources.length === 2, 'the replacement source');
         expect(f.watched(1).context.previousState).toEqual({ cursor: 111 });
-        const token = f.internals.activeWatchers.get(f.key);
+        const token = f.ownership()?.watch;
         await original.stop();
-        expect(f.internals.activeWatchers.get(f.key)).toBe(token);
+        expect(f.ownership()?.watch).toBe(token);
         // The ended source is never pulled again; only the replacement advances.
         expect(f.watched(0).pulls).toBe(2);
         f.send(444, 1);
@@ -383,8 +387,8 @@ for (const error of [false, true]) {
     expect(f.watched(0).pulls).toBe(1);
     expect(f.state()).toEqual(original);
     expect(f.readPersisted()).toEqual(original);
-    expect(f.internals.activeWatchers.has(f.key)).toBe(false);
-    expect(f.internals.watchPolicies.size).toBe(0);
+    expect(Boolean(f.ownership()?.watch)).toBe(false);
+    expect(f.admission.snapshot().length).toBe(0);
     expect(f.errors).toEqual([]);
     expect(f.cleanupHistory()).toEqual([]);
     // Reconciliation after stop cannot resurrect the dropped batch's baseline.
@@ -405,15 +409,18 @@ it('a batch waiting when its watcher is superseded is never admitted and release
   await f.block();
   f.send(111);
   await f.until(f.gated, 'the batch to wait at the closed gate');
-  // This precise token seam represents a distinct owner; it neither fakes the
-  // actual batch/waiter nor allows the old owner to remove the successor.
-  const successor = Symbol('successor');
-  f.internals.retainNotifyPolicy('held', f.root);
-  f.internals.activeWatchers.set(f.key, successor);
+  // Supersede the waiting watcher through the real ownership transitions.
+  const original = f.ownership()?.watch;
+  if (!original)
+    throw new Error('Expected the original watcher to own admission.');
+  f.admission.retire(f.scope, original);
+  const successor = f.admission.acquireWatch(f.scope);
+  if (!successor)
+    throw new Error('Expected to acquire admission for the successor.');
   try {
     f.recover();
-    // Reopening the gate wakes the batch, whose admission rechecks ownership in
-    // that same turn; the successor's scope also keeps this tick from polling.
+    // The old batch loses permission on retirement. The successor keeps this
+    // tick from polling when reconciliation reopens the gate.
     await f.tick();
     await f.until(
       () => f.watched(0).returned,
@@ -426,11 +433,10 @@ it('a batch waiting when its watcher is superseded is never admitted and release
     expect(f.rows()).toEqual(['A']);
     expect(f.calls).toBe(1);
     expect(f.errors).toEqual([]);
-    expect(f.internals.activeWatchers.get(f.key)).toBe(successor);
-    expect(f.internals.watchPolicies.size).toBe(1);
+    expect(f.ownership()?.watch).toBe(successor);
+    expect(f.admission.snapshot().length).toBe(1);
   } finally {
-    f.internals.activeWatchers.delete(f.key);
-    f.internals.releaseNotifyPolicy('held', f.root);
+    f.admission.release(f.scope, successor);
   }
 });
 
@@ -459,7 +465,7 @@ it('a watcher with a batch waiting at a closed gate excludes only its own monito
   );
   await f.runtime.tick(foreign, foreign);
   await f.tick();
-  const reserved = f.internals.activeWatchers.has(f.key);
+  const reserved = Boolean(f.ownership()?.watch);
   const stillGated = f.gated();
   expect(f.store.getMonitorState('held', foreign).sourceState).toEqual({
     cursor: 555,
@@ -480,8 +486,8 @@ it('completion without a pending batch promptly releases polling and cached poli
   await f.start();
   f.finish();
   await turns();
-  expect(f.internals.activeWatchers.has(f.key)).toBe(false);
-  expect(f.internals.watchPolicies.size).toBe(0);
+  expect(Boolean(f.ownership()?.watch)).toBe(false);
+  expect(f.admission.snapshot().length).toBe(0);
   f.pollResult.resolve({ observations: [], nextState: { cursor: 999 } });
   await f.tick();
   expect(f.previous[1]).toEqual({ cursor: 1 });

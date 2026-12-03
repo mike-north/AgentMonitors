@@ -23,6 +23,8 @@ export interface SpawnDaemonOptions {
   db: string;
   pollMs?: number;
   reapAfterMs?: number;
+  /** Route asynchronous spawn errors through the caller's diagnostic policy. */
+  onSpawnError?: (error: Error) => void;
   /**
    * Append the detached daemon's stdout+stderr to this file instead of
    * discarding them (issue #389 P1). Hook-driven boots leave this unset — the
@@ -154,7 +156,8 @@ export function spawnDetachedDaemon(
     // console line.
     const spawnError = new Promise<Error>((resolve) => {
       child.on('error', (e) => {
-        console.error(`Failed to spawn daemon: ${e.message}`);
+        if (options.onSpawnError) options.onSpawnError(e);
+        else console.error(`Failed to spawn daemon: ${e.message}`);
         resolve(e);
       });
     });

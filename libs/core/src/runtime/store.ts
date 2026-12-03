@@ -9,6 +9,7 @@ import {
   desc,
   eq,
   gt,
+  gte,
   inArray,
   isNotNull,
   isNull,
@@ -59,12 +60,16 @@ import {
   monitorState,
   objectEventSuppressions,
   observationHistory,
+  postRequests,
   sessionEventState,
   sessionObjectCursor,
   verifyArtifacts,
 } from '../inbox/schema.js';
 import { EPHEMERAL_MONITOR_ID_PREFIX } from './types.js';
-import { registerRuntimeTransaction } from './runtime-transaction.js';
+import {
+  registerRuntimeTransaction,
+  runRuntimeTransaction,
+} from './runtime-transaction.js';
 import type {
   AgentSessionRecord,
   EnqueueMaterializationRetryInput,
@@ -101,8 +106,14 @@ import {
   deserializeRetryEnvelope,
   serializeRetryEnvelope,
 } from './retry-envelope.js';
+import {
+  POST_MONITOR_ID,
+  messageStateForProjection,
+} from './message-policy.js';
 import { registerStoreWriter } from './store-writer.js';
 import { isVerifyScratchObjectKey } from './verify-scratch-key.js';
+import { readNotifyState } from './notify-state-reader.js';
+import { eventTagsError, readEventTags } from './event-tags.js';
 
 type InternalInboxDb = BetterSQLite3Database<
   typeof import('../inbox/schema.js')
@@ -131,6 +142,14 @@ function rowToSession(
     role: row.role,
     ...(row.workspacePath ? { workspacePath: row.workspacePath } : {}),
     hookStatePath: row.hookStatePath,
+    ...(row.controlSocketPath && row.threadId
+      ? {
+          transportBinding: {
+            controlSocketPath: row.controlSocketPath,
+            threadId: row.threadId,
+          },
+        }
+      : {}),
     status: row.status,
     baselineAt: row.baselineAt,
     lastActiveAt: row.lastActiveAt,
@@ -143,6 +162,7 @@ function rowToSession(
 
 function rowToEvent(
   row: typeof monitorEvents.$inferSelect,
+  tags = readEventTags(row.tags),
 ): MonitorEventRecord {
   return {
     id: row.id,
@@ -159,11 +179,23 @@ function rowToEvent(
     diffText: row.diffText ?? null,
     objectKey: row.objectKey ?? null,
     baselineStrategy: row.baselineStrategy ?? null,
+    wakeOnDelivery: row.wakeOnDelivery,
     queryScope: parseJson(row.queryScope, {}),
-    tags: parseJson(row.tags, []),
+    ...(tags === undefined
+      ? { tags: [], tagsError: eventTagsError(row.id) }
+      : { tags }),
     createdAt: row.createdAt,
     definitionFingerprint: row.definitionFingerprint ?? null,
+    acquiredAt: row.acquiredAt ?? null,
   };
+}
+
+/** A damaged event stays pending while readable siblings can be selected. */
+function readDeliveryEvent(
+  row: typeof monitorEvents.$inferSelect,
+): MonitorEventRecord | undefined {
+  const tags = readEventTags(row.tags);
+  return tags === undefined ? undefined : rowToEvent(row, tags);
 }
 
 function rowToEphemeralMonitor(
@@ -315,21 +347,32 @@ export class MaterializationRetryCapacityError extends Error {
   }
 }
 
+/** Initial claims and deadline-based reoffers share this eligibility check. */
+function isPendingPost(nowMs: number) {
+  return or(
+    isNull(sessionEventState.firstNotifiedAt),
+    lte(sessionEventState.messageDueAtMs, nowMs),
+  );
+}
+
 /** Report effective delivery state without consuming or renewing a claim cycle. */
 function deliveryStateForRow(
   row: {
+    messageRetryMs: number | null;
+    firstNotifiedAt: Date | null;
     claimStartedAt: Date | null;
     acknowledgedAt: Date | null;
   },
   claimTtlMs: number,
+  nowMs: number,
 ): MonitorDeliveryState {
   if (row.acknowledgedAt) {
     return 'acknowledged';
   }
-  if (
-    row.claimStartedAt &&
-    Date.now() - row.claimStartedAt.getTime() < claimTtlMs
-  ) {
+  if (row.messageRetryMs !== null) {
+    return row.firstNotifiedAt ? 'claimed' : 'unread';
+  }
+  if (row.claimStartedAt && nowMs - row.claimStartedAt.getTime() < claimTtlMs) {
     return 'claimed';
   }
   return 'unread';
@@ -348,6 +391,15 @@ function monitorStateKey(monitorId: string, workspacePath: string | null) {
     workspacePath == null
       ? isNull(monitorState.workspacePath)
       : eq(monitorState.workspacePath, workspacePath),
+  );
+}
+
+function eventWorkspaceCondition(workspacePath?: string | null) {
+  if (workspacePath === undefined) return undefined;
+  if (workspacePath === null) return isNull(monitorEvents.workspacePath);
+  return or(
+    eq(monitorEvents.workspacePath, workspacePath),
+    isNull(monitorEvents.workspacePath),
   );
 }
 
@@ -472,6 +524,15 @@ function notNetSuppressed() {
   return isNull(sessionEventState.netSuppressedAt);
 }
 
+function unreadProjection(sessionId: string) {
+  return and(
+    eq(sessionEventState.sessionId, sessionId),
+    isNull(sessionEventState.acknowledgedAt),
+    notInterpretSuppressed(),
+    notNetSuppressed(),
+  );
+}
+
 function scopeMatches(
   eventScope: Record<string, string | string[]>,
   requested: Record<string, string> | undefined,
@@ -534,6 +595,18 @@ export class RuntimeStore {
   }
 
   openSession(input: OpenSessionInput): AgentSessionRecord {
+    const binding = input.transportBinding;
+    if (
+      binding != null &&
+      (typeof binding.controlSocketPath !== 'string' ||
+        binding.controlSocketPath.length === 0 ||
+        typeof binding.threadId !== 'string' ||
+        binding.threadId.length === 0)
+    ) {
+      throw new Error(
+        'A transport binding requires a control socket path and thread id',
+      );
+    }
     const db = asInternalDb(this.db);
     const existing = db
       .select()
@@ -548,12 +621,29 @@ export class RuntimeStore {
 
     const now = new Date();
     if (existing) {
+      // Preservation is evaluated against the row at update time, so another
+      // connection's invalidation or replacement cannot be overwritten by a
+      // value observed before this statement acquired its write lock.
+      const sameWorkspace =
+        input.workspacePath === undefined
+          ? sql`1`
+          : sql`${agentSessions.workspacePath} IS ${input.workspacePath}`;
+      const preserve = sql`${sameWorkspace} AND ${agentSessions.controlSocketPath} IS NOT NULL AND ${agentSessions.controlSocketPath} != '' AND ${agentSessions.threadId} IS NOT NULL AND ${agentSessions.threadId} != ''`;
       db.update(agentSessions)
         .set({
           agentIdentity: input.agentIdentity,
-          role: input.role ?? existing.role,
-          workspacePath: input.workspacePath ?? existing.workspacePath,
+          role: input.role ?? sql`${agentSessions.role}`,
+          workspacePath:
+            input.workspacePath ?? sql`${agentSessions.workspacePath}`,
           hookStatePath: input.hookStatePath,
+          controlSocketPath:
+            binding === undefined
+              ? sql`CASE WHEN ${preserve} THEN ${agentSessions.controlSocketPath} ELSE NULL END`
+              : (binding?.controlSocketPath ?? null),
+          threadId:
+            binding === undefined
+              ? sql`CASE WHEN ${preserve} THEN ${agentSessions.threadId} ELSE NULL END`
+              : (binding?.threadId ?? null),
           status: 'active',
           lastActiveAt: now,
           dormantAt: null,
@@ -576,6 +666,8 @@ export class RuntimeStore {
             role: input.role ?? 'lead',
             workspacePath: input.workspacePath ?? null,
             hookStatePath: input.hookStatePath,
+            controlSocketPath: binding?.controlSocketPath ?? null,
+            threadId: binding?.threadId ?? null,
             status: 'active',
             baselineAt: now,
             lastActiveAt: now,
@@ -602,6 +694,31 @@ export class RuntimeStore {
       throw new Error(`Session not found: ${id}`);
     }
     return rowToSession(row);
+  }
+
+  /** Bind only the still-active lead in the verified workspace, without touching session liveness. */
+  setSessionTransportBinding(
+    sessionId: string,
+    workspacePath: string,
+    binding: AgentSessionRecord['transportBinding'] | null,
+  ): boolean {
+    return (
+      asInternalDb(this.db)
+        .update(agentSessions)
+        .set({
+          controlSocketPath: binding?.controlSocketPath ?? null,
+          threadId: binding?.threadId ?? null,
+        })
+        .where(
+          and(
+            eq(agentSessions.id, sessionId),
+            eq(agentSessions.workspacePath, workspacePath),
+            eq(agentSessions.role, 'lead'),
+            eq(agentSessions.status, 'active'),
+          ),
+        )
+        .run().changes === 1
+    );
   }
 
   /** Look up one session by id, or `null` if it does not exist (non-throwing). */
@@ -895,7 +1012,7 @@ export class RuntimeStore {
         ? { lastObservationAt: row.lastObservationAt }
         : {}),
       sourceState: parseJson(row.sourceState, {}),
-      notifyState: parseJson(row.notifyState, {}),
+      notifyState: readNotifyState(row.notifyState, monitorId, workspacePath),
     };
   }
 
@@ -1667,6 +1784,112 @@ export class RuntimeStore {
     return this.writeEvent(input, baseline, options);
   }
 
+  /** Persist a post and its only projection in one transaction. */
+  insertMessage(
+    sessionId: string,
+    body: string,
+    retryMs: number,
+    maxResurfaces: number,
+  ): MonitorEventRecord {
+    const session = this.getSessionById(sessionId);
+    return this.writeEvent(
+      {
+        workspacePath: session.workspacePath ?? null,
+        monitorId: POST_MONITOR_ID,
+        sourceName: 'post',
+        urgency: 'high',
+        title: retryMs > 0 ? 'Message (acknowledgement required)' : 'Message',
+        body,
+        summary: body,
+        payload: {},
+        snapshotMetadata: {},
+        snapshotText: null,
+        diffText: null,
+        objectKey: null,
+        baselineStrategy: null,
+        queryScope: {},
+        tags: [],
+        createdAt: new Date(),
+      },
+      undefined,
+      { message: { sessionId, retryMs, maxResurfaces } },
+    );
+  }
+
+  /** Commit a keyed post and its recovery record in one writer transaction. */
+  insertMessageOnce(
+    sessionId: string,
+    body: string,
+    retryMs: number,
+    maxResurfaces: number,
+    key: string,
+    expectedWorkspacePath?: string,
+  ): { eventId: string; created: boolean } {
+    const db = asInternalDb(this.db);
+    return runRuntimeTransaction(this, () => {
+      const workspacePath =
+        expectedWorkspacePath ??
+        this.getSessionById(sessionId).workspacePath ??
+        '';
+      const existing = db
+        .select({
+          eventId: postRequests.eventId,
+          sessionId: sessionEventState.sessionId,
+          body: monitorEvents.body,
+          retryMs: sessionEventState.messageRetryMs,
+          maxResurfaces: sessionEventState.messageMaxResurfaces,
+        })
+        .from(postRequests)
+        .leftJoin(monitorEvents, eq(monitorEvents.id, postRequests.eventId))
+        .leftJoin(
+          sessionEventState,
+          eq(sessionEventState.eventId, postRequests.eventId),
+        )
+        .where(
+          and(
+            eq(postRequests.workspacePath, workspacePath),
+            eq(postRequests.requestKey, key),
+          ),
+        )
+        .get();
+      if (existing) {
+        if (
+          existing.sessionId !== sessionId ||
+          existing.body !== body ||
+          existing.retryMs !== retryMs ||
+          existing.maxResurfaces !== maxResurfaces
+        ) {
+          throw new Error(
+            'This request key is already used for a different post in this workspace.',
+          );
+        }
+        return { eventId: existing.eventId, created: false };
+      }
+
+      // A replay can recover the original result after the recipient moves.
+      // A new write requires the recipient to still belong to the pinned scope.
+      if (
+        expectedWorkspacePath !== undefined &&
+        (this.getSessionById(sessionId).workspacePath ?? '') !==
+          expectedWorkspacePath
+      ) {
+        throw new Error(
+          'The recipient is no longer registered in the selected workspace.',
+        );
+      }
+      const { id: eventId } = this.insertMessage(
+        sessionId,
+        body,
+        retryMs,
+        maxResurfaces,
+      );
+      db.insert(postRequests)
+        .values({ workspacePath, requestKey: key, eventId })
+        .run();
+      return { eventId, created: true };
+    });
+  }
+
   /**
    * {@link RuntimeStore.insertEvent}, optionally limited to recipients that
    * were registered before the event's observation was admitted. Retry
@@ -1677,7 +1900,10 @@ export class RuntimeStore {
   private writeEvent(
     input: Omit<MonitorEventRecord, 'id'>,
     baseline?: { previousContent: string | null },
-    options?: { restrictToSessionId?: string },
+    options?: {
+      restrictToSessionId?: string;
+      message?: { sessionId: string; retryMs: number; maxResurfaces: number };
+    },
     admittedAt?: RetryAdmission,
   ): MonitorEventRecord {
     const db = asInternalDb(this.db);
@@ -1700,9 +1926,11 @@ export class RuntimeStore {
             diffText: input.diffText,
             objectKey: input.objectKey,
             baselineStrategy: input.baselineStrategy,
+            wakeOnDelivery: input.wakeOnDelivery ?? false,
             queryScope: JSON.stringify(input.queryScope),
             tags: JSON.stringify(input.tags),
             createdAt: input.createdAt,
+            acquiredAt: input.acquiredAt ?? null,
             definitionFingerprint: input.definitionFingerprint,
           })
           .run();
@@ -1732,15 +1960,22 @@ export class RuntimeStore {
         // leaking. The declaring session must also still be `active`: a session reaped
         // mid-tick (its close raced this observation) must not receive a projection
         // (007 §4.4). The event row itself is still retained for durability.
+        const message = options?.message;
+        const recipientId = message?.sessionId ?? options?.restrictToSessionId;
         const candidates = ephemeralStillActive
           ? this.sessionsForWorkspace(event.workspacePath).filter(
               (candidate) =>
                 candidate.role === 'lead' &&
-                (options?.restrictToSessionId === undefined ||
-                  (candidate.id === options.restrictToSessionId &&
+                (recipientId === undefined ||
+                  (candidate.id === recipientId &&
                     candidate.status === 'active')),
             )
           : [];
+        if (message && candidates.length !== 1) {
+          throw new Error(
+            'A message recipient must be an active lead session.',
+          );
+        }
         const projectionTargets =
           admittedAt === undefined
             ? candidates
@@ -1810,6 +2045,10 @@ export class RuntimeStore {
               sessionId: session.id,
               eventId: event.id,
               diffText: perRecipientDiff,
+              ...(message && {
+                messageRetryMs: message.retryMs,
+                messageMaxResurfaces: message.maxResurfaces,
+              }),
               createdAt: event.createdAt,
               updatedAt: event.createdAt,
             })
@@ -1995,7 +2234,9 @@ export class RuntimeStore {
     if (!row) {
       throw new Error(`Event not found: ${id}`);
     }
-    return rowToEvent(row);
+    const tags = readEventTags(row.tags);
+    if (tags === undefined) throw new Error(eventTagsError(id));
+    return rowToEvent(row, tags);
   }
 
   listEvents(query: EventQuery = {}): MonitorEventRecord[] {
@@ -2011,15 +2252,34 @@ export class RuntimeStore {
     // DB is global; the same monitorId can exist in multiple workspaces, so a
     // workspace-scoped caller (e.g. `monitor explain`) must not see another
     // workspace's events (issue #94 review, comment 3408123729).
-    if (query.workspacePath !== undefined) {
-      const workspaceCondition = or(
-        eq(monitorEvents.workspacePath, query.workspacePath),
-        isNull(monitorEvents.workspacePath),
+    const workspaceCondition = eventWorkspaceCondition(query.workspacePath);
+    if (workspaceCondition) conditions.push(workspaceCondition);
+
+    const nowMs = Date.now();
+    const requestedTags = query.tags;
+    const requestedScope = query.scope;
+    const matchesEvent = (row: typeof monitorEvents.$inferSelect): boolean => {
+      if (
+        requestedScope &&
+        !scopeMatches(parseJson(row.queryScope, {}), requestedScope)
+      )
+        return false;
+      if (!requestedTags?.length) return true;
+      const tags = readEventTags(row.tags);
+      return (
+        tags !== undefined && requestedTags.every((tag) => tags.includes(tag))
       );
-      if (workspaceCondition) conditions.push(workspaceCondition);
+    };
+    if (query.sessionId && query.sinceBaseline) {
+      conditions.push(
+        gte(
+          monitorEvents.createdAt,
+          this.getSessionById(query.sessionId).baselineAt,
+        ),
+      );
     }
 
-    let rows = query.sessionId
+    return query.sessionId
       ? asInternalDb(this.db)
           .select({
             event: monitorEvents,
@@ -2043,15 +2303,24 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
-          .map((row) => ({
-            ...rowToEvent(row.event),
-            // Only the session-scoped path joins session_event_state, so only
-            // it can report per-session delivery state (issue #338). `--unread`
-            // filters on `acknowledgedAt IS NULL` (002 §7), which INCLUDES
-            // claimed-but-unacknowledged events; this field lets a caller tell
-            // those apart from pending work, including expired claim cycles.
-            deliveryState: deliveryStateForRow(row.state, this.claimTtlMs),
-          }))
+          .filter(({ event }) => matchesEvent(event))
+          .map((row) => {
+            const messageState = messageStateForProjection(row.state, nowMs);
+            return {
+              ...rowToEvent(row.event),
+              ...(messageState === undefined ? {} : { messageState }),
+              // Only the session-scoped path joins session_event_state, so only
+              // it can report per-session delivery state (issue #338). `--unread`
+              // filters on `acknowledgedAt IS NULL` (002 §7), which INCLUDES
+              // claimed-but-unacknowledged events; this field lets a caller tell
+              // those apart from pending monitor work, including expired cycles.
+              deliveryState: deliveryStateForRow(
+                row.state,
+                this.claimTtlMs,
+                nowMs,
+              ),
+            };
+          })
       : asInternalDb(this.db)
           .select()
           .from(monitorEvents)
@@ -2070,6 +2339,7 @@ export class RuntimeStore {
                 monitorEvents.monitorId,
                 `${EPHEMERAL_MONITOR_ID_PREFIX}%`,
               ),
+              ne(monitorEvents.monitorId, POST_MONITOR_ID),
               ...conditions,
             ),
           )
@@ -2077,24 +2347,8 @@ export class RuntimeStore {
           // equal-time history consistently across independent writers.
           .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
           .all()
-          .map(rowToEvent);
-
-    if (query.tags?.length) {
-      rows = rows.filter((row) =>
-        query.tags?.every((tag) => row.tags.includes(tag)),
-      );
-    }
-
-    if (query.scope) {
-      rows = rows.filter((row) => scopeMatches(row.queryScope, query.scope));
-    }
-
-    if (query.sessionId && query.sinceBaseline) {
-      const session = this.getSessionById(query.sessionId);
-      rows = rows.filter((row) => row.createdAt >= session.baselineAt);
-    }
-
-    return rows;
+          .filter(matchesEvent)
+          .map((row) => rowToEvent(row));
   }
 
   saveSnapshot(input: {
@@ -2757,14 +3011,15 @@ export class RuntimeStore {
     workspacePath?: string,
   ): MonitorDeliveryProjection[] {
     const conditions = [eq(monitorEvents.monitorId, monitorId)];
-    // Scope to the requested workspace's sessions plus workspace-agnostic
-    // (global) sessions. The inbox DB is global and the same monitorId can exist
-    // in multiple workspaces, so an unscoped query overcounts projections from
-    // other workspaces' sessions (issue #94 review, comment 3408123736).
+    // A global recipient can have projections for the same monitor ID in
+    // multiple workspaces, so apply workspace scope to both joined rows.
     if (workspacePath !== undefined) {
-      const workspaceCondition = or(
-        eq(agentSessions.workspacePath, workspacePath),
-        isNull(agentSessions.workspacePath),
+      const workspaceCondition = and(
+        or(
+          eq(agentSessions.workspacePath, workspacePath),
+          isNull(agentSessions.workspacePath),
+        ),
+        eventWorkspaceCondition(workspacePath),
       );
       if (workspaceCondition) conditions.push(workspaceCondition);
     }
@@ -2786,12 +3041,13 @@ export class RuntimeStore {
       .orderBy(desc(monitorEvents.createdAt), desc(monitorEvents.sequence))
       .all();
 
+    const nowMs = Date.now();
     return rows.map(({ event, state, session }) => ({
       eventId: event.id,
       sessionId: session.id,
       sessionRole: session.role,
       sessionStatus: session.status,
-      deliveryState: deliveryStateForRow(state, this.claimTtlMs),
+      deliveryState: deliveryStateForRow(state, this.claimTtlMs, nowMs),
       workspacePath: session.workspacePath ?? null,
       createdAt: state.createdAt,
       ...(state.firstNotifiedAt
@@ -2843,12 +3099,52 @@ export class RuntimeStore {
       .map(rowToSession);
   }
 
+  /** Read deliverable unread projections, optionally scoped to a workspace and global events. */
   unreadEventsForSession(
     sessionId: string,
     urgency?: 'low' | 'normal' | 'high',
+    workspacePath?: string,
+  ): MonitorEventRecord[] {
+    const rows = asInternalDb(this.db)
+      .select({
+        event: monitorEvents,
+        state: sessionEventState,
+      })
+      .from(sessionEventState)
+      .innerJoin(monitorEvents, eq(sessionEventState.eventId, monitorEvents.id))
+      .where(
+        and(
+          unreadProjection(sessionId),
+          urgency ? eq(monitorEvents.urgency, urgency) : undefined,
+          eventWorkspaceCondition(workspacePath),
+        ),
+      )
+      .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
+      .all();
+    return rows
+      .map(({ event }) => readDeliveryEvent(event))
+      .filter((event) => event !== undefined);
+  }
+
+  /** Select acknowledgement candidates using only the recipient's projections. @internal */
+  unreadEventIdsForSession(sessionId: string): string[] {
+    return asInternalDb(this.db)
+      .select({ eventId: sessionEventState.eventId })
+      .from(sessionEventState)
+      .where(unreadProjection(sessionId))
+      .all()
+      .map(({ eventId }) => eventId);
+  }
+
+  /** Read claimable projections with the same optional event scope as unread projections. */
+  pendingEventsForSession(
+    sessionId: string,
+    urgency?: 'low' | 'normal' | 'high',
+    workspacePath?: string,
   ): MonitorEventRecord[] {
     const conditions = [eq(sessionEventState.sessionId, sessionId)];
     if (urgency) conditions.push(eq(monitorEvents.urgency, urgency));
+    const nowMs = Date.now();
     const rows = asInternalDb(this.db)
       .select({
         event: monitorEvents,
@@ -2859,37 +3155,19 @@ export class RuntimeStore {
       .where(
         and(
           ...conditions,
-          isNull(sessionEventState.acknowledgedAt),
-          notInterpretSuppressed(),
-          notNetSuppressed(),
-        ),
-      )
-      .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
-      .all();
-    return rows.map((row) => rowToEvent(row.event));
-  }
-
-  pendingEventsForSession(
-    sessionId: string,
-    urgency?: 'low' | 'normal' | 'high',
-  ): MonitorEventRecord[] {
-    const conditions = [eq(sessionEventState.sessionId, sessionId)];
-    if (urgency) conditions.push(eq(monitorEvents.urgency, urgency));
-    const rows = asInternalDb(this.db)
-      .select({
-        event: monitorEvents,
-      })
-      .from(sessionEventState)
-      .innerJoin(monitorEvents, eq(sessionEventState.eventId, monitorEvents.id))
-      .where(
-        and(
-          ...conditions,
+          eventWorkspaceCondition(workspacePath),
           isNull(sessionEventState.acknowledgedAt),
           or(
-            isNull(sessionEventState.claimStartedAt),
-            lte(
-              sessionEventState.claimStartedAt,
-              new Date(Date.now() - this.claimTtlMs),
+            and(
+              isNotNull(sessionEventState.messageRetryMs),
+              isPendingPost(nowMs),
+            ),
+            and(
+              isNull(sessionEventState.messageRetryMs),
+              or(
+                isNull(sessionEventState.claimStartedAt),
+                sql`${sessionEventState.claimStartedAt} <= ${nowMs - this.claimTtlMs}`,
+              ),
             ),
           ),
           notInterpretSuppressed(),
@@ -2898,7 +3176,17 @@ export class RuntimeStore {
       )
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
-    return rows.map((row) => rowToEvent(row.event));
+    return rows.flatMap(({ event, state }) => {
+      const record = readDeliveryEvent(event);
+      if (!record) return [];
+      const messageState = messageStateForProjection(state, nowMs);
+      if (messageState === 'needs-attention') {
+        record.title = 'Message needs-attention (acknowledgement required)';
+      } else if (state.messageDueAtMs !== null) {
+        record.title = 'Message resurfaced (acknowledgement required)';
+      }
+      return [record];
+    });
   }
 
   acknowledgeEvents(sessionId: string, eventIds: string[]): void {
@@ -2930,15 +3218,16 @@ export class RuntimeStore {
    * blast radius to those rows and CANNOT touch a real, pre-existing event that
    * merely shares the same watched path (e.g. an earlier unacked delete on a
    * literal-glob monitor). `monitorId` is applied as a defense-in-depth guard so
-   * a stray id belonging to another monitor is ignored rather than deleted.
+   * a stray id belonging to another monitor is ignored. A workspace string
+   * selects events in that workspace plus global events, as in
+   * {@link listEvents}. An explicit null selects global events only.
    *
    * This is a targeted retraction of KNOWN-synthetic events — a file verify
    * itself created and deleted — NOT a general delivery-suppression path; never
    * point it at real monitored events.
    *
-   * @returns the removed event ids (only those that existed and matched
-   *   `monitorId`) and the (deduped) lead-session ids whose projections were
-   *   deleted, so the caller can refresh their hook-state.
+   * @returns the removed event ids and the (deduped) lead-session ids whose
+   *   projections were deleted, so the caller can refresh their hook-state.
    */
   retractObjectEvents(input: {
     workspacePath?: string | null;
@@ -2950,9 +3239,6 @@ export class RuntimeStore {
     if (input.eventIds.length === 0) {
       return { removedEventIds: [], affectedSessionIds: [] };
     }
-    // Resolve the caller's candidate ids to the rows that actually exist AND
-    // belong to this monitor. Deleting only these (never a broad key sweep) is
-    // what keeps a real historical event at the same path from being swept.
     const removedEventIds = db
       .select({ id: monitorEvents.id })
       .from(monitorEvents)
@@ -2960,6 +3246,7 @@ export class RuntimeStore {
         and(
           eq(monitorEvents.monitorId, input.monitorId),
           inArray(monitorEvents.id, input.eventIds),
+          eventWorkspaceCondition(input.workspacePath),
         ),
       )
       .all()
@@ -3424,6 +3711,7 @@ export class RuntimeStore {
         `Event not found: ${ids.find((id) => !found.has(id)) ?? ''}`,
       );
     }
+    const nowMs = Date.now();
     return rows.map((row) => {
       const supplied = suppliedById.get(row.event.id);
       const projectionDiff = row.state?.diffText;
@@ -3435,13 +3723,21 @@ export class RuntimeStore {
       // including when a prior claim has re-anchored it since the caller's read.
       // Supplied text is never authoritative; stale, forged or foreign overlays
       // cannot replace persisted artifacts or the requested recipient's state.
+      // A reservation already selected these identities. Tags can become
+      // unreadable before commit without changing which endpoint was rendered.
       return {
         ...rowToEvent(row.event),
         ...(projectionDiff != null && requestsRecipientDiff
           ? { diffText: projectionDiff }
           : {}),
         ...(row.state && supplied?.deliveryState !== undefined
-          ? { deliveryState: deliveryStateForRow(row.state, this.claimTtlMs) }
+          ? {
+              deliveryState: deliveryStateForRow(
+                row.state,
+                this.claimTtlMs,
+                nowMs,
+              ),
+            }
           : {}),
       };
     });
@@ -3623,17 +3919,86 @@ export class RuntimeStore {
 
   markClaimed(sessionId: string, eventIds: string[], lifecycle: string): void {
     if (eventIds.length === 0) return;
-    const now = new Date();
+    this.writeClaims(sessionId, eventIds, lifecycle, new Date());
+    // Advance only to newer artifacts among the claimed rows.
+    this.advanceCursorsForClaimedEvents(sessionId, eventIds);
+  }
+
+  /**
+   * Atomically consume the presented post offers before writing to the host.
+   * @internal
+   */
+  claimPostOffers(
+    sessionId: string,
+    eventIds: string[],
+    lifecycle: string,
+    reservedAtMs: number,
+  ): boolean {
+    if (eventIds.length === 0) return true;
+    return runRuntimeTransaction(this, () => {
+      const now = new Date();
+      const eligible = asInternalDb(this.db)
+        .select({ id: sessionEventState.eventId })
+        .from(sessionEventState)
+        .where(
+          and(
+            eq(sessionEventState.sessionId, sessionId),
+            inArray(sessionEventState.eventId, eventIds),
+            isNotNull(sessionEventState.messageRetryMs),
+            isNull(sessionEventState.acknowledgedAt),
+            // A stale reservation cannot consume a later offer.
+            isPendingPost(Math.min(reservedAtMs, now.getTime())),
+          ),
+        )
+        .all();
+      if (eligible.length !== eventIds.length) return false;
+      this.writeClaims(sessionId, eventIds, lifecycle, now);
+      return true;
+    });
+  }
+
+  /** Clear the next offer after a truncated post was presented. @internal */
+  endPostResurfacing(sessionId: string, eventId: string): void {
+    asInternalDb(this.db)
+      .update(sessionEventState)
+      .set({ messageDueAtMs: null, updatedAt: new Date() })
+      .where(
+        and(
+          eq(sessionEventState.sessionId, sessionId),
+          eq(sessionEventState.eventId, eventId),
+          isNotNull(sessionEventState.messageDueAtMs),
+        ),
+      )
+      .run();
+  }
+
+  private writeClaims(
+    sessionId: string,
+    eventIds: string[],
+    lifecycle: string,
+    now: Date,
+  ): void {
     asInternalDb(this.db)
       .update(sessionEventState)
       .set({
         // First-surfaced history never changes, including across expired
         // cycles. Latest-claim metadata remains separate from cycle lifetime.
         firstNotifiedAt: sql`COALESCE(${sessionEventState.firstNotifiedAt}, ${Math.floor(now.getTime() / 1000)})`,
+        // The last ordinary offer arms one final needs-attention offer.
+        messageDueAtMs: sql`CASE
+          WHEN ${sessionEventState.messageRetryMs} > 0
+            AND ${sessionEventState.messageClaims} <= ${sessionEventState.messageMaxResurfaces}
+            AND ${sessionEventState.acknowledgedAt} IS NULL
+          THEN ${now.getTime()} + ${sessionEventState.messageRetryMs}
+          ELSE NULL
+        END`,
+        messageClaims: sql`${sessionEventState.messageClaims} +
+          CASE WHEN ${sessionEventState.messageRetryMs} IS NULL THEN 0 ELSE 1 END`,
         // Recaps within a live cycle do not extend its lifetime. An expired
         // cycle starts anew only when a delivery actually commits a claim.
-        claimStartedAt: sql`CASE WHEN ${sessionEventState.claimStartedAt} IS NULL
-          OR ${sessionEventState.claimStartedAt} <= ${now.getTime() - this.claimTtlMs}
+        claimStartedAt: sql`CASE WHEN ${sessionEventState.messageRetryMs} IS NULL
+          AND (${sessionEventState.claimStartedAt} IS NULL
+            OR ${sessionEventState.claimStartedAt} <= ${now.getTime() - this.claimTtlMs})
           THEN ${now.getTime()} ELSE ${sessionEventState.claimStartedAt} END`,
         lastClaimAt: now,
         lastClaimLifecycle: lifecycle,
@@ -3643,16 +4008,16 @@ export class RuntimeStore {
         and(
           eq(sessionEventState.sessionId, sessionId),
           inArray(sessionEventState.eventId, eventIds),
+          or(
+            isNull(sessionEventState.messageRetryMs),
+            and(
+              isNull(sessionEventState.acknowledgedAt),
+              isPendingPost(now.getTime()),
+            ),
+          ),
         ),
       )
       .run();
-
-    // Advance this recipient's per-object baseline cursor (G10, 002 §1.1.2): the
-    // cursor means "the latest artifact this recipient was shown", so a claim
-    // moves it to the artifact of the NEWEST claimed event for each object —
-    // never backward past an event an earlier claim already surfaced.
-    // Only snapshot-bearing events carry an artifact to advance to.
-    this.advanceCursorsForClaimedEvents(sessionId, eventIds);
   }
 
   /**

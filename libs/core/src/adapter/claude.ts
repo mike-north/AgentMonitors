@@ -1,32 +1,11 @@
-import path from 'node:path';
+import { defaultHookStatePath } from './hook-state-path.js';
 import type { AgentRuntimeAdapter } from './types.js';
+import type { AgentLifecycleEvent } from '../runtime/types.js';
 
-function safeSessionPathSegment(hostSessionId: string): string {
-  const encoded = Array.from(hostSessionId, (char) => {
-    if (/^[A-Za-z0-9_-]$/.test(char)) {
-      return char;
-    }
-
-    const codePoint = char.codePointAt(0);
-    if (codePoint === undefined) {
-      return '_';
-    }
-
-    return `~${codePoint.toString(16).padStart(2, '0')}`;
-  }).join('');
-
-  if (encoded.length === 0) {
-    return '_empty';
-  }
-
-  if (encoded === '.' || encoded === '..') {
-    return encoded.replaceAll('.', '~2e');
-  }
-
-  return encoded;
-}
-
-export const claudeCodeAdapter: AgentRuntimeAdapter = {
+/** The built-in host adapter supplies a hook for every lifecycle point. */
+export const claudeCodeAdapter: AgentRuntimeAdapter & {
+  readonly hookEventMap: Record<AgentLifecycleEvent, string>;
+} = {
   name: 'claude-code',
   hookEventMap: {
     'session-opened': 'SessionStart',
@@ -37,17 +16,7 @@ export const claudeCodeAdapter: AgentRuntimeAdapter = {
     'pre-compact': 'PreCompact',
     'post-compact': 'PostCompact',
   },
-  defaultHookStatePath(input) {
-    const base = input.workspacePath ?? process.cwd();
-    const sessionDir = safeSessionPathSegment(input.hostSessionId);
-    return path.join(
-      base,
-      '.agentmonitors',
-      'sessions',
-      sessionDir,
-      'hook-state.json',
-    );
-  },
+  defaultHookStatePath,
   createSessionInput(input) {
     const resolvedHookStatePath =
       input.hookStatePath ??

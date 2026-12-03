@@ -19,7 +19,7 @@ Structured-output commands — `events list`, `scan`, `monitor history`, `monito
 | Value  | Description                                                                                                                                                                                                                                                   |
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `toon` | TOON (Token-Oriented Object Notation) — a compact, human-readable encoding optimised for agent context windows. Losslessly encodes the same data model as JSON with ~40% fewer tokens for typical monitor output shapes. Uses `@toon-format/toon` `encode()`. |
-| `json` | JSON (`JSON.stringify(value, null, 2)`). **Byte-for-byte unchanged** — always produces identical output to the pre-toon behaviour. All existing JSON consumers and tests are unaffected.                                                                      |
+| `json` | JSON (`JSON.stringify(value, null, 2)`). Adding TOON did not change JSON rendering; later additions to individual command data models are documented with those commands.                                                                                     |
 | `text` | Human-readable plain text (columnar tables, one record per line). Intended for interactive terminal use by authors.                                                                                                                                           |
 
 **Default (auto-detect):** when `--format` is omitted, the CLI detects whether it is running inside an agentic TUI (agent context) or an interactive human terminal, and selects the appropriate format automatically:
@@ -31,7 +31,7 @@ Structured-output commands — `events list`, `scan`, `monitor history`, `monito
 **Design invariants:**
 
 - TOON is a **terminal rendering transform only** — durable storage (SQLite `monitor_events`, snapshots, source state, hook-state files) and the daemon IPC wire remain JSON everywhere.
-- `--format json` is never changed. TOON support is purely additive from a JSON consumer's perspective.
+- TOON support itself does not change `--format json`; individual command data models can evolve.
 - TOON round-trips losslessly: `decode(encode(value))` equals the original JSON value. Tests assert this property for every structured-output command.
 
 ### In-process vs. socket commands
@@ -144,6 +144,7 @@ agentmonitors init [name] [options]
 | ------------------- | --------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[name]`            | positional (optional) | —                     | Monitor name, becomes the subdirectory name. **Omit to run the project bootstrap** instead of scaffolding one monitor.                                                                                                                             |
 | `--dir <dir>`       | option                | `.claude/monitors`    | Base directory for monitors                                                                                                                                                                                                                        |
+| `--host codex`      | option                | —                     | Bootstrap form only. Merge Codex workspace hooks and print the folder-trust step.                                                                                                                                                                  |
 | `--type <type>`     | option (choices)      | `file-fingerprint`    | Observation source type — `file-fingerprint`, `api-poll`, `command-poll`, `schedule`, `incoming-changes` — or a **preset**: `pr-review`, `my-prs` (see [Presets](#presets-pr-review-and-my-prs))                                                   |
 | `--enable-only`     | boolean               | —                     | Bootstrap only: enable the project and fix `.gitignore`, then stop (no monitor, no prompts)                                                                                                                                                        |
 | `--yes`             | boolean               | —                     | Bootstrap non-interactively: accept defaults and scaffold a starter monitor without prompting                                                                                                                                                      |
@@ -153,6 +154,23 @@ agentmonitors init [name] [options]
 | `--urgency <level>` | option (choices)      | —                     | Scaffold form only. Seeds the frontmatter `urgency:` field: `low`, `normal`, `high`                                                                                                                                                                |
 
 `--enable-only` and `--yes` are only meaningful for the bootstrap form; when a `<name>` is given, `init` takes the scaffold path and those two flags are ignored. `--type` applies to both forms: it selects the scaffolded monitor's source type in the scaffold path, and (when `--yes` scaffolds a starter monitor) overrides the bootstrap form's default source type. `--glob`/`--command`/`--name`/`--urgency` are consumed only by the scaffold form; the bootstrap form accepts but ignores them (non-goal — bootstrap behavior is unchanged, issues #330, #388).
+
+`init --host codex` writes absolute paths to the Node executable and the CLI entry, quoted for
+Codex's default POSIX hook shell (`$SHELL -lc`, falling back to `/bin/sh`), so hooks use that
+installation even when Codex supplies a different `PATH`. An
+invocation through the launcher records the resolved CLI entry.
+Each command ends with the reserved shell comment `# agentmonitors:codex-hook:v1`, which identifies it as an AgentMon
+hook even if its installation is later removed. The comment does not change the arguments.
+The installer refuses known
+temporary package-runner locations or entries without the `@agentmonitors/cli` package manifest before changing the workspace; install the CLI persistently
+and run init from that installation instead. Paths containing backslashes, and Node or CLI paths
+inside the Codex home, are refused; use an installation outside that home without backslashes in
+its paths. Codex workspace hooks are POSIX-only for now; on Windows, set them up in a supported
+POSIX workspace. Existing equivalent bare AgentMon hooks are updated in place. If removing a
+duplicate would shift a user hook's approval position, init refuses and asks for manual resolution.
+Other hooks and metadata are preserved. Changing a command requires approving the hooks again in the Codex TUI. Init also
+refuses invalid JSON or event arrays and prints the folder-trust step. `--host` is rejected in the
+named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
 
 ### Scaffold form (`init <name>`)
 
@@ -186,7 +204,9 @@ Runs against the current working directory. Performs, in order:
 
 **Idempotency:** re-running the bootstrap on an already-enabled project whose `.gitignore` is correct (and, for `--yes`, whose default monitor already exists) changes nothing and prints an "already set up — nothing to change" message. Exits 0.
 
-**Exit codes:** exits 0 on success (including a no-op re-run). Scaffold-form duplicate errors still exit 1.
+For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed, and asks the user to accept folder trust and approve workspace hooks. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
+
+**Exit codes:** exits 0 on success (including a no-op re-run). A linked worktree refusal exits non-zero. Scaffold-form duplicate errors still exit 1.
 
 ### Templates
 
@@ -616,6 +636,11 @@ auto-discovering the **same per-workspace socket** `doctor`/`daemon status`/`ses
 (issue #374, `resolveManualDaemonSocketPath()` — see "Socket path resolution" in §1) — no `--socket`
 flag is required to reach a daemon already running for the current workspace.
 
+Text output for daemon replies MUST render observation timestamps as ISO UTC.
+For example, `2026-01-02T03:04:05.000Z` displays the same way under
+`TZ=America/Los_Angeles`. This case is covered in
+`apps/cli/src/daemon-client-compat.integration.test.ts`.
+
 **No-daemon fallback (#150):** observation history is read-only durable state, so if the daemon is
 unreachable (a genuine connection failure — socket refused/absent or request timeout) the command
 reads the persisted SQLite store **in-process**, from the same workspace-resolved db (issue #374),
@@ -700,6 +725,9 @@ agentmonitors monitor explain <monitorId> [--dir <path>] [--workspace <path>] [-
 | `--history-limit <n>` | `10`                | Observation history rows included in structured output                                            |
 | `--event-limit <n>`   | `10`                | Materialized event rows included in structured output                                             |
 | `--format`            | auto (see §1)       | `toon`, `text` (stage summary), or `json` (full report)                                           |
+
+JSON/toon `events[]` are `MonitorEventRecord`s and carry the same `acquiredAt` field as
+`events list` (ISO-8601 source-return time for a poll with recorded acquisition, otherwise `null`).
 
 Text output prints one line per stage with a status glyph, followed by a verdict:
 
@@ -938,11 +966,16 @@ non-`ok` stage. The severity order is `failure` > `pending` > `healthy` > `ok`. 
 `ok` observation stage never masks a downstream `failure` or `pending` (#149). A fully idle
 monitor (all stages `healthy`) reports a `healthy` verdict.
 
-**No-daemon fallback (#150):** if the daemon is not reachable (a genuine connection failure — socket
-refused/absent or request timeout), `monitor explain` runs the **same** `explainMonitor` in-process
+**Live workspace confirmation:** the selected daemon must confirm the requested workspace.
+An unsupported method or missing or different confirmation causes exit 1 with a message to
+restart the daemon. A reply that fails this check cannot trigger a local SQLite read.
+
+**No-daemon fallback (#150):** if the request cannot be sent (socket refused or absent, or connection
+timeout), `monitor explain` runs the **same** `explainMonitor` in-process
 against the persisted SQLite store — the same workspace-resolved db (issue #374, `resolveWorkspaceDbPath()`)
 `doctor` reads — exactly as `daemon once` runs a tick in-process. A read-only diagnosis tool must not
 require a live daemon: the data from the last tick is already in the DB.
+If no reply arrives after sending, explain reports the connection error and exits 1.
 **Crucially, a daemon connection failure is NOT itself reported as a stage `failure`** — unlike the
 pre-#150 behaviour which fabricated a `✗ Scheduling: failure` verdict, the in-process path runs the
 full pipeline read and produces real stage statuses from persisted state.
@@ -1562,7 +1595,15 @@ Code hook payload on stdin** (a JSON object — there is **no `CLAUDE_CODE_SESSI
 3. If no daemon is listening at the socket, spawns `daemon run` as a **detached background process** (`stdio: 'ignore'`, `.unref()`), passing the derived socket/db paths, the monitors dir, and `reap-after-ms` from the local state. Waits up to 8 seconds for the socket to appear.
 4. Persists the resolved socket/db paths back to `.claude/agentmonitors.local.md` (so sibling hooks can use them without re-deriving).
 5. Opens a session via the `session.open` IPC method (`claudeCodeAdapter.createSessionInput()` with `hostSessionId` and `workspacePath`).
-6. **Surfaces the post-compact recap in the same process.** `SessionStart` is a context event, and a Claude Code hook invocation provides only **one** stdin stream — so the recap cannot be a separately chained `hook deliver` (it would see an already-consumed stdin and no-op; see 006 §5.6). Reusing the payload it already read, `session start` reserves the `post-compact` delivery for the session, renders it, and — only if there are unread events — writes the rendered `SessionStart` hook JSON (`{ "continue": true, "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": "…" } }`) to stdout, **awaiting the write's actual completion** before committing the reservation (the same RESERVE → RENDER → WRITE → COMMIT ordering `hook deliver` uses, via the shared `reserveRenderAndCommitHookDelivery` / `writeAndCommitHookDelivery` helpers — see 006 §5.6). The `post-compact` reservation's candidate rows come from a session's **unread** events (not only never-yet-claimed ones), so they can include rows an earlier delivery already claimed. A write failure (including an asynchronous `EPIPE` arriving after a synchronous "wrote" signal) releases the reservation instead of committing: this applies no new claim and does not advance the recap cursor, but it does NOT reset any row's existing claimed state either — a row already claimed by an earlier delivery stays claimed (it will not redeliver via the ordinary pending-event hook/channel path), while a row that was never claimed remains pending. Either way, every row in the reservation remains **unread** and is eligible to appear again on a future recap.
+6. **Surfaces the post-compact recap in the same process.** `session start` reads the hook payload
+   once and uses it to reserve, render, and write the `SessionStart` hook JSON for that session when
+   there are recap candidates. It awaits the stdout write before committing, using the same flow
+   as `hook deliver` (006 §5.6). If the write fails, including an asynchronous `EPIPE`, it releases
+   the reservation and preserves each row's prior delivery state and the recap cursor.
+   A successful write consumes offers only for posts represented in the rendered context,
+   including a post shown with a truncated body. Posts omitted by the 4,000-character cap keep
+   their current offer, including a final needs-attention offer. Later recaps can show unread
+   monitor events and posts eligible under the retry policy in 002 §7.2.
 
 **Output:**
 
@@ -1682,14 +1723,26 @@ is already a field on the returned `MonitorEventRecord`, and those formats do no
 in the same way.
 
 **JSON output (`--format json`):** `MonitorEventRecord[]` array. Each element carries a
+`acquiredAt` field: an ISO-8601 source-return timestamp for a poll with recorded acquisition,
+or `null` for legacy and non-poll events. TOON carries the same value. For a poll event,
+`createdAt` remains the observation's tick provenance; other producers keep their own
+`createdAt` rules.
+
+Each element also carries a
 `deliveryState?: 'unread' | 'claimed' | 'acknowledged'` field reporting the **requesting session's**
 delivery state for that event (002 §7). Present only because this query is always session-scoped
 (`--session` is required); a hypothetical unscoped `listEvents()` call in core has no single
 session's state to report and leaves the field `undefined`.
+Direct posts also carry `messageState` ([002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current)).
+The text format uses that value in the delivery-state column for a post.
 
 **Scope parsing:** the `--scope` value is split on `,`, then each segment is split on `=` to build a `Record<string, string>`. Segments that cannot be parsed as `key=value` are silently dropped.
 
 **Note on `--tag`:** this flag is repeatable (using a custom `collectTag` accumulator). Example: `--tag foo --tag bar` filters for events tagged with both `foo` and `bar`.
+
+If a matching event has malformed persisted tags, its text line includes a diagnostic. JSON and
+TOON include `tagsError` and an empty `tags` array on that row. Other matching events remain in the
+list. Malformed cells never match `--tag`.
 
 ### §11.2 `events ack`
 
@@ -1705,6 +1758,8 @@ agentmonitors events ack --session <id> [options]
 
 Prints `Acknowledged events.` on success. No `--format` flag; error output goes to stderr.
 
+Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
+
 **Exception — rows leased by an in-flight delivery reservation:** omitting `--event-ids`
 acknowledges every unread row for the session **except** any currently held by outstanding
 delivery reservations (issue #300) — for example, a channel push still mid-surfacing one or more
@@ -1716,6 +1771,47 @@ reservation resolves. `monitor explain`/`hook deliver --debug` report this state
 ---
 
 ## §12 `hook` — Claim hook-delivery payloads
+
+`hook session-start`, `hook session-end`, `hook pre-compact`, `hook post-compact`,
+and `hook deliver` accept `--host claude|codex` (default `claude`). Codex hook
+stdin supplies `session_id`, `cwd`, and `hook_event_name`. Session start opens a
+lead session with the `codex` adapter, without a transport binding; verification
+against the shared control socket belongs to the daemon-side transport (§006 11.8).
+Compaction commands are no-ops. Codex delivery uses hook-specific JSON only at
+SessionStart, UserPromptSubmit, PreToolUse, and PostToolUse; other events do not
+reserve work, even with a lifecycle override. See 006 §11.3 for probe evidence.
+When the daemon is cold, Codex session registration continues in a detached
+background process without claiming a SessionStart recap; subsequent hooks can
+deliver once registration succeeds. SessionStart checks the last end timestamp
+and opens under a per-workspace, per-host-session lock; SessionEnd records the
+maximum end timestamp and closes under the same lock. Daemon readiness for a
+start is awaited before taking the lock. Overlapping mutations serialize in
+lock-acquisition order; the end marker filters starts whose entry time is not
+after an already recorded end. Lock acquisition is bounded. An orphaned lock is
+never removed automatically and degrades that session to best-effort ordering.
+If locking or marker I/O fails, the hook falls back to best-effort marker and
+session handling.
+
+Each foreground Codex hook has a 2-second absolute budget, matching the existing
+daemon RPC timeout in `apps/cli/src/daemon-ipc.ts`. It stops foreground work
+early enough to use the last 200 ms for best-effort release of known reservations.
+This bounds waits on external parties (daemon IPC, stdout and release); local
+synchronous work such as state-file reads and rendering is not bounded by it.
+Foreground Codex hook processes exit after their action completes, with a
+watchdog at the budget's end; pending stderr diagnostics may be dropped and
+cannot keep the process alive. The action waits for an advisory stdout write
+to complete or time out and joins known reservation releases until they settle
+or the cleanup cutoff passes before exiting.
+A reservation whose response was lost, or whose release cannot be confirmed,
+returns through the daemon's reservation lease expiry (006 §4.5.1). Output is
+written in one call before commit. If that write stalls past the deadline,
+stdout may contain a partial JSON object; the hook does not start a commit after
+the deadline. A commit request sent before expiry may still have an uncertain
+outcome if its response is lost, as described in 006 §4.5.1; a known
+reservation whose commit was not handed to the socket is released best effort.
+Direct-post offers retain the existing preparation rules in that section: a
+prepared offer can be consumed even if the write later fails or stalls, while
+the post remains in session-scoped unread history.
 
 **Source:** `apps/cli/src/commands/hook.ts`
 **Status:** Fully implemented. Routes through the daemon socket.
@@ -1761,9 +1857,9 @@ unscoped runtime composition uses `CLAUDE_PROJECT_DIR`, then the current directo
 `monitor history` without `--workspace` selects storage and policy from cwd while leaving its
 history query unscoped; `CLAUDE_PROJECT_DIR` does not select a different policy for that database.
 
-The policy applies store-wide, across all urgency bands. Daemon run (including lazy/detached
-startup), daemon once, and in-process CLI readers including doctor/explain resolve the same
-workspace file through runtime composition. `enabled` controls automatic startup, not this
+The policy applies to monitor events store-wide, across all urgency bands. Direct posts use
+their own schedule (§18). Daemon run (including lazy/detached startup), daemon once, and
+in-process CLI readers including doctor/explain resolve the same workspace file through runtime composition. `enabled` controls automatic startup, not this
 setting's use by explicitly invoked commands. Session coordination rewrites preserve the value.
 Restart a running daemon after editing it: runtimes load policy when opening their store. Omitting
 or deleting the setting restores the default. SDK callers retain the `RuntimeStore` constructor's
@@ -1791,17 +1887,18 @@ independent. See [002 §7.1](./002-runtime-delivery.md#71-claim-expiry-current).
 ### §12.2 `hook deliver`
 
 ```
-agentmonitors hook deliver [--lifecycle <lifecycle>] [--format <format>] [--socket <path>] [--debug]
+agentmonitors hook deliver [--host <host>] [--lifecycle <lifecycle>] [--format <format>] [--socket <path>] [--debug]
 ```
 
 | Flag                      | Type    | Default          | Description                                                                                                                                |
 | ------------------------- | ------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--host <host>`           | choices | `claude`         | Hook host: `claude` or `codex`                                                                                                             |
 | `--lifecycle <lifecycle>` | choices | derived          | Optional override (`turn-interruptible`, `turn-idle`, `post-compact`); normally derived from the firing event                              |
-| `--format <format>`       | choices | hook wire JSON   | `json` emits the compact Claude Code hook object; `text` emits only the rendered `additionalContext` for manual inspection                 |
+| `--format <format>`       | choices | hook wire JSON   | Claude `text` emits rendered context for inspection; Codex always emits the measured hook JSON envelope                                    |
 | `--socket <path>`         | string  | from `.local.md` | Override daemon socket path                                                                                                                |
 | `--debug`                 | boolean | `false`          | Write a step-by-step diagnosis to **stderr** (issue #334); **stdout is byte-identical to a non-`--debug` run in every mode** — see §12.2.1 |
 
-**Designed to run as a Claude Code lifecycle hook.** Reads the hook payload as **JSON on stdin**
+**Designed to run as a Claude Code or Codex lifecycle hook.** Reads the hook payload as **JSON on stdin**
 (Claude Code delivers hook input via stdin, **not** env vars — there is no `CLAUDE_CODE_SESSION_ID`
 env var). It uses `session_id`, `hook_event_name`, and `cwd` from the payload, claims pending
 deliveries for that session, and emits them as **advisory, non-blocking `additionalContext`** at the
@@ -1815,21 +1912,21 @@ or the workspace/session is not configured.
 
 **Behavior:**
 
-1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; never hangs). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr**, unconditionally (issue #420 P1; see §12.2.1).
-2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). If it maps to no delivery lifecycle (e.g. `PreToolUse`, `Stop`, a missing/unknown event) → exit 0, print nothing on stdout; ALSO write a one-line unmapped-lifecycle diagnostic to **stderr**, unconditionally (issue #420 P1; see §12.2.1).
-3. Read `.claude/agentmonitors.local.md` via `payload.cwd ?? CLAUDE_PROJECT_DIR ?? cwd`. If `!enabled` → exit 0, print nothing (silent on both streams — a workspace that opted out must not warn on every hook). If enabled but there is no explicit socket (neither `--socket` nor a `socket:` entry) → exit 0, print nothing on stdout; ALSO write a one-line no-socket diagnostic to **stderr**, unconditionally (issue #389 P2; see §12.2.1).
+1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; Codex also bounds incomplete input). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr** (see §12.2.1).
+2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). Claude treats `PreToolUse` and `Stop` as unmapped and warns on stderr. Codex silently returns on any event outside its four measured context events, even with an override.
+3. Read `.claude/agentmonitors.local.md` from payload `cwd`, then `CLAUDE_PROJECT_DIR` for Claude only, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
 4. Check daemon availability. If unreachable → exit 0, print nothing.
-5. List sessions, find the one matching `session_id`. If not found → exit 0, print nothing on
+5. List sessions, find the one matching `session_id` and the selected adapter. If not found → exit 0, print nothing on
    stdout; ALSO write `hook deliver: no session registered for host session id "<id>"` to
    **stderr**, unconditionally — not gated behind `--debug` (issue #329; see §12.2.1).
-6. Call `claimDelivery(sessionId, lifecycle)`. If null → exit 0, print nothing.
-7. Render via `renderHookDelivery(claim, hookEventName)`. It returns `null` (→ exit 0, print nothing) **only** when the claim is `null` or carries neither event bodies nor a reminder message. A `normal`/`low` claim with `events: []` but a populated `message` renders that message as a reminder line (see Note below) — it is **not** silent.
-8. Print the selected output format to stdout and exit 0.
+6. Reserve a delivery through daemon IPC; if none is available, exit 0 without output.
+7. Render the reserved claim, preserving coverage of the reserved events. A `normal`/`low` claim with `events: []` and a populated `message` renders a reminder line (see Note below).
+8. Write the selected host output and then commit the reservation. A write failure releases it instead; a lost or expired lease follows 006 §4.5.1.
 
 **ALWAYS exits 0.** Any internal error is swallowed to avoid interrupting the user's session. A hook
 that exits non-zero can block tool calls.
 
-**Default output and `--format json` (when there is something pending):** compact Claude Code hook
+**Claude default output and `--format json` (when there is something pending):** compact Claude Code hook
 wire JSON. The example below is pretty-printed for readability; the command emits the compact
 `JSON.stringify(output)` form on stdout.
 
@@ -1843,7 +1940,7 @@ wire JSON. The example below is pretty-printed for readability; the command emit
 }
 ```
 
-**Wire output (reminder only — a pending `normal`/`low` change, no body injection):**
+**Claude wire output (reminder only — a pending `normal`/`low` change, no body injection):**
 
 ```json
 {
@@ -1874,18 +1971,28 @@ failure modes for the command most often run by an invisible hook system, and un
 a flag (blind DX study S3 F3). `--debug` writes a parallel, step-by-step diagnosis to **stderr only**;
 **stdout's contract does not change in any mode** — a hook wired without `--debug` behaves exactly as
 before, and running the identical payload with and without `--debug` produces byte-identical stdout.
+The hook normalizes the workspace path before lookup. Debug lines are written after the delivery
+attempt, and no debug daemon request runs before stdout is written. The read-only diagnosis uses
+the workspace and global events at the time of the query, after any delivery commit. It requires
+daemon confirmation of scope (002 §10.7). Claim and cap details use workspace and global events from
+the existing reservation and settled-event recheck. A delivery reply with unknown event scope
+contributes no claim or cap count. Eventless reminders carry no event scope, so debug reports their
+stdout outcome without a claim summary.
 
 **Four branches also write to stderr WITHOUT `--debug`.** Every other quiet-return branch resolves
 itself (the ~15s high-urgency claim-settle window) or is a genuinely idle, non-actionable state.
 These four cannot: they can never resolve on their own, and their silent empty output is
-indistinguishable from "nothing pending." So each writes exactly one line to stderr, unconditionally
-— **stdout and the exit code are unaffected in all four**:
+indistinguishable from "nothing pending." Claude writes exactly one line to stderr in each case;
+Codex attempts diagnostics on the applicable branches but may drop them on exit. **Stdout and the
+exit code are unaffected**:
 
 - **Malformed / non-hook payload** (step 1 — no `session_id`; issue #420 P1):
 
   ```text
   hook deliver: no session_id in the stdin payload — expected a Claude Code hook JSON payload on stdin; nothing delivered.
   ```
+
+  Codex names a `Codex` hook payload instead of a `Claude Code` payload.
 
 - **Unmapped lifecycle** (step 2 — `hook_event_name` maps to no delivery lifecycle; issue #420 P1):
 
@@ -1943,8 +2050,8 @@ distinct, unprefixed line format from the always-on warning above). The diagnosi
    this is the same branch that already warned on stderr unconditionally above — `--debug` adds the
    known-session count for extra context).
 3. On successful resolution: the resolved AgentMon session id, workspace, and status.
-4. **Unread (unacknowledged) event counts by urgency** — includes claimed-but-unacknowledged events — for the resolved session at the resolved lifecycle (a read-only
-   query; never claims).
+4. **Unread (unacknowledged) event counts by urgency**, including claimed-but-unacknowledged events,
+   from the scoped read after the delivery attempt.
 5. **Per-band hold reasons** for anything not yet deliverable, naming the mechanism:
    - `settle-window` — pending high-urgency events exist but none has aged past the 15s claim-time
      settle window yet (002 §9.1).
@@ -1952,10 +2059,16 @@ distinct, unprefixed line format from the always-on warning above). The diagnosi
      suppressed because some or all of the band's unread events are already claimed. This is the SAME
      vocabulary `monitor explain`'s reminder-suppression diagnosis uses (002 §10.7, issue #333), so the
      two surfaces agree on what to call it.
-   - `deferred-by-cap` — settled high-urgency events existed but some were deferred by the transport's
-     4000-char `additionalContext` cap (issue #299, §12.2's redelivery guarantee); they will redeliver
-     at the next context event.
-6. The actual `claimDelivery` result (mode/urgency/event count, or `null`).
+   - `deferred-by-cap` — the post-reservation recheck found settled high-urgency work beyond the
+     reservation, the same condition that adds the pending-work marker to output. When stdout was
+     written, this diagnostic is recorded once the commit attempt finishes, whether the commit
+     succeeds, lapses, fails or times out, so it appears before items 4 and 5. Counts
+     separately report workspace and global settled events pending beyond the reservation and events
+     reserved for delivery, never the earlier sizing preview or an assumed cause of deferral.
+     If the remainder has no events with known in-scope workspace, the diagnostic reports that work
+     was deferred without counts. Pending work remains eligible for delivery.
+6. The reservation mode, urgency and count when the reservation includes workspace or global
+   events, or a null claim when nothing was reserved.
 7. Whether anything was emitted to stdout, and in which format.
 
 Every untrusted stdin field interpolated into a `--debug` line — `session_id`, `hook_event_name`, and
@@ -1974,7 +2087,7 @@ mode it is additionally named on stderr rather than silently disappearing.
 | -------------------- | --------------------------------- | ------------------------------------------------------------------------------- |
 | `turn-interruptible` | `UserPromptSubmit`, `PostToolUse` | settled high-urgency event bodies; normal-urgency changes as reminder text only |
 | `turn-idle`          | override only                     | low-urgency changes as reminder text only                                       |
-| `post-compact`       | `SessionStart`                    | all unread event bodies as a recap                                              |
+| `post-compact`       | `SessionStart`                    | unread monitor events and eligible posts as a recap                             |
 
 Note: for a derived `turn-interruptible` lifecycle, `normal` urgency produces `events: []` (reminder
 only — no body injection); `low` does likewise at `turn-idle`. "Reminder only" is **not** silence:
@@ -2186,19 +2299,22 @@ agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--fo
 
 ### Transport and data source
 
+For active Codex leads, text output reports each session's current delivery route and its reason.
+It also states that idle delivery goes through hooks and `wake-on-delivery` has no effect on
+Codex 0.172.0. JSON output includes `codexDelivery` entries with `hostSessionId`, `route`, `degraded`, `pushScope` (`active-turn-only`),
+optional `reason` and `remediation`, `idleDelivery` (`hooks`), and
+`wakeOnDelivery` (`no effect on Codex 0.172.0`). A missing live verification does not prove a hook route.
+Each entry also includes `hostMode` with `mode` (`shared-daemon`, `embedded`, or `unknown`) and optional `cause` and `fix`; it does not itself establish a delivery route.
+See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+
 `doctor` prefers the **live daemon's own connection** when one is reachable: it calls `doctor.report`
-over the daemon socket (the same transport `monitor explain`/`monitor history` use), falling back to
-an **in-process** read of the persisted SQLite store when the daemon is unreachable
-(`DaemonConnectionError`) **or** when a reachable daemon answers that it does not understand the
-request at all (`DaemonUnsupportedRequestError`) — mirroring `monitor explain`'s #150 no-daemon read
-and `daemon status`'s in-process fallback. The latter case (issue #382) covers version skew: a still-
-running daemon build that predates `doctor.report` (or any request method added after it shipped)
-can only answer with the socket protocol's legacy unparseable-request sentinel
-(`{ id: "invalid", error: "Invalid JSON request." }`, optionally paired with a newer daemon's
-`code: "unsupported_request"`); `doctor` recognizes that sentinel precisely — never a loose
-substring match, so a genuine daemon-side application error is never misclassified — and falls back
-the same way it would for an unreachable daemon, rather than surfacing the raw sentinel text as a
-fatal crash. This ordering is deliberate (issue #373): a separate reader connection opened
+over the daemon socket (the same transport `monitor explain`/`monitor history` use). An
+**in-process** read of the persisted SQLite store is available when the initial request cannot be
+sent. If the initial request is sent and no reply arrives, doctor reports the connection error and
+exits 1. The initial and refreshed live reports and
+every live delivery diagnosis must confirm the requested workspace. An unsupported method or missing
+or different confirmation causes exit 1 with a message to restart the daemon.
+A separate reader connection opened
 fresh against the same on-disk SQLite file as a live writer's connection can observe that writer's
 commits with a lag — WAL visibility across processes is not the same immediacy guarantee as reads on
 the writer's own connection — so an in-process-always read could freeze the per-monitor rollup
@@ -2214,9 +2330,8 @@ the global defaults. As of issue #335, this is enforced symmetrically: `daemon r
 including a directly-invoked one with no flags beyond `[monitorsDir]`, exactly as the Getting Started
 guide instructs — apply the identical resolution when binding, so `doctor`'s guess is never a _guess_
 against a workspace-enabled project; it is guaranteed to be the daemon's actual db/socket. The
-`daemon-reachable` check's pass/fail is now derived from whether the `doctor.report` call itself
-reached the daemon (not a separate ping), so the check and the report source can never disagree about
-whether the daemon was actually live.
+`daemon-reachable` check uses `doctor.report` rather than a separate ping, but a later diagnosis connection failure
+or a failed refresh connection revokes the earlier reachability result.
 
 ### Checks
 
@@ -2228,13 +2343,33 @@ whether the daemon was actually live.
 | `project-enabled`    | `.claude/agentmonitors.local.md` has `enabled: true`                                                  | Run `agentmonitors init --enable-only`, or create `.claude/agentmonitors.local.md` with `enabled: true` yourself — the **same** enable step the `SessionStart` monitors-found-but-disabled advisory names (006 §5.6, §2), so all three surfaces agree                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `monitors-directory` | the monitors directory exists                                                                         | Create the directory and scaffold a monitor with `agentmonitors init`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `monitors-valid`     | every discovered monitor validates (no scope/parse/dup errors)                                        | Run `agentmonitors validate <dir>` and fix the reported errors (`skip` when there are no monitors)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `daemon-reachable`   | the `doctor.report` call reached a live daemon                                                        | Start it with `agentmonitors daemon run`, or let a Claude Code session start it automatically — `idle` when it doesn't and no lead session is registered (nothing is actually broken); **`fail`** when it doesn't but a lead session IS registered (issue #382 — an agent session is open with no daemon serving it, almost certainly a mid-session crash), see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `daemon-reachable`   | the daemon answered the report and subsequent required requests                                       | Start it with `agentmonitors daemon run`, or let a Claude Code session start it automatically — `idle` when it doesn't and no lead session is registered (nothing is actually broken); **`fail`** when it doesn't but a lead session IS registered (issue #382 — an agent session is open with no daemon serving it, almost certainly a mid-session crash), see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `lead-session`       | a lead session is registered for this workspace                                                       | Open a Claude Code session (the `SessionStart` hook runs `agentmonitors session start`, which lazy-boots the daemon and registers a lead session automatically); to do it by hand with no plugin, pipe a hook payload to that same command — `echo '{"session_id":"manual-cli-session","cwd":"<path>"}' \| agentmonitors session start`. It recommends `session start`, **not** `session open`, because `session open`'s `--host-session-id` is a required option with no meaningful value for a manual CLI user — a copy-pasted `session open` fails with `error: required option '--host-session-id' not specified` (issue #387). The failure `detail` and remediation both **name the exact workspace path searched** (issue #335), so a future db/socket-derivation mismatch is self-diagnosing: compare it directly against `agentmonitors session list`'s workspace column; `idle` (not `fail`) when no lead session is registered, see below |
 | `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12): re-resolve the workspace / respawn the transport; `idle` when it has never reported in with a lead session open, `skip` when it has never reported in and no lead session is open, and `idle` even when it HAS reported in (possibly with problems) if no lead session is currently open — nothing needs delivery right now, so a stale/misbound record from a past session is not a live failure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `delivery-verdict`   | some transport is listening AND delivery is not currently blocked                                     | Names the specific blocker — a down daemon, a misbound transport, or reminders suppressed by `coalesced-until-ack`. The suppression remediation is scoped, never a blanket ack (issue #425 review, round 6): it names the exact claimed event ids holding the reminder back and the socket THIS `doctor` run resolved — `agentmonitors events ack --session <id> --event-ids <id1,id2,...> --socket <path>` — never a bare `--session <id>` with no `--event-ids`, which would acknowledge every unread row on the session, including events the agent never claimed or saw; `idle` when no lead session or no transport has reported in                                                                                                                                                                                                                                                                                                            |
+| `delivery-verdict`   | every active lead has a usable route and delivery is not currently blocked                            | Names the blocker and affected host. Suppression remediation names exact claimed event IDs and the resolved socket, never an ack-all command. It is `idle` when no lead is active or for a Claude-only workspace with no transport record, provided the registry is inspectable and there is no pipeline problem; an active Codex lead with no usable route fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
+After the monitor checks, `codex-workspace-hooks` checks installation and trust for the hook source. A failed `codex-workspace-hooks` check yields a non-zero exit even when a delivery route is usable. Transport and delivery checks follow it.
+
+The check identifies legacy PATH-based commands and, for entries identified as AgentMon's, a
+missing or non-executable Node, a missing CLI entry, backslashes, and unsupported versions. It
+does not count similarly shaped unmarked user commands. It checks the marked entry's package
+identity; it applies the version floor only when the entry's real path differs from the CLI running
+doctor. The running CLI itself proves support, including in an unreleased development build. It directs the
+user to run `agentmonitors init --host codex` from the desired installation. A supported CLI entry
+different from the one running doctor is reported as information; hook trust is still checked.
+Invalid JSON in the selected hooks file or linked-worktree local hooks file is reported with the
+error category, location when available, and a path-specific instruction to fix the JSON and rerun
+doctor; it does not reproduce source excerpts. It is `fail` when
+Codex setup is required by the same evidence used for a missing hook, and otherwise `skip` with
+the fix in its detail. Valid JSON continues through schema validation.
+
 Each `monitor:<id>` line embeds the per-monitor rollup (below).
+
+With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. In a
+Claude-only workspace with no transport record and no pipeline problem, the delivery verdict remains
+`idle`, so it does not by itself cause a nonzero exit. A registry inspection failure is different:
+the route is unverified and the verdict fails even when no lead is active.
 
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
 `skip`, or `idle`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
@@ -2252,10 +2387,7 @@ session is actively open with no daemon behind it — almost always a mid-sessio
 someone killed — so `daemon-reachable` is `fail` (non-zero exit) instead, and its `detail` names the
 registered lead session rather than using the "expected when no agent session is currently open"
 wording (which would be actively misleading in that case). Where the underlying connection error is
-available, `detail` also distinguishes _why_ the daemon looks unreachable — a timeout ("daemon
-present but not answering") reads differently from no daemon process at all, and a version-skewed
-daemon that answered but rejected the request as unsupported (see "Transport and data source" above)
-is called out by name rather than folded into either. Only the exit-code weight and status glyph
+available, `detail` distinguishes a timeout from an absent or refused socket. Only the exit-code weight and status glyph
 changed for the idle case (prior to issue #373, both checks were unconditionally classified `fail` and
 forced a non-zero exit even when nothing was actually broken — issue #331 had fixed the wording but
 not the exit code). A down daemon does not stop the rest of the diagnosis either way — the per-monitor
@@ -2270,20 +2402,53 @@ arrives — with completely different causes and fixes. `doctor` therefore print
 transports** section above the checks, built from the transport heartbeats each transport writes
 (006 §12), and reports each cause **distinctly**; a generic "unhealthy" is explicitly not acceptable:
 
-| Problem code                      | Means                                                                                                                                      |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `daemon-unreachable`              | No daemon for this workspace: nothing can deliver, however healthy the transports                                                          |
-| `workspace-mismatch`              | This session's transport is bound to a **different workspace** than the monitors                                                           |
-| `socket-mismatch`                 | Same workspace, but bound to a different (usually dead) daemon socket                                                                      |
-| `environment-mismatch`            | The transport resolved a different `HOME` / data root, so it reads a different db                                                          |
-| `reminders-suppressed`            | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                                                     |
-| `heartbeat-stale`                 | A transport registered but its lease lapsed — presumed killed without cleanup                                                              |
-| `channel-session-unmatched`       | A channel server is running for this workspace but serves no ACTIVE lead session here — somebody else's listener                           |
-| `channel-lead-uncovered`          | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does                                 |
-| `hook-lead-uncovered`             | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does                             |
-| `version-skew`                    | Advisory: a long-lived transport is still serving an older CLI build than this one                                                         |
-| `channel-registration-unverified` | Advisory: the host never confirms channel registration; prove delivery end to end                                                          |
-| `delivery-diagnosis-unavailable`  | The daemon's suppression check itself failed for one or more lead sessions — **not** the same as "checked, nothing suppressed" (see below) |
+For a stale hook heartbeat matched to a Codex lead, the refresh advice names the Codex hook and
+`agentmonitors hook deliver --host codex`.
+
+For every active Codex lead, text and `codexDelivery` JSON report `route` as `app-server push`,
+`hook fallback`, `nothing delivering`, or `unverified`, with `degraded`, a reason and remediation when push is
+unavailable. A matching fresh hook heartbeat is required for fallback. A fallback remains deliverable;
+it is degraded when push is down, while an idle verified thread using its hook is not degraded. Every active Claude and Codex lead needs a usable route for the delivery verdict to
+pass. `deliveryWillReachThisSession` may also be `codex` or `mixed`. The existing exit contract applies.
+Push is active-turn-only: a verified idle thread needs a fresh hook to have a usable route.
+When workspace monitoring is disabled, hook invocations stop before contacting the daemon, so a
+fresh earlier hook heartbeat does not establish a usable route. Independently verified push and
+channel routes remain eligible; the project-enabled check still reports the disabled workspace.
+Doctor also resolves the standard hook command's socket from current workspace state, independently
+of its own daemon socket. A missing hook socket or one resolving to a different daemon disqualifies
+the earlier heartbeat and identifies the socket and repair. Doctor cannot verify a separately supplied
+hook `--socket` override from workspace state; when the standard hook's socket is missing, its route
+explanation says so and identifies that override as unverified. Equivalent lexical socket paths such
+as paths containing `./` are treated as the same binding, as for heartbeat matching.
+An `unverified` per-lead route means the registry could not be inspected and no push was confirmed,
+the diagnosis for that lead was not obtained, or the final recipient snapshot could not be obtained
+while the daemon remained reachable. If a diagnosis connection fails, doctor still attempts the final
+report: success removes any closed lead's failed diagnosis, while failure leaves recipients unverified.
+Doctor refreshes its Codex push snapshot after delivery diagnoses and reports a failed registry
+inspection separately from an empty registry, including its path, mode when known, and repair action.
+When inspection fails, unobserved transport `configured`, `running`, and `healthy` JSON values are
+`null`, and reach is `unverified` when no live push was independently confirmed.
+
+Codex `hook deliver --debug` distinguishes a commit not sent from one sent without a reply; the latter
+may already have claimed work. These diagnostics remain on stderr and do not change stdout or exit.
+
+| Problem code                      | Means                                                                                                             |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `daemon-unreachable`              | No daemon for this workspace: nothing can deliver, however healthy the transports                                 |
+| `workspace-mismatch`              | This session's transport is bound to a **different workspace** than the monitors                                  |
+| `socket-mismatch`                 | Same workspace, but bound to a different (usually dead) daemon socket                                             |
+| `environment-mismatch`            | The transport resolved a different `HOME` / data root, so it reads a different db                                 |
+| `reminders-suppressed`            | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                            |
+| `heartbeat-stale`                 | A transport registered but its lease lapsed — presumed killed without cleanup                                     |
+| `hook-workspace-disabled`         | A hook heartbeat exists, but disabled workspace monitoring prevents hook delivery                                 |
+| `hook-socket-unavailable`         | The current standard hook socket is missing or differs from the daemon doctor queried                             |
+| `registry-unverified`             | The registry could not be inspected; hook and channel evidence is unknown, not absent                             |
+| `channel-session-unmatched`       | A channel server is running for this workspace but serves no ACTIVE lead session here — somebody else's listener  |
+| `channel-lead-uncovered`          | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does        |
+| `hook-lead-uncovered`             | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does    |
+| `version-skew`                    | Advisory: a long-lived transport is still serving an older CLI build than this one                                |
+| `channel-registration-unverified` | Advisory: the host never confirms channel registration; prove delivery end to end                                 |
+| `delivery-diagnosis-unavailable`  | A suppression check failed, a lead became active after diagnosis, or the final recipient snapshot was unavailable |
 
 **`pipelineProblems[]` (issue #425 review, round 4).** Pipeline-wide problems appear in **two**
 places in `--json`, deliberately: once in the top-level `pipelineProblems[]`, and again inside
@@ -2294,20 +2459,20 @@ cannot deliver, while a caller reading the verdict sees each pipeline problem ex
 which is precisely the case where the per-transport copies do not exist and a muted or daemon-less
 workspace would otherwise look merely idle. Text output renders them once, below the transport rows.
 
-`daemon-unreachable`, `reminders-suppressed`, and `delivery-diagnosis-unavailable` are
+`daemon-unreachable`, `reminders-suppressed`, `delivery-diagnosis-unavailable`, and `registry-unverified` are
 **pipeline-wide** — they block the hook and channel paths alike — so they are recorded on every
 configured transport in `--json` but rendered **once**, at the verdict, rather than repeated per row
 as if they were independent failures.
 
+When the registry cannot be inspected, verified push remains visible per lead and in the reach
+field, but the workspace verdict fails because hook and channel evidence is unverified.
+
 **`delivery-diagnosis-unavailable` (issue #425 review, round 4).** `doctor` asks the daemon's
 `hook.diagnose` RPC, per lead session, whether reminders are currently suppressed
-(`reminders-suppressed` above). That call can itself fail — e.g. an older daemon build that predates
-`hook.diagnose` and rejects it as unsupported, or a connection error mid-report — and before this fix
-a failed call was silently dropped, leaving the returned diagnosis set indistinguishable from "the
-check ran and found nothing suppressed". `deliverable` then read `true` even though whether a
-suppression was active had never actually been answered — a false green. `delivery-diagnosis-unavailable`
-makes that distinction explicit and, unlike the advisory codes below, IS blocking: `deliverable`
-can never be `true` while it is present, precisely because "unknown" must not be reported as "healthy".
+(`reminders-suppressed` above). An operational failure during that check, such as a connection error,
+produces a blocking `delivery-diagnosis-unavailable` finding. `deliverable` is false while the finding
+is present. A daemon that cannot confirm scope instead causes the command to exit with a restart
+message.
 
 **A hold with untrustworthy `claimedEventIds` is also `delivery-diagnosis-unavailable` (issue #425
 review, rounds 7–8).** `HookDeliveryHold.claimedEventIds` (round 6, above) is optional on the
@@ -2400,6 +2565,16 @@ rollup), matching explain's notify details above. Entries are ordered by monitor
 id, then debounce before rollup. Each batch appears once, even for duplicate
 definitions. The runtime's existing hold-discovery and scoped state queries
 provide these entries; no separate diagnostic inventory is maintained.
+
+**Malformed notify state (current).** `doctor` reports a failed `notify-state` check naming each
+affected monitor and workspace. JSON includes `notifyStateErrors` with `monitorId`, `workspacePath`,
+and `error` for each malformed row. Readable sibling holds remain in `heldNotifyWork`.
+`monitor explain` reports a failure at the notify stage for the affected monitor. Both commands
+leave the persisted rows intact (002 §3).
+
+Malformed tags in workspace-visible events produce a failed `event-tags` check identifying the
+events. JSON includes `eventTagErrors` with `eventId`, `monitorId`, `workspacePath`, and `error`.
+The rest of the report remains available (002 §5).
 
 Held work is accepted but not yet materialized; it is separate from events,
 delivery counts, retries and dropped observations. An ordinary pacing hold does
@@ -2607,7 +2782,7 @@ remediation on failures), and a closing `Summary: <n> passed, <n> failed, <n> sk
       "remediation": "<string>"
     }
   ],
-  "deliveryWillReachThisSession": "hook|channel|both|none",
+  "deliveryWillReachThisSession": "hook|channel|both|codex|mixed|unverified|none",
   "deliverable": false,
   "verdict": "<string>",
   "remediation": ["<string>"],
@@ -3022,6 +3197,46 @@ All commands set `process.exitCode = 1` rather than calling `process.exit(1)`. T
 
 ---
 
+## §18 `post` — Send a message
+
+**Status:** Current. Routes through the local daemon socket.
+
+```text
+agentmonitors post --session <id> [--socket <path>] [--key <string>] [--workspace <path>] [--require-ack]
+                   [--resurface-after-ms <ms>] [--max-resurfaces <count>] <body>
+```
+
+Use `session list` to find the recipient's active lead session ID. The body must contain text
+and is limited to 16,384 UTF-16 code units. On a successful reply, the command exits 0 and prints
+the committed event ID to stdout. If the subsequent hook-state refresh fails, the same success
+output and exit code apply, and stderr carries a warning. The core API and post IPC success result
+include the event ID and an optional `hookStateRefreshError` string for that failure. A refresh warning requires
+no repost. Command errors are reported on stderr with a nonzero exit code.
+
+- `--key <string>` accepts a nonempty request key and defaults to a fresh key for each invocation.
+  Reuse a key within the same workspace to recover the original ID. For example, repeating
+  `agentmonitors post --session <id> --key release-check 'Check the release'` returns the same ID.
+  The recipient, text and effective acknowledgement policy must match the original request.
+  A conflicting reuse fails with a nonzero exit.
+- `--workspace <path>` pins the request key to an exact registered workspace path. Use
+  `--workspace ''` for the global scope. The default is the recipient's workspace at lookup time.
+- `--require-ack` enables scheduled resurfacing.
+- `--resurface-after-ms` accepts integers from 1 through 2,147,483,647 and defaults to 300,000.
+- `--max-resurfaces` accepts integers from 0 through 100 and defaults to 2.
+
+If the connection fails after sending the request, including a reply timeout, the command
+retries once with the same key, workspace, and daemon endpoint. If it still cannot confirm the
+result, it exits nonzero and prints the key, workspace, and socket on stderr. Retry the command
+with those values to recover the ID. The CLI uses `messages.postScoped`, which requires a daemon
+that supports workspace-pinned posts. The compiled CLI integration tests withhold a reply past
+the IPC timeout and verify that moving the recipient to another workspace cannot duplicate the post.
+
+Both timing options require `--require-ack`. Use `events list --session <id>` to inspect a post's
+state and `events ack --session <id> --event-ids <event-id>` to acknowledge it. Use the same
+`--socket` option for each command when targeting an explicit daemon. See
+[002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current) for the
+delivery and acknowledgement lifecycle.
+
 ## Appendix A — Command inventory
 
 | Command    | Subcommand | Transport                                                     | Status                                                            |
@@ -3055,6 +3270,7 @@ All commands set `process.exitCode = 1` rather than calling `process.exit(1)`. T
 | `session`  | `list`     | socket                                                        | Fully implemented                                                 |
 | `session`  | `start`    | in-process + socket (lazy boot)                               | Fully implemented                                                 |
 | `session`  | `end`      | socket                                                        | Fully implemented                                                 |
+| `post`     | —          | socket                                                        | Fully implemented                                                 |
 | `events`   | `list`     | socket                                                        | Fully implemented                                                 |
 | `events`   | `ack`      | socket                                                        | Fully implemented                                                 |
 | `hook`     | `claim`    | socket                                                        | Fully implemented                                                 |

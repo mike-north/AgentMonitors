@@ -13,7 +13,6 @@ import type Database from 'better-sqlite3';
 import {
   createDb,
   RuntimeStore,
-  type AgentSessionRecord,
   type ObservationHistoryRecord,
 } from '@agentmonitors/core';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -168,11 +167,7 @@ it('ends a live session after invalid policy edits and preserves that unapplied 
     const end = await execute(['session', 'end'], root, payload);
     expect(end.code, end.stderr).toBe(0);
     expect(end.stdout).toBe('');
-    const sessions = await callDaemon<AgentSessionRecord[]>(
-      'session.list',
-      {},
-      { socketPath },
-    );
+    const sessions = await callDaemon('session.list', {}, { socketPath });
     expect(
       sessions.find((s) => s.hostSessionId === 'live-session')?.status,
     ).toBe('dormant');

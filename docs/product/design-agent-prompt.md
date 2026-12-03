@@ -22,8 +22,8 @@ Settled with the design agent before the build:
 - **Diagram split:** **build live (CSS/SVG, theme-aware)** — the **hero listening hub (#1)**, fan-out (#3), anatomy (#4), annotated `MONITOR.md` (#5). The before/after "you are the loop" scene (#2) was also completed: a CSS/SVG schematic shipped in PR #134 and was replaced by the finished imagery-agent illustration in PR #138. **All five shots are now delivered and integrated.**
 - **Host framing — lead with the mechanism, not one vendor (updated 2026-06-14):** Agent Monitors
   plugs into the **hooks** that agentic coding tools share — it is **not Claude-Code-only.** Treat
-  **Claude Code, Codex (CLI _and_ macOS desktop app), and Cursor** as the supported set, and frame it as
-  _"works wherever your agent has hooks / a persistent harness."_ De-emphasize single-vendor language
+  **Claude Code and the Codex CLI TUI** as supported. Codex desktop hook delivery remains unverified.
+  De-emphasize single-vendor language
   everywhere (eyebrow, examples, CTAs, quickstart). No roadmap dates.
 
 ### Extra guardrails (additive to §"Hard guardrails" below)
@@ -41,7 +41,7 @@ You are designing a **landing/marketing site** (React prototype, responsive, lig
 **Agent Monitors** — an open, local-first tool that gives AI coding agents a sense they don't have
 yet. The eventual production site is Next.js + Markdoc on Vercel, but produce a clean React
 prototype we can integrate. Audience: **developers who use agentic coding tools** (Claude Code,
-Codex, Cursor — anything with hooks) — technical, skeptical of marketing fluff, but they respond to a sharp idea and a little wit.
+Codex CLI) — technical, skeptical of marketing fluff, but they respond to a sharp idea and a little wit.
 Tone: confident, plain-spoken, a touch playful; credible to engineers (every claim grounded in the
 next breath). Do **not** sound like generic SaaS.
 
@@ -64,7 +64,7 @@ one nobody else is building."_ Do not gate the hero on it.
 
 ### Hero section
 
-- **Eyebrow:** Open-source · local-first · works with Claude Code, Codex & Cursor
+- **Eyebrow:** Open-source · local-first · Claude Code and Codex CLI
 - **Headline (pick/iterate; A/B these):** "Give your agent ears." / "Your agent can look and act.
   It can't hear. Until now."
 - **Subhead:** "Agent Monitors watches the things you care about — files, APIs, repos, docs, CLIs —
@@ -204,8 +204,8 @@ full docs.
 - Agent Monitors **senses and routes**; it does **not** perform actions — the agent acts with its
   own tools. Never imply Agent Monitors "does" things to external systems.
 - No internal codenames, wave numbers, or roadmap dates anywhere in copy.
-- **Don't imply Claude-Code-exclusivity.** Frame host support around the shared **hook** mechanism —
-  Claude Code, Codex (CLI + desktop), Cursor; lead with "works with your agent's hooks."
+- **Don't imply Claude-Code-exclusivity.** Name Claude Code and the Codex CLI TUI, and state that
+  desktop hook delivery is unverified.
 - Every metaphor line is followed immediately by a concrete, literal explanation.
 
 **↑ Paste to here.**

@@ -6,7 +6,8 @@ import type {
 
 export interface AgentRuntimeAdapter {
   readonly name: string;
-  readonly hookEventMap: Record<AgentLifecycleEvent, string>;
+  /** Host hooks for lifecycle bookkeeping; unsupported points are omitted. A hook mapping does not establish advisory injection. */
+  readonly hookEventMap: Partial<Record<AgentLifecycleEvent, string>>;
   defaultHookStatePath(input: {
     workspacePath?: string;
     hostSessionId: string;

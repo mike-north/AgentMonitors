@@ -16,6 +16,7 @@ export class AgentMonitorRuntime {
     options?: {
         sessionDormancyMs?: number;
         deliveryReservationTtlMs?: number;
+        deliveryDecisionNow?: () => Date;
     });
     acknowledgeSession(sessionId: string, eventIds?: string[]): void;
     // (undocumented)
@@ -24,9 +25,9 @@ export class AgentMonitorRuntime {
     claimDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number): DeliveryClaim | null;
     // (undocumented)
     closeSession(sessionId: string, now?: Date): AgentSessionRecord;
-    commitDelivery(reservationId: string): DeliveryClaim | null;
+    commitDelivery(reservationId: string, presentedEventIds?: readonly string[]): DeliveryClaim | null;
     declareEphemeralMonitor(input: DeclareEphemeralMonitorInput): EphemeralMonitorRecord;
-    diagnoseHookDelivery(sessionId: string, lifecycle: DeliveryLifecycle): HookDeliveryDiagnosis;
+    diagnoseHookDelivery(sessionId: string, lifecycle: DeliveryLifecycle, workspacePath?: string): HookDeliveryDiagnosis;
     doctorReport(input: DoctorReportInput): Promise<MonitorDoctorReport>;
     // (undocumented)
     explainMonitor(input: MonitorExplainInput): Promise<MonitorExplainReport>;
@@ -40,6 +41,11 @@ export class AgentMonitorRuntime {
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     openSession(input: OpenSessionInput): AgentSessionRecord;
+    postMessage(input: PostMessageInput): {
+        eventId: string;
+        hookStateRefreshError?: string;
+    };
+    preparePostDelivery(reservationId: string, presentedEventIds: readonly string[], truncatedEventId?: string): boolean;
     previewCoalescedReminder(sessionId: string): string | undefined;
     previewSettledHighDelivery(sessionId: string): DeliveryEventSummary[];
     rearmMaterializationRetry(input: MaterializationRetryRepairInput): MaterializationRetryRepairResult;
@@ -51,13 +57,16 @@ export class AgentMonitorRuntime {
         runId: string;
         now?: Date;
     }): VerifyArtifactCleanupResult;
-    reserveDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number): DeliveryReservation | null;
+    reserveDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number, options?: {
+        passive?: boolean;
+    }): DeliveryReservation | null;
     retractObjectEvents(input: {
         workspacePath?: string | null;
         monitorId: string;
         objectKey: string;
         eventIds: string[];
     }): number;
+    setSessionTransportBinding(sessionId: string, workspacePath: string, binding: AgentSessionRecord['transportBinding'] | null): boolean;
     skipMaterializationRetry(input: MaterializationRetrySkipInput): MaterializationRetryRepairResult;
     // (undocumented)
     status(): RuntimeStatus;
@@ -90,8 +99,7 @@ export interface AgentRuntimeAdapter {
         workspacePath?: string;
         hostSessionId: string;
     }): string;
-    // (undocumented)
-    readonly hookEventMap: Record<AgentLifecycleEvent, string>;
+    readonly hookEventMap: Partial<Record<AgentLifecycleEvent, string>>;
     // (undocumented)
     materializeHookState(state: SessionHookState): Record<string, unknown>;
     // (undocumented)
@@ -124,6 +132,7 @@ export interface AgentSessionRecord {
     role: AgentSessionRole;
     // (undocumented)
     status: AgentSessionStatus;
+    transportBinding?: TransportBinding;
     // (undocumented)
     updatedAt: Date;
     // (undocumented)
@@ -152,6 +161,9 @@ export function buildDiff(previous: string, current: string, strategy?: ChangeDe
 export function buildTextDiff(previous: string, current: string): string;
 
 // @public
+export function canonicalizeJson(value: unknown): string;
+
+// @public
 export function changeDetectionCollectionError(watchConfig: Record<string, unknown>): string | undefined;
 
 // @public
@@ -177,14 +189,19 @@ export function classifyReminderHold(urgency: 'normal' | 'low', unreadCount: num
 // @public
 export function classifySettleWindowHold(pendingHighCreatedAt: readonly Date[], unreadCount: number, now: Date, settleMs: number): HookDeliveryHold | null;
 
-// @public (undocumented)
-export const claudeCodeAdapter: AgentRuntimeAdapter;
+// @public
+export const claudeCodeAdapter: AgentRuntimeAdapter & {
+    readonly hookEventMap: Record<AgentLifecycleEvent, string>;
+};
 
 // @public
 export interface ClaudeInterpretAdapterOptions {
     readonly command?: string;
     readonly timeoutMs?: number;
 }
+
+// @public
+export const codexAdapter: AgentRuntimeAdapter;
 
 // @public
 export interface CommandLifeToken {
@@ -289,6 +306,8 @@ export interface DeliveryEventSummary {
     title: string;
     // (undocumented)
     urgency: Urgency;
+    wakeOnDelivery?: boolean;
+    workspacePath?: string | null;
 }
 
 // @public (undocumented)
@@ -299,8 +318,10 @@ export type DeliveryMode = 'delivery' | 'recap';
 
 // @public
 export interface DeliveryReservation {
+    canWake: boolean;
     // (undocumented)
     claim: DeliveryClaim;
+    expiresAt: number;
     // (undocumented)
     reservationId: string;
 }
@@ -896,6 +917,9 @@ export class MaterializationRetryTransitionError extends Error {
 // @public
 export const MAX_OPERATION_TIMEOUT_MS = 2147483647;
 
+// @public
+export type MessageState = 'pending' | 'delivered' | 'resurfaced' | 'needs-attention' | 'acked';
+
 // @internal
 export function _monitorCommandLine(command: readonly string[], flags: readonly string[], ids: readonly string[]): string;
 
@@ -946,6 +970,12 @@ export type MonitorDeliveryState = 'unread' | 'claimed' | 'acknowledged';
 export interface MonitorDoctorReport {
     duplicateIds: DuplicateMonitorId[];
     ephemeralMonitorWork?: EphemeralMonitorWork[];
+    eventTagErrors?: {
+        eventId: string;
+        monitorId: string;
+        workspacePath: string | null;
+        error: string;
+    }[];
     // (undocumented)
     generatedAt: Date;
     hasLeadSession: boolean;
@@ -957,6 +987,11 @@ export interface MonitorDoctorReport {
     // (undocumented)
     monitorsDir: string;
     monitorsDirExists: boolean;
+    notifyStateErrors?: {
+        monitorId: string;
+        workspacePath: string;
+        error: string;
+    }[];
     orphanedMonitorWork?: OrphanedMonitorWork[];
     parseErrors: DoctorParseError[];
     workspacePath: string;
@@ -964,6 +999,7 @@ export interface MonitorDoctorReport {
 
 // @public (undocumented)
 export interface MonitorEventRecord {
+    acquiredAt?: Date | null;
     baselineStrategy: 'incremental' | 'net' | null;
     // (undocumented)
     body: string;
@@ -975,6 +1011,7 @@ export interface MonitorEventRecord {
     diffText: string | null;
     // (undocumented)
     id: string;
+    messageState?: MessageState;
     // (undocumented)
     monitorId: string;
     // (undocumented)
@@ -991,12 +1028,13 @@ export interface MonitorEventRecord {
     sourceName: string;
     // (undocumented)
     summary: string;
-    // (undocumented)
     tags: string[];
+    tagsError?: string;
     // (undocumented)
     title: string;
     // (undocumented)
     urgency: Urgency;
+    wakeOnDelivery?: boolean;
     // (undocumented)
     workspacePath: string | null;
 }
@@ -1098,6 +1136,7 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         incremental: "incremental";
         net: "net";
     }>>;
+    'wake-on-delivery': z.ZodDefault<z.ZodBoolean>;
     tags: z.ZodOptional<z.ZodPreprocess<z.ZodArray<z.ZodString>, unknown>>;
     shape: z.ZodOptional<z.ZodPreprocess<z.ZodObject<{
         derive: z.ZodOptional<z.ZodPreprocess<z.ZodArray<z.ZodObject<{
@@ -1131,6 +1170,7 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         }>>;
     }, z.core.$strip>>;
 }, z.core.$strip>, z.ZodTransform<{
+    wakeOnDelivery: boolean;
     baselineStrategy: "incremental" | "net";
     urgency: "low" | "normal" | "high";
     urgencyMax: "low" | "normal" | "high";
@@ -1172,6 +1212,7 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         type: string;
     };
     'baseline-strategy': "incremental" | "net";
+    'wake-on-delivery': boolean;
     name?: string | undefined;
     urgency?: {
         lo: "low" | "normal" | "high";
@@ -1336,6 +1377,7 @@ export interface OpenSessionInput {
     hostSessionId: string;
     // (undocumented)
     role?: AgentSessionRole;
+    transportBinding?: TransportBinding | null;
     // (undocumented)
     workspacePath?: string;
 }
@@ -1439,6 +1481,36 @@ export interface PendingRollupState {
     // (undocumented)
     observations: StoredObservationEnvelope[];
 }
+
+// @public
+export const POST_MONITOR_ID = "message/post";
+
+// @public
+export interface PostMessageInput {
+    // (undocumented)
+    body: string;
+    key?: string | undefined;
+    // (undocumented)
+    maxResurfaces?: number | undefined;
+    // (undocumented)
+    requireAck?: boolean | undefined;
+    // (undocumented)
+    resurfaceAfterMs?: number | undefined;
+    // (undocumented)
+    sessionId: string;
+    workspacePath?: string | undefined;
+}
+
+// @public (undocumented)
+export const postMessageInputSchema: z.ZodObject<{
+    sessionId: z.ZodString;
+    body: z.ZodString;
+    key: z.ZodOptional<z.ZodString>;
+    workspacePath: z.ZodOptional<z.ZodString>;
+    requireAck: z.ZodOptional<z.ZodBoolean>;
+    resurfaceAfterMs: z.ZodOptional<z.ZodNumber>;
+    maxResurfaces: z.ZodOptional<z.ZodNumber>;
+}, z.core.$strip>;
 
 // @public
 export const PRIVATE_DIR_MODE = 448;
@@ -1565,6 +1637,8 @@ export class RuntimeStore {
         baselineSnapshotId: string | null;
         baselineContent: string;
     }): void;
+    // @internal
+    claimPostOffers(sessionId: string, eventIds: string[], lifecycle: string, reservedAtMs: number): boolean;
     // (undocumented)
     closeSession(sessionId: string): AgentSessionRecord;
     collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[]): MonitorEventRecord[];
@@ -1576,6 +1650,8 @@ export class RuntimeStore {
     }): MonitorEventRecord;
     // @internal
     discardRetiredVerifyArtifactRetry(id: string): boolean;
+    // @internal
+    endPostResurfacing(sessionId: string, eventId: string): void;
     enqueueMaterializationRetries(inputs: EnqueueMaterializationRetryInput[], now?: Date): MaterializationRetryRecord[];
     findEphemeralMonitorById(id: string): EphemeralMonitorRecord | null;
     findSessionById(id: string): AgentSessionRecord | null;
@@ -1605,6 +1681,11 @@ export class RuntimeStore {
     }, options?: {
         restrictToSessionId?: string;
     }): MonitorEventRecord;
+    insertMessage(sessionId: string, body: string, retryMs: number, maxResurfaces: number): MonitorEventRecord;
+    insertMessageOnce(sessionId: string, body: string, retryMs: number, maxResurfaces: number, key: string, expectedWorkspacePath?: string): {
+        eventId: string;
+        created: boolean;
+    };
     interpretDigestsForSession(sessionId: string, eventIds: string[]): Map<string, string>;
     isVerifyArtifactCleanupEffective(input: {
         workspacePath: string;
@@ -1643,8 +1724,7 @@ export class RuntimeStore {
     // @internal
     outstandingUnretainedObservationLoss(monitorId: string, workspacePath: string): UnretainedObservationLoss | undefined;
     pendingEventIdsOutsideDefinition(monitorId: string, workspacePath: string | null, currentFingerprint: string): string[];
-    // (undocumented)
-    pendingEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high'): MonitorEventRecord[];
+    pendingEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high', workspacePath?: string): MonitorEventRecord[];
     perRecipientDiffsForAllSessions(sessionIds: string[], eventId: string): Map<string, string>;
     perRecipientDiffsForSession(sessionId: string, eventIds: string[]): Map<string, string>;
     // (undocumented)
@@ -1743,6 +1823,7 @@ export class RuntimeStore {
         notifyState?: unknown;
         lastObservationAt?: Date | null;
     }): void;
+    setSessionTransportBinding(sessionId: string, workspacePath: string, binding: AgentSessionRecord['transportBinding'] | null): boolean;
     // @internal
     skipMaterializationRetry(id: string, route: {
         monitorId: string;
@@ -1759,8 +1840,9 @@ export class RuntimeStore {
     status(): RuntimeStatus;
     // (undocumented)
     touchSession(sessionId: string): void;
-    // (undocumented)
-    unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high'): MonitorEventRecord[];
+    // @internal
+    unreadEventIdsForSession(sessionId: string): string[];
+    unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high', workspacePath?: string): MonitorEventRecord[];
     // @internal
     unretainedObservationMonitorIds(workspacePath: string): string[];
     // (undocumented)
@@ -1998,6 +2080,7 @@ export interface SpawnedProcessTarget {
 
 // @public (undocumented)
 export interface StoredObservationEnvelope {
+    acquiredAtMs?: number | undefined;
     effectiveUrgency: Urgency;
     // (undocumented)
     monitor: MonitorDefinition;
@@ -2018,6 +2101,14 @@ export type TransformOutcome = {
     delivered: false;
     value?: undefined;
 };
+
+// @public
+export interface TransportBinding {
+    // (undocumented)
+    controlSocketPath: string;
+    // (undocumented)
+    threadId: string;
+}
 
 // @public
 export interface UnretainedObservationLoss {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { sortKeys } from '../observation/keyed-collection.js';
+import { canonicalizeJson } from '../observation/json-comparison.js';
 import {
   computeDerivedFacts,
   renderArtifact,
@@ -430,9 +430,9 @@ function diffJsonArrayByKey(
  * every remaining element in the bucket, so a large duplicate-value bucket
  * (many elements canonicalizing to the same string) degenerates to `O(M^2)`
  * on its own — a daemon-tick stall proportional to duplicate count, not just
- * array length (issue #437 follow-up review). Since every element in a
- * bucket is deep-equal by construction (same canonical string), which
- * physical element is matched first is immaterial to the emitted diff.
+ * array length (issue #437 follow-up review). Buckets retain original elements
+ * so added values preserve their own key order, even when canonical strings
+ * match; consuming from the end preserves the order of the remaining values.
  */
 function diffJsonArrayByDeepEquality(
   sink: DiffEntrySink,
@@ -600,18 +600,6 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
     );
   }
   return false;
-}
-
-/**
- * Canonicalize one value to a key-order-insensitive string, for use as a
- * multiset hash key ({@link diffJsonArrayByDeepEquality}) — computed exactly
- * ONCE per element rather than per pairwise probe. Reuses `sortKeys` from
- * `observation/keyed-collection.ts` (the same key-order-insensitive
- * canonicalization keyed-collection diffing already implements) instead of a
- * duplicate copy (issue #437 review).
- */
-function canonicalizeJson(value: unknown): string {
-  return JSON.stringify(sortKeys(value));
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

@@ -1,6 +1,6 @@
 /**
  * Tests for the API-report CI-wiring guard (issue #285):
- * `.github/workflows/ci.yml`'s unconditional "Check And Test" (`test`) job
+ * `.github/workflows/ci.yml`'s unconditional "Workspace Checks and Tests" (`test`) job
  * must actually run `pnpm check:api-report`. Before this issue, the script
  * existed in `package.json` but nothing in CI invoked it, so a checked-in
  * `api-report/*.api.md` could drift from the real compiled surface

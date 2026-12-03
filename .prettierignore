@@ -25,3 +25,8 @@ agent-plugins/
 
 # Integrity-checked upstream native payloads must retain their recorded bytes.
 **/vendor/koffi/
+
+# Recorded host-probe receipts are evidence; reformatting would change the recorded bytes.
+experiments/host-probe/results/
+# Captured host hook input is replayed byte for byte; reformatting would change the evidence.
+apps/cli/src/commands/fixtures/codex-0.172.0/

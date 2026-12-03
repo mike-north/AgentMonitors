@@ -15,7 +15,7 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from '../inbox/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
@@ -48,9 +48,13 @@ interface Harness {
 function makeHarness({
   urgency = 'high',
   reservationTtlMs,
+  wakeOnDelivery,
+  includeNormalVeto = false,
 }: {
   urgency?: 'high' | 'normal' | 'low';
   reservationTtlMs?: number;
+  wakeOnDelivery?: boolean;
+  includeNormalVeto?: boolean;
 } = {}): Harness {
   const workspacePath = mkdtempSync(path.join(tmpdir(), 'agentmon-reserve-'));
   tempDirs.push(workspacePath);
@@ -71,7 +75,7 @@ function makeHarness({
       workspacePath,
     }),
   );
-  store.insertEvent({
+  const event = {
     workspacePath,
     monitorId: 'urgent-monitor',
     sourceName: 'manual',
@@ -86,10 +90,20 @@ function makeHarness({
     objectKey: 'ci/default',
     queryScope: { pipeline: 'default' },
     tags: ['ci'],
+    ...(wakeOnDelivery === undefined ? {} : { wakeOnDelivery }),
     // A high event must be past the 15s settle window to be deliverable (002
     // §9.1); a normal event surfaces immediately as a reminder.
     createdAt: new Date(Date.now() - (urgency === 'high' ? 20_000 : 1_000)),
-  });
+  };
+  store.insertEvent(event);
+  if (includeNormalVeto) {
+    store.insertEvent({
+      ...event,
+      urgency: 'normal',
+      objectKey: 'ci/other',
+      wakeOnDelivery: false,
+    });
+  }
   return {
     runtime,
     store,
@@ -111,6 +125,48 @@ function unreadCount(h: Harness): number {
 }
 
 describe('reserve → commit/release delivery semantics (issue #300)', () => {
+  it('supplies wake consent for a reminder that has no event summaries', () => {
+    const h = makeHarness({ urgency: 'normal', wakeOnDelivery: true });
+    expect(
+      h.runtime.reserveDelivery(h.sessionId, 'turn-interruptible'),
+    ).toMatchObject({
+      canWake: true,
+      claim: { urgency: 'normal', events: [] },
+    });
+  });
+
+  it('vetoes wake for a coalesced normal row absent from the event summaries', () => {
+    const h = makeHarness({ wakeOnDelivery: true, includeNormalVeto: true });
+    expect(
+      h.runtime.reserveDelivery(h.sessionId, 'turn-interruptible'),
+    ).toMatchObject({
+      canWake: false,
+      claim: {
+        urgency: 'high',
+        events: [expect.objectContaining({ urgency: 'high' })],
+        coalescedNormalCount: 1,
+      },
+    });
+  });
+
+  it('uses the original lease deadline and preserves liveness for a passive reservation', () => {
+    const h = makeHarness({ reservationTtlMs: 10_000 });
+    const touch = vi.spyOn(h.store, 'touchSession');
+    const initial = h.store.getSessionById(h.sessionId).lastActiveAt;
+    const before = Date.now();
+    const reservation = h.runtime.reserveDelivery(
+      h.sessionId,
+      'turn-interruptible',
+      undefined,
+      { passive: true },
+    );
+    expect(reservation?.canWake).toBe(false);
+    expect(reservation?.expiresAt).toBeGreaterThanOrEqual(before + 10_000);
+    expect(reservation?.expiresAt).toBeLessThanOrEqual(Date.now() + 10_000);
+    expect(h.store.getSessionById(h.sessionId).lastActiveAt).toEqual(initial);
+    expect(touch).not.toHaveBeenCalled();
+  });
+
   it('reserveDelivery renders the claim but does NOT mark the rows claimed', () => {
     const h = makeHarness();
 

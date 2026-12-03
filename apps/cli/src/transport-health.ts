@@ -5,7 +5,9 @@ import type {
 } from '@agentmonitors/core';
 import {
   HEARTBEAT_FUTURE_TOLERANCE_MS,
+  CODEX_PUSH_VERIFICATION_TTL_MS,
   heartbeatMatchesBinding,
+  socketPathsMatch,
   isHeartbeatStale,
   type TransportHeartbeat,
   type TransportName,
@@ -73,6 +75,10 @@ export type TransportProblemCode =
   | 'reminders-suppressed'
   /** (d) A transport heartbeat exists but its lease has expired. */
   | 'heartbeat-stale'
+  /** Hook invocations return before delivery when monitoring is disabled. */
+  | 'hook-workspace-disabled'
+  /** The current hook socket is absent or does not reach the diagnosed daemon. */
+  | 'hook-socket-unavailable'
   /** A long-lived transport is running an older CLI than this one. */
   | 'version-skew'
   /** A registry entry uses an incompatible newer format; binding is unknown. */
@@ -89,6 +95,8 @@ export type TransportProblemCode =
    * present (issue #425 review, round 4).
    */
   | 'delivery-diagnosis-unavailable'
+  /** Registry contents could not be inspected, so hook coverage is unknown. */
+  | 'registry-unverified'
   /**
    * A channel heartbeat exists for this workspace, but it belongs to no ACTIVE
    * lead session — another session's server, a non-lead session's, or one whose
@@ -136,6 +144,7 @@ const SHARED_PROBLEM_CODES: readonly TransportProblemCode[] = [
   'daemon-unreachable',
   'reminders-suppressed',
   'delivery-diagnosis-unavailable',
+  'registry-unverified',
 ];
 
 /** Whether a problem is pipeline-wide (report once) or transport-owned. */
@@ -229,9 +238,35 @@ export interface TransportStatus {
 }
 
 /** Which listening method will actually reach this session right now. */
-export type DeliveryReach = 'hook' | 'channel' | 'both' | 'none';
+export type DeliveryReach =
+  | 'hook'
+  | 'channel'
+  | 'both'
+  | 'codex'
+  | 'mixed'
+  | 'unverified'
+  | 'none';
+
+/** @internal The current route is backed by live push verification or a matching hook lease. */
+export interface CodexRoute {
+  hostSessionId: string;
+  route:
+    | 'app-server push'
+    | 'hook fallback'
+    | 'nothing delivering'
+    | 'unverified';
+  degraded: boolean;
+  /** Codex push can interrupt active turns; idle work needs the hook. */
+  pushScope: 'active-turn-only';
+  reason?: string;
+  remediation?: string;
+}
 
 export interface DeliveryTransportHealth {
+  registryUnverified: boolean;
+  codexRoutes: CodexRoute[];
+  /** Remediation scoped to each active lead with no usable route. */
+  uncoveredRemediation: string[];
   transports: TransportStatus[];
   /**
    * Problems that belong to the pipeline rather than to any transport (a down
@@ -276,6 +311,16 @@ const CHANNEL_DEV_FLAG =
  * each failure mode can be constructed exactly, without a live daemon.
  */
 export interface TransportHealthInput {
+  /** Hooks only reach the daemon while monitoring is enabled for this workspace. */
+  workspaceEnabled: boolean;
+  /** Socket selected by the standard hook command, independently of doctor's socket. */
+  hookSocketPath: string | undefined;
+  /** A missing final recipient snapshot cannot prove workspace coverage. */
+  recipientSnapshotUnavailable?: boolean;
+  /** A failed registry inspection is not evidence that no hook exists. */
+  registryFailure?: { path: string; mode?: string; remediation: string };
+  /** Current daemon verification; persisted bindings cannot establish reach. */
+  codexDelivery?: readonly import('./codex-delivery.js').CodexSessionDeliveryStatus[];
   workspacePath: string;
   /** The socket `doctor` itself resolved for this workspace. */
   socketPath: string;
@@ -284,6 +329,12 @@ export interface TransportHealthInput {
   daemonErrorMessage?: string;
   /** Host session ids of lead sessions registered for this workspace. */
   leadHostSessionIds: readonly string[];
+  /** Runtime identities distinguish leads from different host adapters. */
+  leadSessions?: readonly {
+    id: string;
+    hostSessionId: string;
+    adapter: string;
+  }[];
   /** Every heartbeat in the machine-wide registry. */
   heartbeats: readonly TransportHeartbeat[];
   /** A newer format exists somewhere in the registry; its binding is unknown. */
@@ -310,6 +361,21 @@ export interface TransportHealthInput {
   /** Data root as THIS command resolves it — same purity rationale. */
   expectedDataRoot: string;
   now: Date;
+}
+
+/** A standard hook can cover this daemon only when its resolved socket matches. */
+function hookSocketMatches(input: TransportHealthInput): boolean {
+  return (
+    input.hookSocketPath !== undefined &&
+    socketPathsMatch(input.hookSocketPath, input.socketPath)
+  );
+}
+
+/** Explain what workspace state proves without asserting whether an override exists. */
+function hookSocketProblem(input: TransportHealthInput): string {
+  return input.hookSocketPath
+    ? `The standard hook socket ${JSON.stringify(input.hookSocketPath)} from workspace state is different from the daemon socket doctor queried, ${JSON.stringify(input.socketPath)}.`
+    : 'The standard hook socket is missing from workspace state; doctor cannot verify a hook-side --socket override.';
 }
 
 function daemonProblem(input: TransportHealthInput): TransportProblem {
@@ -583,11 +649,11 @@ function diagnosisUnavailableProblems(
       detail:
         `Whether reminders are currently suppressed could not be determined ` +
         `for ${String(sessions.length)} lead session(s) (${sessions.join(', ')}): ` +
-        `the daemon's delivery-diagnosis request failed (for example, an older ` +
-        `daemon build that predates it). A suppression could be silently active, ` +
+        `the diagnosis request failed or the lead became active after the ` +
+        `diagnosis snapshot. A suppression could be silently active, ` +
         `so this cannot be reported as deliverable.`,
       remediation:
-        'Restart the daemon on the current CLI build (`agentmonitors daemon run` after stopping any older one), then re-run `agentmonitors doctor`.',
+        'Re-run `agentmonitors doctor`; if diagnosis remains unavailable, restart the daemon on the current CLI build (`agentmonitors daemon run` after stopping any older one).',
     },
   ];
 }
@@ -660,6 +726,41 @@ function representativeFreshness(
  *   full set of ACTIVE lead ids that have fired hook here, not one
  *   representative).
  */
+/** Match evidence to its recipient, retaining legacy Claude records without a session id. */
+function heartbeatCoversLead(
+  heartbeat: TransportHeartbeat,
+  lead: { id: string; hostSessionId: string; adapter: string },
+): boolean {
+  if (heartbeat.hostSessionId !== lead.hostSessionId) return false;
+  if (heartbeat.transport === 'channel') return lead.adapter === 'claude-code';
+  return heartbeat.sessionId !== undefined
+    ? heartbeat.sessionId === lead.id
+    : lead.adapter === 'claude-code';
+}
+
+/** Runtime rows are authoritative when available; old callers supply only host ids. */
+function leadRecipients(
+  input: TransportHealthInput,
+): readonly { id: string; hostSessionId: string; adapter: string }[] {
+  return (
+    input.leadSessions ??
+    input.leadHostSessionIds.map((id) => ({
+      id,
+      hostSessionId: id,
+      adapter: 'legacy',
+    }))
+  );
+}
+
+function matchesLead(
+  heartbeat: TransportHeartbeat,
+  lead: { id: string; hostSessionId: string; adapter: string },
+): boolean {
+  return lead.adapter === 'legacy'
+    ? heartbeat.hostSessionId === lead.hostSessionId
+    : heartbeatCoversLead(heartbeat, lead);
+}
+
 function selectHeartbeats(
   transport: TransportName,
   input: TransportHealthInput,
@@ -673,10 +774,8 @@ function selectHeartbeats(
       path.resolve(input.workspacePath),
   );
   if (transport !== 'channel') {
-    const activeLeadMatches = sameWorkspace.filter(
-      (heartbeat) =>
-        heartbeat.hostSessionId !== undefined &&
-        input.leadHostSessionIds.includes(heartbeat.hostSessionId),
+    const activeLeadMatches = sameWorkspace.filter((heartbeat) =>
+      leadRecipients(input).some((lead) => matchesLead(heartbeat, lead)),
     );
     const pool =
       activeLeadMatches.length > 0 ? activeLeadMatches : sameWorkspace;
@@ -687,10 +786,8 @@ function selectHeartbeats(
     );
   }
 
-  const sessionMatches = candidates.filter(
-    (heartbeat) =>
-      heartbeat.hostSessionId !== undefined &&
-      input.leadHostSessionIds.includes(heartbeat.hostSessionId),
+  const sessionMatches = candidates.filter((heartbeat) =>
+    leadRecipients(input).some((lead) => matchesLead(heartbeat, lead)),
   );
   // No session match: still SHOW any same-workspace channel record — a reader
   // diagnosing silence needs to know a server is running — but mark it
@@ -732,10 +829,31 @@ function heartbeatProblems(
   );
   const stale = isHeartbeatStale(heartbeat, input.now);
 
+  if (transport === 'hook' && !input.workspaceEnabled) {
+    problems.push({
+      code: 'hook-workspace-disabled',
+      detail:
+        'The hook heartbeat records earlier activity, but workspace monitoring is disabled, so hook delivery cannot reach the daemon.',
+      remediation:
+        'Enable monitoring for this workspace, then run doctor again.',
+    });
+  }
+
+  if (
+    transport === 'hook' &&
+    input.workspaceEnabled &&
+    !hookSocketMatches(input)
+  ) {
+    problems.push({
+      code: 'hook-socket-unavailable',
+      detail: hookSocketProblem(input),
+      remediation: `Restore the workspace socket entry for the intended daemon (doctor queried ${JSON.stringify(input.socketPath)}), then run doctor again.`,
+    });
+  }
+
   if (
     transport === 'channel' &&
-    (heartbeat.hostSessionId === undefined ||
-      !input.leadHostSessionIds.includes(heartbeat.hostSessionId))
+    !leadRecipients(input).some((lead) => matchesLead(heartbeat, lead))
   ) {
     problems.push({
       code: 'channel-session-unmatched',
@@ -759,7 +877,12 @@ function heartbeatProblems(
       remediation:
         transport === 'channel'
           ? 'Reconnect the MCP server, or start a new Claude Code session in this workspace so `agentmonitors channel serve` is respawned.'
-          : 'Submit a prompt in a Claude Code session in this workspace — the `UserPromptSubmit` hook re-runs `agentmonitors hook deliver` and refreshes this record. If it does not, the plugin hooks are not installed.',
+          : leadRecipients(input).some(
+                (lead) =>
+                  lead.adapter === 'codex' && matchesLead(heartbeat, lead),
+              )
+            ? 'Submit a prompt in the Codex session so `agentmonitors hook deliver --host codex` refreshes this record. Check that the Codex hook is installed if it does not.'
+            : 'Submit a prompt in a Claude Code session in this workspace — the `UserPromptSubmit` hook re-runs `agentmonitors hook deliver` and refreshes this record. If it does not, the plugin hooks are not installed.',
     });
   }
 
@@ -871,21 +994,27 @@ function buildTransport(
   // explicitly rather than issuing a workspace-wide clean bill of health that
   // only one of several recipients actually earned.
   //
-  // Both transports are keyed per host session (see `heartbeatKey`), so
-  // `matches` can hold one record per active lead and "uncovered" means the
+  // Each active lead can leave its own record, so `matches` can hold one
+  // record per active lead and "uncovered" means the
   // same thing for each: an active lead with no evidence this transport has
   // ever fired for it. Hook records were previously workspace-keyed, which
   // capped `matches` at one and made a healthy multi-session workspace
   // indistinguishable from a genuine gap.
-  const matchedLeadIds = new Set(
-    matches
-      .map((candidate) => candidate.hostSessionId)
-      .filter((id): id is string => id !== undefined),
+  const relevantLeads = leadRecipients(input).filter(
+    (lead) => transport !== 'channel' || lead.adapter !== 'codex',
   );
-  const uncoveredLeadIds = input.leadHostSessionIds.filter(
-    (id) => !matchedLeadIds.has(id),
+  const uncoveredLeads = relevantLeads.filter(
+    (lead) => !matches.some((candidate) => matchesLead(candidate, lead)),
   );
-  if (uncoveredLeadIds.length > 0) {
+  const showHosts = leadRecipients(input).some(
+    (lead) => lead.adapter === 'codex',
+  );
+  const uncoveredLeadIds = uncoveredLeads.map((lead) =>
+    showHosts
+      ? `${lead.hostSessionId} (${lead.adapter === 'codex' ? 'Codex' : 'Claude Code'})`
+      : lead.hostSessionId,
+  );
+  if (uncoveredLeads.length > 0) {
     problems.push(
       transport === 'channel'
         ? {
@@ -909,8 +1038,18 @@ function buildTransport(
               `workspace, but there is no evidence it has ever fired for these — ` +
               `so a workspace-wide "hooks are healthy" verdict would be true for ` +
               `one recipient and silently false for the others.`,
-            remediation:
-              'Submit a prompt in each of those Claude Code sessions so `UserPromptSubmit` runs `agentmonitors hook deliver` and records its heartbeat. If it does not, the plugin hooks are not installed for that session.',
+            remediation: [
+              ...(uncoveredLeads.some((lead) => lead.adapter !== 'codex')
+                ? [
+                    'Submit a prompt in each of those Claude Code sessions so `UserPromptSubmit` runs `agentmonitors hook deliver` and records its heartbeat. If it does not, the plugin hooks are not installed for that session.',
+                  ]
+                : []),
+              ...(uncoveredLeads.some((lead) => lead.adapter === 'codex')
+                ? [
+                    'Submit a prompt in each of those Codex sessions so `UserPromptSubmit` runs `agentmonitors hook deliver --host codex` and records its heartbeat. Check that the Codex hook is installed if it does not.',
+                  ]
+                : []),
+            ].join(' '),
           },
     );
   }
@@ -965,6 +1104,18 @@ export function computeTransportHealth(
       remediation: 'Upgrade this CLI to interpret the newer heartbeat format.',
     });
   }
+  if (input.recipientSnapshotUnavailable)
+    sharedProblems.push({
+      code: 'delivery-diagnosis-unavailable',
+      detail: 'The final active recipient snapshot could not be obtained.',
+      remediation: 'Re-run doctor after the daemon is available.',
+    });
+  if (input.registryFailure)
+    sharedProblems.push({
+      code: 'registry-unverified',
+      detail: `Transport registry ${JSON.stringify(input.registryFailure.path)} could not be inspected${input.registryFailure.mode ? ` (mode ${input.registryFailure.mode})` : ''}; hook and channel routes are unverified.`,
+      remediation: input.registryFailure.remediation,
+    });
   if (!input.daemonRunning) sharedProblems.push(daemonProblem(input));
   sharedProblems.push(...suppressionProblems(input));
   sharedProblems.push(...diagnosisUnavailableProblems(input));
@@ -972,22 +1123,19 @@ export function computeTransportHealth(
   const hook = buildTransport('hook', input, sharedProblems);
   // A channel gap is advisory only with fresh, correctly bound hook evidence
   // for that exact recipient. Other sessions' hook activity is insufficient.
-  const channelSessionIds = new Set(
-    selectHeartbeats('channel', input).map((record) => record.hostSessionId),
+  const channelRecords = selectHeartbeats('channel', input);
+  const hookRecords = selectHeartbeats('hook', input).filter(
+    (record) =>
+      !heartbeatProblems(record, 'hook', input).some((problem) =>
+        disqualifiesFromListening(problem.code),
+      ),
   );
-  const hookSessionIds = new Set(
-    selectHeartbeats('hook', input)
-      .filter(
-        (record) =>
-          !heartbeatProblems(record, 'hook', input).some((problem) =>
-            disqualifiesFromListening(problem.code),
-          ),
-      )
-      .map((record) => record.hostSessionId),
-  );
-  const channelGapsCoveredByHooks = input.leadHostSessionIds
-    .filter((id) => !channelSessionIds.has(id))
-    .every((id) => hookSessionIds.has(id));
+  const channelGapsCoveredByHooks = leadRecipients(input)
+    .filter((lead) => lead.adapter !== 'codex')
+    .filter(
+      (lead) => !channelRecords.some((record) => matchesLead(record, lead)),
+    )
+    .every((lead) => hookRecords.some((record) => matchesLead(record, lead)));
   const channel = buildTransport(
     'channel',
     input,
@@ -1036,17 +1184,202 @@ export function computeTransportHealth(
           transport.running &&
           // An advisory leftover record establishes no active channel listener.
           (transport.name !== 'channel' ||
-            input.leadHostSessionIds.some((id) => channelSessionIds.has(id))) &&
+            leadRecipients(input).some((lead) =>
+              channelRecords.some((record) => matchesLead(record, lead)),
+            )) &&
           !transport.problems.some((problem) =>
             disqualifiesFromListening(problem.code, channelGapsCoveredByHooks),
           ),
       )
     : [];
-  const reach: DeliveryReach = !hasActiveLead
+  const codexRoutes: CodexRoute[] = leadRecipients(input)
+    .filter((lead) => lead.adapter === 'codex')
+    .map((lead) => {
+      const status = input.daemonRunning
+        ? input.codexDelivery?.find(
+            (item) => item.hostSessionId === lead.hostSessionId,
+          )
+        : undefined;
+      const verifiedAt = status?.verifiedAt
+        ? Date.parse(status.verifiedAt)
+        : NaN;
+      const age = input.now.getTime() - verifiedAt;
+      const fresh =
+        Number.isFinite(age) &&
+        age >= -HEARTBEAT_FUTURE_TOLERANCE_MS &&
+        age < CODEX_PUSH_VERIFICATION_TTL_MS;
+      const staleObservation = status?.delivery === 'push available' && !fresh;
+      const push =
+        status?.delivery === 'push available' &&
+        status.turnState === 'active' &&
+        fresh;
+      const idleBound =
+        status?.delivery === 'push available' &&
+        status.turnState === 'idle' &&
+        fresh;
+      const hookAvailable =
+        input.daemonRunning &&
+        hookRecords.some((record) => matchesLead(record, lead));
+      const diagnosisUnverified =
+        input.daemonRunning &&
+        input.diagnosisUnavailableSessionIds.includes(lead.id);
+      const snapshotUnverified =
+        input.daemonRunning && input.recipientSnapshotUnavailable === true;
+      return {
+        hostSessionId: lead.hostSessionId,
+        pushScope: 'active-turn-only',
+        route:
+          diagnosisUnverified || snapshotUnverified
+            ? 'unverified'
+            : push
+              ? 'app-server push'
+              : hookAvailable
+                ? 'hook fallback'
+                : input.registryFailure &&
+                    input.daemonRunning &&
+                    input.workspaceEnabled &&
+                    hookSocketMatches(input)
+                  ? 'unverified'
+                  : 'nothing delivering',
+        degraded:
+          !diagnosisUnverified &&
+          !snapshotUnverified &&
+          !push &&
+          hookAvailable &&
+          !idleBound,
+        ...(!push
+          ? {
+              reason:
+                (!input.daemonRunning
+                  ? 'Workspace daemon unreachable.'
+                  : idleBound
+                    ? 'Codex push is active-turn-only; the thread is idle.'
+                    : staleObservation
+                      ? 'push unverified (stale observation)'
+                      : status?.reason) ??
+                'Live control binding verification is unavailable.',
+            }
+          : {}),
+        ...(!push
+          ? {
+              remediation: !input.daemonRunning
+                ? 'Start the workspace daemon with `agentmonitors daemon run` and check the Codex session again.'
+                : idleBound
+                  ? hookAvailable
+                    ? 'Idle delivery uses the Codex hook.'
+                    : 'Submit a prompt in the Codex session and check that `agentmonitors hook deliver --host codex` is installed.'
+                  : staleObservation
+                    ? `Wait for a fresh Codex verification and re-run doctor.${hookAvailable ? '' : ' Submit a prompt in the Codex session and check that its hook is installed.'}`
+                    : `${status?.reason?.includes('thread not loaded') || status?.reason?.includes('binding rejected') ? 'Check that the Codex thread is loaded and available on the shared app-server.' : 'Check that the Codex app-server control endpoint is available to the workspace daemon.'}${hookAvailable ? '' : ' Submit a prompt in the Codex session and check that `agentmonitors hook deliver --host codex` is installed.'}`,
+            }
+          : {}),
+        ...(diagnosisUnverified
+          ? {
+              reason: 'Delivery diagnosis is unverified for this lead.',
+              remediation: 'Re-run doctor to diagnose this active session.',
+            }
+          : {}),
+        ...(snapshotUnverified
+          ? {
+              reason: 'Final recipient snapshot is unverified.',
+              remediation: 'Re-run doctor to refresh active recipients.',
+            }
+          : {}),
+        ...(!input.workspaceEnabled &&
+        input.daemonRunning &&
+        !push &&
+        !diagnosisUnverified &&
+        !snapshotUnverified
+          ? {
+              reason: `${status?.reason ? `${status.reason} ` : ''}Workspace monitoring is disabled; hooks cannot deliver.`,
+              remediation:
+                'Enable monitoring for this workspace, then run doctor again.',
+            }
+          : {}),
+        ...(input.workspaceEnabled &&
+        !hookSocketMatches(input) &&
+        input.daemonRunning &&
+        !push &&
+        !diagnosisUnverified &&
+        !snapshotUnverified
+          ? {
+              reason: hookSocketProblem(input),
+              remediation: `Restore the workspace socket entry for the intended daemon (doctor queried ${JSON.stringify(input.socketPath)}), then run doctor again.`,
+            }
+          : {}),
+      };
+    });
+  const pushAvailable = codexRoutes.some(
+    (route) => route.route === 'app-server push',
+  );
+  // A route belongs to its recipient; a healthy sibling cannot cover a gap.
+  const uncoveredLeads = leadRecipients(input).filter((lead) => {
+    if (lead.adapter === 'codex')
+      return !codexRoutes.some(
+        (route) =>
+          route.hostSessionId === lead.hostSessionId &&
+          (route.route === 'app-server push' ||
+            route.route === 'hook fallback'),
+      );
+    return !(
+      hookRecords.some((record) => matchesLead(record, lead)) ||
+      channelRecords.some(
+        (record) =>
+          matchesLead(record, lead) &&
+          !heartbeatProblems(record, 'channel', input).some((problem) =>
+            disqualifiesFromListening(problem.code, channelGapsCoveredByHooks),
+          ),
+      )
+    );
+  });
+  const allCovered = uncoveredLeads.length === 0;
+  let baseReach: DeliveryReach = !hasActiveLead
     ? 'none'
     : listening.length === 2
       ? 'both'
       : (listening[0]?.name ?? 'none');
+  if (hasActiveLead && (allCovered || codexRoutes.length > 0)) {
+    const hookListening = leadRecipients(input).some((lead) =>
+      hookRecords.some((record) => matchesLead(record, lead)),
+    );
+    const channelListening = leadRecipients(input).some(
+      (lead) =>
+        lead.adapter !== 'codex' &&
+        channelRecords.some(
+          (record) =>
+            matchesLead(record, lead) &&
+            !heartbeatProblems(record, 'channel', input).some((problem) =>
+              disqualifiesFromListening(
+                problem.code,
+                channelGapsCoveredByHooks,
+              ),
+            ),
+        ),
+    );
+    baseReach =
+      hookListening && channelListening
+        ? 'both'
+        : hookListening
+          ? 'hook'
+          : channelListening
+            ? 'channel'
+            : 'none';
+  }
+  const reach: DeliveryReach =
+    input.recipientSnapshotUnavailable ||
+    ((input.registryFailure ||
+      (input.daemonRunning &&
+        sharedProblems.some(
+          (problem) => problem.code === 'delivery-diagnosis-unavailable',
+        ))) &&
+      !pushAvailable &&
+      baseReach === 'none')
+      ? 'unverified'
+      : pushAvailable
+        ? baseReach === 'none'
+          ? 'codex'
+          : 'mixed'
+        : baseReach;
 
   const suppressed = sharedProblems.some(
     (problem) => problem.code === 'reminders-suppressed',
@@ -1061,11 +1394,25 @@ export function computeTransportHealth(
   const diagnosisUnavailable = sharedProblems.some(
     (problem) => problem.code === 'delivery-diagnosis-unavailable',
   );
+  const uncoveredRemediation = input.daemonRunning
+    ? uncoveredLeads.map((lead) =>
+        !input.workspaceEnabled
+          ? `Enable monitoring for this workspace to restore hook delivery for ${lead.adapter === 'codex' ? 'Codex' : 'Claude Code'} session ${JSON.stringify(lead.hostSessionId)}.`
+          : !hookSocketMatches(input)
+            ? `Restore the workspace socket entry for the intended daemon (doctor queried ${JSON.stringify(input.socketPath)}), then run doctor again.`
+            : lead.adapter === 'codex'
+              ? `For Codex session ${JSON.stringify(lead.hostSessionId)}, submit a prompt and check that the Codex hook is installed.`
+              : `For Claude Code session ${JSON.stringify(lead.hostSessionId)}, submit a prompt to refresh its hook or reconnect its channel.`,
+      )
+    : [];
   const deliverable =
     hasActiveLead &&
     reach !== 'none' &&
+    allCovered &&
     input.daemonRunning &&
     !suppressed &&
+    !input.registryFailure &&
+    !input.recipientSnapshotUnavailable &&
     !diagnosisUnavailable;
 
   const verdict = buildVerdict(
@@ -1076,6 +1423,7 @@ export function computeTransportHealth(
     deliverable,
     hasActiveLead,
     transports,
+    codexRoutes,
   );
 
   // De-duplicate while preserving report order: several transports commonly
@@ -1083,13 +1431,21 @@ export function computeTransportHealth(
   // multiple unrelated problems.
   const remediation = [
     ...new Set(
-      [...sharedProblems, ...hook.problems, ...channel.problems].map(
-        (problem) => problem.remediation,
-      ),
+      [
+        ...sharedProblems,
+        ...hook.problems,
+        ...channel.problems,
+        ...codexRoutes.flatMap((route) =>
+          route.remediation ? [{ remediation: route.remediation }] : [],
+        ),
+      ].map((problem) => problem.remediation),
     ),
   ];
 
   return {
+    registryUnverified: input.registryFailure !== undefined,
+    codexRoutes,
+    uncoveredRemediation,
     transports,
     pipelineProblems: sharedProblems,
     deliveryWillReachThisSession: reach,
@@ -1107,6 +1463,7 @@ function buildVerdict(
   deliverable: boolean,
   hasActiveLead: boolean,
   transports: readonly TransportStatus[],
+  codexRoutes: readonly CodexRoute[],
 ): string {
   // Suppression is reported even when nothing is listening. The two are
   // independent problems that must BOTH be fixed before anything arrives, and
@@ -1116,6 +1473,11 @@ function buildVerdict(
   const mutedClause = suppressed
     ? ' Reminders are ALSO currently suppressed (coalesced-until-ack): acknowledge the claimed events, or nothing will surface even once a transport is listening.'
     : '';
+  if (input.recipientSnapshotUnavailable)
+    return 'delivery to active sessions in this workspace → unverified: the final recipient snapshot could not be obtained.';
+  if (input.registryFailure) {
+    return `delivery to active sessions in this workspace → unverified: the transport registry could not be inspected; hook and channel routes are unverified.${mutedClause}`;
+  }
   if (!hasActiveLead) {
     // Distinct from "no transport has reported in" below: a transport can be
     // configured and its heartbeat still fresh (`hook` is keyed per
@@ -1133,6 +1495,9 @@ function buildVerdict(
           : 'delivery to active sessions in this workspace → via none (no lead session is registered for this workspace; no transport has reported in).';
     return `${base}${mutedClause}`;
   }
+  if (diagnosisUnavailable && input.daemonRunning) {
+    return `delivery to active sessions in this workspace → unverified: delivery diagnosis could not be determined for every active lead.${mutedClause}`;
+  }
   if (reach === 'none') {
     return `delivery to active sessions in this workspace → via none: no delivery transport is listening for this workspace.${mutedClause}`;
   }
@@ -1147,6 +1512,8 @@ function buildVerdict(
     return `${base}, but NOT deliverable: whether reminders are suppressed could not be determined (the daemon's delivery-diagnosis request failed) — see the problems above.`;
   }
   return deliverable
-    ? `${base} (healthy).`
+    ? codexRoutes.some((route) => route.degraded)
+      ? `${base} (degraded: Codex push unavailable; hooks provide fallback).`
+      : `${base} (healthy).`
     : `${base}, but NOT deliverable: see the problems above.`;
 }
