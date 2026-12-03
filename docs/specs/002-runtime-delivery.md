@@ -3315,6 +3315,9 @@ Delivery event summaries carry the stored producer workspace so hook debug can c
 workspace and global events in the reservation and settled-event recheck. A null workspace
 denotes a global event. A missing workspace leaves the event out of those counts. Workspace
 metadata affects diagnostics only. Delivery selection, sizing and stdout remain session-wide.
+The cap diagnostic uses the recheck's same remainder predicate as the pending-work marker. It
+reports scoped reservation and remainder counts when the remainder includes scoped events; otherwise
+it reports deferral without counts. The earlier sizing preview does not supply diagnostic counts.
 
 If events exist but there is no lead session matching the workspace (including global sessions),
 the delivery stage reports that no lead session is registered. If the daemon socket is unavailable,

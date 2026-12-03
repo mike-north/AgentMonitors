@@ -923,17 +923,20 @@ hold reason for anything not yet deliverable:
   older claimed rows coexist. Commit, release or expiry resolves it. Acknowledge is never its remedy.
 - `already-claimed` / `coalesced-until-ack` — retained for older daemon responses only; current runtime decisions no
   longer emit this band-wide starvation hold.
-- `deferred-by-cap` — settled high-urgency events existed but some were deferred by the transport's
-  own 4000-char cap (§5.5); a hold reason owned by this transport, not the runtime.
+- `deferred-by-cap` — the post-reservation recheck found settled high-urgency work beyond the
+  reservation, the same condition that adds the pending-work marker to output. The remainder may be
+  left by this transport's 4000-char cap (§5.5) or by the lifecycle's selection; the diagnostic
+  reports counts, not a cause. It is a hold reason owned by this transport, not the runtime.
 
 Transport health treats `no-new-work` with no fresh work as an ordinary backlog, not a
 broken delivery path. It still diagnoses legacy `already-claimed` / `coalesced-until-ack` responses from older daemons
 as blocked fresh work.
 
 **Criterion: stdout MUST be byte-identical between a `--debug` run and a non-`--debug` run of the
-same payload against the same daemon state.** `--debug` adds exactly one extra read-only daemon call
-(the diagnosis query, `hook.diagnose`) before the existing claim; it never claims, suppresses, or
-mutates state itself, and every diagnosis write targets `process.stderr`, never `process.stdout`. An
+same payload against the same daemon state.** `--debug` adds at most one extra read-only daemon call
+(the diagnosis query, `hook.diagnose`), only after the delivery attempt and never before stdout is
+written. The call is skipped when the commit fails or reaches the Codex deadline. It never claims,
+suppresses, or mutates state itself, and every diagnosis write targets `process.stderr`, never `process.stdout`. An
 internal error is still swallowed on stdout (the always-exit-0 contract is unchanged); `--debug`
 additionally names it on stderr instead of disappearing silently.
 

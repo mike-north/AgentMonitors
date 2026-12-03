@@ -327,7 +327,6 @@ describe('reserveSizedHookDelivery substitution race (issue #442)', () => {
 
     expect(result?.reservation.reservationId).toBe('r-recap');
     expect(result?.moreDeferred).toBe(false);
-    expect(result?.previewCount).toBeUndefined();
     expect(reserveMock.mock.calls).toEqual([
       ['session-1', 'post-compact', '/sock', undefined],
     ]);

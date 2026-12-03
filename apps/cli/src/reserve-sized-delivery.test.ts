@@ -147,7 +147,6 @@ describe('reserveSizedDelivery', () => {
       release: expect.any(Function),
       untrack: expect.any(Function),
       moreDeferred: true,
-      previewCount: 3,
       deferredWorkspaces: [null],
     });
     expect(reserve.mock.calls.map((call) => call[3])).toEqual([3, 2]);
@@ -178,7 +177,6 @@ describe('reserveSizedDelivery', () => {
       release: expect.any(Function),
       untrack: expect.any(Function),
       moreDeferred: true,
-      previewCount: 1,
       deferredWorkspaces: ['/workspace', null],
     });
     expect(renderReminderFooter.mock.calls).toEqual([
@@ -207,7 +205,6 @@ describe('reserveSizedDelivery', () => {
       release: expect.any(Function),
       untrack: expect.any(Function),
       moreDeferred: false,
-      previewCount: 3,
       deferredWorkspaces: [],
     });
     expect(preview).toHaveBeenCalledTimes(2);
