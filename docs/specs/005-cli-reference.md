@@ -3168,14 +3168,14 @@ static health checks — it proves the _dynamic_ delivery path the checks can't 
 
 ### General conventions
 
-| Condition                                              | Exit code                        | Output target                                       |
-| ------------------------------------------------------ | -------------------------------- | --------------------------------------------------- |
-| Success                                                | `0`                              | —                                                   |
-| Validation/argument error                              | `1` (via `process.exitCode = 1`) | stderr (text) or stdout (JSON `{ "error": "..." }`) |
-| Daemon connection failed before request write          | `1`                              | stderr                                              |
-| Nine manual socket commands: request written, no reply | `3`                              | stderr                                              |
-| Unknown source / parse failure                         | `1`                              | stderr or JSON error                                |
-| Placeholder command invoked                            | `1`                              | stderr                                              |
+| Condition                                                           | Exit code                        | Output target                                       |
+| ------------------------------------------------------------------- | -------------------------------- | --------------------------------------------------- |
+| Success                                                             | `0`                              | —                                                   |
+| Validation/argument error                                           | `1` (via `process.exitCode = 1`) | stderr (text) or stdout (JSON `{ "error": "..." }`) |
+| Nine manual socket commands: connection failed before request write | `1`                              | stderr                                              |
+| Nine manual socket commands: request written, no reply              | `3`                              | stderr                                              |
+| Unknown source / parse failure                                      | `1`                              | stderr or JSON error                                |
+| Placeholder command invoked                                         | `1`                              | stderr                                              |
 
 ### Error output routing
 
@@ -3209,6 +3209,9 @@ The inspection commands are `agentmonitors session list` for session mutations,
 `agentmonitors events list --session <id> --unread` for acknowledgment,
 `agentmonitors events list --session <id>` for claiming, and `agentmonitors watch list --session <id>` for
 watch mutations. Each includes `--socket <path>` for the endpoint contacted by the mutation.
+An absolute socket path stays as given. For a relative socket path, the check uses an absolute
+spelling if it fits the Unix socket length limit. Otherwise, it first changes to the original
+working directory and uses the original relative path.
 These diagnostics never report that no daemon is running and never retry the request.
 
 `monitor retry` also exits 3 for an unknown outcome, routing text errors to stderr and JSON

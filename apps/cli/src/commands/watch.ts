@@ -1,4 +1,5 @@
 import { Command, Option } from 'commander';
+import { shellSingleQuote } from '@agentmonitors/core';
 import { reportError } from '../output.js';
 import {
   cancelWatchClient,
@@ -8,7 +9,6 @@ import {
 import {
   reportManualDaemonError,
   resolveManualDaemonSocketPath,
-  quoteManualArgument,
 } from '../manual-daemon.js';
 
 /**
@@ -137,7 +137,7 @@ watchCommand
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Watch declare',
-          checkCommand: `agentmonitors watch list --session ${quoteManualArgument(options.session)}`,
+          checkCommand: `agentmonitors watch list --session ${shellSingleQuote(options.session)}`,
         });
       }
     },
@@ -208,7 +208,7 @@ watchCommand
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Watch cancel',
-          checkCommand: `agentmonitors watch list --session ${quoteManualArgument(options.session)}`,
+          checkCommand: `agentmonitors watch list --session ${shellSingleQuote(options.session)}`,
         });
       }
     },

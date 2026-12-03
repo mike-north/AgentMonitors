@@ -1,5 +1,11 @@
 /** Workspace socket discovery and honest diagnostics for manual daemon requests. */
-import { DaemonConnectionError, resolveSocketPath } from './daemon-ipc.js';
+import path from 'node:path';
+import { shellSingleQuote } from '@agentmonitors/core';
+import {
+  DaemonConnectionError,
+  MAX_UNIX_SOCKET_PATH_LENGTH,
+  resolveSocketPath,
+} from './daemon-ipc.js';
 import { reportError } from './output.js';
 import { readLocalState } from './local-state.js';
 import { workspacePaths } from './workspace-paths.js';
@@ -53,9 +59,22 @@ export interface ManualDaemonMutation {
   readonly checkCommand: string;
 }
 
-/** Quote one argument so inspection commands preserve its exact value in a shell. @internal */
-export function quoteManualArgument(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
+/** Keep the check on the same endpoint even when pasted in another directory. */
+function socketInspectionCommand(command: string, socket: string): string {
+  if (path.isAbsolute(socket)) {
+    return `${command} --socket ${shellSingleQuote(socket)}`;
+  }
+
+  const cwd = process.cwd();
+  // Preserve the kernel's path traversal, including symlinks followed by `..`.
+  const separator = cwd.endsWith(path.sep) ? '' : path.sep;
+  const absolute = `${cwd}${separator}${socket}`;
+  // The CLI limits characters and Unix sockets limit bytes. Keep the original
+  // relative spelling when its absolute spelling could change the endpoint.
+  if (Buffer.byteLength(absolute) <= MAX_UNIX_SOCKET_PATH_LENGTH) {
+    return `${command} --socket ${shellSingleQuote(absolute)}`;
+  }
+  return `cd ${shellSingleQuote(cwd)} && ${command} --socket ${shellSingleQuote(socket)}`;
 }
 
 /**
@@ -80,9 +99,10 @@ export function reportManualDaemonError(
     reportError(NO_WORKSPACE_DAEMON_MESSAGE, false);
     return;
   }
+  const socket = error.socketPath ?? resolveSocketPath();
   const message = mutation
-    ? `${mutation.action} outcome unknown: the daemon received the request but no reply arrived (${error.message}). It may already have been applied, or may still be applied. Check with \`${mutation.checkCommand} --socket ${quoteManualArgument(error.socketPath ?? resolveSocketPath())}\` before running it again.`
-    : `Request to the AgentMon daemon at ${error.socketPath ?? resolveSocketPath()} got no reply (${error.message}); the daemon is running but did not answer.`;
+    ? `${mutation.action} outcome unknown: the daemon received the request but no reply arrived (${error.message}). It may already have been applied, or may still be applied. Check with \`${socketInspectionCommand(mutation.checkCommand, socket)}\` before running it again.`
+    : `Request to the AgentMon daemon at ${socket} got no reply (${error.message}); the daemon is running but did not answer.`;
   reportError(message, false);
   process.exitCode = 3;
 }

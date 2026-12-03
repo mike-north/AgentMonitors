@@ -44,7 +44,8 @@ import { resolveDataRoot } from './workspace-paths.js';
 
 export type { DaemonStatusResult } from './daemon-replies.js';
 
-const MAX_UNIX_SOCKET_PATH_LENGTH = 100;
+/** Socket arguments above this length are redirected to a shorter path. @internal */
+export const MAX_UNIX_SOCKET_PATH_LENGTH = 100;
 
 const daemonResponseSchema = z.object({
   id: z.string(),

@@ -12,7 +12,8 @@ Agent Monitors spec set in `docs/specs/`.
 ## 2026-12-03 — Manual recovery endpoint (005 §17)
 
 Mutation inspection commands include the contacted socket and the owning session where required.
-The exit-code table distinguishes manual commands from retry and diagnostic JSON routing.
+The check preserves the socket's original directory for relative paths. The exit-code table
+scopes both connection-failure rows to manual commands, with separate retry and diagnostic JSON routing.
 
 ## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
 

@@ -8,6 +8,7 @@ import { mkdtempSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { shellSingleQuote } from '@agentmonitors/core';
 import { describe, expect, it } from 'vitest';
 import { NO_WORKSPACE_DAEMON_MESSAGE } from './manual-daemon.js';
 import { writeLocalState } from './local-state.js';
@@ -23,6 +24,23 @@ const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 function fixtureSocketPath(): string {
   const directory = mkdtempSync(path.join(tmpdir(), 'k'));
   return path.relative(process.cwd(), path.join(directory, 'd'));
+}
+
+/** The daemon protocol frames one request line independently of socket chunks. */
+function onRequestLine(
+  socket: net.Socket,
+  receive: (line: string) => void,
+): void {
+  socket.setEncoding('utf8');
+  let buffer = '';
+  const onData = (chunk: string): void => {
+    buffer += chunk;
+    const newline = buffer.indexOf('\n');
+    if (newline === -1) return;
+    socket.off('data', onData);
+    receive(buffer.slice(0, newline));
+  };
+  socket.on('data', onData);
 }
 
 /** Diagnostics identify the contacted socket even when coordination now selects another. */
@@ -136,8 +154,10 @@ const commands = [
 async function run(
   args: string[],
   env: NodeJS.ProcessEnv = process.env,
+  cwd?: string,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   const child = spawn(process.execPath, [cli, ...args], {
+    cwd,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -160,7 +180,7 @@ async function run(
   }
 }
 
-/** Recovery must inspect the original peer even when another peer is the default. */
+/** Both directories have a daemon at the same relative socket path. */
 it.each([
   [
     'declare',
@@ -176,7 +196,7 @@ it.each([
   ],
   ['cancel', ['watch', 'cancel', 'watch-1', '--session', 'session-1']],
 ])(
-  'executes the printed watch %s check against its original daemon',
+  'executes the printed watch %s check from another directory',
   async (_name, args) => {
     const first = fixtureSocketPath();
     const second = fixtureSocketPath();
@@ -184,9 +204,8 @@ it.each([
     const otherMethods: string[] = [];
     const peer = (seen: string[]) =>
       net.createServer((socket) => {
-        socket.setEncoding('utf8');
-        socket.once('data', (data: string) => {
-          const request = JSON.parse(data) as {
+        onRequestLine(socket, (line) => {
+          const request = JSON.parse(line) as {
             id: string;
             method: string;
             params: { sessionId?: string };
@@ -209,17 +228,19 @@ it.each([
         other.once('error', reject);
         other.listen(second, resolve);
       });
-      const env = { ...process.env, AGENTMONITORS_SOCKET: second };
-      const result = await run([...args, '--socket', first], env);
+      const firstDir = path.resolve(path.dirname(first));
+      const secondDir = path.resolve(path.dirname(second));
+      const socket = path.basename(first);
+      const env = { ...process.env, AGENTMONITORS_SOCKET: socket };
+      const result = await run([...args, '--socket', socket], env, firstDir);
+      expect(result.code).toBe(3);
       const command = result.stderr.match(/Check with `([^`]+)`/)?.[1];
-      expect(command).toBeDefined();
+      if (command === undefined) throw new Error(result.stderr);
+      const entry = `${shellSingleQuote(process.execPath)} ${shellSingleQuote(cli)}`;
       const child = spawn(
         '/bin/sh',
-        [
-          '-c',
-          `${command?.replace('agentmonitors', `"${process.execPath}" "${cli}"`)}`,
-        ],
-        { env },
+        ['-c', `agentmonitors() { ${entry} "$@"; }; ${command}`],
+        { cwd: secondDir, env },
       );
       const code = await new Promise<number | null>((resolve, reject) => {
         child.once('error', reject);
@@ -240,9 +261,8 @@ it('preserves the unreachable-daemon error for an unanswered post recipient look
   const socketPath = fixtureSocketPath();
   const methods: string[] = [];
   const server = net.createServer((socket) => {
-    socket.setEncoding('utf8');
-    socket.once('data', (data: string) => {
-      const request = JSON.parse(data) as { method: string };
+    onRequestLine(socket, (line) => {
+      const request = JSON.parse(line) as { method: string };
       methods.push(request.method);
       socket.end();
     });
@@ -314,11 +334,21 @@ describe.each(['text', 'json'])(
           ]);
           expect(methods).toEqual([method]);
           const cause = `Timed out waiting for AgentMon daemon at ${socketPath}`;
-          const message =
-            'action' in mutation
-              ? `${mutation.action} outcome unknown: the daemon received the request but no reply arrived (${cause}). It may already have been applied, or may still be applied. Check with \`${mutation.check} --socket '${socketPath}'\` before running it again.`
-              : `Request to the AgentMon daemon at ${socketPath} got no reply (${cause}); the daemon is running but did not answer.`;
-          expect(result.stderr).toBe(`Error: ${message}\n`);
+          if ('action' in mutation) {
+            const cwd = process.cwd();
+            const absolute = `${cwd}/${socketPath}`;
+            const check =
+              Buffer.byteLength(absolute) <= 100
+                ? `${mutation.check} --socket ${shellSingleQuote(absolute)}`
+                : `cd ${shellSingleQuote(cwd)} && ${mutation.check} --socket ${shellSingleQuote(socketPath)}`;
+            expect(result.stderr).toBe(
+              `Error: ${mutation.action} outcome unknown: the daemon received the request but no reply arrived (${cause}). It may already have been applied, or may still be applied. Check with \`${check}\` before running it again.\n`,
+            );
+          } else {
+            expect(result.stderr).toBe(
+              `Error: Request to the AgentMon daemon at ${socketPath} got no reply (${cause}); the daemon is running but did not answer.\n`,
+            );
+          }
           expect(result.stderr).not.toContain(NO_WORKSPACE_DAEMON_MESSAGE);
           expect(result.stderr).not.toContain('No daemon running');
           expect(result.stdout).toBe('');

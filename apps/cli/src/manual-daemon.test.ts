@@ -167,6 +167,47 @@ describe('manual daemon failure classification', () => {
     },
   );
 
+  // A recovery command carries the relative socket's original directory, even
+  // when spelling out the absolute path would exceed the transport limit.
+  it.each([
+    {
+      cwd: '/work',
+      socket: 'link/../daemon.sock',
+      check: "agentmonitors session list --socket '/work/link/../daemon.sock'",
+    },
+    {
+      cwd: `/a/${'x'.repeat(95)}`,
+      socket: 's',
+      check: `agentmonitors session list --socket '/a/${'x'.repeat(95)}/s'`,
+    },
+    {
+      cwd: `/a/${'x'.repeat(96)}'s`,
+      socket: 's',
+      check: `cd '/a/${'x'.repeat(96)}'\\''s' && agentmonitors session list --socket 's'`,
+    },
+    {
+      cwd: `/a/${'é'.repeat(50)}`,
+      socket: 's',
+      check: `cd '/a/${'é'.repeat(50)}' && agentmonitors session list --socket 's'`,
+    },
+  ])('keeps the inspection on $socket from $cwd', ({ cwd, socket, check }) => {
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const stderr = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+    reportManualDaemonError(
+      new DaemonConnectionError('socket close', undefined, true, socket),
+      false,
+      { action: 'Session open', checkCommand: 'agentmonitors session list' },
+    );
+    expect(stderr).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining(
+        `Check with \`${check}\` before running it again.`,
+      ),
+    );
+    expect(process.exitCode).toBe(3);
+  });
+
   it('preserves application errors and JSON routing', () => {
     const stdout = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const stderr = vi

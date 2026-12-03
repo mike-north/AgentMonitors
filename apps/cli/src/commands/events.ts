@@ -1,11 +1,11 @@
 import { Command, Option } from 'commander';
+import { shellSingleQuote } from '@agentmonitors/core';
 import { renderToon, resolveFormat } from '../toon-format.js';
 import {
   acknowledgeEventsClient,
   listEventsClient,
 } from '../runtime-client.js';
 import {
-  quoteManualArgument,
   reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
@@ -226,7 +226,7 @@ const eventsAckCommand = eventsCommand
       } catch (error) {
         reportManualDaemonError(error, false, {
           action: 'Events ack',
-          checkCommand: `agentmonitors events list --session ${quoteManualArgument(options.session)} --unread`,
+          checkCommand: `agentmonitors events list --session ${shellSingleQuote(options.session)} --unread`,
         });
       }
     },
