@@ -7,6 +7,7 @@ import {
   cpSync,
   existsSync,
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -22,7 +23,7 @@ import { runJqTestChild } from './run-jq-test-child.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
-it('workspace regeneration preserves unchanged reports and published declaration entry points', async () => {
+it('workspace regeneration restores stale reports and preserves published declaration entry points', async () => {
   const fixture = mkdtempSync(path.join(tmpdir(), 'api-report-workspace-'));
   const packageDirs = PACKAGE_DIRS.filter(hasApiExtractorConfigs);
   try {
@@ -58,11 +59,37 @@ it('workspace regeneration preserves unchanged reports and published declaration
         filter: (file) =>
           !['node_modules', 'temp'].includes(path.basename(file)),
       });
-      symlinkSync(
-        path.join(source, 'node_modules'),
-        path.join(fixture, dir, 'node_modules'),
-        'junction',
+      const modules = path.join(fixture, dir, 'node_modules');
+      mkdirSync(modules, { recursive: true });
+      for (const entry of readdirSync(path.join(source, 'node_modules'))) {
+        if (entry === '@agentmonitors' || entry.startsWith('.')) continue;
+        symlinkSync(
+          path.join(source, 'node_modules', entry),
+          path.join(modules, entry),
+          'junction',
+        );
+      }
+      const dependencies = JSON.parse(
+        readFileSync(path.join(source, 'package.json'), 'utf8'),
       );
+      for (const [name, version] of Object.entries({
+        ...dependencies.dependencies,
+        ...dependencies.devDependencies,
+      })) {
+        if (typeof version !== 'string' || !version.startsWith('workspace:'))
+          continue;
+        const target = packageDirs.find(
+          (candidate) =>
+            JSON.parse(
+              readFileSync(path.join(root, candidate, 'package.json'), 'utf8'),
+            ).name === name,
+        );
+        expect(target, `fixture dependency ${name}`).toBeDefined();
+        if (!target) throw new Error(`Missing fixture dependency ${name}`);
+        const link = path.join(modules, name);
+        mkdirSync(path.dirname(link), { recursive: true });
+        symlinkSync(path.join(fixture, target), link, 'junction');
+      }
       for (const file of readdirSync(path.join(source, 'api-report'))) {
         if (file.endsWith('.api.md')) {
           const relative = path.join(dir, 'api-report', file);
@@ -71,6 +98,10 @@ it('workspace regeneration preserves unchanged reports and published declaration
       }
     }
     expect(reports.size).toBe(6);
+    const staleReport =
+      'plugins/source-schedule/api-report/source-schedule.api.md';
+    expect(reports.has(staleReport)).toBe(true);
+    writeFileSync(path.join(fixture, staleReport), 'stale report\n');
     expect(existsSync(path.join(fixture, 'libs/core/dist/rollup.d.ts'))).toBe(
       true,
     );

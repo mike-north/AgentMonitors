@@ -59,6 +59,20 @@ describe('API report build ownership', () => {
       const report = reportConfig(dir, 'report');
       expect(report.apiReportEnabled).toBe(true);
       expect(report.rollupEnabled).toBe(false);
+      expect(report.reportFilePath).toBe(
+        path.join(
+          root,
+          dir,
+          'api-report',
+          `${pkg.name.split('/').pop()}.api.md`,
+        ),
+      );
+      expect(report.reportTempFilePath).not.toBe(report.reportFilePath);
+      const candidateFromDist = path.relative(
+        path.join(root, dir, 'dist'),
+        report.reportTempFilePath,
+      );
+      expect(candidateFromDist.startsWith(`..${path.sep}`)).toBe(true);
       const build = reportConfig(dir, 'build');
       expect(build.apiReportEnabled).toBe(false);
       expect(build.rollupEnabled).toBe(true);
@@ -95,6 +109,7 @@ function reportConfig(dir: string, mode: 'report' | 'build'): ExtractorConfig {
   return ExtractorConfig.prepare({
     configObject: ExtractorConfig.loadFile(configPath),
     configObjectFullPath: configPath,
+    packageJsonFullPath: path.join(root, dir, 'package.json'),
     ignoreMissingEntryPoint: true,
   });
 }
