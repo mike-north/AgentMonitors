@@ -351,11 +351,9 @@ export function displayObjectKey(objectKey: string): string;
 
 // @public
 export interface DoctorDeliveryCounts {
-    // (undocumented)
     acknowledged: number;
-    // (undocumented)
     claimed: number;
-    // (undocumented)
+    netSuppressed?: number;
     unread: number;
 }
 

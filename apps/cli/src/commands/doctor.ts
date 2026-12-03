@@ -198,6 +198,17 @@ const STATUS_GLYPH: Record<DoctorCheckStatus, string> = {
 };
 
 /**
+ * Normalize counts for display. Without a separate suppressed count, any
+ * legacy bucket can include suppressed rows, including expired or acknowledged
+ * claims. Null marks an unavailable tally in JSON without implying zero.
+ */
+function deliveryCountsForOutput({ delivery }: DoctorMonitorRollup) {
+  return delivery.netSuppressed === undefined
+    ? { unread: null, claimed: null, acknowledged: null, netSuppressed: null }
+    : delivery;
+}
+
+/**
  * One-line rollup for a monitor (criterion 2): id/source/urgency plus
  * last-observed, next-due, cadence, last-event, and per-lead-session delivery
  * counts — or the explicit "no lead session" marker when the workspace has none.
@@ -208,6 +219,7 @@ function rollupLine(
   hasLeadSession: boolean,
 ): string {
   const retryOutbox = retryOutboxFor(report, monitor);
+  const delivery = deliveryCountsForOutput(monitor);
   // A duplicated id's drop is reported once, in its orphan group's check.
   const orphanedLoss = orphanedWorkFor(report, monitor.id)
     ?.unretainedObservationLoss
@@ -225,7 +237,9 @@ function rollupLine(
       : 'retry-outbox=orphaned',
     ...orphanedLoss,
     hasLeadSession
-      ? `unread/claimed/acked=${String(monitor.delivery.unread)}/${String(monitor.delivery.claimed)}/${String(monitor.delivery.acknowledged)}`
+      ? delivery.netSuppressed === null
+        ? 'delivery-counts=unavailable (older daemon)'
+        : `unread/claimed/acked/net-suppressed=${String(delivery.unread)}/${String(delivery.claimed)}/${String(delivery.acknowledged)}/${String(delivery.netSuppressed)}`
       : 'lead-session=none',
   ].join('  ');
 }
@@ -1143,7 +1157,7 @@ function toJson(
       lastEventAt: monitor.lastEventAt
         ? monitor.lastEventAt.toISOString()
         : null,
-      delivery: monitor.delivery,
+      delivery: deliveryCountsForOutput(monitor),
       ...(retryOutboxFor(report, monitor)
         ? { materializationRetries: retryOutboxFor(report, monitor) }
         : {}),

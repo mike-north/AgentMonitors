@@ -131,6 +131,7 @@ const deliveryCounts = z.looseObject({
   unread: z.number(),
   claimed: z.number(),
   acknowledged: z.number(),
+  netSuppressed: z.number().exactOptional(),
 });
 const unreadCounts = z.looseObject({
   low: z.number(),
