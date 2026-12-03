@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -82,7 +83,7 @@ let requests: unknown[];
 
 beforeEach(async () => {
   root = mkdtempSync(path.join(tmpdir(), 'am-numeric-'));
-  socketPath = path.join(root, 's.sock');
+  socketPath = 's.sock';
   connections = 0;
   requests = [];
   // A valid reply makes accepted daemon options exit without starting a daemon.
@@ -96,7 +97,13 @@ beforeEach(async () => {
           'method' in request && request.method === 'monitor.explain'
             ? {
                 monitorId: 'missing',
-                workspacePath: root,
+                workspacePath:
+                  'params' in request &&
+                  typeof request.params === 'object' &&
+                  request.params !== null &&
+                  'workspacePath' in request.params
+                    ? request.params.workspacePath
+                    : undefined,
                 generatedAt: new Date(0).toISOString(),
                 stages: [],
                 verdict: { status: 'ok', stage: 'definition', reason: '' },
@@ -105,18 +112,27 @@ beforeEach(async () => {
                 projections: [],
                 leadSessions: [],
               }
-            : [];
+            : 'method' in request && request.method === 'ping'
+              ? { ok: true }
+              : [];
         socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
       }
     });
   });
-  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  await new Promise<void>((resolve, reject) =>
+    server
+      .once('error', reject)
+      .listen(
+        path.relative(process.cwd(), path.join(root, socketPath)),
+        resolve,
+      ),
+  );
   mkdirSync(path.join(root, '.claude'), { recursive: true });
   // Existing coordination bytes must survive rejection unchanged. A missing
   // monitor also makes premature verification discovery visible in its error.
   writeFileSync(
     path.join(root, '.claude/agentmonitors.local.md'),
-    '---\nenabled: true\nclaim-ttl-ms: invalid\n---\n',
+    '---\nenabled: true\n---\n',
   );
 });
 
@@ -189,6 +205,10 @@ describe('bounded numeric CLI options', () => {
         ])(
           `rejects %s in ${format} before resolving state`,
           async (raw) => {
+            writeFileSync(
+              path.join(root, '.claude/agentmonitors.local.md'),
+              '---\nenabled: true\nclaim-ttl-ms: invalid\n---\n',
+            );
             const before = filesystemSnapshot();
             const result = await invoke([
               ...option.command,
@@ -256,6 +276,15 @@ describe('bounded numeric CLI options', () => {
       expect(requests).toEqual([
         expect.objectContaining({ params: expect.objectContaining(params) }),
       ]);
+      if (command[1] === 'explain') {
+        expect(requests).toEqual([
+          expect.objectContaining({
+            params: expect.objectContaining({
+              workspacePath: realpathSync(root),
+            }),
+          }),
+        ]);
+      }
     },
   );
 

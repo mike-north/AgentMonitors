@@ -58,6 +58,7 @@ import { runSessionStartAction } from './session.js';
 import { readHookPayload } from '../hook-payload.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
 import { daemonAvailable, waitForDaemonAvailable } from '../daemon-ipc.js';
+import { spawnDetachedDaemon } from '../detached-spawn.js';
 import {
   claimDeliveryClient,
   commitDeliveryClient,
@@ -140,6 +141,44 @@ beforeEach(() => {
 });
 
 describe("session start's actual Commander action (issue #442, round-18 review)", () => {
+  it.each([2147483648, -1, 1.5])(
+    'boots with the default for persisted reap-after-ms %s',
+    async (value) => {
+      readLocalStateMock.mockReturnValue({ enabled: true, reapAfterMs: value });
+      daemonAvailableMock.mockResolvedValue(false);
+      waitForDaemonAvailableMock.mockResolvedValue(true);
+      reserveMock.mockResolvedValue(null);
+      const diagnostic = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      try {
+        await runSessionStartAction();
+        expect(spawnDetachedDaemon).toHaveBeenCalledWith(
+          expect.not.objectContaining({ reapAfterMs: value }),
+        );
+        expect(openSessionClientMock).toHaveBeenCalled();
+        expect(diagnostic).toHaveBeenCalledWith(
+          expect.stringContaining(`reap-after-ms ${String(value)}`),
+        );
+      } finally {
+        diagnostic.mockRestore();
+      }
+    },
+  );
+
+  it.each([0, 2147483647])(
+    'forwards persisted reap-after-ms %s',
+    async (value) => {
+      readLocalStateMock.mockReturnValue({ enabled: true, reapAfterMs: value });
+      daemonAvailableMock.mockResolvedValue(false);
+      waitForDaemonAvailableMock.mockResolvedValue(true);
+      reserveMock.mockResolvedValue(null);
+      await runSessionStartAction();
+      expect(spawnDetachedDaemon).toHaveBeenCalledWith(
+        expect.objectContaining({ reapAfterMs: value }),
+      );
+    },
+  );
   it('reserves (never direct-claims), awaits the write, and commits only after the write settles', async () => {
     const event = makeEvent();
     reserveMock.mockResolvedValueOnce({

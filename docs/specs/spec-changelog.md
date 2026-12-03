@@ -9,6 +9,10 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-12-03 — Lazy boot with older settings (002 §10.3)
+
+Lazy boot omits persisted reaper values outside the daemon CLI range, reports the setting and value, and uses the daemon default without changing saved settings.
+
 ## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
 
 The cap diagnostic follows the delivery's post-reservation recheck, including a count-free
