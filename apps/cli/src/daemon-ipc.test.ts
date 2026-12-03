@@ -12,6 +12,12 @@ import {
   existsSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import {
+  AgentMonitorRuntime,
+  createDb,
+  RuntimeStore,
+  SourceRegistry,
+} from '@agentmonitors/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireStartupLock,
@@ -24,6 +30,11 @@ import {
   releaseStartupLock,
   resolveSocketPath,
 } from './daemon-ipc.js';
+import type { DaemonMethod, DaemonParams } from './daemon-methods.js';
+import {
+  listEventsClient,
+  retractObjectEventsClient,
+} from './runtime-client.js';
 import { createRuntime } from './runtime.js';
 
 // Shared test setup relocates the fixed fallback namespace, so these real IPC
@@ -44,6 +55,185 @@ afterEach(() => {
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe('events.list', () => {
+  it('decodes session and event timestamps as Dates over a real socket', async () => {
+    const socketPath = tempSocketPath('record-dates');
+    const runtime = createRuntime(':memory:');
+    const server = createDaemonServer({ runtime, socketPath });
+    const session = runtime.openSession({
+      adapter: 'claude-code',
+      hostSessionId: 'record-dates',
+      agentIdentity: 'claude-code',
+      hookStatePath: path.join(path.dirname(socketPath), 'hook-state.json'),
+    });
+    const { eventId } = runtime.postMessage({
+      sessionId: session.id,
+      body: 'Timestamp round trip',
+    });
+    try {
+      await server.listen();
+      const recap = await callDaemon(
+        'hook.claim',
+        { sessionId: session.id, lifecycle: 'post-compact' },
+        { socketPath },
+      );
+      expect(recap?.mode).toBe('recap');
+      runtime.closeSession(session.id);
+
+      const sessions = await callDaemon('session.list', {}, { socketPath });
+      const events = await callDaemon(
+        'events.list',
+        { sessionId: session.id },
+        { socketPath },
+      );
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]?.id).toBe(session.id);
+      expect(sessions[0]?.baselineAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.lastActiveAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.lastRecapAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.dormantAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.createdAt).toBeInstanceOf(Date);
+      expect(sessions[0]?.updatedAt).toBeInstanceOf(Date);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.id).toBe(eventId);
+      expect(events[0]?.createdAt).toBeInstanceOf(Date);
+    } finally {
+      await server.close();
+    }
+  });
+
+  // 002-runtime-delivery.md §10.5 and §10.7: a workspace query includes
+  // matching workspace rows and global rows. Omitting it lists both workspaces.
+  it('scopes socket queries to the requested workspace plus global events', async () => {
+    const socketPath = tempSocketPath('events-list');
+    const root = path.dirname(socketPath);
+    const workspaceA = path.join(root, 'workspace-a');
+    const workspaceB = path.join(root, 'workspace-b');
+    const store = new RuntimeStore(createDb(':memory:'));
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry());
+    const server = createDaemonServer({ runtime, socketPath });
+    const query = { monitorId: 'shared-monitor', objectKey: 'shared-object' };
+    const event = {
+      ...query,
+      sourceName: 'file-fingerprint',
+      urgency: 'normal' as const,
+      title: 'Change',
+      summary: '',
+      body: '',
+      payload: {},
+      snapshotMetadata: {},
+      snapshotText: null,
+      diffText: null,
+      queryScope: {},
+      tags: [],
+      createdAt: new Date(),
+    };
+    const acquiredAt = new Date('2026-01-02T03:04:05.123Z');
+    const eventA = store.insertEvent({
+      ...event,
+      workspacePath: workspaceA,
+      acquiredAt,
+    });
+    const eventB = store.insertEvent({ ...event, workspacePath: workspaceB });
+    const globalEvent = store.insertEvent({ ...event, workspacePath: null });
+
+    try {
+      await server.listen();
+
+      const unscoped = await listEventsClient(query, socketPath);
+      expect(unscoped.map(({ id }) => id).sort()).toEqual(
+        [eventA.id, eventB.id, globalEvent.id].sort(),
+      );
+
+      const scoped = await listEventsClient(
+        { ...query, workspacePath: workspaceA },
+        socketPath,
+      );
+      expect(scoped.map(({ id }) => id).sort()).toEqual(
+        [eventA.id, globalEvent.id].sort(),
+      );
+      expect(scoped.find(({ id }) => id === eventA.id)?.acquiredAt).toEqual(
+        acquiredAt,
+      );
+      expect(
+        scoped.find(({ id }) => id === globalEvent.id)?.acquiredAt,
+      ).toBeNull();
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('events.retractObject', () => {
+  it('retracts only requested IDs in the workspace or global scope over the socket', async () => {
+    const socketPath = tempSocketPath('events-retract-object');
+    const root = path.dirname(socketPath);
+    const workspaceA = path.join(root, 'workspace-a');
+    const workspaceB = path.join(root, 'workspace-b');
+    const store = new RuntimeStore(createDb(':memory:'));
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry());
+    const server = createDaemonServer({ runtime, socketPath });
+    const object = { monitorId: 'shared-monitor', objectKey: 'shared-object' };
+    const event = {
+      ...object,
+      sourceName: 'file-fingerprint',
+      urgency: 'normal' as const,
+      title: 'Change',
+      summary: '',
+      body: '',
+      payload: {},
+      snapshotMetadata: {},
+      snapshotText: null,
+      diffText: null,
+      queryScope: {},
+      tags: [],
+      createdAt: new Date(),
+    };
+    const eventA = store.insertEvent({ ...event, workspacePath: workspaceA });
+    const eventB = store.insertEvent({ ...event, workspacePath: workspaceB });
+    const globalEvent = store.insertEvent({ ...event, workspacePath: null });
+
+    try {
+      await server.listen();
+
+      const foreignEvent = { ...object, eventIds: [eventB.id] };
+      await expect(
+        retractObjectEventsClient(
+          { ...foreignEvent, workspacePath: workspaceA },
+          socketPath,
+        ),
+      ).resolves.toBe(0);
+      expect(store.getEventById(eventB.id)).toEqual(eventB);
+
+      await expect(
+        retractObjectEventsClient(
+          { ...foreignEvent, workspacePath: '' },
+          socketPath,
+        ),
+      ).resolves.toBe(0);
+
+      await expect(
+        retractObjectEventsClient(
+          {
+            ...object,
+            workspacePath: workspaceA,
+            eventIds: [eventA.id, eventB.id, globalEvent.id],
+          },
+          socketPath,
+        ),
+      ).resolves.toBe(2);
+      expect(store.listEvents(object)).toEqual([eventB]);
+
+      await expect(
+        retractObjectEventsClient(foreignEvent, socketPath),
+      ).resolves.toBe(1);
+      expect(store.listEvents(object)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
 });
 
 describe('callDaemon', () => {
@@ -404,6 +594,7 @@ describe('createDaemonServer — request-handling resilience', () => {
       // clean error response instead.
       const rejection = await callDaemon(
         'session.open',
+        // @ts-expect-error Send intentionally invalid params to the server.
         {},
         { socketPath, timeoutMs: 1000 },
       ).catch((error: unknown) => error);
@@ -447,7 +638,7 @@ describe('createDaemonServer — request-handling resilience', () => {
 
       // The daemon survived, and a SYNTHETIC scratch key is accepted (no events to
       // remove in a fresh runtime → 0).
-      const removed = await callDaemon<{ removed: number }>(
+      const removed = await callDaemon(
         'events.suppressObject',
         {
           monitorId: 'm',
@@ -483,6 +674,7 @@ describe('createDaemonServer — request-handling resilience', () => {
           { monitorId: 'm', retryId: 'r1', workspacePath: '/ws', reason: 7 },
         ],
       ] as const) {
+        // @ts-expect-error Send intentionally invalid params to the server.
         const rejection = await callDaemon(method, params, {
           socketPath,
           timeoutMs: 1000,
@@ -517,11 +709,13 @@ describe('createDaemonServer — request-handling resilience', () => {
     const ws = mkdtempSync(path.join(tmpdir(), 'am-verify-artifacts-'));
     const runtime = createRuntime(':memory:');
     const server = createDaemonServer({ runtime, socketPath });
-    const call = <T>(method: string, params: Record<string, unknown>) =>
-      callDaemon<T>(method, params, { socketPath, timeoutMs: 1000 });
+    const call = <M extends DaemonMethod>(
+      method: M,
+      params: DaemonParams<NoInfer<M>>,
+    ) => callDaemon(method, params, { socketPath, timeoutMs: 1000 });
     try {
       await server.listen();
-      const owner = await call<{ id: string }>('session.open', {
+      const owner = await call('session.open', {
         adapter: 'claude-code',
         hostSessionId: 'agentmonitors-verify-0a1b2c3d4e5f',
         workspacePath: ws,
@@ -547,10 +741,7 @@ describe('createDaemonServer — request-handling resilience', () => {
         expect(rejection).not.toBeInstanceOf(DaemonConnectionError);
       }
 
-      const first = await call<{ runId: string; cleanupCause: unknown }>(
-        'verifyArtifacts.register',
-        register,
-      );
+      const first = await call('verifyArtifacts.register', register);
       expect(first).toMatchObject({
         runId: '0a1b2c3d4e5f',
         cleanupCause: null,
@@ -559,10 +750,9 @@ describe('createDaemonServer — request-handling resilience', () => {
         first,
       );
 
-      const cleanup = await call<{
-        artifact: { cleanupCause: unknown };
-        retractedEventCount: number;
-      }>('verifyArtifacts.requestCleanup', { runId: '0a1b2c3d4e5f' });
+      const cleanup = await call('verifyArtifacts.requestCleanup', {
+        runId: '0a1b2c3d4e5f',
+      });
       expect(cleanup.artifact.cleanupCause).toBe('owner-request');
       expect(cleanup.retractedEventCount).toBe(0);
 

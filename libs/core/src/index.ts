@@ -133,6 +133,7 @@ export type {
 export { SourceRegistry } from './observation/registry.js';
 export { generateMonitorSchema } from './observation/schema-generator.js';
 export { displayObjectKey } from './observation/display.js';
+export { canonicalizeJson } from './observation/json-comparison.js';
 export type {
   ChangeKind,
   JsonSchema,
@@ -179,6 +180,10 @@ export {
   AgentMonitorRuntime,
   isVerifyScratchObjectKey,
 } from './runtime/service.js';
+export {
+  POST_MONITOR_ID,
+  postMessageInputSchema,
+} from './runtime/message-policy.js';
 export {
   MaterializationRetryCapacityError,
   MaterializationRetryNotFoundError,
@@ -254,6 +259,7 @@ export type {
   DoctorMonitorRollup,
   HeldNotifyBarrier,
   HeldNotifyWork,
+  HeldNotifyDisposition,
   DoctorParseError,
   DoctorReportInput,
   ErroredObservation,
@@ -274,6 +280,8 @@ export type {
   EnqueueMaterializationRetryInput,
   MonitorDoctorReport,
   MonitorEventRecord,
+  MessageState,
+  PostMessageInput,
   MonitorExplainInput,
   MonitorExplainReport,
   MonitorExplainStage,
@@ -285,6 +293,7 @@ export type {
   ObservationHistoryRecord,
   ObservationOutcome,
   OpenSessionInput,
+  TransportBinding,
   PendingDebounceState,
   PendingRollupState,
   RuntimeStatus,
@@ -310,6 +319,7 @@ export {
 
 // Adapters
 export { claudeCodeAdapter } from './adapter/claude.js';
+export { codexAdapter } from './adapter/codex.js';
 export type { AgentRuntimeAdapter } from './adapter/types.js';
 export { createClaudeInterpretAdapter } from './adapter/interpret.js';
 export type {

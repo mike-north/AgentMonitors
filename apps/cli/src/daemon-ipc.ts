@@ -16,68 +16,36 @@ import path from 'node:path';
 import net from 'node:net';
 import {
   isErrnoException,
-  isVerifyScratchObjectKey,
   PRIVATE_DIR_MODE,
   PRIVATE_FILE_MODE,
   restrictExistingPathMode,
   restrictSocketMode,
   withRestrictedUmask,
 } from '@agentmonitors/core';
-import type {
-  AgentMonitorRuntime,
-  AgentSessionRole,
-  DeliveryLifecycle,
-  RuntimeStatus,
-  Urgency,
-} from '@agentmonitors/core';
+import type { AgentMonitorRuntime } from '@agentmonitors/core';
 import { z } from 'zod';
+import { hookDeadlineSignal } from './codex-hook-deadline.js';
+import { writeCodexDiagnostic } from './codex-hook-diagnostics.js';
 import {
   INPUT_LIMIT_ERROR_CODE,
   MAX_DAEMON_REQUEST_BYTES,
   requestInputLimitViolation,
 } from './input-limits.js';
 import { resolveDbPath } from './db-path.js';
+import {
+  daemonMethods,
+  decodeDaemonReply,
+  isDaemonMethod,
+  type DaemonMethod,
+  type DaemonParams,
+  type DaemonResult,
+} from './daemon-methods.js';
 import { resolveDataRoot } from './workspace-paths.js';
 
-type JsonRecord = Record<string, unknown>;
+export type { DaemonStatusResult } from './daemon-replies.js';
+
 const MAX_UNIX_SOCKET_PATH_LENGTH = 100;
-const sessionRoleValues = ['lead', 'subagent'] as const;
-const urgencyValues = ['low', 'normal', 'high'] as const;
-const deliveryLifecycleValues = [
-  'turn-interruptible',
-  'turn-idle',
-  'post-compact',
-] as const;
-const daemonMethodSchema = z.enum([
-  'ping',
-  'status',
-  'stop',
-  'session.open',
-  'session.close',
-  'session.list',
-  'events.list',
-  'events.ack',
-  'events.retractObject',
-  'events.suppressObject',
-  'verifyArtifacts.register',
-  'verifyArtifacts.requestCleanup',
-  'hook.claim',
-  'hook.reserve',
-  'hook.commit',
-  'hook.release',
-  'hook.preview',
-  'hook.previewReminder',
-  'hook.diagnose',
-  'history.list',
-  'monitor.explain',
-  'retry.rearm',
-  'retry.skip',
-  'doctor.report',
-  'daemon.tick',
-  'watch.declare',
-  'watch.list',
-  'watch.cancel',
-]);
+
 const daemonResponseSchema = z.object({
   id: z.string(),
   result: z.unknown().optional(),
@@ -88,186 +56,17 @@ const daemonResponseSchema = z.object({
   // `UNSUPPORTED_REQUEST_ERROR_CODE` and `DaemonUnsupportedRequestError`.
   code: z.string().optional(),
 });
-const sessionRoleSchema = z.enum(
-  sessionRoleValues satisfies readonly AgentSessionRole[],
-);
-const urgencySchema = z.enum(urgencyValues satisfies readonly Urgency[]);
-const deliveryLifecycleSchema = z.enum(
-  deliveryLifecycleValues satisfies readonly DeliveryLifecycle[],
-);
-const openSessionParamsSchema = z.object({
-  adapter: z.string(),
-  hostSessionId: z.string(),
-  workspacePath: z.string().optional(),
-  role: sessionRoleSchema.optional(),
-  agentIdentity: z.string(),
-  hookStatePath: z.string(),
-});
-const sessionCloseParamsSchema = z.object({
-  sessionId: z.string(),
-});
-const eventsListParamsSchema = z.object({
-  sessionId: z.string().optional(),
-  monitorId: z.string().optional(),
-  urgency: urgencySchema.optional(),
-  tags: z.array(z.string()).optional(),
-  scope: z.record(z.string(), z.string()).optional(),
-  objectKey: z.string().optional(),
-  unreadOnly: z.boolean().optional(),
-  sinceBaseline: z.boolean().optional(),
-  since: z.coerce.date().optional(),
-});
-const eventsAckParamsSchema = z.object({
-  sessionId: z.string(),
-  eventIds: z.array(z.string()).optional(),
-});
-const eventsRetractObjectParamsSchema = z.object({
-  monitorId: z.string(),
-  objectKey: z.string(),
-  eventIds: z.array(z.string()),
-  workspacePath: z.string().optional(),
-});
-// verify --use-workspace-daemon's durable scratch-cleanup tombstone (issue #414):
-// install a self-expiring suppression over its synthetic object key and retract
-// what that key already has, so the pending deletion is swept by the daemon
-// without verify blocking a poll interval. `ttlMs` bounds the tombstone's life.
-// `objectKey` is rejected at this trust boundary unless it is a synthetic verify
-// scratch path (issue #418): the tombstone drives a by-KEY sweep that is only safe
-// for a key no real monitored file shares, so a real watched path must never reach
-// the runtime here (it would eat a later genuine event at that path).
-const eventsSuppressObjectParamsSchema = z.object({
-  monitorId: z.string(),
-  objectKey: z.string().refine(isVerifyScratchObjectKey, {
-    message:
-      'objectKey must be a verify scratch path (agentmonitors-verify-<token>); the durable tombstone + by-key sweep is unsafe for a real watched path. Retract a real object by id instead.',
-  }),
-  ttlMs: z.number().int().positive(),
-  workspacePath: z.string().optional(),
-});
-// verify --use-workspace-daemon's durable artifact ownership (issue #562):
-// registered BEFORE the scratch file is created, so the daemon can keep that
-// exact key out of later sessions even if the run is killed before any event
-// projects. Only a verify scratch path carrying the run's own token is
-// accepted; a real watched path never gains by-key cleanup authority.
-const verifyArtifactsRegisterParamsSchema = z.object({
-  runId: z.string().regex(/^[0-9a-f]{12}$/, {
-    message: 'runId must be a 12-character lowercase hex verify run token',
-  }),
-  ownerSessionId: z.string(),
-  workspacePath: z.string().min(1),
-  monitorId: z.string(),
-  objectKey: z.string().refine(isVerifyScratchObjectKey, {
-    message:
-      'objectKey must be a verify scratch path (agentmonitors-verify-<token>); a real watched path keeps its exact event-id cleanup.',
-  }),
-});
-// The owner's explicit cleanup request after its proof: records permanent
-// cleanup authority for the run's artifact and retracts its existing events.
-const verifyArtifactsRequestCleanupParamsSchema = z.object({
-  runId: z.string(),
-});
-const hookClaimParamsSchema = z.object({
-  sessionId: z.string(),
-  lifecycle: deliveryLifecycleSchema,
-  // Cap on how many delivered high-urgency events a `turn-interruptible` claim
-  // surfaces AND claims, so a length-bounded transport claims only what it
-  // renders and the remainder re-delivers next context event (issue #299).
-  maxEvents: z.number().int().positive().optional(),
-});
-const hookPreviewParamsSchema = z.object({
-  sessionId: z.string(),
-});
-// Reserve → commit/release: the atomic surfacing protocol (006 §4, issue #300).
-// `hook.reserve` shares `hook.claim`'s params (it renders the same claim but
-// defers marking it claimed); `hook.commit`/`hook.release` carry the opaque
-// reservation id the reserve returned.
-const hookReserveParamsSchema = hookClaimParamsSchema;
-const hookReservationParamsSchema = z.object({
-  reservationId: z.string(),
-});
-const hookDiagnoseParamsSchema = z.object({
-  sessionId: z.string(),
-  lifecycle: deliveryLifecycleSchema,
-});
-const historyListParamsSchema = z.object({
-  monitorId: z.string().optional(),
-  workspacePath: z.string().optional(),
-  limit: z.number().int().positive().optional(),
-});
-const monitorExplainParamsSchema = z.object({
-  monitorId: z.string(),
-  monitorsDir: z.string(),
-  // Optional: when omitted, the runtime defaults the scope to `monitorsDir` (the
-  // same default `tick()` uses) so every stage of the report reads ONE
-  // consistent workspace scope (issue #345 / #307). See
-  // `AgentMonitorRuntime.explainMonitor`.
-  workspacePath: z.string().optional(),
-  historyLimit: z.number().int().positive().optional(),
-  eventLimit: z.number().int().positive().optional(),
-});
-// Operator repair of one terminal materialization retry (005 `monitor retry`).
-// The route is required: a retry is only repaired through the exact
-// workspace/monitor it was admitted in, never by id alone.
-const retryRearmParamsSchema = z.object({
-  monitorId: z.string().min(1),
-  retryId: z.string().min(1),
-  workspacePath: z.string().min(1),
-});
-const retrySkipParamsSchema = retryRearmParamsSchema.extend({
-  reason: z.string().optional(),
-});
-const daemonTickParamsSchema = z.object({
-  monitorsDir: z.string(),
-  workspacePath: z.string().optional(),
-});
-// Ephemeral-monitor declaration (007 §4.2 / 005 §14.4). The scope is a
-// source-specific object validated by the runtime against the SAME
-// `validateScope` path as `agentmonitors validate`, so it stays `unknown`-valued
-// here at the IPC boundary — the source schema, not this Zod schema, is the
-// authority on scope validity (AP4/BP3).
-const watchDeclareParamsSchema = z.object({
-  sessionId: z.string(),
-  source: z.string(),
-  scope: z.record(z.string(), z.unknown()),
-  urgency: z.string().optional(),
-  instruction: z.string().optional(),
-  displayName: z.string().optional(),
-});
-const watchListParamsSchema = z.object({
-  sessionId: z.string(),
-});
-const watchCancelParamsSchema = z.object({
-  sessionId: z.string(),
-  ephemeralId: z.string(),
-});
-const doctorReportParamsSchema = z.object({
-  monitorsDir: z.string(),
-  // Required (mirrors `DoctorReportInput.workspacePath`): a doctor report is
-  // never workspace-unscoped (issue #373 — reading the live daemon's own
-  // connection is the whole point of this method, so the caller must name the
-  // exact scope it wants). Unlike `monitorExplainParamsSchema.workspacePath`
-  // above, which is optional and defaults internally, a live-daemon doctor
-  // read requires the caller to be explicit.
-  workspacePath: z.string(),
-  historyLimit: z.number().int().positive().optional(),
-});
 const daemonRequestSchema = z.object({
   id: z.string(),
-  method: daemonMethodSchema,
+  method: z.custom<DaemonMethod>(isDaemonMethod),
   params: z.record(z.string(), z.unknown()),
 });
 
-type DaemonMethod = z.infer<typeof daemonMethodSchema>;
+type DaemonRequest = z.output<typeof daemonRequestSchema>;
 
-export interface DaemonRequest<T extends JsonRecord = JsonRecord> {
+interface DaemonResponse {
   id: string;
-  method: DaemonMethod;
-  params: T;
-}
-
-export interface DaemonResponse<T = unknown> {
-  id: string;
-  result?: T;
+  result?: unknown;
   error?: string;
   /** See {@link DaemonUnsupportedRequestError} for what this signals. */
   code?: string;
@@ -277,6 +76,10 @@ export interface DaemonServerOptions {
   runtime: AgentMonitorRuntime;
   socketPath: string;
   onStop?: () => void;
+  /** Read daemon-local Codex verification state for the report's active lead sessions. */
+  codexDeliveryStatus?: (
+    session: import('@agentmonitors/core').AgentSessionRecord,
+  ) => import('./codex-delivery.js').CodexSessionDeliveryStatus;
   /**
    * The `--reap-after-ms` value THIS daemon process is actually running with
    * (0 = disabled). Echoed back on `status` (see {@link DaemonStatusResult})
@@ -287,25 +90,6 @@ export interface DaemonServerOptions {
    * concept of a reap window.
    */
   reapAfterMs?: number;
-}
-
-/**
- * `status`'s wire shape: the core {@link RuntimeStatus} plus two CLI-layer
- * facts the runtime itself has no concept of — which OS process is actually
- * answering (`pid`) and what reap window it is running with (`reapAfterMs`).
- * Added for issue #389 review findings 1 and 4: `daemon run --detach` needs
- * `pid` to tell "my spawned child answered" from "a different daemon won the
- * startup race and this is IT", and `reapAfterMs` lets a caller (or a test)
- * confirm `--reap-after-ms` actually reached the daemon without waiting out
- * the idle window. Every daemon build that serves `status` sets both fields,
- * so an older client reading a newer daemon (or vice versa) just ignores an
- * unrecognized field — additive, like {@link DaemonResponse.code}.
- */
-export interface DaemonStatusResult extends RuntimeStatus {
-  /** `process.pid` of the OS process that answered this `status` call. */
-  pid: number;
-  /** The `--reap-after-ms` value this daemon is running with (0 = disabled). */
-  reapAfterMs: number;
 }
 
 /**
@@ -552,9 +336,9 @@ export function resolveSocketPath(
   const resolved = legacyDaemonIsLive(legacy) ? legacy : substituted;
 
   if (options.explicit && overridePath !== undefined) {
-    process.stderr.write(
-      `Warning: --socket path "${overridePath}" is ${String(overridePath.length)} characters, which exceeds the ${String(MAX_UNIX_SOCKET_PATH_LENGTH)}-character AF_UNIX socket path limit. Falling back to ${resolved}.\n`,
-    );
+    const warning = `Warning: --socket path "${overridePath}" is ${String(overridePath.length)} characters, which exceeds the ${String(MAX_UNIX_SOCKET_PATH_LENGTH)}-character AF_UNIX socket path limit. Falling back to ${resolved}.\n`;
+    if (hookDeadlineSignal()) writeCodexDiagnostic(warning);
+    else process.stderr.write(warning);
   }
 
   return resolved;
@@ -579,10 +363,12 @@ function cleanupSocket(socketPath: string): void {
 function probeSocket(socketPath: string, timeoutMs = 500): Promise<boolean> {
   return new Promise((resolve) => {
     const sock = new net.Socket();
+    const signal = hookDeadlineSignal();
     let settled = false;
     const done = (result: boolean) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', abort);
       sock.removeAllListeners();
       sock.setTimeout(0);
       try {
@@ -592,6 +378,14 @@ function probeSocket(socketPath: string, timeoutMs = 500): Promise<boolean> {
       }
       resolve(result);
     };
+    const abort = (): void => {
+      done(false);
+    };
+    if (signal?.aborted) {
+      done(false);
+      return;
+    }
+    signal?.addEventListener('abort', abort, { once: true });
     sock.setTimeout(timeoutMs, () => {
       done(false);
     });
@@ -725,241 +519,6 @@ export function releaseStartupLock(socketPath: string): void {
   }
 }
 
-function handleRequest(
-  runtime: AgentMonitorRuntime,
-  request: DaemonRequest,
-  stop: () => void,
-  /**
-   * The daemon's configured reap window, echoed on `status` (see {@link
-   * DaemonStatusResult}). Omitted by call sites that build a server directly
-   * without going through `daemon run` (most unit tests) — those report `0`
-   * (disabled) rather than guessing a nonzero value nothing configured.
-   */
-  reapAfterMs?: number,
-): Promise<unknown> {
-  switch (request.method) {
-    case 'ping':
-      return Promise.resolve({ ok: true });
-    case 'status': {
-      const result: DaemonStatusResult = {
-        ...runtime.status(),
-        pid: process.pid,
-        reapAfterMs: reapAfterMs ?? 0,
-      };
-      return Promise.resolve(result);
-    }
-    case 'stop':
-      stop();
-      return Promise.resolve({ stopping: true });
-    case 'session.open': {
-      const params = openSessionParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.openSession({
-          adapter: params.adapter,
-          hostSessionId: params.hostSessionId,
-          agentIdentity: params.agentIdentity,
-          hookStatePath: params.hookStatePath,
-          ...(params.workspacePath
-            ? { workspacePath: params.workspacePath }
-            : {}),
-          ...(params.role ? { role: params.role } : {}),
-        }),
-      );
-    }
-    case 'session.close':
-      return Promise.resolve(
-        runtime.closeSession(
-          sessionCloseParamsSchema.parse(request.params).sessionId,
-        ),
-      );
-    case 'session.list':
-      return Promise.resolve(runtime.listSessions());
-    case 'events.list': {
-      const params = eventsListParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.listEvents({
-          ...(params.sessionId ? { sessionId: params.sessionId } : {}),
-          ...(params.monitorId ? { monitorId: params.monitorId } : {}),
-          ...(params.urgency ? { urgency: params.urgency } : {}),
-          ...(params.tags ? { tags: params.tags } : {}),
-          ...(params.scope ? { scope: params.scope } : {}),
-          ...(params.objectKey ? { objectKey: params.objectKey } : {}),
-          ...(params.unreadOnly ? { unreadOnly: params.unreadOnly } : {}),
-          ...(params.sinceBaseline
-            ? { sinceBaseline: params.sinceBaseline }
-            : {}),
-          ...(params.since ? { since: params.since } : {}),
-        }),
-      );
-    }
-    case 'events.ack':
-      {
-        const params = eventsAckParamsSchema.parse(request.params);
-        runtime.acknowledgeSession(params.sessionId, params.eventIds);
-      }
-      return Promise.resolve({ ok: true });
-    case 'events.retractObject': {
-      const params = eventsRetractObjectParamsSchema.parse(request.params);
-      return Promise.resolve({
-        removed: runtime.retractObjectEvents({
-          monitorId: params.monitorId,
-          objectKey: params.objectKey,
-          eventIds: params.eventIds,
-          ...(params.workspacePath
-            ? { workspacePath: params.workspacePath }
-            : {}),
-        }),
-      });
-    }
-    case 'events.suppressObject': {
-      const params = eventsSuppressObjectParamsSchema.parse(request.params);
-      return Promise.resolve({
-        removed: runtime.suppressObjectEvents({
-          monitorId: params.monitorId,
-          objectKey: params.objectKey,
-          ttlMs: params.ttlMs,
-          ...(params.workspacePath
-            ? { workspacePath: params.workspacePath }
-            : {}),
-        }),
-      });
-    }
-    case 'verifyArtifacts.register': {
-      const params = verifyArtifactsRegisterParamsSchema.parse(request.params);
-      return Promise.resolve(runtime.registerVerifyArtifact(params));
-    }
-    case 'verifyArtifacts.requestCleanup': {
-      const params = verifyArtifactsRequestCleanupParamsSchema.parse(
-        request.params,
-      );
-      return Promise.resolve(
-        runtime.requestVerifyArtifactCleanup({ runId: params.runId }),
-      );
-    }
-    case 'hook.claim': {
-      const params = hookClaimParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.claimDelivery(
-          params.sessionId,
-          params.lifecycle,
-          params.maxEvents,
-        ),
-      );
-    }
-    case 'hook.reserve': {
-      const params = hookReserveParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.reserveDelivery(
-          params.sessionId,
-          params.lifecycle,
-          params.maxEvents,
-        ),
-      );
-    }
-    case 'hook.commit': {
-      const params = hookReservationParamsSchema.parse(request.params);
-      return Promise.resolve(runtime.commitDelivery(params.reservationId));
-    }
-    case 'hook.release': {
-      const params = hookReservationParamsSchema.parse(request.params);
-      runtime.releaseDelivery(params.reservationId);
-      return Promise.resolve({ ok: true });
-    }
-    case 'hook.preview': {
-      const params = hookPreviewParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.previewSettledHighDelivery(params.sessionId),
-      );
-    }
-    case 'hook.previewReminder': {
-      const params = hookPreviewParamsSchema.parse(request.params);
-      return Promise.resolve({
-        reminder: runtime.previewCoalescedReminder(params.sessionId) ?? null,
-      });
-    }
-    case 'hook.diagnose': {
-      const params = hookDiagnoseParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.diagnoseHookDelivery(params.sessionId, params.lifecycle),
-      );
-    }
-    case 'history.list': {
-      const params = historyListParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.listObservationHistory({
-          ...(params.monitorId ? { monitorId: params.monitorId } : {}),
-          ...(params.workspacePath
-            ? { workspacePath: params.workspacePath }
-            : {}),
-          ...(params.limit ? { limit: params.limit } : {}),
-        }),
-      );
-    }
-    case 'monitor.explain': {
-      const params = monitorExplainParamsSchema.parse(request.params);
-      return runtime.explainMonitor({
-        monitorId: params.monitorId,
-        monitorsDir: params.monitorsDir,
-        ...(params.workspacePath
-          ? { workspacePath: params.workspacePath }
-          : {}),
-        ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
-        ...(params.eventLimit ? { eventLimit: params.eventLimit } : {}),
-      });
-    }
-    case 'retry.rearm': {
-      const params = retryRearmParamsSchema.parse(request.params);
-      return Promise.resolve(runtime.rearmMaterializationRetry(params));
-    }
-    case 'retry.skip': {
-      const params = retrySkipParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.skipMaterializationRetry({
-          monitorId: params.monitorId,
-          retryId: params.retryId,
-          workspacePath: params.workspacePath,
-          ...(params.reason !== undefined ? { reason: params.reason } : {}),
-        }),
-      );
-    }
-    case 'daemon.tick': {
-      const params = daemonTickParamsSchema.parse(request.params);
-      return runtime.tick(params.monitorsDir, params.workspacePath);
-    }
-    case 'watch.declare': {
-      const params = watchDeclareParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.declareEphemeralMonitor({
-          sessionId: params.sessionId,
-          source: params.source,
-          scope: params.scope,
-          ...(params.urgency ? { urgency: params.urgency } : {}),
-          ...(params.instruction ? { instruction: params.instruction } : {}),
-          ...(params.displayName ? { displayName: params.displayName } : {}),
-        }),
-      );
-    }
-    case 'watch.list': {
-      const params = watchListParamsSchema.parse(request.params);
-      return Promise.resolve(runtime.listEphemeralMonitors(params.sessionId));
-    }
-    case 'watch.cancel': {
-      const params = watchCancelParamsSchema.parse(request.params);
-      return Promise.resolve(
-        runtime.cancelEphemeralMonitor(params.sessionId, params.ephemeralId),
-      );
-    }
-    case 'doctor.report': {
-      const params = doctorReportParamsSchema.parse(request.params);
-      return runtime.doctorReport({
-        monitorsDir: params.monitorsDir,
-        workspacePath: params.workspacePath,
-        ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
-      });
-    }
-  }
-}
-
 /**
  * Ensure the directory that will contain `socketPath` exists before the daemon
  * binds, owner-only for any directory we own (issue #292).
@@ -1049,6 +608,7 @@ export function createDaemonServer({
   socketPath,
   onStop,
   reapAfterMs,
+  codexDeliveryStatus,
 }: DaemonServerOptions): {
   listen(): Promise<void>;
   close(): Promise<void>;
@@ -1148,7 +708,7 @@ export function createDaemonServer({
         }
       };
 
-      // `handleRequest` validates params synchronously (Zod `.parse()` can
+      // Dispatch validates params synchronously (Zod `.parse()` can
       // throw before any Promise is returned). Wrapping the call in
       // `Promise.resolve().then(...)` converts such a synchronous throw into a
       // rejection the `.catch` below turns into an error *response* — otherwise
@@ -1156,7 +716,14 @@ export function createDaemonServer({
       // daemon process (issue #292 review). One bad request must never take the
       // daemon down.
       void Promise.resolve()
-        .then(() => handleRequest(runtime, request, stop, reapAfterMs))
+        .then(() =>
+          daemonMethods[request.method].dispatch(request.params, {
+            runtime,
+            stop,
+            reapAfterMs: reapAfterMs ?? 0,
+            codexDeliveryStatus,
+          }),
+        )
         .then((result) => {
           respond({ id: request.id, result });
         })
@@ -1263,27 +830,63 @@ export function createDaemonServer({
   };
 }
 
-export async function callDaemon<T = unknown>(
-  method: DaemonMethod,
-  params: JsonRecord = {},
-  options: { socketPath?: string; timeoutMs?: number } = {},
-): Promise<T> {
-  const socketPath = resolveSocketPath(options.socketPath);
-  const timeoutMs = options.timeoutMs ?? 2_000;
-  const request: DaemonRequest = {
+interface DaemonCallOptions {
+  socketPath?: string;
+  timeoutMs?: number;
+  onRequestSent?: () => void;
+}
+
+type DaemonRequestPair<M extends DaemonMethod> = {
+  [K in M]: [method: K, params: DaemonParams<K>];
+}[M];
+
+// Infer M from the first position and require a valid pair even when M is a union.
+type DaemonCallArgs<M extends DaemonMethod, Tail extends unknown[]> = [
+  method: M,
+  params: DaemonParams<NoInfer<M>>,
+  ...Tail,
+] &
+  [...DaemonRequestPair<M>, ...Tail];
+
+export async function callDaemon<M extends DaemonMethod>(
+  ...[method, params, options = {}]: DaemonCallArgs<
+    M,
+    [options?: DaemonCallOptions | undefined]
+  >
+): Promise<DaemonResult<M>> {
+  return await callDaemonAtSocket(
+    resolveSocketPath(options.socketPath),
+    method,
+    params,
+    options.timeoutMs,
+    options.onRequestSent,
+  );
+}
+
+/** Send a request to an already resolved endpoint. */
+export async function callDaemonAtSocket<M extends DaemonMethod>(
+  socketPath: string,
+  ...[method, params, timeoutMs = 2_000, onRequestSent]: DaemonCallArgs<
+    M,
+    [timeoutMs?: number | undefined, onRequestSent?: (() => void) | undefined]
+  >
+): Promise<DaemonResult<M>> {
+  const request = {
     id: `${String(Date.now())}-${Math.random().toString(16).slice(2)}`,
     method,
     params,
   };
 
-  return await new Promise<T>((resolve, reject) => {
+  return await new Promise<DaemonResult<M>>((resolve, reject) => {
     const socket = new net.Socket();
+    const signal = hookDeadlineSignal();
     let buffer = '';
     let settled = false;
 
     const settle = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', abort);
       socket.removeAllListeners('data');
       socket.removeAllListeners('error');
       socket.removeAllListeners('connect');
@@ -1302,9 +905,25 @@ export async function callDaemon<T = unknown>(
       });
     };
 
+    const abort = (): void => {
+      fail(
+        new DaemonConnectionError(
+          `Hook deadline reached at ${socketPath}`,
+          undefined,
+          requestSent,
+        ),
+      );
+    };
+
     // Set once the request is handed to a connected socket. From then on a
     // missing reply leaves the daemon's outcome unknown (`requestSent`).
     let requestSent = false;
+
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+    signal?.addEventListener('abort', abort, { once: true });
 
     socket.setTimeout(timeoutMs, () => {
       // No reply in time — a connection failure, not a daemon-side
@@ -1367,17 +986,36 @@ export async function callDaemon<T = unknown>(
           fail(new Error(response.error));
           return;
         }
+        const result = decodeDaemonReply(method, response.result);
         settle(() => {
-          socket.end();
-          resolve(response.result as T);
+          // One response completes the Codex request; a peer need not send FIN.
+          if (signal) {
+            socket.once('error', () => {
+              /* Ignore errors after the complete reply. */
+            });
+            socket.destroy();
+          } else socket.end();
+          resolve(result);
         });
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)));
       }
     });
     socket.on('connect', () => {
-      requestSent = true;
-      socket.write(`${JSON.stringify(request)}\n`);
+      if (hookDeadlineSignal()?.aborted) return;
+      try {
+        socket.write(`${JSON.stringify(request)}\n`);
+        requestSent = true;
+        onRequestSent?.();
+      } catch (error) {
+        fail(
+          new DaemonConnectionError(
+            error instanceof Error ? error.message : String(error),
+            error,
+            requestSent,
+          ),
+        );
+      }
     });
     socket.connect(socketPath);
   });

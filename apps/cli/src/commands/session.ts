@@ -1,7 +1,18 @@
+/** Session commands register host identities and maintain their daemon lifecycle. */
 import { Command, Option } from 'commander';
+import { observeCodexHost, writeHostObservation } from '../codex-host-mode.js';
+import { writeCodexDiagnostic } from '../codex-hook-diagnostics.js';
+import { deadlineWait, runCodexHook } from '../codex-hook-deadline.js';
+import { acquireCodexSessionLock } from '../codex-session-lock.js';
+import {
+  readCodexSessionEndMarker,
+  writeCodexSessionEndMarker,
+} from '../codex-session-end-marker.js';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import {
   claudeCodeAdapter,
+  codexAdapter,
   scanMonitors,
   type DeliveryClaim,
 } from '@agentmonitors/core';
@@ -18,7 +29,7 @@ import {
 } from '../daemon-ipc.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
-import { spawnDetachedDaemon } from '../detached-spawn.js';
+import { cliEntry, spawnDetachedDaemon } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
 import {
   renderMonitoringDisabledAdvisory,
@@ -28,6 +39,8 @@ import {
   reserveRenderAndCommitHookDelivery,
   writeAndCommitHookDelivery,
   writeStreamChunk,
+  serializeHookOutput,
+  matchesHookSession,
 } from './hook.js';
 import {
   reportManualDaemonError,
@@ -69,6 +82,18 @@ export async function deliverSessionStartRecap(
   );
   if (!flow) return null;
   return writeAndCommitHookDelivery(flow, write);
+}
+
+/** Lock errors leave lifecycle actions on their existing best-effort path. */
+async function acquireLifecycleLock(
+  workspacePath: string,
+  hostSessionId: string,
+): Promise<(() => void) | undefined> {
+  try {
+    return await acquireCodexSessionLock(workspacePath, hostSessionId);
+  } catch {
+    return undefined;
+  }
 }
 
 export const sessionCommand = new Command('session').description(
@@ -232,17 +257,32 @@ sessionCommand
  * one of those tests green, a mutation-blind regression gap. `.action()`
  * below calls this function VERBATIM; do not add logic between them.
  */
-export async function runSessionStartAction(): Promise<void> {
-  // Claude Code delivers hook input as JSON on STDIN (not env vars). The host
-  // session id comes from the payload's `session_id`; there is NO
-  // `CLAUDE_CODE_SESSION_ID` env var in a real hook invocation. This is the
-  // same contract `hook deliver` reads.
-  const payload = await readHookPayload();
+export async function runSessionStartAction(
+  host: 'claude' | 'codex' = 'claude',
+): Promise<void> {
+  const entryTime = Date.now();
+  const background =
+    host === 'codex' &&
+    process.env['AGENTMONITORS_CODEX_REGISTER_BACKGROUND'] === '1';
+  const recordedStart = background
+    ? Number(process.env['AGENTMONITORS_CODEX_STARTED_AT'])
+    : entryTime;
+  const startedAt =
+    Number.isFinite(recordedStart) && recordedStart > 0
+      ? recordedStart
+      : undefined;
+  // Both hosts supply identity and workspace through the hook JSON on stdin.
+  const payload = await deadlineWait(
+    readHookPayload(host === 'codex' ? 500 : undefined),
+  );
+  if (host === 'codex' && payload.hook_event_name !== 'SessionStart') return;
   const hostSessionId = payload.session_id;
   if (!hostSessionId) return; // not a Claude session; nothing to do
 
   const workspacePath =
-    payload.cwd ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd();
+    payload.cwd ??
+    (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
+    process.cwd();
 
   const state = readLocalState(workspacePath);
   if (!state.enabled) {
@@ -258,7 +298,7 @@ export async function runSessionStartAction(): Promise<void> {
     // A workspace with NO monitor definitions stays fully silent (never
     // nag a user who hasn't opted in at all yet).
     const disabledMonitorsDir = path.join(workspacePath, '.claude', 'monitors');
-    const scan = await scanMonitors(disabledMonitorsDir);
+    const scan = await deadlineWait(scanMonitors(disabledMonitorsDir));
     const monitorCount = scan.monitors.length + scan.errors.length;
     if (monitorCount > 0) {
       const advisory = renderMonitoringDisabledAdvisory(
@@ -267,12 +307,45 @@ export async function runSessionStartAction(): Promise<void> {
       );
       // stdout is the SessionStart hook's wire channel — see the identical
       // note on the recap write below.
-      process.stdout.write(JSON.stringify(advisory));
+      if (host === 'codex') {
+        await writeStreamChunk(
+          process.stdout,
+          serializeHookOutput(advisory, host),
+        );
+      } else {
+        process.stdout.write(JSON.stringify(advisory));
+      }
     }
     return;
   }
 
   const paths = workspacePaths(workspacePath);
+  if (host === 'codex' && !background && startedAt !== undefined) {
+    try {
+      const observation = await deadlineWait(observeCodexHost(process.ppid));
+      const release = await acquireLifecycleLock(workspacePath, hostSessionId);
+      if (release) {
+        try {
+          const endedAt = readCodexSessionEndMarker(
+            workspacePath,
+            hostSessionId,
+          );
+          if (endedAt === undefined || endedAt < startedAt) {
+            writeHostObservation(
+              workspacePath,
+              hostSessionId,
+              startedAt,
+              observation,
+            );
+          }
+        } finally {
+          release();
+        }
+      }
+    } catch {
+      // Host diagnosis is advisory and cannot block session registration.
+    }
+  }
   // Resolve the socket up-front through the SAME transform `daemon run` applies
   // when it binds (resolveSocketPath falls back to a short /tmp socket when the
   // derived path exceeds the ~100-char Unix limit). Resolving here keeps the
@@ -284,22 +357,63 @@ export async function runSessionStartAction(): Promise<void> {
   const monitorsDir = path.join(workspacePath, '.claude', 'monitors');
 
   const BOOT_TIMEOUT_MS = 8_000;
-  if (!(await daemonAvailable(socket))) {
-    spawnDetachedDaemon({
-      monitorsDir,
-      workspacePath,
-      socket,
-      db,
-      pollMs: 1000,
-      ...(state.reapAfterMs !== undefined
-        ? { reapAfterMs: state.reapAfterMs }
-        : {}),
-    });
+  if (!(await deadlineWait(daemonAvailable(socket)))) {
+    if (host === 'codex' && !background) {
+      spawnDetachedDaemon({
+        monitorsDir,
+        workspacePath,
+        socket,
+        db,
+        pollMs: 1000,
+        onSpawnError: (error) => {
+          writeCodexDiagnostic(`Failed to spawn daemon: ${error.message}\n`);
+        },
+        ...(state.reapAfterMs !== undefined
+          ? { reapAfterMs: state.reapAfterMs }
+          : {}),
+      });
+      // Registration may outlive the hook, but cannot surface or claim a recap.
+      const child = spawn(
+        process.execPath,
+        [cliEntry(), 'hook', 'session-start', '--host', 'codex'],
+        {
+          detached: true,
+          stdio: ['pipe', 'ignore', 'ignore'],
+          env: {
+            ...process.env,
+            AGENTMONITORS_CODEX_REGISTER_BACKGROUND: '1',
+            AGENTMONITORS_CODEX_STARTED_AT: String(startedAt ?? entryTime),
+          },
+        },
+      );
+      child.on('error', () => {
+        /* Registration is best effort. */
+      });
+      child.stdin.on('error', () => {
+        /* A failed child may close its input. */
+      });
+      child.stdin.end(JSON.stringify(payload));
+      child.unref();
+      return;
+    }
+    if (!background)
+      spawnDetachedDaemon({
+        monitorsDir,
+        workspacePath,
+        socket,
+        db,
+        pollMs: 1000,
+        ...(state.reapAfterMs !== undefined
+          ? { reapAfterMs: state.reapAfterMs }
+          : {}),
+      });
     // wait for the socket to come up (shared with `daemon run --detach` and
     // `verify --use-workspace-daemon` — issue #389 review finding 7).
     // Guard: if the daemon never came up, report and bail — don't fall through
     // to writeLocalState/openSessionClient pointing at a non-existent socket.
-    if (!(await waitForDaemonAvailable(socket, BOOT_TIMEOUT_MS))) {
+    const ready = await waitForDaemonAvailable(socket, BOOT_TIMEOUT_MS);
+    if (!ready) {
+      if (host === 'codex') return;
       // Record that THIS lazy boot failed (issue #389 review finding 6) —
       // `hook deliver`'s always-on no-socket warning reads this back to tell
       // "the automated boot just failed, and will retry next session" from
@@ -328,13 +442,40 @@ export async function runSessionStartAction(): Promise<void> {
   writeLocalState(workspacePath, { ...clearedState, socket, db });
 
   try {
-    const opened = await openSessionClient(
-      claudeCodeAdapter.createSessionInput({
-        hostSessionId,
-        workspacePath,
-      }),
-      socket,
-    );
+    const open = async () => {
+      const release =
+        host === 'codex'
+          ? await acquireLifecycleLock(workspacePath, hostSessionId)
+          : undefined;
+      try {
+        if (host === 'codex' && startedAt !== undefined) {
+          const endedAt = readCodexSessionEndMarker(
+            workspacePath,
+            hostSessionId,
+          );
+          if (endedAt !== undefined && endedAt >= startedAt) return undefined;
+        }
+        return await deadlineWait(
+          openSessionClient(
+            (host === 'codex'
+              ? codexAdapter
+              : claudeCodeAdapter
+            ).createSessionInput({
+              hostSessionId,
+              workspacePath,
+            }),
+            socket,
+          ),
+        );
+      } finally {
+        release?.();
+      }
+    };
+    // Detached children have their own bounded lock and IPC budget after readiness.
+    const opened = background ? await runCodexHook(open) : await open();
+    if (!opened) return;
+
+    if (background) return;
 
     // One-line success ack on STDERR (issue #420 P3). stdout is this
     // command's hook wire channel and MUST stay clean (it carries only the
@@ -342,9 +483,9 @@ export async function runSessionStartAction(): Promise<void> {
     // needs to confirm the session registered gets it on stderr, which the
     // Claude Code host never reads. Silent success was a dead end that forced
     // a second `session list` just to tell it worked.
-    console.error(
-      `AgentMon: session ${opened.id} registered; daemon at ${socket}`,
-    );
+    const registrationMessage = `AgentMon: session ${opened.id} registered; daemon at ${socket}`;
+    if (host === 'codex') writeCodexDiagnostic(`${registrationMessage}\n`);
+    else console.error(registrationMessage);
 
     // SessionStart is a context event, so this command ALSO surfaces the
     // post-compact recap — from the SAME stdin payload we already read.
@@ -380,11 +521,12 @@ export async function runSessionStartAction(): Promise<void> {
     // this JSON. Do NOT add `console.log`/diagnostics to stdout in this
     // command — anything else here corrupts the hook output Claude reads.
     await deliverSessionStartRecap(opened.id, socket, (toWrite) =>
-      writeStreamChunk(process.stdout, JSON.stringify(toWrite)),
+      writeStreamChunk(process.stdout, serializeHookOutput(toWrite, host)),
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    reportError(message, false);
+    if (host === 'codex') writeCodexDiagnostic(`Error: ${message}\n`);
+    else reportError(message, false);
   }
 }
 
@@ -393,40 +535,64 @@ sessionCommand
   .description(
     'Lazy-boot the project daemon (if needed) and register this session',
   )
-  .action(runSessionStartAction);
+  .action(() => runSessionStartAction());
 
-sessionCommand
-  .command('end')
-  .description('Deregister this session (lets the idle daemon reap itself)')
-  .action(async () => {
-    // Same stdin contract as `session start` / `hook deliver`: the host session
-    // id is the payload's `session_id`, not an env var.
-    const payload = await readHookPayload();
-    const hostSessionId = payload.session_id;
-    if (!hostSessionId) return;
-    const workspacePath =
-      payload.cwd ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd();
+/** Close the session identified by a host hook without affecting other hosts. */
+export async function runSessionEndAction(
+  host: 'claude' | 'codex' = 'claude',
+): Promise<void> {
+  const endedAt = Date.now();
+  // The host session id is supplied in the same stdin contract as delivery.
+  const payload = await deadlineWait(
+    readHookPayload(host === 'codex' ? 500 : undefined),
+  );
+  if (host === 'codex' && payload.hook_event_name !== 'SessionEnd') return;
+  const hostSessionId = payload.session_id;
+  if (!hostSessionId) return;
+  const workspacePath =
+    payload.cwd ??
+    (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
+    process.cwd();
+  const release =
+    host === 'codex'
+      ? await acquireLifecycleLock(workspacePath, hostSessionId)
+      : undefined;
+  try {
+    if (host === 'codex')
+      writeCodexSessionEndMarker(workspacePath, hostSessionId, endedAt);
     const state = readLocalState(workspacePath);
     if (!state.enabled || !state.socket) return;
     const socket = resolveSocketPath(state.socket);
-    if (!(await daemonAvailable(socket))) return;
+    if (!(await deadlineWait(daemonAvailable(socket)))) return;
     // `session end` runs from a SessionEnd hook and must be a quiet no-op even if
     // the daemon disappears between the availability check and the list/close
     // (a TOCTOU race, or a self-reap firing concurrently). Wrap the whole
     // resolve-id-then-close in try/catch so a vanished daemon never surfaces as
     // an unhandled hook error.
     try {
-      const sessions = await listSessionsClient(socket);
-      const match = sessions.find((s) => s.hostSessionId === hostSessionId);
+      const sessions = await deadlineWait(listSessionsClient(socket));
+      const match = sessions.find((s) =>
+        matchesHookSession(s, hostSessionId, host),
+      );
       if (match) {
-        await closeSessionClient(match.id, socket);
+        await deadlineWait(closeSessionClient(match.id, socket));
         // One-line success ack on STDERR (issue #420 P3). This command has no
         // stdout wire output, but stderr keeps the symmetry with `session
         // start` and gives a hand-wiring user a durable signal that the session
         // deregistered. The Claude Code host never reads hook stderr.
-        console.error(`AgentMon: session ${match.id} ended`);
+        const message = `AgentMon: session ${match.id} ended`;
+        if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
+        else console.error(message);
       }
     } catch {
       // daemon went away mid-deregister — the idle reaper is the backstop; no-op.
     }
-  });
+  } finally {
+    release?.();
+  }
+}
+
+sessionCommand
+  .command('end')
+  .description('Deregister this session (lets the idle daemon reap itself)')
+  .action(() => runSessionEndAction());
