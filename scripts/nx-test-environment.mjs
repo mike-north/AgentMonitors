@@ -5,7 +5,7 @@
  *
  * Several suites change what they exercise based on the host: jq-backed preset
  * reductions skip without a local `jq` (and fail instead under `CI`), the
- * Docker smoke test self-skips without a reachable daemon, and native modules
+ * command-poll watchdog test self-skips without a reachable daemon, and native modules
  * such as better-sqlite3 are bound to the running Node ABI. Without this input
  * Nx would replay a green result recorded on a host that skipped that coverage
  * onto a host that would have run it. Printing a stable fingerprint of those
@@ -60,10 +60,8 @@ const fingerprint = {
 };
 
 if (process.argv.includes('--docker')) {
-  // Mirrors hasDocker() in apps/cli/src/commands/cli.docker.test.ts and
-  // plugins/source-command-poll/src/watchdog-reaping.docker.test.ts: the daemon
-  // must answer `docker info` (5s, the shorter of the two), not merely have its
-  // CLI installed.
+  // Mirrors plugins/source-command-poll/src/watchdog-reaping.docker.test.ts:
+  // the daemon must answer `docker info`, not merely have its CLI installed.
   fingerprint.docker =
     probe('docker', ['info'], 5_000) === 'unavailable'
       ? 'unavailable'

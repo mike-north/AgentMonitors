@@ -82,6 +82,9 @@ jobs:
       - name: Test (serial daemon-spawn)
         run: pnpm test:serial
 
+      - name: Test (Docker install smoke)
+        run: pnpm test:docker-smoke
+
   script-tests:
     name: Build Script Tests
     runs-on: ubuntu-latest
