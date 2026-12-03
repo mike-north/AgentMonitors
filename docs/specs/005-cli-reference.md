@@ -2266,6 +2266,12 @@ read: `inspect` never claims, acks, or advances a cursor.
 
 ## §15 `doctor` — Unified workspace health check
 
+Per-monitor delivery counts distinguish `netSuppressed` from unread, claimed, and acknowledged,
+using the same classification as `monitor explain`. Text displays all four counts. Delivery's net
+collapse, claim marks, and recap cursor commit together; a failed delivery bookkeeping transaction
+leaves none of those changes committed (002 §1.1.7).
+When an older daemon omits the suppressed count, text reports it as unknown.
+
 **Source:** `apps/cli/src/commands/doctor.ts`
 **Status:** Fully implemented (daemon-served report when reachable, in-process durable-state
 fallback otherwise — issue #373).

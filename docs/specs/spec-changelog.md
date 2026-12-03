@@ -9,6 +9,11 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-12-03 — Atomic delivery bookkeeping and suppressed counts (002 §1.1.7, 005 §15) — Refs #655
+
+Delivery collapse, claim marks, and recap cursor updates commit together. Doctor counts net-suppressed
+projections separately using the same classification as monitor explain.
+
 ## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
 
 The cap diagnostic follows the delivery's post-reservation recheck, including a count-free

@@ -123,6 +123,7 @@ import type {
   MaterializationRetrySkipInput,
   MaterializationRetrySummary,
   MonitorDoctorReport,
+  MonitorDeliveryProjection,
   MonitorEventRecord,
   MonitorExplainInput,
   MonitorExplainReport,
@@ -198,6 +199,13 @@ const EXPLAIN_STAGE_LABELS: Record<MonitorExplainStageId, string> = {
   materialization: 'Materialization',
   delivery: 'Projection and delivery',
 };
+
+/** Classify never-surfaced net intermediates independently of claim or acknowledgement. */
+function deliveryCountKey(
+  projection: MonitorDeliveryProjection,
+): keyof DoctorDeliveryCounts {
+  return projection.netSuppressed ? 'netSuppressed' : projection.deliveryState;
+}
 
 /**
  * Extract the per-source configuration from a monitor's `watch` block. This is
@@ -2876,9 +2884,7 @@ export class AgentMonitorRuntime {
           // count whatever its acknowledgement state (an ack by event ID can
           // still reach it). It keys on the same `net_suppressed_at` marker
           // delivery's `notNetSuppressed()` excludes.
-          const key = projection.netSuppressed
-            ? 'netSuppressed'
-            : projection.deliveryState;
+          const key = deliveryCountKey(projection);
           acc[key] = (acc[key] ?? 0) + 1;
           return acc;
         },
@@ -3185,19 +3191,16 @@ export class AgentMonitorRuntime {
 
       const lastEventAt = lastEvents.get(monitor.id);
 
-      const delivery: DoctorDeliveryCounts = {
+      const delivery = {
         unread: 0,
         claimed: 0,
         acknowledged: 0,
-      };
+        netSuppressed: 0,
+      } satisfies DoctorDeliveryCounts;
       for (const projection of this.store
         .listDeliveryProjectionsForMonitor(monitor.id, workspacePath)
         .filter((projection) => projection.sessionRole === 'lead')) {
-        if (projection.deliveryState === 'unread') delivery.unread += 1;
-        else if (projection.deliveryState === 'claimed') delivery.claimed += 1;
-        // Exhaustive over MonitorDeliveryState: the remaining case is
-        // 'acknowledged' (an explicit === check trips no-unnecessary-condition).
-        else delivery.acknowledged += 1;
+        delivery[deliveryCountKey(projection)] += 1;
       }
       const materializationRetries = duplicateMonitorIds.has(monitor.id)
         ? undefined
@@ -4068,13 +4071,16 @@ export class AgentMonitorRuntime {
     claim: DeliveryClaim;
   }): void {
     const { sessionId, candidates, claim } = decision;
-    this.store.collapseNetForClaim(sessionId, candidates);
-    this.store.markClaimed(
-      sessionId,
-      candidates.map((event) => event.id),
-      claim.lifecycle,
-    );
-    if (decision.isRecap) this.store.updateSessionRecap(sessionId);
+    runRuntimeTransaction(this.store, () => {
+      this.store.collapseNetForClaim(sessionId, candidates);
+      this.store.markClaimed(
+        sessionId,
+        candidates.map((event) => event.id),
+        claim.lifecycle,
+      );
+      if (decision.isRecap) this.store.updateSessionRecap(sessionId);
+    });
+    // Hook state is a derived file and cannot participate in the database transaction.
     this.refreshHookState(sessionId);
   }
 

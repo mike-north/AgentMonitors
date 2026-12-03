@@ -386,6 +386,9 @@ Rules for the payload-form step:
 > and claims, and where the cursor moves, are unaffected by either rule. `incremental` (explicit
 > opt-out) delivers all in order. The per-recipient cursor still advances to the newest claimed
 > artifact (`markClaimed`) even when intermediates are suppressed.
+> Collapse, claim marks, object cursor advances, and the recap cursor for a recap commit in one
+> transaction; a failure rolls them all back. Hook state is refreshed after the commit. Doctor and
+> monitor explain count suppressed intermediates separately from claimed and acknowledged rows.
 > The monitor's `baseline-strategy` is persisted on each `monitor_events` row (`baseline_strategy`)
 > so the claim-time decision needs no monitor re-scan.
 > Tested by `libs/core/src/runtime/net-per-recipient.test.ts` (away-across-N → one net delta + 2

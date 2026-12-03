@@ -224,7 +224,7 @@ function rollupLine(
       : 'retry-outbox=orphaned',
     ...orphanedLoss,
     hasLeadSession
-      ? `unread/claimed/acked=${String(monitor.delivery.unread)}/${String(monitor.delivery.claimed)}/${String(monitor.delivery.acknowledged)}`
+      ? `unread/claimed/acked/net-suppressed=${String(monitor.delivery.unread)}/${String(monitor.delivery.claimed)}/${String(monitor.delivery.acknowledged)}/${String(monitor.delivery.netSuppressed ?? 'unknown')}`
       : 'lead-session=none',
   ].join('  ');
 }

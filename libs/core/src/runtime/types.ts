@@ -531,14 +531,19 @@ export interface MonitorExplainReport {
 
 /**
  * Delivery-state tallies for one monitor's projections into the lead session(s)
- * of a single workspace. The three states are distinct (000 AP: _unread_,
+ * of a single workspace. The states are distinct (000 AP: _unread_,
  * _claimed_, and _acknowledged_ are not the same — claiming a delivery never
  * acknowledges it), so they are counted independently rather than collapsed.
  */
 export interface DoctorDeliveryCounts {
+  /** Projections not yet surfaced. */
   unread: number;
+  /** Surfaced projections awaiting acknowledgement. */
   claimed: number;
+  /** Surfaced projections explicitly acknowledged. */
   acknowledged: number;
+  /** Net intermediates consumed without being surfaced; absent in older reports. */
+  netSuppressed?: number;
 }
 
 /**

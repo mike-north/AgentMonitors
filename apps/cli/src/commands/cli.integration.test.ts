@@ -5655,7 +5655,12 @@ Handle it.
           nextDueAt: now,
           cadence: "cron '* * * * *'",
           lastEventAt: now,
-          delivery: { unread: 0, claimed: 0, acknowledged: 0 },
+          delivery: {
+            unread: 0,
+            claimed: 0,
+            acknowledged: 0,
+            netSuppressed: 0,
+          },
         },
       ],
       invalidCount: 0,
@@ -6185,6 +6190,7 @@ Handle it.
       unread: 0,
       claimed: 0,
       acknowledged: 0,
+      netSuppressed: 0,
     });
     expect(report.summary.passed + report.summary.failed).toBeGreaterThan(0);
   });

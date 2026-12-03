@@ -153,6 +153,9 @@ Handle net-mon changes.
       ?.events.map((e) => ({ summary: e.summary, diffText: e.diffText }));
   return {
     runtime,
+    store,
+    workspace,
+    monitorsDir,
     session,
     emit,
     emitQuickly,
@@ -164,6 +167,68 @@ Handle net-mon changes.
 }
 
 describe('monitor explain delivery counts (net-suppressed rows)', () => {
+  it('reports the same suppressed classification in doctor', async () => {
+    const h = setup('net');
+    await h.emit('v1');
+    await h.emit('v2');
+    expect(h.shownSummaries('turn-interruptible')).toEqual(['v2']);
+    const report = await h.runtime.doctorReport({
+      monitorsDir: h.monitorsDir,
+      workspacePath: h.workspace,
+    });
+    expect(report.monitors[0]?.delivery).toEqual({
+      unread: 0,
+      claimed: 1,
+      acknowledged: 0,
+      netSuppressed: 1,
+    });
+  });
+
+  it('rolls back a failed recap claim including suppression and recap cursor', async () => {
+    const h = setup('net');
+    await h.emit('v1');
+    await h.emit('v2');
+    const before = h.store.getSessionById(h.session.id).lastRecapAt;
+    vi.spyOn(h.store, 'markClaimed').mockImplementation(() => {
+      throw new Error('claim failed');
+    });
+    expect(() => h.shownSummaries('post-compact')).toThrow('claim failed');
+    const projections = h.store.listDeliveryProjectionsForMonitor(
+      'net-mon',
+      h.workspace,
+    );
+    expect(
+      projections.map((p) => [p.deliveryState, p.netSuppressed ?? false]),
+    ).toEqual([
+      ['unread', false],
+      ['unread', false],
+    ]);
+    expect(h.store.getSessionById(h.session.id).lastRecapAt).toEqual(before);
+  });
+
+  it('rolls back claims and the recap cursor when the recap update fails', async () => {
+    const h = setup('net');
+    await h.emit('v1');
+    await h.emit('v2');
+    const before = h.store.getSessionById(h.session.id).lastRecapAt;
+    const update = h.store.updateSessionRecap.bind(h.store);
+    vi.spyOn(h.store, 'updateSessionRecap').mockImplementation((id) => {
+      update(id);
+      throw new Error('recap failed');
+    });
+    expect(() => h.shownSummaries('post-compact')).toThrow('recap failed');
+    const projections = h.store.listDeliveryProjectionsForMonitor(
+      'net-mon',
+      h.workspace,
+    );
+    expect(
+      projections.map((p) => [p.deliveryState, p.netSuppressed ?? false]),
+    ).toEqual([
+      ['unread', false],
+      ['unread', false],
+    ]);
+    expect(h.store.getSessionById(h.session.id).lastRecapAt).toEqual(before);
+  });
   it('counts net-suppressed rows separately from claimed and unread (#572)', async () => {
     const h = setup('net');
     // v1, v2, v3 accumulate unread; one claim surfaces only the newest (v3)

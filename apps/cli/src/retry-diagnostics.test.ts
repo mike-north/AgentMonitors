@@ -165,7 +165,12 @@ function reports(): {
           neverObserved: false,
           due: false,
           cadence: 'every 30s',
-          delivery: { unread: 0, claimed: 0, acknowledged: 0 },
+          delivery: {
+            unread: 0,
+            claimed: 0,
+            acknowledged: 0,
+            netSuppressed: 0,
+          },
           materializationRetries: summary('attached'),
         },
       ],
