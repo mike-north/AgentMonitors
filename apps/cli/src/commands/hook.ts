@@ -39,6 +39,7 @@ import {
 import { readHookPayload } from '../hook-payload.js';
 import { writeTransportHeartbeat } from '../transport-heartbeat.js';
 import {
+  quoteManualArgument,
   reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
@@ -115,7 +116,7 @@ hookCommand
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Hook claim',
-          checkCommand: `agentmonitors events list --session ${options.session}`,
+          checkCommand: `agentmonitors events list --session ${quoteManualArgument(options.session)}`,
         });
       }
     },

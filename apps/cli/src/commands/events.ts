@@ -5,6 +5,7 @@ import {
   listEventsClient,
 } from '../runtime-client.js';
 import {
+  quoteManualArgument,
   reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
@@ -225,7 +226,7 @@ const eventsAckCommand = eventsCommand
       } catch (error) {
         reportManualDaemonError(error, false, {
           action: 'Events ack',
-          checkCommand: `agentmonitors events list --session ${options.session} --unread`,
+          checkCommand: `agentmonitors events list --session ${quoteManualArgument(options.session)} --unread`,
         });
       }
     },

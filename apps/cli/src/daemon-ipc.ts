@@ -911,6 +911,7 @@ export async function callDaemonAtSocket<M extends DaemonMethod>(
           `Hook deadline reached at ${socketPath}`,
           undefined,
           requestSent,
+          socketPath,
         ),
       );
     };

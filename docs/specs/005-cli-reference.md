@@ -3168,18 +3168,18 @@ static health checks — it proves the _dynamic_ delivery path the checks can't 
 
 ### General conventions
 
-| Condition                                               | Exit code                        | Output target                                       |
-| ------------------------------------------------------- | -------------------------------- | --------------------------------------------------- |
-| Success                                                 | `0`                              | —                                                   |
-| Validation/argument error                               | `1` (via `process.exitCode = 1`) | stderr (text) or stdout (JSON `{ "error": "..." }`) |
-| Daemon connection failed before request write           | `1`                              | stderr                                              |
-| Daemon received the request, no reply (outcome unknown) | `3`                              | stderr                                              |
-| Unknown source / parse failure                          | `1`                              | stderr or JSON error                                |
-| Placeholder command invoked                             | `1`                              | stderr                                              |
+| Condition                                              | Exit code                        | Output target                                       |
+| ------------------------------------------------------ | -------------------------------- | --------------------------------------------------- |
+| Success                                                | `0`                              | —                                                   |
+| Validation/argument error                              | `1` (via `process.exitCode = 1`) | stderr (text) or stdout (JSON `{ "error": "..." }`) |
+| Daemon connection failed before request write          | `1`                              | stderr                                              |
+| Nine manual socket commands: request written, no reply | `3`                              | stderr                                              |
+| Unknown source / parse failure                         | `1`                              | stderr or JSON error                                |
+| Placeholder command invoked                            | `1`                              | stderr                                              |
 
 ### Error output routing
 
-All commands that support `--format json` use `reportError()` (`apps/cli/src/output.ts`) for errors:
+The usual `reportError()` (`apps/cli/src/output.ts`) routing for commands that support `--format json` is:
 
 - **JSON mode:** writes `{ "error": "<message>" }` to **stdout** (so JSON consumers get a consistent channel) and sets `process.exitCode = 1`.
 - **Text mode:** writes `Error: <message>` to **stderr** and sets `process.exitCode = 1`.
@@ -3207,10 +3207,13 @@ the failure is reported.
 
 The inspection commands are `agentmonitors session list` for session mutations,
 `agentmonitors events list --session <id> --unread` for acknowledgment,
-`agentmonitors events list --session <id>` for claiming, and `agentmonitors watch list` for
-watch mutations. These diagnostics never report that no daemon is running and never retry the
-request. `monitor retry` also exits 3 for an unknown outcome, retaining its scoped inspection
-commands and existing text/JSON routing (§6).
+`agentmonitors events list --session <id>` for claiming, and `agentmonitors watch list --session <id>` for
+watch mutations. Each includes `--socket <path>` for the endpoint contacted by the mutation.
+These diagnostics never report that no daemon is running and never retry the request.
+
+`monitor retry` also exits 3 for an unknown outcome, routing text errors to stderr and JSON
+errors to stdout, with its scoped inspection commands (§6). Unanswered `monitor explain` and
+`doctor` requests exit 1; in JSON mode their error appears on stdout.
 
 ### Commands that use `process.exitCode` (not `process.exit`)
 

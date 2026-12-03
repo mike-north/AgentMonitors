@@ -16,7 +16,7 @@ const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 /** Diagnostics identify the contacted socket even when coordination now selects another. */
 it('names the contacted workspace socket after coordination changes before a missing reply', async () => {
   const workspace = tmpdir();
-  const socketPath = path.join(workspace, 'contacted.sock');
+  const socketPath = path.relative(process.cwd(), path.join(workspace, 'c'));
   writeLocalState(workspace, { enabled: true, socket: socketPath });
   let received = false;
   const sockets = new Set<net.Socket>();
@@ -80,7 +80,7 @@ const commands = [
     args: ['events', 'ack', '--session', 'session-1'],
     method: 'events.ack',
     action: 'Events ack',
-    check: 'agentmonitors events list --session session-1 --unread',
+    check: "agentmonitors events list --session 'session-1' --unread",
   },
   {
     args: [
@@ -93,7 +93,7 @@ const commands = [
     ],
     method: 'hook.claim',
     action: 'Hook claim',
-    check: 'agentmonitors events list --session session-1',
+    check: "agentmonitors events list --session 'session-1'",
   },
   {
     args: [
@@ -107,13 +107,13 @@ const commands = [
     ],
     method: 'watch.declare',
     action: 'Watch declare',
-    check: 'agentmonitors watch list',
+    check: "agentmonitors watch list --session 'session-1'",
   },
   {
     args: ['watch', 'cancel', 'watch-1', '--session', 'session-1'],
     method: 'watch.cancel',
     action: 'Watch cancel',
-    check: 'agentmonitors watch list',
+    check: "agentmonitors watch list --session 'session-1'",
   },
   { args: ['session', 'list'], method: 'session.list' },
   { args: ['events', 'list', '--session', 'session-1'], method: 'events.list' },
@@ -148,13 +148,125 @@ async function run(
   }
 }
 
+/** Recovery must inspect the original peer even when another peer is the default. */
+it.each([
+  [
+    'declare',
+    [
+      'watch',
+      'declare',
+      'schedule',
+      '--session',
+      'session-1',
+      '--scope',
+      'cron=* * * * *',
+    ],
+  ],
+  ['cancel', ['watch', 'cancel', 'watch-1', '--session', 'session-1']],
+])(
+  'executes the printed watch %s check against its original daemon',
+  async (_name, args) => {
+    const first = path.relative(process.cwd(), path.join(tmpdir(), 'x'));
+    const second = path.relative(process.cwd(), path.join(tmpdir(), 'y'));
+    const methods: string[] = [];
+    const otherMethods: string[] = [];
+    const peer = (seen: string[]) =>
+      net.createServer((socket) => {
+        socket.setEncoding('utf8');
+        socket.once('data', (data: string) => {
+          const request = JSON.parse(data) as {
+            id: string;
+            method: string;
+            params: { sessionId?: string };
+          };
+          seen.push(request.method);
+          if (request.method === 'watch.list') {
+            expect(request.params.sessionId).toBe('session-1');
+            socket.end(`${JSON.stringify({ id: request.id, result: [] })}\n`);
+          } else socket.end();
+        });
+      });
+    const original = peer(methods);
+    const other = peer(otherMethods);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        original.once('error', reject);
+        original.listen(first, resolve);
+      });
+      await new Promise<void>((resolve, reject) => {
+        other.once('error', reject);
+        other.listen(second, resolve);
+      });
+      const env = { ...process.env, AGENTMONITORS_SOCKET: second };
+      const result = await run([...args, '--socket', first], env);
+      const command = result.stderr.match(/Check with `([^`]+)`/)?.[1];
+      expect(command).toBeDefined();
+      const child = spawn(
+        '/bin/sh',
+        [
+          '-c',
+          `${command?.replace('agentmonitors', `"${process.execPath}" "${cli}"`)}`,
+        ],
+        { env },
+      );
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', resolve);
+      });
+      expect(code).toBe(0);
+      expect(methods).toEqual([`watch.${_name}`, 'watch.list']);
+      expect(otherMethods).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve) => original.close(() => resolve()));
+      await new Promise<void>((resolve) => other.close(() => resolve()));
+    }
+  },
+);
+
+/** A failed recipient lookup never sent a post. */
+it('preserves the unreachable-daemon error for an unanswered post recipient lookup', async () => {
+  const socketPath = path.relative(process.cwd(), path.join(tmpdir(), 'p'));
+  const methods: string[] = [];
+  const server = net.createServer((socket) => {
+    socket.setEncoding('utf8');
+    socket.once('data', (data: string) => {
+      const request = JSON.parse(data) as { method: string };
+      methods.push(request.method);
+      socket.end();
+    });
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    const result = await run([
+      'post',
+      'hello',
+      '--session',
+      'session-1',
+      '--socket',
+      socketPath,
+    ]);
+    expect(methods).toEqual(['session.list']);
+    expect(result.stderr).toBe(`Error: ${NO_WORKSPACE_DAEMON_MESSAGE}\n`);
+    expect(result.stdout).toBe('');
+    expect(result.code).toBe(1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 describe.each(['text', 'json'])(
   'manual daemon diagnostics with %s output',
   (format) => {
     it.each(commands)(
       '$method reports an unknown outcome after a written request',
       async ({ args, method, ...mutation }) => {
-        const socketPath = path.join(tmpdir(), 'manual.sock');
+        const socketPath = path.relative(
+          process.cwd(),
+          path.join(tmpdir(), 's'),
+        );
         const methods: string[] = [];
         const sockets = new Set<net.Socket>();
         const server = net.createServer((socket) => {
@@ -195,7 +307,7 @@ describe.each(['text', 'json'])(
           const cause = `Timed out waiting for AgentMon daemon at ${socketPath}`;
           const message =
             'action' in mutation
-              ? `${mutation.action} outcome unknown: the daemon received the request but no reply arrived (${cause}). It may already have been applied, or may still be applied. Check with \`${mutation.check}\` before running it again.`
+              ? `${mutation.action} outcome unknown: the daemon received the request but no reply arrived (${cause}). It may already have been applied, or may still be applied. Check with \`${mutation.check} --socket '${socketPath}'\` before running it again.`
               : `Request to the AgentMon daemon at ${socketPath} got no reply (${cause}); the daemon is running but did not answer.`;
           expect(result.stderr).toBe(`Error: ${message}\n`);
           expect(result.stderr).not.toContain(NO_WORKSPACE_DAEMON_MESSAGE);
@@ -215,7 +327,7 @@ describe.each(['text', 'json'])(
         const result = await run([
           ...args,
           '--socket',
-          path.join(tmpdir(), 'absent.sock'),
+          path.relative(process.cwd(), path.join(tmpdir(), 'a')),
           ...(method === 'events.ack' ? [] : ['--format', format]),
         ]);
         expect(result.stderr).toBe(`Error: ${NO_WORKSPACE_DAEMON_MESSAGE}\n`);

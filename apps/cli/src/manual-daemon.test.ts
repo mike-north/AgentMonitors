@@ -137,7 +137,7 @@ describe('manual daemon failure classification', () => {
         .spyOn(console, 'log')
         .mockImplementation(() => undefined);
       reportManualDaemonError(
-        new DaemonConnectionError(cause, undefined, true),
+        new DaemonConnectionError(cause, undefined, true, '/tmp/daemon socket'),
         true,
         {
           action: 'Events ack',
@@ -146,7 +146,7 @@ describe('manual daemon failure classification', () => {
         },
       );
       expect(stderr).toHaveBeenCalledExactlyOnceWith(
-        `Error: Events ack outcome unknown: the daemon received the request but no reply arrived (${cause}). It may already have been applied, or may still be applied. Check with \`agentmonitors events list --session session-1 --unread\` before running it again.`,
+        `Error: Events ack outcome unknown: the daemon received the request but no reply arrived (${cause}). It may already have been applied, or may still be applied. Check with \`agentmonitors events list --session session-1 --unread --socket '/tmp/daemon socket'\` before running it again.`,
       );
       expect(stdout).not.toHaveBeenCalled();
       expect(process.exitCode).toBe(3);

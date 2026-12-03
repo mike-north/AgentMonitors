@@ -8,6 +8,7 @@ import {
 import {
   reportManualDaemonError,
   resolveManualDaemonSocketPath,
+  quoteManualArgument,
 } from '../manual-daemon.js';
 
 /**
@@ -136,7 +137,7 @@ watchCommand
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Watch declare',
-          checkCommand: 'agentmonitors watch list',
+          checkCommand: `agentmonitors watch list --session ${quoteManualArgument(options.session)}`,
         });
       }
     },
@@ -207,7 +208,7 @@ watchCommand
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Watch cancel',
-          checkCommand: 'agentmonitors watch list',
+          checkCommand: `agentmonitors watch list --session ${quoteManualArgument(options.session)}`,
         });
       }
     },

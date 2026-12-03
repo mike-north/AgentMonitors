@@ -53,6 +53,11 @@ export interface ManualDaemonMutation {
   readonly checkCommand: string;
 }
 
+/** Quote one argument so inspection commands preserve its exact value in a shell. @internal */
+export function quoteManualArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 /**
  * Report only what the transport established. A written request may still take
  * effect, so missing replies use exit 3 and never suggest starting a daemon.
@@ -76,7 +81,7 @@ export function reportManualDaemonError(
     return;
   }
   const message = mutation
-    ? `${mutation.action} outcome unknown: the daemon received the request but no reply arrived (${error.message}). It may already have been applied, or may still be applied. Check with \`${mutation.checkCommand}\` before running it again.`
+    ? `${mutation.action} outcome unknown: the daemon received the request but no reply arrived (${error.message}). It may already have been applied, or may still be applied. Check with \`${mutation.checkCommand} --socket ${quoteManualArgument(error.socketPath ?? resolveSocketPath())}\` before running it again.`
     : `Request to the AgentMon daemon at ${error.socketPath ?? resolveSocketPath()} got no reply (${error.message}); the daemon is running but did not answer.`;
   reportError(message, false);
   process.exitCode = 3;
