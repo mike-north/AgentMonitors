@@ -2354,7 +2354,7 @@ or a failed refresh connection revokes the earlier reachability result.
 | `daemon-reachable`   | the daemon answered the report and subsequent required requests                                       | Start it with `agentmonitors daemon run`, or let a Claude Code session start it automatically — `idle` when it doesn't and no lead session is registered (nothing is actually broken); **`fail`** when it doesn't but a lead session IS registered (issue #382 — an agent session is open with no daemon serving it, almost certainly a mid-session crash), see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `lead-session`       | a lead session is registered for this workspace                                                       | Open a Claude Code session (the `SessionStart` hook runs `agentmonitors session start`, which lazy-boots the daemon and registers a lead session automatically); to do it by hand with no plugin, pipe a hook payload to that same command — `echo '{"session_id":"manual-cli-session","cwd":"<path>"}' \| agentmonitors session start`. It recommends `session start`, **not** `session open`, because `session open`'s `--host-session-id` is a required option with no meaningful value for a manual CLI user — a copy-pasted `session open` fails with `error: required option '--host-session-id' not specified` (issue #387). The failure `detail` and remediation both **name the exact workspace path searched** (issue #335), so a future db/socket-derivation mismatch is self-diagnosing: compare it directly against `agentmonitors session list`'s workspace column; `idle` (not `fail`) when no lead session is registered, see below |
 | `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12): re-resolve the workspace / respawn the transport; `idle` when it has never reported in with a lead session open, `skip` when it has never reported in and no lead session is open, and `idle` even when it HAS reported in (possibly with problems) if no lead session is currently open — nothing needs delivery right now, so a stale/misbound record from a past session is not a live failure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `delivery-verdict`   | every active lead has a usable route and delivery is not currently blocked                            | Names the blocker and affected host. Suppression remediation names exact claimed event IDs and the resolved socket, never an ack-all command. It is `idle` when no lead is active or for a Claude-only workspace with no transport record, provided the registry is inspectable and there is no pipeline problem; an active Codex lead with no usable route fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `delivery-verdict`   | every active lead has a usable route and delivery is not currently blocked                            | Names the blocker and affected host. Suppression remediation names exact claimed event IDs and the resolved socket, never an ack-all command. The verdict is `idle` under the conditions below. An active Codex lead with no usable route fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 After the monitor checks, `codex-workspace-hooks` checks installation and trust for the hook source. A failed `codex-workspace-hooks` check yields a non-zero exit even when a delivery route is usable. Transport and delivery checks follow it.
@@ -2374,10 +2374,12 @@ the fix in its detail. Valid JSON continues through schema validation.
 
 Each `monitor:<id>` line embeds the per-monitor rollup (below).
 
-With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. In a
-Claude-only workspace with no transport record and no pipeline problem, the delivery verdict remains
-`idle`, so it does not by itself cause a nonzero exit. A registry inspection failure is different:
-the route is unverified and the verdict fails even when no lead is active.
+With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. With no
+active lead, the delivery verdict is `idle` unless registry inspection or the final recipient
+snapshot failed. In a Claude-only workspace with no transport record (only Claude leads are active,
+monitoring is enabled, no readable transport record exists for the workspace, and there is no
+blocking pipeline problem), the verdict stays `idle`.
+The `heartbeat-newer-schema` advisory can be present without causing a nonzero exit.
 
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
 `skip`, or `idle`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
@@ -2447,6 +2449,7 @@ may already have claimed work. These diagnostics remain on stderr and do not cha
 | `socket-mismatch`                 | Same workspace, but bound to a different (usually dead) daemon socket                                             |
 | `environment-mismatch`            | The transport resolved a different `HOME` / data root, so it reads a different db                                 |
 | `reminders-suppressed`            | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                            |
+| `heartbeat-newer-schema`          | A newer heartbeat record is present, with unknown transport and workspace binding (advisory, 006 §12.9)           |
 | `heartbeat-stale`                 | A transport registered but its lease lapsed — presumed killed without cleanup                                     |
 | `hook-workspace-disabled`         | A hook heartbeat exists, but disabled workspace monitoring prevents hook delivery                                 |
 | `hook-socket-unavailable`         | The current standard hook socket is missing or differs from the daemon doctor queried                             |
@@ -2493,10 +2496,16 @@ avoid. An empty array is untrustworthy here too (round 8): an `already-claimed`/
 hold necessarily claims at least one event, so `[]` can only come from a malformed or hand-built
 value, not from a real suppression. See 006 §12.7.
 
-`version-skew`, `channel-registration-unverified`, and `channel-session-unmatched` are the three
-**advisory, non-blocking** codes: all are reported when present, but none counts toward a transport's `healthy` field, its `fail` status,
-or the overall `deliverable` verdict. `channel-lead-uncovered` is advisory only when fresh,
-correctly bound hook heartbeats cover every session missing a channel heartbeat; without that
+`version-skew`, `channel-registration-unverified`, `channel-session-unmatched`, and
+`heartbeat-newer-schema` are **advisory, non-blocking** codes. They are reported when present
+and do not count against a transport's `healthy` field, its check status, or the overall
+`deliverable` verdict. Text output shows the newer-format advisory once below the transport rows.
+When the advisory is present, rows without readable records report unknown heartbeat evidence and
+retain their route guidance.
+When reach is `none` with an active lead, the delivery verdict likewise describes transport state
+as unknown; blocking diagnoses and the reach and status remain unchanged.
+`channel-lead-uncovered` is advisory only when fresh, correctly bound
+hook heartbeats cover every session missing a channel heartbeat; without that
 evidence, it remains blocking. `version-skew` was blocking through issue #373; it was made
 informational because the hook transport's heartbeat legitimately carries the pre-upgrade CLI version
 for up to its full 24h TTL after every release (it only refreshes on the next prompt) — treating it as

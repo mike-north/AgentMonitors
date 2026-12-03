@@ -53,6 +53,9 @@ importers:
       lint-staged:
         specifier: ^17.0.7
         version: 17.0.7
+      marked:
+        specifier: ^17.0.6
+        version: 17.0.6
       nx:
         specifier: ^22.5.4
         version: 22.5.4
