@@ -2287,7 +2287,7 @@ installed is the host's side). It never folds in or changes `monitor explain`.
 ### Usage
 
 ```
-agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--format <text|json>]
+agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--format <text|json>] [--json]
 ```
 
 | Flag                 | Default                        | Description                                                                                         |
@@ -2296,6 +2296,31 @@ agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--fo
 | `--workspace <path>` | current working dir            | Workspace to diagnose (session projection + event scoping); resolved to an absolute path            |
 | `--socket <path>`    | resolved default               | Unix domain socket path for the `doctor.report` RPC (also doubles as the daemon-reachability check) |
 | `--format <format>`  | `text`                         | Output format: `text`, `json`                                                                       |
+| `--json`             | off                            | Select JSON output                                                                                  |
+
+### Environment
+
+Text output includes an Environment section, and JSON includes an `environment` object, including
+when a report fails. `binary` identifies the invoked script, its resolved path, the launcher and the
+first executable found on `PATH`. `dataRoot` has `path` and `source` (`env` for `XDG_DATA_HOME`,
+`default` for the home-based default). The root resolver records that source. Workspace `local.md`
+does not set the root: it can pin `socket` and `db` independently, exposed in `localPins` alongside
+the actual `selectedPaths`. The `daemon` object records the serving process's binary and data root
+when known. `versions` contains `cli`, `daemon` and `channel`; unknown values are `null`. The channel
+version comes from its transport record, not from the daemon. The daemon supplies its own version and
+paths in the existing report reply; older daemons omit these fields and are shown as unknown.
+
+`findings` is an array of `{ code, detail, remediation }` warnings. It reports `binary-wrapper` for a
+shell entry or a differing executable selected on `PATH`, `data-root-temporary` for a root under a
+known temporary directory, `local-path-mismatch` for a pinned socket or db outside the root, and
+`daemon-version-mismatch` when known versions differ. The workspace's derived short-socket fallback
+is accepted even when it is outside the root. `daemon-binary-mismatch` and
+`daemon-root-mismatch` identify a serving process with a different installation or root. The binary
+inspection reads the shebang and never executes the file; `PATH` is evidence of command resolution,
+not proof of the shell command that launched the current process. Warnings have remedies and do not
+change the exit status. Existing transport checks separately report observed hook or channel binding
+discrepancies. Absence of a finding does not establish facts unavailable from an older daemon or an
+unreadable executable.
 
 ### Transport and data source
 
@@ -2326,10 +2351,8 @@ for the case there genuinely is no live daemon to ask (its own report is then re
 committed state, same as before). The database and socket are resolved for the workspace the same way
 the daemon resolves them: `AGENTMONITORS_DB` / `AGENTMONITORS_SOCKET` win, then an enabled workspace's
 persisted `.claude/agentmonitors.local.md` `db:` / `socket:` (or the derived per-workspace paths), then
-the global defaults. As of issue #335, this is enforced symmetrically: `daemon run`/`daemon once` —
-including a directly-invoked one with no flags beyond `[monitorsDir]`, exactly as the Getting Started
-guide instructs — apply the identical resolution when binding, so `doctor`'s guess is never a _guess_
-against a workspace-enabled project; it is guaranteed to be the daemon's actual db/socket. The
+the global defaults. `daemon run`/`daemon once` apply the same resolution rules when binding; a
+different environment or stale workspace pin can nevertheless select different paths. The
 `daemon-reachable` check uses `doctor.report` rather than a separate ping, but a later diagnosis connection failure
 or a failed refresh connection revokes the earlier reachability result.
 

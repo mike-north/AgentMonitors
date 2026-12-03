@@ -15,7 +15,6 @@ import {
   describeUnretainedObservation,
   retryRecordLines,
 } from '../retry-diagnostics.js';
-import { reportError } from '../output.js';
 import { readLocalState } from '../local-state.js';
 import { resolveHookSocket } from '../hook-socket.js';
 import {
@@ -40,7 +39,17 @@ import {
   workspaceFlags,
   workspaceMonitorsDir,
 } from '../suggested-commands.js';
-import { resolveDataRoot } from '../workspace-paths.js';
+import {
+  resolveDataRoot,
+  resolveDataRootInfo,
+  workspacePaths,
+} from '../workspace-paths.js';
+import {
+  collectEnvironment,
+  environmentSystem,
+  renderEnvironment,
+  type EnvironmentReport,
+} from '../doctor-environment.js';
 import { registryFailureAdvice } from '../registry-remediation.js';
 import { getCliVersion } from '../cli-version.js';
 import {
@@ -966,6 +975,7 @@ function renderText(
   daemonRunning: boolean,
   socketPath: string,
   health: DeliveryTransportHealth,
+  environment: EnvironmentReport,
 ): string {
   const lines: string[] = [];
   // The banner names the real invocation ("agentmonitors doctor"), not the
@@ -978,6 +988,8 @@ function renderText(
   lines.push(
     `Daemon:    ${daemonRunning ? 'running' : 'not running'} (${socketPath})`,
   );
+  lines.push('');
+  lines.push(renderEnvironment(environment));
   lines.push('');
   lines.push(...renderTransportSection(health));
   for (const session of codexSessions(health, report)) {
@@ -1058,6 +1070,7 @@ function toJson(
   daemonRunning: boolean,
   socketPath: string,
   health: DeliveryTransportHealth,
+  environment: EnvironmentReport,
 ): string {
   const passed = checks.filter((check) => check.status === 'pass').length;
   const failed = checks.filter((check) => check.status === 'fail').length;
@@ -1068,6 +1081,7 @@ function toJson(
     ok: failed === 0,
     generatedAt: report.generatedAt.toISOString(),
     workspace,
+    environment,
     monitorsDir: report.monitorsDir,
     daemon: { running: daemonRunning, socketPath },
     // ACTIVE lead sessions only (issue #425 review, round 5): `report.leadSessions`
@@ -1257,6 +1271,7 @@ export const doctorCommand = new Command('doctor')
     process.cwd(),
   )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
+  .option('--json', 'Output JSON')
   .addOption(
     new Option('--format <format>', 'Output format')
       .choices(['text', 'json'])
@@ -1268,15 +1283,32 @@ export const doctorCommand = new Command('doctor')
       workspace: string;
       socket?: string;
       format: string;
+      json?: boolean;
     }) => {
-      const json = options.format === 'json';
+      const json = options.json === true || options.format === 'json';
       const workspace = path.resolve(options.workspace);
       const monitorsDir = options.dir
         ? path.resolve(options.dir)
         : workspaceMonitorsDir(workspace);
 
+      const state = readLocalState(workspace);
+      let environment = collectEnvironment({
+        argv: process.argv,
+        env: process.env,
+        dataRoot: resolveDataRootInfo(),
+        localState: state,
+        cliVersion: getCliVersion(),
+        daemonVersion: undefined,
+        channelVersion: undefined,
+        ...environmentSystem,
+      });
+      const reportDoctorError = (message: string): void => {
+        if (json) console.log(JSON.stringify({ error: message, environment }));
+        else
+          console.error(`${renderEnvironment(environment)}\nError: ${message}`);
+        process.exitCode = 1;
+      };
       try {
-        const state = readLocalState(workspace);
         const dbPath = resolveWorkspaceDbPath(workspace, state);
         // Resolve the socket the same way manual daemon commands do — an enabled
         // workspace's persisted socket reaches the same daemon the plugin uses —
@@ -1285,6 +1317,22 @@ export const doctorCommand = new Command('doctor')
           resolveManualDaemonSocketPath(options.socket, workspace) ??
             options.socket,
         );
+        const derivedSocket = resolveSocketPath(
+          workspacePaths(workspace).socket,
+        );
+        environment = collectEnvironment({
+          argv: process.argv,
+          env: process.env,
+          dataRoot: resolveDataRootInfo(),
+          localState: state,
+          cliVersion: getCliVersion(),
+          daemonVersion: undefined,
+          channelVersion: undefined,
+          socketPath,
+          dbPath,
+          derivedSocket,
+          ...environmentSystem,
+        });
 
         // Prefer the LIVE daemon's own connection when one is reachable
         // (issue #373): a separate reader connection opened fresh against the
@@ -1308,9 +1356,8 @@ export const doctorCommand = new Command('doctor')
         } catch (error) {
           if (!(error instanceof DaemonConnectionError)) throw error;
           if (error.requestSent) {
-            reportError(
+            reportDoctorError(
               `The selected daemon did not reply after the request was sent. ${error.message}`,
-              json,
             );
             return;
           }
@@ -1481,6 +1528,24 @@ export const doctorCommand = new Command('doctor')
           ),
         );
 
+        environment = collectEnvironment({
+          argv: process.argv,
+          env: process.env,
+          dataRoot: resolveDataRootInfo(),
+          localState: state,
+          cliVersion: getCliVersion(),
+          daemonVersion: daemonRunning ? report.daemonVersion : undefined,
+          daemonBinary: daemonRunning ? report.daemonBinary : undefined,
+          daemonDataRoot: daemonRunning ? report.daemonDataRoot : undefined,
+          socketPath,
+          dbPath,
+          derivedSocket,
+          channelVersion: health.transports.find(
+            (transport) => transport.name === 'channel',
+          )?.version,
+          ...environmentSystem,
+        });
+
         console.log(
           json
             ? toJson(
@@ -1491,6 +1556,7 @@ export const doctorCommand = new Command('doctor')
                 daemonRunning,
                 socketPath,
                 health,
+                environment,
               )
             : renderText(
                 report,
@@ -1499,6 +1565,7 @@ export const doctorCommand = new Command('doctor')
                 daemonRunning,
                 socketPath,
                 health,
+                environment,
               ),
         );
 
@@ -1512,7 +1579,7 @@ export const doctorCommand = new Command('doctor')
             : error instanceof Error
               ? error.message
               : String(error);
-        reportError(message, json);
+        reportDoctorError(message);
       }
     },
   );

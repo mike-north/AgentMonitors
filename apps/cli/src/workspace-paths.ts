@@ -22,10 +22,26 @@ export interface WorkspacePaths {
  * `transport-health.ts`) can never silently diverge from its own copy — the
  * exact bug class it exists to catch.
  */
+/** The root and the precedence rule that selected it. @internal */
+export interface DataRootResolution {
+  path: string;
+  source: 'env' | 'default';
+}
+
+/** Resolve the shared root and retain its origin for diagnostics. @internal */
+export function resolveDataRootInfo(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+): DataRootResolution {
+  const override = env['XDG_DATA_HOME'];
+  return override !== undefined
+    ? { path: override, source: 'env' }
+    : { path: path.join(home, '.local', 'share'), source: 'default' };
+}
+
+/** Return the shared root used for workspace derivation. */
 export function resolveDataRoot(): string {
-  return (
-    process.env['XDG_DATA_HOME'] ?? path.join(os.homedir(), '.local', 'share')
-  );
+  return resolveDataRootInfo().path;
 }
 
 /**

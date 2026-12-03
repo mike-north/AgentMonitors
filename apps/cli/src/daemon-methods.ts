@@ -9,6 +9,8 @@ import {
 } from '@agentmonitors/core';
 import { z } from 'zod';
 import type { CodexSessionDeliveryStatus } from './codex-delivery.js';
+import { getCliVersion } from './cli-version.js';
+import { resolveDataRoot } from './workspace-paths.js';
 import {
   deliveryClaimReply,
   deliveryEventReply,
@@ -575,9 +577,15 @@ export const daemonMethods = {
         workspacePath: params.workspacePath,
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
       });
-      if (!codexDeliveryStatus) return report;
+      const daemonEnvironment = {
+        daemonVersion: getCliVersion(),
+        daemonDataRoot: resolveDataRoot(),
+        ...(process.argv[1] ? { daemonBinary: process.argv[1] } : {}),
+      };
+      if (!codexDeliveryStatus) return { ...report, ...daemonEnvironment };
       return {
         ...report,
+        ...daemonEnvironment,
         codexDelivery: report.leadSessions
           .filter(
             (session) =>

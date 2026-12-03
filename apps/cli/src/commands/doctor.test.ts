@@ -26,6 +26,92 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { writeLocalState } from '../local-state.js';
+import * as environmentModule from '../doctor-environment.js';
+
+it.each([
+  ['binary-wrapper', { readFile: () => '#!/bin/sh\n' }],
+  [
+    'data-root-temporary',
+    { dataRoot: { path: '/tmp/data', source: 'env' as const } },
+  ],
+  [
+    'local-path-mismatch',
+    { localState: { enabled: true, db: '/elsewhere/db' } },
+  ],
+  ['daemon-version-mismatch', { daemonVersion: '0.9.0' }],
+  ['clean', {}],
+])(
+  'renders %s environment evidence in both formats without affecting exit status',
+  async (code, change) => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-env-'));
+    const report = {
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [],
+      hasLeadSession: false,
+    };
+    writeLocalState(workspace, { enabled: true });
+    vi.mocked(doctorReportClient).mockResolvedValue(report);
+    const input = {
+      argv: ['/usr/bin/node', '/opt/cli'],
+      env: { PATH: '/opt' },
+      dataRoot: { path: '/home/user/data', source: 'default' as const },
+      localState: { enabled: true, db: '/home/user/data/db' },
+      cliVersion: '1.0.0',
+      daemonVersion: '1.0.0',
+      channelVersion: undefined,
+      tempRoots: ['/tmp'],
+      readFile: () => '#!/usr/bin/env node\n',
+      realpath: (p: string) => p,
+      lookup: () => '/opt/cli',
+      ...change,
+    };
+    const environment = environmentModule.collectEnvironment(input);
+    const collect = vi
+      .spyOn(environmentModule, 'collectEnvironment')
+      .mockReturnValue(environment);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const previous = process.exitCode;
+    try {
+      process.exitCode = 0;
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'text'],
+        { from: 'user' },
+      );
+      const text = String(log.mock.lastCall?.[0]);
+      const textExit = process.exitCode;
+      process.exitCode = 0;
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+        { from: 'user' },
+      );
+      const json = JSON.parse(String(log.mock.lastCall?.[0]));
+      expect(process.exitCode).toBe(textExit);
+      expect(text).toContain('Environment:');
+      expect(json.environment.findings).toEqual(environment.findings);
+      if (code === 'clean') {
+        expect(environment.findings).toEqual([]);
+      } else {
+        const finding = environment.findings.find((item) => item.code === code);
+        expect(finding?.remediation).toBeTruthy();
+        expect(text).toContain(code);
+        expect(text).toContain(finding?.remediation);
+      }
+      expect(textExit).toBe(0);
+    } finally {
+      process.exitCode = previous;
+      collect.mockRestore();
+      log.mockRestore();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  },
+);
 
 it.each(['report', 'delivery diagnosis', 'final report'] as const)(
   'exits with a restart error if the live %s cannot confirm scope',
@@ -70,10 +156,11 @@ it.each(['report', 'delivery diagnosis', 'final report'] as const)(
       );
       expect.soft(process.exitCode).toBe(1);
       expect.soft(offline).not.toHaveBeenCalled();
-      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toEqual({
+      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
         error: expect.stringMatching(
           /too old for workspace-scoped diagnostics.*restart/i,
         ),
+        environment: { findings: expect.any(Array) },
       });
     } finally {
       log.mockRestore();
@@ -558,10 +645,11 @@ it('requests a restart when the daemon rejects the final report method', async (
       { from: 'user' },
     );
     const result = JSON.parse(String(log.mock.lastCall?.[0]));
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       error: expect.stringMatching(
         /too old for workspace-scoped diagnostics.*restart/i,
       ),
+      environment: { findings: expect.any(Array) },
     });
     expect(process.exitCode).toBe(1);
   } finally {
