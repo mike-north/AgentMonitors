@@ -2627,6 +2627,13 @@ For each projected event, the runtime tracks session-specific delivery state via
 
 This distinction matters because a claimed event may still need user or agent attention later.
 
+These timestamps record when the runtime applies the first and most recent claims. The runtime
+writes them when committing a reservation or applying a direct claim. For reserved channel
+monitor work, the channel requests a commit only after the send completes and the host confirms
+the push within one shared deadline. Otherwise it releases the reservation without changing the
+monitor claim fields ([006 §4.5.2](./006-agent-integration.md)). Direct-post offers have their own
+claim transition during durable preparation ([006 §4.5.1](./006-agent-integration.md)).
+
 Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
 It therefore acknowledges projections for malformed tags as well as readable siblings, while
 preserving the existing exclusions for active reservations and suppressed projections.

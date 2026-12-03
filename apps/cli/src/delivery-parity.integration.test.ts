@@ -1,4 +1,5 @@
 /** Exercise the hook boundary and durable delivery state for both host adapters. */
+import { confirmingHost } from './channel-push-confirmation.test-support.js';
 import { spawn } from 'node:child_process';
 import {
   mkdirSync,
@@ -363,9 +364,14 @@ describe.each(hosts)(
         if (host.normalPush === 'active') {
           const claims: { urgency: string | undefined; message: string }[] = [];
           expect(
-            await runChannelDeliveryCycle(session, socket, async (claim) => {
-              claims.push({ urgency: claim.urgency, message: claim.message });
-            }),
+            await runChannelDeliveryCycle(
+              session,
+              socket,
+              async (claim) => {
+                claims.push({ urgency: claim.urgency, message: claim.message });
+              },
+              confirmingHost,
+            ),
           ).toBe('surfaced');
           expect(claims).toEqual([
             { urgency: 'normal', message: 'Monitored changes are pending.' },

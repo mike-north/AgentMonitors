@@ -50,11 +50,12 @@ import {
 } from '../transport-heartbeat.js';
 import {
   computeTransportHealth,
-  disqualifiesFromListening,
+  failsTransportCheck,
   isAdvisoryProblem,
   isSharedProblem,
   type DeliveryTransportHealth,
   type TransportStatus,
+  channelRouteLabel,
 } from '../transport-health.js';
 
 /**
@@ -821,11 +822,20 @@ function transportChecks(
     // transport must not independently turn that delivery result into a failure.
     // Pipeline failures belong to the delivery verdict rather than each row.
     const blocking = transport.problems.filter((problem) =>
-      disqualifiesFromListening(problem.code),
+      failsTransportCheck(problem.code),
     );
 
     if (health.deliverable || blocking.length === 0) {
-      checks.push({ name, status: 'pass', detail: summary });
+      const unproven = transport.problems.some(
+        (problem) => problem.code === 'channel-route-unproven',
+      );
+      checks.push({
+        name,
+        status: 'pass',
+        detail: unproven
+          ? `${summary}  (route unproven, so not counted as listening)`
+          : summary,
+      });
       continue;
     }
     checks.push({
@@ -950,7 +960,10 @@ function transportLine(
   )
     return 'hook: disabled (workspace monitoring is disabled)';
   const state = transport.running ? 'running' : 'stale';
-  return `${transport.name}: ${state}  ${transportSummary(transport)}`;
+  const route = transport.route
+    ? `  ${channelRouteLabel(transport.route)}`
+    : '';
+  return `${transport.name}: ${state}  ${transportSummary(transport)}${route}`;
 }
 
 /** Idle delivery on the pinned Codex host uses hooks regardless of active push availability. */
@@ -1111,6 +1124,7 @@ function toJson(
       boundTo: transport.boundTo ?? null,
       version: transport.version ?? null,
       lastDelivery: transport.lastDelivery,
+      ...(transport.route ? { route: transport.route } : {}),
       problems: transport.problems.map((problem) => ({
         code: problem.code,
         detail: problem.detail,

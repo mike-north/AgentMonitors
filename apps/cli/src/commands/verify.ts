@@ -70,8 +70,14 @@ import {
   renderVerifyText,
   type Stage,
   type StageName,
+  type VerifyChannelRoute,
   type VerifyResult,
 } from '../verify-report.js';
+import {
+  isHeartbeatStale,
+  readTransportHeartbeatsResult,
+} from '../transport-heartbeat.js';
+import { channelRouteOf } from '../transport-health.js';
 
 /**
  * Append the failure stage for a mid-run daemon crash. It names the stage that
@@ -1622,7 +1628,13 @@ export const verifyCommand = new Command('verify')
           triggerCmd: options.triggerCmd,
         });
 
-        console.log(json ? renderVerifyJson(result) : renderVerifyText(result));
+        const reported = {
+          ...result,
+          channelRoute: workspaceChannelRoute(workspace, new Date()),
+        };
+        console.log(
+          json ? renderVerifyJson(reported) : renderVerifyText(reported),
+        );
         if (!result.ok) process.exitCode = 1;
       } catch (error) {
         if (error instanceof DaemonDied) {
@@ -1654,3 +1666,31 @@ export const verifyCommand = new Command('verify')
       }
     },
   );
+
+/**
+ * The workspace's channel route as the channel servers report it (006
+ * §4.5.2): `confirmed` if any live channel for this workspace has had a push
+ * confirmed by the host, `unproven` if one is running without that, and
+ * `not-running` if none is present. When the registry cannot establish a
+ * channel's presence or route because evidence is unreadable or uses a newer
+ * format, report `unavailable` unless a readable record proves confirmation.
+ * @internal
+ */
+export function workspaceChannelRoute(
+  workspace: string,
+  now: Date,
+): VerifyChannelRoute {
+  const { records, readFailed, newerSchemaPresent, unreadableChannelRecord } =
+    readTransportHeartbeatsResult();
+  if (readFailed) return 'unavailable';
+  const live = records.filter(
+    (heartbeat) =>
+      heartbeat.transport === 'channel' &&
+      path.resolve(heartbeat.workspacePath) === path.resolve(workspace) &&
+      !isHeartbeatStale(heartbeat, now),
+  );
+  if (live.some((heartbeat) => channelRouteOf(heartbeat).state === 'confirmed'))
+    return 'confirmed';
+  if (newerSchemaPresent || unreadableChannelRecord) return 'unavailable';
+  return live.length === 0 ? 'not-running' : 'unproven';
+}
