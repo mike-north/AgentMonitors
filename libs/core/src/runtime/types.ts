@@ -536,11 +536,11 @@ export interface MonitorExplainReport {
  * acknowledges it), so they are counted independently rather than collapsed.
  */
 export interface DoctorDeliveryCounts {
-  /** Projections not yet surfaced. */
+  /** Unsuppressed, unacknowledged projections without a current claim. */
   unread: number;
-  /** Surfaced projections awaiting acknowledgement. */
+  /** Unsuppressed projections with a current claim awaiting acknowledgement. */
   claimed: number;
-  /** Surfaced projections explicitly acknowledged. */
+  /** Unsuppressed projections that have been acknowledged. */
   acknowledged: number;
   /** Net intermediates consumed without being surfaced; absent in older reports. */
   netSuppressed?: number;

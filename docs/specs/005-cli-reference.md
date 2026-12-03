@@ -907,7 +907,8 @@ and rows with an unknown outcome) and, through the built CLI in text and JSON,
 `apps/cli/src/retry-repair.test.ts`.
 
 **Delivery counts (current, #572).** The delivery stage's reason and JSON `details` count the
-monitor's projections into lead sessions. Each projection falls under exactly one count:
+monitor's projections for sessions whose current role is lead. Retained projections from a session
+reopened as a subagent leave the tally. Each counted projection falls under exactly one count:
 
 - `netSuppressed` — an older intermediate of a `baseline-strategy: net` catch-up span that the
   per-recipient net collapse folded into a newer endpoint before any claim surfaced it (002
@@ -915,8 +916,8 @@ monitor's projections into lead sessions. Each projection falls under exactly on
   later acknowledged (an ack by event ID can reach it), so it is never counted as `claimed` or
   `acknowledged`. A row an older version marked suppressed after it had already been shown keeps
   that marker and still counts here.
-- `unread` — not suppressed and never claimed.
-- `claimed` — not suppressed, claimed by a delivery and not yet acknowledged. A claim either
+- `unread` — unsuppressed and unacknowledged, with no current claim. This includes an expired claim.
+- `claimed` — unsuppressed and unacknowledged, with a current claim. A claim either
   rendered the event itself or covered it with a generic normal/low reminder that names no
   events (002 §9.2–§9.3), so `claimed` does not mean the event's content was shown.
 - `acknowledged` — not suppressed and acknowledged.
@@ -2267,10 +2268,11 @@ read: `inspect` never claims, acks, or advances a cursor.
 ## §15 `doctor` — Unified workspace health check
 
 Per-monitor delivery counts distinguish `netSuppressed` from unread, claimed, and acknowledged,
-using the same classification as `monitor explain`. Text displays all four counts. Delivery's net
-collapse, claim marks, and recap cursor commit together; a failed delivery bookkeeping transaction
-leaves none of those changes committed (002 §1.1.7).
-When an older daemon omits the suppressed count, text reports it as unknown.
+using the same classification and current lead-session scope as `monitor explain`. Delivery
+bookkeeping commits together (002 §1.1.7).
+When an older daemon omits `netSuppressed`, its other counts can include suppressed projections.
+With an active lead session, the text rollup reports `delivery-counts=unavailable (older daemon)`
+in place of the counts. JSON gives each of the four `monitors[].delivery` fields the value `null`.
 
 **Source:** `apps/cli/src/commands/doctor.ts`
 **Status:** Fully implemented (daemon-served report when reachable, in-process durable-state
@@ -2622,9 +2624,9 @@ cases in `held-notify.integration.test.ts` verify matching reasons and JSON.
 
 For each monitor, `doctor` reports: **id**, **source type**, **urgency**, **cadence** (the cron
 expression for `schedule` sources, else the observe interval), **last-observed** time (or `never`),
-**next-due** time, **last-event** time (or `none`), and the **unread / claimed / acknowledged**
-delivery-state counts for the workspace's lead session. It also reports materialization retry rows
-as `retry-outbox=<pending>/<terminal>`; either count makes that monitor's check fail so a paused or
+**next-due** time, **last-event** time (or `none`), and the **unread / claimed / acknowledged /
+net-suppressed** delivery counts for the monitor's projections in lead sessions. It also reports
+materialization retry rows as `retry-outbox=<pending>/<terminal>`; either count makes that monitor's check fail so a paused or
 exhausted durable signal is not presented as healthy. Its remediation names the exact `monitor
 explain <id>` command. While the outbox holds a terminal retry, the monitor is stopped (002 §2.7)
 and the remediation also names both repairs for its oldest terminal retry, the one that pauses it:
@@ -2689,8 +2691,8 @@ event for the dropped key; removed, unparseable and invalid definitions; and a r
 socket after a quiet scheduled tick).
 
 Otherwise the line carries an explicit `never observed` marker (the monitor has no observation
-history) / `lead-session=none` marker (the workspace has no lead session). The three delivery states
-are distinct (000 AP): claiming a delivery never acknowledges it.
+history) / `lead-session=none` marker (the workspace has no active lead session). The three delivery
+states are distinct (000 AP): claiming a delivery never acknowledges it.
 
 **Retained-work diagnostics (current):** doctor/explain expose workspace-scoped safe retry
 metadata. Outboxes of live ephemeral monitors appear in `ephemeralMonitorWork`; other outboxes
@@ -2867,8 +2869,9 @@ and can never count toward `deliveryWillReachThisSession`.
 `monitors-valid`, `daemon-reachable`, `lead-session`, one `monitor:<id>` per discovered monitor,
 then `transport:hook`, `transport:channel`, `delivery-verdict`). `transports[]` is always exactly
 two entries, `hook` then `channel`, present even when neither has reported in (`configured: false`)
-— an absent key would be indistinguishable from a transport nobody checked. When `leadSession` is `false`, each monitor's `delivery` counts are all `0` and represent
-"no lead session". Errors (e.g. an unreadable store) use the standard `reportError()` shape
+— an absent key would be indistinguishable from a transport nobody checked. Each monitor's
+`delivery` counts are all `0` when no lead-session projection is present and the daemon supplies
+classified counts. Errors (e.g. an unreadable store) use the standard `reportError()` shape
 (`{ "error": "..." }` to stdout in JSON mode, `Error: …` to stderr otherwise) and exit 1.
 
 ---

@@ -13,6 +13,7 @@ import {
   DaemonConnectionError,
   DaemonUnsupportedRequestError,
 } from '../daemon-ipc.js';
+import { doctorReply } from '../daemon-replies.js';
 import * as heartbeatRegistry from '../transport-heartbeat.js';
 import os from 'node:os';
 import { resolveDataRoot } from '../workspace-paths.js';
@@ -25,6 +26,99 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { writeLocalState } from '../local-state.js';
+
+it.each([
+  ['text', 'legacy'],
+  ['json', 'legacy'],
+  ['text', 'classified'],
+  ['json', 'classified'],
+] as const)(
+  'reports %s delivery counts from a %s daemon',
+  async (format, reply) => {
+    const workspace = tmpdir();
+    const session = {
+      ...leadSession('legacy-doctor'),
+      workspacePath: workspace,
+    };
+    const delivery =
+      reply === 'legacy'
+        ? { unread: 0, claimed: 2, acknowledged: 0 }
+        : { unread: 0, claimed: 1, acknowledged: 0, netSuppressed: 1 };
+    const report = doctorReply.parse(
+      JSON.parse(
+        JSON.stringify({
+          generatedAt: new Date(),
+          monitorsDir: workspace,
+          workspacePath: workspace,
+          monitorsDirExists: true,
+          monitors: [
+            {
+              id: 'net-mon',
+              displayName: 'Net monitor',
+              sourceName: 'schedule',
+              urgency: 'high',
+              valid: true,
+              neverObserved: true,
+              due: false,
+              cadence: '1m',
+              delivery,
+            },
+          ],
+          invalidCount: 0,
+          duplicateIds: [],
+          parseErrors: [],
+          leadSessions: [session],
+          hasLeadSession: true,
+        }),
+      ),
+    );
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      ...report,
+      workspacePath: workspace,
+    });
+    mockedDiagnose.mockResolvedValue({
+      sessionId: session.id,
+      lifecycle: 'turn-idle',
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    try {
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', format],
+        { from: 'user' },
+      );
+      const output = log.mock.calls.map(([line]) => String(line)).join('\n');
+      if (format === 'text') {
+        if (reply === 'legacy') {
+          expect(output).toContain(
+            'delivery-counts=unavailable (older daemon)',
+          );
+          expect(output).not.toContain('unread/claimed/acked/net-suppressed=');
+        } else {
+          expect(output).toContain(
+            'unread/claimed/acked/net-suppressed=0/1/0/1',
+          );
+        }
+      } else {
+        expect(JSON.parse(output).monitors[0].delivery).toEqual(
+          reply === 'legacy'
+            ? {
+                unread: null,
+                claimed: null,
+                acknowledged: null,
+                netSuppressed: null,
+              }
+            : delivery,
+        );
+      }
+    } finally {
+      log.mockRestore();
+      process.exitCode = prior;
+    }
+  },
+);
 
 it.each(['report', 'delivery diagnosis', 'final report'] as const)(
   'exits with a restart error if the live %s cannot confirm scope',

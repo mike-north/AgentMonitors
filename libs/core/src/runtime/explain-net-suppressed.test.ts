@@ -184,6 +184,41 @@ describe('monitor explain delivery counts (net-suppressed rows)', () => {
     });
   });
 
+  it('excludes retained projections from both counts after a lead reopens as a subagent', async () => {
+    const h = setup('net');
+    await h.emit('v1');
+    await h.emit('v2');
+    expect(h.shownSummaries('turn-interruptible')).toEqual(['v2']);
+    expect(await h.deliveryCounts()).toMatchObject({
+      claimed: 1,
+      netSuppressed: 1,
+    });
+
+    const reopened = h.runtime.openSession({
+      ...claudeCodeAdapter.createSessionInput({
+        hostSessionId: h.session.hostSessionId,
+        workspacePath: h.workspace,
+      }),
+      role: 'subagent',
+    });
+    expect(reopened.id).toBe(h.session.id);
+    expect(h.allEventIds()).toHaveLength(2);
+
+    const doctor = await h.runtime.doctorReport({
+      monitorsDir: h.monitorsDir,
+      workspacePath: h.workspace,
+    });
+    expect(doctor.monitors[0]?.delivery).toEqual({
+      unread: 0,
+      claimed: 0,
+      acknowledged: 0,
+      netSuppressed: 0,
+    });
+    const explained = await h.deliveryCounts();
+    expect(explained).not.toHaveProperty('claimed');
+    expect(explained).not.toHaveProperty('netSuppressed');
+  });
+
   it('rolls back a failed recap claim including suppression and recap cursor', async () => {
     const h = setup('net');
     await h.emit('v1');
@@ -206,17 +241,27 @@ describe('monitor explain delivery counts (net-suppressed rows)', () => {
     expect(h.store.getSessionById(h.session.id).lastRecapAt).toEqual(before);
   });
 
-  it('rolls back claims and the recap cursor when the recap update fails', async () => {
+  it('rolls back claims, object cursors, and the recap cursor when the recap update fails', async () => {
     const h = setup('net');
     await h.emit('v1');
     await h.emit('v2');
     const before = h.store.getSessionById(h.session.id).lastRecapAt;
+    const objectCursor = () =>
+      h.store.getSessionObjectCursor(
+        h.session.id,
+        'net-mon',
+        'shared-object',
+        h.workspace,
+      );
+    const objectCursorBefore = objectCursor();
     const update = h.store.updateSessionRecap.bind(h.store);
     vi.spyOn(h.store, 'updateSessionRecap').mockImplementation((id) => {
+      expect(objectCursor()?.baselineContent).toBe('v2');
       update(id);
       throw new Error('recap failed');
     });
     expect(() => h.shownSummaries('post-compact')).toThrow('recap failed');
+    expect(objectCursor()).toEqual(objectCursorBefore);
     const projections = h.store.listDeliveryProjectionsForMonitor(
       'net-mon',
       h.workspace,
@@ -228,6 +273,53 @@ describe('monitor explain delivery counts (net-suppressed rows)', () => {
       ['unread', false],
     ]);
     expect(h.store.getSessionById(h.session.id).lastRecapAt).toEqual(before);
+  });
+
+  it('preserves the next offer for a truncated post when the recap update fails', () => {
+    const h = setup('net');
+    const resurfaceAfterMs = 1_000;
+    const { eventId } = h.runtime.postMessage({
+      sessionId: h.session.id,
+      body: 'P'.repeat(8_000),
+      requireAck: true,
+      resurfaceAfterMs,
+      maxResurfaces: 1,
+    });
+    const recap = h.runtime.reserveDelivery(h.session.id, 'post-compact');
+    if (!recap) throw new Error('Expected a recap reservation');
+    expect(recap.claim.events.map((event) => event.eventId)).toEqual([eventId]);
+    const pendingOffers = () =>
+      h.store.pendingEventsForSession(h.session.id).map((event) => event.id);
+
+    expect(
+      h.runtime.preparePostDelivery(recap.reservationId, [eventId], eventId),
+    ).toBe(true);
+    expect(pendingOffers()).toEqual([]);
+    const recapWrite = vi
+      .spyOn(h.store, 'updateSessionRecap')
+      .mockImplementation(() => {
+        throw new Error('recap failed');
+      });
+    expect(() =>
+      h.runtime.commitDelivery(recap.reservationId, [eventId]),
+    ).toThrow('recap failed');
+
+    vi.advanceTimersByTime(resurfaceAfterMs - 1);
+    expect(pendingOffers()).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(pendingOffers()).toEqual([eventId]);
+
+    recapWrite.mockRestore();
+    const retry = h.runtime.reserveDelivery(h.session.id, 'post-compact');
+    if (!retry) throw new Error('Expected another recap reservation');
+    expect(
+      h.runtime.preparePostDelivery(retry.reservationId, [eventId], eventId),
+    ).toBe(true);
+    expect(
+      h.runtime.commitDelivery(retry.reservationId, [eventId]),
+    ).not.toBeNull();
+    vi.advanceTimersByTime(resurfaceAfterMs);
+    expect(pendingOffers()).toEqual([]);
   });
   it('counts net-suppressed rows separately from claimed and unread (#572)', async () => {
     const h = setup('net');

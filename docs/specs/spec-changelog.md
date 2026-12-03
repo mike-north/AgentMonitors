@@ -9,10 +9,12 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
-## 2026-12-03 — Atomic delivery bookkeeping and suppressed counts (002 §1.1.7, 005 §15) — Refs #655
+## 2026-12-03 — Atomic delivery bookkeeping and suppressed counts (002 §1.1.7, 005, 006 §4) — Refs #655
 
-Delivery collapse, claim marks, and recap cursor updates commit together. Doctor counts net-suppressed
-projections separately using the same classification as monitor explain.
+Delivery collapse, claim marks, object and recap cursor updates, and the deadline clear
+for a presented truncated post share one transaction. Doctor and monitor explain classify
+net-suppressed projections separately and both tally sessions whose current role is lead. Doctor
+marks the counts unavailable when an older daemon omits the suppressed tally.
 
 ## 2026-12-03 — Bounded Docker smoke discovery (004 §2.10)
 

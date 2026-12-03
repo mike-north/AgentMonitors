@@ -200,10 +200,14 @@ const EXPLAIN_STAGE_LABELS: Record<MonitorExplainStageId, string> = {
   delivery: 'Projection and delivery',
 };
 
-/** Classify never-surfaced net intermediates independently of claim or acknowledgement. */
+/**
+ * Tally projections belonging to current lead sessions. Retained projections
+ * survive role changes, and net suppression takes precedence over delivery state.
+ */
 function deliveryCountKey(
   projection: MonitorDeliveryProjection,
-): keyof DoctorDeliveryCounts {
+): keyof DoctorDeliveryCounts | undefined {
+  if (projection.sessionRole !== 'lead') return undefined;
   return projection.netSuppressed ? 'netSuppressed' : projection.deliveryState;
 }
 
@@ -2885,7 +2889,7 @@ export class AgentMonitorRuntime {
           // still reach it). It keys on the same `net_suppressed_at` marker
           // delivery's `notNetSuppressed()` excludes.
           const key = deliveryCountKey(projection);
-          acc[key] = (acc[key] ?? 0) + 1;
+          if (key !== undefined) acc[key] = (acc[key] ?? 0) + 1;
           return acc;
         },
         {},
@@ -2998,13 +3002,17 @@ export class AgentMonitorRuntime {
       if (staleEventIds.length > 0) {
         deliveryDetails['staleDefinitionEventIds'] = staleEventIds;
       }
+      const tally = Object.entries(counts)
+        .map(([state, count]) => `${state}: ${String(count)}`)
+        .join(', ');
+      const deliveryReason = tally
+        ? `Events are projected to lead sessions (${tally}).`
+        : 'No retained projections belong to current lead sessions.';
       stages.push(
         explainStage(
           'delivery',
           'ok',
-          `Events are projected to lead sessions (${Object.entries(counts)
-            .map(([state, count]) => `${state}: ${String(count)}`)
-            .join(', ')}).${interpretSuffix}${reminderSuffix}${staleSuffix}`,
+          `${deliveryReason}${interpretSuffix}${reminderSuffix}${staleSuffix}`,
           deliveryDetails,
         ),
       );
@@ -3197,10 +3205,12 @@ export class AgentMonitorRuntime {
         acknowledged: 0,
         netSuppressed: 0,
       } satisfies DoctorDeliveryCounts;
-      for (const projection of this.store
-        .listDeliveryProjectionsForMonitor(monitor.id, workspacePath)
-        .filter((projection) => projection.sessionRole === 'lead')) {
-        delivery[deliveryCountKey(projection)] += 1;
+      for (const projection of this.store.listDeliveryProjectionsForMonitor(
+        monitor.id,
+        workspacePath,
+      )) {
+        const key = deliveryCountKey(projection);
+        if (key !== undefined) delivery[key] += 1;
       }
       const materializationRetries = duplicateMonitorIds.has(monitor.id)
         ? undefined
@@ -3684,9 +3694,6 @@ export class AgentMonitorRuntime {
   ): DeliveryClaim | null {
     const plan = this.reservations.take(reservationId);
     if (!plan) return null;
-    if (plan.truncatedPostId) {
-      this.store.endPostResurfacing(plan.sessionId, plan.truncatedPostId);
-    }
     let candidates = plan.candidates;
     if (plan.postsPrepared) {
       candidates = candidates.filter(
@@ -4059,7 +4066,8 @@ export class AgentMonitorRuntime {
    * per-recipient `net` collapse (re-anchor the surviving delta + record
    * net-suppression for the intermediates) over the full candidate set, then mark
    * that set claimed (`first_notified_at` = "was surfaced", BP2 — NOT
-   * acknowledged), advance the recap cursor for a recap, and refresh hook state.
+   * acknowledged), advance the recap cursor for a recap, and end resurfacing
+   * for a presented truncated post in the same transaction.
    * Called by {@link claimDelivery} immediately and by {@link commitDelivery}
    * after a successful surface. The decision already rendered from the pure
    * collapse view, so this ignores `collapseNetForClaim`'s return.
@@ -4069,9 +4077,14 @@ export class AgentMonitorRuntime {
     candidates: MonitorEventRecord[];
     isRecap: boolean;
     claim: DeliveryClaim;
+    /** Presentation consumed this post's offer and makes later offers unnecessary. */
+    truncatedPostId?: string;
   }): void {
-    const { sessionId, candidates, claim } = decision;
+    const { sessionId, candidates, claim, truncatedPostId } = decision;
     runRuntimeTransaction(this.store, () => {
+      if (truncatedPostId !== undefined) {
+        this.store.endPostResurfacing(sessionId, truncatedPostId);
+      }
       this.store.collapseNetForClaim(sessionId, candidates);
       this.store.markClaimed(
         sessionId,
