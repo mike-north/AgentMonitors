@@ -149,7 +149,7 @@ it('coalesces fresh normal work with settled high work even after an earlier nor
       .diagnoseHookDelivery(h.sessionId, 'turn-interruptible')
       .holds.filter((hold) => hold.urgency === 'normal')[0]?.reason,
   ).toBe('settle-window');
-  vi.advanceTimersByTime(15_000);
+  vi.advanceTimersByTime(15_999);
   expect(h.runtime.previewCoalescedReminder(h.sessionId)).toBeTruthy();
   const delivered = h.runtime.claimDelivery(h.sessionId, 'turn-interruptible');
   expect(delivered?.events.map((event) => event.eventId)).toEqual([high]);

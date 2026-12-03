@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentMonitorRuntime } from '@agentmonitors/core';
+import { CodexDelivery } from '../codex-delivery.js';
 import {
   describeDetachIdentityIssue,
   describeSpawnedCleanupOutcome,
@@ -82,6 +83,10 @@ describe('runLoop — idle-reaping errors do not crash the daemon (issue #398)',
     const monitorsDir = path.join(dir, '.claude', 'monitors');
     mkdirSync(monitorsDir, { recursive: true });
     const socketPath = path.join(dir, 'agentmon.sock');
+
+    // This test owns the reaper's session lookup fault. Codex polls the same
+    // runtime independently and must not consume the reaper's injected error.
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
 
     // Simulate the field failure signature: the first reaping-block call to
     // listSessions() throws (mirrors "no such table: agent_sessions"), then

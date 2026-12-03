@@ -3,13 +3,13 @@ title: Agent Monitors — Give your agent ears
 description: >-
   Agent Monitors watches the things you care about — files, APIs, repos, docs,
   CLIs — and tells your agent the moment they change. Open-source, local-first,
-  works with Claude Code, Codex & Cursor.
+  works with Claude Code and the Codex CLI TUI.
 ---
 
 {% nav /%}
 
 {% hero
-   eyebrow="Open-source · local-first · works with Claude Code, Codex & Cursor"
+   eyebrow="Open-source · local-first · Claude Code and Codex CLI"
    headline="Give your agent ears."
    subhead="Agent Monitors watches the things you care about — files, APIs, repos, docs, CLIs — and tells your agent the moment they change. No polling loop. No re-asking. Your agent finds out on its own."
    primaryCta="Get started"
@@ -148,8 +148,9 @@ post — never pushes itself anywhere; something has to go listen.
 {% /callout %}
 
 {% hostNote %}
-Works wherever your agent has hooks — Claude Code, Codex (CLI & desktop), and
-Cursor. One shared mechanism, not one vendor.
+Claude Code and the Codex CLI TUI receive signals through hooks. A Codex TUI connected to the
+shared daemon with `--remote` also receives active-turn push. Codex desktop hook delivery has not
+yet been verified.
 {% /hostNote %}
 
 {% /section %}

@@ -94,7 +94,17 @@ beforeEach(async () => {
       if (typeof request === 'object' && request !== null && 'id' in request) {
         const result =
           'method' in request && request.method === 'monitor.explain'
-            ? { stages: [] }
+            ? {
+                monitorId: 'missing',
+                workspacePath: root,
+                generatedAt: new Date(0).toISOString(),
+                stages: [],
+                verdict: { status: 'ok', stage: 'definition', reason: '' },
+                observations: [],
+                events: [],
+                projections: [],
+                leadSessions: [],
+              }
             : [];
         socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
       }

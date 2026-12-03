@@ -36,6 +36,448 @@ const SOCKET = '/data/agentmonitors/workspaces/abc123/agentmonitors.sock';
 const CLI_VERSION = '1.4.0';
 const HOST_SESSION = 'host-session-1';
 
+it.each([
+  [undefined, false, 'missing'],
+  ['/other/daemon.sock', false, 'different'],
+  [SOCKET, true, undefined],
+  [
+    '/data/agentmonitors/workspaces/abc123/./agentmonitors.sock',
+    true,
+    undefined,
+  ],
+] as const)(
+  'requires the current hook socket to match the diagnosed daemon: %s',
+  (hookSocketPath, deliverable, reason) => {
+    const health = computeTransportHealth(
+      input({
+        hookSocketPath,
+        leadHostSessionIds: ['x'],
+        leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+        heartbeats: [
+          heartbeat('hook', { hostSessionId: 'x', sessionId: 'codex' }),
+        ],
+      }),
+    );
+    expect(health.deliverable).toBe(deliverable);
+    expect(health.codexRoutes[0]?.route).toBe(
+      deliverable ? 'hook fallback' : 'nothing delivering',
+    );
+    if (reason) expect(health.codexRoutes[0]?.reason).toContain(reason);
+    if (!hookSocketPath) {
+      expect(health.codexRoutes[0]?.reason).toContain('standard hook');
+      expect(health.codexRoutes[0]?.reason).toContain('--socket');
+      expect(health.codexRoutes[0]?.reason).toContain('cannot verify');
+    }
+  },
+);
+
+it('retains a Claude channel route when workspace hooks are disabled', () => {
+  const health = computeTransportHealth(input({ workspaceEnabled: false }));
+  expect(health.deliveryWillReachThisSession).toBe('channel');
+  expect(health.deliverable).toBe(true);
+  expect(
+    find(health.transports, 'hook').problems.map((problem) => problem.code),
+  ).toContain('hook-workspace-disabled');
+});
+
+it('does not claim a Codex route is absent when the final recipient snapshot is unavailable', () => {
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['x'],
+      leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+      heartbeats: [],
+      recipientSnapshotUnavailable: true,
+    }),
+  );
+  expect(health.codexRoutes[0]).toMatchObject({
+    route: 'unverified',
+    reason: expect.stringContaining('recipient snapshot'),
+  });
+  expect(health.deliveryWillReachThisSession).toBe('unverified');
+  expect(health.deliverable).toBe(false);
+});
+
+it('expires a verified active push observation at the heartbeat lease boundary', () => {
+  const observed = new Date(NOW.getTime() - 30_001).toISOString();
+  const base = {
+    leadHostSessionIds: ['x'],
+    leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+    codexDelivery: [
+      {
+        hostSessionId: 'x',
+        attachment: 'shared daemon' as const,
+        delivery: 'push available' as const,
+        turnState: 'active' as const,
+        verifiedAt: observed,
+      },
+    ],
+    heartbeats: [],
+  };
+  const stale = computeTransportHealth(input(base));
+  expect(stale.codexRoutes[0]).toMatchObject({
+    route: 'nothing delivering',
+    reason: 'push unverified (stale observation)',
+  });
+  expect(stale.deliverable).toBe(false);
+  expect(stale.codexRoutes[0]?.remediation).toContain('verification');
+  expect(stale.codexRoutes[0]?.remediation).not.toContain('endpoint');
+  const hooks = computeTransportHealth(
+    input({
+      ...base,
+      heartbeats: [
+        heartbeat('hook', { hostSessionId: 'x', sessionId: 'codex' }),
+      ],
+    }),
+  );
+  expect(hooks.codexRoutes[0]).toMatchObject({
+    route: 'hook fallback',
+    reason: 'push unverified (stale observation)',
+  });
+  expect(hooks.deliverable).toBe(true);
+});
+
+it.each([
+  [29_999, 'app-server push'],
+  [30_000, 'nothing delivering'],
+  [-10_000, 'nothing delivering'],
+] as const)('bounds push verification of age %s', (age, route) => {
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['x'],
+      leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+      codexDelivery: [
+        {
+          hostSessionId: 'x',
+          attachment: 'unknown',
+          delivery: 'push available',
+          turnState: 'active',
+          verifiedAt: new Date(NOW.getTime() - age).toISOString(),
+        },
+      ],
+      heartbeats: [],
+    }),
+  );
+  expect(health.codexRoutes[0]?.route).toBe(route);
+});
+
+it('does not treat an uninspectable registry as an empty registry without leads', () => {
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: [],
+      heartbeats: [],
+      registryFailure: {
+        path: '/registry',
+        mode: '0755',
+        remediation: 'chmod 700 /registry',
+      },
+    }),
+  );
+  expect(health.verdict).toContain('unverified');
+  expect(health.pipelineProblems.map((problem) => problem.code)).toContain(
+    'registry-unverified',
+  );
+});
+
+it('requires hooks for an idle verified Codex thread and reports active-turn-only push', () => {
+  const base = {
+    leadHostSessionIds: ['x'],
+    leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+    codexDelivery: [
+      {
+        hostSessionId: 'x',
+        attachment: 'shared daemon' as const,
+        delivery: 'push available' as const,
+        turnState: 'idle' as const,
+        verifiedAt: NOW.toISOString(),
+      },
+    ],
+    heartbeats: [],
+  };
+  const none = computeTransportHealth(input(base));
+  expect(none.codexRoutes[0]).toMatchObject({
+    route: 'nothing delivering',
+    pushScope: 'active-turn-only',
+  });
+  expect(none.deliverable).toBe(false);
+  const hooks = computeTransportHealth(
+    input({
+      ...base,
+      heartbeats: [
+        heartbeat('hook', { hostSessionId: 'x', sessionId: 'codex' }),
+      ],
+    }),
+  );
+  expect(hooks.codexRoutes[0]).toMatchObject({
+    route: 'hook fallback',
+    pushScope: 'active-turn-only',
+    degraded: false,
+  });
+  expect(hooks.deliverable).toBe(true);
+});
+
+it('counts complementary fresh Claude routes for their respective leads', () => {
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['a', 'b'],
+      leadSessions: [
+        { id: 'a', hostSessionId: 'a', adapter: 'claude-code' },
+        { id: 'b', hostSessionId: 'b', adapter: 'claude-code' },
+      ],
+      heartbeats: [
+        heartbeat('channel', { hostSessionId: 'a', sessionId: 'a' }),
+        heartbeat('hook', {
+          hostSessionId: 'a',
+          sessionId: 'a',
+          updatedAt: '2020-01-01T00:00:00Z',
+        }),
+        heartbeat('channel', {
+          hostSessionId: 'b',
+          sessionId: 'b',
+          updatedAt: '2020-01-01T00:00:00Z',
+        }),
+        heartbeat('hook', { hostSessionId: 'b', sessionId: 'b' }),
+      ],
+    }),
+  );
+  expect(health.deliveryWillReachThisSession).toBe('both');
+  expect(health.deliverable).toBe(true);
+});
+
+it.each([
+  ['push available', undefined, false, 'app-server push', false],
+  ['push unavailable', 'no endpoint', true, 'hook fallback', true],
+  ['push unavailable', 'socket unreachable', true, 'hook fallback', true],
+  ['push unavailable', 'thread not loaded', true, 'hook fallback', true],
+  ['push unavailable', 'thread not loaded', false, 'nothing delivering', false],
+] as const)(
+  'classifies Codex route %s %s with hooks=%s',
+  (delivery, reason, hooks, route, degraded) => {
+    const health = computeTransportHealth(
+      input({
+        leadHostSessionIds: ['x'],
+        leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+        codexDelivery: [
+          {
+            hostSessionId: 'x',
+            attachment: 'unknown',
+            delivery,
+            turnState: 'active',
+            verifiedAt: NOW.toISOString(),
+            ...(reason ? { reason } : {}),
+          },
+        ],
+        heartbeats: hooks
+          ? [heartbeat('hook', { hostSessionId: 'x', sessionId: 'codex' })]
+          : [],
+      }),
+    );
+    expect(health.codexRoutes).toEqual([
+      expect.objectContaining({
+        hostSessionId: 'x',
+        route,
+        degraded,
+        ...(reason ? { reason } : {}),
+      }),
+    ]);
+    expect(health.deliverable).toBe(route !== 'nothing delivering');
+    if (degraded) expect(health.verdict).toContain('degraded');
+    if (reason) expect(health.codexRoutes[0]?.remediation).toContain('Codex');
+  },
+);
+
+it('requires a route for each lead in a mixed workspace', () => {
+  const leads = [
+    { id: 'claude', hostSessionId: 'c', adapter: 'claude-code' },
+    { id: 'codex', hostSessionId: 'x', adapter: 'codex' },
+  ];
+  const base = {
+    leadHostSessionIds: ['c', 'x'],
+    leadSessions: leads,
+    heartbeats: [
+      heartbeat('channel', { hostSessionId: 'c', sessionId: 'claude' }),
+    ],
+  };
+  const status = {
+    hostSessionId: 'x',
+    attachment: 'unknown' as const,
+    delivery: 'push unavailable' as const,
+    reason: 'thread not loaded',
+  };
+  expect(
+    computeTransportHealth(input({ ...base, codexDelivery: [status] }))
+      .deliverable,
+  ).toBe(false);
+  expect(
+    computeTransportHealth(
+      input({
+        ...base,
+        codexDelivery: [
+          {
+            ...status,
+            delivery: 'push available',
+            turnState: 'active',
+            verifiedAt: NOW.toISOString(),
+          },
+        ],
+      }),
+    ).deliverable,
+  ).toBe(true);
+  expect(
+    computeTransportHealth(
+      input({
+        ...base,
+        codexDelivery: [status],
+        heartbeats: [
+          ...base.heartbeats,
+          heartbeat('hook', { hostSessionId: 'x', sessionId: 'codex' }),
+        ],
+      }),
+    ).deliverable,
+  ).toBe(true);
+});
+
+it('does not recommend endpoint repair for a rejected binding', () => {
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['x'],
+      leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+      codexDelivery: [
+        {
+          hostSessionId: 'x',
+          attachment: 'unknown',
+          delivery: 'push unavailable',
+          reason: 'binding rejected',
+        },
+      ],
+      heartbeats: [],
+    }),
+  );
+  expect(health.codexRoutes[0]?.remediation).not.toContain('endpoint');
+  expect(health.codexRoutes[0]?.remediation).toContain('thread');
+});
+
+it('does not report hook fallback while the workspace daemon is down', () => {
+  const health = computeTransportHealth(
+    input({
+      daemonRunning: false,
+      leadHostSessionIds: ['x'],
+      leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+      heartbeats: [
+        heartbeat('hook', { hostSessionId: 'x', sessionId: 'codex' }),
+      ],
+    }),
+  );
+  expect(health.codexRoutes[0]).toMatchObject({
+    route: 'nothing delivering',
+    degraded: false,
+  });
+  expect(health.deliverable).toBe(false);
+});
+
+it('recommends the Codex hook for a stale Codex heartbeat', () => {
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['x'],
+      leadSessions: [{ id: 'codex', hostSessionId: 'x', adapter: 'codex' }],
+      heartbeats: [
+        heartbeat('hook', {
+          hostSessionId: 'x',
+          sessionId: 'codex',
+          updatedAt: '2020-01-01T00:00:00Z',
+        }),
+      ],
+    }),
+  );
+  const stale = health.transports[0]?.problems.find(
+    (p) => p.code === 'heartbeat-stale',
+  );
+  expect(stale?.remediation).toContain('hook deliver --host codex');
+  expect(stale?.remediation).not.toContain('Claude');
+});
+
+it('requires separate hook evidence for equal host ids across adapters', () => {
+  const leads = [
+    { id: 'claude', hostSessionId: 'same', adapter: 'claude-code' },
+    { id: 'codex', hostSessionId: 'same', adapter: 'codex' },
+  ];
+  const base = {
+    leadHostSessionIds: ['same', 'same'],
+    leadSessions: leads,
+    heartbeats: [
+      heartbeat('hook', { hostSessionId: 'same', sessionId: 'codex' }),
+    ],
+  };
+  const first = computeTransportHealth(input(base)).transports.find(
+    (transport) => transport.name === 'hook',
+  );
+  expect(
+    first?.problems.some((problem) => problem.code === 'hook-lead-uncovered'),
+  ).toBe(true);
+  const both = computeTransportHealth(
+    input({
+      ...base,
+      heartbeats: [
+        ...base.heartbeats,
+        heartbeat('hook', { hostSessionId: 'same', sessionId: 'claude' }),
+      ],
+    }),
+  ).transports.find((transport) => transport.name === 'hook');
+  expect(
+    both?.problems.some((problem) => problem.code === 'hook-lead-uncovered'),
+  ).toBe(false);
+});
+
+it('identifies an uncovered Codex lead and recommends its hook', () => {
+  const leads = [
+    { id: 'claude', hostSessionId: 'same', adapter: 'claude-code' },
+    { id: 'codex', hostSessionId: 'same', adapter: 'codex' },
+  ];
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['same', 'same'],
+      leadSessions: leads,
+      heartbeats: [
+        heartbeat('hook', { hostSessionId: 'same', sessionId: 'claude' }),
+      ],
+    }),
+  );
+  const problem = health.transports
+    .find((transport) => transport.name === 'hook')
+    ?.problems.find((entry) => entry.code === 'hook-lead-uncovered');
+  expect(problem?.detail).toContain('same (Codex)');
+  expect(problem?.remediation).toContain('UserPromptSubmit');
+  expect(problem?.remediation).toContain(
+    'agentmonitors hook deliver --host codex',
+  );
+  expect(problem?.remediation).not.toContain('Claude');
+});
+
+it('does not require a Claude channel for a Codex lead covered by its hook', () => {
+  const leads = [
+    { id: 'claude', hostSessionId: 'same', adapter: 'claude-code' },
+    { id: 'codex', hostSessionId: 'same', adapter: 'codex' },
+  ];
+  const health = computeTransportHealth(
+    input({
+      leadHostSessionIds: ['same', 'same'],
+      leadSessions: leads,
+      heartbeats: [
+        heartbeat('channel', { hostSessionId: 'same', sessionId: 'claude' }),
+        heartbeat('hook', { hostSessionId: 'same', sessionId: 'codex' }),
+      ],
+    }),
+  );
+  const channel = health.transports.find(
+    (transport) => transport.name === 'channel',
+  );
+  expect(
+    channel?.problems.some(
+      (problem) => problem.code === 'channel-lead-uncovered',
+    ),
+  ).toBe(false);
+  expect(channel?.healthy).toBe(true);
+});
+
 function heartbeat(
   transport: TransportName,
   overrides: Partial<TransportHeartbeat> = {},
@@ -64,6 +506,8 @@ function input(
 ): TransportHealthInput {
   return {
     workspacePath: WORKSPACE,
+    workspaceEnabled: true,
+    hookSocketPath: SOCKET,
     socketPath: SOCKET,
     daemonRunning: true,
     leadHostSessionIds: [HOST_SESSION],
@@ -200,6 +644,22 @@ describe('computeTransportHealth', () => {
       expect(health.deliverable).toBe(false);
     });
 
+    it('keeps unmatched channel records healthy without adopting them as recipients', () => {
+      const health = computeTransportHealth(
+        input({
+          heartbeats: [
+            heartbeat('hook'),
+            heartbeat('channel', { hostSessionId: 'ended-session' }),
+          ],
+        }),
+      );
+      const channel = find(health.transports, 'channel');
+      expect(codesOf(channel)).toContain('channel-session-unmatched');
+      expect(channel.healthy).toBe(true);
+      expect(health.deliveryWillReachThisSession).toBe('hook');
+      expect(health.deliverable).toBe(true);
+    });
+
     it('orders records NaN-safely so an unparseable timestamp sorts as oldest', () => {
       // `Date.parse` yields NaN for a corrupt record, and a NaN comparator is
       // inconsistent — it could leave the corrupt record ahead of a real one.
@@ -324,6 +784,38 @@ describe('computeTransportHealth', () => {
       expect(health.deliveryWillReachThisSession).not.toBe('channel');
       expect(health.deliverable).toBe(false);
     });
+
+    it.each(['fresh', 'stale', 'misbound', 'missing'] as const)(
+      'judges channel gaps using matching hook evidence (%s)',
+      (hookState) => {
+        const health = computeTransportHealth(
+          input({
+            leadHostSessionIds: ['session-covered', 'session-uncovered'],
+            heartbeats: [
+              heartbeat('channel', { hostSessionId: 'session-covered' }),
+              heartbeat('hook', { hostSessionId: 'session-covered' }),
+              ...(hookState === 'missing'
+                ? []
+                : [
+                    heartbeat('hook', {
+                      hostSessionId: 'session-uncovered',
+                      ...(hookState === 'stale'
+                        ? { updatedAt: '2026-07-19T10:00:00.000Z' }
+                        : {}),
+                      ...(hookState === 'misbound'
+                        ? { socketPath: '/wrong.sock' }
+                        : {}),
+                    }),
+                  ]),
+            ],
+          }),
+        );
+        const channel = find(health.transports, 'channel');
+        expect(codesOf(channel)).toContain('channel-lead-uncovered');
+        expect(channel.healthy).toBe(hookState === 'fresh');
+        expect(health.deliverable).toBe(hookState === 'fresh');
+      },
+    );
 
     it('reports no uncovered leads when every active lead has a matching channel heartbeat', () => {
       const health = computeTransportHealth(

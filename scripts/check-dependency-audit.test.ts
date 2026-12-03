@@ -638,6 +638,14 @@ const PATCHED_MINIMUMS_UNDER_ANCESTOR = [
     ancestor: '@modelcontextprotocol/sdk',
     minVersion: '2.4.0',
   },
+  // cross-spawn via @modelcontextprotocol/sdk (apps/cli, bundled) —
+  // GHSA-ghv9-86vm-4v8m, patched >=7.1.0. Scoped to the SDK path so
+  // development tooling on other cross-spawn lines is unaffected.
+  {
+    package: 'cross-spawn',
+    ancestor: '@modelcontextprotocol/sdk',
+    minVersion: '7.1.2',
+  },
   // gray-matter (libs/core, a direct dependency) pins the js-yaml 3.x line —
   // GHSA-52cp-r559-cp3m, GHSA-5p4m-2wfm-xmqj, patched >=3.15.1. The other
   // resolved js-yaml@3.x instances (nx>@yarnpkg/parsers, nx>front-matter,

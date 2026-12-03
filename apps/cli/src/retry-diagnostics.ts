@@ -8,6 +8,7 @@ import type {
   MaterializationRetrySummary,
   UnretainedObservationLoss,
 } from '@agentmonitors/core';
+import { z } from 'zod';
 
 /** Terminal controls and Unicode separators cannot carry additional output lines. */
 // eslint-disable-next-line no-control-regex -- These controls are the unsafe input being normalized.
@@ -62,9 +63,8 @@ export function normalizeRetrySummary(
 }
 
 /**
- * Reconstruct one retry record's Date contract and project only its safe
- * metadata fields: the shape listed in summaries and returned by the
- * `monitor retry` repairs, whether it came over the socket or in-process.
+ * Project safe retry metadata in the CLI's field order for summaries and
+ * `monitor retry` output. The same projection handles in-process records.
  * @internal
  */
 export function normalizeRetryRecord(
@@ -103,35 +103,27 @@ export function retryRecordLines(
   });
 }
 
+const unretainedObservationLossSchema = z.looseObject({
+  count: z.number().int().positive(),
+  recordedAt: z.union([z.string(), z.number(), z.date()]),
+  error: z.string(),
+});
+
 /**
- * Reconstruct an unretained-observation loss from the wire: revive its Date
- * and project only its documented metadata fields, with text normalized like
- * retry errors. A malformed value from a skewed daemon is dropped rather than
- * rendered, since doctor cannot describe what it cannot read.
+ * Project an unretained-observation loss from wire data or a decoded report.
+ * Doctor treats malformed losses as absent.
  * @internal
  */
 export function normalizeUnretainedObservationLoss(
-  loss: UnretainedObservationLoss | undefined,
+  input: unknown,
 ): UnretainedObservationLoss | undefined {
-  if (
-    loss == null ||
-    typeof loss.count !== 'number' ||
-    !Number.isSafeInteger(loss.count) ||
-    loss.count < 1 ||
-    typeof loss.error !== 'string'
-  ) {
-    return undefined;
-  }
-  // A missing or unparseable timestamp would revive as an Invalid Date that
-  // throws when doctor renders it, so the whole loss is treated as absent.
-  const rawRecordedAt: unknown = loss.recordedAt;
-  const recordedAt = new Date(rawRecordedAt as string);
-  if (
-    (typeof rawRecordedAt !== 'string' && typeof rawRecordedAt !== 'number') ||
-    Number.isNaN(recordedAt.getTime())
-  ) {
-    return undefined;
-  }
+  const parsed = unretainedObservationLossSchema.safeParse(input);
+  if (!parsed.success) return undefined;
+
+  const loss = parsed.data;
+  const recordedAt = new Date(loss.recordedAt);
+  if (Number.isNaN(recordedAt.getTime())) return undefined;
+
   const text = (value: unknown): string | undefined =>
     typeof value === 'string'
       ? (retryErrorForDisplay(value) ?? undefined)
@@ -140,10 +132,10 @@ export function normalizeUnretainedObservationLoss(
     typeof value === 'number' && Number.isSafeInteger(value)
       ? value
       : undefined;
-  const position = integer(loss.position);
-  const spanSize = integer(loss.spanSize);
-  const objectKey = text(loss.objectKey);
-  const title = text(loss.title);
+  const position = integer(loss['position']);
+  const spanSize = integer(loss['spanSize']);
+  const objectKey = text(loss['objectKey']);
+  const title = text(loss['title']);
   return {
     count: loss.count,
     recordedAt,

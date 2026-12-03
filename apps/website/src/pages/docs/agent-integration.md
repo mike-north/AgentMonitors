@@ -102,6 +102,40 @@ every prompt.
 _Governing spec: [`docs/specs/006-agent-integration.md`](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/006-agent-integration.md)
 §3 (hook-state transport), §5 (the `hook deliver` wire contract), §5.6 (plugin activation packaging)._
 
+## Codex workspace hooks
+
+Run `agentmonitors init --host codex` in the workspace. It merges the hooks into
+`.codex/hooks.json` and enables monitoring. Accept the folder-trust prompt in the Codex TUI for
+the workspace and approve the hooks so Codex can load them. Run `agentmonitors doctor` to check
+installation and trust. The `hooks` feature is enabled by default in Codex 0.172.0; if disabled in
+configuration, enable it.
+
+For a linked worktree, run `agentmonitors init --host codex` in the main checkout first. In the worktree, create `.codex`, then run `agentmonitors init --enable-only` there. Accept folder trust and approve the hooks in Codex for the worktree. For manual wiring, place the hooks in the main checkout and complete the same worktree steps.
+
+For manual wiring in an ordinary checkout, run `agentmonitors init --enable-only` there, then merge the following into `.codex/hooks.json`, preserving any existing groups:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook session-start --host codex" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook deliver --host codex" }] }],
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook deliver --host codex" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook deliver --host codex" }] }],
+    "PreCompact": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook pre-compact --host codex" }] }],
+    "PostCompact": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook post-compact --host codex" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook session-end --host codex" }] }]
+  }
+}
+```
+
+A `codex --remote unix://<shared socket>` TUI can use the shared app-server when its binding is
+verified. The CLI TUI also receives hook delivery. Idle delivery uses hooks, and
+`wake-on-delivery` has no effect on Codex 0.172.0. Desktop hook delivery remains unverified.
+
+If Daybreak is enabled and a remote TUI cannot confirm support from the connected server, use
+`codex --remote unix://<codex-control-socket> -c daybreak=false`, where the socket is the Codex
+app-server control socket. In the observed run, this override did not select an embedded server.
+
 ## What the optional MCP channel adds
 
 The plugin also ships an MCP server (`agentmonitors channel serve`, wired via the plugin's
@@ -182,18 +216,16 @@ re-deriving delivery decisions), §6 (availability & fallback, NP-CH)._
 | Host                        | Authoring, validation, daemon, CLI (`events`, `hook`, `session`) | Automatic in-session delivery (hooks / channel) |
 | ---------------------------- | -------------------------------------------------------------------- | -------------------------------------------------- |
 | **Claude Code** (CLI/desktop) | Shipped                                                              | **Shipped** — this page                            |
-| **Codex** (CLI/desktop)      | Works today — monitors are plain markdown and the CLI is host-agnostic | On the roadmap — not yet wired                    |
-| **Cursor** (CLI/IDE)         | Works today — same reason                                            | On the roadmap — not yet wired                    |
+| **Codex** (CLI TUI)          | Works today                                                           | Workspace hooks; shared-server push for active turns in a `--remote` TUI |
+| **Codex Desktop**            | Not yet verified                                                      | Hook delivery requires separate validation        |
 
 AgentMonitors' core — `MONITOR.md` authoring, `agentmonitors validate`, the daemon, and the
 `events`/`hook`/`session` CLI surface — has no Claude-specific dependency, so you can author and
 verify monitors under any host today. What's host-specific is the **adapter** that maps a host's
 own lifecycle events to AgentMon's delivery lifecycles (and, optionally, a native push surface like
-the Claude Code channel). That adapter ships today only for Claude Code; Codex and Cursor adapters
-are named, scoped **target** work with a defined contract each future adapter must satisfy — not
-yet implemented, and not overstated as available.
+the Claude Code channel). Claude Code and Codex CLI adapters are implemented.
 
-_Governing spec: 006 §11 (the multi-host adapter matrix, target status; see §11.1 for the contract
+_Governing spec: 006 §11 (the multi-host adapter matrix, current and target; see §11.1 for the contract
 every future host adapter must satisfy)._
 
 ## Learn more

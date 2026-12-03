@@ -101,7 +101,7 @@ describe('daemon input admission (002 §10.4)', () => {
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    firstSession = await callDaemon<{ id: string }>(
+    firstSession = await callDaemon(
       'session.open',
       {
         adapter: 'claude-code',

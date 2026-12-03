@@ -433,6 +433,14 @@ describe('buildJsonDiff — untrusted path escaping and bounding (issue #437 rev
 });
 
 describe('buildJsonDiff — performance (issue #437 review)', () => {
+  it('renders each added duplicate with its own key order', () => {
+    expect(
+      buildJsonDiff(
+        '[{"a":1,"b":2}]',
+        '[{"a":1,"b":2},{"b":2,"a":1},{"a":1,"b":2}]',
+      ),
+    ).toBe('+ added: {"a":1,"b":2}\n+ added: {"b":2,"a":1}');
+  });
   // REGRESSION: the no-identity array matcher previously did a full
   // JSON.stringify(sortKeysDeep(...)) of both elements PER PROBE (O(N*M)),
   // causing quadratic serialization work. Count that work directly so a
@@ -500,37 +508,86 @@ describe('buildJsonDiff — performance (issue #437 review)', () => {
       Array.prototype.shift = originalShift;
     }
   });
-  // Array-method-independent guard: shift, splice, and copying removals all
-  // increase elapsed work quadratically, even if they bypass the slot counter.
-  it('bounds duplicate-bucket growth using fastest samples at each size', () => {
-    function fastest(duplicateCount: number): number {
-      const duplicate = { a: 'same', b: 'same' };
-      const moved = { a: 'unique', b: 'unique' };
-      const duplicates = Array.from(
-        { length: duplicateCount },
-        () => duplicate,
+  // Count the elements that array-copying and element-moving operations touch
+  // in duplicate arrays, however those arrays were created: as the receiver,
+  // as a concat argument, or as an Array.from / spread source. Removing from
+  // the end touches no remaining element; front removal and per-match copies
+  // touch the whole remaining bucket, so they grow quadratically.
+  it('bounds duplicate-bucket array work linearly', () => {
+    const duplicateCount = 2_000;
+    const duplicate = { a: 'same', b: 'same' };
+    const moved = { a: 'unique', b: 'unique' };
+    const duplicates = Array.from({ length: duplicateCount }, () => duplicate);
+    const previous = JSON.stringify([...duplicates, moved]);
+    const current = JSON.stringify([moved, ...duplicates]);
+    let processedElements = 0;
+    const isDuplicateArray = (value: unknown): value is unknown[] => {
+      if (!Array.isArray(value)) return false;
+      const first: unknown = value[0];
+      return (
+        typeof first === 'object' &&
+        first !== null &&
+        'a' in first &&
+        first.a === 'same' &&
+        'b' in first &&
+        first.b === 'same'
       );
-      const previous = JSON.stringify([...duplicates, moved]);
-      const current = JSON.stringify([moved, ...duplicates]);
-      let best = Infinity;
-      for (let sample = 0; sample < 3; sample++) {
-        const start = performance.now();
-        // Sample operation: fixture construction is deliberately outside timing.
-        const diff = buildJsonDiff(previous, current);
-        const elapsed = performance.now() - start;
-        expect(diff).toContain('reordered');
-        best = Math.min(best, elapsed);
+    };
+    // Elements a splice moves or removes: everything from its start index on.
+    const spliceWork = (length: number, start: unknown): number => {
+      const index = Math.trunc(Number(start ?? 0)) || 0;
+      const from =
+        index < 0 ? Math.max(length + index, 0) : Math.min(index, length);
+      return length - from;
+    };
+    const prototypeMethods = [
+      'shift',
+      'unshift',
+      'splice',
+      'slice',
+      'filter',
+      'concat',
+      'copyWithin',
+      'map',
+      Symbol.iterator,
+    ] as const;
+    const originals = prototypeMethods.map((name) => {
+      const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, name);
+      if (!descriptor)
+        throw new Error(`Array.prototype has no ${String(name)}`);
+      return { name, descriptor };
+    });
+    try {
+      for (const { name, descriptor } of originals) {
+        const original = descriptor.value as (...args: unknown[]) => unknown;
+        Object.defineProperty(Array.prototype, name, {
+          ...descriptor,
+          value: function (this: unknown[], ...args: unknown[]) {
+            if (isDuplicateArray(this)) {
+              processedElements +=
+                name === 'splice'
+                  ? spliceWork(this.length, args[0])
+                  : this.length;
+            }
+            if (name === 'concat') {
+              for (const arg of args) {
+                if (isDuplicateArray(arg)) processedElements += arg.length;
+              }
+            }
+            return Reflect.apply(original, this, args);
+          },
+        });
       }
-      return best;
+      expect(buildJsonDiff(previous, current)).toContain('reordered');
+      // The linear passes over the input touch about 9N elements here; any
+      // per-match copy or front removal touches about N^2/2 (2,000,000), so a
+      // 32N budget separates them decisively without pinning pass counts.
+      expect(processedElements).toBeLessThanOrEqual(32 * duplicateCount);
+    } finally {
+      for (const { name, descriptor } of originals) {
+        Object.defineProperty(Array.prototype, name, descriptor);
+      }
     }
-    // Four times the input implies about 4x linear or 16x quadratic work.
-    // An 8x ceiling separates them with headroom; the fastest of three samples
-    // per size discards an isolated scheduling/GC pause on either side. This
-    // is still timing evidence, not proof against sustained unequal slowdowns.
-    // 25k/100k keeps the correct path modest while exposing bucket-copy costs.
-    const small = fastest(25_000);
-    const large = fastest(100_000);
-    expect(large / small).toBeLessThan(8);
   });
 });
 

@@ -13,6 +13,7 @@ import type {
   ObservationSource,
 } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
+import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 
 /** Source completion barriers control scheduling without replacing any runtime/admission method. */
@@ -90,7 +91,7 @@ function fixture(
         return first.promise;
       }
       if (calls === 2) {
-        successor = admissions().get(key);
+        successor = pollIdentity();
         secondStarted.resolve(undefined);
         return second.promise;
       }
@@ -178,14 +179,17 @@ function fixture(
       workspacePath: root,
     }),
   );
-  const key = JSON.stringify([root, 'held']);
-  function admissions() {
-    return (runtime as unknown as { pollAdmissions: Map<string, unknown> })
-      .pollAdmissions;
-  }
-  const policies = () =>
-    (runtime as unknown as { watchPolicies: Map<string, unknown> })
-      .watchPolicies;
+  const admission = sourceAdmissionFor(runtime);
+  const pollIdentity = () =>
+    admission
+      .snapshot()
+      .find(
+        ({ scope }) =>
+          scope.workspacePath === root && scope.monitorId === 'held',
+      )?.poll;
+  const pollCount = () =>
+    admission.snapshot().filter(({ poll }) => poll !== undefined).length;
+  const policyCount = () => admission.snapshot().length;
   const tick = () => {
     const task = runtime.tick(dir, root);
     tasks.push(task);
@@ -210,9 +214,9 @@ function fixture(
     registry,
     client,
     store,
-    key,
-    admissions,
-    policies,
+    pollIdentity,
+    pollCount,
+    policyCount,
     get calls() {
       return calls;
     },
@@ -285,7 +289,7 @@ for (const failure of ['ingest', 'observe', 'none'] as const) {
   it(`${failure} completion cannot remove a successor admission or permit a third source before it returns`, async () => {
     const f = fixture(failure);
     const { resultA, b } = await f.overlap();
-    const retained = f.admissions().get(f.key) === f.successor;
+    const retained = f.pollIdentity() === f.successor;
     const before = f.state();
     await f.tick();
     const callsBeforeB = f.calls;
@@ -314,15 +318,15 @@ for (const failure of ['ingest', 'observe', 'none'] as const) {
       failure === 'none' ? ['A', 'B', 'C'] : ['B', 'C'],
     );
     expect(persisted.snapshot?.content).toBe('C');
-    expect(f.admissions().size).toBe(0);
-    expect(f.policies().size).toBe(0);
+    expect(f.pollCount()).toBe(0);
+    expect(f.policyCount()).toBe(0);
   });
 }
 
 it('a failed predecessor cannot wake a watcher factory or admit its baseline batch through its successor poll', async () => {
   const f = fixture('ingest', true);
   const { resultA, b } = await f.overlap();
-  const retained = f.admissions().get(f.key) === f.successor;
+  const retained = f.pollIdentity() === f.successor;
   const before = f.state();
   await f.watch();
   await turns();
@@ -344,8 +348,8 @@ it('a failed predecessor cannot wake a watcher factory or admit its baseline bat
   expect(f.calls).toBe(2);
   expect(persisted.state.sourceState).toEqual({ cursor: 777 });
   expect(persisted.events).toEqual(['B']);
-  expect(f.admissions().size).toBe(0);
-  expect(f.policies().size).toBe(0);
+  expect(f.pollCount()).toBe(0);
+  expect(f.policyCount()).toBe(0);
 });
 
 it('successor exclusion remains local while healthy sibling and same-id foreign workspace polling progress', async () => {
@@ -370,7 +374,7 @@ it('successor exclusion remains local while healthy sibling and same-id foreign 
   );
   await f.runtime.tick(foreign, foreign);
   await f.tick();
-  const retained = f.admissions().get(f.key) === f.successor;
+  const retained = f.pollIdentity() === f.successor;
   const callsBeforeB = f.calls;
   const foreignState = f.store.getMonitorState('held', foreign);
   const siblingState = f.store.getMonitorState('sibling', f.root);
@@ -380,8 +384,8 @@ it('successor exclusion remains local while healthy sibling and same-id foreign 
   expect(f.state().sourceState).toEqual({ cursor: 2 });
   expect(foreignState.sourceState).toEqual({ cursor: 909 });
   expect(siblingState.sourceState).toEqual({ cursor: 909 });
-  expect(f.admissions().size).toBe(0);
-  expect(f.policies().size).toBe(0);
+  expect(f.pollCount()).toBe(0);
+  expect(f.policyCount()).toBe(0);
 });
 
 it('an error before ingestion starts still retires its own admission and permits ordinary polling recovery', async () => {
@@ -390,8 +394,8 @@ it('an error before ingestion starts still retires its own admission and permits
   expect(failed.erroredObservations.map((e) => e.message)).toEqual([
     'Owned observation access failure',
   ]);
-  expect(f.admissions().size).toBe(0);
-  expect(f.policies().size).toBe(0);
+  expect(f.pollCount()).toBe(0);
+  expect(f.policyCount()).toBe(0);
   expect(f.state().sourceState).toBeUndefined();
   const next = f.tick();
   await f.finish(next);
