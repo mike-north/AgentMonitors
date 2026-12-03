@@ -31,9 +31,6 @@ export const CI_WORKFLOW_PATH = join(
   'ci.yml',
 );
 
-/** Absolute path to the real, on-disk root `package.json` this module guards. */
-export const ROOT_PACKAGE_JSON_PATH = join(scriptDir, '..', 'package.json');
-
 /**
  * The job in `ci.yml` that must run `check:api-report`. This must be the
  * always-runs "Workspace Checks and Tests" job (no `pull_request`-path filter, no
@@ -43,6 +40,25 @@ export const ROOT_PACKAGE_JSON_PATH = join(scriptDir, '..', 'package.json');
  * would let an API-report-changing PR skip the check.
  */
 export const REQUIRED_JOB_ID = 'test';
+
+/**
+ * Require each workspace report command to run its corresponding target on
+ * the package projects. Keeping the accepted command shape narrow ensures a
+ * successful no-op cannot stand in for dispatching the report tasks.
+ *
+ * @internal
+ * @param {Record<string, string>} scripts
+ * @param {'check:api-report' | 'fix:api-report'} target
+ */
+export function assertRootApiReportDispatch(scripts, target) {
+  const command = scripts[target];
+  const expected = `NX_TUI=false nx run-many --target=${target} --exclude=agentmonitors-workspace`;
+  if (command !== expected && command !== `${expected} --parallel=1`) {
+    throw new Error(
+      `Root ${target} must dispatch the ${target} package target`,
+    );
+  }
+}
 
 /**
  * @typedef {{ run?: string; uses?: string; name?: string; if?: unknown; 'continue-on-error'?: unknown }} WorkflowStep
@@ -65,100 +81,6 @@ function stepsMatching(job, pattern) {
   return steps.filter(
     (step) => typeof step.run === 'string' && pattern.test(step.run),
   );
-}
-
-/**
- * Root npm scripts that fan an api-report target out across every published
- * package via `nx run-many`. Both MUST run serially — see
- * `assertApiReportRunManyIsSerial` for why.
- */
-export const API_REPORT_RUN_MANY_SCRIPTS = [
-  'check:api-report',
-  'fix:api-report',
-];
-
-/**
- * @typedef {{ scripts?: Record<string, string> }} RootPackageJson
- */
-
-/**
- * Split a shell script string into its individual chained commands (on
- * `&&`, `||`, `;`, or a newline). Used so `--parallel=1` can be verified as
- * part of the SAME `nx run-many --target=...` invocation it's meant to
- * guard, rather than matching anywhere in the whole script string — a bare
- * `/--parallel(?:=|\s+)1\b/.test(script)` over the entire script would be
- * satisfied by an unrelated `--parallel=1` on a totally different command
- * chained into the same line, without the actual `--target=check:api-report`
- * (or `fix:api-report`) invocation being serialized at all.
- *
- * @param {string} script
- * @returns {string[]}
- */
-function splitChainedCommands(script) {
-  return script.split(/&&|\|\||;|\n/);
-}
-
-/**
- * @param {string} value
- * @returns {string}
- */
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * Validate that the root `check:api-report`/`fix:api-report` npm scripts
- * invoke `nx run-many --target=<name>` with `--parallel=1` on that SAME
- * invocation (not merely present somewhere else in the script string).
- *
- * These scripts fan an api-report target out across every published package.
- * Each package's `check:api-report`/`fix:api-report` script independently
- * re-emits its own declarations (`tsup && tsc -p tsconfig.build.json`) before
- * invoking API Extractor — and `@agentmonitors/core`'s `build` target (which
- * every plugin's `^build` dependency pulls in, since a plugin's
- * declarations import core's `dist/rollup.d.ts`) writes into that same
- * project's `dist/` folder. Without `--parallel=1`, nx schedules
- * `core:build` (needed transitively for the plugins) concurrently with
- * `core:check:api-report` (requested directly) — two independent processes
- * racing to write `libs/core/dist/*`, observed as a transient `ENOENT:
- * no such file or directory, unlink '.../dist/index.d.ts.map'` (issue #285).
- *
- * @param {RootPackageJson} pkg
- */
-export function assertApiReportRunManyIsSerial(pkg) {
-  const scripts = pkg.scripts;
-  if (!scripts || typeof scripts !== 'object') {
-    throw new Error('package.json has no top-level "scripts" section');
-  }
-
-  const problems = API_REPORT_RUN_MANY_SCRIPTS.filter((name) => {
-    const script = scripts[name];
-    if (typeof script !== 'string') {
-      return true;
-    }
-    const targetPattern = new RegExp(`--target=${escapeRegExp(name)}(?:\\s|$)`);
-    const invocations = splitChainedCommands(script).filter((command) =>
-      targetPattern.test(command),
-    );
-    if (invocations.length === 0) {
-      // The script never even invokes `nx run-many --target=<name>` — a
-      // different, more specific failure than a missing `--parallel=1`,
-      // but still a reason to reject this script.
-      return true;
-    }
-    return !invocations.every((command) =>
-      /--parallel(?:=|\s+)1\b/.test(command),
-    );
-  });
-  if (problems.length > 0) {
-    throw new Error(
-      `package.json script(s) ${problems.map((n) => `"${n}"`).join(', ')} ` +
-        'must invoke `nx run-many --target=<name>` with `--parallel=1` on ' +
-        "that same invocation — without it, a package's own api-report " +
-        "check races that same package's `build` target when a sibling " +
-        'package pulls it in via `^build` (issue #285)',
-    );
-  }
 }
 
 /**

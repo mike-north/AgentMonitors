@@ -625,6 +625,31 @@ Exits 1 on: file not found, parse error, unknown source, observation exception,
 `no-files-matched`, or absent/null initial state from a stateful source. Exits 0 on successful
 dry-run, including genuine quiet/no-change runs where the source matched its scope.
 
+### Bounded numeric options
+
+**Status:** Current.
+
+`daemon run --poll-ms` / `--reap-after-ms`, `verify --timeout-ms`,
+`monitor explain --history-limit` / `--event-limit`, and `monitor history --limit`
+accept only plain decimal digits within their inclusive option-table ranges. Fractions,
+signs, exponent notation, partly numeric strings and out-of-range values are rejected.
+Every occurrence is checked in command-line order. The first invalid value is reported.
+If all values are valid, the last occurrence of each flag takes effect.
+Omission keeps each documented default, including the monitor-derived verification budget.
+The row-count cap of `1000` applies at the CLI boundary; IPC limits are unchanged.
+
+Invalid input exits with code `1` before monitor discovery, local-state resolution, daemon
+connection/startup, or file writes. The only output in text/toon format is one stderr line:
+`Error: <flag> must be a whole number from <min> to <max> (got "<value>").`
+Commands supporting JSON format instead write one stdout line, `{"error":"<same message without Error: prefix>"}`,
+with empty stderr. The raw value is JSON-escaped so the diagnostic always occupies one line.
+`daemon run` retains text-only stderr errors; `verify` retains its existing `text` and `json` formats.
+
+For example, `monitor history --limit 1junk` MUST reject the value rather than return one row,
+while `daemon run --reap-after-ms 0` MUST retain zero and disable idle reaping.
+`apps/cli/src/commands/numeric-options.integration.test.ts` enforces the ranges, exact output,
+unchanged defaults, accepted boundaries and absence of side effects before rejection.
+
 ### `monitor history` — Observation audit trail
 
 **Status:** Fully implemented (socket with a no-daemon in-process DB fallback).
@@ -674,7 +699,7 @@ agentmonitors monitor history [monitorId] [--socket <path>] [--workspace <path>]
 | `[monitorId]`        | —                   | Filter to a single monitor id                                                                                                   |
 | `--socket <path>`    | resolved default    | Unix domain socket path for the daemon                                                                                          |
 | `--workspace <path>` | current working dir | Opt-in row filter to one workspace's history (issue #345/#307) — also selects which workspace's daemon/db to reach (issue #374) |
-| `--limit <n>`        | `50`                | Maximum rows (newest first)                                                                                                     |
+| `--limit <n>`        | `50`                | Maximum rows (newest first), a whole number from `1` to `1000` inclusive                                                        |
 | `--format`           | auto (see §1)       | `toon`, `text` (one row per line), or `json`                                                                                    |
 
 **`--dir` is intentionally NOT accepted here (issue #420 P5).** `init`, `validate`, and `monitor
@@ -722,8 +747,8 @@ agentmonitors monitor explain <monitorId> [--dir <path>] [--workspace <path>] [-
 | `--dir <path>`        | `.claude/monitors`  | Directory containing monitor definitions                                                          |
 | `--workspace <path>`  | current working dir | Workspace path used for session projection, and (issue #374) which workspace's daemon/db to reach |
 | `--socket <path>`     | resolved default    | Unix domain socket path for the daemon                                                            |
-| `--history-limit <n>` | `10`                | Observation history rows included in structured output                                            |
-| `--event-limit <n>`   | `10`                | Materialized event rows included in structured output                                             |
+| `--history-limit <n>` | `10`                | Observation history rows included in structured output; whole number from `1` to `1000` inclusive |
+| `--event-limit <n>`   | `10`                | Materialized event rows included in structured output; whole number from `1` to `1000` inclusive  |
 | `--format`            | auto (see §1)       | `toon`, `text` (stage summary), or `json` (full report)                                           |
 
 JSON/toon `events[]` are `MonitorEventRecord`s and carry the same `acquiredAt` field as
@@ -1080,7 +1105,7 @@ leaving it to its one-minute recheck. Which path applies depends on how far the 
 it takes effect on the next tick.` first.
 - **A daemon accepted the request but no reply arrived** (the wait above ran out, or the
   connection closed first): the daemon may already have applied the repair, or may still apply it
-  once it reads the request, so the outcome is unknown. The command writes nothing, exits 1 and prints
+  once it reads the request, so the outcome is unknown. The command writes nothing, exits 3 and prints
   ``<Re-arm|Skip> outcome unknown for retry <id> of monitor <monitorId> in workspace <path>: the
 daemon received the request but no reply arrived (<cause>). The <re-arm|skip> may already have
 been applied, or may still be applied; nothing was written to the store from here. Check with `<explain command>` or
@@ -1352,9 +1377,9 @@ agentmonitors daemon run [monitorsDir] [options]
 | ---------------------- | --------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[monitorsDir]`        | positional (optional) | `.claude/monitors`                | Directory containing `MONITOR.md` files                                                                                                                                                                                          |
 | `--workspace <path>`   | string                | `process.cwd()`                   | Workspace path for session projection and per-workspace db/socket resolution (resolved to an absolute path)                                                                                                                      |
-| `--poll-ms <ms>`       | number (string)       | `30000`                           | Polling interval in milliseconds                                                                                                                                                                                                 |
+| `--poll-ms <ms>`       | number (string)       | `30000`                           | Polling interval in milliseconds; whole number from `1` to `2147483647` inclusive                                                                                                                                                |
 | `--socket <path>`      | string                | resolved default                  | Unix domain socket path for the daemon                                                                                                                                                                                           |
-| `--reap-after-ms <ms>` | number (string)       | `300000`                          | Stop after this many ms with no active sessions; `0` disables idle reaping                                                                                                                                                       |
+| `--reap-after-ms <ms>` | number (string)       | `300000`                          | Whole number from `0` to `2147483647` inclusive, in ms with no active sessions; `0` disables idle reaping                                                                                                                        |
 | `--detach`             | boolean               | `false`                           | Run the daemon in the background and return (issue #389 P1); see **Background mode** below                                                                                                                                       |
 | `--log <path>`         | string                | `<workspace data dir>/daemon.log` | With `--detach`, append the backgrounded daemon's stdout+stderr here (created if missing). **Requires `--detach`** — given without it, the command errors rather than silently discarding the flag (issue #389 review finding 3) |
 
@@ -2916,7 +2941,7 @@ agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
 | `--manual`               | off (auto-trigger)             | Skip the auto-trigger; prompt the operator to make the change and watch for it (for sources `verify` can't fabricate a change for). **Blocks and does not read stdin** — see "Trigger modes". Mutually exclusive with `--trigger-cmd`.                                                                                                            |
 | `--trigger-cmd <shell>`  | off (auto-trigger)             | **Decoupled trigger.** After baseline, `verify` runs this shell command itself (via the OS default shell — `/bin/sh -c` on POSIX — `cwd` = the workspace) to cause the watched change, then observes/materializes/delivers. One self-contained, non-interactive run for a source `verify` can't auto-trigger. Mutually exclusive with `--manual`. |
 | `--use-workspace-daemon` | off (isolated)                 | Run against the workspace's real daemon/db (booting a detached one if needed) and **leave it running**, so a follow-up `doctor` reflects the delivery. Requires an enabled workspace.                                                                                                                                                             |
-| `--timeout-ms <ms>`      | derived (see Budget)           | Override the **post-trigger** detection budget, in milliseconds (matches the `--poll-ms` / `--reap-after-ms` unit-suffixed convention).                                                                                                                                                                                                           |
+| `--timeout-ms <ms>`      | derived (see Budget)           | Override the **post-trigger** detection budget, a whole number from `1` to `2147483647` inclusive in milliseconds (matches the `--poll-ms` / `--reap-after-ms` unit-suffixed convention).                                                                                                                                                         |
 | `--format <format>`      | `text`                         | Output format: `text`, `json`.                                                                                                                                                                                                                                                                                                                    |
 
 ### Trigger modes
@@ -3178,24 +3203,59 @@ static health checks — it proves the _dynamic_ delivery path the checks can't 
 
 ### General conventions
 
-| Condition                           | Exit code                        | Output target                                       |
-| ----------------------------------- | -------------------------------- | --------------------------------------------------- |
-| Success                             | `0`                              | —                                                   |
-| Validation/argument error           | `1` (via `process.exitCode = 1`) | stderr (text) or stdout (JSON `{ "error": "..." }`) |
-| Daemon socket unavailable / timeout | `1`                              | stderr                                              |
-| Unknown source / parse failure      | `1`                              | stderr or JSON error                                |
-| Placeholder command invoked         | `1`                              | stderr                                              |
+| Condition                                                           | Exit code                        | Output target                                       |
+| ------------------------------------------------------------------- | -------------------------------- | --------------------------------------------------- |
+| Success                                                             | `0`                              | —                                                   |
+| Validation/argument error                                           | `1` (via `process.exitCode = 1`) | stderr (text) or stdout (JSON `{ "error": "..." }`) |
+| Nine manual socket commands: connection failed before request write | `1`                              | stderr                                              |
+| Nine manual socket commands: request written, no reply              | `3`                              | stderr                                              |
+| Unknown source / parse failure                                      | `1`                              | stderr or JSON error                                |
+| Placeholder command invoked                                         | `1`                              | stderr                                              |
 
 ### Error output routing
 
-All commands that support `--format json` use `reportError()` (`apps/cli/src/output.ts`) for errors:
+The usual `reportError()` (`apps/cli/src/output.ts`) routing for commands that support `--format json` is:
 
 - **JSON mode:** writes `{ "error": "<message>" }` to **stdout** (so JSON consumers get a consistent channel) and sets `process.exitCode = 1`.
 - **Text mode:** writes `Error: <message>` to **stderr** and sets `process.exitCode = 1`.
 
+For manual socket commands (`session open|close|list`, `events ack|list`, `hook claim`, and
+`watch declare|cancel|list`), transport failures always use stderr text, even with `--format json`.
+Before a request is written, the existing workspace-daemon remediation is unchanged (exit 1).
+After a request is written, a timeout, socket error or close without a reply exits 3:
+
+Mutations print the following message. Action labels are `Session open`, `Session close`,
+`Events ack`, `Hook claim`, `Watch declare`, and `Watch cancel`.
+
+```text
+<Action> outcome unknown: the daemon received the request but no reply arrived (<cause>). It may already have been applied, or may still be applied. Check with `<check command>` before running it again.
+```
+
+Reads print:
+
+```text
+Request to the AgentMon daemon at <socket> got no reply (<cause>); the daemon is running but did not answer.
+```
+
+The socket is the resolved target of the request, even if workspace coordination changes before
+the failure is reported.
+
+The inspection commands are `agentmonitors session list` for session mutations,
+`agentmonitors events list --session <id> --unread` for acknowledgment,
+`agentmonitors events list --session <id>` for claiming, and `agentmonitors watch list --session <id>` for
+watch mutations. Each includes `--socket <path>` for the endpoint contacted by the mutation.
+An absolute socket path stays as given. For a relative socket path, the check uses an absolute
+spelling if it fits the Unix socket length limit. Otherwise, it first changes to the original
+working directory and uses the original relative path.
+These diagnostics never report that no daemon is running and never retry the request.
+
+`monitor retry` also exits 3 for an unknown outcome, routing text errors to stderr and JSON
+errors to stdout, with its scoped inspection commands (§6). Unanswered `monitor explain` and
+`doctor` requests exit 1; in JSON mode their error appears on stdout.
+
 ### Commands that use `process.exitCode` (not `process.exit`)
 
-All commands set `process.exitCode = 1` rather than calling `process.exit(1)`. This allows in-flight async operations and Node.js cleanup handlers to complete before the process terminates.
+Errors set `process.exitCode` (1 for failures, 3 for the unknown outcomes above) rather than calling `process.exit()`. This allows in-flight async operations and Node.js cleanup handlers to complete before the process terminates.
 
 ### Daemon socket timeout
 

@@ -187,3 +187,6 @@ friction-log.md
 .claude/worktrees/
 .Codex/
 .codex/
+
+# Generated history shares the entry directory so all relative links keep their base.
+/docs/specs/changelog/HISTORY.generated.md

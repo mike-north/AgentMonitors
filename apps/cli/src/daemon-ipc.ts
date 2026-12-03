@@ -44,7 +44,8 @@ import { resolveDataRoot } from './workspace-paths.js';
 
 export type { DaemonStatusResult } from './daemon-replies.js';
 
-const MAX_UNIX_SOCKET_PATH_LENGTH = 100;
+/** Socket arguments above this length are redirected to a shorter path. @internal */
+export const MAX_UNIX_SOCKET_PATH_LENGTH = 100;
 
 const daemonResponseSchema = z.object({
   id: z.string(),
@@ -122,6 +123,8 @@ export class DaemonConnectionError extends Error {
     message: string,
     readonly cause?: unknown,
     requestSent = false,
+    /** The resolved target of this attempt, independent of later workspace edits. */
+    readonly socketPath?: string,
   ) {
     super(message);
     this.requestSent = requestSent;
@@ -909,6 +912,7 @@ export async function callDaemonAtSocket<M extends DaemonMethod>(
           `Hook deadline reached at ${socketPath}`,
           undefined,
           requestSent,
+          socketPath,
         ),
       );
     };
@@ -932,6 +936,7 @@ export async function callDaemonAtSocket<M extends DaemonMethod>(
           `Timed out waiting for AgentMon daemon at ${socketPath}`,
           undefined,
           requestSent,
+          socketPath,
         ),
       );
     });
@@ -947,6 +952,7 @@ export async function callDaemonAtSocket<M extends DaemonMethod>(
           error instanceof Error ? error.message : String(error),
           error,
           requestSent,
+          socketPath,
         ),
       );
     });
@@ -959,6 +965,7 @@ export async function callDaemonAtSocket<M extends DaemonMethod>(
           `AgentMon daemon at ${socketPath} closed the connection without a reply`,
           undefined,
           requestSent,
+          socketPath,
         ),
       );
     });

@@ -36,9 +36,11 @@ Use this map to decide relevance:
 - [`roadmap.md`](docs/specs/roadmap.md) — known current→target gaps ·
   [`glossary.md`](docs/specs/glossary.md) — terminology
 
-When you change behavior, update the matching numbered doc and add a
-[`spec-changelog.md`](docs/specs/spec-changelog.md) entry (process in
+When you change behavior, update the matching numbered doc and add one new entry file under
+[`docs/specs/changelog/`](docs/specs/spec-changelog.md) (process in
 [`004`](docs/specs/004-validation-testing.md) §5–6).
+`pnpm specs:changelog` creates the ignored `docs/specs/changelog/HISTORY.generated.md`
+view by concatenating entry bytes. Edit entries, never the generated view.
 
 ## Commands
 
@@ -85,6 +87,12 @@ Note: every published TypeScript package (`@agentmonitors/core`, `plugins/source
 API report (`<package>/api-report/*.api.md`). Changing a package's **public** API requires
 regenerating its report (`pnpm --filter <package> run fix:api-report`) and committing the diff, or CI's
 `pnpm check:api-report` (no `--local`) fails.
+Report checks run only API Extractor after Nx builds the package and its dependencies. The report
+config disables declaration rollups, so concurrent checks consume `dist/` without writing it;
+the build config still emits the published `dist/public.d.ts`. Regeneration uses the same report
+config with `--local`, after the same Nx build prerequisites, and only updates reports.
+Direct package-script invocations bypass Nx and require a prior build; the root
+`pnpm fix:api-report` command schedules those builds automatically.
 
 ## Invariants to respect
 
