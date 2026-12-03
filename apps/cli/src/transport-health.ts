@@ -977,7 +977,13 @@ function heartbeatProblems(
     // the hook path delivers meanwhile.
     const route = channelRouteOf(heartbeat);
     if (route.state !== 'confirmed') {
+      // Evidence loss after confirmation stops this process even if the
+      // transcript subsequently becomes readable again.
+      const lostTranscript =
+        route.evidence === 'no-transcript' &&
+        route.lastConfirmedAt !== undefined;
       const stuck =
+        lostTranscript ||
         route.evidence === 'unconfirmed-push' ||
         route.evidence === 'push-failed';
       problems.push({
@@ -988,13 +994,15 @@ function heartbeatProblems(
           (stuck
             ? 'The hook path delivers for the rest of this channel process.'
             : 'The hook path delivers until a push is confirmed.'),
-        remediation: stuck
-          ? `Start Claude Code with \`claude ${CHANNEL_DEV_FLAG}\` (or add the plugin to the approved channel allowlist) so the host registers the channel; the hook transport keeps delivering meanwhile.`
-          : route.evidence === 'unreported'
-            ? 'Start a new Claude Code session so the channel server respawns on the current build; the hook transport keeps delivering meanwhile.'
-            : 'No action needed: the first delivery the host confirms proves the route. If it stays unproven, start Claude Code with `claude ' +
-              CHANNEL_DEV_FLAG +
-              '`; the hook transport keeps delivering meanwhile.',
+        remediation: lostTranscript
+          ? 'Start a new Claude Code session in this workspace to restart the channel server after the transcript becomes readable.'
+          : stuck
+            ? `Start Claude Code with \`claude ${CHANNEL_DEV_FLAG}\` (or add the plugin to the approved channel allowlist) so the host registers the channel; the hook transport keeps delivering meanwhile.`
+            : route.evidence === 'unreported'
+              ? 'Start a new Claude Code session so the channel server respawns on the current build; the hook transport keeps delivering meanwhile.'
+              : 'No action needed: the first delivery the host confirms proves the route. If it stays unproven, start Claude Code with `claude ' +
+                CHANNEL_DEV_FLAG +
+                '`; the hook transport keeps delivering meanwhile.',
       });
     }
   }

@@ -45,7 +45,11 @@ export type FailureKind =
  * §4.5.2). verify never pushes on the host channel — it proves delivery
  * through an isolated session — so its own PASS says nothing about this.
  */
-export type VerifyChannelRoute = 'not-running' | 'unproven' | 'confirmed';
+export type VerifyChannelRoute =
+  | 'unavailable'
+  | 'not-running'
+  | 'unproven'
+  | 'confirmed';
 
 export interface VerifyResult {
   ok: boolean;
@@ -60,8 +64,9 @@ export interface VerifyResult {
 }
 
 const CHANNEL_ROUTE_TEXT: Record<VerifyChannelRoute, string> = {
-  'not-running': 'not running (hooks deliver)',
-  unproven: 'unproven (no push confirmed by the host; hooks deliver)',
+  unavailable: 'unavailable (could not read the transport registry)',
+  'not-running': 'not running',
+  unproven: 'unproven',
   confirmed: 'confirmed (the host confirmed a push in this channel process)',
 };
 

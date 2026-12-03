@@ -9,7 +9,7 @@
  *
  * Run it under Claude Code twice — once with and once without
  * `--dangerously-load-development-channels server:amprobe` — and look for a
- * `queue-operation` / `enqueue` transcript entry carrying the id. The recipe
+ * channel-origin user transcript entry carrying the id. The recipe
  * is in docs/uat/channel-transport.md, "Part C".
  *
  * If PROBE_LOG is set, the pushed id is appended there so the run can be

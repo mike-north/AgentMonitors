@@ -5,9 +5,9 @@
  * A resolved `notification()` is not evidence: a host with no channel
  * listener drops the event and still reports success (006 §12.6). The channel
  * therefore commits a delivery only once the host's own record shows it
- * accepted the push — for Claude Code, the `enqueue` entry the host appends to
- * the session transcript, matched on the push's delivery id by the Claude
- * adapter's {@link scanClaudeTranscriptForChannelPush}.
+ * accepted the push. Claude Code 2.1.335 appends a channel-origin user entry
+ * to the session transcript. The Claude adapter matches its server and
+ * delivery id with {@link scanClaudeTranscriptForChannelPush}.
  *
  * This module is the file-system half of that check, and is deliberately
  * narrow:
@@ -17,18 +17,17 @@
  * - **Only appended bytes.** The read offset is the file's size just before
  *   the push; nothing earlier is ever read.
  * - **Bounded.** At most {@link CHANNEL_CONFIRM_MAX_SCAN_BYTES} are scanned and
- *   the wait ends after {@link CHANNEL_CONFIRM_BOUND_MS}, well inside the
- *   delivery reservation's own ceiling, so an unconfirmed push is released
- *   while its rows are still leased.
+ *   send and confirmation share {@link CHANNEL_CONFIRM_BOUND_MS}, well
+ *   inside the delivery reservation's ceiling.
  * - **Nothing kept.** Bytes are scanned and dropped; nothing from the
- *   transcript is stored, logged or returned beyond the boolean verdict.
+ *   transcript is stored, logged or returned.
  *
- * Any failure — no recorded path, a missing or replaced file, a read error, a
- * truncated file, the scan cap — is an unconfirmed push, never a confirmed
- * one. An unconfirmed push is released, and the hook path delivers (PP1).
+ * A missing source prevents a send. An evidence failure after sending leaves
+ * the push unconfirmed and returns the monitor work to the hook path (PP1).
  */
 
 import {
+  type BigIntStats,
   closeSync,
   constants,
   fstatSync,
@@ -40,10 +39,8 @@ import { scanClaudeTranscriptForChannelPush } from '@agentmonitors/core';
 import { readHostTranscriptPath } from './host-evidence-record.js';
 
 /**
- * How long a push waits for host confirmation. Claude Code records the
- * `enqueue` when the event arrives (observed `enqueue`→`dequeue` gaps are a
- * few milliseconds); the bound covers the host's write buffering with a wide
- * margin while staying far below `DEFAULT_DELIVERY_RESERVATION_TTL_MS` (30s).
+ * Time available for both sending a push and observing the host's evidence.
+ * This leaves time to release the rows within the 30-second delivery lease.
  */
 export const CHANNEL_CONFIRM_BOUND_MS = 5_000;
 
@@ -57,17 +54,26 @@ export const CHANNEL_CONFIRM_POLL_MS = 200;
  */
 export const CHANNEL_CONFIRM_MAX_SCAN_BYTES = 8 * 1024 * 1024;
 
-/** One push's outstanding confirmation. */
+/**
+ * Whether a send failed outright or produced usable host evidence in time.
+ * @internal
+ */
+export type ChannelPushResult = 'confirmed' | 'unconfirmed' | 'push-failed';
+
+/**
+ * An opened evidence source, owned by a single delivery cycle.
+ * @internal
+ */
 export interface PendingChannelConfirmation {
-  /** Resolves `true` only once the host's acceptance of this push is seen. */
-  wait(): Promise<boolean>;
+  /** Send once and confirm within a single deadline. */
+  wait(push: () => Promise<void>): Promise<ChannelPushResult>;
+  /** Release the descriptor even if the cycle never reaches the send. */
+  close(): void;
 }
 
 /**
- * Starts a confirmation for one push. Called just before the push, so the
- * evidence it waits for is only what the host writes afterwards. Returns
- * `undefined` when no usable evidence source exists for this session, in
- * which case the channel does not push at all.
+ * Opens the session's evidence source before any delivery work is reserved.
+ * A missing or unreadable source leaves the delivery available to hooks.
  */
 export interface ChannelPushConfirmer {
   begin(deliveryId: string): PendingChannelConfirmation | undefined;
@@ -101,32 +107,71 @@ const OPEN_FLAGS =
   (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0) |
   (typeof constants.O_NONBLOCK === 'number' ? constants.O_NONBLOCK : 0);
 
-/** The transcript's current size, or `undefined` if it is not a regular file. */
-function regularFileSize(transcriptPath: string): number | undefined {
+/** Open a regular transcript and pin its identity for the delivery cycle. */
+function openTranscript(transcriptPath: string): number | undefined {
+  let fd: number | undefined;
   try {
-    const stat = lstatSync(transcriptPath);
-    return stat.isFile() ? stat.size : undefined;
+    const named = lstatSync(transcriptPath, { bigint: true });
+    if (!named.isFile()) return undefined;
+    fd = openSync(transcriptPath, OPEN_FLAGS);
+    if (sameTranscript(named, fstatSync(fd, { bigint: true }))) return fd;
+  } catch {
+    // A missing or unreadable transcript cannot serve as evidence.
+  }
+  if (fd !== undefined) closeTranscript(fd);
+  return undefined;
+}
+
+/** Verify that the path still names the regular file held by the descriptor. */
+function sameTranscript(named: BigIntStats, opened: BigIntStats): boolean {
+  return (
+    named.isFile() &&
+    opened.isFile() &&
+    named.dev === opened.dev &&
+    named.ino === opened.ino
+  );
+}
+
+/** Loss of the path or an identity change invalidates the saved offset. */
+function transcriptSize(
+  fd: number,
+  transcriptPath: string,
+): number | undefined {
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    const named = lstatSync(transcriptPath, { bigint: true });
+    const size = Number(opened.size);
+    return sameTranscript(named, opened) && Number.isSafeInteger(size)
+      ? size
+      : undefined;
   } catch {
     return undefined;
   }
 }
 
+/** Close a read-only descriptor on every terminal path. */
+function closeTranscript(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // Closing a read-only descriptor cannot lose data.
+  }
+}
+
 /**
- * Read up to `limit` bytes of `transcriptPath` starting at `offset`. Returns
- * `undefined` on any error, if the file is no longer a regular file, or if it
- * shrank below `offset` (truncated or replaced).
+ * Read appended bytes through the already opened descriptor. Missing,
+ * replaced or truncated transcripts supply no evidence.
  */
 function readAppended(
+  fd: number,
   transcriptPath: string,
   offset: number,
   limit: number,
 ): Buffer | undefined {
-  let fd: number | undefined;
   try {
-    fd = openSync(transcriptPath, OPEN_FLAGS);
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size < offset) return undefined;
-    const length = Math.min(stat.size - offset, limit);
+    const size = transcriptSize(fd, transcriptPath);
+    if (size === undefined || size < offset) return undefined;
+    const length = Math.min(size - offset, limit);
     const buffer = Buffer.alloc(length);
     let read = 0;
     while (read < length) {
@@ -137,23 +182,16 @@ function readAppended(
     return buffer.subarray(0, read);
   } catch {
     return undefined;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Closing a read-only descriptor cannot lose data.
-      }
-    }
   }
 }
 
 /**
- * The Claude Code confirmer: waits for the session transcript's `enqueue`
- * entry carrying the push's delivery id.
+ * Confirm a Claude Code push using a channel-origin transcript entry from the
+ * MCP server serving the bound session.
  */
 export function createTranscriptConfirmer(
   hostSessionId: string,
+  serverName: string,
   options: TranscriptConfirmerOptions = {},
 ): ChannelPushConfirmer {
   const boundMs = options.boundMs ?? CHANNEL_CONFIRM_BOUND_MS;
@@ -167,43 +205,81 @@ export function createTranscriptConfirmer(
     begin(deliveryId) {
       const transcriptPath = resolvePath(hostSessionId);
       if (transcriptPath === undefined) return undefined;
-      const startSize = regularFileSize(transcriptPath);
-      if (startSize === undefined) return undefined;
+      const fd = openTranscript(transcriptPath);
+      if (fd === undefined) return undefined;
+      let closed = false;
 
       return {
-        async wait() {
+        close() {
+          if (closed) return;
+          closed = true;
+          closeTranscript(fd);
+        },
+        async wait(push) {
+          if (closed) return 'unconfirmed';
+          const startSize = transcriptSize(fd, transcriptPath);
+          if (startSize === undefined) return 'unconfirmed';
           const deadline = now() + boundMs;
-          let offset = startSize;
-          let scanned = 0;
-          // A delayed poll cannot prove the host accepted the push in time.
-          while (now() < deadline) {
-            const appended = readAppended(
-              transcriptPath,
-              offset,
-              maxScanBytes - scanned,
-            );
-            if (appended === undefined) return false;
-            const result = scanClaudeTranscriptForChannelPush(appended, {
-              deliveryId,
-              hostSessionId,
-            });
-            if (result.confirmed) return now() < deadline;
-            offset += result.consumedBytes;
-            scanned += result.consumedBytes;
-            // A partial line that already fills the remaining budget can never
-            // complete inside it.
-            if (
-              scanned >= maxScanBytes ||
-              (result.consumedBytes === 0 &&
-                appended.length >= maxScanBytes - scanned)
-            ) {
-              return false;
+          const withinDeadline = () => !closed && now() < deadline;
+          const attempt = async (): Promise<ChannelPushResult> => {
+            try {
+              await push();
+            } catch {
+              return withinDeadline() ? 'push-failed' : 'unconfirmed';
             }
-            const remaining = deadline - now();
-            if (remaining <= 0) return false;
-            await sleep(Math.min(pollMs, remaining));
+            let offset = startSize;
+            let scanned = 0;
+            // A late send or delayed poll cannot revive the reservation.
+            while (withinDeadline()) {
+              const appended = readAppended(
+                fd,
+                transcriptPath,
+                offset,
+                maxScanBytes - scanned,
+              );
+              if (appended === undefined) return 'unconfirmed';
+              const result = scanClaudeTranscriptForChannelPush(appended, {
+                deliveryId,
+                hostSessionId,
+                serverName,
+              });
+              if (result.confirmed) {
+                const size = transcriptSize(fd, transcriptPath);
+                return size !== undefined &&
+                  size >= offset + result.consumedBytes &&
+                  withinDeadline()
+                  ? 'confirmed'
+                  : 'unconfirmed';
+              }
+              offset += result.consumedBytes;
+              scanned += result.consumedBytes;
+              // A partial line that fills the remaining budget cannot complete.
+              if (
+                scanned >= maxScanBytes ||
+                (result.consumedBytes === 0 &&
+                  appended.length >= maxScanBytes - scanned)
+              )
+                return 'unconfirmed';
+              const remaining = deadline - now();
+              if (remaining <= 0) return 'unconfirmed';
+              await sleep(Math.min(pollMs, remaining));
+            }
+            return 'unconfirmed';
+          };
+          // A backpressured send may never settle. The deadline releases the
+          // caller independently, and the clock also rejects late evidence if
+          // the event loop processes it before the timer callback.
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeout = new Promise<ChannelPushResult>((resolve) => {
+            timer = setTimeout(() => {
+              resolve('unconfirmed');
+            }, boundMs);
+          });
+          try {
+            return await Promise.race([attempt(), timeout]);
+          } finally {
+            clearTimeout(timer);
           }
-          return false;
         },
       };
     },

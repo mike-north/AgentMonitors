@@ -42,6 +42,7 @@ import {
   createTranscriptConfirmer,
   type ChannelPushConfirmer,
 } from '../channel-push-confirmation.js';
+import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import { claimDeliveryClient } from '../runtime-client.js';
 import { epoch, fixture } from './ingress-harness.test-support.js';
 import {
@@ -8779,7 +8780,7 @@ describe('channel serve workspace-socket resolution (issue #358)', () => {
 // Drives the real `channel serve` subprocess over MCP, with a real daemon and
 // the real SessionStart hook recording the session transcript path. The test
 // plays the host: when a `<channel>` push arrives it either appends the
-// `queue-operation`/`enqueue` entry Claude Code writes when its channel
+// channel-origin user entry Claude Code writes when its channel
 // listener accepts an event (a registered listener), or writes nothing (a
 // host that loaded the server without a listener, 006 §12.6).
 // ---------------------------------------------------------------------------
@@ -8966,7 +8967,7 @@ describe('channel serve host confirmation (issue #535)', () => {
     rmSync(f.ws, { recursive: true, force: true });
   }
 
-  it('a push the host records as enqueued is committed and the route reads confirmed', async () => {
+  it('a push the host records as a channel message is committed and the route reads confirmed', async () => {
     const f = serveFixture('ok');
     let client: Client | undefined;
     const ids: string[] = [];
@@ -8976,13 +8977,7 @@ describe('channel serve host confirmation (issue #535)', () => {
         ids.push(id);
         appendFileSync(
           f.transcriptPath,
-          `${JSON.stringify({
-            type: 'queue-operation',
-            operation: 'enqueue',
-            timestamp: '2026-11-23T17:05:48.034Z',
-            sessionId: f.hostSessionId,
-            content: `<channel source="plugin:agentmonitors:agentmonitors" event_count="1" delivery_id="${id}">\n1. update\n</channel>`,
-          })}\n`,
+          channelTranscriptLine(f.hostSessionId, id),
         );
       });
 
@@ -12051,7 +12046,7 @@ describe('hooks-only delivery parity (issue #270)', () => {
 /**
  * A stand-in for a Claude Code session's transcript, the channel's host
  * evidence (006 §4.5.2). `accepting(push)` wraps a push so that, after it
- * resolves, the "host" appends the `queue-operation`/`enqueue` entry Claude
+ * resolves, the "host" appends the channel-origin user entry Claude
  * Code writes when its channel listener accepts an event — the shape recorded
  * in real channel sessions. A push NOT wrapped models a host with no listener:
  * the call resolves and nothing is written (006 §12.6). The confirmer is the
@@ -12062,7 +12057,7 @@ type ChannelPush = Parameters<typeof runChannelDeliveryCycle>[2];
 function hostTranscript(dir: string): {
   confirmer: ChannelPushConfirmer;
   transcriptPath: string;
-  appendEnqueue: (deliveryId: string) => void;
+  appendChannelEntry: (deliveryId: string) => void;
   accepting: (push: ChannelPush) => ChannelPush;
 } {
   const hostSessionId = `transcript-${Math.random().toString(16).slice(2)}`;
@@ -12071,29 +12066,23 @@ function hostTranscript(dir: string): {
     transcriptPath,
     `${JSON.stringify({ type: 'user', message: { content: 'hello' } })}\n`,
   );
-  const appendEnqueue = (deliveryId: string): void => {
+  const appendChannelEntry = (deliveryId: string): void => {
     appendFileSync(
       transcriptPath,
-      `${JSON.stringify({
-        type: 'queue-operation',
-        operation: 'enqueue',
-        timestamp: '2026-11-23T17:05:48.034Z',
-        sessionId: hostSessionId,
-        content: `<channel source="plugin:agentmonitors:agentmonitors" event_count="1" delivery_id="${deliveryId}">\n1. update\n</channel>`,
-      })}\n`,
+      channelTranscriptLine(hostSessionId, deliveryId),
     );
   };
   return {
-    confirmer: createTranscriptConfirmer(hostSessionId, {
+    confirmer: createTranscriptConfirmer(hostSessionId, 'agentmonitors', {
       resolveTranscriptPath: () => transcriptPath,
       boundMs: 1_500,
       pollMs: 50,
     }),
     transcriptPath,
-    appendEnqueue,
+    appendChannelEntry,
     accepting: (push) => async (claim, moreDeferred, deliveryId) => {
       await push(claim, moreDeferred, deliveryId);
-      appendEnqueue(deliveryId);
+      appendChannelEntry(deliveryId);
     },
   };
 }
@@ -12294,10 +12283,10 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
 
   // Issue #535: a host that loads the channel server as a plain MCP server
   // (no channel listener) resolves `notification()` normally and drops the
-  // event (006 §12.6), writing no `enqueue` entry. The push "succeeds", so the
+  // event (006 §12.6), writing no channel-origin entry. The push resolves, so the
   // channel must not let that success hide the event from the hook path:
   // duplicates are acceptable, silent loss is not.
-  it('a push the host silently drops (no enqueue entry) leaves the event claimable by the hook path (issue #535)', async () => {
+  it('a push the host silently drops leaves the event claimable by the hook path (issue #535)', async () => {
     const f = await setupChannelCycle('nolistener');
     try {
       const host = hostTranscript(f.ws);
@@ -12335,7 +12324,7 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
           pushes += 1;
           return Promise.resolve();
         },
-        createTranscriptConfirmer('nosource-session', {
+        createTranscriptConfirmer('nosource-session', 'agentmonitors', {
           resolveTranscriptPath: () => undefined,
         }),
       );
@@ -12365,8 +12354,8 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
         host.confirmer,
       );
       expect(outcome).toBe('unconfirmed');
-      // The host records the enqueue only now, after the channel gave up.
-      host.appendEnqueue(lateId);
+      // The host records the channel entry after the shared deadline.
+      host.appendChannelEntry(lateId);
 
       expect(deliveryStateOf(f)).toBe('unread');
       expect(

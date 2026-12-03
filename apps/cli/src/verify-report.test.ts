@@ -150,11 +150,12 @@ describe('renderVerifyJson', () => {
 // does not prove it.
 describe('verify channel route line (issue #535)', () => {
   it.each([
-    ['not-running', 'Channel route: not running (hooks deliver).'],
     [
-      'unproven',
-      'Channel route: unproven (no push confirmed by the host; hooks deliver).',
+      'unavailable',
+      'Channel route: unavailable (could not read the transport registry).',
     ],
+    ['not-running', 'Channel route: not running.'],
+    ['unproven', 'Channel route: unproven.'],
     [
       'confirmed',
       'Channel route: confirmed (the host confirmed a push in this channel process).',

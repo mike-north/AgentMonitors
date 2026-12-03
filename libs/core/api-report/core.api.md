@@ -179,6 +179,7 @@ export const CHANNEL_DELIVERY_ID_META_KEY = "delivery_id";
 export interface ChannelPushConfirmationQuery {
     deliveryId: string;
     hostSessionId: string;
+    serverName: string;
 }
 
 // @public

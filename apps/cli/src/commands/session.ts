@@ -278,7 +278,7 @@ export async function runSessionStartAction(
       : undefined;
   // Both hosts supply identity and workspace through the hook JSON on stdin.
   const payload = await deadlineWait(
-    readHookPayload(host === 'codex' ? 500 : undefined),
+    readHookPayload(host === 'codex' ? 500 : undefined, host),
   );
   if (host === 'codex' && payload.hook_event_name !== 'SessionStart') return;
   const hostSessionId = payload.session_id;

@@ -654,6 +654,28 @@ describe('computeTransportHealth', () => {
       expect(health.deliverable).toBe(false);
     });
 
+    it('requires a restart when a previously confirmed channel loses its transcript', () => {
+      const health = computeTransportHealth(
+        input({
+          heartbeats: [
+            heartbeat('hook'),
+            heartbeat('channel', {
+              channelRoute: {
+                state: 'unproven',
+                evidence: 'no-transcript',
+                lastConfirmedAt: '2026-07-19T11:59:50.000Z',
+              },
+            }),
+          ],
+        }),
+      );
+      const problem = find(health.transports, 'channel').problems.find(
+        (candidate) => candidate.code === 'channel-route-unproven',
+      );
+      expect(problem?.detail).toContain('for the rest of this channel process');
+      expect(problem?.remediation).toContain('Start a new Claude Code session');
+    });
+
     it('a channel heartbeat from a build without host confirmation reads as unproven, never confirmed', () => {
       const legacy = heartbeat('channel');
       delete legacy.channelRoute;

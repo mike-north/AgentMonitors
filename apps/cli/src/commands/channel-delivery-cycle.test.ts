@@ -13,6 +13,9 @@
  * branch: it tests the CLI's handling of `DeliveryClaim | null`, not an
  * approximation of the daemon.
  */
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { POST_MONITOR_ID } from '@agentmonitors/core';
 import type {
@@ -34,7 +37,13 @@ import {
   reserveSizedChannelDelivery,
   runChannelDeliveryCycle,
 } from './channel.js';
-import type { ChannelPushConfirmer } from '../channel-push-confirmation.js';
+import {
+  CHANNEL_CONFIRM_BOUND_MS,
+  createTranscriptConfirmer,
+  type ChannelPushConfirmer,
+  type PendingChannelConfirmation,
+} from '../channel-push-confirmation.js';
+import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import {
   buildChannelTruncatedMarker,
   CHANNEL_DEFERRED_MARKER,
@@ -74,6 +83,23 @@ const RESERVATION: DeliveryReservation = {
 
 const okPush = () => Promise.resolve();
 
+/** Fake host evidence while preserving the send-before-confirm contract. */
+function confirmation(
+  read: () => Promise<boolean>,
+): PendingChannelConfirmation {
+  return {
+    close: vi.fn(),
+    async wait(push) {
+      try {
+        await push();
+      } catch {
+        return 'push-failed';
+      }
+      return (await read()) ? 'confirmed' : 'unconfirmed';
+    },
+  };
+}
+
 /**
  * A host that confirms every push (006 §4.5.2). The confirmation seam is what
  * these branching tests hold constant; the transcript reader itself is
@@ -81,11 +107,11 @@ const okPush = () => Promise.resolve();
  * integration suite.
  */
 const confirming: ChannelPushConfirmer = {
-  begin: () => ({ wait: () => Promise.resolve(true) }),
+  begin: () => confirmation(() => Promise.resolve(true)),
 };
 /** A host that never confirms: the push resolves, no evidence appears. */
 const neverConfirming: ChannelPushConfirmer = {
-  begin: () => ({ wait: () => Promise.resolve(false) }),
+  begin: () => confirmation(() => Promise.resolve(false)),
 };
 
 function makeEvent(
@@ -118,6 +144,93 @@ beforeEach(() => {
 });
 
 describe('runChannelDeliveryCycle branching (issue #300)', () => {
+  it.each(['blocked send', 'slow send'] as const)(
+    'releases at the shared deadline and ignores late host evidence after a %s',
+    async (scenario) => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'channel-cycle-'));
+      const transcript = path.join(dir, 'host.jsonl');
+      writeFileSync(transcript, '');
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      });
+      try {
+        reserveMock.mockResolvedValue(RESERVATION);
+        commitMock.mockResolvedValue(CLAIM);
+        releaseMock.mockResolvedValue(undefined);
+        const recorded = vi.fn();
+        const outcome = vi.fn();
+        let finishSend: (() => void) | undefined;
+        const send = new Promise<void>((resolve) => {
+          finishSend = resolve;
+        });
+        let id: string | undefined;
+        const confirmer = createTranscriptConfirmer('host', 'agentmonitors', {
+          resolveTranscriptPath: () => transcript,
+        });
+        const cycle = runChannelDeliveryCycle(
+          'session-1',
+          '/sock',
+          (_claim, _more, deliveryId) => {
+            id = deliveryId;
+            return send;
+          },
+          confirmer,
+          recorded,
+        ).then(outcome);
+
+        await vi.advanceTimersByTimeAsync(CHANNEL_CONFIRM_BOUND_MS - 100);
+        if (!id) throw new Error('the push did not start');
+        if (scenario === 'slow send') finishSend?.();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(outcome).toHaveBeenCalledWith('unconfirmed');
+        expect(releaseMock).toHaveBeenCalledExactlyOnceWith('r-1', '/sock');
+
+        writeFileSync(transcript, channelTranscriptLine('host', id));
+        finishSend?.();
+        await cycle;
+        await vi.runAllTimersAsync();
+        expect(recorded).not.toHaveBeenCalled();
+        expect(commitMock).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'leaves a direct-post offer available to hooks when the transcript cannot be opened',
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'channel-cycle-'));
+      const transcript = path.join(dir, 'host.jsonl');
+      writeFileSync(transcript, '');
+      chmodSync(transcript, 0o200);
+      try {
+        reserveMock.mockResolvedValue({
+          reservationId: 'r-1',
+          claim: {
+            ...CLAIM,
+            events: [makeEvent({ monitorId: POST_MONITOR_ID })],
+          },
+        });
+        prepareMock.mockResolvedValue(true);
+        releaseMock.mockResolvedValue(undefined);
+        const push = vi.fn(okPush);
+        const confirmer = createTranscriptConfirmer('host', 'agentmonitors', {
+          resolveTranscriptPath: () => transcript,
+        });
+        await expect(
+          runChannelDeliveryCycle('session-1', '/sock', push, confirmer),
+        ).resolves.toBe('no-confirmation-source');
+        expect(reserveMock).not.toHaveBeenCalled();
+        expect(prepareMock).not.toHaveBeenCalled();
+        expect(push).not.toHaveBeenCalled();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.each([false, true])(
     'prepares a direct-post offer before pushing and commits only with confirmation (%s)',
     async (confirmed) => {
@@ -140,7 +253,7 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
         '/sock',
         push,
         {
-          begin: () => ({ wait: confirm }),
+          begin: () => confirmation(confirm),
         },
       );
 
@@ -264,7 +377,7 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
     reserveMock.mockResolvedValue(RESERVATION);
     releaseMock.mockResolvedValue(undefined);
     const throwing: ChannelPushConfirmer = {
-      begin: () => ({ wait: () => Promise.reject(new Error('EIO')) }),
+      begin: () => confirmation(() => Promise.reject(new Error('EIO'))),
     };
 
     await expect(
@@ -295,7 +408,7 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
     const recording: ChannelPushConfirmer = {
       begin: (id) => {
         begun.push(id);
-        return { wait: () => Promise.resolve(true) };
+        return confirmation(() => Promise.resolve(true));
       },
     };
     const push = (_claim: DeliveryClaim, _more: boolean, id: string) => {

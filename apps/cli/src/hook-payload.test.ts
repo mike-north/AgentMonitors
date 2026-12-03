@@ -50,7 +50,7 @@ describe('readHookPayload', () => {
         }),
       ),
     );
-    await expect(readHookPayload()).resolves.toEqual({
+    await expect(readHookPayload(undefined, 'claude')).resolves.toEqual({
       session_id: 's1',
       hook_event_name: 'UserPromptSubmit',
       cwd: '/ws',
@@ -63,7 +63,7 @@ describe('readHookPayload', () => {
     setStdin(
       pipedStdin(JSON.stringify({ session_id: 's1', transcript_path: 42 })),
     );
-    const payload = await readHookPayload();
+    const payload = await readHookPayload(undefined, 'claude');
     expect(payload.transcript_path).toBeUndefined();
   });
 

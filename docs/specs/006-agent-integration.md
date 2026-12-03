@@ -466,8 +466,8 @@ Monitor delivery guarantees (issue #300):
   successful push, `commitDelivery`'s outcome is one of three, and they are **not**
   interchangeable:
   1. **Resolves non-null** — the commit landed; the rows are now claimed ("was surfaced").
-  2. **Resolves null** — the reservation's lease had already lapsed (a slow/hung push, or a daemon
-     restart that dropped the in-memory lease) before the commit could apply; the rows are
+  2. **Resolves null** — the reservation's lease had already lapsed (for example, a daemon
+     restart dropped the in-memory lease) before the commit could apply; the rows are
      **definitely** still `pending` and re-deliver via the hook path or the next poll.
   3. **Rejects** — an IPC/transport error on the commit call itself. Whether the daemon applied the
      commit before the response was lost is **genuinely uncertain**: the rows may be claimed, or may
@@ -515,11 +515,11 @@ truncated post.
 > (`apps/cli/src/channel-push-confirmation.ts`), the hook-recorded transcript location
 > (`apps/cli/src/host-evidence-record.ts`), the per-process route state
 > (`apps/cli/src/channel-route.ts`), `runChannelDeliveryCycle` in `apps/cli/src/commands/channel.ts`,
-> and the "issue #535" tests in `apps/cli/src/commands/cli.integration.test.ts`,
+> and the channel tests in `apps/cli/src/commands/cli.integration.test.ts`,
 > `apps/cli/src/commands/channel-delivery-cycle.test.ts` and
-> `apps/cli/src/commands/transport-health.integration.test.ts`. The premise that a host with no
-> listener writes no `enqueue` entry is checked by hand in
-> [`docs/uat/channel-transport.md`](../uat/channel-transport.md) Part C.
+> `apps/cli/src/commands/transport-health.integration.test.ts`.
+> [`docs/uat/channel-transport.md`](../uat/channel-transport.md) Part C records the standalone
+> flagged and unflagged probe on Claude Code 2.1.335.
 
 A resolved push call proves nothing: a host that loaded the channel server without a channel
 listener drops the event and still reports success (§12.6). A channel commit **MUST** therefore rest
@@ -528,40 +528,42 @@ turn. A model-facing probe, such as a check event the agent must answer through 
 contract: it spends input tokens, and after the host's prompt-cache window it resends the whole
 conversation.
 
-- **The confirmation step.** The channel pushes, then waits for the host adapter to confirm that the
-  session received this push, and commits only on confirmation (§4.5.1 step 3). If no confirmation
-  arrives within **5 seconds** (polled every 200 ms, well inside the reservation's 30-second
-  ceiling), it **releases**, so the hook path delivers pending monitor work (§6.1). A confirmation
-  that arrives after the release can cause a duplicate monitor delivery (PP1).
+- **The confirmation step.** Sending the notification and observing host confirmation share one
+  **5-second** deadline, within the reservation's 30-second ceiling. The channel polls for
+  evidence every 200 ms after the send resolves. A rejected send, a send still pending at the
+  deadline, or missing confirmation by the deadline **releases** the reservation so the hook path
+  delivers pending monitor work (§6.1). Evidence first observed at or after the deadline never
+  authorizes a commit. The host may still surface the late push, causing a duplicate (PP1).
 - **Matching a push.** Each push carries a fresh random `delivery_id` in its notification metadata
   (§4.2), including generic reminders that name no events. Confirmation matches on that identifier,
   never on content alone.
-- **Claude Code evidence.** The Claude adapter confirms from the session transcript. When Claude Code
-  accepts a channel event into a session, it appends a `queue-operation` entry with operation
-  `enqueue` whose `content` is the rendered `<channel …>` tag, followed later by the model receiving
-  it. A host with no listener writes no such entry. A push is confirmed by an entry that is:
-  - a complete line appended to the transcript **after** the push began;
-  - `type` `queue-operation` and `operation` `enqueue`, with `sessionId` (when present) equal to the
-    channel's bound host session;
-  - `content` starting with `<channel `, whose opening tag carries exactly ` delivery_id="<id>"` for
-    this push's identifier.
+- **Claude Code evidence.** In Claude Code 2.1.335, the session transcript records the accepted
+  push in a channel-origin user entry. The separate `enqueue` and `dequeue` queue operations
+  carry no message content. In the unflagged probe the host wrote no transcript. Confirmation
+  uses a complete line appended **after** the push began whose JSON entry has:
+  - `type: "user"`, `isMeta: true`, and `sessionId` equal to the channel's bound host session;
+  - `origin.kind: "channel"` and `origin.server` equal to the channel's MCP server name
+    (`agentmonitors` for the shipped server);
+  - string `message.content` starting with `<channel `, whose opening tag carries the exact
+    `delivery_id="<id>"` attribute token for this push's identifier.
 
   The transcript format is undocumented host behaviour, so parsing it belongs to the Claude adapter
   (`libs/core/src/adapter/`), never to the runtime core.
 
-- **Where the transcript is.** Claude Code passes `transcript_path` to every hook. `session start` and
-  `hook deliver` record that path — the path only, never transcript content — in
+- **Where the transcript is.** Claude Code passes `transcript_path` to its hooks. The Claude
+  `session start` and `hook deliver` handlers record that path alone in
   `<dataRoot>/agentmonitors/host-evidence/claude-transcript-<sanitized host session id>.json`
   (`{schemaVersion, hostSessionId, transcriptPath, observedAt}`), accepting it only when it is
   absolute and names `<hostSessionId>.jsonl`. A later hook replaces the record (for example after
   the host moves the transcript). An unchanged report refreshes `observedAt` once it is an hour old,
   and a record is pruned 14 days after its `observedAt`, so only sessions that stopped reporting are
   pruned. The channel reads the record for its bound session when it pushes.
-- **Read-only and bounded.** The adapter opens the transcript read-only and without blocking, refuses
-  a symlink or non-regular file (including one swapped in while it waits, such as a FIFO), reads only
-  bytes appended since the push, inspects only `queue-operation`
-  entries, and stops after 8 MiB. It never stores, logs or forwards transcript content beyond the
-  match. A transcript that shrinks, disappears or cannot be read leaves the push unconfirmed.
+- **Read-only and bounded.** Before reserving or preparing any work, the channel opens the
+  transcript read-only and without blocking, refusing symlinks and non-regular files. It reads
+  through the same descriptor, starting at the size immediately before the send. Only complete
+  lines containing the delivery id are parsed, regardless of JSON key order. The scan reads at
+  most 8 MiB of appended transcript and retains no transcript content. A changed file identity,
+  truncation below the read offset, missing path, or read error leaves the push unconfirmed.
 - **No evidence means unproven, never loss.** If no transcript location is recorded or the file
   cannot be opened when the push would start, the channel does not push: it leaves the rows to the
   hook path and tries again on the next poll. After an unconfirmed or failed push the channel marks
@@ -577,9 +579,10 @@ conversation.
 - **Reporting.** The channel heartbeat carries the route (§12.4): `state` `confirmed` or `unproven`,
   `evidence` (`no-push-yet`, `no-transcript`, `unconfirmed-push`, `push-failed`, `confirmed-push`),
   and `lastConfirmedAt`. `doctor` reports a running channel as listening only while its route is
-  confirmed, and otherwise raises `channel-route-unproven` and delivers via hook
-  ([005 §15](./005-cli-reference.md)). `verify` reports the route as _confirmed_, _unproven_ or _not
-  running_, and states that its pass does not by itself prove the channel route.
+  confirmed. It raises `channel-route-unproven` otherwise and calls for a restart if a formerly
+  confirmed process loses its evidence source ([005 §15](./005-cli-reference.md)). `verify`
+  reports _confirmed_, _unproven_, _not running_, or _unavailable_ if the registry cannot be read.
+  Its pass is evidence from the verification session alone.
 
 ### 4.6 Content safety
 

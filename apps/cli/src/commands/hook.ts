@@ -719,7 +719,10 @@ Diagnosis:
         try {
           // Both hosts deliver hook input as JSON on stdin.
           const payload = await deadlineWait(
-            readHookPayload(options.host === 'codex' ? 500 : undefined),
+            readHookPayload(
+              options.host === 'codex' ? 500 : undefined,
+              options.host,
+            ),
           );
           debug(describePayload(payload));
 

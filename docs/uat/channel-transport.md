@@ -60,7 +60,7 @@ so it does not exercise the new precedence one way or the other).
 | 11–12 (ack)             | `agentmon_ack` acknowledges the event in-session and `events list` reflects the acknowledged state                                                                               | 006 §4.3                                      |
 | 12a–12c (push failure)  | A transient channel disconnect does **not** consume the delivery: the event stays `unread`/unclaimed and the hook path still surfaces it (reserve → release fallback)            | 006 §4.5.1 (issue #300)                       |
 | 13–16 (blocked channel) | With the MCP server disabled, hook delivery still occurs and the channel's absence is a silent no-op                                                                             | 006 §6 / NP-CH                                |
-| 17–22 (confirmation)    | Claude Code writes an `enqueue` transcript entry for a channel push only when the session registered a channel listener, and the channel commits only on that entry              | 006 §4.5.2 / §12.6 (issue #535)               |
+| 17–22 (confirmation)    | Claude Code records a channel-origin user entry for an accepted push, and the channel commits on a matching entry                                                                | 006 §4.5.2 / §12.6 (issue #535)               |
 
 ## Prerequisites
 
@@ -236,7 +236,8 @@ identical mechanism that delivers this repo's own `agentmonitors` monitors into 
 
 ```text
 <channel source="agentmonitors" monitor_id="watch-file" urgency="high"
-         event_id="<ULID>" event_count="1" lifecycle="turn-interruptible">
+         event_id="<ULID>" event_count="1" lifecycle="turn-interruptible"
+         delivery_id="<hex id>">
 1. File changed: <absolute-path-to>/watched.txt
 </channel>
 ```
@@ -254,7 +255,7 @@ that is a genuine channel-transport regression (not the fixed #358) — capture 
 [Failure capture](#failure-capture) before filing.
 
 **9. Confirm the underlying rows are `claimed`, not `acknowledged`, by the confirmed push alone
-(BP2).** The channel commits the claim only after it finds the host's `enqueue` transcript entry for
+(BP2).** The channel commits the claim only after it finds the host's channel-origin user entry for
 the push (006 §4.5.2), within ~5s of the push. From the project directory:
 
 ```bash
@@ -419,10 +420,9 @@ and hook-state transport are completely unaffected by the missing channel.
 
 A channel push that resolves is not evidence: a host that loaded the channel server without a
 channel listener drops the event and still reports success (006 §12.6). The channel therefore
-commits a delivery only once Claude Code's session transcript shows a `queue-operation` entry with
-operation `enqueue` whose `<channel>` tag carries the push's `delivery_id`. This part checks the
-premise directly — **only a session with a registered channel writes that entry** — and then checks
-the channel's behaviour on both sides of it.
+commits a delivery only once Claude Code's session transcript shows the channel-origin user entry
+whose `<channel>` tag carries the push's `delivery_id`. This part checks the transcript evidence
+with and without a registered channel, then checks the plugin's delivery behaviour.
 
 Steps 17–19 use the standalone probe in
 [`apps/cli/test-fixtures/channel-enqueue-probe`](../../apps/cli/test-fixtures/channel-enqueue-probe/),
@@ -464,28 +464,28 @@ appears nowhere:
 cat "$PROBE_DIR/probe.log"
 for id in $(sed -n 's/.*pushed delivery_id=//p' "$PROBE_DIR/probe.log"); do
   echo "== $id"
-  grep -rh --include='*.jsonl' "$id" ~/.claude/projects | grep '"type":"queue-operation"' \
-    || echo "(no queue-operation entry)"
+  grep -rh --include='*.jsonl' "$id" ~/.claude/projects \
+    || echo "(no transcript entry for this push)"
 done
 ```
 
 **Expected observation:**
 
-- **Run A:** `probe.log` shows the push, and its id prints `(no queue-operation entry)`: no
-  transcript holds an `enqueue` for it. The session shows no sign of the event.
-- **Run B:** its id prints **one** `{"type":"queue-operation","operation":"enqueue",…}` line whose
-  `content` begins `<channel source="amprobe" delivery_id="<id>">` (possibly followed by a
-  `remove` line for the same content). In the session the event arrives as a channel-origin turn
-  and Claude replies `probe seen`.
+- **Run A:** `probe.log` shows the push. Its id prints `(no transcript entry for this push)`
+  and the session shows no sign of the event.
+- **Run B:** its id prints a `type: "user"` entry with `isMeta: true`,
+  `origin: { "kind": "channel", "server": "amprobe" }`, and the bound `sessionId`.
+  Its `message.content` begins `<channel source="amprobe" delivery_id="<id>">`. In the same
+  transcript, inspect the queue-operation entries by session id. On Claude Code 2.1.335 the
+  `enqueue` and `dequeue` entries carry no content or delivery id. Claude replies `probe seen`.
 
-**Failure mode:** if run A writes an `enqueue` entry for the id, the premise of 006 §4.5.2 is false
-for this Claude Code version: an unflagged session would confirm pushes it never surfaced. Stop and
-report it with the Claude Code version and both transcript lines. If run B writes nothing, check
+**Failure mode:** if run A writes a matching channel-origin user entry, stop and report the Claude
+Code version and transcript evidence from both sessions. If run B writes no matching entry, check
 that channels are available on your plan and provider (006 §6) before treating it as a regression.
 
 **20. The plugin, unflagged.** In the Part A test project, start `claude` **without** the
-development-channels flag, then repeat steps 6–8 (trigger, wait, materialize). Within one poll plus
-~5s of the event settling:
+development-channels flag, then trigger the file change from step 6 and wait for the event to
+materialize. Within one poll plus ~5s of the event settling:
 
 ```bash
 agentmonitors events list --session <agentmon-session-id>
@@ -493,10 +493,10 @@ agentmonitors doctor
 ```
 
 **Expected observation:** the event stays `"deliveryState": "unread"` (the unconfirmed push was
-released, not committed); `doctor`'s `channel:` row ends with `route=unproven(unconfirmed-push)`,
-followed by `! [channel-route-unproven] … the host did not confirm a push …`; and the verdict
-delivers via `hook`. Submitting any prompt then surfaces the event through the `UserPromptSubmit`
-hook. The channel attempts no further pushes for the rest of that channel process.
+released or skipped); the verdict delivers via `hook`. If a readable transcript existed, the
+`channel:` row ends with `route=unproven(unconfirmed-push)` and the process stops pushing. If
+the channel could not open a transcript, the route reads `unproven(no-transcript)`. Submitting a
+prompt surfaces the event through the `UserPromptSubmit` hook.
 
 **21. The plugin, flagged.** Restart with the flag from step 4 and repeat steps 6–9.
 
@@ -508,7 +508,7 @@ line, and step 10's replayed hook payload produces empty stdout (dedup).
 (`~/am-channel-uat`, whose monitor is `watch-file`), run `agentmonitors verify watch-file`.
 
 **Expected observation:** after `PASS`, a line `Channel route: confirmed (…)` (flagged) or
-`Channel route: unproven (…)` (unflagged), ending `This pass does not by itself prove the channel
+`Channel route: unproven.` (unflagged), ending `This pass does not by itself prove the channel
 route.` — verify proves delivery through an isolated session, never through the host channel.
 
 ## Failure capture
@@ -541,17 +541,12 @@ When a step doesn't match its expected observation, capture these before filing:
 
 ## Run record
 
-_Pending first manual execution._ No Claude Code session was available in the environment that
-authored this recipe (issue #277); the mechanism underneath each step was individually verified
-against the real code and a live daemon while drafting it (see issue #358, discovered — and since
-fixed — from that verification work), but the recipe as a whole — run inside an actual Claude Code
-session, end to end — has not yet been executed. With #358 fixed, whoever runs it first should
-expect every step, including step 8's raw `<channel>` push, to pass as documented **without**
-applying step 3's now-optional workaround — that is the clean run that confirms the fix.
+The December 3 run covered the standalone host probe. Parts A and B and the plugin steps in
+Part C still need an end-to-end run in Claude Code.
 
-| Date | Claude Code version | `agentmonitors` CLI version | Plugin version | Step 1–4 (setup) | Step 5–9 (push) | Step 10 (dedup) | Step 11–12 (ack) | Step 12a–12c (push failure) | Step 13–16 (blocked channel) | Step 17–19 (probe A/B) | Step 20–22 (confirmation) | Notes |
-| ---- | ------------------- | --------------------------- | -------------- | ---------------- | --------------- | --------------- | ---------------- | --------------------------- | ---------------------------- | ---------------------- | ------------------------- | ----- |
-|      |                     |                             |                |                  |                 |                 |                  |                             |                              |                        |                           |       |
+| Date       | Claude Code version | `agentmonitors` CLI version | Plugin version | Step 1–4 (setup) | Step 5–9 (push) | Step 10 (dedup) | Step 11–12 (ack) | Step 12a–12c (push failure) | Step 13–16 (blocked channel) | Step 17–19 (probe A/B) | Step 20–22 (confirmation) | Notes                                                                                                                                             |
+| ---------- | ------------------- | --------------------------- | -------------- | ---------------- | --------------- | --------------- | ---------------- | --------------------------- | ---------------------------- | ---------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-03 | 2.1.335             | —                           | —              | Not run          | Not run         | Not run         | Not run          | Not run                     | Not run                      | Pass                   | Not run                   | A: no transcript or entry for the pushed id. B: content-less enqueue and dequeue, then a matching channel-origin user entry. The session replied. |
 
 Fill one row per run. Record pass/fail per step group (not just overall), the exact
 `agentmonitors --version` and Claude Code version, and the plugin version from

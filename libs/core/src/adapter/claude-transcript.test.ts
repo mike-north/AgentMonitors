@@ -2,9 +2,8 @@
  * Tests for the Claude Code transcript matcher that confirms a channel push
  * (006 §4.5.2, issue #535).
  *
- * Entry shapes follow what Claude Code writes when it accepts a channel event:
- * `{"type":"queue-operation","operation":"enqueue",...,"content":"<channel …>"}`
- * as one JSON object per line, later followed by `dequeue` or `remove`.
+ * Claude Code 2.1.335 writes a channel-origin user entry distinct from its
+ * content-less queue operations.
  *
  * @see ../../../../docs/specs/006-agent-integration.md §4.5.2
  */
@@ -19,48 +18,71 @@ const SESSION = '3c2a10ef-3447-4048-9c89-bfd3147cceb5';
 const ID = '0123456789abcdef0123456789abcdef';
 const OTHER_ID = 'fedcba9876543210fedcba9876543210';
 const TS = '2026-07-22T17:05:48.034Z';
+const SERVER = 'amprobe';
 
-function enqueue(content: string, extra: Record<string, unknown> = {}) {
+/** Match the host's field set and order, with synthetic session data. */
+function channelEntry(content: string, extra: Record<string, unknown> = {}) {
   return JSON.stringify({
-    type: 'queue-operation',
-    operation: 'enqueue',
+    parentUuid: 'parent',
+    isSidechain: false,
+    promptId: 'prompt',
+    type: 'user',
+    message: { role: 'user', content },
+    isMeta: true,
+    uuid: 'message',
     timestamp: TS,
+    permissionMode: 'auto',
+    origin: { kind: 'channel', server: SERVER },
+    promptSource: 'system',
+    queueSkipSlashCommands: true,
+    sentAtMs: 1796314391078,
+    turnOrigin: 'peer',
+    turnPromptId: 'prompt',
+    turnPosition: { promptIndex: 0, turnIndex: 1 },
+    queueSkipAttachments: true,
+    userType: 'external',
+    entrypoint: 'cli',
+    cwd: '/workspace',
     sessionId: SESSION,
-    content,
+    version: '2.1.335',
+    gitBranch: 'HEAD',
+    dataFlowOn: true,
     ...extra,
   });
 }
 
 function channelTag(attrs: string, body = 'AgentMon messages are available.') {
-  return `<channel source="plugin:agentmonitors:agentmonitors"${attrs}>\n${body}\n</channel>`;
+  return `<channel source="${SERVER}"${attrs}>\n${body}\n</channel>`;
 }
 
 function bytes(...lines: string[]): Uint8Array {
   return Buffer.from(lines.map((line) => `${line}\n`).join(''), 'utf8');
 }
 
-const query = { deliveryId: ID, hostSessionId: SESSION };
+const query = { deliveryId: ID, hostSessionId: SESSION, serverName: SERVER };
 
 describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
-  it('confirms an enqueue whose opening channel tag carries the exact delivery_id', () => {
+  it('confirms the host channel-origin user entry with the exact delivery_id', () => {
     const input = bytes(
       JSON.stringify({ type: 'user', message: { content: 'hi' } }),
-      enqueue(channelTag(` urgency="high" delivery_id="${ID}"`)),
+      channelEntry(
+        channelTag(` urgency="high" delivery_id="${ID}" event_count="1"`),
+      ),
     );
     const result = scanClaudeTranscriptForChannelPush(input, query);
     expect(result.confirmed).toBe(true);
     expect(result.consumedBytes).toBe(input.length);
   });
 
-  it('does not confirm an enqueue for a different delivery_id', () => {
-    const input = bytes(enqueue(channelTag(` delivery_id="${OTHER_ID}"`)));
+  it('does not confirm a channel entry for a different delivery_id', () => {
+    const input = bytes(channelEntry(channelTag(` delivery_id="${OTHER_ID}"`)));
     expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
       false,
     );
   });
 
   it('does not confirm when the id is only a prefix of the attribute value', () => {
-    const input = bytes(enqueue(channelTag(` delivery_id="${ID}ff"`)));
+    const input = bytes(channelEntry(channelTag(` delivery_id="${ID}ff"`)));
     expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
       false,
     );
@@ -68,23 +90,37 @@ describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
 
   it('does not confirm a delivery_id that appears only in the event body', () => {
     const input = bytes(
-      enqueue(channelTag(' urgency="high"', `see delivery_id="${ID}"`)),
+      channelEntry(channelTag(' urgency="high"', `see delivery_id="${ID}"`)),
     );
     expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
       false,
     );
   });
 
-  it('does not confirm dequeue or remove entries on their own', () => {
+  it('does not confirm when the delivery attribute has no closing token boundary', () => {
+    const input = bytes(channelEntry(channelTag(` delivery_id="${ID}"junk`)));
+    expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
+      false,
+    );
+  });
+
+  it('confirms a delivery attribute followed by whitespace and the closing bracket', () => {
+    const input = bytes(channelEntry(channelTag(` delivery_id="${ID}" \t`)));
+    expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
+      true,
+    );
+  });
+
+  it('does not confirm queue operations, even if they contain a channel tag', () => {
     const input = bytes(
       JSON.stringify({
         type: 'queue-operation',
-        operation: 'dequeue',
+        operation: 'enqueue',
         sessionId: SESSION,
       }),
       JSON.stringify({
         type: 'queue-operation',
-        operation: 'remove',
+        operation: 'enqueue',
         sessionId: SESSION,
         content: channelTag(` delivery_id="${ID}"`),
       }),
@@ -94,39 +130,42 @@ describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
     );
   });
 
-  it('does not confirm an enqueue recorded for another host session', () => {
-    const input = bytes(
-      enqueue(channelTag(` delivery_id="${ID}"`), { sessionId: 'other' }),
-    );
+  it.each([
+    ['typed prompt', { origin: undefined, isMeta: undefined }],
+    ['different server', { origin: { kind: 'channel', server: 'other' } }],
+    ['different origin kind', { origin: { kind: 'system', server: SERVER } }],
+    ['different session', { sessionId: 'other' }],
+    ['missing session', { sessionId: undefined }],
+    ['non-meta entry', { isMeta: false }],
+    [
+      'structured content',
+      {
+        message: {
+          content: [{ type: 'text', text: channelTag(` delivery_id="${ID}"`) }],
+        },
+      },
+    ],
+  ] as const)(
+    'does not confirm a matching tag from a %s',
+    (_source, fields) => {
+      const input = bytes(
+        channelEntry(channelTag(` delivery_id="${ID}"`), fields),
+      );
+      expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
+        false,
+      );
+    },
+  );
+
+  it('does not confirm a channel entry whose content does not start with a channel tag', () => {
+    const input = bytes(channelEntry(`please run delivery_id="${ID}"`));
     expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
       false,
     );
   });
 
-  it('does not confirm an enqueue whose content is not a channel tag', () => {
-    const input = bytes(enqueue(`please run delivery_id="${ID}"`));
-    expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
-      false,
-    );
-  });
-
-  it('ignores lines that are not queue operations, even if they mention the id', () => {
-    const input = bytes(
-      JSON.stringify({
-        type: 'user',
-        origin: { kind: 'channel' },
-        message: { content: channelTag(` delivery_id="${ID}"`) },
-      }),
-    );
-    expect(scanClaudeTranscriptForChannelPush(input, query).confirmed).toBe(
-      false,
-    );
-  });
-
-  it('treats malformed JSON with the queue-operation prefix as unconfirmed', () => {
-    const input = bytes(
-      `{"type":"queue-operation","operation":"enqueue",${ID}`,
-    );
+  it('treats malformed JSON containing the delivery id as unconfirmed', () => {
+    const input = bytes(`{"message":${ID}`);
     expect(scanClaudeTranscriptForChannelPush(input, query)).toEqual({
       confirmed: false,
       consumedBytes: input.length,
@@ -134,7 +173,7 @@ describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
   });
 
   it('leaves a trailing partial line unconsumed so it can be re-read once complete', () => {
-    const complete = enqueue(channelTag(` delivery_id="${ID}"`));
+    const complete = channelEntry(channelTag(` delivery_id="${ID}"`));
     const head = Buffer.from(
       `${JSON.stringify({ type: 'user' })}\n${complete.slice(0, 40)}`,
       'utf8',
@@ -151,17 +190,17 @@ describe('scanClaudeTranscriptForChannelPush (006 §4.5.2)', () => {
   });
 
   it('never matches a malformed query id', () => {
-    const input = bytes(enqueue(channelTag(' delivery_id="x"')));
+    const input = bytes(channelEntry(channelTag(' delivery_id="x"')));
     expect(
       scanClaudeTranscriptForChannelPush(input, {
+        ...query,
         deliveryId: 'x',
-        hostSessionId: SESSION,
       }).confirmed,
     ).toBe(false);
   });
 
   it('handles a slice that is a view into a larger buffer', () => {
-    const line = `${enqueue(channelTag(` delivery_id="${ID}"`))}\n`;
+    const line = `${channelEntry(channelTag(` delivery_id="${ID}"`))}\n`;
     const backing = Buffer.from(`garbage-prefix${line}`, 'utf8');
     const view = backing.subarray(Buffer.byteLength('garbage-prefix'));
     expect(scanClaudeTranscriptForChannelPush(view, query).confirmed).toBe(

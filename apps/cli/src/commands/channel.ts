@@ -58,6 +58,9 @@ import {
 } from '../channel-push-confirmation.js';
 import { ChannelRoute } from '../channel-route.js';
 
+/** The configured MCP server name identifies this channel in host evidence. */
+const CHANNEL_SERVER_NAME = 'agentmonitors';
+
 /** Poll interval used when `--poll-ms` is omitted. */
 const DEFAULT_POLL_MS = 3000;
 
@@ -236,7 +239,7 @@ export function reserveSizedChannelDelivery(
  * 3. Prepare any rendered direct-post offers before pushing the claim with
  *    its delivery id. Preparation consumes those offers durably (006 §4.5.1).
  *    A rejected push RELEASES the monitor reservation (`'push-failed'`).
- * 4. Wait for the host to confirm this push. Confirmed → COMMIT (the rows
+ * 4. Bound the send and host confirmation by one deadline. Confirmed → COMMIT (the rows
  *    become claimed, deduped from the hook path). Not confirmed within the
  *    bound → RELEASE (`'unconfirmed'`): monitor work returns to pending for
  *    the hook path. Prepared posts stay consumed, with unread history and any
@@ -275,69 +278,66 @@ export async function runChannelDeliveryCycle(
   const pending = confirmer?.begin(deliveryId);
   if (!pending) return 'no-confirmation-source';
 
-  const sized = await reserveSizedChannelDelivery(boundSession, socketPath);
-  if (!sized) return 'idle';
-  const { reservation, moreDeferred } = sized;
-  if (
-    reservation.claim.events.some(
-      (event) => event.monitorId === POST_MONITOR_ID,
-    )
-  ) {
-    const rendered = renderChannelEventWithCoverage(reservation.claim, {
-      moreDeferred,
-      socketPath,
-    });
-    const postIds = reservation.claim.events
-      .slice(0, rendered.presentedCount)
-      .filter((event) => event.monitorId === POST_MONITOR_ID)
-      .map((event) => event.eventId);
-    const prepared = await preparePostDeliveryClient(
-      reservation.reservationId,
-      socketPath,
-      postIds,
-      rendered.truncatedEventId,
-    ).catch(async (error: unknown) => {
-      await releaseDeliveryClient(reservation.reservationId, socketPath).catch(
+  try {
+    const sized = await reserveSizedChannelDelivery(boundSession, socketPath);
+    if (!sized) return 'idle';
+    const { reservation, moreDeferred } = sized;
+    if (
+      reservation.claim.events.some(
+        (event) => event.monitorId === POST_MONITOR_ID,
+      )
+    ) {
+      const rendered = renderChannelEventWithCoverage(reservation.claim, {
+        moreDeferred,
+        socketPath,
+      });
+      const postIds = reservation.claim.events
+        .slice(0, rendered.presentedCount)
+        .filter((event) => event.monitorId === POST_MONITOR_ID)
+        .map((event) => event.eventId);
+      const prepared = await preparePostDeliveryClient(
+        reservation.reservationId,
+        socketPath,
+        postIds,
+        rendered.truncatedEventId,
+      ).catch(async (error: unknown) => {
+        await releaseDeliveryClient(
+          reservation.reservationId,
+          socketPath,
+        ).catch(() => undefined);
+        throw error;
+      });
+      if (!prepared) {
+        await releaseDeliveryClient(reservation.reservationId, socketPath);
+        return 'idle';
+      }
+    }
+    const release = (): Promise<unknown> =>
+      releaseDeliveryClient(reservation.reservationId, socketPath).catch(
         () => undefined,
       );
-      throw error;
-    });
-    if (!prepared) {
-      await releaseDeliveryClient(reservation.reservationId, socketPath);
-      return 'idle';
+
+    const result = await pending
+      .wait(() => push(reservation.claim, moreDeferred, deliveryId))
+      .catch(() => 'unconfirmed' as const);
+    if (result !== 'confirmed') {
+      await release();
+      return result;
     }
-  }
-  const release = (): Promise<unknown> =>
-    releaseDeliveryClient(reservation.reservationId, socketPath).catch(
-      () => undefined,
+    recordConfirmation?.();
+
+    // commit returns null when the reservation was already gone (the daemon
+    // restarted, or the lease expired): the host has the event, but the rows were
+    // never claimed, so they stay eligible for re-delivery. Prepared post
+    // offers stay consumed and retain their full text in unread history.
+    const committed = await commitDeliveryClient(
+      reservation.reservationId,
+      socketPath,
     );
-
-  try {
-    await push(reservation.claim, moreDeferred, deliveryId);
-  } catch {
-    // Push rejected/disconnected: NEVER commit — committing an unsurfaced
-    // claim is the delivery-loss bug this cycle exists to prevent.
-    await release();
-    return 'push-failed';
+    return committed === null ? 'surfaced-uncommitted' : 'surfaced';
+  } finally {
+    pending.close();
   }
-
-  // A confirmer that throws has proven nothing: treat it as unconfirmed.
-  const confirmed = await pending.wait().catch(() => false);
-  if (!confirmed) {
-    await release();
-    return 'unconfirmed';
-  }
-  recordConfirmation?.();
-
-  // commit returns null when the reservation was already gone (the daemon
-  // restarted, or the lease expired): the host has the event, but the rows were
-  // never claimed, so they stay eligible for re-delivery. Prepared post
-  // offers stay consumed and retain their full text in unread history.
-  const committed = await commitDeliveryClient(
-    reservation.reservationId,
-    socketPath,
-  );
-  return committed === null ? 'surfaced-uncommitted' : 'surfaced';
 }
 
 /**
@@ -454,7 +454,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
     // host (and anyone reading an MCP handshake log) uses to identify which
     // build is serving the session, and a frozen `0.0.0` makes every release
     // indistinguishable from every other.
-    { name: 'agentmonitors', version: getCliVersion() },
+    { name: CHANNEL_SERVER_NAME, version: getCliVersion() },
     {
       capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
       instructions: CHANNEL_SERVER_INSTRUCTIONS,
@@ -520,7 +520,10 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   const route = new ChannelRoute();
   // The Claude adapter's evidence source: the session transcript a hook
   // recorded for this host session.
-  const confirmer = createTranscriptConfirmer(hostSessionId);
+  const confirmer = createTranscriptConfirmer(
+    hostSessionId,
+    CHANNEL_SERVER_NAME,
+  );
   // Set the instant EOF/shutdown begins (before the heartbeat record is
   // removed) and checked by every heartbeat write below. Without this, a poll
   // already in flight when EOF arrives settles AFTER the EOF handler removes

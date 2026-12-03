@@ -3,9 +3,26 @@
  *
  * @see docs/specs/005-cli-reference.md §16
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { Stage } from '../verify-report.js';
-import { appendDaemonCrashStage } from './verify.js';
+import { readTransportHeartbeatsResult } from '../transport-heartbeat.js';
+import { appendDaemonCrashStage, workspaceChannelRoute } from './verify.js';
+
+vi.mock('../transport-heartbeat.js', { spy: true });
+
+describe('workspaceChannelRoute', () => {
+  it.each([
+    [true, 'unavailable'],
+    [false, 'not-running'],
+  ] as const)(
+    'distinguishes registry read failure (%s) from absence',
+    (readFailed, expected) => {
+      const read = vi.mocked(readTransportHeartbeatsResult);
+      read.mockReturnValueOnce({ records: [], readFailed });
+      expect(workspaceChannelRoute(process.cwd(), new Date())).toBe(expected);
+    },
+  );
+});
 
 describe('appendDaemonCrashStage', () => {
   it('names the stage that was in flight, not the last completed stage', () => {

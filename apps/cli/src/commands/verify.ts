@@ -69,7 +69,7 @@ import {
 } from '../verify-report.js';
 import {
   isHeartbeatStale,
-  readTransportHeartbeats,
+  readTransportHeartbeatsResult,
 } from '../transport-heartbeat.js';
 import { channelRouteOf } from '../transport-health.js';
 
@@ -1654,14 +1654,18 @@ export const verifyCommand = new Command('verify')
 /**
  * The workspace's channel route as the channel servers report it (006
  * §4.5.2): `confirmed` if any live channel for this workspace has had a push
- * confirmed by the host, `unproven` if one is running without that, otherwise
- * `not-running`. Read-only: verify never pushes on the host channel.
+ * confirmed by the host, `unproven` if one is running without that, and
+ * `not-running` if none is present. A registry read failure leaves the route
+ * `unavailable`. The observation is read-only.
+ * @internal
  */
-function workspaceChannelRoute(
+export function workspaceChannelRoute(
   workspace: string,
   now: Date,
 ): VerifyChannelRoute {
-  const live = readTransportHeartbeats().filter(
+  const { records, readFailed } = readTransportHeartbeatsResult();
+  if (readFailed) return 'unavailable';
+  const live = records.filter(
     (heartbeat) =>
       heartbeat.transport === 'channel' &&
       path.resolve(heartbeat.workspacePath) === path.resolve(workspace) &&

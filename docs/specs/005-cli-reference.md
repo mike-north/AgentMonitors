@@ -2169,13 +2169,13 @@ reservations — see §11.2's exception) and it routes through `events.ack` for 
 bound session (006 §4.3). It reuses the claim path, so claimed-state and cross-transport dedup with
 the hook-state surface are automatic.
 
-**Host confirmation (issue #535).** Each poll reserves a claim, pushes it with a fresh `delivery_id`
-in its meta, and commits it only once the session transcript shows that Claude Code enqueued that
-push (006 §4.5.2, matched within 5 seconds). An unconfirmed push releases the monitor claims to the
-hook path. Direct-post offers prepared before the push stay consumed (§18). The channel stops
-pushing for the rest of its process with one
-stderr note. When no transcript location is recorded for the session yet (no hook has run), the
-channel does not push that poll. The heartbeat reports the resulting route (`confirmed` or
+**Host confirmation (issue #535).** Before reserving a claim or preparing offers, the channel opens
+the session transcript. If it cannot open the transcript, it skips the push. Each push has a fresh
+`delivery_id` in its meta. The send and the match against the host's channel-origin transcript
+entry share a 5-second deadline (006 §4.5.2). An unconfirmed push, including a send that does not
+settle by that deadline, releases the monitor reservation to the hook path. Direct-post offers
+already prepared stay consumed (§18). The channel stops pushing for the rest of its process with
+one stderr note on an unconfirmed push. The heartbeat reports the resulting route (`confirmed` or
 `unproven`), which `doctor` (§15) and `verify` (§16) show. A missing/unreachable daemon is handled quietly (the hook-state
 path still delivers durably); the server shuts down when stdin closes (MCP disconnect). With no host
 session id it stays connected (the ack tool reports an error if called) but does not poll.
@@ -2470,7 +2470,7 @@ may already have claimed work. These diagnostics remain on stderr and do not cha
 | `channel-lead-uncovered`         | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does                  |
 | `hook-lead-uncovered`            | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does              |
 | `version-skew`                   | Advisory: a long-lived transport is still serving an older CLI build than this one                                          |
-| `channel-route-unproven`         | The channel server is running, but the host has confirmed none of its pushes (006 §4.5.2); excluded from listening coverage |
+| `channel-route-unproven`         | The channel server is running with an unproven route and is excluded from listening coverage for that session (006 §4.5.2). |
 | `delivery-diagnosis-unavailable` | A suppression check failed, a lead became active after diagnosis, or the final recipient snapshot was unavailable           |
 
 **`pipelineProblems[]` (issue #425 review, round 4).** Pipeline-wide problems appear in **two**
@@ -2530,6 +2530,8 @@ unproven route is the ordinary state of a session started without the developmen
 If no other transport listens, the verdict is `via none` and `delivery-verdict` fails instead.
 The remediation for an unconfirmed or failed push names
 `claude --dangerously-load-development-channels plugin:agentmonitors@agentmonitors`.
+If a previously confirmed channel loses its transcript, the channel stops pushing and the
+remediation calls for starting a new Claude Code session once the transcript is readable.
 
 **Current: channel advisories preserve the delivery verdict.** A channel record whose session is no
 longer active remains visible until its heartbeat expires. `channel-session-unmatched` changes neither
@@ -3164,12 +3166,11 @@ budget; an explicit `--timeout-ms` keeps its own value as the hard total cap thr
 line naming the failing stage (and, for `daemon-died`, the daemon's own output). Progress lines go to
 stderr; the report goes to stdout.
 
-The report ends with the workspace's channel route (issue #535, 006 §4.5.2), read from the live
-channel heartbeats: `Channel route: not running (hooks deliver).`,
-`Channel route: unproven (no push confirmed by the host; hooks deliver).`, or
-`Channel route: confirmed (the host confirmed a push in this channel process).` On a **PASS** the
-line adds ` This pass does not by itself prove the channel route.`: `verify` proves delivery
-through its own isolated session, never through the host's channel.
+The report ends with the workspace's channel route (issue #535, 006 §4.5.2), read from live
+channel heartbeats. It reports `not running`, `unproven`, or `confirmed`. A registry read failure
+reports `unavailable`. This line makes no claim about hook installation or delivery. On a **PASS**
+it adds ` This pass does not by itself prove the channel route.` The verification exercises its
+own delivery session.
 
 **JSON (`--format json`):** a stable machine shape.
 
@@ -3191,7 +3192,7 @@ through its own isolated session, never through the host's channel.
   "additionalContext": "<string | null>",
   "daemonStderr": "<string | null>",
   "elapsedMs": 3200,
-  "channelRoute": "not-running|unproven|confirmed|null"
+  "channelRoute": "unavailable|not-running|unproven|confirmed|null"
 }
 ```
 
