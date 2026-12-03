@@ -15,6 +15,7 @@ import {
 import os from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
+import { ensurePrivateDir } from '@agentmonitors/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CHANNEL_HEARTBEAT_TTL_MS,
@@ -48,12 +49,19 @@ import {
 /** Race and fault hooks around real filesystem operations and stat observations. */
 const interleaving = vi.hoisted(
   (): {
+    candidate?: string;
     afterIdentity?: () => void;
     afterLstat?: () => void;
     beforeRemove?: () => void;
     zeroInode?: boolean;
     /** Isolate each generation field without relying on filesystem timestamp resolution. */
-    changedPathField?: 'dev' | 'ctimeNs' | 'birthtimeNs';
+    changedPathField?:
+      | 'dev'
+      | 'ino'
+      | 'size'
+      | 'mtimeNs'
+      | 'ctimeNs'
+      | 'birthtimeNs';
     /** One-shot syscall failures must preserve the candidate for a later pass. */
     failure?: 'open' | 'fstat' | 'read' | 'lstat';
     failed?: string;
@@ -64,6 +72,16 @@ const interleaving = vi.hoisted(
 
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
+  /** Override one observation while keeping the native Stats methods. */
+  const withStatField = <T extends object, K extends keyof T>(
+    stat: T,
+    field: K,
+    value: T[K],
+  ): T =>
+    new Proxy(stat, {
+      get: (target, key) =>
+        key === field ? value : (Reflect.get(target, key) as unknown),
+    });
   const fail = (stage: 'open' | 'fstat' | 'read' | 'lstat'): void => {
     if (interleaving.failure === stage) {
       delete interleaving.failure;
@@ -76,9 +94,10 @@ vi.mock('node:fs', async (importOriginal) => {
   return {
     ...fs,
     openSync: (...args: Parameters<typeof fs.openSync>) => {
-      fail('open');
+      const tracked = args[0] === interleaving.candidate;
+      if (tracked) fail('open');
       const fd = fs.openSync(...args);
-      interleaving.descriptors.add(fd);
+      if (tracked) interleaving.descriptors.add(fd);
       return fd;
     },
     closeSync: (fd: number) => {
@@ -86,48 +105,52 @@ vi.mock('node:fs', async (importOriginal) => {
       interleaving.descriptors.delete(fd);
     },
     readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
-      if (typeof args[0] === 'number') fail('read');
+      if (
+        typeof args[0] === 'number' &&
+        interleaving.descriptors.has(args[0])
+      ) {
+        fail('read');
+      }
       return fs.readFileSync(...args);
     },
     fstatSync: (...args: Parameters<typeof fs.fstatSync>) => {
-      fail('fstat');
+      const tracked = interleaving.descriptors.has(args[0]);
+      if (tracked) fail('fstat');
       const result = fs.fstatSync(...args);
-      const identity = interleaving.zeroInode
-        ? { ...result, ino: typeof result.ino === 'bigint' ? 0n : 0 }
-        : result;
+      if (!tracked) return result;
       const callback = interleaving.afterIdentity;
       delete interleaving.afterIdentity;
       callback?.();
-      return identity;
+      return interleaving.zeroInode && 'ctimeNs' in result
+        ? withStatField(result, 'ino', 0n)
+        : result;
     },
     lstatSync: (...args: Parameters<typeof fs.lstatSync>) => {
-      fail('lstat');
+      const tracked = args[0] === interleaving.candidate;
+      if (tracked) fail('lstat');
       const result = fs.lstatSync(...args);
+      if (!tracked || result === undefined || !('ctimeNs' in result)) {
+        return result;
+      }
       const identity = interleaving.zeroInode
-        ? { ...result, ino: typeof result.ino === 'bigint' ? 0n : 0 }
+        ? withStatField(result, 'ino', 0n)
         : result;
       const field = interleaving.changedPathField;
       const observed =
-        field === 'dev'
-          ? {
-              ...identity,
-              dev:
-                typeof identity.dev === 'bigint'
-                  ? identity.dev + 1n
-                  : identity.dev + 1,
-            }
-          : field !== undefined && 'ctimeNs' in identity
-            ? { ...identity, [field]: identity[field] + 1n }
-            : identity;
+        field === undefined
+          ? identity
+          : withStatField(identity, field, identity[field] + 1n);
       const callback = interleaving.afterLstat;
       delete interleaving.afterLstat;
       callback?.();
       return observed;
     },
     rmSync: (...args: Parameters<typeof fs.rmSync>) => {
-      const callback = interleaving.beforeRemove;
-      delete interleaving.beforeRemove;
-      callback?.();
+      if (args[0] === interleaving.candidate) {
+        const callback = interleaving.beforeRemove;
+        delete interleaving.beforeRemove;
+        callback?.();
+      }
       return fs.rmSync(...args);
     },
   };
@@ -144,6 +167,7 @@ beforeEach(() => {
 
 afterEach(() => {
   expect(interleaving.descriptors.size).toBe(0);
+  delete interleaving.candidate;
   delete interleaving.failure;
   delete interleaving.failed;
   delete interleaving.afterIdentity;
@@ -186,6 +210,9 @@ describe('candidate failure isolation', () => {
           utimesSync(file, old, old);
         }
         const content = readFileSync(file, 'utf8');
+        expect(readTransportHeartbeatsResult().readFailed).toBe(false);
+        interleaving.candidate = file;
+        delete interleaving.failed;
         interleaving.failure = stage;
 
         expect(() => reapExpiredHeartbeats(now)).not.toThrow();
@@ -202,7 +229,7 @@ describe('candidate failure isolation', () => {
 
   it('leaves a symlink, its target, and a directory unchanged while cleaning regular candidates', () => {
     const now = new Date('2026-11-25T12:00:00Z');
-    mkdirSync(transportRegistryDir(), { recursive: true });
+    ensurePrivateDir(transportRegistryDir());
     const target = path.join(dataHome, 'outside-registry');
     writeFileSync(target, '{"schemaVersion":0}');
     utimesSync(target, new Date(0), new Date(0));
@@ -212,6 +239,7 @@ describe('candidate failure isolation', () => {
     const ordinary = path.join(transportRegistryDir(), 'ordinary.json');
     writeFileSync(ordinary, '{"schemaVersion":0}');
     utimesSync(ordinary, new Date(0), new Date(0));
+    expect(readTransportHeartbeatsResult().readFailed).toBe(false);
 
     expect(() => reapExpiredHeartbeats(now)).not.toThrow();
 
@@ -240,6 +268,7 @@ describe('candidate failure isolation', () => {
       const [name] = readdirSync(transportRegistryDir());
       if (!name) throw new Error('missing heartbeat');
 
+      expect(readTransportHeartbeatsResult().readFailed).toBe(false);
       reapExpiredHeartbeats(new Date(now.getTime() + ttlMs));
       expect(readdirSync(transportRegistryDir())).toEqual([name]);
       reapExpiredHeartbeats(new Date(now.getTime() + ttlMs + 1));
@@ -252,21 +281,31 @@ describe('identity-checked heartbeat cleanup', () => {
   it.each([
     { field: 'dev', zeroInode: false },
     { field: 'dev', zeroInode: true },
+    { field: 'ino', zeroInode: false },
+    { field: 'size', zeroInode: true },
+    { field: 'mtimeNs', zeroInode: true },
     { field: 'ctimeNs', zeroInode: true },
     { field: 'birthtimeNs', zeroInode: true },
   ] as const)(
-    'defers cleanup on a changed $field (zero inode: $zeroInode)',
+    'detects a changed $field independently (zero inode: $zeroInode)',
     ({ field, zeroInode }) => {
       const now = new Date('2026-11-25T12:00:00Z');
-      mkdirSync(transportRegistryDir(), { recursive: true });
+      ensurePrivateDir(transportRegistryDir());
       const file = path.join(transportRegistryDir(), 'expired.json');
       writeFileSync(file, '{"schemaVersion":0}');
       utimesSync(file, new Date(0), new Date(0));
+      expect(readTransportHeartbeatsResult().readFailed).toBe(false);
+      // Observe the same file on both sides of the comparison, varying only
+      // the named field instead of letting a real replacement change several.
+      interleaving.candidate = file;
       interleaving.zeroInode = zeroInode;
       interleaving.changedPathField = field;
+      const compared = vi.fn(() => interleaving.descriptors.size);
+      interleaving.afterLstat = compared;
 
       reapExpiredHeartbeats(now);
 
+      expect(compared).toHaveReturnedWith(1);
       expect(readdirSync(transportRegistryDir())).toEqual(['expired.json']);
       delete interleaving.changedPathField;
       reapExpiredHeartbeats(now);
@@ -288,6 +327,8 @@ describe('identity-checked heartbeat cleanup', () => {
     const file = path.join(transportRegistryDir(), name);
     utimesSync(file, new Date(0), new Date(0));
     const identity = statSync(file);
+    expect(readTransportHeartbeatsResult().readFailed).toBe(false);
+    interleaving.candidate = file;
     interleaving.zeroInode = true;
     const refresh = vi.fn(() => {
       const fresh = writeTransportHeartbeat({ ...input, now });
@@ -331,9 +372,11 @@ describe('identity-checked heartbeat cleanup', () => {
         utimesSync(file, old, old);
       }
 
+      expect(readTransportHeartbeatsResult().readFailed).toBe(false);
       const refresh = vi.fn(() => writeTransportHeartbeat({ ...input, now }));
       // Publishing after fstat must not change the descriptor's identity or
       // payload, but the final path check must notice the different file.
+      interleaving.candidate = file;
       interleaving.afterIdentity = refresh;
 
       reapExpiredHeartbeats(now);
@@ -371,6 +414,8 @@ describe('identity-checked heartbeat cleanup', () => {
         writeFileSync(file, '{"schemaVersion":0}');
         utimesSync(file, old, old);
       }
+      expect(readTransportHeartbeatsResult().readFailed).toBe(false);
+      interleaving.candidate = file;
       interleaving.zeroInode = zeroInode;
       const failUnlink = vi.fn(() => {
         throw new Error('injected unlink failure');
@@ -383,58 +428,6 @@ describe('identity-checked heartbeat cleanup', () => {
       expect(readdirSync(transportRegistryDir())).toEqual([name]);
       reapExpiredHeartbeats(now);
       expect(readdirSync(transportRegistryDir())).toEqual([]);
-    },
-  );
-
-  it.each(['inode', 'size', 'mtime'] as const)(
-    'detects a changed %s independently of the other identity fields',
-    (changed) => {
-      const now = new Date();
-      const input = {
-        transport: 'channel' as const,
-        workspacePath: WORKSPACE,
-        socketPath: SOCKET,
-      };
-      writeTransportHeartbeat({
-        ...input,
-        now: new Date(now.getTime() - CHANNEL_HEARTBEAT_TTL_MS - 1000),
-      });
-      const [name] = readdirSync(transportRegistryDir());
-      if (name === undefined) throw new Error('missing heartbeat');
-      const file = path.join(transportRegistryDir(), name);
-      utimesSync(file, new Date(0), new Date(0));
-      const originalIdentity = statSync(file);
-      // Meaningful inode numbers distinguish equal-size/equal-mtime writes;
-      // filesystems without them must still check both remaining fields.
-      interleaving.zeroInode = changed !== 'inode';
-      const refresh = vi.fn(() => {
-        writeTransportHeartbeat({ ...input, now });
-        if (changed === 'size') {
-          writeFileSync(file, `${readFileSync(file, 'utf8')} `);
-        }
-        if (changed !== 'mtime') {
-          utimesSync(file, new Date(0), new Date(0));
-        }
-      });
-      interleaving.afterIdentity = refresh;
-
-      reapExpiredHeartbeats(now);
-
-      expect(refresh).toHaveBeenCalledTimes(1);
-      expect(readdirSync(transportRegistryDir())).toEqual([name]);
-      expect(readTransportHeartbeats()[0]?.updatedAt).toBe(now.toISOString());
-      if (changed === 'size') {
-        expect(statSync(file).size).toBe(originalIdentity.size + 1);
-        expect(statSync(file).mtimeMs).toBe(0);
-      } else {
-        expect(statSync(file).size).toBe(originalIdentity.size);
-        if (changed === 'inode') {
-          expect(statSync(file).mtimeMs).toBe(0);
-          expect(statSync(file).ino).not.toBe(originalIdentity.ino);
-        } else {
-          expect(statSync(file).mtimeMs).toBeGreaterThan(0);
-        }
-      }
     },
   );
 
@@ -454,14 +447,19 @@ describe('identity-checked heartbeat cleanup', () => {
     const file = path.join(transportRegistryDir(), name);
     writeFileSync(file, '{"schemaVersion":0}');
     utimesSync(file, old, old);
+    expect(readTransportHeartbeatsResult().readFailed).toBe(false);
     const refresh = vi.fn(() => writeTransportHeartbeat({ ...input, now }));
     // lstat and unlink are distinct operations. This intentionally exercises
     // the remaining window rather than claiming the check makes them atomic.
+    interleaving.candidate = file;
     interleaving.afterLstat = refresh;
+    const pinnedAtRemoval = vi.fn(() => interleaving.descriptors.size);
+    interleaving.beforeRemove = pinnedAtRemoval;
 
     reapExpiredHeartbeats(now);
 
     expect(refresh).toHaveBeenCalledTimes(1);
+    expect(pinnedAtRemoval).toHaveReturnedWith(1);
     expect(canReadHeartbeatRecord(refresh.mock.results[0]?.value)).toBe(true);
     expect(readdirSync(transportRegistryDir())).toEqual([]);
     const nextWrite = new Date(now.getTime() + CHANNEL_HEARTBEAT_TTL_MS / 3);
@@ -524,6 +522,7 @@ describe('unreadable heartbeat retention', () => {
       );
       writeFileSync(temp, content);
       utimesSync(temp, new Date(0), new Date(0));
+      expect(readTransportHeartbeatsResult().readFailed).toBe(false);
       reapExpiredHeartbeats(now);
       for (const delta of [-1000, 0, 1000]) {
         expect(
@@ -536,25 +535,33 @@ describe('unreadable heartbeat retention', () => {
         ).toBe(delta <= 0);
       }
       expect(existsSync(temp)).toBe(true);
-      expect(readTransportHeartbeats()).toHaveLength(1);
+      const scan = readTransportHeartbeatsResult();
+      expect(scan.readFailed).toBe(false);
+      expect(scan.records).toHaveLength(1);
     },
   );
 
   it.each([
     { schemaVersion: 99, expected: true },
     { schemaVersion: 0, expected: false },
-    { schemaVersion: 1.5, expected: false },
+    { schemaVersion: TRANSPORT_HEARTBEAT_SCHEMA_VERSION, expected: false },
+    {
+      schemaVersion: TRANSPORT_HEARTBEAT_SCHEMA_VERSION + 0.5,
+      expected: false,
+    },
     { schemaVersion: '99', expected: false },
     { schemaVersion: null, expected: false },
   ])(
     'reports only integer newer schema metadata: %s',
     ({ schemaVersion, expected }) => {
-      mkdirSync(transportRegistryDir(), { recursive: true });
+      ensurePrivateDir(transportRegistryDir());
       writeFileSync(
         path.join(transportRegistryDir(), 'channel-format.json'),
         JSON.stringify({ schemaVersion }),
       );
-      expect(readTransportHeartbeatsResult().newerSchemaPresent).toBe(expected);
+      const scan = readTransportHeartbeatsResult();
+      expect(scan.readFailed).toBe(false);
+      expect(scan.newerSchemaPresent).toBe(expected);
     },
   );
 });
@@ -585,6 +592,7 @@ describe('writeTransportHeartbeat', () => {
       expect(statSync(transportRegistryDir()).mode & 0o777).toBe(0o700);
       expect(readTransportHeartbeatsResult()).toEqual({
         records: [],
+        newerSchemaPresent: false,
         readFailed: false,
       });
     },
@@ -979,7 +987,10 @@ describe('readTransportHeartbeats', () => {
         ttlMs: 1,
       }),
     );
-    expect(readTransportHeartbeats()).toEqual([
+    const scan = readTransportHeartbeatsResult();
+    expect(scan.readFailed).toBe(false);
+    expect(scan.newerSchemaPresent).toBe(true);
+    expect(scan.records).toEqual([
       expect.objectContaining({
         hostSessionId: 'valid',
         schemaVersion: TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
@@ -1461,6 +1472,7 @@ describe('readTransportHeartbeatsResult (PR #461 finding 1)', () => {
       chmodSync(transportRegistryDir(), 0o777);
       expect(readTransportHeartbeatsResult()).toEqual({
         records: [],
+        newerSchemaPresent: false,
         readFailed: true,
       });
     },

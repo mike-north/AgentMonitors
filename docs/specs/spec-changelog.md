@@ -9,6 +9,13 @@ Agent Monitors spec set in `docs/specs/`.
 - Prefer short entries tied to the numbered doc affected.
 - If implementation behavior and desired behavior differ, say so explicitly.
 
+## 2026-12-03 — Newer heartbeat evidence in doctor (005 §15, 006 §12.9) — Refs #463
+
+Doctor reports unknown heartbeat evidence on rows without readable records when the registry
+contains a newer format. The format advisory appears once in text output, and each route keeps
+its own guidance. In an enabled Claude-only workspace with no readable record, the advisory can
+coexist with an idle delivery verdict when no pipeline problem blocks delivery.
+
 ## 2026-12-02 — Hook deferral diagnostics (002 §10.7, 005 §12.2.1, 006) — Refs #751
 
 The cap diagnostic follows the delivery's post-reservation recheck, including a count-free

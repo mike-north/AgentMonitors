@@ -1,5 +1,5 @@
 import { tmpdir } from 'node:os';
-import type { AgentSessionRecord } from '@agentmonitors/core';
+import { ensurePrivateDir, type AgentSessionRecord } from '@agentmonitors/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   diagnoseHookDeliveryClient,
@@ -22,6 +22,7 @@ import {
   mkdtempSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import { writeLocalState } from '../local-state.js';
@@ -273,6 +274,7 @@ it('retains a failed diagnosis for a lead still active after the final report', 
   );
   vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
     records: [],
+    newerSchemaPresent: false,
     readFailed: false,
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -322,6 +324,7 @@ it('refreshes after a diagnosis connection failure and drops the closed lead', a
   );
   vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
     records: [],
+    newerSchemaPresent: false,
     readFailed: false,
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -375,7 +378,11 @@ it.each(['connection lost', 'timeout', 'unexpected error'] as const)(
     vi.spyOn(
       heartbeatRegistry,
       'readTransportHeartbeatsResult',
-    ).mockReturnValue({ records: [], readFailed: false });
+    ).mockReturnValue({
+      records: [],
+      newerSchemaPresent: false,
+      readFailed: false,
+    });
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const prior = process.exitCode;
     process.exitCode = 0;
@@ -432,6 +439,7 @@ it('keeps the no-daemon-at-start empty workspace idle', async () => {
   vi.mocked(doctorReportInProcess).mockResolvedValueOnce(report);
   vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
     records: [],
+    newerSchemaPresent: false,
     readFailed: false,
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -490,6 +498,7 @@ it('drops a closed lead and its old failed diagnosis from the final verdict', as
   mockedDiagnose.mockRejectedValue(new Error('old lead diagnosis failed'));
   vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
     records: [],
+    newerSchemaPresent: false,
     readFailed: false,
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -671,7 +680,11 @@ it.each(['opened', 'closed'] as const)(
     vi.spyOn(
       heartbeatRegistry,
       'readTransportHeartbeatsResult',
-    ).mockReturnValue({ records: [], readFailed: false });
+    ).mockReturnValue({
+      records: [],
+      newerSchemaPresent: false,
+      readFailed: false,
+    });
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const prior = process.exitCode;
     try {
@@ -771,6 +784,7 @@ it('refreshes Codex push status after the diagnosis calls complete', async () =>
   });
   vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
     records: [],
+    newerSchemaPresent: false,
     readFailed: false,
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -865,6 +879,73 @@ it.skipIf(process.platform === 'win32').each(['codex', 'claude-code'])(
   },
 );
 
+it('retains Codex hook and unused Claude channel guidance with newer heartbeat evidence', async () => {
+  const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-codex-schema-'));
+  const priorDataHome = process.env['XDG_DATA_HOME'];
+  const priorExit = process.exitCode;
+  process.env['XDG_DATA_HOME'] = workspace;
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  try {
+    writeLocalState(workspace, { enabled: true, socket: SOCKET });
+    const registry = heartbeatRegistry.transportRegistryDir();
+    ensurePrivateDir(registry);
+    writeFileSync(path.join(registry, 'newer.json'), '{"schemaVersion":99}');
+    expect(heartbeatRegistry.readTransportHeartbeatsResult().readFailed).toBe(
+      false,
+    );
+
+    const session = { ...leadSession('codex'), adapter: 'codex' };
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [session],
+      hasLeadSession: true,
+    });
+    mockedDiagnose.mockResolvedValue({
+      sessionId: session.id,
+      lifecycle: 'turn-idle',
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    });
+
+    await doctorCommand.parseAsync(
+      ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+      { from: 'user' },
+    );
+
+    const output = String(log.mock.lastCall?.[0]);
+    expect(output).not.toContain('registry-unverified');
+    const result = JSON.parse(output) as {
+      checks: { name: string; remediation?: string }[];
+    };
+    expect
+      .soft(
+        result.checks.find((check) => check.name === 'transport:hook')
+          ?.remediation,
+      )
+      .toContain('agentmonitors hook deliver --host codex');
+    expect
+      .soft(
+        result.checks.find((check) => check.name === 'transport:channel')
+          ?.remediation,
+      )
+      .toBe('The Claude channel is not used by Codex sessions.');
+    expect(output.match(/heartbeat-newer-schema/g)).toHaveLength(1);
+  } finally {
+    process.exitCode = priorExit;
+    log.mockRestore();
+    if (priorDataHome === undefined) delete process.env['XDG_DATA_HOME'];
+    else process.env['XDG_DATA_HOME'] = priorDataHome;
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 it('directs the failed mixed-workspace verdict to the uncovered Claude lead', async () => {
   const workspace = tmpdir();
   writeLocalState(workspace, { enabled: true, socket: SOCKET });
@@ -893,6 +974,7 @@ it('directs the failed mixed-workspace verdict to the uncovered Claude lead', as
   });
   vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
     records: [],
+    newerSchemaPresent: false,
     readFailed: false,
   });
   mockedDiagnose.mockResolvedValue({
@@ -947,6 +1029,7 @@ it('judges a hook lease when the registry is read, not at the report time', asyn
     ],
   });
   vi.spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult').mockReturnValue({
+    newerSchemaPresent: false,
     readFailed: false,
     records: [
       {
@@ -1024,6 +1107,7 @@ it.each(['push', 'hook'] as const)(
       heartbeatRegistry,
       'readTransportHeartbeatsResult',
     ).mockReturnValue({
+      newerSchemaPresent: false,
       readFailed: false,
       records:
         route === 'hook'

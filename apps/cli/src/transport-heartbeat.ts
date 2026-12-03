@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  type BigIntStats,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -290,16 +291,29 @@ function readExistingLastDeliveryAt(target: string): string | undefined {
   }
 }
 
-/** Open without following links or waiting on special files, then trust only regular files. */
+/** Read a regular heartbeat without retaining its file identity. */
 function readRegularRecord(filePath: string): string {
+  return withRegularRecord(filePath, (content) => content);
+}
+
+/**
+ * Open without following links or waiting on special files. Read only from a
+ * regular descriptor and keep it pinned while the caller uses its observation.
+ */
+function withRegularRecord<T>(
+  filePath: string,
+  useRecord: (content: string, identity: BigIntStats) => T,
+): T {
   const fd = openSync(
     filePath,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
-    if (!fstatSync(fd).isFile())
+    const identity = fstatSync(fd, { bigint: true });
+    if (!identity.isFile()) {
       throw new Error('Heartbeat is not a regular file');
-    return readFileSync(fd, 'utf8');
+    }
+    return useRecord(readFileSync(fd, 'utf8'), identity);
   } finally {
     closeSync(fd);
   }
@@ -705,14 +719,7 @@ export function reapExpiredHeartbeats(now: Date): void {
  * leaves the original path available to subsequent passes.
  */
 function reapHeartbeatFileIfExpired(filePath: string, now: Date): void {
-  const fd = openSync(
-    filePath,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
-  try {
-    const identity = fstatSync(fd, { bigint: true });
-    if (!identity.isFile()) return;
-    const content = readFileSync(fd, 'utf-8');
+  withRegularRecord(filePath, (content, identity) => {
     let parsed: unknown;
     try {
       parsed = JSON.parse(content);
@@ -741,9 +748,7 @@ function reapHeartbeatFileIfExpired(filePath: string, now: Date): void {
       return;
     }
     rmSync(filePath, { force: true });
-  } finally {
-    closeSync(fd);
-  }
+  });
 }
 
 /**
