@@ -1836,7 +1836,6 @@ export class RuntimeStore {
     staleActiveSessions(workspacePath: string | null, staleBefore: Date): AgentSessionRecord[];
     // (undocumented)
     status(): RuntimeStatus;
-    // (undocumented)
     touchSession(sessionId: string): void;
     // @internal
     unreadEventIdsForSession(sessionId: string): string[];

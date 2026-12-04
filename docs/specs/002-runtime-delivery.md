@@ -2489,8 +2489,10 @@ session-end hook). A session can also go away **without** an explicit close — 
 tab is killed, or the end hook never fires. For those cases the runtime defines a **per-session
 dormancy trigger by inactivity**:
 
-- A session's `lastActiveAt` advances whenever it is opened/resumed ([§6.1](#61-session-identity)) or
-  touched by a delivery claim (`touchSession`, [§9](#9-delivery-lifecycles)).
+- Opening a session or receiving a foreground delivery claim or reservation attempt records activity.
+  The attempt sets the existing session to `active`, clears `dormantAt`, and advances
+  `lastActiveAt` even if no delivery is due. Passive daemon-side reservations do not record host
+  activity.
 - On each tick, **before** evaluating monitors, the runtime transitions every `active` session in the
   ticked workspace whose `lastActiveAt` is at or before `now − DEFAULT_SESSION_DORMANCY_MS`
   (default **30 minutes**) to `status = 'dormant'` (setting `dormantAt`), via the same path as an
@@ -3016,6 +3018,27 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 **Lazy boot:** `session start` spawns `daemon run` as a detached background process when no daemon is already listening at the per-workspace socket path, waits up to 8 seconds for the socket to appear, then opens the session. The spawner unref's the child, so the parent (the hook process) can exit while the daemon continues running. The coordination file `.claude/agentmonitors.local.md` holds `enabled`, `socket`, `db`, and `reap-after-ms` fields so sibling hooks can locate the per-workspace daemon without re-deriving paths.
 
 If the persisted `reap-after-ms` is outside the CLI's accepted integer range, lazy boot omits it and uses the daemon default. The session-start diagnostic names the omitted setting and value; the persisted setting is left unchanged.
+
+**Mid-session delivery liveness (#536):** At the next context-producing `hook deliver` with a
+configured socket or the next `channel serve` poll for an open session in an enabled workspace, a
+connection failure triggers the same detached startup and single-daemon socket admission as
+SessionStart. The replacement uses the workspace's existing database, retaining unread events and
+resuming stateful sources from their persisted state. A hook can deliver during the same invocation
+once the daemon answers. The channel rebinds on its next scheduled poll, which is armed after the
+current poll settles (default delay 3 seconds).
+
+Claude hooks and channel polls allow an 8-second readiness window, with up to one final
+150 ms polling delay and 500 ms probe. Recovery checks for a responding daemon before spawning
+(500 ms probe). A foreground Codex hook starts recovery in the background and reports
+unavailability on the detecting hook within its existing two-second deadline if readiness is
+unconfirmed. An explicitly selected alternate socket remains a connection override and is never
+used to start a daemon. Disabled workspaces are ineligible for automatic startup.
+
+If recovery cannot establish readiness, the transport surfaces an in-band status advisory once per
+observed outage ([006 §§4–5](./006-agent-integration.md)). A hook that has already written context
+leaves any further advisory to the next invocation. A later IPC failure does not replay an
+uncertain claim or commit. The real-process delivery-liveness suite kills the daemon with SIGKILL
+and exercises both delivery entry points and competing hooks.
 
 **Quick-exit when not enabled:** if `.claude/agentmonitors.local.md` is absent or has `enabled` unset/`false`, `session start` returns without opening a session or spawning a daemon — except it is not silent when the project already has monitor definitions sitting unwatched: see the "Monitors-found-but-disabled advisory" bullet in [006 §5.6](./006-agent-integration.md) for the one-line `additionalContext` advisory that case emits (issue #269). A project with no monitor definitions at all stays fully silent, unchanged.
 

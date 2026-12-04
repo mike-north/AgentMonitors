@@ -686,8 +686,8 @@ shape:
 
 - **No `permissionDecision` field** — advisory; the agent decides what to do.
 
-When there is nothing pending, the command **MUST** print nothing and exit 0 in every format — an
-empty stdout is the signal to Claude Code to proceed silently.
+With a healthy daemon and nothing pending, the command **MUST** print nothing and exit 0 in every
+format. An empty stdout is the signal to Claude Code to proceed silently.
 
 ### 5.1.1 Attribution is transport-owned; delivered text is self-sufficient (issues #438, #434)
 
@@ -818,7 +818,10 @@ the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
    If `!enabled` or no socket → exit 0, print nothing.
 5. Resolve the socket path via `resolveSocketPath` (flag → `.local.md` socket). Require an explicit
    per-workspace socket — do **not** fall back to the global default (that could cross workspaces).
-   If the daemon is unreachable → exit 0, print nothing.
+   If the daemon is unreachable, attempt workspace recovery as defined in
+   [002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server).
+   If recovery cannot establish readiness, write the delivery outage advisory (§5.2.1) when due
+   and exit 0.
 6. Call `listSessionsClient(socket)`, find the session whose `hostSessionId` matches `sessionId`. If
    not found → exit 0, print nothing **on stdout**; ALSO write one line to **stderr**,
    unconditionally (regardless of `--debug`), naming the unresolved id (issue #329) — see the exact
@@ -881,21 +884,19 @@ always exits 0 regardless of IPC failures, missing state, or unexpected errors.
 
 ### 5.2.1 `--debug` diagnosis (issue #334) and the always-on unknown-session warning (issue #329)
 
-Every quiet-return step in §5.2 (steps 2–8) is, by design, indistinguishable **on stdout** from the
-outside: an unknown `session_id`, a disabled workspace, an unreachable daemon, and genuinely "nothing
-pending" all produce identical empty stdout + exit 0. That silence is the correct **stdout** contract
-(§5.1) — a real hook invocation must never inject diagnostic noise into the agent's context — but
-without a diagnostic it leaves the operator with no way to tell "correctly idle" from "misconfigured"
-(blind DX study S3 F3).
+**Delivery outage advisory (#536).** An enabled workspace's delivery hook reports an unresolved
+daemon connection failure in `additionalContext` (or plain text with Claude's `--format text`).
+The channel sends the same advisory via `notifications/claude/channel` after MCP initialization.
+Hook context carries the `AgentMon: ` prefix. The channel tag supplies channel attribution.
+The advisory directs the agent to run `agentmonitors doctor` in the workspace. It represents
+transport status and has no event metadata, claim, or acknowledgment.
 
-**One branch is the exception (issue #329): step 6's unresolved `session_id`.** Every other
-quiet-return branch is diagnosable only via `--debug`, opt-in, because each one either resolves
-itself (the ~15s high-urgency claim-settle window, §9.1 of [002](./002-runtime-delivery.md)) or
-reflects a genuinely idle state that is not worth warning about by default. An unresolvable
-`session_id` is different: it can **never** resolve on its own, and its silent empty output was
-reported as indistinguishable from the legitimate settle window — an operator would poll forever
-against a session that will never deliver. So step 6 ALWAYS writes one line to stderr, regardless of
-`--debug`:
+Each route reports once per observed outage. Hooks deduplicate by workspace, socket, host, and
+session across invocations, with a healthy delivery attempt clearing the marker. When the marker
+cannot be stored, the hook still attempts to report the outage. The channel rearms the advisory
+after a successful delivery cycle, including an idle cycle.
+
+**Unresolved `session_id` (issue #329).** Step 6 writes one line to stderr regardless of `--debug`:
 
 ```text
 hook deliver: no session registered for host session id "<id>"
@@ -908,7 +909,7 @@ sequences, never raw — including DEL, the C1 controls U+0080–U+009F, and the
 line/paragraph separators, which plain `JSON.stringify` would pass through) and truncated at 128
 characters — cut at a Unicode code-point boundary — with a trailing `…`, so the warning is always
 exactly one line of bounded length. Every other
-quiet-return branch (disabled workspace, unreachable daemon, settle-window hold, nothing pending,
+quiet-return branch (disabled workspace, settle-window hold, nothing pending,
 …) remains silent by default; diagnose those with `--debug` below.
 
 `--debug` writes a parallel diagnosis to **stderr only**, one line per step of §5.2, naming which

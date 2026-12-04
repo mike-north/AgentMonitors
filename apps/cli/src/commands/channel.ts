@@ -18,6 +18,11 @@ import { resolveSocketPath } from '../daemon-ipc.js';
 import { readLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import {
+  DELIVERY_OUTAGE_MESSAGE,
+  isDeliveryConnectionFailure,
+} from '../delivery-outage.js';
+import { recoverWorkspaceDaemon } from '../workspace-daemon-boot.js';
+import {
   MAX_CHANNEL_CONTENT,
   packChannelEventsUnderCap,
   renderChannelEvent,
@@ -410,6 +415,11 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // Inbound: advertise the agentmon_ack tool and route it through events.ack.
   registerChannelToolHandlers(mcp, { resolveSession, socketPath });
 
+  // The host can consume an outage advisory once it has initialized MCP.
+  let initialized = false;
+  mcp.oninitialized = () => {
+    initialized = true;
+  };
   await mcp.connect(new StdioServerTransport());
 
   // Without a host session id we cannot bind to a session. Stay connected (the
@@ -440,6 +450,8 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // Track the last delivery across refreshes: each write is a whole record, so
   // omitting this would erase a previously-reported delivery on the next poll.
   let lastDeliveryAt: Date | undefined;
+  /** Suppress repeated advisories until a delivery cycle answers again. */
+  let outageReported = false;
   // Set the instant EOF/shutdown begins (before the heartbeat record is
   // removed) and checked by every heartbeat write below. Without this, a poll
   // already in flight when EOF arrives settles AFTER the EOF handler removes
@@ -448,6 +460,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // shut-down server would then read as "still listening" for the rest of the
   // TTL (issue #425 review, round 3).
   let shuttingDown = false;
+  const isConnected = (): boolean => !shuttingDown;
   const heartbeat = (): void => {
     if (shuttingDown) {
       return;
@@ -497,6 +510,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
           });
         },
       );
+      outageReported = false;
       if (outcome === 'surfaced' || outcome === 'surfaced-uncommitted') {
         // Both outcomes mean the push actually reached the host; only the
         // durable claim differs. `lastDelivery` answers "is this transport
@@ -511,12 +525,38 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
           'agentmonitors channel: push delivered but commit did not land; monitor claims may be retried.\n',
         );
       }
-    } catch {
-      // Reserve/commit/release IPC failed → daemon unreachable / socket missing:
-      // the hook-state transport still delivers durably (006 §7), and any
-      // reservation we couldn't release self-expires. Drop the cached session id
-      // and retry.
+    } catch (error) {
+      // Rebind after a failure. The replacement reads the durable workspace DB;
+      // any lease owned by the dead daemon is gone and unread events can surface.
       sessionId = undefined;
+      if (isDeliveryConnectionFailure(error) && isConnected()) {
+        const workspacePath = heartbeatInput.workspacePath;
+        const ready = await recoverWorkspaceDaemon(
+          workspacePath,
+          socketPath,
+          (message) => {
+            process.stderr.write(`${message}\n`);
+          },
+          isConnected,
+        );
+        if (
+          !ready &&
+          initialized &&
+          isConnected() &&
+          !outageReported &&
+          readLocalState(workspacePath).enabled
+        ) {
+          try {
+            await mcp.notification({
+              method: 'notifications/claude/channel',
+              params: { content: DELIVERY_OUTAGE_MESSAGE },
+            });
+            outageReported = true;
+          } catch {
+            // A disconnected host cannot consume the advisory.
+          }
+        }
+      }
     }
     // Refresh AFTER the poll settles, on the success and failure paths alike: a
     // server that cannot reach its daemon is still alive and still bound, and

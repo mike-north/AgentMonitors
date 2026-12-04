@@ -28,9 +28,12 @@ import {
   waitForDaemonAvailable,
 } from '../daemon-ipc.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
-import { workspacePaths } from '../workspace-paths.js';
-import { cliEntry, spawnDetachedDaemon } from '../detached-spawn.js';
-import { MAX_TIMER_DELAY_MS, parseIntegerOption } from '../integer-option.js';
+import { cliEntry } from '../detached-spawn.js';
+import {
+  startWorkspaceDaemon,
+  WORKSPACE_BOOT_TIMEOUT_MS,
+  workspaceDaemonBinding,
+} from '../workspace-daemon-boot.js';
 import { readHookPayload } from '../hook-payload.js';
 import {
   renderMonitoringDisabledAdvisory,
@@ -320,7 +323,6 @@ export async function runSessionStartAction(
     return;
   }
 
-  const paths = workspacePaths(workspacePath);
   if (host === 'codex' && !background && startedAt !== undefined) {
     try {
       const observation = await deadlineWait(observeCodexHost(process.ppid));
@@ -347,44 +349,16 @@ export async function runSessionStartAction(
       // Host diagnosis is advisory and cannot block session registration.
     }
   }
-  // Resolve the socket up-front through the SAME transform `daemon run` applies
-  // when it binds (resolveSocketPath falls back to a short /tmp socket when the
-  // derived path exceeds the ~100-char Unix limit). Resolving here keeps the
-  // spawner, the daemonAvailable poll, openSessionClient, and the persisted
-  // `.local.md` socket all pointing at the actual bound socket — and stores the
-  // REAL path so sibling hooks (end, deliver) read a socket that exists.
-  const socket = resolveSocketPath(state.socket ?? paths.socket);
-  const db = state.db ?? paths.db;
-  const monitorsDir = path.join(workspacePath, '.claude', 'monitors');
-
-  const BOOT_TIMEOUT_MS = 8_000;
+  const binding = workspaceDaemonBinding(workspacePath, state);
+  const { socket, db } = binding;
   if (!(await deadlineWait(daemonAvailable(socket)))) {
-    // Persisted values predate CLI bounds; omit unsupported values so the
-    // daemon can boot with its default while leaving the saved setting intact.
-    const reap = state.reapAfterMs;
-    const validReap =
-      reap !== undefined &&
-      parseIntegerOption('--reap-after-ms', String(reap), {
-        min: 0,
-        max: MAX_TIMER_DELAY_MS,
-      }).ok;
-    if (reap !== undefined && !validReap && !background) {
-      const message = `AgentMon: ignoring persisted reap-after-ms ${String(reap)}; daemon will use its default.`;
-      if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
-      else console.error(message);
+    if (!background) {
+      startWorkspaceDaemon(binding, state, (message) => {
+        if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
+        else console.error(message);
+      });
     }
     if (host === 'codex' && !background) {
-      spawnDetachedDaemon({
-        monitorsDir,
-        workspacePath,
-        socket,
-        db,
-        pollMs: 1000,
-        onSpawnError: (error) => {
-          writeCodexDiagnostic(`Failed to spawn daemon: ${error.message}\n`);
-        },
-        ...(validReap ? { reapAfterMs: reap } : {}),
-      });
       // Registration may outlive the hook, but cannot surface or claim a recap.
       const child = spawn(
         process.execPath,
@@ -409,20 +383,14 @@ export async function runSessionStartAction(
       child.unref();
       return;
     }
-    if (!background)
-      spawnDetachedDaemon({
-        monitorsDir,
-        workspacePath,
-        socket,
-        db,
-        pollMs: 1000,
-        ...(validReap ? { reapAfterMs: reap } : {}),
-      });
     // wait for the socket to come up (shared with `daemon run --detach` and
     // `verify --use-workspace-daemon` — issue #389 review finding 7).
     // Guard: if the daemon never came up, report and bail — don't fall through
     // to writeLocalState/openSessionClient pointing at a non-existent socket.
-    const ready = await waitForDaemonAvailable(socket, BOOT_TIMEOUT_MS);
+    const ready = await waitForDaemonAvailable(
+      socket,
+      WORKSPACE_BOOT_TIMEOUT_MS,
+    );
     if (!ready) {
       if (host === 'codex') return;
       // Record that THIS lazy boot failed (issue #389 review finding 6) —
@@ -438,7 +406,7 @@ export async function runSessionStartAction(
         lastBootFailureAt: new Date().toISOString(),
       });
       reportError(
-        `Daemon failed to start within ${String(BOOT_TIMEOUT_MS / 1000)}s`,
+        `Daemon failed to start within ${String(WORKSPACE_BOOT_TIMEOUT_MS / 1000)}s`,
         false,
       );
       return;

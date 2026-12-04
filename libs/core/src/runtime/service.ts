@@ -3584,7 +3584,8 @@ export class AgentMonitorRuntime {
    * a {@link claimDelivery} would (rendered from the identical decision) plus an
    * opaque `reservationId`, and LEASES the underlying rows so the hook transport
    * will not double-surface them (the cross-transport dedup boundary of 006 §4.5,
-   * now enforced from reserve time). Crucially it performs **no** store mutation:
+   * now enforced from reserve time). A foreground attempt records session
+   * activity, while the reservation itself leaves delivery rows unchanged:
    * `first_notified_at` ("was surfaced") is stamped only when the caller
    * {@link commitDelivery} after a successful surface. On a failed/disconnected
    * push the caller {@link releaseDelivery}, returning the rows to the hook path.

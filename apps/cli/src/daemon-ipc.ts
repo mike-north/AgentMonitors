@@ -1040,21 +1040,22 @@ export async function daemonAvailable(socketPath?: string): Promise<boolean> {
  * Poll `socketPath` with {@link daemonAvailable} until something answers or
  * `timeoutMs` elapses. Used by every spawn-then-poll boot wait in the CLI —
  * `daemon run --detach` (15s/150ms), `session start`'s lazy boot (8s/150ms),
- * and `verify --use-workspace-daemon` (15s/300ms) — so "wait for a daemon we
- * just spawned to come up" stays one notion with one behavior instead of three
- * hand-rolled copies with slightly different timeout/poll constants (issue
- * #389 review finding 7). Each call site keeps its own pre-existing
- * timeout/poll values; only the polling loop itself is shared.
+ * delivery recovery (8s/150ms), and `verify --use-workspace-daemon` (15s/300ms).
+ * The caller chooses its readiness budget. A disconnected consumer can stop
+ * waiting before the next probe, without cancelling a boot shared by other
+ * sessions.
  */
 export async function waitForDaemonAvailable(
   socketPath: string,
   timeoutMs: number,
   pollMs = 150,
+  shouldContinue: () => boolean = () => true,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  for (;;) {
+  while (shouldContinue()) {
     if (await daemonAvailable(socketPath)) return true;
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
+  return false;
 }

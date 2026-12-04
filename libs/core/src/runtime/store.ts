@@ -755,11 +755,17 @@ export class RuntimeStore {
     return this.getSessionById(sessionId);
   }
 
+  /** Foreground activity resumes the same session and resets its dormancy clock. */
   touchSession(sessionId: string): void {
     const now = new Date();
     asInternalDb(this.db)
       .update(agentSessions)
-      .set({ lastActiveAt: now, updatedAt: now })
+      .set({
+        status: 'active',
+        dormantAt: null,
+        lastActiveAt: now,
+        updatedAt: now,
+      })
       .where(eq(agentSessions.id, sessionId))
       .run();
   }

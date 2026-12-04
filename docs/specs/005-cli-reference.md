@@ -1931,7 +1931,7 @@ deliveries for that session, and emits them as **advisory, non-blocking `additio
 turn boundary. The lifecycle is derived from `hook_event_name`; the same command line works on every
 event.
 
-Emission requires an enabled project, an explicit per-workspace `socket:` in
+Event delivery requires an enabled project, an explicit per-workspace `socket:` in
 `.claude/agentmonitors.local.md` (or `--socket`), a reachable daemon, and a tracked AgentMon session
 whose `hostSessionId` matches the hook payload's `session_id`. Empty output means nothing is pending
 or the workspace/session is not configured.
@@ -1941,7 +1941,8 @@ or the workspace/session is not configured.
 1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; Codex also bounds incomplete input). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr** (see §12.2.1).
 2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). Claude treats `PreToolUse` and `Stop` as unmapped and warns on stderr. Codex silently returns on any event outside its four measured context events, even with an override.
 3. Read `.claude/agentmonitors.local.md` from payload `cwd`, then `CLAUDE_PROJECT_DIR` for Claude only, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
-4. Check daemon availability. If unreachable → exit 0, print nothing.
+4. Check daemon availability and try workspace recovery if unreachable. When readiness cannot be
+   established, emit the in-band outage advisory once per observed outage and exit 0 (002 §10.2).
 5. List sessions, find the one matching `session_id` and the selected adapter. If not found → exit 0, print nothing on
    stdout; ALSO write `hook deliver: no session registered for host session id "<id>"` to
    **stderr**, unconditionally — not gated behind `--debug` (issue #329; see §12.2.1).
@@ -1983,7 +1984,7 @@ The `AgentMon: ` prefix is added by **this transport**, not by the runtime: the 
 and the channel transport renders that same body with no prefix at all
 ([006 §5](./006-agent-integration.md)).
 
-**No output** when nothing is pending (empty stdout + exit 0).
+**No output** when the daemon is healthy and nothing is pending (empty stdout + exit 0).
 
 **Text output (`--format text`):** prints only the rendered
 `hookSpecificOutput.additionalContext` string, with no JSON wrapper. This format is for manual
@@ -2173,18 +2174,18 @@ channel plugin, not run by hand.
 - `--workspace` — workspace path (default: `$CLAUDE_PROJECT_DIR`).
 
 **Behavior:** declares the `claude/channel` capability **and `tools`**, and connects over stdio. If a
-host session id is available, it resolves the AgentMon session via `session.open` (idempotent) and,
-every `--poll-ms`, calls `claimDelivery('turn-interruptible')`; each returned `DeliveryClaim` is
-rendered into a `<channel>` event (006 §4.2). It also exposes the **`agentmon_ack`** tool: the agent
+host session id is available, it resolves the AgentMon session via `session.open` (idempotent) and
+polls for turn-interruptible deliveries. It reserves and pushes each delivery as a `<channel>` event
+before committing it (006 §4.2). It also exposes the **`agentmon_ack`** tool: the agent
 calls it with `event_ids` (or none, to ack all unread except any rows leased by in-flight delivery
 reservations — see §11.2's exception) and it routes through `events.ack` for the
-bound session (006 §4.3). It reuses the claim path, so claimed-state and cross-transport dedup with
-the hook-state surface are automatic. A missing/unreachable daemon is handled quietly (the hook-state
-path still delivers durably); the server shuts down when stdin closes (MCP disconnect). With no host
+bound session (006 §4.3). A poll that loses the daemon attempts recovery for an enabled workspace.
+If readiness cannot be established it sends one channel advisory per observed outage
+(002 §10.2, 006 §5.2.1). The server shuts down when stdin closes (MCP disconnect). With no host
 session id it stays connected (the ack tool reports an error if called) but does not poll.
 
-**Output:** none on stdout (the stdio channel is the MCP transport). Runtime errors are quiet by
-design; the only exception is an invalid `--poll-ms`, which is reported on stderr before startup.
+**Output:** stdout carries MCP messages only. An invalid `--poll-ms` is reported on stderr before
+startup.
 
 ---
 

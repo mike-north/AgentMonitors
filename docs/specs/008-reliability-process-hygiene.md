@@ -610,6 +610,16 @@ A power loss leaves the OS to reap. On the next start, a changed boot identity p
 stale identifiers even if their current start ticks or nonce happen to match. This does not promise
 survival of physical storage corruption or defeat hardware failure (§11).
 
+### 4.4 An open session can recover delivery after daemon death (current — #536)
+
+For enabled workspaces, the next context-producing delivery hook or channel poll recovers the
+workspace daemon or reports delivery unavailability through that transport. Recovery shares the
+SessionStart single-daemon admission and readiness bounds in
+[002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server).
+Unread events and stateful source baselines survive in the workspace database. Foreground hook
+activity resumes a dormant session and resets its inactivity clock
+([002 §6.2](./002-runtime-delivery.md#62-per-session-dormancy-current)).
+
 ## 5. Identity-Verified Cleanup — "we only ever kill what is ours" (current for live signal paths and the POSIX restart sweep — #479, #478; `gc` remains target — #426)
 
 Before sending **any** cleanup signal on **any** path — live reaping, timeout escalation

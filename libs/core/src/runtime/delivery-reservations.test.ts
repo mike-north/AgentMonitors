@@ -125,6 +125,34 @@ function unreadCount(h: Harness): number {
 }
 
 describe('reserve → commit/release delivery semantics (issue #300)', () => {
+  it.each(['claim', 'reserve', 'empty reserve'] as const)(
+    'reactivates a dormant session on a foreground %s',
+    (attempt) => {
+      const h = makeHarness({ urgency: 'normal' });
+      if (attempt === 'empty reserve') {
+        h.runtime.claimDelivery(h.sessionId, 'turn-interruptible');
+      }
+      h.runtime.closeSession(h.sessionId);
+      expect(h.store.getSessionById(h.sessionId).status).toBe('dormant');
+
+      if (attempt === 'claim') {
+        expect(
+          h.runtime.claimDelivery(h.sessionId, 'turn-interruptible'),
+        ).not.toBeNull();
+      } else {
+        const reservation = h.runtime.reserveDelivery(
+          h.sessionId,
+          'turn-interruptible',
+        );
+        expect(Boolean(reservation)).toBe(attempt === 'reserve');
+      }
+      expect(h.store.getSessionById(h.sessionId)).toMatchObject({
+        status: 'active',
+      });
+      expect(h.store.getSessionById(h.sessionId).dormantAt).toBeUndefined();
+    },
+  );
+
   it('supplies wake consent for a reminder that has no event summaries', () => {
     const h = makeHarness({ urgency: 'normal', wakeOnDelivery: true });
     expect(

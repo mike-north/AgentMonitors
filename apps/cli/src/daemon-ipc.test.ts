@@ -29,6 +29,7 @@ import {
   lockPath,
   releaseStartupLock,
   resolveSocketPath,
+  waitForDaemonAvailable,
 } from './daemon-ipc.js';
 import type { DaemonMethod, DaemonParams } from './daemon-methods.js';
 import {
@@ -54,6 +55,21 @@ function tempSocketPath(name: string): string {
 afterEach(() => {
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('does not probe for boot readiness after the consumer has disconnected', async () => {
+  const socketPath = tempSocketPath('cancelled-boot');
+  const connect = vi.spyOn(net.Socket.prototype, 'connect');
+  const disconnected = vi.fn(() => false);
+  try {
+    expect(await waitForDaemonAvailable(socketPath, 0, 150, disconnected)).toBe(
+      false,
+    );
+    expect(disconnected).toHaveBeenCalledOnce();
+    expect(connect).not.toHaveBeenCalled();
+  } finally {
+    connect.mockRestore();
   }
 });
 
