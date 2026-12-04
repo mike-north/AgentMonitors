@@ -29,6 +29,20 @@ import path from 'node:path';
 import { writeLocalState } from '../local-state.js';
 import * as environmentModule from '../doctor-environment.js';
 
+vi.mock('../doctor-environment.js', async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import('../doctor-environment.js')>();
+  return {
+    ...original,
+    environmentSystem: {
+      ...original.environmentSystem,
+      lookup: () => undefined,
+      readFile: () => '#!/usr/bin/env node\n',
+      realpath: (file: string) => file,
+    },
+  };
+});
+
 it.each([
   ['binary-wrapper', { readFile: () => '#!/bin/sh\n' }],
   [

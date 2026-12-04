@@ -1,4 +1,5 @@
 /** Built CLI proof that preflight is visible and precedes command execution. */
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -24,11 +25,14 @@ it('shows validate diagnostics in tick, explain and doctor while preventing comm
       {
         encoding: 'utf8',
         cwd: root,
-        env: {
-          ...process.env,
-          AGENTMONITORS_DB: path.join(root, 'state.db'),
-          AGENTMONITORS_SOCKET: path.join(root, 'missing.sock'),
-        },
+        env: doctorTestEnv(
+          {
+            ...process.env,
+            AGENTMONITORS_DB: path.join(root, 'state.db'),
+            AGENTMONITORS_SOCKET: path.join(root, 'missing.sock'),
+          },
+          args,
+        ),
         timeout: 10000,
       },
     );
@@ -120,11 +124,14 @@ it('keeps malformed-duration diagnostics consistent across validate, tick, expla
         encoding: 'utf8',
         cwd: root,
         timeout: 10000,
-        env: {
-          ...process.env,
-          AGENTMONITORS_DB: path.join(root, 'state.db'),
-          AGENTMONITORS_SOCKET: path.join(root, 'missing.sock'),
-        },
+        env: doctorTestEnv(
+          {
+            ...process.env,
+            AGENTMONITORS_DB: path.join(root, 'state.db'),
+            AGENTMONITORS_SOCKET: path.join(root, 'missing.sock'),
+          },
+          args,
+        ),
       },
     );
   try {

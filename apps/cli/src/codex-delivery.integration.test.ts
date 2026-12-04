@@ -22,6 +22,21 @@ import {
 import type { Urgency } from '@agentmonitors/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { doctorTestEnv } from './doctor-environment.test-support.js';
+
+vi.mock('./doctor-environment.js', async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import('./doctor-environment.js')>();
+  return {
+    ...original,
+    environmentSystem: {
+      ...original.environmentSystem,
+      lookup: () => undefined,
+      readFile: () => '#!/usr/bin/env node\n',
+      realpath: (file: string) => file,
+    },
+  };
+});
 
 import { CodexControl } from './codex-control.js';
 import { CodexDelivery } from './codex-delivery.js';
@@ -732,7 +747,7 @@ describe('Codex delivery on the shared control socket', () => {
           '--format',
           format,
         ],
-        { cwd: f.root, env: childEnv },
+        { cwd: f.root, env: doctorTestEnv(childEnv, ['doctor']) },
       );
       let stdout = '';
       child.stdout.on('data', (chunk: Buffer) => {

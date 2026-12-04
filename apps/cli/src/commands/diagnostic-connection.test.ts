@@ -1,6 +1,20 @@
 /** Live diagnostics can use local state only before the request is sent. */
 import { afterEach, expect, it, vi } from 'vitest';
 
+vi.mock('../doctor-environment.js', async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import('../doctor-environment.js')>();
+  return {
+    ...original,
+    environmentSystem: {
+      ...original.environmentSystem,
+      lookup: () => undefined,
+      readFile: () => '#!/usr/bin/env node\n',
+      realpath: (file: string) => file,
+    },
+  };
+});
+
 const requests = vi.hoisted(() => [] as string[]);
 
 vi.mock('node:net', async (importOriginal) => {
@@ -154,6 +168,13 @@ it.each(['monitor.explain', 'doctor.report'] as const)(
         error: expect.stringMatching(
           /selected daemon did not reply.*request was sent/i,
         ),
+        ...(method === 'doctor.report'
+          ? {
+              environment: expect.objectContaining({
+                findings: expect.any(Array),
+              }),
+            }
+          : {}),
       },
     });
   },

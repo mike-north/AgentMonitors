@@ -35,6 +35,7 @@ import fileFingerprintSource from '@agentmonitors/source-file-fingerprint';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { normalizeUnretainedObservationLoss } from './retry-diagnostics.js';
 import { doctorReportClient, explainMonitorClient } from './runtime-client.js';
+import { doctorTestEnv } from './doctor-environment.test-support.js';
 import { writeLocalState } from './local-state.js';
 import { decodeToon } from './toon-format.js';
 
@@ -247,13 +248,16 @@ async function runFrom(
     const result = await execute(process.execPath, [cli, ...args], {
       cwd,
       timeout: 15000,
-      env: {
-        ...process.env,
-        HOME: root,
-        XDG_DATA_HOME: path.join(root, 'data'),
-        AGENTMONITORS_DB: db,
-        AGENTMONITORS_SOCKET: socketPath,
-      },
+      env: doctorTestEnv(
+        {
+          ...process.env,
+          HOME: root,
+          XDG_DATA_HOME: path.join(root, 'data'),
+          AGENTMONITORS_DB: db,
+          AGENTMONITORS_SOCKET: socketPath,
+        },
+        args,
+      ),
     });
     return { stdout: result.stdout, code: 0 };
   } catch (error) {
@@ -295,14 +299,17 @@ async function run(
       {
         cwd: root,
         timeout: 15000,
-        env: {
-          ...process.env,
-          HOME: root,
-          XDG_DATA_HOME: path.join(root, 'data'),
-          AGENTMONITORS_DB: db,
-          AGENTMONITORS_SOCKET: socketPath,
-          NODE_COMPILE_CACHE: cliCompileCache,
-        },
+        env: doctorTestEnv(
+          {
+            ...process.env,
+            HOME: root,
+            XDG_DATA_HOME: path.join(root, 'data'),
+            AGENTMONITORS_DB: db,
+            AGENTMONITORS_SOCKET: socketPath,
+            NODE_COMPILE_CACHE: cliCompileCache,
+          },
+          args,
+        ),
       },
     );
     return { stdout: result.stdout, code: 0 };
@@ -1042,7 +1049,7 @@ it('carries a symlinked --workspace into the explain remediation and the command
       '--format',
       'text',
     ],
-    { cwd, env, timeout: 15000 },
+    { cwd, env: doctorTestEnv(env, ['doctor']), timeout: 15000 },
   ).catch((error: { stdout?: string }) => ({ stdout: error.stdout ?? '' }));
   expect(doctor.stdout).toContain(pending.id);
   expect(doctor.stdout).not.toContain(terminal.id);
@@ -1607,13 +1614,16 @@ it('fails the doctor monitor check for a dropped observation until a later event
         {
           cwd: realpathSync(elsewhere),
           timeout: 15000,
-          env: {
-            ...process.env,
-            HOME: root,
-            XDG_DATA_HOME: path.join(root, 'data'),
-            AGENTMONITORS_DB: dbPath,
-            AGENTMONITORS_SOCKET: socketPath,
-          },
+          env: doctorTestEnv(
+            {
+              ...process.env,
+              HOME: root,
+              XDG_DATA_HOME: path.join(root, 'data'),
+              AGENTMONITORS_DB: dbPath,
+              AGENTMONITORS_SOCKET: socketPath,
+            },
+            ['doctor'],
+          ),
         },
       ).catch((error: { stdout?: string }) => ({ stdout: error.stdout ?? '' }));
       expect(scoped.stdout).toContain(

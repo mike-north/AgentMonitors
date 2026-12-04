@@ -24,6 +24,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 import Database from 'better-sqlite3';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -102,11 +103,15 @@ interface DaemonHandle {
 function run(args: string[], cwd?: string): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: { ...process.env, AGENTMONITORS_DB: ':memory:' },
+    env: doctorTestEnv({ ...process.env, AGENTMONITORS_DB: ':memory:' }, args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -125,11 +130,15 @@ function runWithEnv(
 ): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: { ...process.env, ...env },
+    env: doctorTestEnv({ ...process.env, ...env }, args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -177,11 +186,15 @@ function runWithCleanEnv(
 ): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: cleanEnv(env),
+    env: doctorTestEnv(cleanEnv(env), args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -5729,7 +5742,11 @@ Handle it.
         execFile(
           process.execPath,
           [CLI_PATH, 'doctor', '--workspace', dir],
-          { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8' },
+          {
+            cwd: dir,
+            env: doctorTestEnv({ ...process.env, ...env }, ['doctor']),
+            encoding: 'utf8',
+          },
           (error, stdout, stderr) =>
             resolve({ exitCode: error?.code ?? 0, stdout, stderr }),
         );
@@ -5739,7 +5756,7 @@ Handle it.
         exitCode: 1,
         stdout: '',
         stderr: expect.stringMatching(
-          /too old for workspace-scoped diagnostics.*restart/i,
+          /Environment:[\s\S]*too old for workspace-scoped diagnostics.*restart/i,
         ),
       });
     } finally {
