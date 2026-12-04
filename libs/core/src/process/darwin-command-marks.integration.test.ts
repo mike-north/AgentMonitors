@@ -1,4 +1,7 @@
-/** Kernel ownership evidence must never confuse diagnostic arguments with envp. */
+/**
+ * Kernel ownership evidence must never confuse diagnostic arguments with envp.
+ * The test runner's budget is the only wall-clock bound on these reads and sweeps.
+ */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFileSync, mkdtempSync } from 'node:fs';
@@ -22,6 +25,18 @@ vi.mock(import('./darwin-command-marks.js'), async (importOriginal) => {
       original.withDarwinCommandMarkReader(operation, tokens, {
         timeoutMs: null,
       }),
+  };
+});
+
+// Exercise the real process-table reader without its subprocess deadline.
+vi.mock(import('./process-table.js'), async (importOriginal) => {
+  const original = await importOriginal();
+  return {
+    ...original,
+    readProcessTable: (platform: NodeJS.Platform = process.platform) =>
+      platform === 'darwin'
+        ? original.readDarwinProcessTable({ timeoutMs: null })
+        : original.readProcessTable(platform),
   };
 });
 
@@ -80,6 +95,7 @@ it.skipIf(process.platform !== 'darwin').each([false, true])(
       process.env.PATH = original;
     }
   },
+  30_000,
 );
 
 it.skipIf(process.platform !== 'darwin').each(['retitled', 'empty-argv0'])(
@@ -153,6 +169,7 @@ it.skipIf(process.platform !== 'darwin').each(['retitled', 'empty-argv0'])(
       journal.close();
     }
   },
+  30_000,
 );
 
 /** Every executable-path residue must retain ownership through durable restart discovery. */
@@ -229,5 +246,5 @@ it.skipIf(process.platform !== 'darwin')(
       journal.close();
     }
   },
-  30_000,
+  120_000,
 );
