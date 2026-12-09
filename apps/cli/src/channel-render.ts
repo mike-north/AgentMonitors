@@ -298,6 +298,8 @@ export function resolveChannelClaimFit(
 
 /** Optional signals for {@link renderChannelEvent}. */
 export interface RenderChannelEventOptions {
+  /** The channel content budget in UTF-16 code units (006 §5.5). */
+  cap?: number;
   /**
    * Settled high-urgency work remains unreserved after this delivery's
    * reservation. The output carries {@link CHANNEL_DEFERRED_MARKER}, including
@@ -422,6 +424,7 @@ export function renderChannelEventWithCoverage(
   let presentedCount = 0;
   let truncatedEventId: string | undefined;
   const moreDeferred = options.moreDeferred ?? false;
+  const cap = options.cap ?? MAX_CHANNEL_CONTENT;
   if (claim.events.length > 0) {
     const blocks = claim.events.map((event) =>
       buildEventBlock(event, contentValue),
@@ -444,7 +447,7 @@ export function renderChannelEventWithCoverage(
       claim.sessionId,
       options.socketPath,
     );
-    const effectiveCap = MAX_CHANNEL_CONTENT - reminderFooter.length;
+    const effectiveCap = cap - reminderFooter.length;
     const fit = resolveChannelClaimFit(
       claim.events,
       moreDeferred,
@@ -526,7 +529,7 @@ export function renderChannelEventWithCoverage(
     content =
       truncateWithMarker(
         `${contentValue(claim.message)}${actionStep}`,
-        MAX_CHANNEL_CONTENT - pendingSuffix.length,
+        cap - pendingSuffix.length,
         buildChannelTruncatedMarker(claim.sessionId, options.socketPath),
       ) + pendingSuffix;
   }

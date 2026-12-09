@@ -1,4 +1,5 @@
 import type {
+  DeliveryReservation,
   DeliveryEventSummary,
   DeliveryLifecycle,
 } from '@agentmonitors/core';
@@ -13,10 +14,15 @@ import {
   previewSettledHighDeliveryClient,
   releaseDeliveryClient,
   reserveDeliveryClient,
-  type DaemonDeliveryReservation,
 } from './runtime-client.js';
 
 const MAX_RESERVE_ATTEMPTS = 3;
+
+/** The reservation data required to size and surface a delivery. @internal */
+export type ReservedDelivery = Pick<
+  DeliveryReservation,
+  'reservationId' | 'claim'
+>;
 
 /** Renderer budget and sizing callbacks for a turn-interruptible delivery. @internal */
 export interface DeliverySizing {
@@ -34,9 +40,61 @@ export interface DeliverySizing {
   ) => { fits: boolean; includedCount: number };
 }
 
+/** Renderer sizing with any transport context already bound. @internal */
+export interface BoundDeliverySizing extends Omit<
+  DeliverySizing,
+  'renderReminderFooter'
+> {
+  measure?: (text: string) => number;
+  renderReminderFooter: (
+    reminder: string | undefined,
+    sessionId: string,
+  ) => string;
+}
+
+/** Eligibility constraints for both previews and reservations (006 §2.2). @internal */
+export interface DeliverySelection {
+  sessionId: string;
+  lifecycle: DeliveryLifecycle;
+  includeDirectPosts: boolean;
+}
+
+/** The reservation operations used by the sizing loop (006 §5.5). @internal */
+export interface DeliveryReservationSource {
+  previewEvents(selection: DeliverySelection): Promise<DeliveryEventSummary[]>;
+  previewReminder(selection: DeliverySelection): Promise<string | undefined>;
+  /** Apply eligibility and maxEvents together when selecting the leased rows. */
+  reserve(
+    selection: DeliverySelection,
+    maxEvents?: number,
+  ): Promise<ReservedDelivery | null>;
+  release(reservationId: string): Promise<void>;
+}
+
+/** Bind the daemon socket used by the hook and channel reservation paths. @internal */
+export function socketDeliveryReservationSource(
+  socketPath: string,
+): DeliveryReservationSource {
+  return {
+    previewEvents: ({ sessionId }) =>
+      previewSettledHighDeliveryClient(sessionId, socketPath),
+    previewReminder: ({ sessionId }) =>
+      previewCoalescedReminderClient(sessionId, socketPath),
+    reserve: ({ sessionId, lifecycle, includeDirectPosts }, maxEvents) => {
+      if (!includeDirectPosts) {
+        throw new Error(
+          'The socket reservation protocol requires direct-post support',
+        );
+      }
+      return reserveDeliveryClient(sessionId, lifecycle, socketPath, maxEvents);
+    },
+    release: (id) => releaseDeliveryClient(id, socketPath),
+  };
+}
+
 /** A reservation and its cleanup operations. @internal */
 export interface DeliveryLease {
-  reservation: DaemonDeliveryReservation;
+  reservation: ReservedDelivery;
   /** Release the lease at most once across timeout and failure handling. */
   release: () => Promise<void>;
   /** Remove the reservation from deadline cleanup after commit or release. */
@@ -76,26 +134,17 @@ async function discardInvalidLease(
 }
 
 /** Reserve a delivery, track deadline cleanup, and check for remaining settled work. @internal */
-export async function reserveDeliveryWithCleanup(
-  sessionId: string,
-  lifecycle: DeliveryLifecycle,
-  socketPath: string,
+async function reserveAndRecheck(
+  selection: DeliverySelection,
+  client: DeliveryReservationSource,
   maxEvents?: number,
-): Promise<(DeliveryLease & { moreDeferred: boolean }) | null> {
-  const reservation = await reserveDeliveryClient(
-    sessionId,
-    lifecycle,
-    socketPath,
-    maxEvents,
-  );
+): Promise<SizedDelivery | null> {
+  const reservation = await client.reserve(selection, maxEvents);
   if (!reservation) return null;
 
   let releaseAttempt: Promise<void> | undefined;
   const release = (): Promise<void> =>
-    (releaseAttempt ??= releaseDeliveryClient(
-      reservation.reservationId,
-      socketPath,
-    ));
+    (releaseAttempt ??= client.release(reservation.reservationId));
   // Use the raw reserve reply so a late reservation ID can still be released.
   if (hookDeadlineSignal()?.aborted) {
     await releaseWithinHookDeadline(release);
@@ -110,9 +159,7 @@ export async function reserveDeliveryWithCleanup(
     const reservedIds = new Set(
       reservation.claim.events.map((event) => event.eventId),
     );
-    const stillSettled = await deadlineWait(
-      previewSettledHighDeliveryClient(sessionId, socketPath),
-    );
+    const stillSettled = await deadlineWait(client.previewEvents(selection));
     const deferredWorkspaces = stillSettled
       .filter((event) => !reservedIds.has(event.eventId))
       .map((event) => event.workspacePath);
@@ -126,24 +173,61 @@ export async function reserveDeliveryWithCleanup(
   }
 }
 
+/** Reserve a socket delivery with deadline cleanup and deferral metadata. @internal */
+export function reserveDeliveryWithCleanup(
+  sessionId: string,
+  lifecycle: DeliveryLifecycle,
+  socketPath: string,
+  maxEvents?: number,
+): Promise<SizedDelivery | null> {
+  return reserveAndRecheck(
+    { sessionId, lifecycle, includeDirectPosts: true },
+    socketDeliveryReservationSource(socketPath),
+    maxEvents,
+  );
+}
+
+/** Size a turn-interruptible delivery over the daemon socket. @internal */
+export function reserveSizedDelivery(
+  sessionId: string,
+  socketPath: string,
+  sizing: DeliverySizing,
+): Promise<SizedDelivery | null> {
+  return reserveSizedDeliveryForSelection(
+    { sessionId, lifecycle: 'turn-interruptible', includeDirectPosts: true },
+    socketDeliveryReservationSource(socketPath),
+    {
+      ...sizing,
+      renderReminderFooter: (reminder, id) =>
+        sizing.renderReminderFooter(reminder, id, socketPath),
+    },
+  );
+}
+
 /**
- * Lease a turn-interruptible delivery that fits the transport's renderer (006 §5.5).
+ * Lease a delivery that fits the transport's renderer (006 §5.5).
  * Pending work can change between preview and reserve, so validate the reserved
  * events and recheck for any additional settled work before returning the lease.
  *
  * @internal
  */
-export async function reserveSizedDelivery(
-  sessionId: string,
-  socketPath: string,
-  { cap, renderReminderFooter, pack, fit }: DeliverySizing,
+export async function reserveSizedDeliveryForSelection(
+  selection: DeliverySelection,
+  client: DeliveryReservationSource,
+  {
+    cap,
+    measure = (text) => text.length,
+    renderReminderFooter,
+    pack,
+    fit,
+  }: BoundDeliverySizing,
 ): Promise<SizedDelivery | null> {
   let forcedCap: number | undefined;
   for (let attempt = 1; attempt <= MAX_RESERVE_ATTEMPTS; attempt++) {
     const [preview, reminder] = await deadlineWait(
       Promise.all([
-        previewSettledHighDeliveryClient(sessionId, socketPath),
-        previewCoalescedReminderClient(sessionId, socketPath),
+        client.previewEvents(selection),
+        client.previewReminder(selection),
       ]),
     );
     // Keep a measured cap even if the next preview races empty. On the last
@@ -152,16 +236,11 @@ export async function reserveSizedDelivery(
     if (attempt === MAX_RESERVE_ATTEMPTS) {
       maxEvents = 1;
     } else if (preview.length > 0) {
-      const footer = renderReminderFooter(reminder, sessionId, socketPath);
-      const packedCount = pack(preview, cap - footer.length);
+      const footer = renderReminderFooter(reminder, selection.sessionId);
+      const packedCount = pack(preview, cap - measure(footer));
       maxEvents = Math.max(1, Math.min(packedCount, forcedCap ?? packedCount));
     }
-    const lease = await reserveDeliveryWithCleanup(
-      sessionId,
-      'turn-interruptible',
-      socketPath,
-      maxEvents,
-    );
+    const lease = await reserveAndRecheck(selection, client, maxEvents);
     if (!lease) return null;
 
     const claim = lease.reservation.claim;
@@ -172,12 +251,8 @@ export async function reserveSizedDelivery(
 
     let claimFit: ReturnType<DeliverySizing['fit']>;
     try {
-      const footer = renderReminderFooter(
-        coalescedReminder,
-        claim.sessionId,
-        socketPath,
-      );
-      const claimCap = cap - footer.length;
+      const footer = renderReminderFooter(coalescedReminder, claim.sessionId);
+      const claimCap = cap - measure(footer);
       claimFit = fit(events, lease.moreDeferred, claimCap);
     } catch (error) {
       return discardInvalidLease(lease, error);

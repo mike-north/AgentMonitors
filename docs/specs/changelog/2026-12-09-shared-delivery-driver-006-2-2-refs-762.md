@@ -1,0 +1,5 @@
+## 2026-12-09 — Share the channel delivery cycle (006 §2.2, Refs #762)
+
+[006 §2.2](../006-agent-integration.md#22-delivery-driver-current-for-channel) defines the CLI
+driver that sizes, renders, prepares, and settles a reservation. Channel delivery uses the driver
+with its existing content limit, confirmation evidence, and delivery outcomes.

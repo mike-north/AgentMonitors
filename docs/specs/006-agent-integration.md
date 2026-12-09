@@ -59,12 +59,10 @@ A **delivery transport** is the generalization. Every transport **MUST**:
 - respect projection — only **lead** sessions receive deliveries
   ([002 §6](./002-runtime-delivery.md)).
 
-> **Design note (realization).** The seam does **not** require an in-process `DeliveryTransport`
-> abstraction. The hook-state behavior stays in the runtime + adapter, and the channel transport is
-> realized **out-of-process**: an MCP server that consumes the daemon's existing IPC
-> (`session.open`, `hook.claim`/`claimDelivery`, `events.ack`). So the transport boundary is the
-> **daemon IPC surface** ([002 §10](./002-runtime-delivery.md)), not a new core type — a transport is
-> anything that drives that IPC to surface `DeliveryClaim`s while honoring the rules above.
+The channel runs out of process as an MCP server backed by the daemon's existing IPC
+([002 §10](./002-runtime-delivery.md)). Its CLI delivery driver (§2.2) takes that IPC client as
+an input. The runtime remains responsible for which session rows are eligible and how they are
+claimed.
 
 ### 2.1 The Interpret adapter is upstream of transports, not a transport
 
@@ -95,6 +93,35 @@ the same trust principle stated in [002 §1.1.8](./002-runtime-delivery.md#118-i
 Verified: `libs/core/src/adapter/interpret.ts` — the `InterpretAdapter` interface and the concrete
 `createClaudeInterpretAdapter` shell-out; `libs/core/src/runtime/service.ts` — `runInterpret` invokes
 the adapter upstream of any transport (after Diff, before Deliver), never re-derived at Deliver.
+
+### 2.2 Delivery driver (_current for channel_)
+
+The CLI delivery driver (`apps/cli/src/delivery-core.ts`) owns reservation sizing, rendering and
+sanitization through a shared render policy, direct-post preparation, and settlement. The adapter
+declares its supported lifecycles, content limit and measurement unit, and whether it accepts
+direct posts. Its `surface` operation receives the rendered payload and reports `confirmed`,
+`unconfirmed`, or `failed`.
+
+For an unsupported lifecycle the driver returns `idle` without previewing or reserving. The
+reservation client MUST apply the same direct-post eligibility to preview and reservation so a
+post that the adapter cannot surface stays available to a route that accepts it. For example, if
+the first eligible delivery contains a post followed by two updates and only one update fits the
+adapter's byte limit, a client for a route without direct-post support leases only the first
+update. The existing daemon socket channel supplies a client for transports that accept direct
+posts and uses the established 20,000 UTF-16-code-unit content limit.
+
+The driver uses the §5.5 sizing and recheck loop, then renders the accepted reservation once.
+It checks coverage and the content limit before preparing any offers. It prepares rendered
+direct posts before calling `surface`, as required by §4.5.1. Only `confirmed` authorizes commit.
+A failed or unconfirmed surface releases the reservation and leaves monitor work eligible for
+another route. A failed release leaves the lease to expire. Prepared posts follow the existing
+offer and unread-history rules in §4.5.1. A confirmed surface yields `surfaced` after commit or
+`surfaced-uncommitted` if the lease has already lapsed. Commit errors propagate because a lost
+reply leaves the commit result uncertain. For the channel, a missing confirmation source yields
+`no-confirmation-source` before the driver starts (§4.5.2).
+
+Verified by `apps/cli/src/delivery-core.test.ts` and the channel cycle and daemon integration tests
+referenced in §4.5.2.
 
 ## 3. Hook-State Transport (Current)
 
