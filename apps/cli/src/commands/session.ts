@@ -30,7 +30,9 @@ import {
 import { readLocalState, writeLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry, spawnDetachedDaemon } from '../detached-spawn.js';
+import { MAX_TIMER_DELAY_MS, parseIntegerOption } from '../integer-option.js';
 import { readHookPayload } from '../hook-payload.js';
+import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
   renderMonitoringDisabledAdvisory,
   type HookDeliveryOutput,
@@ -43,8 +45,7 @@ import {
   matchesHookSession,
 } from './hook.js';
 import {
-  isManualDaemonConnectionError,
-  manualDaemonErrorMessage,
+  reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
 
@@ -174,10 +175,10 @@ sessionCommand
         console.log(`Agent identity: ${session.agentIdentity}`);
         console.log(`Hook state: ${session.hookStatePath}`);
       } catch (error) {
-        reportError(
-          manualDaemonErrorMessage(error),
-          !isManualDaemonConnectionError(error) && options.format === 'json',
-        );
+        reportManualDaemonError(error, options.format === 'json', {
+          action: 'Session open',
+          checkCommand: 'agentmonitors session list',
+        });
       }
     },
   );
@@ -205,10 +206,10 @@ sessionCommand
         }
         console.log(`Closed session: ${session.id}`);
       } catch (error) {
-        reportError(
-          manualDaemonErrorMessage(error),
-          !isManualDaemonConnectionError(error) && options.format === 'json',
-        );
+        reportManualDaemonError(error, options.format === 'json', {
+          action: 'Session close',
+          checkCommand: 'agentmonitors session list',
+        });
       }
     },
   );
@@ -241,10 +242,7 @@ sessionCommand
         );
       }
     } catch (error) {
-      reportError(
-        manualDaemonErrorMessage(error),
-        !isManualDaemonConnectionError(error) && options.format === 'json',
-      );
+      reportManualDaemonError(error, options.format === 'json');
     }
   });
 
@@ -277,11 +275,11 @@ export async function runSessionStartAction(
       : undefined;
   // Both hosts supply identity and workspace through the hook JSON on stdin.
   const payload = await deadlineWait(
-    readHookPayload(host === 'codex' ? 500 : undefined),
+    readHookPayload(host === 'codex' ? 500 : undefined, host),
   );
   if (host === 'codex' && payload.hook_event_name !== 'SessionStart') return;
   const hostSessionId = payload.session_id;
-  if (!hostSessionId) return; // not a Claude session; nothing to do
+  if (!hostSessionId) return; // Session lifecycle work requires a host identity.
 
   const workspacePath =
     payload.cwd ??
@@ -323,6 +321,11 @@ export async function runSessionStartAction(
     return;
   }
 
+  if (host === 'claude') {
+    // The channel uses this path to locate host confirmation (006 §4.5.2).
+    recordHostTranscriptPath(hostSessionId, payload.transcript_path);
+  }
+
   const paths = workspacePaths(workspacePath);
   if (host === 'codex' && !background && startedAt !== undefined) {
     try {
@@ -362,6 +365,20 @@ export async function runSessionStartAction(
 
   const BOOT_TIMEOUT_MS = 8_000;
   if (!(await deadlineWait(daemonAvailable(socket)))) {
+    // Persisted values predate CLI bounds; omit unsupported values so the
+    // daemon can boot with its default while leaving the saved setting intact.
+    const reap = state.reapAfterMs;
+    const validReap =
+      reap !== undefined &&
+      parseIntegerOption('--reap-after-ms', String(reap), {
+        min: 0,
+        max: MAX_TIMER_DELAY_MS,
+      }).ok;
+    if (reap !== undefined && !validReap && !background) {
+      const message = `AgentMon: ignoring persisted reap-after-ms ${String(reap)}; daemon will use its default.`;
+      if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
+      else console.error(message);
+    }
     if (host === 'codex' && !background) {
       spawnDetachedDaemon({
         monitorsDir,
@@ -372,9 +389,7 @@ export async function runSessionStartAction(
         onSpawnError: (error) => {
           writeCodexDiagnostic(`Failed to spawn daemon: ${error.message}\n`);
         },
-        ...(state.reapAfterMs !== undefined
-          ? { reapAfterMs: state.reapAfterMs }
-          : {}),
+        ...(validReap ? { reapAfterMs: reap } : {}),
       });
       // Registration may outlive the hook, but cannot surface or claim a recap.
       const child = spawn(
@@ -407,9 +422,7 @@ export async function runSessionStartAction(
         socket,
         db,
         pollMs: 1000,
-        ...(state.reapAfterMs !== undefined
-          ? { reapAfterMs: state.reapAfterMs }
-          : {}),
+        ...(validReap ? { reapAfterMs: reap } : {}),
       });
     // wait for the socket to come up (shared with `daemon run --detach` and
     // `verify --use-workspace-daemon` — issue #389 review finding 7).

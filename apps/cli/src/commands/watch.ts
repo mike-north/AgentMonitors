@@ -1,4 +1,5 @@
 import { Command, Option } from 'commander';
+import { shellSingleQuote } from '@agentmonitors/core';
 import { reportError } from '../output.js';
 import {
   cancelWatchClient,
@@ -6,8 +7,7 @@ import {
   listWatchClient,
 } from '../runtime-client.js';
 import {
-  isManualDaemonConnectionError,
-  manualDaemonErrorMessage,
+  reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
 
@@ -135,10 +135,10 @@ watchCommand
         console.log(`Source: ${record.sourceName}`);
         console.log(`Urgency: ${record.urgency}`);
       } catch (error) {
-        reportError(
-          manualDaemonErrorMessage(error),
-          !isManualDaemonConnectionError(error) && options.format === 'json',
-        );
+        reportManualDaemonError(error, options.format === 'json', {
+          action: 'Watch declare',
+          checkCommand: `agentmonitors watch list --session ${shellSingleQuote(options.session)}`,
+        });
       }
     },
   );
@@ -174,10 +174,7 @@ watchCommand
           );
         }
       } catch (error) {
-        reportError(
-          manualDaemonErrorMessage(error),
-          !isManualDaemonConnectionError(error) && options.format === 'json',
-        );
+        reportManualDaemonError(error, options.format === 'json');
       }
     },
   );
@@ -209,10 +206,10 @@ watchCommand
         }
         console.log(`Cancelled ephemeral monitor: ${record.id}`);
       } catch (error) {
-        reportError(
-          manualDaemonErrorMessage(error),
-          !isManualDaemonConnectionError(error) && options.format === 'json',
-        );
+        reportManualDaemonError(error, options.format === 'json', {
+          action: 'Watch cancel',
+          checkCommand: `agentmonitors watch list --session ${shellSingleQuote(options.session)}`,
+        });
       }
     },
   );

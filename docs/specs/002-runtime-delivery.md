@@ -386,6 +386,10 @@ Rules for the payload-form step:
 > and claims, and where the cursor moves, are unaffected by either rule. `incremental` (explicit
 > opt-out) delivers all in order. The per-recipient cursor still advances to the newest claimed
 > artifact (`markClaimed`) even when intermediates are suppressed.
+> Collapse, claim marks, object cursor advances, the recap cursor for a recap, and any deadline
+> clear for a presented truncated post commit in one transaction. A failure rolls them all back.
+> Hook state is refreshed after the commit. Doctor and monitor explain count suppressed
+> intermediates separately from unread, claimed, and acknowledged rows.
 > The monitor's `baseline-strategy` is persisted on each `monitor_events` row (`baseline_strategy`)
 > so the claim-time decision needs no monitor re-scan.
 > Tested by `libs/core/src/runtime/net-per-recipient.test.ts` (away-across-N → one net delta + 2
@@ -2623,6 +2627,13 @@ For each projected event, the runtime tracks session-specific delivery state via
 
 This distinction matters because a claimed event may still need user or agent attention later.
 
+These timestamps record when the runtime applies the first and most recent claims. The runtime
+writes them when committing a reservation or applying a direct claim. For reserved channel
+monitor work, the channel requests a commit only after the send completes and the host confirms
+the push within one shared deadline. Otherwise it releases the reservation without changing the
+monitor claim fields ([006 §4.5.2](./006-agent-integration.md)). Direct-post offers have their own
+claim transition during durable preparation ([006 §4.5.1](./006-agent-integration.md)).
+
 Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
 It therefore acknowledges projections for malformed tags as well as readable siblings, while
 preserving the existing exclusions for active reservations and suppressed projections.
@@ -3010,6 +3021,8 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 **Per-workspace isolation:** socket and db paths are derived from the workspace path via `workspacePaths()` in `apps/cli/src/workspace-paths.ts`, which hashes `resolve(workspacePath)` (SHA-256, first 16 hex chars) under `XDG_DATA_HOME ?? ~/.local/share/agentmonitors/workspaces/<hash>/`. Two sessions in the same repo share one daemon; two distinct repos get isolated daemons. This applies **regardless of how the daemon was started**: both `session start`'s lazy boot and a _directly_-invoked `agentmonitors daemon run`/`daemon once` — with no `--socket`/`AGENTMONITORS_DB`/`AGENTMONITORS_SOCKET` overrides — resolve to the same per-workspace paths for an enabled workspace (`resolveWorkspaceDbPath()` in `apps/cli/src/workspace-db-path.ts`, and the equivalent socket fallback in `resolveManualDaemonSocketPath()`). Prior to issue #335, only the lazy-boot path applied this convention; a directly-invoked `daemon run` (the Getting Started guide's own documented usage) silently bound to the bare global default instead, so `doctor` — which always assumed the per-workspace convention — read an empty, unrelated database and disagreed with `session list`/`daemon status` about whether a lead session existed, despite all three describing the exact same live daemon.
 
 **Lazy boot:** `session start` spawns `daemon run` as a detached background process when no daemon is already listening at the per-workspace socket path, waits up to 8 seconds for the socket to appear, then opens the session. The spawner unref's the child, so the parent (the hook process) can exit while the daemon continues running. The coordination file `.claude/agentmonitors.local.md` holds `enabled`, `socket`, `db`, and `reap-after-ms` fields so sibling hooks can locate the per-workspace daemon without re-deriving paths.
+
+If the persisted `reap-after-ms` is outside the CLI's accepted integer range, lazy boot omits it and uses the daemon default. The session-start diagnostic names the omitted setting and value; the persisted setting is left unchanged.
 
 **Quick-exit when not enabled:** if `.claude/agentmonitors.local.md` is absent or has `enabled` unset/`false`, `session start` returns without opening a session or spawning a daemon — except it is not silent when the project already has monitor definitions sitting unwatched: see the "Monitors-found-but-disabled advisory" bullet in [006 §5.6](./006-agent-integration.md) for the one-line `additionalContext` advisory that case emits (issue #269). A project with no monitor definitions at all stays fully silent, unchanged.
 

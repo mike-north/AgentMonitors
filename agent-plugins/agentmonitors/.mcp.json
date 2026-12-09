@@ -2,7 +2,7 @@
   "mcpServers": {
     "agentmonitors": {
       "command": "agentmonitors",
-      "args": ["channel", "serve"]
+      "args": ["channel", "serve", "--host-server-name", "plugin:agentmonitors:agentmonitors"]
     }
   }
 }

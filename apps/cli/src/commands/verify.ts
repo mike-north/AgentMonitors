@@ -24,6 +24,12 @@ import {
   type Urgency,
 } from '@agentmonitors/core';
 import { reportError } from '../output.js';
+import {
+  collectIntegerOption,
+  type IntegerOptionInput,
+  MAX_TIMER_DELAY_MS,
+  parseIntegerOptions,
+} from '../integer-option.js';
 import { registerCoreSources } from '../sources.js';
 import { cliEntry } from '../detached-spawn.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
@@ -64,8 +70,14 @@ import {
   renderVerifyText,
   type Stage,
   type StageName,
+  type VerifyChannelRoute,
   type VerifyResult,
 } from '../verify-report.js';
+import {
+  isHeartbeatStale,
+  readTransportHeartbeatsResult,
+} from '../transport-heartbeat.js';
+import { channelRouteOf } from '../transport-health.js';
 
 /**
  * Append the failure stage for a mid-run daemon crash. It names the stage that
@@ -1524,6 +1536,7 @@ export const verifyCommand = new Command('verify')
   .option(
     '--timeout-ms <ms>',
     'Override the post-trigger detection budget in milliseconds; default is derived from the monitor interval + settle',
+    collectIntegerOption,
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -1539,11 +1552,29 @@ export const verifyCommand = new Command('verify')
         manual?: boolean;
         triggerCmd?: string;
         useWorkspaceDaemon?: boolean;
-        timeoutMs?: string;
+        timeoutMs?: IntegerOptionInput;
         format: string;
       },
     ) => {
       const json = options.format === 'json';
+      // Validate an explicit cap before monitor discovery or daemon setup. An
+      // omitted cap still uses the monitor-derived detection budget.
+      let overrideMs: number | undefined;
+      if (options.timeoutMs !== undefined) {
+        const timeout = parseIntegerOptions({
+          timeoutMs: {
+            flag: '--timeout-ms',
+            raw: options.timeoutMs,
+            min: 1,
+            max: MAX_TIMER_DELAY_MS,
+          },
+        });
+        if (!timeout.ok) {
+          reportError(timeout.message, json);
+          return;
+        }
+        overrideMs = timeout.values.timeoutMs;
+      }
       const workspace = path.resolve(options.workspace);
       const monitorsDir = options.dir
         ? path.resolve(options.dir)
@@ -1578,17 +1609,8 @@ export const verifyCommand = new Command('verify')
         }
 
         const budget = computeVerifyBudget(monitor);
-        const overrideMs = options.timeoutMs
-          ? Number(options.timeoutMs)
-          : undefined;
-        const validOverrideMs =
-          overrideMs !== undefined &&
-          Number.isFinite(overrideMs) &&
-          overrideMs > 0
-            ? overrideMs
-            : undefined;
-        const timeoutOverridden = validOverrideMs !== undefined;
-        const detectCapMs = validOverrideMs ?? budget.detectMs;
+        const timeoutOverridden = overrideMs !== undefined;
+        const detectCapMs = overrideMs ?? budget.detectMs;
 
         daemon = options.useWorkspaceDaemon
           ? await useWorkspaceDaemon(monitorsDir, workspace)
@@ -1606,7 +1628,13 @@ export const verifyCommand = new Command('verify')
           triggerCmd: options.triggerCmd,
         });
 
-        console.log(json ? renderVerifyJson(result) : renderVerifyText(result));
+        const reported = {
+          ...result,
+          channelRoute: workspaceChannelRoute(workspace, new Date()),
+        };
+        console.log(
+          json ? renderVerifyJson(reported) : renderVerifyText(reported),
+        );
         if (!result.ok) process.exitCode = 1;
       } catch (error) {
         if (error instanceof DaemonDied) {
@@ -1638,3 +1666,31 @@ export const verifyCommand = new Command('verify')
       }
     },
   );
+
+/**
+ * The workspace's channel route as the channel servers report it (006
+ * §4.5.2): `confirmed` if any live channel for this workspace has had a push
+ * confirmed by the host, `unproven` if one is running without that, and
+ * `not-running` if none is present. When the registry cannot establish a
+ * channel's presence or route because evidence is unreadable or uses a newer
+ * format, report `unavailable` unless a readable record proves confirmation.
+ * @internal
+ */
+export function workspaceChannelRoute(
+  workspace: string,
+  now: Date,
+): VerifyChannelRoute {
+  const { records, readFailed, newerSchemaPresent, unreadableChannelRecord } =
+    readTransportHeartbeatsResult();
+  if (readFailed) return 'unavailable';
+  const live = records.filter(
+    (heartbeat) =>
+      heartbeat.transport === 'channel' &&
+      path.resolve(heartbeat.workspacePath) === path.resolve(workspace) &&
+      !isHeartbeatStale(heartbeat, now),
+  );
+  if (live.some((heartbeat) => channelRouteOf(heartbeat).state === 'confirmed'))
+    return 'confirmed';
+  if (newerSchemaPresent || unreadableChannelRecord) return 'unavailable';
+  return live.length === 0 ? 'not-running' : 'unproven';
+}

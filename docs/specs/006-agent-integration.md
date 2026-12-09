@@ -175,6 +175,7 @@ multi-values flattened):
   | `event_id`    | the durable event ID                                  | passed back by the ack tool (§4.3); single-event claims only, and only when `coalescedReminder` is absent (below)                                                                                                                                                                                                                   |
   | `event_count` | number of pending events, stringified                 | coalesced events for a body-injection claim; the session's **unread total** for a reminder claim (§4.2.1) — never `0`; for a cross-monitor-coalesced claim (`coalescedReminder` set, issue #441), `events.length + coalescedNormalCount` — the surfaced high events PLUS the folded-in normal rows, since both are claimed together |
   | `lifecycle`   | `turn-interruptible` \| `turn-idle` \| `post-compact` |                                                                                                                                                                                                                                                                                                                                     |
+  | `delivery_id` | a fresh random identifier per push (32 lowercase hex) | every push, including generic reminders that name no events; the host confirms a push by this identifier ([§4.5.2](#452-commit-only-on-host-confirmed-surfacing)) — it is not an event identifier and is never passed to the ack tool                                                                                               |
 
   **Cross-monitor-coalesced claims** (`DeliveryClaim.coalescedReminder` set, issue #441 §4.2.1 below):
   `monitor_id`/`event_id` are **never** emitted, even when `events.length === 1` — a coalesced claim
@@ -408,9 +409,10 @@ Both transports key off the same `session_event_state`. When the channel transpo
 delivery it marks the underlying rows **claimed** (BP2), so the hook-state transport sees them
 already claimed and suppresses the duplicate reminder. No new dedup mechanism is required — the
 existing claimed state ([002 §7](./002-runtime-delivery.md)) is the dedup boundary across transports.
+The channel marks monitor rows claimed only once the host confirms it surfaced the push
+([§4.5.2](#452-commit-only-on-host-confirmed-surfacing), issue #535); a push the host did not confirm
+leaves monitor work to the hook transport.
 Direct posts use a durable offer claim before output, as described in §4.5.1.
-Target: a channel commit requires host confirmation that the push surfaced
-([§4.5.2](#452-commit-only-on-host-confirmed-surfacing-target), Refs #535).
 
 While a channel push is **in flight** — reserved but not yet committed (§4.5.1) — its rows are
 **leased**: hidden from the hook transport's claim decision exactly as a claimed row would be, so the
@@ -440,18 +442,20 @@ The channel therefore surfaces monitor claims in three steps, per poll:
    direct claim would, and **lease** its rows (§4.5) — but perform **no** durable state change. The
    rows stay `unread` and **unclaimed**.
 2. **Push** the claim as the `notifications/claude/channel` event.
-3. On a **successful** push, **commit** (`commitDelivery` → `hook.commit`): now mark the reserved rows
-   claimed ("was surfaced", BP2 — still **not** acknowledged, SP4). On a **failed / disconnected**
-   push, **release** (`releaseDelivery` → `hook.release`): drop the lease so the rows return to
-   `pending`, where the hook transport (or the next poll) re-delivers them.
+3. Once the **host confirms** the push reached the session (§4.5.2), **commit** (`commitDelivery` →
+   `hook.commit`): now mark the reserved rows claimed ("was surfaced", BP2 — still **not**
+   acknowledged, SP4). A push call that merely resolves is not confirmation. On a **failed /
+   disconnected** or **unconfirmed** push, **release** (`releaseDelivery` → `hook.release`): drop the
+   lease so the rows return to `pending`, where the hook transport re-delivers them. The channel
+   itself does not retry: after such a push it stops pushing for the rest of its process (§4.5.2).
 
-Guarantees this establishes (issue #300):
+Monitor delivery guarantees (issue #300):
 
 - **No claim before surfacing.** `first_notified_at` is written only at commit, so a claim timestamp
   is always truthful ("was surfaced").
 - **Failed pushes fall back.** A released (or self-expired) reservation leaves the rows `pending`, so
-  a transient MCP disconnect costs at most one poll — the hook transport delivers durably regardless
-  (§6/§6.1), and the next channel poll retries.
+  the hook transport delivers them durably (§6/§6.1). The channel does not retry them: a failed or
+  unconfirmed push ends its pushing for the rest of its process (§4.5.2).
 - **Successful sends stay deduplicated only once the commit resolves non-null.** The lease (during
   the push) hides the rows from the hook transport for the in-flight window, but that hiding becomes
   a durable claim only after `commitDelivery` resolves **non-null**; a **null** resolution means the
@@ -462,8 +466,8 @@ Guarantees this establishes (issue #300):
   successful push, `commitDelivery`'s outcome is one of three, and they are **not**
   interchangeable:
   1. **Resolves non-null** — the commit landed; the rows are now claimed ("was surfaced").
-  2. **Resolves null** — the reservation's lease had already lapsed (a slow/hung push, or a daemon
-     restart that dropped the in-memory lease) before the commit could apply; the rows are
+  2. **Resolves null** — the reservation's lease had already lapsed (for example, a daemon
+     restart dropped the in-memory lease) before the commit could apply; the rows are
      **definitely** still `pending` and re-deliver via the hook path or the next poll.
   3. **Rejects** — an IPC/transport error on the commit call itself. Whether the daemon applied the
      commit before the response was lost is **genuinely uncertain**: the rows may be claimed, or may
@@ -492,63 +496,100 @@ hide rows from the hook transport indefinitely.
 MUST call `hook.preparePosts` with the reservation and the IDs of the rendered posts. A partially
 rendered post also carries its truncated event ID. The daemon consumes those offers in SQLite and
 grants permission to send the payload once. After successful output, `hook.commit` applies monitor
-claims and clears any remaining deadline for the truncated post. For example, if a hook writes a
-post and loses its commit, replaying the keyed request after restart recovers the same ID and the
-consumed offer stays settled. A required-acknowledgement post with remaining scheduled offers
-becomes eligible only at its next deadline. A consumed final offer has no next deadline.
-Session-scoped unread history retains the full post.
+claims and clears any remaining deadline for the truncated post in the same delivery transaction.
+For example, if a hook writes a post and loses its commit, replaying the keyed request after
+restart recovers the same ID and the consumed offer stays settled. A required-acknowledgement
+post with remaining scheduled offers becomes eligible only at its next deadline. A consumed
+final offer has no next deadline. Session-scoped unread history retains the full post.
 
 A crash or lost permission reply between consuming the offer and writing output can skip that
-presentation, since the host provides no durable acceptance or deduplication receipt. Later
-scheduled offers and unread history remain available. The direct-post integration tests exercise
+presentation. If the transcript is lost after the channel opens it and obtains a delivery,
+the channel still attempts the push. A failed or unconfirmed push leaves prepared offers consumed.
+Later scheduled offers and unread history remain available. The direct-post integration tests exercise
 a lost hook commit, a failed hook write with a reopened database, and a successfully presented
 truncated post.
 
-### 4.5.2 Commit only on host-confirmed surfacing (_target_)
+### 4.5.2 Commit only on host-confirmed surfacing
 
-> **Status: target** (Refs #535). Today a channel commits as soon as the push call resolves (§4.5.1
-> step 3), which is not evidence that anything surfaced (§12.6).
+> **Status: implemented** (issue #535). Verified: `scanClaudeTranscriptForChannelPush` in
+> `libs/core/src/adapter/claude-transcript.ts`, the transcript confirmer
+> (`apps/cli/src/channel-push-confirmation.ts`), the hook-recorded transcript location
+> (`apps/cli/src/host-evidence-record.ts`), the per-process route state
+> (`apps/cli/src/channel-route.ts`), `runChannelDeliveryCycle` in `apps/cli/src/commands/channel.ts`,
+> and the channel tests in `apps/cli/src/commands/cli.integration.test.ts`,
+> `apps/cli/src/commands/channel-delivery-cycle.test.ts` and
+> `apps/cli/src/commands/transport-health.integration.test.ts`.
+> [`docs/uat/channel-transport.md`](../uat/channel-transport.md) Part C records the standalone
+> flagged and unflagged probe on Claude Code 2.1.335.
 
 A resolved push call proves nothing: a host that loaded the channel server without a channel
-listener drops the event and still reports success. A channel commit **MUST** therefore rest on
-**host evidence** that the push reached the session, and the evidence **MUST NOT** cost a model
+listener drops the event and still reports success (§12.6). A channel commit **MUST** therefore rest
+on **host evidence** that the push reached the session, and the evidence **MUST NOT** cost a model
 turn. A model-facing probe, such as a check event the agent must answer through a tool, is out of
 contract: it spends input tokens, and after the host's prompt-cache window it resends the whole
 conversation.
 
-- **The confirmation step.** Step 3 of §4.5.1 becomes: push, then wait for the host adapter to
-  confirm that the session received this push. Commit only on confirmation. If no confirmation
-  arrives within a short bound, inside the reservation's own ceiling, **release**, so the hook path
-  delivers the rows (§6.1). A confirmation that arrives after the release can at most duplicate a
-  delivery, never lose one (PP1).
-- **Matching a push.** Each push carries a unique delivery identifier in its notification
-  metadata (§4.2), including generic reminders that name no events. Confirmation matches on that
-  identifier, never on content alone.
-- **Claude Code evidence.** The Claude adapter confirms from the session transcript, whose path the
-  host passes to every hook (`transcript_path`). When Claude Code accepts a channel event into a
-  session, it appends a `queue-operation` entry with operation `enqueue` whose content is the
-  rendered event, followed later by the model receiving it (a channel-origin user turn after
-  `dequeue`, or a queued-command attachment after `remove`). The `enqueue` entry carrying the push's
-  delivery identifier is the confirmation. A host with no listener writes no such entry. The
-  transcript format is undocumented host behaviour, so reading it belongs to the Claude adapter
-  (`libs/core/src/adapter/claude.ts` and its CLI wiring), never to the runtime core.
-- **Read-only and narrow.** The adapter only reads the transcript, reads only bytes appended since
-  the push, inspects only `queue-operation` entries, and never stores, logs or forwards transcript
-  content beyond the match.
-- **No evidence means unproven, never loss.** If the transcript path is unknown, the file cannot be
-  read, or its entries are not in a recognised shape, the push is unconfirmed and released. After an
-  unconfirmed push the channel marks its route **unproven** for the rest of its process and stops
-  pushing real deliveries, so a session without a listener is not re-pushed every poll and a session
-  whose evidence cannot be read does not see each event twice. The hook path delivers everything
-  while the route is unproven, exactly as hooks-only mode does. A new channel process starts
-  unproven again and proves the route on its first confirmed push.
+- **The confirmation step.** Sending the notification and observing host confirmation share one
+  **5-second** deadline, within the reservation's 30-second ceiling. The channel polls for
+  evidence every 200 ms after the send resolves. A rejected send, a send still pending at the
+  deadline, or missing confirmation by the deadline **releases** the reservation so the hook path
+  delivers pending monitor work (§6.1). Evidence first observed at or after the deadline never
+  authorizes a commit. The host may still surface the late push, causing a duplicate (PP1).
+- **Matching a push.** Each push carries a fresh random `delivery_id` in its notification metadata
+  (§4.2), including generic reminders that name no events. Confirmation matches on that identifier,
+  never on content alone.
+- **Claude Code evidence.** In Claude Code 2.1.335, the session transcript records the accepted
+  push in a channel-origin user entry. The separate `enqueue` and `dequeue` queue operations
+  carry no message content. In the unflagged probe the host wrote no transcript. Confirmation
+  uses a complete line appended **after** the push began whose JSON entry has:
+  - `type: "user"`, `message.role: "user"`, `isMeta: true`, and `sessionId` equal to the channel's
+    bound host session.
+  - `origin.kind: "channel"` and `origin.server` exactly equal to the host-assigned identity
+    configured with `--host-server-name` (default `agentmonitors`). The standalone probe uses
+    `amprobe`. The shipped plugin explicitly configures `plugin:agentmonitors:agentmonitors`.
+  - String `message.content` wrapped in `<channel …>…</channel>`. The opening tag must carry
+    one `source` attribute equal to `origin.server` and one exact `delivery_id="<id>"` attribute
+    for this push's identifier.
+
+  The transcript format is undocumented host behaviour, so parsing it belongs to the Claude adapter
+  (`libs/core/src/adapter/`), never to the runtime core.
+
+- **Where the transcript is.** Claude Code passes `transcript_path` to its hooks. The Claude
+  `session start` and `hook deliver` handlers record that path alone in
+  `<dataRoot>/agentmonitors/host-evidence/claude-transcript-<sanitized host session id>.json`
+  (`{schemaVersion, hostSessionId, transcriptPath, observedAt}`), accepting it only when it is
+  absolute and names `<hostSessionId>.jsonl`. A later hook replaces the record (for example after
+  the host moves the transcript). An unchanged report refreshes `observedAt` once it is an hour old,
+  and a record is pruned 14 days after its `observedAt`, so only sessions that stopped reporting are
+  pruned. The channel reads the record for its bound session when it pushes.
+- **Read-only and bounded.** Before reserving or preparing any work, the channel opens the
+  transcript read-only and without blocking, refusing symlinks and non-regular files. It reads
+  through the same descriptor, starting at the size immediately before the send. Only complete
+  lines containing the delivery id are parsed, regardless of JSON key order. The scan reads at
+  most 8 MiB of appended transcript in total. It buffers an incomplete final line across polls,
+  resumes at the next unread byte, and discards transcript contents after confirmation ends. A changed file identity,
+  truncation below the read offset, missing path, or read error leaves the push unconfirmed.
+- **No evidence means unproven, never loss.** If no transcript location is recorded or the file
+  cannot be opened when the push would start, the channel does not push: it leaves the rows to the
+  hook path and tries again on the next poll. After an unconfirmed or failed push the channel marks
+  its route **unproven** for the rest of its process and stops pushing, so a session without a
+  listener is not re-pushed every poll and a session whose evidence cannot be read does not see each
+  event twice. Losing the evidence source after a confirmed push also stops pushing. The hook path
+  can deliver pending monitor work while the channel route is unproven if a hook route is available. A new channel
+  process starts unproven again and proves the route on its first confirmed push, even when the
+  daemon's commit reply is lost.
 - **Other hosts.** A host adapter with no confirmation source never confirms, so its channel route
   stays unproven and the hook path delivers. Adding channel delivery for a new host means adding that
   host's confirmation source.
-- **Reporting.** `doctor` and `verify` report the channel route from this evidence: _confirmed_ (a
-  push in this process was confirmed), _unproven_ (no push yet, or the last one unconfirmed), or
-  _not running_. The `channel-registration-unverified` advisory (§12.6) is replaced by this
-  evidence-based state. `verify` states that its pass does not by itself prove the channel route.
+- **Reporting.** The channel heartbeat carries the route (§12.4): `state` `confirmed` or `unproven`,
+  `evidence` (`no-push-yet`, `no-transcript`, `unconfirmed-push`, `push-failed`, `confirmed-push`),
+  and `lastConfirmedAt`. `doctor` reports a running channel as listening only while its route is
+  confirmed. It raises `channel-route-unproven` otherwise and calls for a restart if a formerly
+  confirmed process loses its evidence source ([005 §15](./005-cli-reference.md)). `verify`
+  reports _confirmed_, _unproven_, _not running_, or _unavailable_. An unreadable registry,
+  an unreadable channel file, or a newer heartbeat format (§12.9) yields _unavailable_ unless
+  a readable heartbeat proves confirmation.
+  Its pass is evidence from the verification session alone.
 
 ### 4.6 Content safety
 
@@ -2043,6 +2084,10 @@ hook remediation. Channel coverage applies to Claude leads, not Codex leads.
    socket is missing or resolves differently from doctor's daemon socket. Doctor resolves these
    separately and reports the mismatch; a separately supplied hook `--socket` override is not
    established by workspace state.
+10. Count a channel as listening only on host evidence. A channel heartbeat carries its route
+    (`channelRoute`: `state`, `evidence`, `lastConfirmedAt`, §4.5.2); a running channel whose route
+    is not `confirmed` is reported as `channel-route-unproven` and is not a listening method (issue
+    #535).
 
 ### 12.5 Every active lead, not just one — and never a corrupt record (issue #425 review, round 5)
 
@@ -2094,15 +2139,12 @@ normally, but the host **never registers a channel listener and drops the events
 returned to the server**. "Channel transport: connected" is therefore not sufficient for healthy, and
 the server cannot detect the difference from its side.
 
-The surface reports this as an explicitly-unverifiable **advisory** rather than either asserting
-health it cannot prove or crying wolf about a condition that is usually absent: it does not mark the
-channel unhealthy, and it points at `agentmonitors verify` (an end-to-end proof) plus the dev-flag
-remediation. A future active probe — emit a synthetic channel event, confirm the claim/ack lands back
-in the store within a bound — would upgrade this from advisory to detection.
-
-> **Target (Refs #535):** the server's own view still cannot tell, but the host's session transcript
-> can. [§4.5.2](#452-commit-only-on-host-confirmed-surfacing-target) replaces the advisory with
-> per-push confirmation from host evidence, and rules out a model-facing probe.
+A heartbeat therefore never proves the route. The route is proven per push from host evidence
+([§4.5.2](#452-commit-only-on-host-confirmed-surfacing), issue #535): the channel commits only a push
+the host confirmed, and the heartbeat reports the route's state. Until a push is confirmed, the
+health surface treats the channel as **not listening** and raises `channel-route-unproven` with the
+dev-flag remediation. Delivery can continue through an installed hook route. A model-facing probe
+is ruled out (§4.5.2).
 
 ### 12.7 A hold's `claimedEventIds` is optional, and neither its absence nor emptiness is ever an ack-all fallback (issue #425 review, rounds 7–8)
 
