@@ -3600,8 +3600,15 @@ export class AgentMonitorRuntime {
     options?: {
       /** Background transport polling is not evidence of session activity. */
       passive?: boolean;
+      /** Eligible settled-high representatives to lease for a turn-interruptible delivery. */
+      eventIds?: readonly string[];
     },
   ): DeliveryReservation | null {
+    if (options?.eventIds !== undefined && lifecycle !== 'turn-interruptible') {
+      throw new Error(
+        'Selecting reservation events requires turn-interruptible delivery',
+      );
+    }
     if (!options?.passive) this.store.touchSession(sessionId);
     const now = new Date();
     const decision = this.decideDelivery(
@@ -3609,6 +3616,7 @@ export class AgentMonitorRuntime {
       lifecycle,
       maxEvents,
       this.deliveryDecisionNow(),
+      options?.eventIds,
     );
     if (!decision) return null;
     const { reservationId, expiresAt } = this.reservations.add({
@@ -3826,6 +3834,7 @@ export class AgentMonitorRuntime {
     lifecycle: DeliveryLifecycle,
     maxEvents?: number,
     now = new Date(),
+    eventIds?: readonly string[],
   ): DeliveryDecision | null {
     const unreadCounts = {
       low: this.store.unreadEventsForSession(sessionId, 'low').length,
@@ -3863,7 +3872,12 @@ export class AgentMonitorRuntime {
         // are folded away and (at apply time) recorded claimed-but-suppressed.
         // The decision is the pure {@link computeNetCollapseView}; the mutating
         // collapse runs only in {@link applyDelivery} over the surfaced groups.
-        const representatives = computeNetCollapseView(settledHigh).delivered;
+        const { delivered } = computeNetCollapseView(settledHigh);
+        const selected = eventIds === undefined ? undefined : new Set(eventIds);
+        const representatives = selected
+          ? delivered.filter((event) => selected.has(event.id))
+          : delivered;
+        if (representatives.length === 0) return null;
 
         // Cap the surfaced set to what a length-bounded transport asked for
         // (issue #299). We CLAIM only the events actually rendered, never the

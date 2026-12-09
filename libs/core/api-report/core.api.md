@@ -59,6 +59,7 @@ export class AgentMonitorRuntime {
     }): VerifyArtifactCleanupResult;
     reserveDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number, options?: {
         passive?: boolean;
+        eventIds?: readonly string[];
     }): DeliveryReservation | null;
     retractObjectEvents(input: {
         workspacePath?: string | null;

@@ -110,17 +110,25 @@ adapter's byte limit, a client for a route without direct-post support leases on
 update. The existing daemon socket channel supplies a client for transports that accept direct
 posts and uses the established 20,000 UTF-16-code-unit content limit.
 
+For a strict-cap `turn-interruptible` renderer, the driver MUST size whole events before
+reserving and request only the selected event IDs ([002 §10.5](./002-runtime-delivery.md#105-exposed-socket-commands)).
+For example, with a 20-byte cap, an 80-byte update ahead of a 2-byte update remains available
+to other routes while the 2-byte update is leased and delivered. If no previewed event fits,
+the driver returns `idle`. Renderers that support single-event truncation use the existing
+ordered count limit and unread recovery marker (§5.5).
+
 The driver uses the §5.5 sizing and recheck loop, then renders the accepted reservation once.
 It checks coverage and the content limit before preparing any offers. It prepares rendered
 direct posts before calling `surface`, as required by §4.5.1. Only `confirmed` authorizes commit.
 A failed or unconfirmed surface releases the reservation and leaves monitor work eligible for
 another route. A failed release leaves the lease to expire. Prepared posts follow the existing
 offer and unread-history rules in §4.5.1. A confirmed surface yields `surfaced` after commit or
-`surfaced-uncommitted` if the lease has already lapsed. Commit errors propagate because a lost
-reply leaves the commit result uncertain. For the channel, a missing confirmation source yields
+`surfaced-uncommitted` if the lease has already lapsed. Commit errors propagate with an uncertain
+result. For the channel, a missing confirmation source yields
 `no-confirmation-source` before the driver starts (§4.5.2).
 
-Verified by `apps/cli/src/delivery-core.test.ts` and the channel cycle and daemon integration tests
+Verified by `apps/cli/src/delivery-core.test.ts`, `apps/cli/src/delivery-core.integration.test.ts`,
+and the channel cycle and daemon integration tests
 referenced in §4.5.2.
 
 ## 3. Hook-State Transport (Current)
@@ -499,7 +507,8 @@ Monitor delivery guarantees (issue #300):
   3. **Rejects** — an IPC/transport error on the commit call itself. Whether the daemon applied the
      commit before the response was lost is **genuinely uncertain**: the rows may be claimed, or may
      still be `pending`. The transport MUST treat this case as distinct from (2), never assuming
-     "uncommitted" — it reports the uncertainty rather than asserting either state.
+     "uncommitted" — it reports the uncertainty rather than asserting either state. The channel
+     writes the uncertainty to stderr and retains the host confirmation in its heartbeat.
      Cases (2) and (3) both mean the transport **MUST NOT** treat the push as a successful claim, but
      only case (2) is a **known** re-deliverable-pending state; case (3) is a possible **duplicate**
      surface in that rare window, never a **lost** delivery (the safe direction, PP1).

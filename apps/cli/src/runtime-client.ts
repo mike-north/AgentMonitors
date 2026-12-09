@@ -257,6 +257,19 @@ export async function reserveDeliveryClient(
   );
 }
 
+/** Lease only the selected settled-high representatives (006 §2.2). @internal */
+export function reserveSelectedDeliveryClient(
+  sessionId: string,
+  socketPath: string,
+  eventIds: string[],
+): Promise<DaemonDeliveryReservation | null> {
+  return callDaemon(
+    'hook.reserveSelected',
+    { sessionId, eventIds },
+    { socketPath },
+  );
+}
+
 /** Acquire permission to present the rendered direct-post offers once. */
 export async function preparePostDeliveryClient(
   reservationId: string,

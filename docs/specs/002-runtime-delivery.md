@@ -3158,6 +3158,16 @@ A returns the A row and the global row. The same query without a workspace
 returns all three.
 
 The complete dispatch table is in `apps/cli/src/daemon-methods.ts`.
+
+**Selected delivery reservations (_current_).** `hook.reserveSelected` accepts a session ID and
+an array of event IDs. It MUST restrict the eligible settled-high representatives for
+`turn-interruptible` to those IDs before leasing, retaining runtime order and leasing only the
+corresponding event groups. A stale or ineligible ID never selects a substitute high event.
+For example, when the requested second update is still pending, it can be leased while the
+first update remains available for a different route. An empty selection permits an ordinary
+reminder when the runtime would already offer one, including when no high work is pending.
+The real socket regression is in `apps/cli/src/delivery-core.integration.test.ts`.
+
 The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
 and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
 

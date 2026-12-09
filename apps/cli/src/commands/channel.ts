@@ -56,6 +56,7 @@ import {
 } from '../channel-push-confirmation.js';
 import { ChannelRoute } from '../channel-route.js';
 import {
+  DeliveryCommitUncertainError,
   runDeliveryCycle,
   type DeliveryCapabilities,
   type DeliveryOutcome,
@@ -257,6 +258,7 @@ async function runChannelPayloadCycle(
       },
       {
         ...channelSizing,
+        canTruncateSingleEvent: true,
         renderReminderFooter: (reminder, sessionId) =>
           renderChannelReminderFooter(reminder, sessionId, socketPath),
         render: (claim, moreDeferred, cap) => {
@@ -563,7 +565,12 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
         );
         recordOutcome(outcome);
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof DeliveryCommitUncertainError) {
+        process.stderr.write(
+          'agentmonitors channel: push confirmed but the commit outcome is uncertain; monitor claims may be retried.\n',
+        );
+      }
       // Reserve/commit/release IPC failed → daemon unreachable / socket missing:
       // the hook-state transport still delivers durably (006 §7), and any
       // reservation we couldn't release self-expires. Drop the cached session id

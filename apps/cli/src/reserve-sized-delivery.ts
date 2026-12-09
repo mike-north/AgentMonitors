@@ -1,3 +1,4 @@
+import { POST_MONITOR_ID } from '@agentmonitors/core';
 import type {
   DeliveryReservation,
   DeliveryEventSummary,
@@ -14,7 +15,9 @@ import {
   previewSettledHighDeliveryClient,
   releaseDeliveryClient,
   reserveDeliveryClient,
+  reserveSelectedDeliveryClient,
 } from './runtime-client.js';
+import { MAX_COLLECTION_ENTRIES } from './input-limits.js';
 
 const MAX_RESERVE_ATTEMPTS = 3;
 
@@ -46,6 +49,7 @@ export interface BoundDeliverySizing extends Omit<
   'renderReminderFooter'
 > {
   measure?: (text: string) => number;
+  selectWholeEvents?: boolean;
   renderReminderFooter: (
     reminder: string | undefined,
     sessionId: string,
@@ -63,10 +67,11 @@ export interface DeliverySelection {
 export interface DeliveryReservationSource {
   previewEvents(selection: DeliverySelection): Promise<DeliveryEventSummary[]>;
   previewReminder(selection: DeliverySelection): Promise<string | undefined>;
-  /** Apply eligibility and maxEvents together when selecting the leased rows. */
+  /** Apply eligibility and any event selection before leasing rows. */
   reserve(
     selection: DeliverySelection,
     maxEvents?: number,
+    eventIds?: string[],
   ): Promise<ReservedDelivery | null>;
   release(reservationId: string): Promise<void>;
 }
@@ -76,11 +81,24 @@ export function socketDeliveryReservationSource(
   socketPath: string,
 ): DeliveryReservationSource {
   return {
-    previewEvents: ({ sessionId }) =>
-      previewSettledHighDeliveryClient(sessionId, socketPath),
+    previewEvents({ sessionId, includeDirectPosts }) {
+      const preview = previewSettledHighDeliveryClient(sessionId, socketPath);
+      return includeDirectPosts
+        ? preview
+        : preview.then((events) =>
+            events.filter((event) => event.monitorId !== POST_MONITOR_ID),
+          );
+    },
     previewReminder: ({ sessionId }) =>
       previewCoalescedReminderClient(sessionId, socketPath),
-    reserve: ({ sessionId, lifecycle, includeDirectPosts }, maxEvents) => {
+    reserve: (
+      { sessionId, lifecycle, includeDirectPosts },
+      maxEvents,
+      eventIds,
+    ) => {
+      if (eventIds !== undefined) {
+        return reserveSelectedDeliveryClient(sessionId, socketPath, eventIds);
+      }
       if (!includeDirectPosts) {
         throw new Error(
           'The socket reservation protocol requires direct-post support',
@@ -138,8 +156,12 @@ async function reserveAndRecheck(
   selection: DeliverySelection,
   client: DeliveryReservationSource,
   maxEvents?: number,
+  eventIds?: string[],
 ): Promise<SizedDelivery | null> {
-  const reservation = await client.reserve(selection, maxEvents);
+  const reservation =
+    eventIds === undefined
+      ? await client.reserve(selection, maxEvents)
+      : await client.reserve(selection, maxEvents, eventIds);
   if (!reservation) return null;
 
   let releaseAttempt: Promise<void> | undefined;
@@ -204,6 +226,30 @@ export function reserveSizedDelivery(
   );
 }
 
+function selectWholeEventIds(
+  events: DeliveryEventSummary[],
+  budget: number,
+  limit: number,
+  pack: DeliverySizing['pack'],
+  fit: DeliverySizing['fit'],
+): string[] {
+  if (events.length === 0) return [];
+  if (events.length <= limit && fit(events, false, budget).fits) {
+    return events.map((event) => event.eventId);
+  }
+  const eligible = events.filter((event) => fit([event], true, budget).fits);
+  if (eligible.length === 0) return [];
+  const planned = eligible.slice(
+    0,
+    Math.min(limit, Math.max(1, pack(eligible, budget))),
+  );
+  const { fits, includedCount } = fit(planned, true, budget);
+  // The first event was measured with the deferral marker before packing (006 §5.5).
+  return (fits ? planned : planned.slice(0, Math.max(1, includedCount))).map(
+    (event) => event.eventId,
+  );
+}
+
 /**
  * Lease a delivery that fits the transport's renderer (006 §5.5).
  * Pending work can change between preview and reserve, so validate the reserved
@@ -217,6 +263,7 @@ export async function reserveSizedDeliveryForSelection(
   {
     cap,
     measure = (text) => text.length,
+    selectWholeEvents = false,
     renderReminderFooter,
     pack,
     fit,
@@ -230,17 +277,39 @@ export async function reserveSizedDeliveryForSelection(
         client.previewReminder(selection),
       ]),
     );
-    // Keep a measured cap even if the next preview races empty. On the last
-    // attempt the renderer's single-event truncation ensures forward progress.
     let maxEvents = forcedCap;
-    if (attempt === MAX_RESERVE_ATTEMPTS) {
+    let eventIds: string[] | undefined;
+    if (selectWholeEvents) {
+      const footer = renderReminderFooter(reminder, selection.sessionId);
+      const limit = Math.min(
+        attempt === MAX_RESERVE_ATTEMPTS
+          ? 1
+          : (forcedCap ?? MAX_COLLECTION_ENTRIES),
+        MAX_COLLECTION_ENTRIES,
+      );
+      eventIds = selectWholeEventIds(
+        preview,
+        cap - measure(footer),
+        limit,
+        pack,
+        fit,
+      );
+      if (preview.length > 0 && eventIds.length === 0) return null;
+      maxEvents = undefined;
+    } else if (attempt === MAX_RESERVE_ATTEMPTS) {
+      // The truncating renderer can surface a single event under its cap (006 §5.5).
       maxEvents = 1;
     } else if (preview.length > 0) {
       const footer = renderReminderFooter(reminder, selection.sessionId);
       const packedCount = pack(preview, cap - measure(footer));
       maxEvents = Math.max(1, Math.min(packedCount, forcedCap ?? packedCount));
     }
-    const lease = await reserveAndRecheck(selection, client, maxEvents);
+    const lease = await reserveAndRecheck(
+      selection,
+      client,
+      maxEvents,
+      eventIds,
+    );
     if (!lease) return null;
 
     const claim = lease.reservation.claim;

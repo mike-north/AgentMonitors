@@ -59,9 +59,18 @@ function setup(events: DeliveryEventSummary[]) {
     ),
     previewReminder: vi.fn(async () => undefined),
     reserve: vi.fn(
-      async (selection: DeliverySelection, maxEvents?: number) => ({
+      async (
+        selection: DeliverySelection,
+        maxEvents?: number,
+        eventIds?: string[],
+      ) => ({
         reservationId: RESERVATION,
-        claim: { ...claim, events: eligible(selection).slice(0, maxEvents) },
+        claim: {
+          ...claim,
+          events: eligible(selection)
+            .filter((event) => eventIds?.includes(event.eventId) ?? true)
+            .slice(0, maxEvents),
+        },
       }),
     ),
     release: vi.fn(async (_id: string) => undefined),
@@ -182,7 +191,8 @@ describe('delivery core (006 §2.2)', () => {
         lifecycle: LIFECYCLE,
         includeDirectPosts: false,
       },
-      1,
+      undefined,
+      ['one'],
     );
     expect(adapter.surface).toHaveBeenCalledExactlyOnceWith({ content: 'é' });
     expect(client.preparePosts).not.toHaveBeenCalled();

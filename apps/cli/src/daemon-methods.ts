@@ -125,6 +125,10 @@ const hookClaimParamsSchema = z.object({
 const hookPreviewParamsSchema = z.object({
   sessionId: z.string(),
 });
+const hookReserveSelectedParamsSchema = z.object({
+  sessionId: z.string(),
+  eventIds: z.array(z.string()),
+});
 // Reserve → commit/release: the atomic surfacing protocol (006 §4, issue #300).
 // `hook.reserve` shares `hook.claim`'s params (it renders the same claim but
 // defers marking it claimed); `hook.commit`/`hook.release` carry the opaque
@@ -438,6 +442,14 @@ export const daemonMethods = {
         params.lifecycle,
         params.maxEvents,
       ),
+  ),
+  'hook.reserveSelected': method(
+    hookReserveSelectedParamsSchema,
+    deliveryReservationReply.nullable(),
+    ({ sessionId, eventIds }, { runtime }) =>
+      runtime.reserveDelivery(sessionId, 'turn-interruptible', undefined, {
+        eventIds,
+      }),
   ),
   'hook.preparePosts': method(
     hookPreparePostsParamsSchema,

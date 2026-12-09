@@ -19,6 +19,13 @@ export type DeliveryOutcome =
   | 'surfaced'
   | 'surfaced-uncommitted';
 
+/** The host confirmed delivery and the commit result is unknown (006 §4.5.1). @internal */
+export class DeliveryCommitUncertainError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 /** Host limits governing selection and rendering (006 §2.2). @internal */
 export interface DeliveryCapabilities {
   contentLimit: {
@@ -50,6 +57,7 @@ export type MeasureContent = (content: string) => number;
 
 /** Pure render policy shared by sizing and output (006 §5.5). @internal */
 export interface DeliveryRenderer<Payload> {
+  canTruncateSingleEvent?: boolean;
   renderReminderFooter: BoundDeliverySizing['renderReminderFooter'];
   pack(
     events: DeliveryEventSummary[],
@@ -93,6 +101,8 @@ export async function runDeliveryCycle<Payload extends { content: string }>(
     {
       cap,
       measure,
+      selectWholeEvents:
+        lifecycle === 'turn-interruptible' && !renderer.canTruncateSingleEvent,
       renderReminderFooter: renderer.renderReminderFooter,
       pack: (events, budget) => renderer.pack(events, budget, measure),
       fit: (events, moreDeferred, budget) =>
@@ -142,8 +152,12 @@ export async function runDeliveryCycle<Payload extends { content: string }>(
 
     confirmed = true;
     onConfirmed?.();
-    const committed = await client.commit(reservationId);
-    return committed === null ? 'surfaced-uncommitted' : 'surfaced';
+    try {
+      const committed = await client.commit(reservationId);
+      return committed === null ? 'surfaced-uncommitted' : 'surfaced';
+    } catch (error) {
+      throw new DeliveryCommitUncertainError(error);
+    }
   } catch (error) {
     // A lost commit reply leaves the durable result uncertain (006 §4.5.1).
     if (!confirmed) await releaseBestEffort();
