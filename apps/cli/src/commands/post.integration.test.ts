@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { confirmingHost } from '../channel-push-confirmation.test-support.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -540,7 +541,7 @@ it.each(['hook', 'channel'])(
           return Promise.resolve();
         });
         await expect(
-          runChannelDeliveryCycle(sessionId, socketPath, push),
+          runChannelDeliveryCycle(sessionId, socketPath, push, confirmingHost),
         ).resolves.toBe('surfaced-uncommitted');
         expect(push).toHaveBeenCalledTimes(1);
       }

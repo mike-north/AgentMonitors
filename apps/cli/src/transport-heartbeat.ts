@@ -13,6 +13,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { ensurePrivateDir, writePrivateFileAtomic } from '@agentmonitors/core';
+import type { ChannelRouteSnapshot } from './channel-route.js';
 import { getCliVersion } from './cli-version.js';
 import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
 
@@ -137,6 +138,12 @@ export interface TransportHeartbeat {
   ttlMs: number;
   /** When this transport last surfaced a delivery (ISO 8601), if ever. */
   lastDeliveryAt?: string;
+  /**
+   * Channel only: whether this process's pushes are confirmed to reach the
+   * session, from host evidence (006 §4.5.2). Absent from records written by
+   * builds that predate host confirmation; a reader treats that as unproven.
+   */
+  channelRoute?: ChannelRouteSnapshot;
 }
 
 /**
@@ -193,7 +200,7 @@ export function transportRegistryDir(): string {
  * unsanitized) key makes every distinct input map to a distinct filename
  * regardless of what the cleaned prefix collapses to.
  */
-function sanitizeKey(key: string): string {
+export function sanitizeKey(key: string): string {
   const cleaned = key.replaceAll(/[^A-Za-z0-9._-]/g, '_').slice(0, 96);
   const base = cleaned.length > 0 ? cleaned : 'unknown';
   const suffix = createHash('sha256').update(key).digest('hex').slice(0, 8);
@@ -270,6 +277,7 @@ export interface WriteHeartbeatInput {
   startedAt?: Date;
   ttlMs?: number;
   lastDeliveryAt?: Date;
+  channelRoute?: ChannelRouteSnapshot;
   /** Injectable for tests; defaults to now. */
   now?: Date;
 }
@@ -424,6 +432,7 @@ export function writeTransportHeartbeat(
           ? CHANNEL_HEARTBEAT_TTL_MS
           : HOOK_HEARTBEAT_TTL_MS),
     ...(lastDeliveryAt ? { lastDeliveryAt } : {}),
+    ...(input.channelRoute ? { channelRoute: input.channelRoute } : {}),
   };
 
   try {
@@ -537,8 +546,55 @@ export function isTransportHeartbeat(
     'sessionId',
     'lastDeliveryAt',
   ] as const;
-  return optionalStrings.every(
-    (key) => record[key] === undefined || typeof record[key] === 'string',
+  if (
+    !optionalStrings.every(
+      (key) => record[key] === undefined || typeof record[key] === 'string',
+    )
+  ) {
+    return false;
+  }
+  return (
+    record['channelRoute'] === undefined ||
+    isChannelRouteSnapshot(record['channelRoute'])
+  );
+}
+
+const CHANNEL_ROUTE_EVIDENCE: readonly string[] = [
+  'no-push-yet',
+  'no-transcript',
+  'unconfirmed-push',
+  'push-failed',
+  'confirmed-push',
+];
+
+/** Whether a value is a well-formed {@link ChannelRouteSnapshot}. */
+export function isChannelRouteSnapshot(
+  value: unknown,
+): value is ChannelRouteSnapshot {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const route = value as Record<string, unknown>;
+  if (route['state'] !== 'confirmed' && route['state'] !== 'unproven') {
+    return false;
+  }
+  if (
+    typeof route['evidence'] !== 'string' ||
+    !CHANNEL_ROUTE_EVIDENCE.includes(route['evidence'])
+  ) {
+    return false;
+  }
+  // Only a confirmed push can establish a confirmed route. An unproven route
+  // may still carry the time of an earlier confirmed push.
+  const confirmed = route['state'] === 'confirmed';
+  if (confirmed !== (route['evidence'] === 'confirmed-push')) return false;
+  const lastConfirmedAt = route['lastConfirmedAt'];
+  if (lastConfirmedAt === undefined) return !confirmed;
+  if (typeof lastConfirmedAt !== 'string') return false;
+  const timestamp = Date.parse(lastConfirmedAt);
+  return (
+    Number.isFinite(timestamp) &&
+    new Date(timestamp).toISOString() === lastConfirmedAt
   );
 }
 
@@ -571,6 +627,12 @@ export interface ReadTransportHeartbeatsResult {
    * reported separately by `newerSchemaPresent`.
    */
   readFailed: boolean;
+  /**
+   * A channel file was listed but could not be read. Its workspace and
+   * liveness are unknown, so absence of a readable record cannot prove that
+   * no channel is running.
+   */
+  unreadableChannelRecord?: true;
 }
 
 /**
@@ -581,8 +643,8 @@ export interface ReadTransportHeartbeatsResult {
  * than throwing: one corrupt record must not blind a caller to every other
  * transport on the machine. A missing registry directory is simply an empty,
  * successful result — the ordinary state before any transport has ever run.
- * Only a failure to list the directory itself (permissions, too-many-open-
- * files, etc.) is reported via `readFailed`.
+ * Directory listing failures and unreadable channel files are reported
+ * separately. Valid records remain available even if a sibling cannot be read.
  *
  * **Pure — never mutates, never reaps** (issue #425 review, round 6). This
  * function takes no `now` and has no GC side effect; a stale-past-TTL record
@@ -617,13 +679,24 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
     };
   }
   const records: TransportHeartbeat[] = [];
+  let unreadableChannelRecord = false;
   let newerSchemaPresent = false;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
+    let record: string;
     try {
-      const parsed: unknown = JSON.parse(
-        readRegularRecord(path.join(transportRegistryDir(), name)),
-      );
+      record = readRegularRecord(path.join(transportRegistryDir(), name));
+    } catch (error) {
+      // A channel can shut down between listing and opening its record.
+      if (
+        name.startsWith('channel-') &&
+        (error as NodeJS.ErrnoException).code !== 'ENOENT'
+      )
+        unreadableChannelRecord = true;
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(record);
       if (canReadHeartbeatRecord(parsed)) {
         records.push(parsed);
       } else if (
@@ -648,7 +721,12 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
       continue;
     }
   }
-  return { records, newerSchemaPresent, readFailed: false };
+  return {
+    records,
+    newerSchemaPresent,
+    readFailed: false,
+    ...(unreadableChannelRecord ? { unreadableChannelRecord: true } : {}),
+  };
 }
 
 /**

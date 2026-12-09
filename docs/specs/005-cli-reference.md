@@ -1649,6 +1649,13 @@ daemon at <socket>` (issue #420 P3). Silent success was a dead end that forced a
 - The **CLI command** exits **0** on a quick-exit (no `session_id`, or monitoring not enabled) and on success (with or without recap output). A genuine failure — the daemon not starting within the boot timeout, or a `session.open`/reserve/commit/write error — is reported to **stderr** and exits **non-zero** (`reportError(…, false)` sets `process.exitCode = 1`).
 - The **plugin hook wrapper** (`agent-plugins/agentmonitors/hooks/hooks.json`) runs the command as `agentmonitors session start || true`, so the **hook invocation** is best-effort from Claude Code's perspective — a CLI failure never disrupts the session. The best-effort property is the wrapper's, not the command's.
 
+**Transcript location (issue #535).** When the hook payload carries `transcript_path`, `session start` records
+that path, and only the path, as the evidence source the channel confirms its pushes against
+([006 §4.5.2](./006-agent-integration.md)). The record is
+`<dataRoot>/agentmonitors/host-evidence/claude-transcript-<sanitized host session id>.json`. A path
+that is not absolute or does not name `<session_id>.jsonl` is ignored, and recording never fails
+the command. Transcript content is never read here.
+
 **Designed for use as a `SessionStart` hook** (see 006 §5.6). Claude Code does not need the daemon to be pre-started.
 
 ### §10.5 `session end` — Deregister session
@@ -2127,6 +2134,13 @@ are not acknowledged, so the event stays unread and re-discoverable via `events 
 Over-cap context is truncated at a code-point boundary with an explicit `[truncated …]` marker; the
 truncated-away events stay unread (claiming ≠ acking) and are likewise re-discoverable.
 
+**Transcript location (issue #535).** When the hook payload carries `transcript_path`, `hook deliver` (when monitoring is enabled) records
+that path, and only the path, as the evidence source the channel confirms its pushes against
+([006 §4.5.2](./006-agent-integration.md)). The record is
+`<dataRoot>/agentmonitors/host-evidence/claude-transcript-<sanitized host session id>.json`. A path
+that is not absolute or does not name `<session_id>.jsonl` is ignored, and recording never fails
+the command. Transcript content is never read here.
+
 See [006 §5](./006-agent-integration.md) for the full transport spec and hook registration examples.
 
 ---
@@ -2144,10 +2158,10 @@ turn-interruptible deliveries (settled high-urgency events, and coalesced normal
 session as `<channel source="agentmonitors" …>` events. Intended to be spawned by Claude Code via a
 channel plugin, not run by hand.
 
-**Usage:** `agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-id <id>] [--workspace <path>]`
+**Usage:** `agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-id <id>] [--host-server-name <name>] [--workspace <path>]`
 
 - `--socket` — daemon Unix socket path. `channel serve` is spawned **automatically** by the
-  plugin's `.mcp.json` (no flags at all — like a hook), so its precedence is _not_ the same as
+  plugin's `.mcp.json` (without a socket flag), so its precedence is _not_ the same as
   `resolveManualDaemonSocketPath` (issue #335), which the manually-typed `session`/`events`/`hook`/
   `daemon` commands use. Instead: an explicit `--socket` wins outright; otherwise an **enabled**
   `--workspace` (see below) uses its persisted-or-derived per-workspace socket — the same socket
@@ -2170,16 +2184,27 @@ channel plugin, not run by hand.
   `Error: --poll-ms must be a whole number from 100 to 2147483647 (got "<value>").`, to stderr and
   exits `1`. An explicit `0` is an error, never the default.
 - `--host-session-id` — host session id (default: `$CLAUDE_CODE_SESSION_ID`).
+- `--host-server-name` — exact host-assigned server identity used for transcript confirmation
+  (default: `agentmonitors`). The shipped plugin sets `plugin:agentmonitors:agentmonitors`.
 - `--workspace` — workspace path (default: `$CLAUDE_PROJECT_DIR`).
 
 **Behavior:** declares the `claude/channel` capability **and `tools`**, and connects over stdio. If a
 host session id is available, it resolves the AgentMon session via `session.open` (idempotent) and,
-every `--poll-ms`, calls `claimDelivery('turn-interruptible')`; each returned `DeliveryClaim` is
+every `--poll-ms`, attempts a `turn-interruptible` delivery; each reserved `DeliveryClaim` is
 rendered into a `<channel>` event (006 §4.2). It also exposes the **`agentmon_ack`** tool: the agent
 calls it with `event_ids` (or none, to ack all unread except any rows leased by in-flight delivery
 reservations — see §11.2's exception) and it routes through `events.ack` for the
 bound session (006 §4.3). It reuses the claim path, so claimed-state and cross-transport dedup with
-the hook-state surface are automatic. A missing/unreachable daemon is handled quietly (the hook-state
+the hook-state surface are automatic.
+
+**Host confirmation (issue #535).** Before reserving a claim or preparing offers, the channel opens
+the session transcript. If it cannot open the transcript, it skips the push. Each push has a fresh
+`delivery_id` in its meta. The send and the match against the host's channel-origin transcript
+entry share a 5-second deadline (006 §4.5.2). An unconfirmed push, including a send that does not
+settle by that deadline, releases the monitor reservation to the hook path. Direct-post offers
+already prepared stay consumed (§18). The channel stops pushing for the rest of its process with
+one stderr note on an unconfirmed push. The heartbeat reports the resulting route (`confirmed` or
+`unproven`), which `doctor` (§15) and `verify` (§16) show. A missing/unreachable daemon is handled quietly (the hook-state
 path still delivers durably); the server shuts down when stdin closes (MCP disconnect). With no host
 session id it stays connected (the ack tool reports an error if called) but does not poll.
 
@@ -2490,24 +2515,24 @@ When inspection fails, unobserved transport `configured`, `running`, and `health
 Codex `hook deliver --debug` distinguishes a commit not sent from one sent without a reply; the latter
 may already have claimed work. These diagnostics remain on stderr and do not change stdout or exit.
 
-| Problem code                      | Means                                                                                                             |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `daemon-unreachable`              | No daemon for this workspace: nothing can deliver, however healthy the transports                                 |
-| `workspace-mismatch`              | This session's transport is bound to a **different workspace** than the monitors                                  |
-| `socket-mismatch`                 | Same workspace, but bound to a different (usually dead) daemon socket                                             |
-| `environment-mismatch`            | The transport resolved a different `HOME` / data root, so it reads a different db                                 |
-| `reminders-suppressed`            | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                            |
-| `heartbeat-newer-schema`          | A newer heartbeat record is present, with unknown transport and workspace binding (advisory, 006 §12.9)           |
-| `heartbeat-stale`                 | A transport registered but its lease lapsed — presumed killed without cleanup                                     |
-| `hook-workspace-disabled`         | A hook heartbeat exists, but disabled workspace monitoring prevents hook delivery                                 |
-| `hook-socket-unavailable`         | The current standard hook socket is missing or differs from the daemon doctor queried                             |
-| `registry-unverified`             | The registry could not be inspected; hook and channel evidence is unknown, not absent                             |
-| `channel-session-unmatched`       | A channel server is running for this workspace but serves no ACTIVE lead session here — somebody else's listener  |
-| `channel-lead-uncovered`          | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does        |
-| `hook-lead-uncovered`             | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does    |
-| `version-skew`                    | Advisory: a long-lived transport is still serving an older CLI build than this one                                |
-| `channel-registration-unverified` | Advisory: the host never confirms channel registration; prove delivery end to end                                 |
-| `delivery-diagnosis-unavailable`  | A suppression check failed, a lead became active after diagnosis, or the final recipient snapshot was unavailable |
+| Problem code                     | Means                                                                                                                       |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `daemon-unreachable`             | No daemon for this workspace: nothing can deliver, however healthy the transports                                           |
+| `workspace-mismatch`             | This session's transport is bound to a **different workspace** than the monitors                                            |
+| `socket-mismatch`                | Same workspace, but bound to a different (usually dead) daemon socket                                                       |
+| `environment-mismatch`           | The transport resolved a different `HOME` / data root, so it reads a different db                                           |
+| `reminders-suppressed`           | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                                      |
+| `heartbeat-newer-schema`         | A newer heartbeat record is present, with unknown transport and workspace binding (advisory, 006 §12.9)                     |
+| `heartbeat-stale`                | A transport registered but its lease lapsed — presumed killed without cleanup                                               |
+| `hook-workspace-disabled`        | A hook heartbeat exists, but disabled workspace monitoring prevents hook delivery                                           |
+| `hook-socket-unavailable`        | The current standard hook socket is missing or differs from the daemon doctor queried                                       |
+| `registry-unverified`            | The registry could not be inspected; hook and channel evidence is unknown, not absent                                       |
+| `channel-session-unmatched`      | A channel server is running for this workspace but serves no ACTIVE lead session here — somebody else's listener            |
+| `channel-lead-uncovered`         | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does                  |
+| `hook-lead-uncovered`            | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does              |
+| `version-skew`                   | Advisory: a long-lived transport is still serving an older CLI build than this one                                          |
+| `channel-route-unproven`         | The channel server is running with an unproven route and is excluded from listening coverage for that session (006 §4.5.2). |
+| `delivery-diagnosis-unavailable` | A suppression check failed, a lead became active after diagnosis, or the final recipient snapshot was unavailable           |
 
 **`pipelineProblems[]` (issue #425 review, round 4).** Pipeline-wide problems appear in **two**
 places in `--json`, deliberately: once in the top-level `pipelineProblems[]`, and again inside
@@ -2544,7 +2569,7 @@ avoid. An empty array is untrustworthy here too (round 8): an `already-claimed`/
 hold necessarily claims at least one event, so `[]` can only come from a malformed or hand-built
 value, not from a real suppression. See 006 §12.7.
 
-`version-skew`, `channel-registration-unverified`, `channel-session-unmatched`, and
+`version-skew`, `channel-session-unmatched`, and
 `heartbeat-newer-schema` are **advisory, non-blocking** codes. They are reported when present
 and do not count against a transport's `healthy` field, its check status, or the overall
 `deliverable` verdict. Text output shows the newer-format advisory once below the transport rows.
@@ -2560,6 +2585,21 @@ for up to its full 24h TTL after every release (it only refreshes on the next pr
 blocking made `doctor` exit non-zero for up to a day after every single upgrade, the exact cry-wolf
 outcome issue #373 exists to prevent, and it directly contradicted the hook remediation's own "No
 action needed" wording.
+
+**Channel route (issue #535).** A running channel's row ends with a route token:
+`route=confirmed(<ISO time of the last confirmed push>)` or `route=unproven(<evidence>)`, where the
+evidence is `no-push-yet`, `no-transcript`, `unconfirmed-push`, `push-failed`, or `unreported` (a
+channel server from a build that predates host confirmation). The channel counts as a listening
+method only while its route is confirmed; otherwise the row carries `channel-route-unproven` and
+the transport is not `healthy`. That code does **not** fail the `transport:channel` check, which
+passes with the note `(route unproven, so not counted as listening)`: an
+unproven route is the ordinary state of a session started without the development-channels flag.
+If no other transport listens, the verdict is `via none` and `delivery-verdict` fails instead.
+The delivery verdict reports hook reach from the hook route evidence for the active sessions.
+The remediation for an unconfirmed or failed push names
+`claude --dangerously-load-development-channels plugin:agentmonitors@agentmonitors`.
+If a previously confirmed channel loses its transcript, the channel stops pushing and the
+remediation calls for starting a new Claude Code session once the transcript is readable.
 
 **Current: channel advisories preserve the delivery verdict.** A channel record whose session is no
 longer active remains visible until its heartbeat expires. `channel-session-unmatched` changes neither
@@ -2831,6 +2871,11 @@ remediation on failures), and a closing `Summary: <n> passed, <n> failed, <n> sk
       },
       "version": "<string | null>",
       "lastDelivery": "<iso8601 | null>",
+      "route": {
+        "state": "confirmed | unproven",
+        "evidence": "no-push-yet | no-transcript | unconfirmed-push | push-failed | confirmed-push | unreported",
+        "lastConfirmedAt": "<iso8601 | absent>"
+      },
       "problems": [
         {
           "code": "<problem code>",
@@ -3190,6 +3235,13 @@ budget; an explicit `--timeout-ms` keeps its own value as the hard total cap thr
 line naming the failing stage (and, for `daemon-died`, the daemon's own output). Progress lines go to
 stderr; the report goes to stdout.
 
+The report ends with the workspace's channel route (issue #535, 006 §4.5.2), read from live
+channel heartbeats. It reports `not running`, `unproven`, or `confirmed`. An unreadable registry,
+an unreadable channel file, or a newer heartbeat format (§15) yields `unavailable` unless a readable
+heartbeat proves confirmation. This line makes no claim about hook installation or delivery. On a **PASS**
+it adds ` This pass does not by itself prove the channel route.` The verification exercises its
+own delivery session.
+
 **JSON (`--format json`):** a stable machine shape.
 
 ```json
@@ -3209,12 +3261,14 @@ stderr; the report goes to stdout.
   },
   "additionalContext": "<string | null>",
   "daemonStderr": "<string | null>",
-  "elapsedMs": 3200
+  "elapsedMs": 3200,
+  "channelRoute": "unavailable|not-running|unproven|confirmed|null"
 }
 ```
 
 `failure` is `null` on success; `additionalContext` is the delivered proof on success and `null` on
-failure.
+failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
+code.
 
 ### Exit codes
 
