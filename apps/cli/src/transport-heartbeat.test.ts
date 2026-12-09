@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -271,9 +272,13 @@ describe('candidate failure isolation', () => {
     expect(interleaving.descriptors.size).toBe(0);
   });
 
-  it.each([1, 12345, UNREADABLE_HEARTBEAT_REAP_AGE_MS * 2])(
-    'uses the readable record own ttlMs=%s with a strict age boundary',
-    (ttlMs) => {
+  it.each([
+    [1, 1],
+    [12345, 12345],
+    [1e20, 3 * CHANNEL_HEARTBEAT_TTL_MS],
+  ])(
+    'uses channel ttlMs=%s capped to %s with a strict cleanup boundary',
+    (ttlMs, effectiveTtlMs) => {
       const now = new Date('2026-11-25T12:00:00Z');
       expect(
         writeTransportHeartbeat({
@@ -290,9 +295,11 @@ describe('candidate failure isolation', () => {
       expect(readTransportHeartbeatsResult().readFailed).toBe(false);
       const grace =
         CHANNEL_HEARTBEAT_TTL_MS + Math.floor(CHANNEL_HEARTBEAT_TTL_MS / 3);
-      reapExpiredHeartbeats(new Date(now.getTime() + ttlMs + grace));
+      reapExpiredHeartbeats(new Date(now.getTime() + effectiveTtlMs + grace));
       expect(readdirSync(transportRegistryDir())).toEqual([name]);
-      reapExpiredHeartbeats(new Date(now.getTime() + ttlMs + grace + 1));
+      reapExpiredHeartbeats(
+        new Date(now.getTime() + effectiveTtlMs + grace + 1),
+      );
       expect(readdirSync(transportRegistryDir())).toEqual([]);
     },
   );
@@ -1349,17 +1356,15 @@ describe('isHeartbeatStale', () => {
     ).toBe(true);
   });
 
-  it('honors the record’s own ttl rather than a reader-side constant', () => {
-    // A future writer heartbeating on a different cadence must stay correct
-    // without every reader being updated in lockstep.
+  it('honors a channel ttl above the default and below the cap', () => {
     expect(
       isHeartbeatStale(
         {
           ...base,
-          ttlMs: 3_600_000,
+          ttlMs: 60_000,
           updatedAt: '2026-07-19T12:00:00.000Z',
         },
-        new Date('2026-07-19T12:30:00.000Z'),
+        new Date('2026-07-19T12:01:00.000Z'),
       ),
     ).toBe(false);
   });
@@ -1607,6 +1612,49 @@ describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
     ).toBe(true);
   });
 
+  it('stores an absolute channel socket using the writer working directory', () => {
+    const socket = path.join(dataHome, 'daemon.sock');
+    writeFileSync(socket, '');
+    writeTransportHeartbeat({
+      transport: 'channel',
+      workspacePath: dataHome,
+      socketPath: path.relative(process.cwd(), socket),
+      hostSessionId: 'relative-socket',
+    });
+    const stored = readTransportHeartbeats()[0]?.socketPath ?? '';
+    expect(path.isAbsolute(stored)).toBe(true);
+    expect(realpathSync.native(stored)).toBe(realpathSync.native(socket));
+  });
+
+  it.skipIf(process.platform === 'win32').each([true, false])(
+    'follows a symlink before resolving a socket parent component (exists: %s)',
+    (exists) => {
+      const workspace = path.join(dataHome, 'workspace');
+      const nested = path.join(workspace, 'nested');
+      const alias = path.join(dataHome, 'alias');
+      mkdirSync(nested, { recursive: true });
+      symlinkSync(nested, alias);
+      const socket = path.join(workspace, 'daemon.sock');
+      const socketThroughAlias = `${alias}/../daemon.sock`;
+      if (exists) writeFileSync(socket, '');
+
+      expect(
+        heartbeatMatchesBinding(heartbeat({ socketPath: socketThroughAlias }), {
+          workspacePath: WORKSPACE,
+          socketPath: socket,
+        }),
+      ).toBe(true);
+      expect(
+        writeTransportHeartbeat({
+          transport: 'channel',
+          workspacePath: workspace,
+          socketPath: socketThroughAlias,
+          hostSessionId: 'parent-component',
+        })?.socketPath,
+      ).toBe(socketThroughAlias);
+    },
+  );
+
   it('keeps a channel attached through symlinked workspace and socket paths', () => {
     const real = path.join(dataHome, 'real');
     const link = path.join(dataHome, 'link');
@@ -1695,6 +1743,41 @@ describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
     };
     expect(shouldReap(input).reap).toBe(false);
     expect(shouldReap({ ...input, now: until }).reap).toBe(true);
+  });
+
+  it('anchors a channel lease after a backward clock correction to observation time', () => {
+    const record = heartbeat();
+    const now = new Date(Date.parse(record.updatedAt) - 6_000);
+    expect(isHeartbeatStale(record, now)).toBe(false);
+    expect(channelReapProtectionUntil(record, now)).toBe(
+      now.getTime() + 2 * CHANNEL_HEARTBEAT_TTL_MS + 10_000,
+    );
+  });
+
+  it('keeps a channel record through cleanup after a backward clock correction', () => {
+    const record = heartbeat();
+    writeTransportHeartbeat({
+      transport: 'channel',
+      workspacePath: record.workspacePath,
+      socketPath: record.socketPath,
+      hostSessionId: 'clock-correction',
+      now: new Date(record.updatedAt),
+    });
+    reapExpiredHeartbeats(new Date(Date.parse(record.updatedAt) - 6_000));
+    expect(readTransportHeartbeats()).toHaveLength(1);
+  });
+
+  it('bounds an oversized current-schema channel lease without changing hook TTLs', () => {
+    const record = heartbeat({ ttlMs: 1e20 });
+    const writtenAt = Date.parse(record.updatedAt);
+    const maxTtl = 3 * CHANNEL_HEARTBEAT_TTL_MS;
+    const grace = CHANNEL_HEARTBEAT_TTL_MS + 10_000;
+    expect(channelReapProtectionUntil(record, new Date(writtenAt))).toBe(
+      writtenAt + maxTtl + grace,
+    );
+    const now = new Date(writtenAt + maxTtl + 1);
+    expect(isHeartbeatStale(record, now)).toBe(true);
+    expect(isHeartbeatStale({ ...record, transport: 'hook' }, now)).toBe(false);
   });
 
   it('matches through a trailing slash on either side', () => {

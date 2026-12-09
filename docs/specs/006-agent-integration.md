@@ -1877,7 +1877,8 @@ read-modify-write on the delivery timestamp specifically: a write that has nothi
 (an empty prompt, a poll cycle with no delivery) preserves whatever `lastDeliveryAt` the prior write
 already recorded, rather than resetting it — a per-invocation whole-record overwrite that dropped this
 would make `lastDelivery` read `never` on almost every hook invocation, inverting its diagnostic
-purpose.
+purpose. The channel records relative socket paths as absolute using the writer's working directory.
+It preserves path components for filesystem resolution.
 
 Every write is also atomic and symlink-safe (issue #425 review, round 4), mirroring
 `writePrivateFileAtomic` (000, local-permissions.ts): the record is written to a deterministic sibling
@@ -1913,9 +1914,8 @@ Every record carries an explicit `ttlMs` alongside `updatedAt`. A server killed 
 **without trusting the writer to have removed it**. Expressing the bound as an owner-declared TTL
 rather than a reader-side constant keeps that judgement correct if a future writer heartbeats on a
 different cadence, and gives a lease primitive a later daemon-lifetime policy can consume directly.
-The two TTLs differ by design: the channel's is short (tens of seconds, well above its poll cadence),
-while the hook's spans a day — there is no hook process between prompts, so a short lease would
-report a perfectly healthy setup as dead during any human pause.
+The channel uses a 30-second TTL by default, well above its refresh cadence. Readers cap a declared
+channel TTL at 90 seconds. The hook TTL spans a day to cover pauses between prompts.
 
 **A lapsed record is reaped, not left forever — but only via a write.** The registry is scanned
 opportunistically on the WRITE path only (never on read, per the paragraph above); a record found
@@ -1929,14 +1929,10 @@ Without this, an uncleanly-killed transport's file would sit on disk forever —
 session was ever open again, which is precisely the "cry wolf on nothing actually open" outcome the
 health surface exists to avoid (005 §15).
 
-**A future `updatedAt` is stale, not "fresh forever" (issue #425 review, round 4).** Staleness is
-computed as `now - updatedAt > ttlMs`; a record whose `updatedAt` is somehow ahead of `now` (clock
-skew between writer and reader, or a corrupt/forged record) makes that difference negative, which is
-never `> ttlMs` no matter how far in the future the timestamp claims to be — such a record would never
-age out. Beyond a small clock-skew tolerance (a few seconds), a future `updatedAt` is therefore treated
-as stale, the same conservative direction already used for an unparseable timestamp: it both restores
-GC (an un-aging record was invisible to the reaper above) and stops `doctor` from reporting a dead or
-bogus transport as `running` indefinitely.
+An unparseable `updatedAt` is stale. For a channel timestamp up to 90 seconds ahead, the reader
+uses its observation time as the lease start. This allows for backward clock corrections without
+adding the future offset to the lease. Further-ahead channel timestamps are stale. The existing
+5-second future tolerance applies to hook and push records.
 
 ### 12.3 Registry layout is load-bearing
 
@@ -2153,11 +2149,12 @@ workspace counts as reaper activity**, so the daemon stays alive and ticking whi
 is attached, even after the session it serves has gone dormant. The reaping contract itself lives in
 [002 §10.2](./002-runtime-delivery.md); the properties that matter to the channel transport are:
 
-- **The grace is bounded.** Staleness is re-evaluated on every reap check. Once a matching heartbeat
-  has been stale for the channel TTL plus one refresh period, it no longer prevents reaping; the
-  ordinary idle interval and boot grace still apply. Evidence observed by the daemon remains effective
-  until that deadline even if the record is removed. A channel never observed and with no record adds
-  no delay to ordinary reaping.
+- **The grace is bounded.** The daemon measures observed leases and the idle interval on its
+  elapsed-time clock. Repeated scans of an unchanged heartbeat preserve its deadline through
+  wall-clock changes. The current matching records determine the latest deadline on each nonempty
+  scan. When no matching records remain, the last deadline still applies but the channel no longer
+  resets the idle interval. Reaping waits for the capped lease plus 40 seconds of grace, the idle
+  interval, and any boot grace. A channel that leaves no observed record adds no delay.
 - **Only the `channel` transport qualifies.** A `hook` heartbeat's 24h TTL would keep the daemon
   alive for a day after a session ended; the hook path is self-healing and needs no persistent
   daemon between prompts, so it never exempts.
@@ -2181,12 +2178,12 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   to "absent" would let the idle clock advance toward reaping a possibly-live channel, which is
   exactly the failure this lease exists to prevent; the next tick re-scans from scratch, so a
   genuinely absent channel resumes normal reaping as soon as reads succeed again.
-- **The workspace/socket binding comparison is one shared predicate** (`heartbeatMatchesBinding`,
-  `apps/cli/src/transport-heartbeat.ts`), used both here and by `transport-health`'s binding checks,
-  so "does this heartbeat belong to this daemon/workspace" cannot silently diverge between the two
-  call sites. Existing workspace and socket paths resolve through symlinks on both sides; if
-  resolution fails, the absolute normalized spelling is used. This also applies to older records.
-  Every positive reap interval remains valid; zero disables reaping.
+- **The reaper and `doctor` share the workspace and socket identity comparison.** Native path
+  resolution follows symlinks before interpreting parent components. If a socket is absent, the
+  comparison resolves its parent directory and appends the socket name. If neither identity can be
+  resolved for a path, that path uses its normalized absolute spelling. Each reap scan reuses
+  lookups for shared paths and checks those paths again on the next scan. `doctor` reports a socket
+  mismatch when the workspace identities match and the socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 

@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { HookDeliveryDiagnosis } from '@agentmonitors/core';
@@ -608,6 +609,53 @@ function codesOf(transport: TransportStatus): TransportProblemCode[] {
 }
 
 describe('computeTransportHealth', () => {
+  it('reports the effective lease when a channel heartbeat exceeds the TTL cap', () => {
+    const health = computeTransportHealth(
+      input({
+        heartbeats: [
+          heartbeat('channel', {
+            updatedAt: new Date(NOW.getTime() - 90_001).toISOString(),
+            ttlMs: 1e20,
+          }),
+        ],
+      }),
+    );
+    const channel = find(health.transports, 'channel');
+    expect(
+      channel.problems.find(({ code }) => code === 'heartbeat-stale')?.detail,
+    ).toContain('90000ms lease');
+  });
+
+  it.skipIf(process.platform === 'win32').each([true, false])(
+    'reports a socket mismatch through a workspace alias (active lead: %s)',
+    (activeLead) => {
+      const root = mkdtempSync(path.join(os.tmpdir(), 'transport-health-'));
+      try {
+        const workspacePath = path.join(root, 'workspace');
+        const alias = path.join(root, 'alias');
+        mkdirSync(workspacePath);
+        symlinkSync(workspacePath, alias);
+        const health = computeTransportHealth(
+          input({
+            workspacePath,
+            leadHostSessionIds: activeLead ? [HOST_SESSION] : [],
+            heartbeats: [
+              heartbeat('channel', {
+                workspacePath: alias,
+                socketPath: path.join(root, 'old.sock'),
+              }),
+            ],
+          }),
+        );
+        const channel = find(health.transports, 'channel');
+        expect(codesOf(channel)).toContain('socket-mismatch');
+        expect(codesOf(channel)).not.toContain('workspace-mismatch');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   describe('healthy path (negative control)', () => {
     it('reports both transports listening and delivery as deliverable', () => {
       const health = computeTransportHealth(input());

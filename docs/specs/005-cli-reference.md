@@ -1443,7 +1443,7 @@ and `unref`'d, so it outlives the shell that started it; `daemon stop` reaches i
 
 **Signal handling:** `SIGINT` and `SIGTERM` trigger a graceful stop (closes the socket, exits the loop).
 
-**Idle reaping:** after each tick, counts active sessions for the workspace. If none have been active continuously for `--reap-after-ms` ms, the daemon stops itself, subject to the channel heartbeat and boot grace described in [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a). Zero disables reaping; any positive interval is accepted. Recent matching channel evidence grants a bounded grace even after its lease expires.
+**Idle reaping:** after each tick, counts active sessions for the workspace. If none have been active continuously for `--reap-after-ms` ms, the daemon stops itself, subject to the channel heartbeat and boot grace described in [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a). Zero disables reaping and any positive interval is accepted. Matching channel evidence grants up to 40 seconds of grace after its capped lease expires, including after the record is removed.
 
 **Stdout per tick (when events emitted _or_ one or more monitors errored):**
 `Emitted <n> event(s) from <n> monitor(s).` — when one or more monitors' `observe()` errored, the

@@ -24,21 +24,18 @@ export interface ShouldReapInput {
    * It fires no hooks, so without this the daemon reaps ~5 min after the last
    * prompt and the channel goes permanently silent (issue #435).
    *
-   * This is derived from the heartbeat's owner-declared TTL lease
-   * (`isHeartbeatStale`), NOT a static "a channel exists" flag: when the
-   * channel process dies without cleanup, its lease expires within the TTL and
-   * this flips to `false`. Recent evidence may still grant the bounded grace
-   * represented by `channelProtectedUntil`. The caller reads the registry;
-   * this function stays pure.
+   * A matching channel counts as activity through its observed, capped lease.
+   * Recent evidence may still grant the bounded grace represented by
+   * `channelProtectedUntil`. The caller owns registry I/O and lease tracking.
    */
   channelAttached: boolean;
   /** Earliest time recent matching channel evidence permits reaping, if any. */
   channelProtectedUntil?: number;
   /** Whether at least one session has ever been open during this daemon's lifetime. */
   hasSeenSession: boolean;
-  /** Timestamp (ms) when the daemon first became idle in the current idle run, or null if active. */
+  /** Time (ms) when the daemon first became idle in the current idle run, or null if active. */
   idleSince: number | null;
-  /** Current timestamp in ms. */
+  /** Current time in ms on the same elapsed-time clock as both deadlines. */
   now: number;
   /** Reap after this many idle ms. 0 disables reaping entirely. */
   reapAfterMs: number;

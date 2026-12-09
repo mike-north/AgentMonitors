@@ -35,12 +35,12 @@ import {
 } from '../daemon-ipc.js';
 import { daemonStatusClient, daemonTickClient } from '../runtime-client.js';
 import { shouldReap, BOOT_GRACE_MS } from '../reap-decision.js';
+import { ChannelReapLease } from '../channel-reap-lease.js';
 import {
-  channelReapProtectionUntil,
   heartbeatMatchesBinding,
   initializeTransportRegistry,
-  isHeartbeatStale,
   readTransportHeartbeatsResult,
+  type BindingRealpaths,
 } from '../transport-heartbeat.js';
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
@@ -444,8 +444,7 @@ async function runOwnedLoop(
 
   let idleSince: number | null = null;
   let hasSeenSession = false;
-  // Preserve observed channel evidence even if its record is removed on clean shutdown.
-  let channelProtectedUntil = -Infinity;
+  const channelLease = new ChannelReapLease();
 
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
@@ -529,8 +528,8 @@ async function runOwnedLoop(
       // logged and skipped, not left to escape the loop and kill the daemon
       // the way the protected tick above already handles its own errors.
       try {
-        const now = Date.now();
-        const nowDate = new Date(now);
+        const now = performance.now();
+        const nowDate = new Date();
         const workspaceSessions = runtime
           .listSessions()
           .filter((s) => s.workspacePath === workspacePath);
@@ -564,23 +563,22 @@ async function runOwnedLoop(
         // ever seen, and the very next tick re-scans from scratch, so a
         // genuinely absent channel resumes normal reaping as soon as reads
         // succeed again.
-        const matchingChannels =
-          heartbeatScan?.records.filter(
-            (heartbeat) =>
-              heartbeat.transport === 'channel' &&
-              heartbeatMatchesBinding(heartbeat, { workspacePath, socketPath }),
-          ) ?? [];
-        for (const heartbeat of matchingChannels) {
-          channelProtectedUntil = Math.max(
-            channelProtectedUntil,
-            channelReapProtectionUntil(heartbeat, nowDate) ?? -Infinity,
-          );
-        }
+        // Reuse path lookups within a scan while allowing changed bindings
+        // to take effect on the next scan.
+        const realpaths: BindingRealpaths | undefined =
+          heartbeatScan && new Map();
+        const binding = { workspacePath, socketPath };
         const channelAttached =
           heartbeatScan !== undefined &&
           (heartbeatScan.readFailed ||
-            matchingChannels.some(
-              (heartbeat) => !isHeartbeatStale(heartbeat, nowDate),
+            channelLease.observe(
+              heartbeatScan.records.filter(
+                (heartbeat) =>
+                  heartbeat.transport === 'channel' &&
+                  heartbeatMatchesBinding(heartbeat, binding, realpaths),
+              ),
+              nowDate,
+              now,
             ));
         // The daemon READS the registry to decide, but never reaps it: GC is a
         // write-path responsibility (006 §12.2) — a lapsed record is removed
@@ -590,7 +588,7 @@ async function runOwnedLoop(
         const decision = shouldReap({
           openCount,
           channelAttached,
-          channelProtectedUntil,
+          channelProtectedUntil: channelLease.protectedUntil,
           hasSeenSession: hasSeenSession || anySession,
           idleSince,
           now,

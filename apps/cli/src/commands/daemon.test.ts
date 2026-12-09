@@ -18,8 +18,13 @@ import { callDaemon, daemonAvailable } from '../daemon-ipc.js';
 import * as daemonIpc from '../daemon-ipc.js';
 import { daemonCommand } from './daemon.js';
 import {
+  CHANNEL_HEARTBEAT_REFRESH_MS,
+  CHANNEL_HEARTBEAT_TTL_MS,
+  CHANNEL_REAP_STALE_GRACE_MS,
   readTransportHeartbeatsResult,
+  removeTransportHeartbeat,
   transportRegistryDir,
+  writeTransportHeartbeat,
 } from '../transport-heartbeat.js';
 import type { SpawnedDaemon } from '../detached-spawn.js';
 
@@ -256,6 +261,167 @@ describe('runLoop — reap registry scan runs only when the lease could matter',
 
   it('observes channel evidence while a session is active (reaping enabled)', async () => {
     await expect(observeRegistryReads(60_000)).resolves.toBeGreaterThan(0);
+  });
+});
+
+describe('runLoop — channel lease deadlines', () => {
+  const pollMs = 1_000;
+  const start = Date.parse('2026-12-09T12:00:00Z');
+  const protectionMs = CHANNEL_HEARTBEAT_TTL_MS + CHANNEL_REAP_STALE_GRACE_MS;
+
+  /** Exercise the idle loop with a dormant session and a controllable clock and registry. */
+  async function withDormantSession(
+    exercise: (scenario: {
+      write: (
+        updatedAt: number,
+        ttlMs?: number,
+        hostSessionId?: string,
+      ) => void;
+      remove: () => void;
+      stoppedAt: () => number | undefined;
+      workspacePath: string;
+    }) => Promise<void>,
+  ): Promise<void> {
+    vi.useFakeTimers({
+      toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'],
+    });
+    vi.setSystemTime(start);
+    const workspacePath = tempDir();
+    const socketPath = path.join(workspacePath, 'daemon.sock');
+    vi.stubEnv('XDG_DATA_HOME', workspacePath);
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    let stop: (() => void) | undefined;
+    let stoppedAt: number | undefined;
+    vi.spyOn(daemonIpc, 'createDaemonServer').mockImplementation(
+      ({ runtime, onStop }) => ({
+        listen: async () => {
+          stop = onStop;
+          const session = runtime.openSession({
+            adapter: 'claude-code',
+            hostSessionId: 'dormant-session',
+            agentIdentity: 'claude',
+            workspacePath,
+            hookStatePath: path.join(workspacePath, 'hook-state.json'),
+          });
+          runtime.closeSession(session.id);
+          vi.spyOn(runtime, 'tick').mockResolvedValue({
+            evaluatedMonitors: [],
+            emittedEventIds: [],
+            erroredObservations: [],
+            skippedMonitors: [],
+          });
+        },
+        close: async () => {
+          stoppedAt = performance.now();
+        },
+      }),
+    );
+
+    const loop = runLoop(
+      workspacePath,
+      workspacePath,
+      pollMs,
+      socketPath,
+      1,
+      ':memory:',
+    );
+    try {
+      await exercise({
+        write: (
+          updatedAt,
+          ttlMs = CHANNEL_HEARTBEAT_TTL_MS,
+          hostSessionId = 'channel',
+        ) => {
+          expect(
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath,
+              socketPath,
+              hostSessionId,
+              now: new Date(updatedAt),
+              ttlMs,
+            }),
+          ).toBeDefined();
+        },
+        remove: () =>
+          removeTransportHeartbeat('channel', {
+            workspacePath,
+            hostSessionId: 'channel',
+          }),
+        stoppedAt: () => stoppedAt,
+        workspacePath,
+      });
+    } finally {
+      stop?.();
+      try {
+        await loop;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  }
+
+  it('honors stale grace at TTL plus refresh and after record removal', async () => {
+    await withDormantSession(async ({ write, remove, stoppedAt }) => {
+      const ageMs = CHANNEL_HEARTBEAT_TTL_MS + CHANNEL_HEARTBEAT_REFRESH_MS;
+      write(start - ageMs);
+      await vi.advanceTimersByTimeAsync(2 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+
+      remove();
+      const deadline = protectionMs - ageMs;
+      await vi.advanceTimersByTimeAsync(deadline - 3 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(pollMs);
+      expect(stoppedAt()).toBe(deadline);
+    });
+  });
+
+  it('uses a replacement lease instead of retaining an older oversized deadline', async () => {
+    await withDormantSession(async ({ write, remove, stoppedAt }) => {
+      write(start, 1e20);
+      await vi.advanceTimersByTimeAsync(pollMs);
+      write(start + pollMs);
+      await vi.advanceTimersByTimeAsync(pollMs);
+      remove();
+      await vi.advanceTimersByTimeAsync(protectionMs - pollMs);
+      expect(stoppedAt()).toBe(protectionMs + pollMs);
+    });
+  });
+
+  it('ages an unchanged future-dated lease on the daemon clock through wall-clock steps', async () => {
+    await withDormantSession(async ({ write, stoppedAt }) => {
+      write(start + 6_000);
+      await vi.advanceTimersByTimeAsync(2 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+
+      vi.setSystemTime(start + 10 * protectionMs);
+      await vi.advanceTimersByTimeAsync(2 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+
+      vi.setSystemTime(start - 6_000);
+      await vi.advanceTimersByTimeAsync(protectionMs - 5 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(pollMs);
+      expect(stoppedAt()).toBe(protectionMs);
+    });
+  });
+
+  it('resolves each shared binding path once per scan', async () => {
+    await withDormantSession(async ({ write, workspacePath }) => {
+      for (const id of ['one', 'two', 'three']) {
+        write(start, CHANNEL_HEARTBEAT_TTL_MS, id);
+      }
+      const native = vi.spyOn(fs.realpathSync, 'native');
+      await vi.advanceTimersByTimeAsync(0);
+      const resolutions = (value: string) =>
+        native.mock.calls.filter(([candidate]) => candidate === value).length;
+      expect(resolutions(workspacePath)).toBe(1);
+      expect(resolutions(path.join(workspacePath, 'daemon.sock'))).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(pollMs);
+      expect(resolutions(workspacePath)).toBe(2);
+    });
   });
 });
 

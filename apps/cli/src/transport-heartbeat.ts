@@ -44,13 +44,9 @@ import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
  *
  * ## Why records carry an explicit TTL
  *
- * `updatedAt + ttlMs` is a lease, not just a display field. A channel server
- * that dies without cleanup (SIGKILL, host crash) leaves its file behind; a
- * consumer must be able to decide the record is dead *without* trusting the
- * writer to have removed it. Expressing that as an owner-declared TTL — rather
- * than a reader-side constant — keeps the decision correct if a future writer
- * heartbeats on a different cadence, and gives a lease primitive that a
- * later daemon-lifetime policy can consume directly.
+ * A record can outlive its writer after an abrupt exit. The declared TTL
+ * accommodates different refresh cadences, with a cap on channel leases.
+ * Readers combine the effective lease start and TTL to decide freshness.
  *
  * ## Storage layout
  *
@@ -121,7 +117,7 @@ export interface TransportHeartbeat {
   dataRoot: string;
   /** Absolute workspace path the writer bound to. */
   workspacePath: string;
-  /** Daemon socket path the writer bound to. */
+  /** Daemon socket path the writer bound to, stored as absolute for channels. */
   socketPath: string;
   /** Host session id, when known — both transports are session-scoped. */
   hostSessionId?: string;
@@ -132,8 +128,7 @@ export interface TransportHeartbeat {
   /** When this record was last written (ISO 8601) — the liveness signal. */
   updatedAt: string;
   /**
-   * How long after `updatedAt` this record may still be trusted, in
-   * milliseconds. Beyond it the record is stale (its writer is presumed gone).
+   * Declared freshness window in milliseconds. Readers cap the channel TTL.
    */
   ttlMs: number;
   /** When this transport last surfaced a delivery (ISO 8601), if ever. */
@@ -147,6 +142,9 @@ export interface TransportHeartbeat {
  * dead within a single agent turn rather than after minutes of silence.
  */
 export const CHANNEL_HEARTBEAT_TTL_MS = 30_000;
+
+/** A declared channel lease can cover at most three default lease periods. */
+const MAX_CHANNEL_HEARTBEAT_TTL_MS = 3 * CHANNEL_HEARTBEAT_TTL_MS;
 
 /** Refresh cadence leaves two opportunities to renew before the channel lease expires. */
 export const CHANNEL_HEARTBEAT_REFRESH_MS = Math.floor(
@@ -421,7 +419,10 @@ export function writeTransportHeartbeat(
     home: os.homedir(),
     dataRoot: resolveDataRoot(),
     workspacePath,
-    socketPath: input.socketPath,
+    socketPath:
+      input.transport === 'channel'
+        ? absoluteBindingPath(input.socketPath)
+        : input.socketPath,
     ...(input.hostSessionId ? { hostSessionId: input.hostSessionId } : {}),
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     startedAt: (input.startedAt ?? now).toISOString(),
@@ -764,64 +765,179 @@ function reapHeartbeatFileIfExpired(filePath: string, now: Date): void {
   });
 }
 
-/**
- * Tolerance for ordinary clock skew between a heartbeat's writer and whatever
- * process later reads it back (`doctor`, GC on the next write). A few seconds
- * of drift between two processes' clocks is normal; anything beyond it is not
- * skew, it is a corrupt or forged record.
- */
+/** Ordinary skew allowed by hook and push diagnostics. */
 export const HEARTBEAT_FUTURE_TOLERANCE_MS = 5_000;
 
-/** Bound reaping after a channel lease lapses without trusting invalid future timestamps. */
+/** A channel lease can bridge a clock correction of up to three default lease periods. */
+const CHANNEL_FUTURE_TOLERANCE_MS = MAX_CHANNEL_HEARTBEAT_TTL_MS;
+
+/**
+ * Effective lease start on the reader's wall clock. A channel can survive a
+ * plausible backward correction, with its lease measured from observation.
+ * Invalid times and timestamps beyond the transport's tolerance sort last.
+ * @internal
+ */
+export function heartbeatLeaseStartedAt(
+  heartbeat: TransportHeartbeat,
+  now: Date,
+): number {
+  const updatedAt = Date.parse(heartbeat.updatedAt);
+  const observedAt = now.getTime();
+  const channel = heartbeat.transport === 'channel';
+  const tolerance = channel
+    ? CHANNEL_FUTURE_TOLERANCE_MS
+    : HEARTBEAT_FUTURE_TOLERANCE_MS;
+  if (!Number.isFinite(updatedAt) || updatedAt - observedAt > tolerance) {
+    return -Infinity;
+  }
+  return channel ? Math.min(updatedAt, observedAt) : updatedAt;
+}
+
+/**
+ * The lease duration enforced by freshness checks and shown in diagnostics.
+ * @internal
+ */
+export function heartbeatLeaseTtlMs(heartbeat: TransportHeartbeat): number {
+  return heartbeat.transport === 'channel'
+    ? Math.min(heartbeat.ttlMs, MAX_CHANNEL_HEARTBEAT_TTL_MS)
+    : heartbeat.ttlMs;
+}
+
+/** Wall-clock lease deadline on first observation, shared by diagnostics and cleanup. */
+function heartbeatLeaseUntil(heartbeat: TransportHeartbeat, now: Date): number {
+  return (
+    heartbeatLeaseStartedAt(heartbeat, now) + heartbeatLeaseTtlMs(heartbeat)
+  );
+}
+
+/**
+ * Include the channel's stale grace in its first-observation deadline.
+ * Consumers that repeatedly scan must age the same observation without renewing it.
+ * @internal
+ */
 export function channelReapProtectionUntil(
   heartbeat: TransportHeartbeat,
   now: Date,
 ): number | undefined {
-  if (heartbeat.transport !== 'channel') return undefined;
-  const updatedAt = Date.parse(heartbeat.updatedAt);
-  if (
-    !Number.isFinite(updatedAt) ||
-    updatedAt - now.getTime() > HEARTBEAT_FUTURE_TOLERANCE_MS
-  )
+  if (heartbeat.transport !== 'channel') {
     return undefined;
-  return updatedAt + heartbeat.ttlMs + CHANNEL_REAP_STALE_GRACE_MS;
-}
-
-/** Resolve existing identities while preserving a usable spelling for missing paths. */
-function bindingPath(value: string): string {
-  const resolved = path.resolve(value);
-  try {
-    return realpathSync(resolved);
-  } catch {
-    return resolved;
   }
+  const leaseUntil = heartbeatLeaseUntil(heartbeat, now);
+  return leaseUntil === -Infinity
+    ? undefined
+    : leaseUntil + CHANNEL_REAP_STALE_GRACE_MS;
 }
 
-/** Compare socket spellings using the same identity as heartbeat binding. */
-export function socketPathsMatch(left: string, right: string): boolean {
-  return bindingPath(left) === bindingPath(right);
+/** Capture the caller's working directory without collapsing symlink-sensitive components. */
+function absoluteBindingPath(value: string): string {
+  return path.isAbsolute(value) ? value : `${process.cwd()}${path.sep}${value}`;
 }
 
 /**
- * Whether `heartbeat` is bound to the given workspace AND daemon socket.
- *
- * This is the single definition of "does this heartbeat belong to this
- * daemon/workspace" (issue #435 review, PR #461): the daemon's reap check and
- * `transport-health`'s socket-mismatch check each independently compared
- * `workspacePath`/`socketPath`, one via `path.resolve` on both sides and the
- * other via raw string equality. Existing paths are resolved through symlinks
- * on both sides; missing or inaccessible paths retain their resolved spelling.
- * Resolution at comparison also supports records written by older processes.
+ * Native lookups scoped to one scan so a later scan can see filesystem changes.
+ * @internal
+ */
+export type BindingRealpaths = Map<string, string | null>;
+
+/** Cache successful and failed native lookups so shared paths cost one lookup per scan. */
+function nativeBindingPath(
+  absolute: string,
+  realpaths?: BindingRealpaths,
+): string | null {
+  const cached = realpaths?.get(absolute);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let resolved: string | null;
+  try {
+    resolved = realpathSync.native(absolute);
+  } catch {
+    resolved = null;
+  }
+  realpaths?.set(absolute, resolved);
+  return resolved;
+}
+
+/** Resolve a socket through its parent when the socket itself has no realpath yet. */
+function socketBindingPath(
+  value: string,
+  realpaths?: BindingRealpaths,
+): string {
+  const absolute = absoluteBindingPath(value);
+  const resolved = nativeBindingPath(absolute, realpaths);
+  if (resolved !== null) {
+    return resolved;
+  }
+  const parent = nativeBindingPath(path.dirname(absolute), realpaths);
+  return parent === null
+    ? path.resolve(absolute)
+    : path.join(parent, path.basename(absolute));
+}
+
+/**
+ * Compare socket identities, including endpoints whose parent is already present.
+ * @internal
+ */
+export function socketPathsMatch(
+  left: string,
+  right: string,
+  realpaths?: BindingRealpaths,
+): boolean {
+  return (
+    socketBindingPath(left, realpaths) === socketBindingPath(right, realpaths)
+  );
+}
+
+/**
+ * Compare workspace identities even when no socket or active session is known.
+ * @internal
+ */
+export function workspacePathsMatch(
+  left: string,
+  right: string,
+  realpaths?: BindingRealpaths,
+): boolean {
+  const leftPath = absoluteBindingPath(left);
+  const rightPath = absoluteBindingPath(right);
+  return (
+    (nativeBindingPath(leftPath, realpaths) ?? path.resolve(leftPath)) ===
+    (nativeBindingPath(rightPath, realpaths) ?? path.resolve(rightPath))
+  );
+}
+
+/**
+ * Attribute a binding difference to the workspace first, then to the socket.
+ * @internal
+ */
+export function heartbeatBindingMismatch(
+  heartbeat: TransportHeartbeat,
+  binding: { workspacePath: string; socketPath: string },
+  realpaths?: BindingRealpaths,
+): 'workspace' | 'socket' | undefined {
+  if (
+    !workspacePathsMatch(
+      heartbeat.workspacePath,
+      binding.workspacePath,
+      realpaths,
+    )
+  ) {
+    return 'workspace';
+  }
+  return socketPathsMatch(heartbeat.socketPath, binding.socketPath, realpaths)
+    ? undefined
+    : 'socket';
+}
+
+/**
+ * A heartbeat belongs to a daemon only when both binding identities match.
+ * @internal
  */
 export function heartbeatMatchesBinding(
   heartbeat: TransportHeartbeat,
   binding: { workspacePath: string; socketPath: string },
+  realpaths?: BindingRealpaths,
 ): boolean {
-  return (
-    bindingPath(heartbeat.workspacePath) ===
-      bindingPath(binding.workspacePath) &&
-    socketPathsMatch(heartbeat.socketPath, binding.socketPath)
-  );
+  return heartbeatBindingMismatch(heartbeat, binding, realpaths) === undefined;
 }
 
 /** Whether a record's lease has expired as of `now`. */
@@ -829,22 +945,5 @@ export function isHeartbeatStale(
   heartbeat: TransportHeartbeat,
   now: Date,
 ): boolean {
-  const updatedAt = Date.parse(heartbeat.updatedAt);
-  // An unparseable timestamp cannot be shown to be fresh, so treat it as stale
-  // — the conservative direction: we would rather flag a live transport for
-  // inspection than report a dead one as healthy.
-  if (Number.isNaN(updatedAt)) return true;
-  const age = now.getTime() - updatedAt;
-  // A negative `age` means `updatedAt` is in the future relative to `now`. Past
-  // the small clock-skew tolerance above, that can only be a corrupt record or
-  // a writer with a badly wrong clock — and treating a future timestamp as
-  // "infinitely fresh" is the wrong failure mode: it would never age past its
-  // TTL, so `reapExpiredHeartbeats`' write-path GC (round 7 — reads are
-  // deliberately pure, see `readTransportHeartbeats` above) would never reap
-  // it, and `doctor` would keep reporting a possibly-dead transport as
-  // `running` forever (issue #425 review, round 4). Report it as stale
-  // instead — the same conservative direction as the unparseable-timestamp
-  // case above.
-  if (age < -HEARTBEAT_FUTURE_TOLERANCE_MS) return true;
-  return age > heartbeat.ttlMs;
+  return now.getTime() > heartbeatLeaseUntil(heartbeat, now);
 }
