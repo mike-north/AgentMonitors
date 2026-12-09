@@ -18,6 +18,7 @@
  * @see https://github.com/mike-north/AgentMonitors/issues/438
  * @see https://github.com/mike-north/AgentMonitors/issues/434
  */
+import { confirmingHost } from './channel-push-confirmation.test-support.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -446,6 +447,7 @@ async function deliverText(
         delivery = { reserved: claim, text: content, moreDeferred };
         return Promise.resolve();
       },
+      confirmingHost,
     );
     expect(outcome).toBe('surfaced');
     if (!delivery) throw new Error('Expected a channel delivery');

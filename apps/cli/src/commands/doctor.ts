@@ -50,11 +50,12 @@ import {
 } from '../transport-heartbeat.js';
 import {
   computeTransportHealth,
-  disqualifiesFromListening,
+  failsTransportCheck,
   isAdvisoryProblem,
   isSharedProblem,
   type DeliveryTransportHealth,
   type TransportStatus,
+  channelRouteLabel,
 } from '../transport-health.js';
 
 /**
@@ -198,6 +199,17 @@ const STATUS_GLYPH: Record<DoctorCheckStatus, string> = {
 };
 
 /**
+ * Normalize counts for display. Without a separate suppressed count, any
+ * legacy bucket can include suppressed rows, including expired or acknowledged
+ * claims. Null marks an unavailable tally in JSON without implying zero.
+ */
+function deliveryCountsForOutput({ delivery }: DoctorMonitorRollup) {
+  return delivery.netSuppressed === undefined
+    ? { unread: null, claimed: null, acknowledged: null, netSuppressed: null }
+    : delivery;
+}
+
+/**
  * One-line rollup for a monitor (criterion 2): id/source/urgency plus
  * last-observed, next-due, cadence, last-event, and per-lead-session delivery
  * counts — or the explicit "no lead session" marker when the workspace has none.
@@ -208,6 +220,7 @@ function rollupLine(
   hasLeadSession: boolean,
 ): string {
   const retryOutbox = retryOutboxFor(report, monitor);
+  const delivery = deliveryCountsForOutput(monitor);
   // A duplicated id's drop is reported once, in its orphan group's check.
   const orphanedLoss = orphanedWorkFor(report, monitor.id)
     ?.unretainedObservationLoss
@@ -225,7 +238,9 @@ function rollupLine(
       : 'retry-outbox=orphaned',
     ...orphanedLoss,
     hasLeadSession
-      ? `unread/claimed/acked=${String(monitor.delivery.unread)}/${String(monitor.delivery.claimed)}/${String(monitor.delivery.acknowledged)}`
+      ? delivery.netSuppressed === null
+        ? 'delivery-counts=unavailable (older daemon)'
+        : `unread/claimed/acked/net-suppressed=${String(delivery.unread)}/${String(delivery.claimed)}/${String(delivery.acknowledged)}/${String(delivery.netSuppressed)}`
       : 'lead-session=none',
   ].join('  ');
 }
@@ -807,11 +822,20 @@ function transportChecks(
     // transport must not independently turn that delivery result into a failure.
     // Pipeline failures belong to the delivery verdict rather than each row.
     const blocking = transport.problems.filter((problem) =>
-      disqualifiesFromListening(problem.code),
+      failsTransportCheck(problem.code),
     );
 
     if (health.deliverable || blocking.length === 0) {
-      checks.push({ name, status: 'pass', detail: summary });
+      const unproven = transport.problems.some(
+        (problem) => problem.code === 'channel-route-unproven',
+      );
+      checks.push({
+        name,
+        status: 'pass',
+        detail: unproven
+          ? `${summary}  (route unproven, so not counted as listening)`
+          : summary,
+      });
       continue;
     }
     checks.push({
@@ -936,7 +960,10 @@ function transportLine(
   )
     return 'hook: disabled (workspace monitoring is disabled)';
   const state = transport.running ? 'running' : 'stale';
-  return `${transport.name}: ${state}  ${transportSummary(transport)}`;
+  const route = transport.route
+    ? `  ${channelRouteLabel(transport.route)}`
+    : '';
+  return `${transport.name}: ${state}  ${transportSummary(transport)}${route}`;
 }
 
 /** Idle delivery on the pinned Codex host uses hooks regardless of active push availability. */
@@ -1097,6 +1124,7 @@ function toJson(
       boundTo: transport.boundTo ?? null,
       version: transport.version ?? null,
       lastDelivery: transport.lastDelivery,
+      ...(transport.route ? { route: transport.route } : {}),
       problems: transport.problems.map((problem) => ({
         code: problem.code,
         detail: problem.detail,
@@ -1143,7 +1171,7 @@ function toJson(
       lastEventAt: monitor.lastEventAt
         ? monitor.lastEventAt.toISOString()
         : null,
-      delivery: monitor.delivery,
+      delivery: deliveryCountsForOutput(monitor),
       ...(retryOutboxFor(report, monitor)
         ? { materializationRetries: retryOutboxFor(report, monitor) }
         : {}),

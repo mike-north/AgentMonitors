@@ -386,6 +386,10 @@ Rules for the payload-form step:
 > and claims, and where the cursor moves, are unaffected by either rule. `incremental` (explicit
 > opt-out) delivers all in order. The per-recipient cursor still advances to the newest claimed
 > artifact (`markClaimed`) even when intermediates are suppressed.
+> Collapse, claim marks, object cursor advances, the recap cursor for a recap, and any deadline
+> clear for a presented truncated post commit in one transaction. A failure rolls them all back.
+> Hook state is refreshed after the commit. Doctor and monitor explain count suppressed
+> intermediates separately from unread, claimed, and acknowledged rows.
 > The monitor's `baseline-strategy` is persisted on each `monitor_events` row (`baseline_strategy`)
 > so the claim-time decision needs no monitor re-scan.
 > Tested by `libs/core/src/runtime/net-per-recipient.test.ts` (away-across-N → one net delta + 2
@@ -2622,6 +2626,13 @@ For each projected event, the runtime tracks session-specific delivery state via
 - **Acknowledged:** `acknowledgedAt IS NOT NULL`. The session explicitly marked the event read.
 
 This distinction matters because a claimed event may still need user or agent attention later.
+
+These timestamps record when the runtime applies the first and most recent claims. The runtime
+writes them when committing a reservation or applying a direct claim. For reserved channel
+monitor work, the channel requests a commit only after the send completes and the host confirms
+the push within one shared deadline. Otherwise it releases the reservation without changing the
+monitor claim fields ([006 §4.5.2](./006-agent-integration.md)). Direct-post offers have their own
+claim transition during durable preparation ([006 §4.5.1](./006-agent-integration.md)).
 
 Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
 It therefore acknowledges projections for malformed tags as well as readable siblings, while
