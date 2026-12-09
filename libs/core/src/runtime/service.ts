@@ -25,7 +25,8 @@ import {
 } from '../parser/parse-monitor.js';
 import type { MonitorDefinition, Urgency } from '../schema/types.js';
 import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
-import { validateWatchScope } from '../schema/validate-scope.js';
+import { validateWatchScope as validateAuthoredWatchScope } from '../schema/validate-scope.js';
+import type { JsonSchema } from '../observation/types.js';
 import { parseDuration } from '../notify/notifier.js';
 import type {
   Observation,
@@ -162,6 +163,8 @@ import {
 } from './types.js';
 import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
+import { cronMatchesDate } from './cron.js';
+export { cronMatchesDate } from './cron.js';
 
 /**
  * Two valid same-id files compete for one notify route. The internal marker
@@ -170,9 +173,7 @@ import { schedulingDefaults } from './scheduling-defaults.js';
  */
 class AmbiguousNotifyDefinitionError extends Error {}
 
-const DEFAULT_FILE_FINGERPRINT_POLL_MS =
-  schedulingDefaults.fileFingerprintPollMs;
-const DEFAULT_API_POLL_MS = schedulingDefaults.apiPollMs;
+const DEFAULT_POLL_MS = schedulingDefaults.defaultPollMs;
 const DEFAULT_HIGH_URGENCY_SETTLE_MS =
   schedulingDefaults.highUrgencyClaimSettleMs;
 const MAX_RECAP_EVENTS = 10;
@@ -211,6 +212,21 @@ function deliveryCountKey(
   return projection.netSuppressed ? 'netSuppressed' : projection.deliveryState;
 }
 
+/** Preserve runtime isolation for legacy scopes with an invalid cron timezone (002 §2.2). */
+function validateWatchScope(
+  scope: Record<string, unknown>,
+  schema: JsonSchema,
+): string[] {
+  const errors = validateAuthoredWatchScope(scope, schema);
+  const properties = schema['properties'];
+  if (
+    typeof scope['timezone'] !== 'string' ||
+    (properties && typeof properties === 'object' && 'timezone' in properties)
+  )
+    return errors;
+  return errors.filter((error) => !error.startsWith('scope.timezone:'));
+}
+
 /**
  * Extract the per-source configuration from a monitor's `watch` block. This is
  * the `watch` object minus the `type` key, which is passed to source plugins as
@@ -221,22 +237,14 @@ function watchConfig(watch: Record<string, unknown>): Record<string, unknown> {
   return config;
 }
 
-/**
- * Describe a monitor's observation cadence in author-facing terms for the doctor
- * rollup (issue #267): the cron expression for `schedule` sources, the authored
- * `watch.interval` for interval sources, or the resolved default poll interval
- * (`nextPollMs`) when none is authored. Authored cadence remains descriptive
- * even for invalid config; without safe scheduling or an authored cadence the
- * descriptor is unknown rather than inventing a default.
- */
+/** Describe the monitor's configured cadence (001 §3.1). */
 function describeCadence(
   watch: Record<string, unknown>,
   nextPollMs: number | undefined,
 ): string {
-  if (watch['type'] === 'schedule') {
-    const cron = watch['cron'];
-    return typeof cron === 'string' ? `cron '${cron}'` : 'schedule';
-  }
+  const cron = watch['cron'];
+  if (typeof cron === 'string')
+    return `cron '${cron}' (${typeof watch['timezone'] === 'string' ? watch['timezone'] : 'UTC'})`;
   const interval = watch['interval'];
   if (typeof interval === 'string') return `every ${interval}`;
   return nextPollMs === undefined
@@ -471,17 +479,7 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
-/**
- * `watch` keys the scheduling engine reads to decide WHEN to observe, which no
- * source reads to decide WHAT it observes. Each bundled poll source declares
- * `interval` as "used by the scheduling engine, not by this plugin directly"
- * (`source-api-poll`, `source-command-poll`, `source-incoming-changes`;
- * `source-file-fingerprint` documents it as the observe interval), and
- * `scheduleForMonitor` is the only reader. The `schedule` source's `cron` and
- * `timezone` are NOT listed: the scheduler reads them too, but that source also
- * writes them into its observation's payload and `objectKey`, so they shape what
- * an event is.
- */
+/** Interval changes only scheduling; cron and timezone can also shape source output (002 §5.4). */
 const SCHEDULING_ONLY_WATCH_KEYS: readonly string[] = ['interval'];
 
 /** Legacy retained revisions may lack permission or contain invalid data. */
@@ -644,92 +642,6 @@ function hydrateStoredObservationEnvelope(
       (envelope.effectiveUrgency as Urgency | undefined) ??
       effectiveObservationUrgency(envelope.monitor, envelope.observation),
   };
-}
-
-const WEEKDAY_INDEX: Record<string, number> = {
-  sun: 0,
-  mon: 1,
-  tue: 2,
-  wed: 3,
-  thu: 4,
-  fri: 5,
-  sat: 6,
-};
-
-function cronFieldValuesForDate(
-  now: Date,
-  timeZone = 'UTC',
-): [minute: number, hour: number, day: number, month: number, weekday: number] {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    minute: 'numeric',
-    hour: 'numeric',
-    day: 'numeric',
-    month: 'numeric',
-    weekday: 'short',
-    hourCycle: 'h23',
-  }).formatToParts(now);
-
-  const partMap = new Map(parts.map((part) => [part.type, part.value]));
-  const weekdayText = partMap.get('weekday')?.toLowerCase();
-  const weekday = weekdayText ? WEEKDAY_INDEX[weekdayText] : undefined;
-  const minute = Number(partMap.get('minute'));
-  const hour = Number(partMap.get('hour'));
-  const day = Number(partMap.get('day'));
-  const month = Number(partMap.get('month'));
-
-  if (
-    !Number.isFinite(minute) ||
-    !Number.isFinite(hour) ||
-    !Number.isFinite(day) ||
-    !Number.isFinite(month) ||
-    weekday === undefined
-  ) {
-    throw new Error(`Could not derive cron values for timezone "${timeZone}".`);
-  }
-
-  return [minute, hour, day, month, weekday];
-}
-
-export function cronMatchesDate(
-  cron: string,
-  now: Date,
-  timeZone = 'UTC',
-): boolean {
-  const parts = cron.trim().split(/\s+/);
-  if (parts.length !== 5) return false;
-
-  const values = cronFieldValuesForDate(now, timeZone);
-
-  return parts.every((part, index) => {
-    const currentValue = values[index];
-    return currentValue !== undefined && matchCronField(part, currentValue);
-  });
-}
-
-function matchCronField(field: string, value: number): boolean {
-  if (field === '*') return true;
-  if (field.includes(',')) {
-    return field.split(',').some((segment) => matchCronField(segment, value));
-  }
-  if (field.includes('/')) {
-    const [base, stepString] = field.split('/');
-    const step = Number(stepString);
-    if (!Number.isFinite(step) || step <= 0) return false;
-    if (base === '*') return value % step === 0;
-    if (!base) return false;
-    return matchCronField(base, value) && value % step === 0;
-  }
-  if (field.includes('-')) {
-    const parts = field.split('-').map(Number);
-    const start = parts[0];
-    const end = parts[1];
-    if (start === undefined || end === undefined) return false;
-    if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
-    return value >= start && value <= end;
-  }
-  const parsed = Number(field);
-  return Number.isFinite(parsed) && parsed === value;
 }
 
 /** Pacing origin: precise source return, or the end of the legacy recorded second. */
@@ -1748,7 +1660,10 @@ export class AgentMonitorRuntime {
           .join(', ')}`,
       );
     }
-    const scopeErrors = validateWatchScope(input.scope, source.scopeSchema);
+    const scopeErrors = validateAuthoredWatchScope(
+      input.scope,
+      source.scopeSchema,
+    );
     if (scopeErrors.length > 0) {
       throw new Error(
         `Invalid scope for source "${input.source}": ${scopeErrors.join('; ')}`,
@@ -2675,13 +2590,18 @@ export class AgentMonitorRuntime {
         explainStage(
           'scheduling',
           'ok',
-          lastObservationAt
-            ? `Last tick completed at ${lastObservationAt.toISOString()}; next due ${schedule.due ? 'now' : nextDueAt.toISOString()}.`
-            : 'No completed tick is recorded yet; the monitor is due on the next daemon tick.',
+          typeof monitor.frontmatter.watch['cron'] === 'string'
+            ? `${describeCadence(monitor.frontmatter.watch, schedule.nextPollMs)}; ${schedule.due ? 'due now' : 'waiting for a matching daemon tick'}.`
+            : lastObservationAt
+              ? `Last tick completed at ${lastObservationAt.toISOString()}; next due ${schedule.due ? 'now' : nextDueAt.toISOString()}.`
+              : 'No completed tick is recorded yet; the monitor is due on the next daemon tick.',
           {
             due: schedule.due,
             nextPollMs: schedule.nextPollMs,
-            nextDueAt: nextDueAt.toISOString(),
+            ...(typeof monitor.frontmatter.watch['cron'] === 'string' &&
+            !schedule.due
+              ? {}
+              : { nextDueAt: nextDueAt.toISOString() }),
             ...(lastObservationAt
               ? { lastObservationAt: lastObservationAt.toISOString() }
               : {}),
@@ -6844,18 +6764,9 @@ export class AgentMonitorRuntime {
   ): PollingDecision {
     const elapsed = now.getTime() - (lastObservationAt?.getTime() ?? 0);
     const config = watchConfig(monitor.frontmatter.watch);
-    if (monitor.frontmatter.watch.type === 'schedule') {
-      const cron = config['cron'];
+    const cron = config['cron'];
+    if (typeof cron === 'string') {
       const timezone = config['timezone'];
-      if (typeof cron !== 'string')
-        return { due: false, nextPollMs: schedulingDefaults.scheduleTickMs };
-      // Defensive isolation (issue #297): an invalid IANA `timezone` makes
-      // Intl.DateTimeFormat throw inside cronFieldValuesForDate(). Authoring-time
-      // validation (the schedule source's scopeSchema, checked by `validate` and
-      // `watch declare`) should reject this before a monitor is ever persisted —
-      // this catch is the last line of defense for a bypassed/legacy value, so a
-      // single bad timezone can never escape as an uncaught throw and abort a
-      // whole tick or crash a read-only diagnostic (explain/doctor).
       try {
         const due =
           cronMatchesDate(
@@ -6865,34 +6776,17 @@ export class AgentMonitorRuntime {
           ) && elapsed >= schedulingDefaults.scheduleTickMs;
         return { due, nextPollMs: schedulingDefaults.scheduleTickMs };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
         return {
           due: false,
           nextPollMs: schedulingDefaults.scheduleTickMs,
-          error: message,
+          error: error instanceof Error ? error.message : String(error),
         };
       }
     }
-
-    if (monitor.frontmatter.watch.type === 'api-poll') {
-      const interval = config['interval'];
-      const ms =
-        typeof interval === 'string'
-          ? parseDuration(interval)
-          : DEFAULT_API_POLL_MS;
-      return { due: elapsed >= ms, nextPollMs: ms };
-    }
-
-    const genericInterval = config['interval'];
-    if (typeof genericInterval === 'string') {
-      const ms = parseDuration(genericInterval);
-      return { due: elapsed >= ms, nextPollMs: ms };
-    }
-
-    return {
-      due: elapsed >= DEFAULT_FILE_FINGERPRINT_POLL_MS,
-      nextPollMs: DEFAULT_FILE_FINGERPRINT_POLL_MS,
-    };
+    const interval = config['interval'];
+    const ms =
+      typeof interval === 'string' ? parseDuration(interval) : DEFAULT_POLL_MS;
+    return { due: elapsed >= ms, nextPollMs: ms };
   }
 
   private dispatchNotify(

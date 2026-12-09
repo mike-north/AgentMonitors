@@ -213,7 +213,7 @@ describe('source config execution preflight', () => {
     f.write('aaa-paused', '  value: fixed\n  interval: 1s', notify);
     const fixed = await restarted.runtime.tick(f.monitorsDir, f.root);
     expect(fixed.skippedMonitors).toEqual([
-      { monitorId: 'zzz-healthy', nextDueAt: new Date('2026-11-05T12:00:40Z') },
+      { monitorId: 'zzz-healthy', nextDueAt: new Date('2026-11-05T12:05:10Z') },
     ]);
     expect(fixed.emittedEventIds).toHaveLength(1);
     expect(readFileSync(f.marker, 'utf8')).toContain(

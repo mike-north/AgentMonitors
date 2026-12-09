@@ -2924,9 +2924,8 @@ describe('source list', () => {
     const result = run(['source', 'list', '--format', 'text']);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('Config fields:');
-    expect(result.stdout).toContain('interval');
+    expect(result.stdout).not.toContain('Default observe interval is 30s');
     expect(result.stdout).toContain('ignore');
-    expect(result.stdout).toContain('Default observe interval is 30s');
     expect(result.stdout).not.toContain('Scope fields:');
     expect(result.stdout).toContain('file-fingerprint');
     expect(result.stdout).toContain('api-poll');
@@ -2953,7 +2952,7 @@ describe('source list', () => {
       configFields: string[];
       fieldDescriptions: Record<string, string>;
     };
-    expect(fileFingerprint.configFields).toContain('interval');
+    expect(fileFingerprint.configFields).not.toContain('interval');
     expect(fileFingerprint.configFields).toContain('ignore');
     expect(fileFingerprint.fieldDescriptions['ignore']).toContain(
       'exclude glob',
@@ -2965,9 +2964,7 @@ describe('source list', () => {
       'project directory containing .claude',
     );
     expect(fileFingerprint.fieldDescriptions['cwd']).toContain('process cwd');
-    expect(fileFingerprint.fieldDescriptions['interval']).toContain(
-      'Default observe interval is 30s',
-    );
+    expect(fileFingerprint.fieldDescriptions['interval']).toBeUndefined();
     const commandPoll = parsed.find(
       (source: { name: string }) => source.name === 'command-poll',
     ) as { fieldDescriptions: Record<string, string> };
@@ -6192,7 +6189,7 @@ Handle it.
     expect(monitor?.valid).toBe(true);
     expect(monitor?.neverObserved).toBe(false);
     expect(monitor?.lastObservedAt).not.toBeNull();
-    expect(monitor?.cadence).toBe("cron '* * * * *'");
+    expect(monitor?.cadence).toBe("cron '* * * * *' (UTC)");
     expect(monitor?.delivery).toEqual({
       unread: 0,
       claimed: 0,

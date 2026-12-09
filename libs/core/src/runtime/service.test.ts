@@ -146,6 +146,85 @@ describe('AgentMonitorRuntime', () => {
     );
     vi.useRealTimers();
   });
+  it('schedules each monitor independently, including cron on a non-schedule source', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-03-20T16:00:00Z'));
+    const root = mkdtempSync(path.join(tmpdir(), 'cadence-'));
+    tempDirs.push(root);
+    const monitors = path.join(root, 'monitors');
+    for (const [name, cadence] of [
+      ['fast', 'interval: 1m'],
+      ['slow', 'interval: 5m'],
+      ['cron', "cron: '0 9 * * *'\n  timezone: America/Los_Angeles"],
+      ['default', ''],
+    ] as const) {
+      const dir = path.join(monitors, name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        path.join(dir, 'MONITOR.md'),
+        `---\nwatch:\n  type: cadence-test\n  target: ${name}\n  ${cadence}\n---\nHandle it.\n`,
+      );
+    }
+    const calls: string[] = [];
+    const source: ObservationSource = {
+      name: 'cadence-test',
+      scopeSchema: { type: 'object', properties: {} },
+      async observe(config) {
+        calls.push(String(config['target']));
+        return { observations: [], nextState: {} };
+      },
+    };
+    const runtime = createRuntime(path.join(root, 'db'), source);
+    await runtime.tick(monitors, root);
+    expect(calls.sort()).toEqual(['cron', 'default', 'fast', 'slow']);
+    calls.length = 0;
+    vi.advanceTimersByTime(30_000);
+    await runtime.tick(monitors, root);
+    expect(calls).toEqual([]);
+    calls.length = 0;
+    vi.advanceTimersByTime(30_000);
+    await runtime.tick(monitors, root);
+    expect(calls).toEqual(['fast']);
+    calls.length = 0;
+    vi.advanceTimersByTime(240_000);
+    await runtime.tick(monitors, root);
+    expect(calls.sort()).toEqual(['default', 'fast', 'slow']);
+    const report = await runtime.explainMonitor({
+      monitorId: 'cron',
+      monitorsDir: monitors,
+      workspacePath: root,
+    });
+    const scheduling = report.stages.find((stage) => stage.id === 'scheduling');
+    expect(scheduling?.reason).toBe(
+      "cron '0 9 * * *' (America/Los_Angeles); waiting for a matching daemon tick.",
+    );
+    expect(scheduling?.details).not.toHaveProperty('nextDueAt');
+  });
+
+  it('rejects a non-string cron timezone before observing a source', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'cadence-invalid-'));
+    tempDirs.push(root);
+    const monitors = createMonitorFile(
+      root,
+      'cadence-invalid',
+      'normal',
+      'Handle it.',
+      "  cron: '* * * * *'\n  timezone: 42\n",
+    );
+    const observe = vi.fn(async () => ({ observations: [] }));
+    const runtime = createRuntime(path.join(root, 'db'), {
+      name: 'cadence-invalid',
+      scopeSchema: { type: 'object', properties: {} },
+      observe,
+    });
+    const result = await runtime.tick(monitors, root);
+    expect(observe).not.toHaveBeenCalled();
+    expect(result.skippedMonitors[0]).toMatchObject({
+      monitorId: 'test-monitor',
+      validationError: expect.stringContaining('scope.timezone'),
+    });
+  });
+
   it('matches schedule cron expressions in the configured timezone', () => {
     const when = new Date('2026-03-20T16:00:00.000Z');
 

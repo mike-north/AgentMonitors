@@ -1,7 +1,7 @@
 /**
  * Canonical runtime scheduling and notify default timings (milliseconds).
  *
- * This is the single source of truth for the daemon's per-source poll cadences
+ * This is the single source of truth for the daemon's polling cadence
  * and the high-urgency claim-settle window. The runtime (`service.ts`) uses
  * these to decide when a monitor is due; consumers that need to *reason about*
  * that timing — e.g. the CLI `verify` command sizing its end-to-end delivery
@@ -13,18 +13,17 @@
  */
 export const schedulingDefaults = {
   /**
-   * Poll interval for a `file-fingerprint` monitor that declares no explicit
-   * `watch.interval`.
+   * Legacy API value retained for compatibility; the runtime uses `defaultPollMs`.
    */
   fileFingerprintPollMs: 30_000,
+  /** Runtime-wide default observation interval (002 §2.1). */
+  defaultPollMs: 300_000,
   /**
-   * Poll interval for an `api-poll` monitor that declares no explicit
-   * `watch.interval`.
+   * Legacy API value retained for compatibility; the runtime uses `defaultPollMs`.
    */
   apiPollMs: 300_000,
   /**
-   * Cron `schedule` sources have no fixed interval; the daemon re-evaluates
-   * their cron expression on this cadence.
+   * The minimum elapsed interval between cron-driven observations.
    */
   scheduleTickMs: 60_000,
   /**

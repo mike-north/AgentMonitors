@@ -230,3 +230,42 @@ describe('validateWatchScope — schedule timezone (issue #297)', () => {
     ).toEqual([]);
   });
 });
+
+describe('monitor cadence validation', () => {
+  const sourceSchema = {
+    type: 'object',
+    properties: {},
+    additionalProperties: false,
+  };
+  it.each(['nope', '60 * * * *', '* * * * */0', '* * *'])(
+    'rejects invalid cron %s',
+    (cron) => {
+      expect(validateWatchScope({ cron }, sourceSchema).join(' ')).toContain(
+        'scope.cron',
+      );
+    },
+  );
+  it('rejects an invalid timezone and conflicting cadence', () => {
+    expect(
+      validateWatchScope(
+        { cron: '* * * * *', timezone: 'Not/AZone' },
+        sourceSchema,
+      ).join(' '),
+    ).toContain('scope.timezone');
+    expect(
+      validateWatchScope(
+        { cron: '* * * * *', interval: '5m' },
+        sourceSchema,
+      ).join(' '),
+    ).toContain('mutually exclusive');
+  });
+  it('accepts generic cadence for a strict source schema', () => {
+    expect(
+      validateWatchScope(
+        { cron: '0 9 * * 1-5', timezone: 'UTC' },
+        sourceSchema,
+      ),
+    ).toEqual([]);
+    expect(validateWatchScope({ interval: '5m' }, sourceSchema)).toEqual([]);
+  });
+});

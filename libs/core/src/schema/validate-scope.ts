@@ -1,3 +1,4 @@
+import { isValidCron } from '../runtime/cron.js';
 /**
  * Shared source-config preflight for authoring, diagnostics, and execution. A
  * validator failure is a rejection diagnostic; it must not authorize observation
@@ -159,7 +160,38 @@ export function validateWatchScope(
   scope: Record<string, unknown>,
   scopeSchema: JsonSchema,
 ): string[] {
-  const errors = validateScope(scope, scopeSchema);
+  const properties = scopeSchema['properties'];
+  const declared =
+    properties && typeof properties === 'object' && !Array.isArray(properties)
+      ? (properties as Record<string, unknown>)
+      : {};
+  const sourceScope = Object.fromEntries(
+    Object.entries(scope).filter(
+      ([key]) =>
+        !['interval', 'cron', 'timezone'].includes(key) || key in declared,
+    ),
+  );
+  const errors = validateScope(sourceScope, scopeSchema);
+  const interval = scope['interval'];
+  const cron = scope['cron'];
+  const timezone = scope['timezone'];
+  if (
+    interval !== undefined &&
+    (typeof interval !== 'string' || !/^\d+[smhd]$/.test(interval))
+  )
+    errors.push('scope/interval: must be a duration string (e.g., 5m).');
+  if (cron !== undefined && (typeof cron !== 'string' || !isValidCron(cron)))
+    errors.push('scope.cron: must be a valid five-field cron expression.');
+  if (interval !== undefined && cron !== undefined)
+    errors.push('scope: interval and cron are mutually exclusive.');
+  if (
+    timezone !== undefined &&
+    cron !== undefined &&
+    (typeof timezone !== 'string' || !isValidIanaTimeZone(timezone))
+  )
+    errors.push(
+      `scope.timezone: ${typeof timezone === 'string' ? timezone : '(non-string value)'} is not a valid IANA time zone name.`,
+    );
   const collectionError = changeDetectionCollectionError(scope);
   const timezoneError = invalidTimezoneError(scope, scopeSchema);
   const supplementalErrors = [collectionError, timezoneError].filter(

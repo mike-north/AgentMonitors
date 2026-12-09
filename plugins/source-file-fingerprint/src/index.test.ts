@@ -336,23 +336,12 @@ describe('source-file-fingerprint', () => {
   });
 
   describe('scopeSchema accepts string or array globs (003 §3)', () => {
-    it('documents the runtime observe interval knob', () => {
+    it('leaves cadence to the monitor contract', () => {
       const properties = source.scopeSchema['properties'] as Record<
         string,
-        { description?: string; default?: string; type?: string }
+        unknown
       >;
-      expect(properties['interval']).toMatchObject({
-        type: 'string',
-        default: '30s',
-      });
-      expect(properties['interval']?.description).toContain('30s');
-      expect(properties['interval']?.description).toContain('watch.interval');
-      expect(
-        validateScope(
-          { globs: 'notes.md', interval: '5s' },
-          source.scopeSchema,
-        ),
-      ).toEqual([]);
+      expect(properties).not.toHaveProperty('interval');
     });
 
     it('accepts an array of strings', () => {

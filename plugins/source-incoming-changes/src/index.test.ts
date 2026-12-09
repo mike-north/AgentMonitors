@@ -150,17 +150,9 @@ describe('source-incoming-changes', () => {
     expect(source.scopeSchema['required']).toContain('paths');
   });
 
-  it('declares interval in scopeSchema.properties (type string, not required)', () => {
-    // interval is handled by the scheduling engine, not the source itself.
-    // It must be declared in scopeSchema so authored monitors using it (e.g. the
-    // dogfood spec-changes monitor with `interval: 5m`) are schema-valid.
-    const props = source.scopeSchema['properties'] as Record<
-      string,
-      { type?: string; description?: string }
-    >;
-    expect(props).toHaveProperty('interval');
-    expect(props['interval']?.type).toBe('string');
-    // interval must NOT be required — it is optional scheduling metadata
+  it('leaves cadence to the monitor contract', () => {
+    const props = source.scopeSchema['properties'] as Record<string, unknown>;
+    expect(props).not.toHaveProperty('interval');
     expect(source.scopeSchema['required']).not.toContain('interval');
   });
 

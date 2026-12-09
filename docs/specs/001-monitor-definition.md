@@ -127,7 +127,7 @@ Each monitor frontmatter object **MUST** contain:
 
 ### 3.1 `watch`
 
-The `watch` block is the authoring surface for _what to observe_. It **MUST** be an object with a `type` key; all remaining keys are per-source configuration carried flat alongside `type`.
+The `watch` block is the authoring surface for _what to observe_. It **MUST** be an object with a `type` key; cadence and source configuration are carried flat alongside `type`.
 
 ```yaml
 watch:
@@ -137,13 +137,13 @@ watch:
   interval: 5m # scheduling hint (also inside watch:)
 ```
 
-**`watch.type`** identifies the observation source plugin. It **MUST** match the pattern `/^[a-z][a-z0-9-]*$/`: it must start with a lowercase letter, and subsequent characters may be lowercase letters, digits, or hyphens. The type value is the key used to resolve the plugin in the source registry and determine runtime scheduling defaults.
+**`watch.type`** identifies the observation source plugin. It **MUST** match the pattern `/^[a-z][a-z0-9-]*$/`: it must start with a lowercase letter, and subsequent characters may be lowercase letters, digits, or hyphens. The type value is the key used to resolve the plugin in the source registry and select the source adapter.
 
 > Verified: `libs/core/src/schema/monitor-schema.ts` — `watch.type` is validated via `z.string().min(1).regex(/^[a-z][a-z0-9-]*$/, 'watch.type must be kebab-case')`.
 
 **Per-source config** is everything in the `watch` block except `type`. These keys are passed directly to the source plugin's `observe()` / `watch()` methods. The core schema imposes no constraints on these keys beyond their container being an object; full validation is delegated to each source's `scopeSchema`.
 
-**`interval`** (used by the scheduling engine to determine poll frequency) lives inside the `watch:` block as a sibling of `type`, not at the top level.
+**Cadence** is monitor configuration for every source. Set `watch.interval` to a duration, or set `watch.cron` to a five-field numeric cron expression and optionally `watch.timezone` to an IANA timezone (default `UTC`). Interval and cron are mutually exclusive. If neither is set, the runtime uses a 5-minute interval. Validation rejects malformed expressions and invalid timezones. Monitors maintain independent observation times. Existing schedule monitors retain their cron and timezone fields, and explicit API polling intervals retain their meaning. The daemon wake interval is separate from observation cadence.
 
 > Authoring principle: `watch.type` names the _intent_ (`file-fingerprint`, `api-poll`, `schedule`, `incoming-changes`, …), never a mechanism. This removes the "which event do I subscribe to?" question from the authoring surface.
 

@@ -79,7 +79,15 @@ describe('generateMonitorSchema', () => {
     expect(conditional?.if.properties.watch.properties.type.const).toBe(
       'file-fingerprint',
     );
-    expect(conditional?.then.properties.watch).toEqual(fpSchema);
+    expect(conditional?.then.properties.watch).toMatchObject({
+      ...fpSchema,
+      properties: {
+        ...fpSchema.properties,
+        interval: { type: 'string' },
+        cron: { type: 'string' },
+        timezone: { type: 'string' },
+      },
+    });
   });
 
   it('requires watch.type inside each conditional if (typeless watch must not match every branch)', () => {

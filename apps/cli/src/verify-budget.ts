@@ -42,28 +42,19 @@ function watchConfig(watch: MonitorDefinition['frontmatter']['watch']): {
 /**
  * Resolve the monitor's effective observation interval in ms, mirroring the
  * runtime's `scheduleForMonitor` (service.ts): an explicit `watch.interval`
- * wins for interval sources; otherwise the per-source default. `schedule`
- * sources are cron-driven — there is no fixed interval — so the daemon's 60s
+ * wins when set; otherwise the runtime-wide default. Cron-driven monitors — there is no fixed interval — so the daemon's 60s
  * evaluation cadence is used as the budget proxy.
  */
 export function resolvePollIntervalMs(monitor: MonitorDefinition): number {
   const config = watchConfig(monitor.frontmatter.watch);
-  const type = config.type;
   const rawInterval = config['interval'];
   const explicit =
     typeof rawInterval === 'string'
       ? parseDurationSafe(rawInterval)
       : undefined;
-
-  if (type === 'schedule') {
+  if (typeof config['cron'] === 'string')
     return schedulingDefaults.scheduleTickMs;
-  }
-  if (type === 'api-poll') {
-    return explicit ?? schedulingDefaults.apiPollMs;
-  }
-  // file-fingerprint and any other interval-style source share the
-  // file-fingerprint default when no explicit interval is declared.
-  return explicit ?? schedulingDefaults.fileFingerprintPollMs;
+  return explicit ?? schedulingDefaults.defaultPollMs;
 }
 
 /**

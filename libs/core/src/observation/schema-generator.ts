@@ -30,7 +30,20 @@ export function generateMonitorSchema(
       required: ['watch'],
     },
     then: {
-      properties: { watch: source.scopeSchema },
+      properties: {
+        watch: {
+          ...source.scopeSchema,
+          properties: {
+            ...((source.scopeSchema['properties'] as
+              | Record<string, unknown>
+              | undefined) ?? {}),
+            type: { type: 'string' },
+            interval: { type: 'string', pattern: '^\\d+[smhd]$' },
+            cron: { type: 'string', pattern: '^\\s*\\S+(?:\\s+\\S+){4}\\s*$' },
+            timezone: { type: 'string', minLength: 1 },
+          },
+        },
+      },
     },
   }));
 
@@ -52,8 +65,12 @@ export function generateMonitorSchema(
       watch: {
         type: 'object',
         required: ['type'],
+        not: { required: ['interval', 'cron'] },
         properties: {
           type: { type: 'string', enum: sourceNames },
+          interval: { type: 'string', pattern: '^[0-9]+[smhd]$' },
+          cron: { type: 'string', pattern: '^\\s*\\S+(?:\\s+\\S+){4}\\s*$' },
+          timezone: { type: 'string', minLength: 1 },
         },
       },
       // A bare level (`normal`) or an authored band `lo..hi` (`normal..high`).

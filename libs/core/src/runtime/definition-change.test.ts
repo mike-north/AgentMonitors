@@ -91,7 +91,7 @@ function createFixture(
   // editing it goes through the real parser like any other MONITOR.md edit.
   let currentCommand = 'command-a';
   let currentSettle = '30s';
-  let currentInterval: string | undefined;
+  let currentInterval: string | undefined = '30s';
   let currentWatchLines: string | undefined;
   let currentName = 'Edit monitor';
   let currentExtra = '';
@@ -436,14 +436,14 @@ describe('explain reports pending events that predate the current definition (is
     const fixture = createFixture({ urgency: 'normal', body: 'SAME.' });
     fixture.edit('normal', 'SAME.', {
       watchLines:
-        '  command: command-a\n  zeta: [1, 2]\n  alpha:\n    x: 1\n    y: two\n',
+        '  interval: 30s\n  command: command-a\n  zeta: [1, 2]\n  alpha:\n    x: 1\n    y: two\n',
     });
     const { runtime } = fixture.openRuntime();
     await materialize(fixture, runtime, 'command-a');
 
     fixture.edit('normal', 'SAME.', {
       watchLines:
-        '  alpha: { y:   two,   x: 1 }\n  zeta:\n    - 1\n    - 2\n  command:   command-a\n',
+        '  interval: 30s\n  alpha: { y:   two,   x: 1 }\n  zeta:\n    - 1\n    - 2\n  command:   command-a\n',
     });
     expect((await deliveryStage(fixture, runtime)).reason).not.toMatch(
       /predate/,
@@ -452,7 +452,7 @@ describe('explain reports pending events that predate the current definition (is
     // Array order is data, not formatting: reordering it IS a change.
     fixture.edit('normal', 'SAME.', {
       watchLines:
-        '  alpha: { y: two, x: 1 }\n  zeta: [2, 1]\n  command: command-a\n',
+        '  interval: 30s\n  alpha: { y: two, x: 1 }\n  zeta: [2, 1]\n  command: command-a\n',
     });
     expect((await deliveryStage(fixture, runtime)).reason).toMatch(
       /1 pending event\(s\) in total predate/,

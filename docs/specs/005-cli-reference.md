@@ -1352,9 +1352,7 @@ whose cron window has not yet opened. This makes a second `daemon once` run with
 next-due window distinguishable from "no monitors found" — the two situations previously produced
 identical output (issue #152).
 
-The default per-monitor observe interval for `file-fingerprint` and `command-poll` is 30 seconds;
-for `api-poll` it is 5 minutes. Authors may override with `watch.interval: <duration>` in the
-`MONITOR.md` frontmatter. This observe interval is distinct from daemon `--poll-ms`: `--poll-ms`
+The runtime-wide default per-monitor observe interval is 5 minutes. Authors may configure `watch.interval: <duration>` or `watch.cron` with an optional `watch.timezone` in the `MONITOR.md` frontmatter. This observe interval is distinct from daemon `--poll-ms`: `--poll-ms`
 is only how often the daemon wakes up to ask the runtime whether any monitor is due.
 
 **JSON output (`--format json`):** the raw `RuntimeTickResult` object:
@@ -2697,7 +2695,7 @@ unchanged. Core real-tick cases in `held-notify-report.test.ts` and CLI daemon
 cases in `held-notify.integration.test.ts` verify matching reasons and JSON.
 
 For each monitor, `doctor` reports: **id**, **source type**, **urgency**, **cadence** (the cron
-expression for `schedule` sources, else the observe interval), **last-observed** time (or `never`),
+expression and timezone for cron-driven monitors, else the observe interval), **last-observed** time (or `never`),
 **next-due** time, **last-event** time (or `none`), and the **unread / claimed / acknowledged /
 net-suppressed** delivery counts for the monitor's projections in lead sessions. It also reports
 materialization retry rows as `retry-outbox=<pending>/<terminal>`; either count makes that monitor's check fail so a paused or

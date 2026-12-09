@@ -54,7 +54,7 @@ function writeMonitor(
   mkdirSync(dir, { recursive: true });
   writeFileSync(
     path.join(dir, 'MONITOR.md'),
-    `---\nname: Shape monitor\nwatch:\n  type: ${sourceName}\nurgency: normal\n${frontmatter}---\nHandle it.\n`,
+    `---\nname: Shape monitor\nwatch:\n  type: ${sourceName}\n  interval: 30s\nurgency: normal\n${frontmatter}---\nHandle it.\n`,
     'utf-8',
   );
   return monitorsDir;

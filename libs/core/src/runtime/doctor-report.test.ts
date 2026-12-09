@@ -383,7 +383,7 @@ describe('AgentMonitorRuntime.doctorReport', () => {
 
     const byId = new Map(report.monitors.map((m) => [m.id, m]));
     expect(byId.get('interval-mon')?.cadence).toBe('every 5m');
-    expect(byId.get('schedule-mon')?.cadence).toBe("cron '0 9 * * 1-5'");
+    expect(byId.get('schedule-mon')?.cadence).toBe("cron '0 9 * * 1-5' (UTC)");
   });
 
   it('reports monitorsDirExists=false and no monitors when the directory is missing (spec 005 §14)', async () => {

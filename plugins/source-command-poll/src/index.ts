@@ -1105,12 +1105,7 @@ const scopeSchema: JsonSchema = {
       description:
         'Overrides the observation objectKey (defaults to the joined argv)',
     },
-    interval: {
-      type: 'string',
-      pattern: '^\\d+[smhd]$',
-      description:
-        'Polling interval (e.g., "5m"). Used by the scheduling engine, not by this plugin directly.',
-    },
+
     'change-detection': {
       type: 'object',
       properties: {

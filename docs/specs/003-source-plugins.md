@@ -426,7 +426,7 @@ action writes files that would otherwise match the watched glob; for example,
 (shorthand)").
 
 `interval` is the per-monitor observe interval: the runtime calls `file-fingerprint` only when this
-monitor is due. If omitted, the effective default is approximately `30s`. Authors tune it with
+monitor is due. If omitted, the effective default is `5m`. Authors tune it with
 `watch.interval`; this is distinct from the daemon `--poll-ms` loop-wake interval, which controls
 how often the daemon checks whether any monitor is due.
 
@@ -841,7 +841,7 @@ If watcher initialization fails under `auto` (e.g., the filesystem is a network 
 not deliver events, or `@parcel/watcher` cannot load its native addon), the source MUST:
 
 1. Fall back to the `observe()`-based poll path (using the `interval` field as the poll cadence, or
-   the default 30s if omitted).
+   the default 5m if omitted).
 2. Surface a **loud warning** on the monitor — visible in `agentmonitors monitor explain` output —
    describing that watch mode is unavailable and the monitor is polling instead.
 
@@ -929,7 +929,7 @@ watch:
 Required field: `url` (string). Important optional fields: `method`, `headers`, `interval`, `auth`, `timeout`
 (request/body deadline, default `30s` — see §4.9), `change-detection`.
 
-`interval` is declared in the scope schema with pattern `^\d+[smhd]$` but is used by the scheduling engine, not by the plugin directly (verified: scope schema comment at `plugins/source-api-poll/src/index.ts` line 131).
+`interval` and `cron` are monitor cadence settings, validated and used by the runtime rather than declared by the source. The default is 5 minutes for every source (001 §3.1).
 
 `method` defaults to `GET` in the schema and in the `fetch` call if absent from config.
 
@@ -1274,7 +1274,7 @@ watch:
   label: Daily review
 ```
 
-Required field: `cron` (string). Optional fields: `timezone` (string), `label` (string).
+Required field: `cron` (string). Optional fields: `timezone` (string), `label` (string). The source remains a tick adapter for compatibility; the runtime interprets cron and timezone as monitor cadence for every source.
 
 ### 5.2 Behavior
 
