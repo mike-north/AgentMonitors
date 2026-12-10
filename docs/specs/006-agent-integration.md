@@ -1920,6 +1920,10 @@ already recorded, rather than resetting it — a per-invocation whole-record ove
 would make `lastDelivery` read `never` on almost every hook invocation, inverting its diagnostic
 purpose.
 
+`cliPath` records the invocation path. `cliRealPath` records the real path of the loaded entry at
+process startup. Each refresh preserves that identity if the invocation symlink later changes.
+Older heartbeats without `cliRealPath` remain readable.
+
 Every write is also atomic and symlink-safe (issue #425 review, round 4), mirroring
 `writePrivateFileAtomic` (000, local-permissions.ts): the record is written to a deterministic sibling
 temp path, then renamed into place. Because the registry directory predates the 0700-owner-only

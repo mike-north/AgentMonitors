@@ -12,6 +12,7 @@ import {
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -20,6 +21,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -46,6 +48,7 @@ import {
 } from '../channel-push-confirmation.js';
 import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import { claimDeliveryClient } from '../runtime-client.js';
+import type { TransportHeartbeat } from '../transport-heartbeat.js';
 import { epoch, fixture } from './ingress-harness.test-support.js';
 import {
   buildChannelTruncatedMarker,
@@ -6237,7 +6240,9 @@ Handle it.
         env,
         dir,
       );
-      const { environment } = JSON.parse(result.stdout);
+      expect(result.exitCode).toBe(1);
+      const { environment, ok } = JSON.parse(result.stdout);
+      expect(ok).toBe(false);
       expect(environment.selectedPaths.db).toBe(newDb);
       expect(environment.daemon.db).toBe(realpathSync(oldDb));
       expect(environment.findings).toContainEqual(
@@ -6246,6 +6251,10 @@ Handle it.
           remediation: expect.stringContaining('Restart the daemon'),
         }),
       );
+      const text = runWithEnv(['doctor', '--workspace', dir], env, dir);
+      expect(text.exitCode).toBe(1);
+      expect(text.stdout).toContain('✗ daemon-db-mismatch:');
+      expect(text.stdout).toContain('Restart the daemon');
       expect(existsSync(newDb)).toBe(false);
     } finally {
       daemon.stop();
@@ -8913,6 +8922,7 @@ describe('channel serve host confirmation (issue #535)', () => {
   async function startServe(
     f: ServeFixture,
     onPush: (meta: Record<string, string>) => void,
+    cliPath = CLI_PATH,
   ): Promise<Client> {
     const start = runWithStdin(
       ['session', 'start'],
@@ -8945,7 +8955,7 @@ describe('channel serve host confirmation (issue #535)', () => {
         // Launch the server the way the shipped plugin does (.mcp.json), so the
         // host-recorded origin it must match is the plugin-qualified name.
         args: [
-          CLI_PATH,
+          cliPath,
           'channel',
           'serve',
           '--host-server-name',
@@ -9005,16 +9015,20 @@ describe('channel serve host confirmation (issue #535)', () => {
     ) as { id: string; deliveryState?: string }[];
   }
 
-  function channelRoute(f: ServeFixture): unknown {
+  function channelHeartbeat(f: ServeFixture) {
     const registry = path.join(f.dataHome, 'agentmonitors', 'transports');
     for (const name of readdirSync(registry)) {
       if (!name.startsWith('channel-')) continue;
       const record = JSON.parse(
         readFileSync(path.join(registry, name), 'utf-8'),
-      ) as { hostSessionId?: string; channelRoute?: unknown };
-      if (record.hostSessionId === f.hostSessionId) return record.channelRoute;
+      ) as TransportHeartbeat;
+      if (record.hostSessionId === f.hostSessionId) return record;
     }
     return undefined;
+  }
+
+  function channelRoute(f: ServeFixture) {
+    return channelHeartbeat(f)?.channelRoute;
   }
 
   async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
@@ -9080,6 +9094,94 @@ describe('channel serve host confirmation (issue #535)', () => {
       await cleanup(f, client);
     }
   }, 40_000);
+
+  it('rejects a confirmed channel from the earlier installation after retargeting its bin symlink', async () => {
+    const f = serveFixture('retargeted');
+    let client: Client | undefined;
+    try {
+      const cliRoot = path.resolve(path.dirname(CLI_PATH), '..');
+      const installation = path.join(f.ws, 'other-installation');
+      const originalCli = path.join(installation, 'dist', 'index.cjs');
+      mkdirSync(path.dirname(originalCli), { recursive: true });
+      copyFileSync(CLI_PATH, originalCli);
+      copyFileSync(
+        path.join(cliRoot, 'package.json'),
+        path.join(installation, 'package.json'),
+      );
+      symlinkSync(
+        path.join(cliRoot, 'node_modules'),
+        path.join(installation, 'node_modules'),
+        'dir',
+      );
+      const bin = path.join(f.ws, 'cli.cjs');
+      symlinkSync(originalCli, bin, 'file');
+      client = await startServe(
+        f,
+        (meta) => {
+          appendFileSync(
+            f.transcriptPath,
+            channelTranscriptLine(
+              f.hostSessionId,
+              meta['delivery_id'] ?? '',
+              'plugin:agentmonitors:agentmonitors',
+            ),
+          );
+        },
+        bin,
+      );
+
+      expect(
+        await waitFor(() => channelRoute(f)?.state === 'confirmed', 15_000),
+      ).toBe(true);
+      const initialHeartbeat = channelHeartbeat(f);
+      expect(initialHeartbeat).toMatchObject({
+        cliPath: bin,
+        cliRealPath: realpathSync(originalCli),
+        version: run(['--version']).stdout.trim(),
+      });
+      rmSync(bin);
+      symlinkSync(CLI_PATH, bin, 'file');
+      expect(
+        await waitFor(() => {
+          const heartbeat = channelHeartbeat(f);
+          return (
+            heartbeat !== undefined &&
+            heartbeat.updatedAt !== initialHeartbeat?.updatedAt
+          );
+        }, 15_000),
+      ).toBe(true);
+
+      const doctor = runWithEnv(
+        ['doctor', '--workspace', f.ws, '--json'],
+        f.env,
+        f.ws,
+      );
+      expect(doctor.exitCode).toBe(1);
+      expect(JSON.parse(doctor.stdout)).toMatchObject({
+        ok: false,
+        deliverable: false,
+        deliveryWillReachThisSession: 'none',
+        transports: expect.arrayContaining([
+          expect.objectContaining({
+            name: 'channel',
+            route: expect.objectContaining({ state: 'confirmed' }),
+            problems: expect.arrayContaining([
+              expect.objectContaining({
+                code: 'cli-path-mismatch',
+                detail: expect.stringContaining(realpathSync(originalCli)),
+              }),
+            ]),
+          }),
+        ]),
+      });
+      const text = runWithEnv(['doctor', '--workspace', f.ws], f.env, f.ws);
+      expect(text.exitCode).toBe(1);
+      expect(text.stdout).toContain('✗ transport:channel:');
+      expect(text.stdout).toContain('[cli-path-mismatch]');
+    } finally {
+      await cleanup(f, client);
+    }
+  }, 45_000);
 
   it('a push the host never records is released to the hook path, and the channel stops pushing for the rest of its process', async () => {
     const f = serveFixture('nolistener');

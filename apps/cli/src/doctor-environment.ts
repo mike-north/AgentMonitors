@@ -24,6 +24,7 @@ export interface EnvironmentFinding {
 /** Inputs are supplied explicitly so inspecting an executable never runs it. @internal */
 export interface EnvironmentInput {
   argv: readonly string[];
+  cliRealPath?: string | undefined;
   env: NodeJS.ProcessEnv;
   dataRoot: DataRootResolution;
   localState: LocalState;
@@ -156,7 +157,7 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
   const invoked = input.argv[1];
   const resolve = (value: string): string =>
     resolvePathIdentity(value, input.realpath);
-  const binary = invoked ? resolve(invoked) : undefined;
+  const binary = input.cliRealPath ?? (invoked ? resolve(invoked) : undefined);
   const searchPath = input.env['PATH'];
   const pathEntry =
     searchPath === undefined
@@ -241,14 +242,12 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
         'Align HOME and XDG_DATA_HOME for the CLI, hooks and daemon, then restart the daemon and sessions.',
     });
   }
-  // The in-memory locator has no filesystem identity.
+  // The daemon already resolved its database at startup.
   if (
     input.daemonDbPath &&
     input.dbPath &&
-    input.daemonDbPath !== input.dbPath &&
-    (input.daemonDbPath === ':memory:' ||
-      input.dbPath === ':memory:' ||
-      resolve(input.daemonDbPath) !== resolve(input.dbPath))
+    input.daemonDbPath !==
+      (input.dbPath === ':memory:' ? input.dbPath : resolve(input.dbPath))
   ) {
     findings.push({
       code: 'daemon-db-mismatch',
@@ -287,6 +286,15 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
   };
 }
 
+/** A known mismatch against the serving daemon fails the workspace checks. @internal */
+export function isDaemonProvenanceMismatch(code: string): boolean {
+  return (
+    code === 'daemon-binary-mismatch' ||
+    code === 'daemon-root-mismatch' ||
+    code === 'daemon-db-mismatch'
+  );
+}
+
 /** Format exactly the evidence and warnings carried by the structured report. @internal */
 export function renderEnvironment(report: EnvironmentReport): string {
   return [
@@ -298,7 +306,7 @@ export function renderEnvironment(report: EnvironmentReport): string {
     `  Daemon: binary ${report.daemon.binary ?? 'unknown'}; data root ${report.daemon.dataRoot ?? 'unknown'}; database ${report.daemon.db ?? 'unknown'}`,
     `  Versions: CLI ${report.versions.cli}; daemon ${report.versions.daemon ?? 'unknown'}; channel ${report.versions.channel ?? 'unknown'}`,
     ...report.findings.flatMap((finding) => [
-      `  Warning [${finding.code}]: ${finding.detail}`,
+      `  ${isDaemonProvenanceMismatch(finding.code) ? 'Error' : 'Warning'} [${finding.code}]: ${finding.detail}`,
       `    ↳ ${finding.remediation}`,
     ]),
   ].join('\n');

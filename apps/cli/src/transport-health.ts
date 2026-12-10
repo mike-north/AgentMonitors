@@ -225,6 +225,8 @@ export function failsTransportCheck(code: TransportProblemCode): boolean {
 
 export interface TransportProblem {
   code: TransportProblemCode;
+  /** Provenance mismatch that fails the check even with idle or alternate delivery. */
+  blocksDoctor?: true;
   /** What is wrong, naming the concrete conflicting values. */
   detail: string;
   /** The exact next step — always a command or a specific action. */
@@ -437,6 +439,7 @@ export interface TransportHealthInput {
   expectedHome: string;
   /** Data root as THIS command resolves it — same purity rationale. */
   expectedDataRoot: string;
+  resolveDataRootIdentity?: (root: string) => string;
   now: Date;
 }
 
@@ -535,19 +538,20 @@ function bindingProblems(
     }
   }
 
-  if (
-    heartbeat.home !== input.expectedHome ||
-    heartbeat.dataRoot !== input.expectedDataRoot
-  ) {
+  const resolveRoot = input.resolveDataRootIdentity;
+  const dataRootMismatch =
+    heartbeat.dataRoot !== input.expectedDataRoot &&
+    (!resolveRoot ||
+      resolveRoot(heartbeat.dataRoot) !== resolveRoot(input.expectedDataRoot));
+  if (heartbeat.home !== input.expectedHome || dataRootMismatch) {
     problems.push({
       code: 'environment-mismatch',
+      ...(dataRootMismatch ? { blocksDoctor: true } : {}),
       detail:
         `The ${heartbeat.transport} transport resolved HOME="${heartbeat.home}" ` +
         `and data root "${heartbeat.dataRoot}", but this command resolves ` +
-        `HOME="${input.expectedHome}" and "${input.expectedDataRoot}". The two ` +
-        `are reading different databases and sockets, so neither can see the ` +
-        `other's state.`,
-      remediation: reconnect,
+        `HOME="${input.expectedHome}" and data root "${input.expectedDataRoot}".`,
+      remediation: `Align HOME and XDG_DATA_HOME for this workspace. ${reconnect}`,
     });
   }
 
@@ -986,17 +990,21 @@ function heartbeatProblems(
   }
 
   const expectedCli = input.expectedCli;
+  const recordedCli = heartbeat.cliRealPath ?? heartbeat.cliPath;
   if (
     expectedCli &&
-    heartbeat.cliPath &&
-    !expectedCli.matches(heartbeat.cliPath)
+    recordedCli &&
+    (heartbeat.cliRealPath
+      ? recordedCli !== expectedCli.path
+      : !expectedCli.matches(recordedCli))
   ) {
     const recipient = heartbeat.hostSessionId
       ? `[session ${heartbeat.hostSessionId}] `
       : '';
     problems.push({
       code: 'cli-path-mismatch',
-      detail: `${recipient}The ${transport} used ${JSON.stringify(heartbeat.cliPath)}; Doctor is running ${JSON.stringify(expectedCli.path)}.`,
+      blocksDoctor: true,
+      detail: `${recipient}The ${transport} used ${JSON.stringify(recordedCli)}; Doctor is running ${JSON.stringify(expectedCli.path)}.`,
       remediation:
         transport === 'channel'
           ? 'Configure the channel command or its PATH to use the intended installation. Restart the channel server, then run doctor again.'
@@ -1627,15 +1635,17 @@ function buildVerdict(
   if (diagnosisUnavailable) {
     return `${base}, but NOT deliverable: whether reminders are suppressed could not be determined (the daemon's delivery-diagnosis request failed) — see the problems above.`;
   }
-  if (
-    deliverable &&
-    transports.some((transport) =>
-      transport.problems.some(
-        (problem) => problem.code === 'cli-path-mismatch',
-      ),
-    )
-  ) {
-    return `${base} (deliverable with an installation mismatch).`;
+  if (deliverable) {
+    const mismatch = transports
+      .flatMap((transport) => transport.problems)
+      .find((problem) => problem.blocksDoctor);
+    if (mismatch) {
+      const reason =
+        mismatch.code === 'cli-path-mismatch'
+          ? 'an installation mismatch'
+          : 'a data root mismatch';
+      return `${base} (deliverable with ${reason}).`;
+    }
   }
   return deliverable
     ? codexRoutes.some((route) => route.degraded)

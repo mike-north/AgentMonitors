@@ -134,12 +134,32 @@ it.each([
   },
 );
 
-it.each(['known', 'legacy'] as const)(
-  'distinguishes the selected database from a %s serving database in text and JSON',
-  async (reply) => {
+it.each([
+  {
+    name: 'database',
+    code: 'daemon-db-mismatch',
+    field: 'db',
+    reply: 'daemonDbPath',
+  },
+  {
+    name: 'binary',
+    code: 'daemon-binary-mismatch',
+    field: 'binary',
+    reply: 'daemonBinary',
+  },
+  {
+    name: 'root',
+    code: 'daemon-root-mismatch',
+    field: 'dataRoot',
+    reply: 'daemonDataRoot',
+  },
+  { name: 'legacy', code: null, field: 'db', reply: null },
+] as const)(
+  'checks serving daemon $name provenance in text and JSON',
+  async ({ name, code, field, reply }) => {
     const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-db-'));
     const selected = path.join(workspace, 'new.db');
-    const serving = path.join(workspace, 'old.db');
+    const serving = path.join(workspace, `old-${name}`);
     vi.stubEnv('XDG_DATA_HOME', workspace);
     vi.stubEnv('AGENTMONITORS_DB', undefined);
     writeLocalState(workspace, { enabled: true, db: selected, socket: SOCKET });
@@ -154,7 +174,7 @@ it.each(['known', 'legacy'] as const)(
       parseErrors: [],
       leadSessions: [],
       hasLeadSession: false,
-      ...(reply === 'known' ? { daemonDbPath: serving } : {}),
+      ...(reply ? { [reply]: serving } : {}),
     });
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const prior = process.exitCode;
@@ -164,29 +184,45 @@ it.each(['known', 'legacy'] as const)(
       vi.unstubAllEnvs();
       rmSync(workspace, { recursive: true, force: true });
     });
+    const exitCode = reply ? 1 : 0;
+    process.exitCode = 0;
     await doctorCommand.parseAsync(['--workspace', workspace], {
       from: 'user',
     });
+    expect(process.exitCode).toBe(exitCode);
     const text = String(log.mock.lastCall?.[0]);
     expect(text).toContain(`db: ${selected}`);
-    expect(text).toContain(
-      `database ${reply === 'known' ? serving : 'unknown'}`,
-    );
+    expect(text).toContain(reply ? serving : 'database unknown');
+    process.exitCode = 0;
     await doctorCommand.parseAsync(['--workspace', workspace, '--json'], {
       from: 'user',
     });
-    const { environment } = JSON.parse(String(log.mock.lastCall?.[0]));
-    expect(environment.selectedPaths.db).toBe(selected);
-    expect(environment.daemon.db).toBe(reply === 'known' ? serving : null);
-    const mismatch = environment.findings.find(
-      (finding: { code: string }) => finding.code === 'daemon-db-mismatch',
+    expect(process.exitCode).toBe(exitCode);
+    const { environment, checks, ok } = JSON.parse(
+      String(log.mock.lastCall?.[0]),
     );
-    if (reply === 'known') {
-      expect(mismatch?.remediation).toContain('Restart the daemon');
-      expect(text).toContain('Warning [daemon-db-mismatch]');
+    expect(ok).toBe(exitCode === 0);
+    expect(environment.selectedPaths.db).toBe(selected);
+    expect(environment.daemon[field]).toBe(reply ? serving : null);
+    const mismatch = environment.findings.find(
+      (finding: { code: string }) => finding.code === code,
+    );
+    if (code) {
+      expect(mismatch?.remediation).toMatch(/restart/i);
+      expect(text).toContain(`Error [${code}]`);
+      expect(text).toContain(`✗ ${code}:`);
       expect(text).toContain(mismatch.remediation);
+      expect(checks).toContainEqual(
+        expect.objectContaining({
+          name: code,
+          status: 'fail',
+          remediation: mismatch.remediation,
+        }),
+      );
     } else {
-      expect(mismatch).toBeUndefined();
+      expect(
+        environment.findings.map(({ code }: { code: string }) => code),
+      ).not.toContain('daemon-db-mismatch');
     }
   },
 );
@@ -199,10 +235,26 @@ it.each([
   { mismatched: ['hook'], reach: 'none', activeLead: false },
   { mismatched: ['channel'], reach: 'none', activeLead: false },
   { mismatched: [], reach: 'none', activeLead: false },
+  {
+    mismatched: ['hook'],
+    reach: 'channel',
+    activeLead: true,
+    rootMismatch: true,
+  },
+  {
+    mismatched: ['channel'],
+    reach: 'none',
+    activeLead: false,
+    rootMismatch: true,
+  },
 ])(
-  'checks transport installations $mismatched with reach $reach and active lead $activeLead',
-  async ({ mismatched, reach, activeLead }) => {
+  'checks transport provenance for $mismatched with reach $reach and active lead $activeLead (data root: $rootMismatch)',
+  async ({ mismatched, reach, activeLead, rootMismatch }) => {
     const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-transport-cli-'));
+    const otherRoot = path.join(workspace, 'other-data-root');
+    const problemCode = rootMismatch
+      ? 'environment-mismatch'
+      : 'cli-path-mismatch';
     vi.stubEnv('XDG_DATA_HOME', workspace);
     const session = {
       ...leadSession('transport-cli'),
@@ -214,7 +266,7 @@ it.each([
       channel: path.join(workspace, 'channel.cjs'),
     };
     for (const [transport, cliPath] of Object.entries(paths)) {
-      if (mismatched.includes(transport)) {
+      if (!rootMismatch && mismatched.includes(transport)) {
         writeFileSync(cliPath, '');
       } else {
         expect(process.argv[1]).toBeTruthy();
@@ -229,7 +281,8 @@ it.each([
       pid: process.pid,
       version: getCliVersion(),
       home: os.homedir(),
-      dataRoot: workspace,
+      dataRoot:
+        rootMismatch && mismatched.includes(transport) ? otherRoot : workspace,
       workspacePath: workspace,
       socketPath: SOCKET,
       hostSessionId: session.hostSessionId,
@@ -317,7 +370,11 @@ it.each([
     if (mismatched.length > 0) {
       expect(text).not.toContain('(healthy)');
       if (reach !== 'none') {
-        expect(text).toContain('(deliverable with an installation mismatch)');
+        expect(text).toContain(
+          rootMismatch
+            ? '(deliverable with a data root mismatch)'
+            : '(deliverable with an installation mismatch)',
+        );
       }
     } else if (activeLead) {
       expect(text).toContain('(healthy)');
@@ -328,7 +385,7 @@ it.each([
         (transport: { name: string }) => transport.name === record.transport,
       );
       const problem = status.problems.find(
-        (entry: { code: string }) => entry.code === 'cli-path-mismatch',
+        (entry: { code: string }) => entry.code === problemCode,
       );
       const differs = mismatched.includes(record.transport);
       expect(report.checks).toContainEqual(
@@ -340,9 +397,13 @@ it.each([
       if (differs) {
         expect(text).toContain(`✗ transport:${record.transport}:`);
         expect(status.healthy).toBe(false);
-        expect(problem?.detail).toContain(record.cliPath);
-        expect(problem?.remediation).toContain('intended installation');
-        expect(text).toContain(`[cli-path-mismatch] ${problem.detail}`);
+        expect(problem?.detail).toContain(
+          rootMismatch ? otherRoot : record.cliPath,
+        );
+        expect(problem?.remediation).toContain(
+          rootMismatch ? 'XDG_DATA_HOME' : 'intended installation',
+        );
+        expect(text).toContain(`[${problemCode}] ${problem.detail}`);
         expect(text).toContain(problem.remediation);
       } else {
         expect(problem).toBeUndefined();
@@ -488,11 +549,11 @@ it.each(['report', 'delivery diagnosis', 'final report'] as const)(
       );
       expect.soft(process.exitCode).toBe(1);
       expect.soft(offline).not.toHaveBeenCalled();
-      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
+      expect(JSON.parse(String(log.mock.lastCall?.[0]))).toEqual({
         error: expect.stringMatching(
           /too old for workspace-scoped diagnostics.*restart/i,
         ),
-        environment: { findings: expect.any(Array) },
+        environment: expect.objectContaining({ findings: expect.any(Array) }),
       });
     } finally {
       log.mockRestore();
@@ -977,11 +1038,11 @@ it('requests a restart when the daemon rejects the final report method', async (
       { from: 'user' },
     );
     const result = JSON.parse(String(log.mock.lastCall?.[0]));
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       error: expect.stringMatching(
         /too old for workspace-scoped diagnostics.*restart/i,
       ),
-      environment: { findings: expect.any(Array) },
+      environment: expect.objectContaining({ findings: expect.any(Array) }),
     });
     expect(process.exitCode).toBe(1);
   } finally {

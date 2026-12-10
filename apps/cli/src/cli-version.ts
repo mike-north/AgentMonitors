@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolvePathIdentity } from './workspace-paths.js';
+
+/** Startup identity of the bundled CLI entry. @internal */
+export const loadedCliPath =
+  typeof module === 'object' && module.filename
+    ? resolvePathIdentity(module.filename)
+    : undefined;
 
 /**
  * Memoized result of the manifest read below. `undefined` means "not yet

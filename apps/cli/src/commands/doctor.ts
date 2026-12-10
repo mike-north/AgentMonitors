@@ -48,11 +48,12 @@ import {
 import {
   collectEnvironment,
   environmentSystem,
+  isDaemonProvenanceMismatch,
   renderEnvironment,
   type EnvironmentReport,
 } from '../doctor-environment.js';
 import { registryFailureAdvice } from '../registry-remediation.js';
-import { getCliVersion } from '../cli-version.js';
+import { getCliVersion, loadedCliPath } from '../cli-version.js';
 import {
   readTransportHeartbeatsResult,
   transportRegistryDir,
@@ -735,7 +736,7 @@ function notConfiguredRemediation(transport: TransportName): string {
  * Append the delivery-transport checks (issue #425) — "what is the listening
  * method for this session, and is it healthy?".
  *
- * Installation mismatches fail whenever reported. Other route defects fail
+ * Provenance mismatches fail whenever reported. Other route defects fail
  * their checks only when an active lead lacks delivery. Workspaces with no
  * active lead and sessions waiting for their first heartbeat can remain idle
  * (005 §15).
@@ -791,7 +792,7 @@ function transportChecks(
     const summary = transportSummary(transport);
     const blocking = transport.problems.filter(
       (problem) =>
-        problem.code === 'cli-path-mismatch' ||
+        problem.blocksDoctor ??
         (hasLeadSession &&
           !health.deliverable &&
           failsTransportCheck(problem.code)),
@@ -1296,6 +1297,7 @@ export const doctorCommand = new Command('doctor')
       const state = readLocalState(workspace);
       let environment = collectEnvironment({
         argv: process.argv,
+        cliRealPath: loadedCliPath,
         env: process.env,
         dataRoot: resolveDataRootInfo(),
         localState: state,
@@ -1324,6 +1326,7 @@ export const doctorCommand = new Command('doctor')
         );
         environment = collectEnvironment({
           argv: process.argv,
+          cliRealPath: loadedCliPath,
           env: process.env,
           dataRoot: resolveDataRootInfo(),
           localState: state,
@@ -1531,6 +1534,8 @@ export const doctorCommand = new Command('doctor')
           // `socketPath` above.
           expectedHome: os.homedir(),
           expectedDataRoot: resolveDataRoot(),
+          resolveDataRootIdentity: (root) =>
+            resolvePathIdentity(root, environmentSystem.realpath),
           now: new Date(),
         });
         const hasActiveLeadSession = activeLeadSessions.length > 0;
@@ -1545,6 +1550,7 @@ export const doctorCommand = new Command('doctor')
 
         environment = collectEnvironment({
           argv: process.argv,
+          cliRealPath: loadedCliPath,
           env: process.env,
           dataRoot: resolveDataRootInfo(),
           localState: state,
@@ -1561,6 +1567,12 @@ export const doctorCommand = new Command('doctor')
           )?.version,
           ...environmentSystem,
         });
+
+        for (const { code, detail, remediation } of environment.findings) {
+          if (isDaemonProvenanceMismatch(code)) {
+            checks.push({ name: code, status: 'fail', detail, remediation });
+          }
+        }
 
         console.log(
           json

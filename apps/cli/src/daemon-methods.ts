@@ -9,7 +9,7 @@ import {
 } from '@agentmonitors/core';
 import { z } from 'zod';
 import type { CodexSessionDeliveryStatus } from './codex-delivery.js';
-import { getCliVersion } from './cli-version.js';
+import { getCliVersion, loadedCliPath } from './cli-version.js';
 import { resolveDataRoot } from './workspace-paths.js';
 import {
   deliveryClaimReply,
@@ -579,10 +579,11 @@ export const daemonMethods = {
         workspacePath: params.workspacePath,
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
       });
+      const daemonBinary = loadedCliPath ?? process.argv[1];
       const daemonEnvironment = {
         daemonVersion: getCliVersion(),
         daemonDataRoot: resolveDataRoot(),
-        ...(process.argv[1] ? { daemonBinary: process.argv[1] } : {}),
+        ...(daemonBinary ? { daemonBinary } : {}),
         ...(dbPath ? { daemonDbPath: dbPath } : {}),
       };
       if (!codexDeliveryStatus) return { ...report, ...daemonEnvironment };
