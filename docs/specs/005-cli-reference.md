@@ -2360,27 +2360,41 @@ agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--fo
 
 Text output includes an Environment section, and JSON includes an `environment` object, including
 when a report fails. `binary` identifies the invoked script, its resolved path, the launcher and the
-first executable found on `PATH`. `dataRoot` has `path` and `source` (`env` for `XDG_DATA_HOME`,
+first executable file found on `PATH`, following symlinks and skipping directories. `dataRoot`
+has `path` and `source` (`env` for `XDG_DATA_HOME`,
 `default` for the home-based default). The root resolver records that source. Workspace `local.md`
 does not set the root: it can pin `socket` and `db` independently, exposed in `localPins` alongside
-the actual `selectedPaths`. The `daemon` object records the serving process's binary and data root
-when known. `versions` contains `cli`, `daemon` and `channel`; unknown values are `null`. The channel
-version comes from its transport record, not from the daemon. The daemon supplies its own version and
-paths in the existing report reply; older daemons omit these fields and are shown as unknown.
+the paths selected by the current invocation in `selectedPaths`. With a live report, the database
+actually read is `environment.daemon.db`, captured at daemon startup. Offline reports read
+`selectedPaths.db`. The `environment.daemon` object also records the serving process's binary and
+data root when known. `versions` contains `cli`, `daemon` and `channel`. The channel version comes
+from its transport heartbeat. Serving-process fields are optional in the report reply. Missing fields
+are shown as `unknown` in text and `null` in JSON.
 
-`findings` is an array of `{ code, detail, remediation }` warnings. It reports `binary-wrapper` for a
-shell entry or a differing executable selected on `PATH`, `data-root-temporary` for a root under a
-known temporary directory, `local-path-mismatch` for a pinned socket or db outside the root, and
-`daemon-version-mismatch` when known versions differ. The workspace's derived short-socket fallback
-is accepted even when it is outside the root. `daemon-binary-mismatch` and
-`daemon-root-mismatch` identify a serving process with a different installation or root. The binary
-inspection reads the shebang and never executes the file; `PATH` is evidence of command resolution,
-not proof of the shell command that launched the current process. Warnings have remedies and do not
-change the exit status. Existing transport checks separately report observed hook or channel binding
-discrepancies. Absence of a finding does not establish facts unavailable from an older daemon or an
-unreadable executable.
+For example, after changing a workspace pin from `old.db` to `new.db` while its daemon is running,
+`selectedPaths.db` shows `new.db`, `environment.daemon.db` shows `old.db`, and
+`daemon-db-mismatch` directs the operator to check the configuration and restart the daemon.
+
+`findings` is an array of `{ code, detail, remediation }` warnings. `binary-wrapper` identifies a
+different Node entry point on `PATH` or a shell launcher whose literal configuration points to a
+different CLI or overrides relevant environment variables. Doctor inspects launchers without
+executing them. Forwarding to the same installation with the same environment produces no warning.
+A launcher whose behavior depends on shell expansion or control flow can remain unverified.
+
+`data-root-temporary` and `database-temporary` independently flag the root and selected database
+under a known temporary directory. Containment follows symlinks through the deepest existing
+ancestor, including on first use. The database check applies to on-disk paths.
+`local-path-mismatch` flags a pinned socket or database outside the root and allows the workspace's
+derived short-socket fallback. `daemon-version-mismatch`, `daemon-binary-mismatch`,
+`daemon-root-mismatch` and `daemon-db-mismatch` compare known serving-process evidence with the
+current invocation. Findings include remediation and leave the exit status to the health checks.
 
 ### Transport and data source
+
+Doctor compares each relevant hook and channel heartbeat's CLI path with the diagnosed executable,
+resolving symlinks. A different installation produces a `cli-path-mismatch` problem with a repair
+in the text and JSON transport sections, even when versions agree. A transport with this problem
+does not count as a healthy route. Other working routes can still cover delivery.
 
 For active Codex leads, text output reports each session's current delivery route and its reason.
 It also states that idle delivery goes through hooks and `wake-on-delivery` has no effect on

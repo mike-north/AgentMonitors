@@ -1,6 +1,34 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+/**
+ * Preserve the filesystem identity of paths that will be created on first use.
+ * The deepest resolvable parent supplies the canonical prefix for a missing tail.
+ * @internal
+ */
+export function resolvePathIdentity(
+  value: string,
+  realpath: (file: string) => string = realpathSync,
+): string {
+  const absolute = path.resolve(value);
+  let ancestor = absolute;
+  for (;;) {
+    try {
+      return path.resolve(
+        realpath(ancestor),
+        path.relative(ancestor, absolute),
+      );
+    } catch {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        return absolute;
+      }
+      ancestor = parent;
+    }
+  }
+}
 
 export interface WorkspacePaths {
   /** The per-workspace data directory. */

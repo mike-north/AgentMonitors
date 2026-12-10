@@ -1,6 +1,6 @@
 import { tmpdir } from 'node:os';
 import { ensurePrivateDir, type AgentSessionRecord } from '@agentmonitors/core';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   diagnoseHookDeliveryClient,
   doctorReportClient,
@@ -28,6 +28,7 @@ import {
 import path from 'node:path';
 import { writeLocalState } from '../local-state.js';
 import * as environmentModule from '../doctor-environment.js';
+import { getCliVersion } from '../cli-version.js';
 
 vi.mock('../doctor-environment.js', async (importOriginal) => {
   const original =
@@ -38,13 +39,18 @@ vi.mock('../doctor-environment.js', async (importOriginal) => {
       ...original.environmentSystem,
       lookup: () => undefined,
       readFile: () => '#!/usr/bin/env node\n',
-      realpath: (file: string) => file,
     },
   };
 });
 
 it.each([
-  ['binary-wrapper', { readFile: () => '#!/bin/sh\n' }],
+  [
+    'binary-wrapper',
+    {
+      lookup: () => '/opt/bin/agentmonitors',
+      readFile: () => '#!/bin/sh\nexec node "/other/cli" "$@"\n',
+    },
+  ],
   [
     'data-root-temporary',
     { dataRoot: { path: '/tmp/data', source: 'env' as const } },
@@ -124,6 +130,175 @@ it.each([
       collect.mockRestore();
       log.mockRestore();
       rmSync(workspace, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(['known', 'legacy'] as const)(
+  'distinguishes the selected database from a %s serving database in text and JSON',
+  async (reply) => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-db-'));
+    const selected = path.join(workspace, 'new.db');
+    const serving = path.join(workspace, 'old.db');
+    vi.stubEnv('XDG_DATA_HOME', workspace);
+    vi.stubEnv('AGENTMONITORS_DB', undefined);
+    writeLocalState(workspace, { enabled: true, db: selected, socket: SOCKET });
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [],
+      hasLeadSession: false,
+      ...(reply === 'known' ? { daemonDbPath: serving } : {}),
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    onTestFinished(() => {
+      process.exitCode = prior;
+      log.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(workspace, { recursive: true, force: true });
+    });
+    await doctorCommand.parseAsync(['--workspace', workspace], {
+      from: 'user',
+    });
+    const text = String(log.mock.lastCall?.[0]);
+    expect(text).toContain(`db: ${selected}`);
+    expect(text).toContain(
+      `database ${reply === 'known' ? serving : 'unknown'}`,
+    );
+    await doctorCommand.parseAsync(['--workspace', workspace, '--json'], {
+      from: 'user',
+    });
+    const { environment } = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(environment.selectedPaths.db).toBe(selected);
+    expect(environment.daemon.db).toBe(reply === 'known' ? serving : null);
+    const mismatch = environment.findings.find(
+      (finding: { code: string }) => finding.code === 'daemon-db-mismatch',
+    );
+    if (reply === 'known') {
+      expect(mismatch?.remediation).toContain('Restart the daemon');
+      expect(text).toContain('Warning [daemon-db-mismatch]');
+      expect(text).toContain(mismatch.remediation);
+    } else {
+      expect(mismatch).toBeUndefined();
+    }
+  },
+);
+
+it.each(['alternate', 'symlink'] as const)(
+  'compares %s same-version transport installations in text and JSON',
+  async (installation) => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-transport-cli-'));
+    vi.stubEnv('XDG_DATA_HOME', workspace);
+    const session = {
+      ...leadSession('transport-cli'),
+      workspacePath: workspace,
+    };
+    writeLocalState(workspace, { enabled: true, socket: SOCKET });
+    const paths = {
+      hook: path.join(workspace, 'hook.cjs'),
+      channel: path.join(workspace, 'channel.cjs'),
+    };
+    for (const cliPath of Object.values(paths)) {
+      if (installation === 'symlink') {
+        expect(process.argv[1]).toBeTruthy();
+        symlinkSync(path.resolve(process.argv[1] ?? ''), cliPath, 'file');
+      } else {
+        writeFileSync(cliPath, '');
+      }
+    }
+    const records = (['hook', 'channel'] as const).map((transport) => ({
+      schemaVersion: heartbeatRegistry.TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
+      transport,
+      cliPath: paths[transport],
+      execPath: process.execPath,
+      pid: process.pid,
+      version: getCliVersion(),
+      home: os.homedir(),
+      dataRoot: workspace,
+      workspacePath: workspace,
+      socketPath: SOCKET,
+      hostSessionId: session.hostSessionId,
+      sessionId: session.id,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      ttlMs: 60_000,
+      ...(transport === 'channel'
+        ? {
+            channelRoute: {
+              state: 'confirmed' as const,
+              evidence: 'confirmed-push' as const,
+              lastConfirmedAt: new Date().toISOString(),
+            },
+          }
+        : {}),
+    }));
+    const registry = vi
+      .spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult')
+      .mockReturnValue({
+        records,
+        newerSchemaPresent: false,
+        readFailed: false,
+      });
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [session],
+      hasLeadSession: true,
+    });
+    mockedDiagnose.mockResolvedValue({
+      sessionId: session.id,
+      lifecycle: 'turn-idle',
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    onTestFinished(() => {
+      process.exitCode = prior;
+      log.mockRestore();
+      registry.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(workspace, { recursive: true, force: true });
+    });
+    await doctorCommand.parseAsync(['--workspace', workspace], {
+      from: 'user',
+    });
+    const text = String(log.mock.lastCall?.[0]);
+    await doctorCommand.parseAsync(['--workspace', workspace, '--json'], {
+      from: 'user',
+    });
+    const report = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(report.transports).toHaveLength(2);
+    for (const record of records) {
+      const status = report.transports.find(
+        (transport: { name: string }) => transport.name === record.transport,
+      );
+      const problem = status.problems.find(
+        (entry: { code: string }) => entry.code === 'cli-path-mismatch',
+      );
+      if (installation === 'alternate') {
+        expect(status.healthy).toBe(false);
+        expect(problem?.detail).toContain(record.cliPath);
+        expect(problem?.remediation).toContain('intended installation');
+        expect(text).toContain(`[cli-path-mismatch] ${problem.detail}`);
+        expect(text).toContain(problem.remediation);
+      } else {
+        expect(problem).toBeUndefined();
+        expect(status.healthy).toBe(true);
+      }
     }
   },
 );

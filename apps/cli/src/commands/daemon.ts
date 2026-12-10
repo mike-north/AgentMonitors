@@ -43,7 +43,7 @@ import {
 } from '../transport-heartbeat.js';
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
-import { workspacePaths } from '../workspace-paths.js';
+import { resolvePathIdentity, workspacePaths } from '../workspace-paths.js';
 import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
 
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
@@ -417,6 +417,10 @@ async function runOwnedLoop(
     shutdown.signal,
     workspacePath,
   );
+  // Capture the opened database's identity at startup. Later reports must
+  // describe this connection even if workspace state or a path alias changes.
+  const openedDbPath =
+    dbPath === ':memory:' ? dbPath : resolvePathIdentity(dbPath);
   let stopping = false;
   let wakeLoop: (() => void) | undefined;
   const codex = new CodexDelivery(runtime, {
@@ -434,6 +438,7 @@ async function runOwnedLoop(
   };
   const server = createDaemonServer({
     runtime,
+    dbPath: openedDbPath,
     socketPath,
     reapAfterMs,
     codexDeliveryStatus: (session) => codex.status(session),

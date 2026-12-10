@@ -72,6 +72,8 @@ export type TransportProblemCode =
   | 'socket-mismatch'
   /** (b'') A transport resolved a different HOME / data root than we did. */
   | 'environment-mismatch'
+  /** The hook or channel ran a different executable from the diagnosed CLI. */
+  | 'cli-path-mismatch'
   /** (c) Reminders are currently withheld by the coalesced-until-ack guard. */
   | 'reminders-suppressed'
   /** (d) A transport heartbeat exists but its lease has expired. */
@@ -424,6 +426,8 @@ export interface TransportHealthInput {
   diagnosisUnavailableSessionIds: readonly string[];
   /** This CLI's own version, for skew comparison. */
   cliVersion: string;
+  /** Installation identity and the caller's symlink-aware comparison. */
+  expectedCli?: { path: string; matches: (recordedPath: string) => boolean };
   /**
    * `HOME` as THIS command resolves it — supplied by the caller (`doctor`)
    * rather than read here, so `computeTransportHealth` stays a pure function
@@ -978,6 +982,25 @@ function heartbeatProblems(
         transport === 'channel'
           ? 'Start a new Claude Code session in this workspace so the channel server respawns on the current build.'
           : 'No action needed once the current build is on PATH — the next prompt spawns a fresh `hook deliver`.',
+    });
+  }
+
+  const expectedCli = input.expectedCli;
+  if (
+    expectedCli &&
+    heartbeat.cliPath &&
+    !expectedCli.matches(heartbeat.cliPath)
+  ) {
+    const recipient = heartbeat.hostSessionId
+      ? `[session ${heartbeat.hostSessionId}] `
+      : '';
+    problems.push({
+      code: 'cli-path-mismatch',
+      detail: `${recipient}The ${transport} used ${JSON.stringify(heartbeat.cliPath)}; Doctor is running ${JSON.stringify(expectedCli.path)}.`,
+      remediation:
+        transport === 'channel'
+          ? 'Configure the channel command or its PATH to use the intended installation. Restart the channel server, then run doctor again.'
+          : 'Configure the hook command or its PATH to use the intended installation. Submit a prompt in the affected session to refresh its heartbeat, then run doctor again.',
     });
   }
 

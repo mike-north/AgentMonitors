@@ -211,6 +211,8 @@ const doctorReportParamsSchema = z.object({
 
 interface DispatchContext {
   runtime: AgentMonitorRuntime;
+  /** Database identity captured when composing the serving runtime. */
+  dbPath?: string | undefined;
   stop: () => void;
   reapAfterMs: number;
   codexDeliveryStatus:
@@ -571,7 +573,7 @@ export const daemonMethods = {
   'doctor.report': method(
     doctorReportParamsSchema,
     doctorReply,
-    async (params, { runtime, codexDeliveryStatus }) => {
+    async (params, { runtime, codexDeliveryStatus, dbPath }) => {
       const report = await runtime.doctorReport({
         monitorsDir: params.monitorsDir,
         workspacePath: params.workspacePath,
@@ -581,6 +583,7 @@ export const daemonMethods = {
         daemonVersion: getCliVersion(),
         daemonDataRoot: resolveDataRoot(),
         ...(process.argv[1] ? { daemonBinary: process.argv[1] } : {}),
+        ...(dbPath ? { daemonDbPath: dbPath } : {}),
       };
       if (!codexDeliveryStatus) return { ...report, ...daemonEnvironment };
       return {

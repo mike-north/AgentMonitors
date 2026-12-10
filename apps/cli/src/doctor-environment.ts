@@ -6,10 +6,12 @@ import {
   openSync,
   readSync,
   realpathSync,
+  statSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { LocalState } from './local-state.js';
+import { resolvePathIdentity } from './workspace-paths.js';
 import type { DataRootResolution } from './workspace-paths.js';
 
 /** A diagnostic warning and a concrete next step. @internal */
@@ -30,6 +32,8 @@ export interface EnvironmentInput {
   channelVersion: string | undefined;
   daemonBinary?: string | undefined;
   daemonDataRoot?: string | undefined;
+  /** Database opened by the serving process before it accepted requests. */
+  daemonDbPath?: string | undefined;
   socketPath?: string | undefined;
   dbPath?: string | undefined;
   /** Canonical workspace socket, including any short-path fallback. */
@@ -51,21 +55,9 @@ export interface EnvironmentReport {
   dataRoot: DataRootResolution;
   localPins: { socket: string | null; db: string | null };
   versions: { cli: string; daemon: string | null; channel: string | null };
-  daemon: { binary: string | null; dataRoot: string | null };
+  daemon: { binary: string | null; dataRoot: string | null; db: string | null };
   selectedPaths: { socket: string | null; db: string | null };
   findings: EnvironmentFinding[];
-}
-
-/** Resolve a path when possible while retaining unavailable path evidence. */
-function resolved(
-  value: string,
-  realpath: EnvironmentInput['realpath'],
-): string {
-  try {
-    return realpath(value);
-  } catch {
-    return path.resolve(value);
-  }
 }
 
 /** Containment respects path component boundaries. */
@@ -79,49 +71,125 @@ function contains(root: string, target: string): boolean {
   );
 }
 
-/** Inspect only a shebang; unreadable files do not establish a wrapper. */
-function shellScript(
-  file: string | undefined,
-  readFile: EnvironmentInput['readFile'],
-): boolean {
-  if (!file) return false;
-  try {
-    return /^#![^\n]*\b(?:ba|z|da|k)?sh\b/.test(readFile(file));
-  } catch {
-    return false;
+/**
+ * Only literal exports and an unconditional final Node exec provide static
+ * evidence about a shell launcher's behavior. Shell expansion and control flow
+ * are deliberately opaque to a diagnostic that cannot execute the launcher.
+ */
+function shellRedirect(
+  script: string,
+  binary: string,
+  input: EnvironmentInput,
+): string | undefined {
+  const commandLines = script
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+  const exec =
+    /^exec[ \t]+(?:node|\/[\w./+-]+\/node|"\/[^"$`\\]+\/node"|'\/[^']+\/node')[ \t]+(?:"(\/[^"$`\\]+)"|'(\/[^']+)'|(\/[\w./@+-]+))[ \t]+"\$@"$/.exec(
+      commandLines.pop() ?? '',
+    );
+  const target = exec?.[1] ?? exec?.[2] ?? exec?.[3];
+  if (!target) {
+    return undefined;
   }
+  const assignments = new Map<string, string>();
+  for (const line of commandLines) {
+    const assignment =
+      /^export[ \t]+([A-Za-z_]\w*)=(?:"([^"$`\\]*)"|'([^']*)'|([\w./@+:-]*))$/.exec(
+        line,
+      );
+    const key = assignment?.[1];
+    if (!assignment || !key) {
+      return undefined;
+    }
+    assignments.set(key, assignment[2] ?? assignment[3] ?? assignment[4] ?? '');
+  }
+  if (resolvePathIdentity(target, input.realpath) !== binary) {
+    return `forwards to ${target} instead of ${binary}`;
+  }
+  const overrides = [
+    'HOME',
+    'XDG_DATA_HOME',
+    'AGENTMONITORS_DB',
+    'AGENTMONITORS_SOCKET',
+  ].filter(
+    (key) => assignments.has(key) && assignments.get(key) !== input.env[key],
+  );
+  return overrides.length ? `overrides ${overrides.join(', ')}` : undefined;
+}
+
+/** PATH is inspected as an independent launch route without running any entry. */
+function pathFinding(
+  pathEntry: string,
+  binary: string,
+  input: EnvironmentInput,
+): EnvironmentFinding | undefined {
+  const pathReal = resolvePathIdentity(pathEntry, input.realpath);
+  if (pathReal === binary) {
+    return undefined;
+  }
+  let script: string;
+  try {
+    script = input.readFile(pathReal);
+  } catch {
+    return undefined;
+  }
+  const shebang = script.split('\n', 1)[0] ?? '';
+  const redirect = /^#![^\n]*\b(?:ba|z|da|k)?sh\b/.test(shebang)
+    ? shellRedirect(script, binary, input)
+    : /^#![^\n]*\bnode(?:[ \t]|$)/.test(shebang)
+      ? `selects ${pathReal} instead of ${binary}`
+      : undefined;
+  return redirect
+    ? {
+        code: 'binary-wrapper',
+        detail: `PATH entry ${pathEntry} ${redirect}.`,
+        remediation:
+          'Adjust PATH or the launcher configuration to use the intended installation and environment, then restart the daemon and affected sessions.',
+      }
+    : undefined;
 }
 
 /** Build evidence and warnings without consulting global process state. @internal */
 export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
   const invoked = input.argv[1];
-  const binary = invoked ? resolved(invoked, input.realpath) : undefined;
-  const pathEntry = input.lookup('agentmonitors', input.env['PATH'] ?? '');
-  const pathReal = pathEntry ? resolved(pathEntry, input.realpath) : undefined;
+  const resolve = (value: string): string =>
+    resolvePathIdentity(value, input.realpath);
+  const binary = invoked ? resolve(invoked) : undefined;
+  const searchPath = input.env['PATH'];
+  const pathEntry =
+    searchPath === undefined
+      ? undefined
+      : input.lookup('agentmonitors', searchPath);
   const findings: EnvironmentFinding[] = [];
-  if (
-    shellScript(invoked, input.readFile) ||
-    shellScript(pathEntry, input.readFile) ||
-    (binary && pathReal && binary !== pathReal)
-  ) {
-    findings.push({
-      code: 'binary-wrapper',
-      detail: `Invoked ${invoked ?? 'unknown'} (resolved ${binary ?? 'unknown'}); PATH selects ${pathEntry ?? 'unknown'} (resolved ${pathReal ?? 'unknown'}).`,
-      remediation:
-        'Remove the shell wrapper or adjust PATH to select the intended installation, then restart sessions and the daemon.',
-    });
+  const wrapper =
+    pathEntry && binary ? pathFinding(pathEntry, binary, input) : undefined;
+  if (wrapper) {
+    findings.push(wrapper);
   }
-  const dataRoot = resolved(input.dataRoot.path, input.realpath);
-  if (
-    input.tempRoots.some((root) =>
-      contains(resolved(root, input.realpath), dataRoot),
-    )
-  ) {
+  const dataRoot = resolve(input.dataRoot.path);
+  const tempRoots = input.tempRoots.map(resolve);
+  const isTemporary = (target: string): boolean =>
+    tempRoots.some((root) => contains(root, target));
+  if (isTemporary(dataRoot)) {
     findings.push({
       code: 'data-root-temporary',
       detail: `Data root ${input.dataRoot.path} resolves under a temporary directory.`,
       remediation:
         'Set XDG_DATA_HOME to a durable directory and restart the daemon and sessions.',
+    });
+  }
+  if (
+    input.dbPath &&
+    input.dbPath !== ':memory:' &&
+    isTemporary(resolve(input.dbPath))
+  ) {
+    findings.push({
+      code: 'database-temporary',
+      detail: `Selected database ${input.dbPath} resolves under a temporary directory.`,
+      remediation:
+        'Choose a durable database path in AGENTMONITORS_DB or the workspace db entry in .claude/agentmonitors.local.md. If the database path is derived, use a durable data root. Restart the daemon after correcting the setting.',
     });
   }
   const pins = [
@@ -131,12 +199,11 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
   const outside = pins.filter(
     ([key, value]) =>
       value !== undefined &&
-      !contains(dataRoot, resolved(value, input.realpath)) &&
+      !contains(dataRoot, resolve(value)) &&
       !(
         key === 'socket' &&
         input.derivedSocket &&
-        resolved(value, input.realpath) ===
-          resolved(input.derivedSocket, input.realpath)
+        resolve(value) === resolve(input.derivedSocket)
       ),
   );
   if (outside.length) {
@@ -158,11 +225,7 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
         'Stop the old daemon and restart it using the intended CLI installation.',
     });
   }
-  if (
-    input.daemonBinary &&
-    binary &&
-    resolved(input.daemonBinary, input.realpath) !== binary
-  ) {
+  if (input.daemonBinary && binary && resolve(input.daemonBinary) !== binary) {
     findings.push({
       code: 'daemon-binary-mismatch',
       detail: `Daemon binary ${input.daemonBinary} differs from CLI ${binary}.`,
@@ -170,15 +233,28 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
         'Stop the daemon and restart it using the intended CLI installation.',
     });
   }
-  if (
-    input.daemonDataRoot &&
-    resolved(input.daemonDataRoot, input.realpath) !== dataRoot
-  ) {
+  if (input.daemonDataRoot && resolve(input.daemonDataRoot) !== dataRoot) {
     findings.push({
       code: 'daemon-root-mismatch',
       detail: `Daemon data root ${input.daemonDataRoot} differs from CLI data root ${input.dataRoot.path}.`,
       remediation:
         'Align HOME and XDG_DATA_HOME for the CLI, hooks and daemon, then restart the daemon and sessions.',
+    });
+  }
+  // The in-memory locator has no filesystem identity.
+  if (
+    input.daemonDbPath &&
+    input.dbPath &&
+    input.daemonDbPath !== input.dbPath &&
+    (input.daemonDbPath === ':memory:' ||
+      input.dbPath === ':memory:' ||
+      resolve(input.daemonDbPath) !== resolve(input.dbPath))
+  ) {
+    findings.push({
+      code: 'daemon-db-mismatch',
+      detail: `The daemon opened ${input.daemonDbPath}; the current configuration selects ${input.dbPath}.`,
+      remediation:
+        'Check AGENTMONITORS_DB and the workspace db entry in .claude/agentmonitors.local.md on both launches. Restart the daemon with the intended database path.',
     });
   }
   return {
@@ -205,6 +281,7 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
     daemon: {
       binary: input.daemonBinary ?? null,
       dataRoot: input.daemonDataRoot ?? null,
+      db: input.daemonDbPath ?? null,
     },
     findings,
   };
@@ -218,7 +295,7 @@ export function renderEnvironment(report: EnvironmentReport): string {
     `  Data root: ${report.dataRoot.path} (${report.dataRoot.source})`,
     `  Selected socket: ${report.selectedPaths.socket ?? 'unknown'}; db: ${report.selectedPaths.db ?? 'unknown'}`,
     `  local.md socket: ${report.localPins.socket ?? 'not pinned'}; db: ${report.localPins.db ?? 'not pinned'}`,
-    `  Daemon: binary ${report.daemon.binary ?? 'unknown'}; data root ${report.daemon.dataRoot ?? 'unknown'}`,
+    `  Daemon: binary ${report.daemon.binary ?? 'unknown'}; data root ${report.daemon.dataRoot ?? 'unknown'}; database ${report.daemon.db ?? 'unknown'}`,
     `  Versions: CLI ${report.versions.cli}; daemon ${report.versions.daemon ?? 'unknown'}; channel ${report.versions.channel ?? 'unknown'}`,
     ...report.findings.flatMap((finding) => [
       `  Warning [${finding.code}]: ${finding.detail}`,
@@ -236,7 +313,9 @@ export function lookupExecutable(
     const candidate = path.resolve(dir || '.', name);
     try {
       accessSync(candidate, constants.X_OK);
-      return candidate;
+      if (statSync(candidate).isFile()) {
+        return candidate;
+      }
     } catch {
       /* Continue through PATH. */
     }
@@ -249,8 +328,16 @@ export const environmentSystem = {
   readFile: (file: string): string => {
     const fd = openSync(file, 'r');
     try {
-      const buffer = Buffer.alloc(4096);
+      // A truncated shell launcher cannot prove the final exec is unconditional.
+      const buffer = Buffer.alloc(4097);
       const length = readSync(fd, buffer, 0, buffer.length, 0);
+      if (length === buffer.length) {
+        const firstLine = buffer
+          .subarray(0, length)
+          .toString('utf8')
+          .split('\n', 1)[0];
+        return firstLine ?? '';
+      }
       return buffer.toString('utf8', 0, length);
     } finally {
       closeSync(fd);

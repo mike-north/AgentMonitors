@@ -17,6 +17,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -6217,6 +6218,39 @@ Handle it.
       netSuppressed: 0,
     });
     expect(report.summary.passed + report.summary.failed).toBeGreaterThan(0);
+  });
+
+  it('reports the database opened at daemon startup after the workspace pin changes', async () => {
+    const dir = path.join(tempDir, 'doctor-live-database-pin');
+    const monitorsDir = path.join(dir, '.claude', 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    const socket = doctorSocket('live-db');
+    const oldDb = path.join(dir, 'old.db');
+    const newDb = path.join(dir, 'new.db');
+    const env = { XDG_DATA_HOME: dir, AGENTMONITORS_DB: '' };
+    writeLocalState(dir, { enabled: true, socket, db: oldDb });
+    const daemon = await startDaemon(monitorsDir, dir, env, socket);
+    try {
+      writeLocalState(dir, { enabled: true, socket, db: newDb });
+      const result = runWithEnv(
+        ['doctor', '--workspace', dir, '--json'],
+        env,
+        dir,
+      );
+      const { environment } = JSON.parse(result.stdout);
+      expect(environment.selectedPaths.db).toBe(newDb);
+      expect(environment.daemon.db).toBe(realpathSync(oldDb));
+      expect(environment.findings).toContainEqual(
+        expect.objectContaining({
+          code: 'daemon-db-mismatch',
+          remediation: expect.stringContaining('Restart the daemon'),
+        }),
+      );
+      expect(existsSync(newDb)).toBe(false);
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
   });
 
   // --- Issue #373 criterion 1/3: rollup matches ground truth against a LIVE

@@ -1,5 +1,19 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { collectEnvironment, renderEnvironment } from './doctor-environment.js';
+import {
+  collectEnvironment,
+  environmentSystem,
+  lookupExecutable,
+  renderEnvironment,
+} from './doctor-environment.js';
 import { resolveDataRootInfo } from './workspace-paths.js';
 
 /** An ordinary installation and durable workspace, independent of the host. */
@@ -32,13 +46,27 @@ describe('environment report', () => {
     });
   });
   it.each([
-    ['binary-wrapper', { readFile: (_path: string) => '#!/bin/sh\n' }],
+    [
+      'binary-wrapper',
+      {
+        lookup: () => '/opt/bin/agentmonitors',
+        readFile: () => '#!/bin/sh\nexec node "/other/dist/index.cjs" "$@"\n',
+      },
+    ],
     [
       'data-root-temporary',
       { dataRoot: { path: '/tmp/sandbox', source: 'env' as const } },
     ],
     ['local-path-mismatch', { localState: { enabled: true, db: '/other/db' } }],
     ['daemon-version-mismatch', { daemonVersion: '0.9.0' }],
+    [
+      'daemon-db-mismatch',
+      {
+        dbPath: '/home/user/.local/share/new.db',
+        daemonDbPath: '/home/user/.local/share/old.db',
+      },
+    ],
+    ['database-temporary', { dbPath: '/tmp/actual.db' }],
   ])('reports %s with a repair in text and JSON', (name, change) => {
     const report = collectEnvironment({ ...clean, ...change });
     const finding = report.findings.find((item) => item.code === name);
@@ -66,10 +94,9 @@ describe('environment report', () => {
       ...clean,
       localState: { enabled: true, socket: '/tmp/private/derived.sock' },
       derivedSocket: '/tmp/private/derived.sock',
+      socketPath: '/tmp/private/derived.sock',
     });
-    expect(report.findings.map((finding) => finding.code)).not.toContain(
-      'local-path-mismatch',
-    );
+    expect(report.findings).toEqual([]);
   });
 
   it('identifies a daemon running from another root or installation', () => {
@@ -87,17 +114,85 @@ describe('environment report', () => {
     expect(renderEnvironment(report)).toContain('/other/data');
   });
 
-  it('reports a shell wrapper selected by PATH even when node reports its target', () => {
+  it.each([
+    '#!/bin/sh\nexec node "/opt/agentmonitors/dist/index.cjs" "$@"\n',
+    '#!/bin/sh\nbasedir=$(dirname "$0")\nexec node "$basedir/../agentmonitors/dist/index.cjs" "$@"\n',
+    '#!/bin/sh\nexit 1\n',
+  ])(
+    'does not infer a different installation from a shell entry: %j',
+    (script) => {
+      const report = collectEnvironment({
+        ...clean,
+        lookup: () => '/opt/bin/agentmonitors',
+        readFile: () => script,
+      });
+      expect(report.findings).toEqual([]);
+    },
+  );
+
+  it('reports an explicit environment override even when the wrapper forwards to this CLI', () => {
     const report = collectEnvironment({
       ...clean,
       lookup: () => '/opt/bin/agentmonitors',
-      readFile: (p: string) =>
-        p === '/opt/bin/agentmonitors'
-          ? '#!/bin/sh\n'
-          : '#!/usr/bin/env node\n',
+      readFile: () =>
+        '#!/bin/sh\nexport XDG_DATA_HOME="/other data"\nexec node "/opt/agentmonitors/dist/index.cjs" "$@"\n',
     });
-    expect(report.findings.map((finding) => finding.code)).toContain(
-      'binary-wrapper',
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({
+        code: 'binary-wrapper',
+        detail: expect.stringContaining('XDG_DATA_HOME'),
+      }),
     );
+  });
+
+  it('resolves an existing alias behind multiple missing path components', ({
+    onTestFinished,
+  }) => {
+    const fixture = mkdtempSync(path.join(tmpdir(), 'doctor-ancestor-'));
+    onTestFinished(() => rmSync(fixture, { recursive: true, force: true }));
+    const temp = path.join(fixture, 'temp');
+    mkdirSync(temp);
+    const alias = path.join(fixture, 'alias');
+    symlinkSync(temp, alias);
+    const root = path.join(alias, 'missing', 'data');
+    const report = collectEnvironment({
+      ...clean,
+      dataRoot: { path: root, source: 'env' },
+      localState: { enabled: true },
+      tempRoots: [temp],
+      realpath: environmentSystem.realpath,
+    });
+    expect(report.findings.map(({ code }) => code)).toEqual([
+      'data-root-temporary',
+    ]);
+  });
+
+  it('does not compare an in-memory database name as a filesystem path', () => {
+    const report = collectEnvironment({
+      ...clean,
+      dbPath: ':memory:',
+      daemonDbPath: path.resolve(':memory:'),
+    });
+    expect(report.findings.map(({ code }) => code)).toContain(
+      'daemon-db-mismatch',
+    );
+  });
+
+  it('skips a directory on PATH and follows an executable symlink', ({
+    onTestFinished,
+  }) => {
+    const fixture = mkdtempSync(path.join(tmpdir(), 'doctor-path-'));
+    onTestFinished(() => rmSync(fixture, { recursive: true, force: true }));
+    const first = path.join(fixture, 'first');
+    const second = path.join(fixture, 'second');
+    mkdirSync(path.join(first, 'agentmonitors'), { recursive: true });
+    mkdirSync(second);
+    const target = path.join(fixture, 'cli');
+    writeFileSync(target, '#!/usr/bin/env node\n', { mode: 0o755 });
+    const bin = path.join(second, 'agentmonitors');
+    symlinkSync(target, bin);
+    expect(
+      lookupExecutable('agentmonitors', [first, second].join(path.delimiter)),
+    ).toBe(bin);
   });
 });

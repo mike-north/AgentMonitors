@@ -42,6 +42,7 @@ import {
 import {
   resolveDataRoot,
   resolveDataRootInfo,
+  resolvePathIdentity,
   workspacePaths,
 } from '../workspace-paths.js';
 import {
@@ -1501,6 +1502,7 @@ export const doctorCommand = new Command('doctor')
           ),
         );
 
+        const diagnosedCli = environment.binary.resolved;
         const health = computeTransportHealth({
           workspacePath: workspace,
           workspaceEnabled: state.enabled,
@@ -1536,6 +1538,18 @@ export const doctorCommand = new Command('doctor')
           diagnoses,
           diagnosisUnavailableSessionIds: unavailableSessionIds,
           cliVersion: getCliVersion(),
+          ...(diagnosedCli
+            ? {
+                expectedCli: {
+                  path: diagnosedCli,
+                  matches: (recordedPath: string) =>
+                    resolvePathIdentity(
+                      recordedPath,
+                      environmentSystem.realpath,
+                    ) === diagnosedCli,
+                },
+              }
+            : {}),
           // Supplied by the caller, not read inside `computeTransportHealth`
           // (issue #425 review): the function's own doc claims purity ("every
           // value is passed in"), but reading `os.homedir()`/`resolveDataRoot()`
@@ -1565,6 +1579,7 @@ export const doctorCommand = new Command('doctor')
           daemonVersion: daemonRunning ? report.daemonVersion : undefined,
           daemonBinary: daemonRunning ? report.daemonBinary : undefined,
           daemonDataRoot: daemonRunning ? report.daemonDataRoot : undefined,
+          daemonDbPath: daemonRunning ? report.daemonDbPath : undefined,
           socketPath,
           dbPath,
           derivedSocket,

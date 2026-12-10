@@ -75,6 +75,8 @@ interface DaemonResponse {
 
 export interface DaemonServerOptions {
   runtime: AgentMonitorRuntime;
+  /** Startup database locator of this runtime, once known by its owner. */
+  dbPath?: string;
   socketPath: string;
   onStop?: () => void;
   /** Read daemon-local Codex verification state for the report's active lead sessions. */
@@ -606,6 +608,7 @@ function ensureOwnerPrivateTmpDir(dir: string): void {
 
 export function createDaemonServer({
   runtime,
+  dbPath,
   socketPath,
   onStop,
   reapAfterMs,
@@ -720,6 +723,7 @@ export function createDaemonServer({
         .then(() =>
           daemonMethods[request.method].dispatch(request.params, {
             runtime,
+            dbPath,
             stop,
             reapAfterMs: reapAfterMs ?? 0,
             codexDeliveryStatus,
