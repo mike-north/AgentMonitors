@@ -58,6 +58,41 @@ const everyMinute = "cadence:\n  cron: '* * * * *'\n";
 const noon = "cadence:\n  cron: '0 12 * * *'\n";
 
 describe('durable monitor cadence', () => {
+  it.each([NaN, -1, Infinity, 0])(
+    'keeps observing on the fallback cadence with an invalid source default of %s',
+    async (defaultPollMs) => {
+      define('invalid-default');
+      const { runtime, observe } = open({ defaultPollMs });
+      const start = Date.now();
+      for (const elapsedMs of [0, 5_000, 10_000, 29_999]) {
+        vi.setSystemTime(start + elapsedMs);
+        await runtime.tick(monitors, workspace);
+      }
+      expect(observe).toHaveBeenCalledOnce();
+
+      const report = await runtime.explainMonitor({
+        monitorId: 'invalid-default',
+        monitorsDir: monitors,
+        workspacePath: workspace,
+      });
+      expect(
+        report.stages.find((stage) => stage.id === 'scheduling'),
+      ).toMatchObject({
+        details: {
+          due: false,
+          nextPollMs: 30_000,
+          nextDueAt: new Date(start + 30_000).toISOString(),
+        },
+      });
+
+      for (const elapsedMs of [30_000, 60_000]) {
+        vi.setSystemTime(start + elapsedMs);
+        await runtime.tick(monitors, workspace);
+      }
+      expect(observe).toHaveBeenCalledTimes(3);
+    },
+  );
+
   it('does not reacquire a failed cron minute after reopening and preserves the checkpoint', async () => {
     define('cron', '', everyMinute);
     const observe = vi.fn(async () => {

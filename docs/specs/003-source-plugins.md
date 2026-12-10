@@ -49,7 +49,7 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
 | -------------------------- | ---------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `name`                     | `readonly string`                  | Yes      | Unique kebab-case plugin name. Matches `watch.type` in `MONITOR.md`.                                                   |
 | `scopeSchema`              | `readonly JsonSchema`              | Yes      | JSON Schema fragment describing this source's per-source config (the `watch:` block minus `type`).                     |
-| `defaultPollMs`            | `readonly number?`                 | No       | Default observation interval in milliseconds. The runtime uses 30 seconds when absent (002 §2.1).                      |
+| `defaultPollMs`            | `readonly number?`                 | No       | Finite, positive default observation interval in milliseconds. Missing or invalid values use the fallback in 002 §2.1. |
 | `stateful`                 | `readonly boolean?`                | No       | If `true`, the first successful call establishes a baseline (PP6). Defaults to `false` when absent.                    |
 | `observe(config, context)` | `Promise<ObservationResult>`       | Yes      | One-shot observation: check for changes and return any observations.                                                   |
 | `watchMode`                | `readonly ('pull' \| 'push')?`     | No       | Chooses pull-driven watching or a push subscription. Defaults to push.                                                 |
@@ -1282,7 +1282,7 @@ watch:
 ```
 
 Optional source field: `label` (string). The source emits a tick when called. Its monitor
-can set an interval or cron through `cadence`, and defaults to a one-minute interval. Legacy
+can set an interval or cron through `cadence`, and defaults to a five-minute interval. Legacy
 `watch.cron` and `watch.timezone` remain supported by the runtime and carry through to
 the historical observation metadata.
 

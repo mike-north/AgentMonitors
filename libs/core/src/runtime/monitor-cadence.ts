@@ -1,8 +1,14 @@
 import { parseDuration } from '../notify/notifier.js';
 import type { ObservationSource } from '../observation/types.js';
 import type { MonitorFrontmatter } from '../schema/types.js';
+import { schedulingDefaults } from './scheduling-defaults.js';
 
 const DEFAULT_POLL_MS = 30_000;
+// These sources already had five-minute intervals before they supplied metadata.
+const LEGACY_SOURCE_DEFAULTS = new Map<string, number>([
+  ['api-poll', schedulingDefaults.apiPollMs],
+  ['schedule', schedulingDefaults.defaultPollMs],
+]);
 
 /** The effective observation cadence for an authored monitor. @public */
 export type MonitorCadence =
@@ -44,7 +50,13 @@ export function resolveMonitorCadence(
       description: `every ${interval}`,
     };
   }
-  const intervalMs = source?.defaultPollMs ?? DEFAULT_POLL_MS;
+  const sourceDefault = source?.defaultPollMs;
+  const intervalMs =
+    typeof sourceDefault === 'number' &&
+    Number.isFinite(sourceDefault) &&
+    sourceDefault > 0
+      ? sourceDefault
+      : (LEGACY_SOURCE_DEFAULTS.get(watch.type) ?? DEFAULT_POLL_MS);
   return {
     kind: 'interval',
     intervalMs,

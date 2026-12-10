@@ -969,8 +969,8 @@ boundaries with source side effects, sibling progress, and restart recovery.
 
 An interval monitor is due when its effective interval has elapsed since its last acquisition
 attempt. The runtime **MUST** use the monitor's configured cadence when present, including legacy
-settings (001 §3.1). Otherwise it uses the source's `defaultPollMs`, with a 30-second fallback
-for plugins that omit it. The bundled source defaults are:
+settings (001 §3.1). Otherwise it uses the source's `defaultPollMs` when the value is finite and
+positive. The bundled source defaults are:
 
 | Source             | Default interval |
 | ------------------ | ---------------- |
@@ -978,12 +978,21 @@ for plugins that omit it. The bundled source defaults are:
 | `api-poll`         | 5 minutes        |
 | `command-poll`     | 30 seconds       |
 | `incoming-changes` | 30 seconds       |
-| `schedule`         | 1 minute         |
+| `schedule`         | 5 minutes        |
+
+When a plugin omits `defaultPollMs` or declares an invalid value, the cadence resolver uses a
+30-second fallback for generic sources and five minutes for `api-poll` and `schedule`. For example,
+an older `api-poll` plugin without this field retains its five-minute interval, and a bare `schedule`
+monitor retains the five-minute interval it used when bare schedules were introduced in #768.
+The public `resolveMonitorCadence(frontmatter)` call uses the same fallbacks when source metadata
+is unavailable.
 
 Monitors are scheduled independently by workspace, monitor id, and source scope. A target edit
 can start on its own cadence immediately. Returning to a previous target preserves that target's
-acquisition clock. `apps/cli/src/source-cadence.test.ts` checks both default and authored intervals
-for each bundled source, including the tick immediately before the next acquisition is due.
+acquisition clock. `apps/cli/src/source-cadence.test.ts` checks default and authored intervals for
+each bundled source, HTTP requests from an older API source, and emissions from a bare schedule.
+`libs/core/src/runtime/monitor-cadence.test.ts` checks that invalid plugin defaults fall back cleanly in
+acquisition and explain output.
 
 ### 2.2 Cron scheduling
 

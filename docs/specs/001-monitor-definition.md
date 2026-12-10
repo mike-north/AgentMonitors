@@ -164,8 +164,8 @@ Source schemas may also define an `interval` attribute, including through `patte
 validates that attribute against the source schema and recognizes only duration strings as the
 legacy cadence alias. A source that does not declare an `interval` attribute accepts a duration
 string there.
-When neither a cadence block nor a legacy schedule or interval is present, the runtime uses the
-[source's default interval](./002-runtime-delivery.md#21-due-scheduling). For example, a
+When neither a cadence block nor a legacy schedule or interval is present, the runtime resolves the
+[effective default interval](./002-runtime-delivery.md#21-due-scheduling). For example, a
 `file-fingerprint` monitor defaults to 30 seconds and can set `cadence.interval: 10s` to check
 more frequently. The daemon wakes on its own loop interval and admits each monitor independently.
 
