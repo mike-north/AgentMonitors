@@ -5,9 +5,8 @@ renames `inbox_items` to `legacy_inbox_items` in both database locations, even w
 The archive preserves rows written by the former `InboxService` API, including acknowledgement
 history, and is available through SQLite with `SELECT * FROM legacy_inbox_items;`.
 A pre-existing table, index, or view using the archive name blocks the upgrade with a diagnostic
-identifying the database and each conflict. Triggers keep their separate namespace. Recover a view
-by recreating it under a new name, recreating dependent views with the new reference, and dropping
-the old definition in one transaction before reopening.
+identifying the database and each conflict. Triggers keep their separate namespace. Rename or
+recreate the conflicting objects under different names, preserving any dependents, then reopen.
 Pre-ledger releases can recreate an empty `inbox_items` table that the current runtime ignores.
 
 With the daemon running, use `events list --session <id> --unread` and

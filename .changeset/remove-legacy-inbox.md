@@ -16,8 +16,6 @@ their acknowledgement timestamps. Open the upgraded database in SQLite to read t
 SELECT * FROM legacy_inbox_items;
 ```
 
-If a table, index, or view already uses the name `legacy_inbox_items`, the upgrade reports
-the database path and each conflicting name and type. Rename a conflicting table or recreate
-a conflicting index under a new name. For a view, recreate it under a new name, recreate any
-views that reference it to use the new name, and drop the old definition in the same
-transaction. Then reopen the database.
+If a table, index, or view already uses the reserved name `legacy_inbox_items`, the upgrade
+reports the database path and each conflicting name and type. Rename or recreate each
+conflicting object under a different name, preserving any dependents, then reopen the database.

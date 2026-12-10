@@ -242,20 +242,13 @@ function readSchemaVersion(sqlite: BetterSQLiteClient): number | undefined {
   return version;
 }
 
-const inboxArchiveRecovery = {
-  table: 'Rename the conflicting table, or drop it if it is no longer needed.',
-  index:
-    'Recreate the conflicting index under a new name, or drop it if it is no longer needed.',
-  view: 'In one transaction, recreate the conflicting view under a new name, recreate any views that reference it to use the new name, and drop the old view definition.',
-} as const;
-
 function checkPendingInboxArchive(
   sqlite: BetterSQLiteClient,
   version: number,
 ): void {
   if (version >= inboxArchiveVersion) return;
   const conflicts = sqlite
-    .prepare<[], { name: string; type: keyof typeof inboxArchiveRecovery }>(
+    .prepare<[], { name: string; type: string }>(
       `SELECT name, type FROM main.sqlite_schema
        WHERE name = 'legacy_inbox_items' COLLATE NOCASE
          AND type IN ('table', 'index', 'view')
@@ -271,11 +264,8 @@ function checkPendingInboxArchive(
     const objects = conflicts
       .map(({ type, name }) => `${type} "${name}"`)
       .join(', ');
-    const recovery = conflicts
-      .map(({ type }) => inboxArchiveRecovery[type])
-      .join(' ');
     throw new Error(
-      `Database ${sqlite.name} cannot archive inbox items because the archive name is in use by ${objects}. ${recovery} Then reopen the database.`,
+      `Database ${sqlite.name} reserves legacy_inbox_items for the removed inbox archive. Rename or recreate ${objects} under a different name, preserving any dependent objects, then reopen the database.`,
     );
   }
 }

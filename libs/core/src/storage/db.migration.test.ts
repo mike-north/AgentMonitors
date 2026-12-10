@@ -655,8 +655,6 @@ describe('workspace schema ledger (002 §3.2)', () => {
       name: 'Legacy_Inbox_Items',
       version: 0,
       setup: `CREATE TABLE Legacy_Inbox_Items AS SELECT * FROM inbox_items`,
-      instructions:
-        'Rename the conflicting table, or drop it if it is no longer needed.',
       recover: 'ALTER TABLE Legacy_Inbox_Items RENAME TO operator_inbox_backup',
       recoveredName: 'operator_inbox_backup',
     },
@@ -665,8 +663,6 @@ describe('workspace schema ledger (002 §3.2)', () => {
       name: 'legacy_inbox_items',
       version: 1,
       setup: 'CREATE INDEX legacy_inbox_items ON inbox_items (state)',
-      instructions:
-        'Recreate the conflicting index under a new name, or drop it if it is no longer needed.',
       recover: `
         DROP INDEX legacy_inbox_items;
         CREATE INDEX operator_inbox_state ON inbox_items (state);
@@ -675,7 +671,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     },
   ])(
     'refuses a version $version inbox archive name collision with a $type and upgrades after recovery',
-    ({ type, name, version, setup, instructions, recover, recoveredName }) => {
+    ({ type, name, version, setup, recover, recoveredName }) => {
       const filename = tempDbPath();
       const previous =
         version === 0 ? migrationClient(filename) : versionOneClient(filename);
@@ -692,7 +688,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
       const before = retainedMigrationState(previous);
 
       expect(() => migrationClient(filename)).toThrow(
-        `Database ${previous.name} cannot archive inbox items because the archive name is in use by ${type} "${name}". ${instructions} Then reopen the database.`,
+        `Database ${previous.name} reserves legacy_inbox_items for the removed inbox archive. Rename or recreate ${type} "${name}" under a different name, preserving any dependent objects, then reopen the database.`,
       );
       expect(retainedMigrationState(previous)).toEqual(before);
 
@@ -774,7 +770,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const viewRows = previous.prepare('SELECT * FROM operator_consumer').all();
 
     expect(() => migrationClient(filename)).toThrow(
-      `Database ${previous.name} cannot archive inbox items because the archive name is in use by view "Legacy_Inbox_Items". In one transaction, recreate the conflicting view under a new name, recreate any views that reference it to use the new name, and drop the old view definition. Then reopen the database.`,
+      `Database ${previous.name} reserves legacy_inbox_items for the removed inbox archive. Rename or recreate view "Legacy_Inbox_Items" under a different name, preserving any dependent objects, then reopen the database.`,
     );
     expect(retainedMigrationState(previous)).toEqual(before);
 

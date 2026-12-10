@@ -1729,10 +1729,8 @@ writer lock. Triggers occupy a separate namespace and survive the archive rename
 name is already in use when opening a pre-upgrade database, the opener MUST preserve the database
 and report the database path, each conflicting object's name and type, and how to proceed.
 
-To recover, rename a conflicting table or recreate a conflicting index under a new name.
-To preserve a conflicting view, recreate it under a new name, recreate any views that reference
-it to use the new name, and drop the old definition in the same transaction. Reopen the database
-after the recovery.
+The archive reserves the name `legacy_inbox_items`. Rename or recreate each conflicting object
+under a different name, preserving any dependents, then reopen the database.
 
 Rows written through the removed `InboxService` API stay in the archive with their original
 lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.

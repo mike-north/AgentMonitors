@@ -964,9 +964,9 @@ both tables and retained named indexes still attached to the archive. The curren
 both tables as it found them.
 An existing table, index, or view whose name matches `legacy_inbox_items` case-insensitively blocks
 the upgrade. The refusal identifies the path, names, types and recovery while preserving the schema,
-rows, journal mode and ledger. The same file upgrades after recovery, including when a view and
-its dependent view are recreated in one transaction. A same-named trigger survives the upgrade
-and still fires on updates to the archive.
+rows, journal mode and ledger. The same file upgrades once the operator resolves the collision
+and preserves its dependent objects. A same-named trigger survives the upgrade and still fires on
+updates to the archive.
 Pre-ledger databases with arbitrary SQLite `user_version` values retain their headers and rows.
 A case-insensitive ledger name collision with an incompatible schema is refused without changing
 the operator table, workspace schema, or retained rows. A correctly shaped ledger with a
