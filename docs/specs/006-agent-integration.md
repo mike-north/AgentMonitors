@@ -2212,6 +2212,8 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   daemon's own socket, including when multiple daemons share a workspace. For a record written by
   an older channel with a relative socket and no writer working directory, the reaper accepts a
   matching workspace because the socket binding cannot be determined from the record.
+  Restart channels after upgrading to prevent older processes from deleting a live heartbeat
+  after a wall-clock change.
 - **A channel-only exemption never sets `hasSeenSession`.** That flag specifically means an actual
   session has been open, and gates the boot-grace window ([002 §10.2](./002-runtime-delivery.md)). A
   channel can attach before any session registers; if it then detaches cleanly before a session ever
@@ -2226,10 +2228,12 @@ is attached, even after the session it serves has gone dormant. The reaping cont
 - **Binding comparisons preserve filesystem identity.** Native path
   resolution follows symlinks before interpreting parent components. If a socket is absent, the
   comparison resolves its parent directory and appends the socket name. If neither identity can be
-  resolved for a path, that path uses its normalized absolute spelling. The reaper compares
-  identical spellings directly, resolves other spellings asynchronously, and checks the socket
-  before resolving workspace aliases. Lookups for shared paths are reused within a scan. `doctor`
-  reports a socket mismatch when the workspace identities match and the socket identities differ.
+  resolved for a path because a lookup fails, that path uses its normalized absolute spelling.
+  The reaper compares identical spellings directly, resolves other spellings asynchronously,
+  and verifies the workspace before looking up the socket. Each scan shares one 50 ms path
+  lookup budget and reuses lookups for shared paths within that budget. A lookup timeout skips
+  the record for that scan. Shutdown interrupts the wait. `doctor` reports a socket mismatch
+  when the workspace identities match and the socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 

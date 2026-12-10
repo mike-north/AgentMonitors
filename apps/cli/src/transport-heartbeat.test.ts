@@ -1824,7 +1824,7 @@ describe('heartbeat binding', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
-    'skips unrelated workspace lookups and shares asynchronous alias lookups per scan',
+    'skips sockets for distinct workspaces and shares asynchronous alias lookups per scan',
     async () => {
       const workspacePath = path.join(dataHome, 'workspace');
       const socketPath = path.join(workspacePath, 'daemon.sock');
@@ -1859,12 +1859,10 @@ describe('heartbeat binding', () => {
         );
       await expect(scans()).resolves.toEqual([same, same, aliased, aliased]);
       expect(native).not.toHaveBeenCalled();
-      const otherWorkspaces = new Set(
-        others.map((record) => record.workspacePath),
-      );
+      const otherSockets = new Set(others.map((record) => record.socketPath));
       expect(
         asyncRealpath.mock.calls.filter(([candidate]) =>
-          otherWorkspaces.has(String(candidate)),
+          otherSockets.has(String(candidate)),
         ),
       ).toHaveLength(0);
       for (const value of [workspacePath, socketPath, alias, socketAlias]) {
@@ -1876,6 +1874,38 @@ describe('heartbeat binding', () => {
       expect(
         asyncRealpath.mock.calls.filter(([candidate]) => candidate === alias),
       ).toHaveLength(2);
+    },
+  );
+
+  it.each(['workspacePath', 'socketPath'] as const)(
+    'skips a timed-out %s alias while retaining an exact match',
+    async (field) => {
+      const workspacePath = path.join(dataHome, 'workspace');
+      const socketPath = path.join(workspacePath, 'daemon.sock');
+      const binding = { workspacePath, socketPath };
+      const exact = heartbeat(binding);
+      const aliasPath = `${path.dirname(binding[field])}${path.sep}.${path.sep}${path.basename(binding[field])}`;
+      const alias = heartbeat({ ...binding, [field]: aliasPath });
+      const { promise: pendingLookup, resolve } =
+        Promise.withResolvers<string>();
+      vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) =>
+        value === aliasPath ? pendingLookup : String(value),
+      );
+      vi.useFakeTimers();
+      let matched: TransportHeartbeat[] | undefined;
+      const matches = matchingChannelHeartbeats([exact, alias], binding).then(
+        (records) => {
+          matched = records;
+        },
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(50);
+        expect(matched).toEqual([exact]);
+      } finally {
+        resolve(binding[field]);
+        vi.useRealTimers();
+        await matches;
+      }
     },
   );
 

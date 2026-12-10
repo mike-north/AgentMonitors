@@ -547,11 +547,13 @@ async function runOwnedLoop(
             : undefined;
         const matchingRecords =
           heartbeatScan && !heartbeatScan.readFailed
-            ? await matchingChannelHeartbeats(heartbeatScan.records, {
-                workspacePath,
-                socketPath,
-              })
+            ? await matchingChannelHeartbeats(
+                heartbeatScan.records,
+                { workspacePath, socketPath },
+                shutdown.signal,
+              )
             : [];
+        if (isStoppingRequested()) break;
         const workspaceSessions = runtime
           .listSessions()
           .filter((s) => s.workspacePath === workspacePath);

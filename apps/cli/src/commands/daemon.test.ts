@@ -318,7 +318,9 @@ describe('runLoop — channel lease deadlines', () => {
         hostSessionId?: string,
       ) => void;
       remove: () => void;
+      requestStop: () => void;
       stoppedAt: () => number | undefined;
+      ticksStarted: () => number;
       workspacePath: string;
       socketPath: string;
     }) => Promise<void>,
@@ -334,6 +336,7 @@ describe('runLoop — channel lease deadlines', () => {
     vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
     let stop: (() => void) | undefined;
     let stoppedAt: number | undefined;
+    let ticksStarted = 0;
     vi.spyOn(daemonIpc, 'createDaemonServer').mockImplementation(
       ({ runtime, onStop }) => ({
         listen: async () => {
@@ -346,11 +349,14 @@ describe('runLoop — channel lease deadlines', () => {
             hookStatePath: path.join(workspacePath, 'hook-state.json'),
           });
           runtime.closeSession(session.id);
-          vi.spyOn(runtime, 'tick').mockResolvedValue({
-            evaluatedMonitors: [],
-            emittedEventIds: [],
-            erroredObservations: [],
-            skippedMonitors: [],
+          vi.spyOn(runtime, 'tick').mockImplementation(async () => {
+            ticksStarted += 1;
+            return {
+              evaluatedMonitors: [],
+              emittedEventIds: [],
+              erroredObservations: [],
+              skippedMonitors: [],
+            };
           });
         },
         close: async () => {
@@ -391,7 +397,9 @@ describe('runLoop — channel lease deadlines', () => {
             workspacePath,
             hostSessionId: 'channel',
           }),
+        requestStop: () => stop?.(),
         stoppedAt: () => stoppedAt,
+        ticksStarted: () => ticksStarted,
         workspacePath,
         socketPath,
       });
@@ -404,6 +412,75 @@ describe('runLoop — channel lease deadlines', () => {
       }
     }
   }
+
+  it.each(['idle reap', 'requested shutdown'])(
+    'completes %s with a stalled unrelated workspace',
+    async (outcome) => {
+      await withDormantSession(
+        async ({
+          requestStop,
+          stoppedAt,
+          ticksStarted,
+          workspacePath,
+          socketPath,
+        }) => {
+          const stalledWorkspace = path.join(
+            workspacePath,
+            'stalled-workspace',
+          );
+          const otherWorkspace = path.join(workspacePath, 'other-workspace');
+          const unrelatedSocket = path.join(otherWorkspace, 'daemon.sock');
+          mkdirSync(otherWorkspace);
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: stalledWorkspace,
+            socketPath,
+            hostSessionId: 'stalled-workspace',
+          });
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: otherWorkspace,
+            socketPath: unrelatedSocket,
+            hostSessionId: 'other-workspace',
+          });
+
+          const { promise: pendingLookup, resolve } =
+            Promise.withResolvers<string>();
+          const realpath = vi
+            .spyOn(fsPromises, 'realpath')
+            .mockImplementation(async (value) => {
+              if (value === stalledWorkspace || value === unrelatedSocket) {
+                return pendingLookup;
+              }
+              return fs.realpathSync.native(value);
+            });
+          try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(ticksStarted()).toBe(1);
+            expect(realpath).toHaveBeenCalledWith(stalledWorkspace);
+            expect(realpath).not.toHaveBeenCalledWith(unrelatedSocket);
+            if (outcome === 'requested shutdown') {
+              requestStop();
+              await vi.advanceTimersByTimeAsync(0);
+              expect(stoppedAt()).toBe(0);
+            } else {
+              await vi.advanceTimersByTimeAsync(pollMs + 50);
+              expect(ticksStarted()).toBe(2);
+              expect(stoppedAt()).toBe(pollMs + 50);
+              expect(
+                realpath.mock.calls.filter(
+                  ([value]) => value === stalledWorkspace,
+                ),
+              ).toHaveLength(1);
+            }
+          } finally {
+            // Unblock teardown if an assertion fails while the lookup is pending.
+            resolve(stalledWorkspace);
+          }
+        },
+      );
+    },
+  );
 
   it('honors the remaining stale grace for a dead writer and after record removal', async () => {
     await withDormantSession(async ({ write, remove, stoppedAt }) => {

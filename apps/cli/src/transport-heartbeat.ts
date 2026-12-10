@@ -1020,65 +1020,101 @@ export function heartbeatBindingMismatch(
     : 'socket';
 }
 
+const CHANNEL_BINDING_LOOKUP_TIMEOUT_MS = 50;
+// Native realpath cannot be cancelled. Do not queue another request for a
+// timed-out path while the original request is still pending.
+const pendingChannelRealpaths = new Set<string>();
+
 /**
- * Find channel records bound to the daemon without synchronous path lookups.
+ * Find channel records bound to the daemon within a shared lookup deadline.
  * @internal
  */
 export async function matchingChannelHeartbeats(
   records: ReadTransportHeartbeatsResult['records'],
   binding: { workspacePath: string; socketPath: string },
+  stopSignal?: AbortSignal,
 ): Promise<ReadTransportHeartbeatsResult['records']> {
-  // Cache in-flight lookups and failures for this scan. Different spellings
-  // can alias either binding path, so mismatched spellings need native lookup.
-  const realpaths = new Map<string, Promise<string | null>>();
-  const resolveNative = (absolute: string): Promise<string | null> => {
-    let resolved = realpaths.get(absolute);
-    if (resolved === undefined) {
-      resolved = realpath(absolute).catch(() => null);
-      realpaths.set(absolute, resolved);
+  if (stopSignal?.aborted) return [];
+  const unavailable = Symbol('path lookup unavailable');
+  const realpaths = new Map<
+    string,
+    Promise<string | null | typeof unavailable>
+  >();
+  let expired = false;
+  let timer: NodeJS.Timeout | undefined;
+  let expire!: () => void;
+  const deadline = new Promise<typeof unavailable>((resolve) => {
+    expire = () => {
+      expired = true;
+      resolve(unavailable);
+    };
+  });
+  const resolveNative = (absolute: string) => {
+    const cached = realpaths.get(absolute);
+    if (cached) return cached;
+    if (expired || pendingChannelRealpaths.has(absolute)) {
+      return Promise.resolve<typeof unavailable>(unavailable);
     }
-    return resolved;
+    timer ??= setTimeout(expire, CHANNEL_BINDING_LOOKUP_TIMEOUT_MS);
+    pendingChannelRealpaths.add(absolute);
+    const lookup = realpath(absolute)
+      .catch(() => null)
+      .finally(() => pendingChannelRealpaths.delete(absolute));
+    const result = Promise.race([lookup, deadline]);
+    realpaths.set(absolute, result);
+    return result;
   };
-  const resolveSocket = async (value: string): Promise<string> => {
+  const resolveSocket = async (value: string) => {
     const absolute = absoluteBindingPath(value);
-    return (
-      (await resolveNative(absolute)) ??
-      socketPathWithParent(
-        absolute,
-        await resolveNative(path.dirname(absolute)),
-      )
-    );
+    const resolved = await resolveNative(absolute);
+    if (resolved !== null) return resolved;
+    const parent = await resolveNative(path.dirname(absolute));
+    return parent === unavailable
+      ? parent
+      : socketPathWithParent(absolute, parent);
   };
-  const resolveWorkspace = async (value: string): Promise<string> => {
+  const resolveWorkspace = async (value: string) => {
     const absolute = absoluteBindingPath(value);
     return (await resolveNative(absolute)) ?? path.resolve(absolute);
   };
 
-  const matches = await Promise.all(
-    records.map(async (record) => {
-      if (record.transport !== 'channel') return false;
-      // Schema 1 writers used to store relative sockets without their cwd.
-      // Only the workspace can be verified for those records. Resolving the
-      // socket from the daemon's cwd could exclude a channel that reaches it.
-      if (
-        path.isAbsolute(record.socketPath) &&
-        record.socketPath !== binding.socketPath
-      ) {
+  stopSignal?.addEventListener('abort', expire, { once: true });
+  try {
+    const matches = await Promise.all(
+      records.map(async (record) => {
+        if (record.transport !== 'channel') return false;
+        if (record.workspacePath !== binding.workspacePath) {
+          const [channelWorkspace, daemonWorkspace] = await Promise.all([
+            resolveWorkspace(record.workspacePath),
+            resolveWorkspace(binding.workspacePath),
+          ]);
+          if (
+            channelWorkspace === unavailable ||
+            channelWorkspace !== daemonWorkspace
+          ) {
+            return false;
+          }
+        }
+        // Schema 1 writers used to store relative sockets without their cwd.
+        // Only the workspace can be verified for those records.
+        if (
+          !path.isAbsolute(record.socketPath) ||
+          record.socketPath === binding.socketPath
+        ) {
+          return true;
+        }
         const [channelSocket, daemonSocket] = await Promise.all([
           resolveSocket(record.socketPath),
           resolveSocket(binding.socketPath),
         ]);
-        if (channelSocket !== daemonSocket) return false;
-      }
-      if (record.workspacePath === binding.workspacePath) return true;
-      const [channelWorkspace, daemonWorkspace] = await Promise.all([
-        resolveWorkspace(record.workspacePath),
-        resolveWorkspace(binding.workspacePath),
-      ]);
-      return channelWorkspace === daemonWorkspace;
-    }),
-  );
-  return records.filter((_, index) => matches[index]);
+        return channelSocket !== unavailable && channelSocket === daemonSocket;
+      }),
+    );
+    return records.filter((_, index) => matches[index]);
+  } finally {
+    clearTimeout(timer);
+    stopSignal?.removeEventListener('abort', expire);
+  }
 }
 
 /** Whether a record's lease has expired as of `now`. */
