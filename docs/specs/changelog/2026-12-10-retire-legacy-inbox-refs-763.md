@@ -4,8 +4,10 @@ Pending deliveries are stored in the runtime event log and its session projectio
 renames `inbox_items` to `legacy_inbox_items` in both database locations, even when it is empty.
 The archive preserves rows written by the former `InboxService` API, including acknowledgement
 history, and is available through SQLite with `SELECT * FROM legacy_inbox_items;`.
-A pre-existing object using the archive name blocks the upgrade with a diagnostic identifying the
-database and object. Rename or drop the conflicting object and reopen to apply the migration.
+A pre-existing table, index, or view using the archive name blocks the upgrade with a diagnostic
+identifying the database and each conflict. Triggers keep their separate namespace. Recover a view
+by recreating it under a new name, recreating dependent views with the new reference, and dropping
+the old definition in one transaction before reopening.
 Pre-ledger releases can recreate an empty `inbox_items` table that the current runtime ignores.
 
 With the daemon running, use `events list --session <id> --unread` and

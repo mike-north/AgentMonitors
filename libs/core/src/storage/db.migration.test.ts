@@ -655,6 +655,8 @@ describe('workspace schema ledger (002 §3.2)', () => {
       name: 'Legacy_Inbox_Items',
       version: 0,
       setup: `CREATE TABLE Legacy_Inbox_Items AS SELECT * FROM inbox_items`,
+      instructions:
+        'Rename the conflicting table, or drop it if it is no longer needed.',
       recover: 'ALTER TABLE Legacy_Inbox_Items RENAME TO operator_inbox_backup',
       recoveredName: 'operator_inbox_backup',
     },
@@ -663,6 +665,8 @@ describe('workspace schema ledger (002 §3.2)', () => {
       name: 'legacy_inbox_items',
       version: 1,
       setup: 'CREATE INDEX legacy_inbox_items ON inbox_items (state)',
+      instructions:
+        'Recreate the conflicting index under a new name, or drop it if it is no longer needed.',
       recover: `
         DROP INDEX legacy_inbox_items;
         CREATE INDEX operator_inbox_state ON inbox_items (state);
@@ -671,7 +675,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     },
   ])(
     'refuses a version $version inbox archive name collision with a $type and upgrades after recovery',
-    ({ type, name, version, setup, recover, recoveredName }) => {
+    ({ type, name, version, setup, instructions, recover, recoveredName }) => {
       const filename = tempDbPath();
       const previous =
         version === 0 ? migrationClient(filename) : versionOneClient(filename);
@@ -688,7 +692,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
       const before = retainedMigrationState(previous);
 
       expect(() => migrationClient(filename)).toThrow(
-        `Database ${previous.name} cannot archive inbox items because ${type} "${name}" already exists. Rename or drop that ${type}, then reopen the database.`,
+        `Database ${previous.name} cannot archive inbox items because the archive name is in use by ${type} "${name}". ${instructions} Then reopen the database.`,
       );
       expect(retainedMigrationState(previous)).toEqual(before);
 
@@ -721,6 +725,85 @@ describe('workspace schema ledger (002 §3.2)', () => {
       expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
     },
   );
+
+  it('archives the inbox with a same-named trigger and preserves its behavior', () => {
+    const filename = tempDbPath();
+    const previous = versionOneClient(filename);
+    previous.exec(`
+      INSERT INTO inbox_items (id, monitor_id, urgency, title, created_at, updated_at)
+      VALUES ('retained', 'm', 'normal', 'Original title', 300, 300);
+      CREATE TABLE operator_audit (id TEXT, title TEXT);
+      CREATE TRIGGER legacy_inbox_items AFTER UPDATE OF title ON inbox_items
+      BEGIN
+        INSERT INTO operator_audit VALUES (NEW.id, NEW.title);
+      END;
+    `);
+    previous.close();
+
+    const migrated = migrationClient(filename);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
+    expect(retainedMigrationState(migrated).schema).toContainEqual(
+      expect.objectContaining({
+        name: 'legacy_inbox_items',
+        type: 'trigger',
+        tbl_name: 'legacy_inbox_items',
+      }),
+    );
+    migrated.exec("UPDATE legacy_inbox_items SET title = 'Updated title'");
+    expect(migrated.prepare('SELECT * FROM operator_audit').all()).toEqual([
+      { id: 'retained', title: 'Updated title' },
+    ]);
+  });
+
+  it('upgrades after recreating a conflicting view and its dependent view in one transaction', () => {
+    const filename = tempDbPath();
+    const previous = versionOneClient(filename);
+    previous.exec(`
+      INSERT INTO inbox_items (id, monitor_id, urgency, title, created_at, updated_at)
+      VALUES ('retained', 'm', 'normal', 'Inbox item', 300, 300);
+      CREATE TABLE operator_records (id TEXT PRIMARY KEY);
+      INSERT INTO operator_records VALUES ('operator-record');
+      CREATE TRIGGER Legacy_Inbox_Items AFTER INSERT ON operator_records
+      BEGIN
+        SELECT 1;
+      END;
+      CREATE VIEW Legacy_Inbox_Items AS SELECT id FROM operator_records;
+      CREATE VIEW operator_consumer AS SELECT id FROM Legacy_Inbox_Items;
+    `);
+    const before = retainedMigrationState(previous);
+    const viewRows = previous.prepare('SELECT * FROM operator_consumer').all();
+
+    expect(() => migrationClient(filename)).toThrow(
+      `Database ${previous.name} cannot archive inbox items because the archive name is in use by view "Legacy_Inbox_Items". In one transaction, recreate the conflicting view under a new name, recreate any views that reference it to use the new name, and drop the old view definition. Then reopen the database.`,
+    );
+    expect(retainedMigrationState(previous)).toEqual(before);
+
+    previous.transaction(() => {
+      previous.exec(`
+        CREATE VIEW operator_inbox_view AS SELECT id FROM operator_records;
+        DROP VIEW operator_consumer;
+        CREATE VIEW operator_consumer AS SELECT id FROM operator_inbox_view;
+        DROP VIEW Legacy_Inbox_Items;
+      `);
+    })();
+    previous.close();
+
+    const migrated = migrationClient(filename);
+    const after = retainedMigrationState(migrated);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
+    expect(after.data['legacy_inbox_items']).toEqual(
+      before.data['inbox_items'],
+    );
+    expect(after.schema).toContainEqual(
+      before.schema.find(({ type }) => type === 'trigger'),
+    );
+    expect(migrated.prepare('SELECT * FROM operator_inbox_view').all()).toEqual(
+      viewRows,
+    );
+    expect(migrated.prepare('SELECT * FROM operator_consumer').all()).toEqual(
+      viewRows,
+    );
+  });
 
   it('reopens a correctly shaped ledger with a mixed-case name', () => {
     const filename = tempDbPath();

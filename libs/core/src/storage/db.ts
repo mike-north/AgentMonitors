@@ -242,22 +242,40 @@ function readSchemaVersion(sqlite: BetterSQLiteClient): number | undefined {
   return version;
 }
 
+const inboxArchiveRecovery = {
+  table: 'Rename the conflicting table, or drop it if it is no longer needed.',
+  index:
+    'Recreate the conflicting index under a new name, or drop it if it is no longer needed.',
+  view: 'In one transaction, recreate the conflicting view under a new name, recreate any views that reference it to use the new name, and drop the old view definition.',
+} as const;
+
 function checkPendingInboxArchive(
   sqlite: BetterSQLiteClient,
   version: number,
 ): void {
   if (version >= inboxArchiveVersion) return;
-  const conflict = sqlite
-    .prepare<[], { name: string; type: string }>(
+  const conflicts = sqlite
+    .prepare<[], { name: string; type: keyof typeof inboxArchiveRecovery }>(
       `SELECT name, type FROM main.sqlite_schema
-       WHERE name = 'legacy_inbox_items' COLLATE NOCASE`,
+       WHERE name = 'legacy_inbox_items' COLLATE NOCASE
+         AND type IN ('table', 'index', 'view')
+       ORDER BY type, name`,
     )
-    .get();
+    .all();
   // The preflight can observe an archive committed by another opener after
   // reading the ledger. In that case the archive is already in place.
-  if (conflict && (readSchemaVersion(sqlite) ?? 0) < inboxArchiveVersion) {
+  if (
+    conflicts.length > 0 &&
+    (readSchemaVersion(sqlite) ?? 0) < inboxArchiveVersion
+  ) {
+    const objects = conflicts
+      .map(({ type, name }) => `${type} "${name}"`)
+      .join(', ');
+    const recovery = conflicts
+      .map(({ type }) => inboxArchiveRecovery[type])
+      .join(' ');
     throw new Error(
-      `Database ${sqlite.name} cannot archive inbox items because ${conflict.type} "${conflict.name}" already exists. Rename or drop that ${conflict.type}, then reopen the database.`,
+      `Database ${sqlite.name} cannot archive inbox items because the archive name is in use by ${objects}. ${recovery} Then reopen the database.`,
     );
   }
 }

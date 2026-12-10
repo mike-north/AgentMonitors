@@ -1723,12 +1723,16 @@ baseline. Subsequent schema changes MUST append a numbered migration.
 
 Migration 2 MUST rename `inbox_items` to `legacy_inbox_items` in both the workspace and shared
 fallback databases, including when the table is empty. Row contents and indexes survive the rename.
-If migration 2 is pending, the opener MUST check for any object named `legacy_inbox_items`
-case-insensitively before changing the journal mode and again under the writer lock. If an
-object already uses the name when opening a pre-upgrade database, the opener MUST preserve the
-database and report the database path, the object's name and type, and how to proceed. Rename the
-conflicting object, or drop it if it is no longer needed, then reopen the database. SQLite indexes
-can be recreated under a different name.
+If migration 2 is pending, the opener MUST check for tables, indexes, and views named
+`legacy_inbox_items` case-insensitively before changing the journal mode and again under the
+writer lock. Triggers occupy a separate namespace and survive the archive rename. If the archive
+name is already in use when opening a pre-upgrade database, the opener MUST preserve the database
+and report the database path, each conflicting object's name and type, and how to proceed.
+
+To recover, rename a conflicting table or recreate a conflicting index under a new name.
+To preserve a conflicting view, recreate it under a new name, recreate any views that reference
+it to use the new name, and drop the old definition in the same transaction. Reopen the database
+after the recovery.
 
 Rows written through the removed `InboxService` API stay in the archive with their original
 lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
