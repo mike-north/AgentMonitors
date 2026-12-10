@@ -267,14 +267,22 @@ function isExitedError(error: unknown): boolean {
   return typeof code === 'string' && EXITED_ERROR_CODES.has(code);
 }
 
-function readDarwinProcessTable(): Promise<ProcessTableReading> {
+/**
+ * Read macOS identity evidence with a bounded subprocess by default. A null
+ * deadline permits callers controlling the operation's lifetime to await ps.
+ * @internal
+ */
+export function readDarwinProcessTable(
+  options: { readonly timeoutMs?: number | null } = {},
+): Promise<ProcessTableReading> {
   return new Promise((resolve) => {
     execFile(
       '/bin/ps',
       ['-A', '-o', 'pid=,pgid=,lstart='],
       {
         env: { ...process.env, LC_ALL: 'C' },
-        timeout: PS_TIMEOUT_MS,
+        timeout:
+          options.timeoutMs === null ? 0 : (options.timeoutMs ?? PS_TIMEOUT_MS),
         maxBuffer: PS_MAX_BUFFER,
       },
       (error, stdout) => {

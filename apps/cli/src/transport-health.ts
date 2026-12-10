@@ -1,4 +1,3 @@
-import path from 'node:path';
 import type {
   HookDeliveryDiagnosis,
   HookDeliveryHold,
@@ -6,8 +5,11 @@ import type {
 import {
   HEARTBEAT_FUTURE_TOLERANCE_MS,
   CODEX_PUSH_VERIFICATION_TTL_MS,
-  heartbeatMatchesBinding,
+  heartbeatBindingMismatch,
+  heartbeatLeaseStartedAt,
+  heartbeatLeaseTtlMs,
   socketPathsMatch,
+  workspacePathsMatch,
   isHeartbeatStale,
   type TransportHeartbeat,
   type TransportName,
@@ -487,48 +489,26 @@ function bindingProblems(
     'server) so it re-resolves `CLAUDE_PROJECT_DIR`; for hooks, the next ' +
     'prompt re-resolves automatically.';
 
-  // `heartbeatMatchesBinding` is the single shared definition of "does this
-  // heartbeat belong to this workspace/socket" (issue #435 review, PR #461),
-  // used here as a fast path AND in the daemon's reap-lease check — so the two
-  // can never silently diverge on what counts as a mismatch. When it's false,
-  // the two branches below attribute the mismatch to the right code: a
-  // workspace difference is checked directly (also via `path.resolve`, for the
-  // same tolerance to trailing slashes and `.`/`..` segments); anything else is
-  // therefore a socket difference, since workspace has already been confirmed
-  // to match.
-  if (
-    !heartbeatMatchesBinding(heartbeat, {
-      workspacePath: input.workspacePath,
-      socketPath: input.socketPath,
-    })
-  ) {
-    if (
-      path.resolve(heartbeat.workspacePath) !==
-      path.resolve(input.workspacePath)
-    ) {
-      problems.push({
-        code: 'workspace-mismatch',
-        detail:
-          `The ${heartbeat.transport} transport for this host session is bound to ` +
-          `workspace "${heartbeat.workspacePath}", but the monitors you are asking ` +
-          `about live in "${input.workspacePath}". Events for this workspace are ` +
-          `not being delivered to that session — it is listening somewhere else.`,
-        remediation: reconnect,
-      });
-    } else {
-      // Workspace matches, so — per `heartbeatMatchesBinding`'s AND
-      // semantics — the mismatch this branch is reached for can only be the
-      // socket. Reporting both here would read as two problems where there
-      // is one.
-      problems.push({
-        code: 'socket-mismatch',
-        detail:
-          `The ${heartbeat.transport} transport is bound to daemon socket ` +
-          `"${heartbeat.socketPath}", but this workspace now resolves to ` +
-          `"${input.socketPath}". It is polling a different (likely dead) daemon.`,
-        remediation: reconnect,
-      });
-    }
+  const mismatch = heartbeatBindingMismatch(heartbeat, input);
+  if (mismatch === 'workspace') {
+    problems.push({
+      code: 'workspace-mismatch',
+      detail:
+        `The ${heartbeat.transport} transport for this host session is bound to ` +
+        `workspace "${heartbeat.workspacePath}", but the monitors you are asking ` +
+        `about live in "${input.workspacePath}". Events for this workspace are ` +
+        `not being delivered to that session — it is listening somewhere else.`,
+      remediation: reconnect,
+    });
+  } else if (mismatch === 'socket') {
+    problems.push({
+      code: 'socket-mismatch',
+      detail:
+        `The ${heartbeat.transport} transport is bound to daemon socket ` +
+        `"${heartbeat.socketPath}", but this workspace now resolves to ` +
+        `"${input.socketPath}". It is polling a different (likely dead) daemon.`,
+      remediation: reconnect,
+    });
   }
 
   if (
@@ -756,12 +736,7 @@ function representativeFreshness(
   heartbeat: TransportHeartbeat,
   now: Date,
 ): number {
-  const parsed = Date.parse(heartbeat.updatedAt);
-  if (Number.isNaN(parsed)) return Number.NEGATIVE_INFINITY;
-  if (now.getTime() - parsed < -HEARTBEAT_FUTURE_TOLERANCE_MS) {
-    return Number.NEGATIVE_INFINITY;
-  }
-  return parsed;
+  return heartbeatLeaseStartedAt(heartbeat, now);
 }
 
 /**
@@ -841,10 +816,8 @@ function selectHeartbeats(
   const candidates = input.heartbeats.filter(
     (heartbeat) => heartbeat.transport === transport,
   );
-  const sameWorkspace = candidates.filter(
-    (heartbeat) =>
-      path.resolve(heartbeat.workspacePath) ===
-      path.resolve(input.workspacePath),
+  const sameWorkspace = candidates.filter((heartbeat) =>
+    workspacePathsMatch(heartbeat.workspacePath, input.workspacePath),
   );
   if (transport !== 'channel') {
     const activeLeadMatches = sameWorkspace.filter((heartbeat) =>
@@ -944,7 +917,7 @@ function heartbeatProblems(
       code: 'heartbeat-stale',
       detail:
         `${session}The ${transport} transport last reported at ${heartbeat.updatedAt} ` +
-        `(pid ${String(heartbeat.pid)}), beyond its ${String(heartbeat.ttlMs)}ms ` +
+        `(pid ${String(heartbeat.pid)}), beyond its ${String(heartbeatLeaseTtlMs(heartbeat))}ms ` +
         `lease. It is presumed dead — a server killed without cleanup leaves ` +
         `exactly this trace.`,
       remediation:
