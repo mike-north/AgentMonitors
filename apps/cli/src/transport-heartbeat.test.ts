@@ -13,6 +13,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
@@ -26,10 +27,11 @@ import {
   UNREADABLE_HEARTBEAT_REAP_AGE_MS,
   canReadHeartbeatRecord,
   channelReapProtectionUntil,
-  heartbeatMatchesBinding,
+  heartbeatBindingMismatch,
   initializeTransportRegistry,
   isHeartbeatStale,
   isTransportHeartbeat,
+  matchingChannelHeartbeats,
   readTransportHeartbeats,
   readTransportHeartbeatsResult,
   reapExpiredHeartbeats,
@@ -76,6 +78,16 @@ const interleaving = vi.hoisted(
     descriptors: Set<number>;
   } => ({ descriptors: new Set() }),
 );
+
+vi.mock('node:fs/promises', async (importOriginal) => ({
+  ...(await importOriginal<typeof fsPromises>()),
+}));
+
+function markChannelWriterGone(): void {
+  vi.spyOn(process, 'kill').mockImplementation(() => {
+    throw Object.assign(new Error('writer exited'), { code: 'ESRCH' });
+  });
+}
 
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -183,6 +195,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   expect(interleaving.descriptors.size).toBe(0);
   delete interleaving.candidate;
   delete interleaving.failure;
@@ -209,6 +222,7 @@ describe('candidate failure isolation', () => {
   it.each(['open', 'fstat', 'read', 'lstat'] as const)(
     'retains both candidate kinds after %s failure without leaking a descriptor or making artifacts',
     (stage) => {
+      markChannelWriterGone();
       const now = new Date('2026-11-25T12:00:00Z');
       const old = new Date(
         now.getTime() - UNREADABLE_HEARTBEAT_REAP_AGE_MS - 1000,
@@ -279,6 +293,7 @@ describe('candidate failure isolation', () => {
   ])(
     'uses channel ttlMs=%s capped to %s with a strict cleanup boundary',
     (ttlMs, effectiveTtlMs) => {
+      markChannelWriterGone();
       const now = new Date('2026-11-25T12:00:00Z');
       expect(
         writeTransportHeartbeat({
@@ -343,6 +358,7 @@ describe('identity-checked heartbeat cleanup', () => {
   );
 
   it('retains an equal-size equal-mtime replacement published before lstat when inode numbers are unavailable', () => {
+    markChannelWriterGone();
     const now = new Date('2026-11-25T12:00:00Z');
     const old = new Date(now.getTime() - 3 * CHANNEL_HEARTBEAT_TTL_MS);
     const input = {
@@ -383,6 +399,7 @@ describe('identity-checked heartbeat cleanup', () => {
   it.each(['unreadable', 'stale-valid'] as const)(
     'retains a fresh replacement of a %s candidate',
     (kind) => {
+      markChannelWriterGone();
       const now = new Date();
       const old = new Date(
         now.getTime() - UNREADABLE_HEARTBEAT_REAP_AGE_MS - 1000,
@@ -426,6 +443,7 @@ describe('identity-checked heartbeat cleanup', () => {
   ])(
     'leaves only the original $kind file after an unlink failure and reaps it on a later pass (zero inode: $zeroInode)',
     ({ kind, zeroInode }) => {
+      markChannelWriterGone();
       const now = new Date();
       const old = new Date(
         now.getTime() - UNREADABLE_HEARTBEAT_REAP_AGE_MS - 1000,
@@ -1288,6 +1306,7 @@ describe('heartbeat key collisions (issue #425 review)', () => {
 
 describe('opportunistic registry GC (issue #425 review)', () => {
   it('retains a stale channel record throughout the reap protection window', () => {
+    markChannelWriterGone();
     const now = new Date('2026-07-19T11:00:00.000Z');
     writeTransportHeartbeat({
       transport: 'channel',
@@ -1305,6 +1324,7 @@ describe('opportunistic registry GC (issue #425 review)', () => {
     expect(readTransportHeartbeats()).toHaveLength(0);
   });
   it('reaps an expired-past-TTL record from disk while still reporting it for THIS read', () => {
+    markChannelWriterGone();
     const writtenAt = new Date('2026-07-19T11:00:00.000Z');
     writeTransportHeartbeat({
       transport: 'channel',
@@ -1333,6 +1353,38 @@ describe('opportunistic registry GC (issue #425 review)', () => {
     reapExpiredHeartbeats(readAt);
     expect(readTransportHeartbeats()).toHaveLength(0);
   });
+
+  it.each([80_000, -120_000])(
+    'retains a live channel during another heartbeat write after a %i ms clock step',
+    (step) => {
+      const now = new Date('2026-12-09T12:00:00Z');
+      writeTransportHeartbeat({
+        transport: 'channel',
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+        now,
+      });
+      writeTransportHeartbeat({
+        transport: 'hook',
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+        now: new Date(now.getTime() + step),
+      });
+      expect(
+        readTransportHeartbeats()
+          .map(({ transport }) => transport)
+          .sort(),
+      ).toEqual(['channel', 'hook']);
+
+      markChannelWriterGone();
+      reapExpiredHeartbeats(new Date(now.getTime() + step));
+      expect(
+        readTransportHeartbeats().some(
+          ({ transport }) => transport === 'channel',
+        ),
+      ).toBe(false);
+    },
+  );
 
   it('does not reap a record that is still within its lease', () => {
     const writtenAt = new Date('2026-07-19T11:00:00.000Z');
@@ -1665,7 +1717,12 @@ describe('readTransportHeartbeatsResult (PR #461 finding 1)', () => {
   });
 });
 
-describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
+describe('heartbeat binding', () => {
+  const heartbeatMatchesBinding = (
+    record: TransportHeartbeat,
+    binding: { workspacePath: string; socketPath: string },
+  ) => heartbeatBindingMismatch(record, binding) === undefined;
+
   function heartbeat(
     overrides: Partial<TransportHeartbeat> = {},
   ): TransportHeartbeat {
@@ -1712,7 +1769,7 @@ describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
 
   it.skipIf(process.platform === 'win32').each([true, false])(
     'follows a symlink before resolving a socket parent component (exists: %s)',
-    (exists) => {
+    async (exists) => {
       const workspace = path.join(dataHome, 'workspace');
       const nested = path.join(workspace, 'nested');
       const alias = path.join(dataHome, 'alias');
@@ -1722,12 +1779,12 @@ describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
       const socketThroughAlias = `${alias}/../daemon.sock`;
       if (exists) writeFileSync(socket, '');
 
-      expect(
-        heartbeatMatchesBinding(heartbeat({ socketPath: socketThroughAlias }), {
-          workspacePath: WORKSPACE,
-          socketPath: socket,
-        }),
-      ).toBe(true);
+      const record = heartbeat({ socketPath: socketThroughAlias });
+      const binding = { workspacePath: WORKSPACE, socketPath: socket };
+      expect(heartbeatMatchesBinding(record, binding)).toBe(true);
+      await expect(
+        matchingChannelHeartbeats([record], binding),
+      ).resolves.toEqual([record]);
       expect(
         writeTransportHeartbeat({
           transport: 'channel',
@@ -1765,6 +1822,62 @@ describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
       }).reap,
     ).toBe(false);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'skips unrelated workspace lookups and shares asynchronous alias lookups per scan',
+    async () => {
+      const workspacePath = path.join(dataHome, 'workspace');
+      const socketPath = path.join(workspacePath, 'daemon.sock');
+      const alias = path.join(dataHome, 'alias');
+      const socketAlias = path.join(alias, 'alternate.sock');
+      mkdirSync(workspacePath);
+      symlinkSync(workspacePath, alias);
+      writeFileSync(socketPath, 'socket identity');
+      symlinkSync(socketPath, socketAlias);
+      const same = heartbeat({ workspacePath, socketPath });
+      const aliased = heartbeat({
+        workspacePath: alias,
+        socketPath: socketAlias,
+      });
+      const others = Array.from({ length: 100 }, (_, i) => {
+        const other = path.join(dataHome, `other-${String(i)}`);
+        return heartbeat({
+          workspacePath: other,
+          socketPath: path.join(dataHome, `other-${String(i)}.sock`),
+        });
+      });
+      const native = vi.spyOn(realpathSync, 'native');
+      const asyncRealpath = vi.spyOn(fsPromises, 'realpath');
+      const wrongSocket = heartbeat({
+        workspacePath,
+        socketPath: path.join(workspacePath, 'different.sock'),
+      });
+      const scans = () =>
+        matchingChannelHeartbeats(
+          [same, same, aliased, aliased, wrongSocket, ...others],
+          { workspacePath, socketPath },
+        );
+      await expect(scans()).resolves.toEqual([same, same, aliased, aliased]);
+      expect(native).not.toHaveBeenCalled();
+      const otherWorkspaces = new Set(
+        others.map((record) => record.workspacePath),
+      );
+      expect(
+        asyncRealpath.mock.calls.filter(([candidate]) =>
+          otherWorkspaces.has(String(candidate)),
+        ),
+      ).toHaveLength(0);
+      for (const value of [workspacePath, socketPath, alias, socketAlias]) {
+        expect(
+          asyncRealpath.mock.calls.filter(([candidate]) => candidate === value),
+        ).toHaveLength(1);
+      }
+      await expect(scans()).resolves.toHaveLength(4);
+      expect(
+        asyncRealpath.mock.calls.filter(([candidate]) => candidate === alias),
+      ).toHaveLength(2);
+    },
+  );
 
   it('compares missing paths by their resolved spelling without throwing', () => {
     const missing = path.join(dataHome, 'missing');

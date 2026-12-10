@@ -3008,13 +3008,25 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 
 **Tick logging:** after each tick the loop logs a line when the tick emitted events **or** had one or more errored observations (§2.5); a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
 
-**Idle reaping:** the daemon monitors active sessions for the workspace. After each tick it counts sessions with `status === 'active'` and `workspacePath === workspacePath`. If this count stays zero continuously for `--reap-after-ms` milliseconds (default `300000`; `0` disables), the daemon stops itself cleanly. This is the primary self-termination mechanism for daemons booted by `session start`.
+**Idle reaping:** after each tick the daemon counts sessions with `status === 'active'` in its
+workspace. The first check with zero active sessions and no attached channel starts the idle
+interval. The daemon stops cleanly once the idle interval and any channel protection deadline
+have elapsed. `--reap-after-ms` configures the idle interval (default `300000`; `0` disables idle
+reaping). This is the primary self-termination mechanism for daemons booted by `session start`.
 
 **A live channel-transport heartbeat counts as activity (issue #435 Option A).** A channel server (`agentmonitors channel serve`, [006 §12](./006-agent-integration.md)) is the push surface for an **idle** agent — it delivers monitor events into a session that is no longer prompting, and so fires no hooks. Without this exemption those two contracts compose to "push works only while the session is active enough not to need it": the idle session goes dormant, the active-session count reaches zero, the daemon reaps ~`reap-after-ms` later, monitors stop ticking, and the channel is permanently silent exactly when it is needed (issue #435). So the reaper additionally treats a workspace as active — resetting the idle clock, exactly as an open session does — whenever a **non-stale** `channel` heartbeat exists for it. Precisely:
 
-- A matching channel heartbeat counts as activity for its declared TTL, capped at 90 seconds. The daemon translates a newly observed lease and its 40-second grace period to its elapsed-time clock. An unchanged record keeps its original deadline across scans and wall-clock corrections. The current matching records determine the deadline on each successful nonempty scan. With no matching records, only the last observed deadline carries over. Both that deadline and the idle interval must elapse before reaping. See [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a).
+- A matching channel heartbeat counts as activity for its declared TTL, capped at 90 seconds.
+  First observation of a potentially live writer and each observed refresh grant the capped TTL
+  and 40 seconds of grace on the daemon's elapsed-time clock. For a first observation from a
+  writer known to have exited, only the wall-clock lease time and grace still remaining apply.
+  An unchanged record keeps its deadline across scans. A shorter replacement or a removed
+  record leaves any outstanding protection in force, and an absent record no longer resets the
+  idle interval. See [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a).
 - Only the **`channel`** transport qualifies. The `hook` transport is short-lived and self-healing (a fresh process per prompt) and carries a 24h "wired-up" TTL; letting it suppress reaping would keep the daemon alive for a day after a session ended. A `hook` heartbeat therefore never exempts.
-- The heartbeat must match **both** the reaper's `workspacePath` **and its own daemon's `socketPath`**. Two daemon instances can independently resolve the same `workspacePath` (e.g. an orphaned daemon left over from a prior boot, bound to a stale socket) — without the socket comparison, a live channel keeping a _different_ daemon alive would wrongly suppress reaping on _this_ one, which the channel is not actually pinning.
+- The heartbeat must match the daemon's `workspacePath` and, when the record contains an absolute
+  socket path, its `socketPath`. A channel still running an older build can report a relative
+  socket without its working directory. In that case the reaper accepts the workspace match.
 - A channel-only exemption **never sets** the reaper's `hasSeenSession` flag — only an actually-open session does. `hasSeenSession` specifically gates the boot-grace window (`max(reapAfterMs, bootGraceMs)`); a channel can attach before any session has registered, and if it detaches cleanly before one ever does, the boot-grace window must still apply on the next reap check rather than falling through to the shorter post-session `reapAfterMs`.
 - The reaper reads the registry whenever reaping is enabled, including while sessions are active, to retain observed channel evidence for the subsequent idle period. It skips the scan when reaping is disabled (`--reap-after-ms 0`). The pure `shouldReap` decision ([`apps/cli/src/reap-decision.ts`](../../apps/cli/src/reap-decision.ts)) receives both attachment and the protection deadline. `apps/cli/src/commands/daemon-reaper-lease.integration.test.ts` covers the daemon lifetime behavior.
 

@@ -243,13 +243,14 @@ function seedChannelHeartbeat(
   hostSessionId: string,
   updatedAt: Date,
   socketPathOverride?: string,
+  pid = process.pid,
 ): void {
   const registry = path.join(dataHome, 'agentmonitors', 'transports');
   mkdirSync(registry, { recursive: true });
   const record = {
     schemaVersion: 1,
     transport: 'channel',
-    pid: 4242,
+    pid,
     cliPath: '/usr/local/bin/agentmonitors',
     execPath: process.execPath,
     version: '9.9.9',
@@ -346,7 +347,12 @@ describe('daemon reaper heartbeat lease (issue #435 Option A)', () => {
       // `isHeartbeatStale` is true and it must NOT count as activity. The
       // daemon reaps normally — the guard that stops an orphaned channel server
       // (issue #426) pinning the daemon alive forever.
-      seedChannelHeartbeat('dead-listener', new Date(Date.now() - 10 * 60_000));
+      seedChannelHeartbeat(
+        'dead-listener',
+        new Date(Date.now() - 10 * 60_000),
+        socketPath,
+        2_147_483_647, // Outside the OS PID allocation range.
+      );
 
       // Reap window is 1s; give generous headroom for tick cadence.
       const exit = await daemon.waitForExit(8_000);

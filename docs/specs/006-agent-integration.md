@@ -1963,14 +1963,16 @@ opportunistically on the WRITE path only (never on read, per the paragraph above
 expired-past-its-own-TTL is still returned to whichever reader observed it in the meantime (so the ONE
 report that catches it still reports `heartbeat-stale` accurately, potentially across many `doctor`
 runs), but its backing file is removed on a subsequent transport write. A readable channel record
-is retained until its lease has been stale for the channel TTL plus one refresh period, so another
-transport's write cannot erase evidence needed by the daemon's reaping grace.
+with a valid timestamp is eligible for cleanup when its wall-clock lease and 40 seconds of grace
+have expired and its writer's PID is gone. This keeps a clock step from causing another write to
+erase a live channel's evidence. A leftover record whose PID has been reused still expires for
+daemon reaping if its file stops changing.
 Without this, an uncleanly-killed transport's file would sit on disk forever — every subsequent
 `doctor` run in that workspace would fail `[heartbeat-stale]` permanently, even long after no lead
 session was ever open again, which is precisely the "cry wolf on nothing actually open" outcome the
 health surface exists to avoid (005 §15).
 
-An unparseable `updatedAt` is stale. For a channel timestamp up to 90 seconds ahead, the reader
+For diagnostics and registry cleanup, an unparseable `updatedAt` is stale. For a channel timestamp up to 90 seconds ahead, the reader
 uses its observation time as the lease start. This allows for backward clock corrections without
 adding the future offset to the lease. Further-ahead channel timestamps are stale. The existing
 5-second future tolerance applies to hook and push records.
@@ -2192,23 +2194,24 @@ is attached, even after the session it serves has gone dormant. The reaping cont
 [002 §10.2](./002-runtime-delivery.md); the properties that matter to the channel transport are:
 
 - **The grace is bounded.** The daemon measures observed leases and the idle interval on its
-  elapsed-time clock. Repeated scans of an unchanged heartbeat preserve its deadline through
-  wall-clock changes. The current matching records determine the latest deadline on each nonempty
-  scan. When no matching records remain, the last deadline still applies but the channel no longer
-  resets the idle interval. Reaping waits for the capped lease plus 40 seconds of grace, the idle
-  interval, and any boot grace. A channel that leaves no observed record adds no delay.
+  elapsed-time clock. A first observation from a potentially live writer and each observed
+  refresh grant the capped TTL plus 40 seconds of grace from observation. A matching leftover
+  heartbeat from a writer already known to have exited gets only the time remaining on its
+  wall-clock lease and grace. Repeated scans of an unchanged heartbeat preserve its deadline
+  through wall-clock changes. A shorter replacement or removal leaves previously granted
+  protection in force. Once no matching record remains, the next check can start the idle interval.
+  Reaping waits for both the outstanding protection and the required idle interval, including any
+  boot grace. A channel that leaves no observed record adds no delay.
 - **Only the `channel` transport qualifies.** A `hook` heartbeat's 24h TTL would keep the daemon
   alive for a day after a session ended; the hook path is self-healing and needs no persistent
   daemon between prompts, so it never exempts.
-- **The channel writer must keep the lease fresh.** `channel serve` already rewrites its heartbeat on
-  every poll (default 3s) — an order of magnitude inside the 30s TTL — and removes it on clean
-  shutdown, so an attached, healthy channel continuously renews the lease (§12.2.1). Previously
-  observed evidence remains subject to the same bounded grace after clean shutdown.
-- **The heartbeat must name THIS daemon's own socket, not merely this workspace.** Two daemon
-  instances can independently resolve the same `workspacePath` (e.g. a stale/orphaned daemon left
-  from a prior boot). The reaper therefore compares `heartbeat.socketPath` against its own socket
-  path, not only `heartbeat.workspacePath` against its own — otherwise a channel keeping a _different_
-  daemon alive would wrongly suppress reaping on _this_ one.
+- **The channel writer must keep the lease fresh.** `channel serve` refreshes its heartbeat every
+  10 seconds on a dedicated timer and after each poll, and removes it on clean shutdown (§12.2.1).
+  Previously observed evidence remains subject to the same bounded grace after clean shutdown.
+- **Binding uses workspace and socket identity.** An absolute heartbeat socket must match the
+  daemon's own socket, including when multiple daemons share a workspace. For a record written by
+  an older channel with a relative socket and no writer working directory, the reaper accepts a
+  matching workspace because the socket binding cannot be determined from the record.
 - **A channel-only exemption never sets `hasSeenSession`.** That flag specifically means an actual
   session has been open, and gates the boot-grace window ([002 §10.2](./002-runtime-delivery.md)). A
   channel can attach before any session registers; if it then detaches cleanly before a session ever
@@ -2220,12 +2223,13 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   to "absent" would let the idle clock advance toward reaping a possibly-live channel, which is
   exactly the failure this lease exists to prevent; the next tick re-scans from scratch, so a
   genuinely absent channel resumes normal reaping as soon as reads succeed again.
-- **The reaper and `doctor` share the workspace and socket identity comparison.** Native path
+- **Binding comparisons preserve filesystem identity.** Native path
   resolution follows symlinks before interpreting parent components. If a socket is absent, the
   comparison resolves its parent directory and appends the socket name. If neither identity can be
-  resolved for a path, that path uses its normalized absolute spelling. Each reap scan reuses
-  lookups for shared paths and checks those paths again on the next scan. `doctor` reports a socket
-  mismatch when the workspace identities match and the socket identities differ.
+  resolved for a path, that path uses its normalized absolute spelling. The reaper compares
+  identical spellings directly, resolves other spellings asynchronously, and checks the socket
+  before resolving workspace aliases. Lookups for shared paths are reused within a scan. `doctor`
+  reports a socket mismatch when the workspace identities match and the socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 

@@ -37,10 +37,9 @@ import { daemonStatusClient, daemonTickClient } from '../runtime-client.js';
 import { shouldReap, BOOT_GRACE_MS } from '../reap-decision.js';
 import { ChannelReapLease } from '../channel-reap-lease.js';
 import {
-  heartbeatMatchesBinding,
   initializeTransportRegistry,
+  matchingChannelHeartbeats,
   readTransportHeartbeatsResult,
-  type BindingRealpaths,
 } from '../transport-heartbeat.js';
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
@@ -528,15 +527,6 @@ async function runOwnedLoop(
       // logged and skipped, not left to escape the loop and kill the daemon
       // the way the protected tick above already handles its own errors.
       try {
-        const now = performance.now();
-        const nowDate = new Date();
-        const workspaceSessions = runtime
-          .listSessions()
-          .filter((s) => s.workspacePath === workspacePath);
-        const openCount = workspaceSessions.filter(
-          (s) => s.status === 'active',
-        ).length;
-        const anySession = workspaceSessions.length > 0;
         // A live channel-transport heartbeat for this workspace suppresses
         // reaping (issue #435 Option A). Only the CHANNEL transport: it is the
         // long-lived process that pushes into an idle agent and fires no hooks
@@ -552,7 +542,24 @@ async function runOwnedLoop(
         // grace survives a record disappearing before the session goes idle.
         // With reaping disabled, no evidence can affect daemon lifetime.
         const heartbeatScan =
-          reapAfterMs > 0 ? readTransportHeartbeatsResult() : undefined;
+          reapAfterMs > 0
+            ? readTransportHeartbeatsResult({ captureWriteIds: true })
+            : undefined;
+        const matchingRecords =
+          heartbeatScan && !heartbeatScan.readFailed
+            ? await matchingChannelHeartbeats(heartbeatScan.records, {
+                workspacePath,
+                socketPath,
+              })
+            : [];
+        const workspaceSessions = runtime
+          .listSessions()
+          .filter((s) => s.workspacePath === workspacePath);
+        const openCount = workspaceSessions.filter(
+          (s) => s.status === 'active',
+        ).length;
+        const anySession = workspaceSessions.length > 0;
+        const now = performance.now();
         // A registry-directory read failure (transient EMFILE/EACCES, etc.)
         // must NOT be treated as "no channel attached": that is exactly the
         // #435 failure this lease exists to prevent — a live channel simply
@@ -563,23 +570,10 @@ async function runOwnedLoop(
         // ever seen, and the very next tick re-scans from scratch, so a
         // genuinely absent channel resumes normal reaping as soon as reads
         // succeed again.
-        // Reuse path lookups within a scan while allowing changed bindings
-        // to take effect on the next scan.
-        const realpaths: BindingRealpaths | undefined =
-          heartbeatScan && new Map();
-        const binding = { workspacePath, socketPath };
         const channelAttached =
           heartbeatScan !== undefined &&
           (heartbeatScan.readFailed ||
-            channelLease.observe(
-              heartbeatScan.records.filter(
-                (heartbeat) =>
-                  heartbeat.transport === 'channel' &&
-                  heartbeatMatchesBinding(heartbeat, binding, realpaths),
-              ),
-              nowDate,
-              now,
-            ));
+            channelLease.observe(matchingRecords, new Date(), now));
         // The daemon READS the registry to decide, but never reaps it: GC is a
         // write-path responsibility (006 §12.2) — a lapsed record is removed
         // only when a transport re-registers, so `doctor` keeps reporting the

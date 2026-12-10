@@ -11,6 +11,7 @@ import {
   rmSync,
   type BigIntStats,
 } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ensurePrivateDir, writePrivateFileAtomic } from '@agentmonitors/core';
@@ -625,7 +626,9 @@ export function canReadHeartbeatRecord(
 
 /** Result of a registry scan that distinguishes "empty" from "unreadable". */
 export interface ReadTransportHeartbeatsResult {
-  records: TransportHeartbeat[];
+  records: (TransportHeartbeat & {
+    registryWrite?: { name: string; identity: string };
+  })[];
   /** Registry-wide evidence only: unreadable payloads cannot establish binding. */
   newerSchemaPresent: boolean;
   /**
@@ -671,7 +674,9 @@ export interface ReadTransportHeartbeatsResult {
  * "this transport is back" event, whereas a bystander merely reading the
  * registry is not, and must not be able to erase what it observes.
  */
-export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
+export function readTransportHeartbeatsResult(options?: {
+  captureWriteIds?: boolean;
+}): ReadTransportHeartbeatsResult {
   let names: string[];
   try {
     requirePrivateRegistry();
@@ -689,14 +694,17 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
       readFailed: code !== 'ENOENT',
     };
   }
-  const records: TransportHeartbeat[] = [];
+  const records: ReadTransportHeartbeatsResult['records'] = [];
   let unreadableChannelRecord = false;
   let newerSchemaPresent = false;
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
-    let record: string;
+    let snapshot: { content: string; identity: BigIntStats };
     try {
-      record = readRegularRecord(path.join(transportRegistryDir(), name));
+      snapshot = withRegularRecord(
+        path.join(transportRegistryDir(), name),
+        (content, identity) => ({ content, identity }),
+      );
     } catch (error) {
       // A channel can shut down between listing and opening its record.
       if (
@@ -707,9 +715,22 @@ export function readTransportHeartbeatsResult(): ReadTransportHeartbeatsResult {
       continue;
     }
     try {
-      const parsed: unknown = JSON.parse(record);
+      const parsed: unknown = JSON.parse(snapshot.content);
       if (canReadHeartbeatRecord(parsed)) {
-        records.push(parsed);
+        if (options?.captureWriteIds && parsed.transport === 'channel') {
+          // Atomic replacement identifies a refresh even if a clock step
+          // produces the same updatedAt as an earlier write.
+          const { dev, ino, mtimeNs, ctimeNs } = snapshot.identity;
+          records.push({
+            ...parsed,
+            registryWrite: {
+              name,
+              identity: [dev, ino, mtimeNs, ctimeNs].join(':'),
+            },
+          });
+        } else {
+          records.push(parsed);
+        }
       } else if (
         typeof parsed === 'object' &&
         parsed !== null &&
@@ -817,10 +838,7 @@ function reapHeartbeatFileIfExpired(filePath: string, now: Date): void {
       parsed = undefined;
     }
     const expired = canReadHeartbeatRecord(parsed)
-      ? isHeartbeatStale(parsed, now) &&
-        (parsed.transport !== 'channel' ||
-          (channelReapProtectionUntil(parsed, now) ?? -Infinity) <
-            now.getTime())
+      ? heartbeatCanBeRemoved(parsed, now)
       : BigInt(now.getTime()) * 1_000_000n - identity.mtimeNs >
         BigInt(UNREADABLE_HEARTBEAT_REAP_AGE_MS) * 1_000_000n;
     if (!expired) {
@@ -841,6 +859,36 @@ function reapHeartbeatFileIfExpired(filePath: string, now: Date): void {
     }
     rmSync(filePath, { force: true });
   });
+}
+
+function heartbeatCanBeRemoved(
+  heartbeat: TransportHeartbeat,
+  now: Date,
+): boolean {
+  if (!isHeartbeatStale(heartbeat, now)) return false;
+  if (heartbeat.transport !== 'channel') return true;
+  if (!Number.isFinite(Date.parse(heartbeat.updatedAt))) return true;
+  // Wall-clock age alone cannot distinguish a lapsed record from a clock step
+  // after a live channel's latest write.
+  return (
+    (channelReapProtectionUntil(heartbeat, now) ?? -Infinity) < now.getTime() &&
+    channelWriterIsGone(heartbeat.pid)
+  );
+}
+
+/**
+ * A signal-zero probe never sends a signal. Only a missing PID proves exit.
+ * @internal
+ */
+export function channelWriterIsGone(pid: number): boolean {
+  // A nonpositive PID can address a process group rather than the writer.
+  if (pid <= 0 || pid > 2_147_483_647) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
 }
 
 /** Ordinary skew allowed by hook and push diagnostics. */
@@ -889,8 +937,8 @@ function heartbeatLeaseUntil(heartbeat: TransportHeartbeat, now: Date): number {
 }
 
 /**
- * Include the channel's stale grace in its first-observation deadline.
- * Consumers that repeatedly scan must age the same observation without renewing it.
+ * Wall-clock deadline used for registry cleanup and first observation of a
+ * record whose writer has exited.
  * @internal
  */
 export function channelReapProtectionUntil(
@@ -911,75 +959,48 @@ function absoluteBindingPath(value: string): string {
   return path.isAbsolute(value) ? value : `${process.cwd()}${path.sep}${value}`;
 }
 
-/**
- * Native lookups scoped to one scan so a later scan can see filesystem changes.
- * @internal
- */
-export type BindingRealpaths = Map<string, string | null>;
-
-/** Cache successful and failed native lookups so shared paths cost one lookup per scan. */
-function nativeBindingPath(
-  absolute: string,
-  realpaths?: BindingRealpaths,
-): string | null {
-  const cached = realpaths?.get(absolute);
-  if (cached !== undefined) {
-    return cached;
-  }
-  let resolved: string | null;
+function nativeBindingPath(absolute: string): string | null {
   try {
-    resolved = realpathSync.native(absolute);
+    return realpathSync.native(absolute);
   } catch {
-    resolved = null;
+    return null;
   }
-  realpaths?.set(absolute, resolved);
-  return resolved;
 }
 
-/** Resolve a socket through its parent when the socket itself has no realpath yet. */
-function socketBindingPath(
-  value: string,
-  realpaths?: BindingRealpaths,
-): string {
-  const absolute = absoluteBindingPath(value);
-  const resolved = nativeBindingPath(absolute, realpaths);
-  if (resolved !== null) {
-    return resolved;
-  }
-  const parent = nativeBindingPath(path.dirname(absolute), realpaths);
+function socketPathWithParent(absolute: string, parent: string | null): string {
   return parent === null
     ? path.resolve(absolute)
     : path.join(parent, path.basename(absolute));
+}
+
+/** Resolve a socket through its parent when the socket itself has no realpath yet. */
+function socketBindingPath(value: string): string {
+  const absolute = absoluteBindingPath(value);
+  return (
+    nativeBindingPath(absolute) ??
+    socketPathWithParent(absolute, nativeBindingPath(path.dirname(absolute)))
+  );
 }
 
 /**
  * Compare socket identities, including endpoints whose parent is already present.
  * @internal
  */
-export function socketPathsMatch(
-  left: string,
-  right: string,
-  realpaths?: BindingRealpaths,
-): boolean {
-  return (
-    socketBindingPath(left, realpaths) === socketBindingPath(right, realpaths)
-  );
+export function socketPathsMatch(left: string, right: string): boolean {
+  return left === right || socketBindingPath(left) === socketBindingPath(right);
 }
 
 /**
  * Compare workspace identities even when no socket or active session is known.
  * @internal
  */
-export function workspacePathsMatch(
-  left: string,
-  right: string,
-  realpaths?: BindingRealpaths,
-): boolean {
+export function workspacePathsMatch(left: string, right: string): boolean {
+  if (left === right) return true;
   const leftPath = absoluteBindingPath(left);
   const rightPath = absoluteBindingPath(right);
   return (
-    (nativeBindingPath(leftPath, realpaths) ?? path.resolve(leftPath)) ===
-    (nativeBindingPath(rightPath, realpaths) ?? path.resolve(rightPath))
+    (nativeBindingPath(leftPath) ?? path.resolve(leftPath)) ===
+    (nativeBindingPath(rightPath) ?? path.resolve(rightPath))
   );
 }
 
@@ -990,32 +1011,74 @@ export function workspacePathsMatch(
 export function heartbeatBindingMismatch(
   heartbeat: TransportHeartbeat,
   binding: { workspacePath: string; socketPath: string },
-  realpaths?: BindingRealpaths,
 ): 'workspace' | 'socket' | undefined {
-  if (
-    !workspacePathsMatch(
-      heartbeat.workspacePath,
-      binding.workspacePath,
-      realpaths,
-    )
-  ) {
+  if (!workspacePathsMatch(heartbeat.workspacePath, binding.workspacePath)) {
     return 'workspace';
   }
-  return socketPathsMatch(heartbeat.socketPath, binding.socketPath, realpaths)
+  return socketPathsMatch(heartbeat.socketPath, binding.socketPath)
     ? undefined
     : 'socket';
 }
 
 /**
- * A heartbeat belongs to a daemon only when both binding identities match.
+ * Find channel records bound to the daemon without synchronous path lookups.
  * @internal
  */
-export function heartbeatMatchesBinding(
-  heartbeat: TransportHeartbeat,
+export async function matchingChannelHeartbeats(
+  records: ReadTransportHeartbeatsResult['records'],
   binding: { workspacePath: string; socketPath: string },
-  realpaths?: BindingRealpaths,
-): boolean {
-  return heartbeatBindingMismatch(heartbeat, binding, realpaths) === undefined;
+): Promise<ReadTransportHeartbeatsResult['records']> {
+  // Cache in-flight lookups and failures for this scan. Different spellings
+  // can alias either binding path, so mismatched spellings need native lookup.
+  const realpaths = new Map<string, Promise<string | null>>();
+  const resolveNative = (absolute: string): Promise<string | null> => {
+    let resolved = realpaths.get(absolute);
+    if (resolved === undefined) {
+      resolved = realpath(absolute).catch(() => null);
+      realpaths.set(absolute, resolved);
+    }
+    return resolved;
+  };
+  const resolveSocket = async (value: string): Promise<string> => {
+    const absolute = absoluteBindingPath(value);
+    return (
+      (await resolveNative(absolute)) ??
+      socketPathWithParent(
+        absolute,
+        await resolveNative(path.dirname(absolute)),
+      )
+    );
+  };
+  const resolveWorkspace = async (value: string): Promise<string> => {
+    const absolute = absoluteBindingPath(value);
+    return (await resolveNative(absolute)) ?? path.resolve(absolute);
+  };
+
+  const matches = await Promise.all(
+    records.map(async (record) => {
+      if (record.transport !== 'channel') return false;
+      // Schema 1 writers used to store relative sockets without their cwd.
+      // Only the workspace can be verified for those records. Resolving the
+      // socket from the daemon's cwd could exclude a channel that reaches it.
+      if (
+        path.isAbsolute(record.socketPath) &&
+        record.socketPath !== binding.socketPath
+      ) {
+        const [channelSocket, daemonSocket] = await Promise.all([
+          resolveSocket(record.socketPath),
+          resolveSocket(binding.socketPath),
+        ]);
+        if (channelSocket !== daemonSocket) return false;
+      }
+      if (record.workspacePath === binding.workspacePath) return true;
+      const [channelWorkspace, daemonWorkspace] = await Promise.all([
+        resolveWorkspace(record.workspacePath),
+        resolveWorkspace(binding.workspacePath),
+      ]);
+      return channelWorkspace === daemonWorkspace;
+    }),
+  );
+  return records.filter((_, index) => matches[index]);
 }
 
 /** Whether a record's lease has expired as of `now`. */

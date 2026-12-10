@@ -2,5 +2,6 @@
 '@agentmonitors/cli': patch
 ---
 
-Match channel bindings through relative socket paths and symlinked parents. Keep a bounded grace
-for stale channel heartbeats before idle reaping, including after a wall-clock correction.
+Keep refreshing channels attached across wall-clock steps and CLI upgrades. Preserve bounded
+idle-reap protection after the heartbeat expires or is removed, and resolve binding aliases
+without synchronous path lookups during reap checks.
