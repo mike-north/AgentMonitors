@@ -1026,7 +1026,7 @@ const CHANNEL_BINDING_LOOKUP_TIMEOUT_MS = 50;
 const pendingChannelRealpaths = new Set<string>();
 
 /**
- * Find channel records bound to the daemon within a shared lookup deadline.
+ * Find channel records that may be bound to the daemon within the lookup budget.
  * @internal
  */
 export async function matchingChannelHeartbeats(
@@ -1090,10 +1090,12 @@ export async function matchingChannelHeartbeats(
           ]);
           if (
             channelWorkspace === unavailable ||
-            channelWorkspace !== daemonWorkspace
+            daemonWorkspace === unavailable
           ) {
-            return false;
+            // An unfinished lookup cannot rule out a live channel.
+            return true;
           }
+          if (channelWorkspace !== daemonWorkspace) return false;
         }
         // Schema 1 writers used to store relative sockets without their cwd.
         // Only the workspace can be verified for those records.
@@ -1107,7 +1109,11 @@ export async function matchingChannelHeartbeats(
           resolveSocket(record.socketPath),
           resolveSocket(binding.socketPath),
         ]);
-        return channelSocket !== unavailable && channelSocket === daemonSocket;
+        return (
+          channelSocket === unavailable ||
+          daemonSocket === unavailable ||
+          channelSocket === daemonSocket
+        );
       }),
     );
     return records.filter((_, index) => matches[index]);

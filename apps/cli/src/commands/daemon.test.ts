@@ -413,8 +413,8 @@ describe('runLoop — channel lease deadlines', () => {
     }
   }
 
-  it.each(['idle reap', 'requested shutdown'])(
-    'completes %s with a stalled unrelated workspace',
+  it.each(['continues ticking', 'shuts down on request'])(
+    '%s with a pending workspace lookup',
     async (outcome) => {
       await withDormantSession(
         async ({
@@ -431,12 +431,15 @@ describe('runLoop — channel lease deadlines', () => {
           const otherWorkspace = path.join(workspacePath, 'other-workspace');
           const unrelatedSocket = path.join(otherWorkspace, 'daemon.sock');
           mkdirSync(otherWorkspace);
-          writeTransportHeartbeat({
-            transport: 'channel',
-            workspacePath: stalledWorkspace,
-            socketPath,
-            hostSessionId: 'stalled-workspace',
-          });
+          const refresh = () =>
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath: stalledWorkspace,
+              socketPath,
+              hostSessionId: 'stalled-workspace',
+              startedAt: new Date(start),
+            });
+          refresh();
           writeTransportHeartbeat({
             transport: 'channel',
             workspacePath: otherWorkspace,
@@ -459,19 +462,35 @@ describe('runLoop — channel lease deadlines', () => {
             expect(ticksStarted()).toBe(1);
             expect(realpath).toHaveBeenCalledWith(stalledWorkspace);
             expect(realpath).not.toHaveBeenCalledWith(unrelatedSocket);
-            if (outcome === 'requested shutdown') {
+            if (outcome === 'shuts down on request') {
               requestStop();
               await vi.advanceTimersByTimeAsync(0);
               expect(stoppedAt()).toBe(0);
             } else {
               await vi.advanceTimersByTimeAsync(pollMs + 50);
               expect(ticksStarted()).toBe(2);
-              expect(stoppedAt()).toBe(pollMs + 50);
+              expect(stoppedAt()).toBeUndefined();
+              const refreshes = 8;
+              const elapsedMs = refreshes * CHANNEL_HEARTBEAT_REFRESH_MS;
+              for (
+                let refreshIndex = 0;
+                refreshIndex < refreshes;
+                refreshIndex += 1
+              ) {
+                refresh();
+                await vi.advanceTimersByTimeAsync(CHANNEL_HEARTBEAT_REFRESH_MS);
+              }
+              expect(ticksStarted()).toBe(2 + elapsedMs / pollMs);
+              expect(stoppedAt()).toBeUndefined();
               expect(
                 realpath.mock.calls.filter(
                   ([value]) => value === stalledWorkspace,
                 ),
               ).toHaveLength(1);
+              const stopTime = performance.now();
+              requestStop();
+              await vi.advanceTimersByTimeAsync(0);
+              expect(stoppedAt()).toBe(stopTime);
             }
           } finally {
             // Unblock teardown if an assertion fails while the lookup is pending.
@@ -481,6 +500,52 @@ describe('runLoop — channel lease deadlines', () => {
       );
     },
   );
+
+  it('protects a fresh channel whose workspace and socket aliases exceed the shared lookup budget', async () => {
+    await withDormantSession(
+      async ({ stoppedAt, workspacePath, socketPath }) => {
+        const workspaceAlias = path.join(workspacePath, 'workspace-alias');
+        const socketAlias = path.join(
+          workspaceAlias,
+          path.relative(workspacePath, socketPath),
+        );
+        fs.symlinkSync(workspacePath, workspaceAlias, 'junction');
+        fs.writeFileSync(socketPath, 'socket identity');
+        expect(fs.realpathSync.native(workspaceAlias)).toBe(
+          fs.realpathSync.native(workspacePath),
+        );
+        expect(fs.realpathSync.native(socketAlias)).toBe(
+          fs.realpathSync.native(socketPath),
+        );
+
+        const realpath = vi
+          .spyOn(fsPromises, 'realpath')
+          .mockImplementation(async (value) => {
+            const delay =
+              value === workspaceAlias ? 40 : value === socketAlias ? 20 : 0;
+            if (delay > 0) {
+              await new Promise<void>((resolve) => setTimeout(resolve, delay));
+            }
+            return fs.realpathSync.native(value);
+          });
+        const refresh = () =>
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: workspaceAlias,
+            socketPath: socketAlias,
+            hostSessionId: 'channel',
+            startedAt: new Date(start),
+          });
+        expect(refresh()).toBeDefined();
+        await vi.advanceTimersByTimeAsync(pollMs);
+        expect(refresh()).toBeDefined();
+        await vi.advanceTimersByTimeAsync(pollMs);
+        expect(realpath).toHaveBeenCalledWith(workspaceAlias);
+        expect(realpath).toHaveBeenCalledWith(socketAlias);
+        expect(stoppedAt()).toBeUndefined();
+      },
+    );
+  });
 
   it('honors the remaining stale grace for a dead writer and after record removal', async () => {
     await withDormantSession(async ({ write, remove, stoppedAt }) => {

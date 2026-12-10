@@ -2231,9 +2231,10 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   resolved for a path because a lookup fails, that path uses its normalized absolute spelling.
   The reaper compares identical spellings directly, resolves other spellings asynchronously,
   and verifies the workspace before looking up the socket. Each scan shares one 50 ms path
-  lookup budget and reuses lookups for shared paths within that budget. A lookup timeout skips
-  the record for that scan. Shutdown interrupts the wait. `doctor` reports a socket mismatch
-  when the workspace identities match and the socket identities differ.
+  lookup budget and reuses lookups for shared paths within that budget. An unfinished lookup
+  keeps the heartbeat eligible to protect its session until the lookup completes or the session
+  ends. Shutdown interrupts the wait. `doctor` reports a socket mismatch when the workspace
+  identities match and the socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 

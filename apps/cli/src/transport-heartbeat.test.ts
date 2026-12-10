@@ -1878,7 +1878,7 @@ describe('heartbeat binding', () => {
   );
 
   it.each(['workspacePath', 'socketPath'] as const)(
-    'skips a timed-out %s alias while retaining an exact match',
+    'keeps a timed-out %s alias eligible until it can rule out a match',
     async (field) => {
       const workspacePath = path.join(dataHome, 'workspace');
       const socketPath = path.join(workspacePath, 'daemon.sock');
@@ -1900,7 +1900,13 @@ describe('heartbeat binding', () => {
       );
       try {
         await vi.advanceTimersByTimeAsync(50);
-        expect(matched).toEqual([exact]);
+        expect(matched).toEqual([exact, alias]);
+
+        resolve(path.join(dataHome, 'different-identity'));
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(
+          matchingChannelHeartbeats([exact, alias], binding),
+        ).resolves.toEqual([exact]);
       } finally {
         resolve(binding[field]);
         vi.useRealTimers();
