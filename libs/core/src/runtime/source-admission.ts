@@ -213,6 +213,10 @@ export class SourceAdmission {
     }
   }
 
+  hasWatch(scope: AdmissionScope): boolean {
+    return this.slot(scope)?.watch !== undefined;
+  }
+
   hasOwners(scope: AdmissionScope): boolean {
     return this.slot(scope) !== undefined;
   }
@@ -264,6 +268,28 @@ export class SourceAdmission {
         signal.addEventListener('abort', wake, { once: true });
       });
     }
+  }
+
+  /** Recheck cadence after a rescan, cancellation, or the next eligible time (002 §2.3). */
+  async waitForWatchCadence(
+    scope: AdmissionScope,
+    identity: AdmissionIdentity,
+    signal: AbortSignal,
+    delayMs: number,
+  ): Promise<void> {
+    const slot = this.slot(scope);
+    if (slot?.watch !== identity || signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', wake);
+        slot.waiters.delete(wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, delayMs);
+      signal.addEventListener('abort', wake, { once: true });
+      slot.waiters.add(wake);
+    });
   }
 
   private async waitForWatchPolicy(

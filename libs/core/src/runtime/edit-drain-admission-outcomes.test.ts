@@ -105,7 +105,7 @@ function fixture(options: { watch?: boolean } = {}) {
   const write = (policy: string, mode: 'ok' | 'broken' = 'ok') => {
     writeFileSync(
       path.join(monitorsDir, MONITOR_ID, 'MONITOR.md'),
-      `---\nname: Edited\nwatch:\n  type: edit-source\n  interval: 1s\n  mode: ${mode}\nurgency: normal\nbaseline-strategy: incremental\n${policy}---\nInspect the changes.\n`,
+      `---\nname: Edited\nwatch:\n  type: edit-source\n  interval: ${options.watch ? '0s' : '1s'}\n  mode: ${mode}\nurgency: normal\nbaseline-strategy: incremental\n${policy}---\nInspect the changes.\n`,
     );
   };
   const control = { next: [] as Observation[], polls: 0 };
@@ -127,6 +127,7 @@ function fixture(options: { watch?: boolean } = {}) {
     },
     ...(options.watch
       ? {
+          watchMode: 'pull',
           async *watch(_config, context) {
             for (;;) {
               while (queue.length === 0) {

@@ -283,12 +283,7 @@ const scopeSchema: JsonSchema = {
       type: 'object',
       additionalProperties: { type: 'string' },
     },
-    interval: {
-      type: 'string',
-      pattern: '^\\d+[smhd]$',
-      description:
-        'Polling interval (e.g., "5m"). Used by the scheduling engine, not by this plugin directly.',
-    },
+
     timeout: {
       type: 'string',
       pattern: OPERATION_TIMEOUT_PATTERN,

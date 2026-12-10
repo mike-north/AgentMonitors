@@ -14,6 +14,7 @@ import {
   validatePayloadTransform,
   type TransformLanguage,
 } from '../runtime/transform.js';
+import { isValidCron } from '../runtime/cron.js';
 import { isValidIanaTimeZone } from './validate-scope.js';
 
 const durationPattern = /^\d+[smhd]$/;
@@ -171,6 +172,24 @@ const urgencyBandSchema = z.string().transform((raw, ctx) => {
 
   return { lo: loRaw, hi: hiRaw };
 });
+
+/** Runtime-owned cadence lives outside the plugin scope (001 §3.1). */
+const cadenceSchema = z.union([
+  z.strictObject({
+    interval: z
+      .string()
+      .regex(durationPattern, 'Must be a duration string (e.g., "5m").'),
+  }),
+  z.strictObject({
+    cron: z
+      .string()
+      .refine(isValidCron, 'Must be a valid five-field cron expression.'),
+    timezone: z
+      .string()
+      .refine(isValidIanaTimeZone, 'Must be a valid IANA time zone name.')
+      .optional(),
+  }),
+]);
 
 /**
  * The `watch` block — an intent-first, discriminated description of what to
@@ -351,6 +370,7 @@ export const monitorFrontmatterSchema = z
       )
       .optional(),
     watch: watchSchema,
+    cadence: cadenceSchema.optional(),
     // Optional: an omitted `urgency` defaults to the degenerate band
     // `normal..normal` (see the transform below). Keeping the simplest monitor to
     // `watch:` + body is the gradual-reveal floor; an author opts into `high`

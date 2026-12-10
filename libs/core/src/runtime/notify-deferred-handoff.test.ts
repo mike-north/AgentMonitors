@@ -1,3 +1,4 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /** 002 §4.6: every deferred-result handoff releases exactly its retained cache ownership. */
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -72,6 +73,7 @@ for (const failure of [
           }
           return { observations: [], nextState: { cursor: 3 } };
         },
+        watchMode: 'pull',
         watch(_config, context) {
           // An idle watcher owns its scope until explicit cancellation, without
           // manufacturing observations or advancing the source baseline.
@@ -140,10 +142,12 @@ for (const failure of [
       });
       edit('notify:\n  strategy: debounce\n  settle-for: 1h\n');
       await tick();
-      store.setMonitorState('held', root, {
-        ...state(),
-        lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-      });
+      recordMonitorAcquisition(
+        store,
+        root,
+        'held',
+        new Date('2000-01-01T00:00:00Z'),
+      );
       const slow = tick();
       await started.promise;
       edit('');
@@ -305,10 +309,12 @@ it('a deferred result carrying an unserializable observation is refused at hold 
 
   edit('notify:\n  strategy: debounce\n  settle-for: 1h\n');
   await tick();
-  store.setMonitorState('held', root, {
-    ...state(),
-    lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-  });
+  recordMonitorAcquisition(
+    store,
+    root,
+    'held',
+    new Date('2000-01-01T00:00:00Z'),
+  );
   const slow = tick();
   await started.promise;
   edit('notify:\n  strategy: debounce\n  settle-for: 2h\n');
@@ -426,10 +432,12 @@ it('refuses a retained poll result whose source baseline another connection adva
     // A is held under a long debounce; the next poll starts and stays in flight.
     edit('notify:\n  strategy: debounce\n  settle-for: 1h\n');
     await runtime.tick(dir, root);
-    store.setMonitorState('held', root, {
-      ...state(),
-      lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-    });
+    recordMonitorAcquisition(
+      store,
+      root,
+      'held',
+      new Date('2000-01-01T00:00:00Z'),
+    );
     const slow = runtime.tick(dir, root);
     await started.promise;
 

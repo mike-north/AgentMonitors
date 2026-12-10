@@ -60,7 +60,7 @@ describe('source-error state and diagnosis', () => {
     ['debounce', 'notify:\n  strategy: debounce\n  settle-for: 2s\n'],
     ['rollup', "notify:\n  strategy: rollup\n  window: '* * * * *'\n"],
   ])(
-    'flushes %s work on time across source failures and reopen without advancing scheduling',
+    'flushes %s work on time across source failures and reopen while retaining the checkpoint',
     async (_kind, notify) => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(new Date('2026-01-01T00:00:01Z'));
@@ -120,28 +120,27 @@ describe('source-error state and diagnosis', () => {
         owned.close();
         owned = open(dbPath, registry);
         expect(owned.store.getMonitorState('held', root)).toEqual(flushed);
-        // Current exception policy: even less than one polling interval later,
-        // retry (#559). Nothing is held any more, so nothing is re-delivered.
+        // Failure consumed the attempt, even after reopen. Nothing is re-delivered.
         vi.setSystemTime(new Date('2026-01-01T00:01:00.100Z'));
         const retried = await owned.runtime.tick(monitorsDir, root);
-        expect(observe).toHaveBeenCalledTimes(4);
+        expect(observe).toHaveBeenCalledTimes(3);
         expect(retried.emittedEventIds).toEqual([]);
-        expect(retried.erroredObservations).toEqual([
-          { monitorId: 'held', message: 'source unavailable' },
+        expect(retried.erroredObservations).toEqual([]);
+        expect(retried.skippedMonitors).toEqual([
+          { monitorId: 'held', nextDueAt: new Date('2026-01-01T00:01:01Z') },
         ]);
         expect(owned.store.getMonitorState('held', root)).toEqual(flushed);
         expect(
           owned.store
             .listObservationHistory({ monitorId: 'held', workspacePath: root })
-            .slice(0, 3)
+            .slice(0, 2)
             .map((row) => ({ result: row.result, data: row.observationData })),
         ).toEqual([
-          { result: 'errored', data: { error: 'source unavailable' } },
           { result: 'errored', data: { error: 'source unavailable' } },
           { result: 'triggered', data: { observed: 0, emitted: 1 } },
         ]);
         mode = 'recover';
-        vi.setSystemTime(new Date('2026-01-01T00:01:00.200Z'));
+        vi.setSystemTime(new Date('2026-01-01T00:01:01Z'));
         expect(
           (await owned.runtime.tick(monitorsDir, root)).emittedEventIds,
         ).toEqual([]);

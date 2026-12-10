@@ -194,6 +194,7 @@ async function fixture(older: Discovery = 'tick', layout: Layout = 'flat') {
             : [],
       };
     },
+    watchMode: 'pull',
     watch(_config, ctx) {
       return idle(ctx.signal);
     },
@@ -205,6 +206,7 @@ async function fixture(older: Discovery = 'tick', layout: Layout = 'flat') {
       cCalls++;
       return { observations: [], nextState: { cursor: 77 } };
     },
+    watchMode: 'pull',
     watch(_config, ctx) {
       cFactories++;
       return idle(ctx.signal);
@@ -217,6 +219,7 @@ async function fixture(older: Discovery = 'tick', layout: Layout = 'flat') {
       bPolls++;
       return { observations: [] };
     },
+    watchMode: 'pull',
     watch(_config, ctx) {
       bFactories++;
       const owner: WatchGeneration = {
@@ -275,7 +278,7 @@ async function fixture(older: Discovery = 'tick', layout: Layout = 'flat') {
     }),
   );
   function text(type: string, notify = '', body = 'Original handling') {
-    return `---\nwatch:\n  type: ${type}\n  interval: 1h\nbaseline-strategy: incremental\n${notify}---\n${body}\n`;
+    return `---\nwatch:\n  type: ${type}\n  interval: ${type === 'watched' ? '0s' : '1h'}\nbaseline-strategy: incremental\n${notify}---\n${body}\n`;
   }
   function edit(
     type = 'watched',
@@ -428,6 +431,10 @@ async function fixture(older: Discovery = 'tick', layout: Layout = 'flat') {
       writeFileSync(path.join(dir, 'c.md'), text('healthy'));
       if (older === 'startup') {
         await tick();
+        writeFileSync(
+          path.join(dir, 'c.md'),
+          text('healthy').replace('interval: 1h', 'interval: 0s'),
+        );
         writeFileSync(
           path.join(dir, 'a.md'),
           text('blocker').replace(
@@ -654,12 +661,14 @@ for (const invalid of [
     const acceptedWhileInvalid = settled;
     f.edit();
     await f.tick();
-    expect(await checkpoint).toBe('admitted');
+    expect(await checkpoint).toBe(
+      invalid === 'deleted' ? 'dropped' : 'admitted',
+    );
     expect('error' in old).toBe(false);
     expect(
       missing.erroredObservations.some((error) => error.monitorId === 'b'),
     ).toBe(true);
-    expect(acceptedWhileInvalid).toBe(false);
+    if (invalid !== 'deleted') expect(acceptedWhileInvalid).toBe(false);
     expect(blocked).toEqual(retained);
     expect(f.heldCount()).toBe(1);
     await f.reopen();
@@ -705,23 +714,14 @@ it('a valid same-ID foreign workspace cannot authorize a missing local definitio
     }),
   );
   await f.tick(foreign, foreign);
+  const local = f.state();
   rmSync(f.file);
   await f.tick();
-  let settled = false;
-  const checkpoint = f.checkpoint().then((outcome) => {
-    settled = true;
-    return outcome;
-  });
-  await settle();
-  const acceptedWhileMissing = settled;
-  f.edit();
-  await f.tick();
-  expect(await checkpoint).toBe('admitted');
-  expect(acceptedWhileMissing).toBe(false);
+  expect(await f.checkpoint()).toBe('dropped');
+  expect(f.state()).toEqual(local);
   expect(f.store.getMonitorState('b', foreign).sourceState).toEqual({
     cursor: 77,
   });
-  expect(f.state().sourceState).toEqual({ cursor: 999 });
   expect(f.heldCount()).toBe(1);
   await f.reopen();
 });

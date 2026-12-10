@@ -1,3 +1,4 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /** 002 §4.6: successful unchanged reconciliation learns missing identity without retiring its clocks. */
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -145,10 +146,12 @@ function fixture(policy: string) {
       current = open();
     },
     due() {
-      current.store.setMonitorState('held', root, {
-        ...state(),
-        lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-      });
+      recordMonitorAcquisition(
+        current.store,
+        root,
+        'held',
+        new Date('2000-01-01T00:00:00Z'),
+      );
     },
   };
 }

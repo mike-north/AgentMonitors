@@ -274,6 +274,11 @@ state; they can stay stale until a fetch or pull updates local refs. Use `incomi
 want to react after the local commit graph advances through a pull, merge, fast-forward, or local
 commit.
 
+Set cadence in a top-level block alongside `watch`. Use `cadence.interval` for a duration or
+`cadence.cron` for a five-field schedule with optional `cadence.timezone` (default `UTC`).
+When omitted, the runtime uses a five-minute interval. Existing `watch.interval` settings
+and legacy `schedule` definitions still work.
+
 ### `schedule`
 
 Fires on a cron schedule — no change-detection, purely time-driven.

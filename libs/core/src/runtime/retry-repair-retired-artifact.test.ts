@@ -283,6 +283,7 @@ describe('a watcher paused on a terminal retry for a retired verify artifact', (
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
       // Resumes after its last checkpoint, like a real cursor-based watcher.
+      watchMode: 'pull',
       async *watch(_config, context) {
         const items = [
           { summary: 'S', objectKey: key },

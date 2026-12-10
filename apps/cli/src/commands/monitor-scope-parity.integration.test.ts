@@ -121,14 +121,14 @@ describe('monitor test / validate scope parity', () => {
       name: 'wrong type',
       watch: (sentinel: string) => ({
         ...commandWatch(sentinel),
-        interval: 42,
+        command: 42,
       }),
-      details: ['scope/interval', 'string'],
+      details: ['scope/command', 'number', 'array'],
     },
     {
       name: 'missing required field',
-      watch: () => ({ type: 'schedule', timezone: 'UTC' }),
-      details: ['scope', 'required', 'cron'],
+      watch: () => ({ type: 'command-poll' }),
+      details: ['scope', 'required', 'command'],
     },
     {
       name: 'nested collection item',

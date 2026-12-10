@@ -57,7 +57,7 @@ function fixture(
   const dbPath = path.join(root, 'state.sqlite');
   writeFileSync(
     path.join(dir, 'held.md'),
-    '---\nwatch:\n  type: successor-source\n  interval: 1h\nbaseline-strategy: incremental\n---\nCaptured handling\n',
+    `---\nwatch:\n  type: successor-source\n  interval: ${watched ? '0s' : '1h'}\nbaseline-strategy: incremental\n---\nCaptured handling\n`,
   );
   const first = deferred<ObservationResult>();
   const second = deferred<ObservationResult>();
@@ -102,6 +102,7 @@ function fixture(
     },
     ...(watched
       ? {
+          watchMode: 'pull',
           watch(
             _config: Record<string, unknown>,
             context: ObservationContext & { signal: AbortSignal },
@@ -397,6 +398,7 @@ it('an error before ingestion starts still retires its own admission and permits
   expect(f.pollCount()).toBe(0);
   expect(f.policyCount()).toBe(0);
   expect(f.state().sourceState).toBeUndefined();
+  vi.setSystemTime(new Date(START.getTime() + 60 * 60 * 1_000));
   const next = f.tick();
   await f.finish(next);
   expect(f.calls).toBe(2);

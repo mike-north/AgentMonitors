@@ -104,6 +104,7 @@ function fixture() {
       pollStarted.resolve(undefined);
       return pollResult.promise;
     },
+    watchMode: 'pull',
     watch(_config, context) {
       const watched: WatchedSource = { context, pulls: 0, returned: false };
       sources.push(watched);
@@ -147,7 +148,7 @@ function fixture() {
   const edit = (policy: string) =>
     writeFileSync(
       file,
-      `---\nwatch:\n  type: batch-teardown\n  interval: 1h\nbaseline-strategy: incremental\n${policy}---\nCaptured handling\n`,
+      `---\nwatch:\n  type: batch-teardown\n  interval: 0s\nbaseline-strategy: incremental\n${policy}---\nCaptured handling\n`,
     );
   edit('notify:\n  strategy: debounce\n  settle-for: 1h\n');
   const scope = { workspacePath: root, monitorId: 'held' };

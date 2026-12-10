@@ -946,9 +946,9 @@ observation, leaving baseline and legitimate notify work intact.
 Continuous `watchMonitors()` startup **MUST** apply the same preflight before
 calling `watch()` or reserving a watcher slot. Invalid monitors are excluded from
 the returned handle and reported through `onError` (or stderr when no callback is
-provided), with the same joined diagnostic. Watchers already running keep their
-startup config; live watcher reload is outside this contract. When the rejected scope
-has held work, its admission closes until valid recovery (§4.6).
+provided), with the same joined diagnostic. A rejected edit prevents further source
+acquisition. An already requested batch may finish under its admitted policy. When the
+rejected scope has held work, its admission closes until valid recovery (§4.6).
 
 `monitor explain` **MUST** report a definition failure and `doctor` **MUST** report
 an invalid monitor with the same diagnostic as `validate`. A rejected monitor's outstanding
@@ -967,65 +967,59 @@ boundaries with source side effects, sibling progress, and restart recovery.
 
 ### 2.1 Due scheduling
 
-Default due intervals are:
+An interval monitor is due when its configured duration has elapsed since its last acquisition
+attempt. The runtime-wide default is five minutes. Monitors are scheduled independently by
+workspace, monitor id, and source scope. A target edit can start on its own cadence immediately.
+Returning to a previous target preserves that target's acquisition clock.
 
-| Source class  | Default                                  |
-| ------------- | ---------------------------------------- |
-| `schedule`    | evaluated once per minute                |
-| `api-poll`    | 5 minutes if `scope.interval` is absent  |
-| other sources | 30 seconds if `scope.interval` is absent |
+### 2.2 Cron scheduling
 
-Verified: `libs/core/src/runtime/service.ts` — constants `DEFAULT_FILE_FINGERPRINT_POLL_MS = 30_000`, `DEFAULT_API_POLL_MS = 300_000` (lines 30–31); `scheduleForMonitor()` (lines 449–488).
+On each scheduling check a cron monitor can acquire in the current matching minute. The runtime
+allows at most one acquisition per absolute minute, including through clock changes and restarts.
+Adjacent matching minutes are eligible even when less than 60 seconds apart. A check after a
+window closes does not backfill it.
 
-If a non-schedule monitor provides a string `scope.interval`, the runtime **MUST** parse it as a duration using `parseDuration` and use the result as the due interval. Verified: `libs/core/src/runtime/service.ts` lines 478–483 (generic interval path).
+SQLite serializes acquisition reservations. The runtime rereads the definition under the writer
+and verifies that its source scope and cadence still match. Only the current reservation can arm a
+source start, and a cron reservation can arm only in its original matching minute. An unarmed
+reservation can be superseded at the next eligible check. An armed reservation excludes competing
+starts while its process can resume. The runtime checks the definition again before calling the source
+outside the transaction, then records the start at millisecond precision. If a process dies before
+finalizing an armed reservation, the next eligible check starts a fresh cooldown without calling
+the source.
 
-### 2.2 Schedule matching
+A failed request or rejected result consumes its attempt. The successful observation timestamp,
+source checkpoint, and notify state advance through their usual admission path. An older store can
+use its last successful observation as the initial route clock until the first target acquisition
+is recorded. For a legacy timestamp stored at second precision, the runtime uses the last
+millisecond of that second for the first cooldown. A zero interval remains immediately eligible.
+An interval deadline can be shown as `nextDueAt`. A cron monitor outside its window
+is reported as waiting for a matching minute.
 
-For schedule monitors: `scope.cron` is interpreted as a five-field cron expression; `scope.timezone` defaults to `UTC` if omitted; malformed cron fields are treated as non-matching (the entire `cronMatchesDate` call returns `false`); a schedule monitor cannot fire more than once in the same minute because the elapsed guard `elapsed >= 60_000` is required in addition to cron-field matching; missed cron windows are not backfilled (BP1). The schedule source itself does not decide whether it is due. The runtime does.
+### 2.3 Continuous watchers
 
-Verified: `libs/core/src/runtime/service.ts` — `cronMatchesDate()`, `scheduleForMonitor()` schedule branch.
+`AgentMonitorRuntime.watchMonitors(monitorsDir, workspacePath)` scans and validates the tree.
+For each monitor whose source implements `watch()`, it reserves a watcher and consumes finite
+batches. A source that declares `watchMode: 'pull'` gets runtime-paced iterator pulls. Factory
+creation and the first pull share one acquisition, and each later pull needs its own acquisition.
+Pull-driven sources perform target reads in response to pulls. Sources that omit `watchMode` or
+declare `watchMode: 'push'` manage their own subscriptions. The runtime consumes push batches as
+they arrive. Both watcher modes must honor
+cancellation, and each batch goes through the same notify, event, and session projection
+pipeline as `observe()`. Sources without `watch()` use paced `observe()`.
 
-**An invalid `scope.timezone` MUST NOT abort the tick (issue #297).** `scope.timezone` is
-authoring-time validated (003 §5.2), but the tick loop itself does not call that validator (§2, step
-1–4 above only reject an unknown `source` name, not an invalid scope value) — so a hand-edited
-`MONITOR.md` that skipped `validate` can still reach `scheduleForMonitor()` with a timezone
-`Intl.DateTimeFormat` rejects. `scheduleForMonitor()` **MUST** catch that failure internally and
-return a `PollingDecision` with `due: false` and an `error` message rather than throw — this is a
-defensive backstop, not the primary defense (authoring-time validation is). Every caller **MUST**
-treat a present `PollingDecision.error` as "this monitor cannot be scheduled right now" and isolate
-the failure to that monitor:
+An active watcher owns source execution for its monitor. The tick loop still reconciles held
+work and flushes settled debounce and eligible rollup holds when their delivery deadlines arrive.
+Removing a definition or admitting a new source scope aborts its old watcher and fences off late
+batches. A watcher checks its live definition before pulling again. A tick reports a malformed
+cadence as a validation skip and aborts the affected watcher. The edited target can use
+`observe()` after retirement. Daemon startup creates watchers and shutdown aborts and awaits
+them through the handle returned by `watchMonitors()`.
 
-- The tick loop (`evaluateMonitorOnTick()`) records it exactly like an `observe()` failure (§2.5, AP
-  per-monitor isolation): pushed onto the tick result's `erroredObservations` and written as an
-  `errored` `observation_history` row, then that monitor is skipped for the tick — every other
-  monitor still runs. Same isolation applies to a `rollup` monitor's `notify.timezone` on the
-  not-due window-flush path (§4.4), which evaluates `notify.window`/`notify.timezone` independently
-  of `scope.timezone`.
-- `monitor.explain` (§10.7) — which **MUST NOT** mutate runtime state — renders the failure as an
-  `observation`-stage `failure` (the same shape a real `observe()` error produces), computed purely
-  in-memory, WITHOUT writing an `observation_history` row.
-- `doctor` (005 §14) folds it into the monitor's `valid`/`validationError` reporting, alongside any
-  scope-schema error.
-
-Verified: `libs/core/src/runtime/service.ts` — `PollingDecision.error` (`runtime/types.ts`),
-`scheduleForMonitor()`'s try/catch around `cronMatchesDate()`, the `schedule.error` branch in
-`evaluateMonitorOnTick()`, the `dispatchRollup()` try/catch in the not-due rollup-flush path,
-`explainMonitor()`'s `schedule.error` branch, `doctorReport()`'s `schedule.error` fold into
-`validationErrors`. Proven by the two-monitor regression tests in `service.test.ts` ("isolates an
-invalid schedule timezone so a sibling monitor still emits", "explains an invalid schedule timezone
-as an observation-stage failure, not a crash") and `doctor-report.test.ts`.
-
-### 2.3 Watch-mode execution
-
-In addition to the one-shot `observe()` tick loop, the runtime drives continuous `watch()` for sources that implement it (NP4). `AgentMonitorRuntime.watchMonitors(monitorsDir, workspacePath)` scans the tree and, for each monitor whose source exposes `watch()`, consumes its `AsyncIterable<ObservationResult>`, funnelling each finite batch through the **same** notify dispatch → event materialization → session projection pipeline as `observe()` (the shared `ingest()` path). It returns a `WatchHandle` whose `stop()` aborts (via `context.signal`) and awaits every watcher. `daemon run` starts watchers at startup and stops them on shutdown.
-
-While a monitor has an active watcher, the tick loop **MUST** skip its `observe()`, so it is never driven twice. A watcher **MUST** be released from the active-watcher set whenever it exits for **any** reason — the `watch()` iterable completing normally, an error (other than the runtime's own abort; that case is also reported via the `onError` callback), or `stop()`/abort — after its admitted batch settles, after which the tick loop resumes driving that monitor via `observe()` and a later `watchMonitors()` can re-establish it. A watcher that ends normally must therefore not remain pinned in the active-watcher set (which would permanently starve `observe()`). Each active-watcher slot carries a per-watcher identity token so a superseded watcher only ever releases its **own** slot, never a newer watcher's. A `watch()` source yields its associated restart baseline in each batch's `nextState`; the runtime commits it with the batch ([§2.4](#24-watch-mode-source-state-checkpointing)). A restarted watcher receives that persisted baseline in `context.previousState`.
-
-> **Example:** a source that opens an OS file-system watcher yields a batch containing a `modified` observation and its next fingerprint state when a file changes, rather than waiting for the next poll interval; `stop()` closes the OS watcher via the aborted signal.
->
-> **Test implication:** a `watch()`-based source whose iterator yields a one-observation batch then idles until aborted produces exactly one materialized, session-projected event, and `stop()` resolves with the source's abort handler having fired (`libs/core/src/runtime/service.test.ts`).
-
-Verified: `libs/core/src/runtime/service.ts` — `watchMonitors()`, `consumeWatch()`, the `activeWatchers` skip in `tick()`, and the shared `ingest()` helper; `apps/cli/src/commands/daemon.ts` — watcher start/stop in `runLoop()`.
+A watcher releases its slot after admitted work settles on completion, failure, or abort.
+A per-watcher identity prevents teardown from releasing a successor's slot. Once the watcher
+exits, `observe()` can resume on the next eligible tick, and a later `watchMonitors()` can start
+a new watcher from its last durable checkpoint.
 
 ### 2.4 Watch-mode source-state checkpointing
 
@@ -1142,7 +1136,10 @@ and replacement exclusion, workspace/monitor isolation and independent SQLite re
 - `evaluatedMonitors` — the ids of every monitor whose `observe()` or retained-work drain (§2.7) was attempted this tick (including monitors whose outcome was `errored`). A monitor that drains and then observes appears once.
 - `emittedEventIds` — the ids of the durable events materialized this tick.
 - `erroredObservations` — one `{ monitorId, message }` entry per monitor whose observation failed this tick (its `observe()` threw/rejected, or its `ingest()` failed), one when a held-work flush rolled back or left failed materializations (§2.6, §4.4), one per observation a debounce/rollup hold refused because it cannot be serialized (§4.7), and one per monitor whose retained work failed a drain attempt or is paused behind a terminal retry (§2.7). Each entry is pushed from the **same** code path that writes the `errored` row to `observation_history` (§15 `observation_history`), so the result is the single source of truth for tick-time failures — it is never recomputed by re-scanning history. A monitor that genuinely observed no change does **not** appear here.
-- `skippedMonitors` — either `{ monitorId, validationError }` for invalid source config (§2.0), or `{ monitorId, nextDueAt }` for a valid monitor skipped because it was not yet due (interval not elapsed or cron window not open), or because its oldest retained retry is backing off, in which case `nextDueAt` is that retry's next attempt time (§2.7). The due time comes from the same scheduling decision that gates evaluation. An active continuous watcher does not appear as a cadence skip; validation of a newly scanned invalid definition still reports its config problem. Consumers must check which field is present before reading a due time.
+- `skippedMonitors` — `{ monitorId, validationError }` for invalid source config (§2.0),
+  `{ monitorId, nextDueAt }` for an interval monitor or a retained retry waiting for its due time
+  (§2.7), or `{ monitorId, waitingForCron: true }` while waiting for an eligible cron minute.
+  An active watcher owns its cadence and can still have its definition rejected by a scan.
 
 The runtime **MUST** surface `erroredObservations` so a caller (e.g. the CLI tick output, §10.1/§10.2) can report a failed observation rather than print a clean `emitted 0` that an author cannot distinguish from a genuine no-change.
 
@@ -1162,19 +1159,18 @@ matches. The flush needs no new observation and no successful source recovery.
 - **Same admission path.** The flush reads the held batch, window marker, source checkpoint and
   `lastObservationAt` under its admission write lock, and commits the flushed span (events,
   retained retries or `errored` rows, §2) together with the notify state that clears the hold,
-  in one transaction. It is the same flush as the not-due rollup window check
+  in one transaction. It is the same flush as a not-due tick's delivery deadline check
   (`flushHeldNotifyWork()`), and it is admitted while the failed poll still owns admission.
-- **Nothing advances but the hold.** The source baseline and `lastObservationAt` are committed
-  exactly as read, so the monitor stays due and the next tick asks the source again (the
-  existing retry cadence). Flushed events keep their captured content, effective urgency and
-  observation time. The error is never turned into an event, and earlier events are untouched.
+- **The acquisition remains recorded.** The flush preserves the source baseline and
+  `lastObservationAt`. The next acquisition still waits for cadence (§2.1–2.2).
+  Flushed events keep their captured content, effective urgency and observation time.
 - **The failure stays visible.** The tick result lists the source failure in
   `erroredObservations` beside the flushed ids in `emittedEventIds`. The flush writes its
   `triggered` row (`observed: 0`) and the source failure's `errored` row is written after it, so
   the newest history row, and `monitor explain`'s observation stage (§10.7), still report the
   failing source. A process that dies after the flush commits but before that `errored` row is
-  written leaves the flush durable; because the scheduling timestamp did not advance, the next
-  tick observes again and records the failure.
+  written leaves the flush and its acquisition durable. A later eligible acquisition can record
+  a new outcome.
 - **A failed flush keeps the work.** If the flush transaction rolls back (for example, its state
   write fails), the whole batch stays held. The failure is reported on the tick result and as a
   best-effort `errored` row, and the next tick tries again. Other monitors, and the same monitor
@@ -1185,8 +1181,8 @@ matches. The flush needs no new observation and no successful source recovery.
   (§4.6); in each case held work stays held.
 - **Retained work comes first.** Held work, including this flush, **MUST** wait behind a
   pending, backing-off, failing or terminal retry: ordering takes precedence over the flush's
-  timeliness. This flush runs only on a tick that reached `observe()`, and a monitor reaches
-  `observe()` only after its retained materialization work has drained (§2.7). While a retry
+  timeliness. Both the delivery deadline check and `observe()` run after retained
+  materialization work has drained (§2.7). While a retry
   remains, the monitor does nothing else that tick: its source is not called, so no source
   failure occurs and held work stays held behind the retry, which the tick reports instead
   (§2.7). A hold beside retained work is always newer than it, so flushing the hold first would
@@ -1276,8 +1272,7 @@ records a `no-change` span row beside separate rows for the drained retries. `tr
 over the source's own diagnostic, because events were emitted; when the source returned nothing
 and reported `no-files-matched` or `rebaselined`, the row keeps it as `sourceOutcome`, so `monitor
 explain` still diagnoses the source on that tick. When the tick also records an `errored` row for
-the monitor (a failed attempt or discard after completed ones, a terminal retry, a schedule that
-cannot be evaluated, a failed source call, a failed held flush, a blocked notify edit, or an
+the monitor (a failed attempt or discard after completed ones, a terminal retry, a failed source call, a failed held flush, a blocked notify edit, or an
 ingest that throws), the drained count is recorded first, so the `errored` row stays the newest,
 as it does for a span whose later sibling fails. A failed attempt with nothing completed before it
 records only its `errored` row. `agentmonitors monitor history` therefore shows that a retried event was
@@ -2004,15 +1999,14 @@ gate (a waiting batch or a retained poll result) has not been admitted, so it re
 drop, including a hold refusal (§4.7), is a history outcome, never held work, so it neither keeps
 the gate closed nor is drained by an edit. An outstanding drop stays outstanding across an edit unless the drain materializes an event
 that supersedes it under the §2 rule.
-Reconciliation can resume it without reloading the live source. Its reconciled pacing and
-urgency band govern future yields; its established execution/handling snapshot remains until an
-explicit restart.
+Reconciliation can resume the batch when the target is unchanged. Its reconciled pacing and
+urgency band govern future yields, with the execution and handling snapshot established at
+factory creation. Admitting a different source scope retires the old watcher (§2.3).
 Watcher startup **MUST** reconcile existing scoped watcher/evaluating-poll/deferred-result ownership
-even when the current registered source has no watch factory. Factory capability controls creation,
-not admission for live work. A failed drain, or an invalid scope while held work exists, blocks
-watch batch admission and baseline writes; valid recovery commits old work before they resume.
-No new watcher, source reload or polling is introduced. An observe-only scope without its own live ownership remains untouched
-by watcher startup, even if other scopes have owners.
+even when the current registered source has no watch factory. A failed drain, or an invalid scope
+while held work exists, blocks watch batch admission and baseline writes. Valid recovery commits
+previously accepted work before intake resumes. Startup leaves an observe-only scope without its own
+live ownership untouched, even if other scopes have owners.
 Successful startup drains **MUST** refresh the affected workspace's session
 hook state after commit, even if the source never yields and no tick follows; failed transactions
 must not publish an unread prefix. This rule does not introduce unrelated live-definition reload behavior.
@@ -2050,11 +2044,10 @@ the blocking reason. Current source-scope validation at this boundary protects e
 it does not introduce general observe-time preflight for monitors without held work. When a tick
 or watcher startup rejects a scope (§2.0) that has durable holds or a retained poll result,
 admission closes and a running watcher's next batch waits for valid reconciliation. Without
-such held work, the rejection never closes admission by itself: a watcher whose admission is open
-keeps its startup config, while one already blocked (an unresolved source, a failed drain) stays
-blocked until a valid definition is reconciled, and nothing it yielded is lost.
-There is no implicit cancellation on removal, rename or invalid metadata. Draining retained retries
-(§2) and flushing unchanged policies after source errors are separate contracts, not added by this rule.
+such held work, the rejection leaves an open gate available to a batch already requested, while an
+existing block stays in force until valid reconciliation. Further source calls require a matching
+live definition (§2.3). Retirement fences unaccepted batches; previously accepted holds retain their
+ordinary recovery rules.
 
 **Example.** At 08:00, debounce holds A at normal urgency with instructions X. At 08:00:02 the author
 selects daily rollup and instructions Y. Reconciliation commits A immediately with normal/X and
@@ -2396,13 +2389,13 @@ whitespace in the file do not matter (array order does).
 | `shape`, `payload`                        | derive facts, render the snapshot and transform the payload before diffing, so they change the stored snapshot, diff and payload |
 | `baseline-strategy`                       | stored on the event; decides how each recipient's catch-up span is collapsed                                                     |
 
-| Excluded         | Why                                                                    |
-| ---------------- | ---------------------------------------------------------------------- |
-| `notify`         | decides when events materialize, not what they contain                 |
-| `tags`           | a label used only to filter `events list`                              |
-| `watch.interval` | read by the scheduling engine, not by any source; changes cadence only |
+| Excluded         | Why                                                                  |
+| ---------------- | -------------------------------------------------------------------- |
+| `notify`         | decides when events materialize, not what they contain               |
+| `tags`           | a label used only to filter `events list`                            |
+| `watch.interval` | legacy duration used for scheduling when top-level cadence is absent |
 
-The schedule source's `cron` and `timezone` stay included: the scheduler reads them, but that source
+The top-level `cadence` stays out of the fingerprint. The schedule source's legacy `watch.cron` and `watch.timezone` stay included: the scheduler reads them, but that source
 also writes them into its payload and `objectKey`.
 
 `monitor explain`'s delivery stage compares the stored fingerprint with the current definition and

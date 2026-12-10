@@ -79,7 +79,43 @@ describe('generateMonitorSchema', () => {
     expect(conditional?.if.properties.watch.properties.type.const).toBe(
       'file-fingerprint',
     );
-    expect(conditional?.then.properties.watch).toEqual(fpSchema);
+    expect(conditional?.then.properties.watch).toMatchObject({
+      ...fpSchema,
+      properties: {
+        ...fpSchema.properties,
+        interval: { type: 'string', pattern: '^[0-9]+[smhd]$' },
+      },
+    });
+  });
+
+  it('validates cadence without overriding source attributes', () => {
+    const source = makeSource('source', {
+      type: 'object',
+      properties: { cron: { type: 'integer' }, timezone: { type: 'integer' } },
+      required: ['cron', 'timezone'],
+      additionalProperties: false,
+    });
+    const schema = new Validator(
+      generateMonitorSchema([source]) as Schema,
+      '7',
+      false,
+    );
+    const watch = { type: 'source', cron: 42, timezone: 7 };
+    expect(schema.validate({ watch }).valid).toBe(true);
+    expect(
+      schema.validate({
+        watch,
+        cadence: { cron: '0 12 * * *', timezone: 'UTC' },
+      }).valid,
+    ).toBe(true);
+    for (const cadence of [
+      { cron: '60 * * * *' },
+      { cron: '5/2 * * * *' },
+      { cron: '0 12 * * *', interval: '5m' },
+      { timezone: 'UTC' },
+    ]) {
+      expect(schema.validate({ watch, cadence }).valid).toBe(false);
+    }
   });
 
   it('requires watch.type inside each conditional if (typeless watch must not match every branch)', () => {

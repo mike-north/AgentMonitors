@@ -940,6 +940,18 @@ export const MAX_OPERATION_TIMEOUT_MS = 2147483647;
 // @public
 export type MessageState = 'pending' | 'delivered' | 'resurfaced' | 'needs-attention' | 'acked';
 
+// @public
+export type MonitorCadence = {
+    kind: 'interval';
+    intervalMs: number;
+    description: string;
+} | {
+    kind: 'cron';
+    cron: string;
+    timezone: string;
+    legacy: boolean;
+};
+
 // @internal
 export function _monitorCommandLine(command: readonly string[], flags: readonly string[], ids: readonly string[]): string;
 
@@ -1137,6 +1149,12 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
     watch: z.ZodObject<{
         type: z.ZodString;
     }, z.core.$catchall<z.ZodUnknown>>;
+    cadence: z.ZodOptional<z.ZodUnion<readonly [z.ZodObject<{
+        interval: z.ZodString;
+    }, z.core.$strict>, z.ZodObject<{
+        cron: z.ZodString;
+        timezone: z.ZodOptional<z.ZodString>;
+    }, z.core.$strict>]>>;
     urgency: z.ZodOptional<z.ZodPipe<z.ZodString, z.ZodTransform<{
         lo: "low" | "normal" | "high";
         hi: "low" | "normal" | "high";
@@ -1199,6 +1217,12 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         type: string;
     };
     name?: string | undefined;
+    cadence?: {
+        interval: string;
+    } | {
+        cron: string;
+        timezone?: string | undefined;
+    } | undefined;
     notify?: {
         strategy: "debounce";
         'settle-for': string;
@@ -1234,6 +1258,12 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
     'baseline-strategy': "incremental" | "net";
     'wake-on-delivery': boolean;
     name?: string | undefined;
+    cadence?: {
+        interval: string;
+    } | {
+        cron: string;
+        timezone?: string | undefined;
+    } | undefined;
     urgency?: {
         lo: "low" | "normal" | "high";
         hi: "low" | "normal" | "high";
@@ -1383,6 +1413,7 @@ export interface ObservationSource {
     readonly scopeSchema: JsonSchema;
     readonly stateful?: boolean;
     watch?(config: Record<string, unknown>, context: ObservationContext): AsyncIterable<ObservationResult>;
+    readonly watchMode?: 'pull' | 'push';
 }
 
 // @public (undocumented)
@@ -1597,6 +1628,9 @@ export function reportSignalAbstention(abstention: SignalAbstention): void;
 
 // @public
 export function resolveDottedPath(root: unknown, path: string): unknown;
+
+// @public
+export function resolveMonitorCadence(frontmatter: MonitorFrontmatter): MonitorCadence;
 
 // @public
 export interface RestartSweepOutcome {
@@ -1909,6 +1943,7 @@ export interface ScanResult {
 // @public
 export const schedulingDefaults: {
     readonly fileFingerprintPollMs: 30000;
+    readonly defaultPollMs: 300000;
     readonly apiPollMs: 300000;
     readonly scheduleTickMs: 60000;
     readonly highUrgencyClaimSettleMs: 15000;
@@ -2058,10 +2093,17 @@ export type SkippedMonitor = {
     monitorId: string;
     nextDueAt: Date;
     validationError?: never;
+    waitingForCron?: never;
+} | {
+    monitorId: string;
+    waitingForCron: true;
+    validationError?: never;
+    nextDueAt?: never;
 } | {
     monitorId: string;
     validationError: string;
     nextDueAt?: never;
+    waitingForCron?: never;
 };
 
 // @public
@@ -2175,7 +2217,7 @@ export function validatePayloadTransform(transform: PayloadTransform): string | 
 export function validateScope(scope: Record<string, unknown>, scopeSchema: JsonSchema): string[];
 
 // @public
-export function validateWatchScope(scope: Record<string, unknown>, scopeSchema: JsonSchema): string[];
+export function validateWatchScope(scope: Record<string, unknown>, scopeSchema: JsonSchema, sourceName?: string): string[];
 
 // @public
 export interface VerifiedSignalOptions {

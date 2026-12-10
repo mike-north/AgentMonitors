@@ -196,6 +196,10 @@ export { MaterializationRetrySerializationError } from './runtime/retry-envelope
 // CLI `verify` budget) reason from the real values instead of hand-mirrored copies.
 export { schedulingDefaults } from './runtime/scheduling-defaults.js';
 export {
+  resolveMonitorCadence,
+  type MonitorCadence,
+} from './runtime/monitor-cadence.js';
+export {
   buildDiff,
   buildTextDiff,
   fingerprintText,

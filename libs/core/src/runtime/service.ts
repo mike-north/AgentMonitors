@@ -21,11 +21,15 @@ import {
 } from './source-admission.js';
 import {
   parseMonitorFile,
+  monitorIdFromPath,
   type ParseOutcome,
 } from '../parser/parse-monitor.js';
 import type { MonitorDefinition, Urgency } from '../schema/types.js';
 import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
-import { validateWatchScope } from '../schema/validate-scope.js';
+import {
+  sourceDeclaresInterval,
+  validateWatchScope,
+} from '../schema/validate-scope.js';
 import { parseDuration } from '../notify/notifier.js';
 import type {
   Observation,
@@ -65,6 +69,9 @@ import {
   withStoreWriter,
   learnNotifyPolicyIdentity,
   commitNotifyPolicyEdit,
+  monitorAcquisition,
+  writeMonitorAcquisition,
+  storeWriter,
 } from './store-writer.js';
 import {
   hasNotifyHold,
@@ -162,6 +169,9 @@ import {
 } from './types.js';
 import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
+import { cronMatchesDate, monitorCronMatchesDate } from './cron.js';
+import { resolveMonitorCadence } from './monitor-cadence.js';
+export { cronMatchesDate } from './cron.js';
 
 /**
  * Two valid same-id files compete for one notify route. The internal marker
@@ -170,9 +180,6 @@ import { schedulingDefaults } from './scheduling-defaults.js';
  */
 class AmbiguousNotifyDefinitionError extends Error {}
 
-const DEFAULT_FILE_FINGERPRINT_POLL_MS =
-  schedulingDefaults.fileFingerprintPollMs;
-const DEFAULT_API_POLL_MS = schedulingDefaults.apiPollMs;
 const DEFAULT_HIGH_URGENCY_SETTLE_MS =
   schedulingDefaults.highUrgencyClaimSettleMs;
 const MAX_RECAP_EVENTS = 10;
@@ -221,28 +228,14 @@ function watchConfig(watch: Record<string, unknown>): Record<string, unknown> {
   return config;
 }
 
-/**
- * Describe a monitor's observation cadence in author-facing terms for the doctor
- * rollup (issue #267): the cron expression for `schedule` sources, the authored
- * `watch.interval` for interval sources, or the resolved default poll interval
- * (`nextPollMs`) when none is authored. Authored cadence remains descriptive
- * even for invalid config; without safe scheduling or an authored cadence the
- * descriptor is unknown rather than inventing a default.
- */
-function describeCadence(
-  watch: Record<string, unknown>,
-  nextPollMs: number | undefined,
-): string {
-  if (watch['type'] === 'schedule') {
-    const cron = watch['cron'];
-    return typeof cron === 'string' ? `cron '${cron}'` : 'schedule';
-  }
-  const interval = watch['interval'];
-  if (typeof interval === 'string') return `every ${interval}`;
-  return nextPollMs === undefined
-    ? 'unknown'
-    : `every ${String(Math.round(nextPollMs / 1000))}s`;
+/** Describe the monitor's effective cadence (001 §3.1). */
+function describeCadence(monitor: MonitorDefinition): string {
+  const cadence = resolveMonitorCadence(monitor.frontmatter);
+  return cadence.kind === 'cron'
+    ? `cron '${cadence.cron}' (${cadence.timezone})`
+    : cadence.description;
 }
+
 /**
  * Semantic, transport-neutral body for a coalesced normal/low-urgency reminder
  * (002 §9.2/§9.3). This is the message a `DeliveryClaim` with no event bodies
@@ -471,17 +464,24 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
-/**
- * `watch` keys the scheduling engine reads to decide WHEN to observe, which no
- * source reads to decide WHAT it observes. Each bundled poll source declares
- * `interval` as "used by the scheduling engine, not by this plugin directly"
- * (`source-api-poll`, `source-command-poll`, `source-incoming-changes`;
- * `source-file-fingerprint` documents it as the observe interval), and
- * `scheduleForMonitor` is the only reader. The `schedule` source's `cron` and
- * `timezone` are NOT listed: the scheduler reads them too, but that source also
- * writes them into its observation's payload and `objectKey`, so they shape what
- * an event is.
- */
+/** Record starts whose final write failed so the owning process can recover them (002 §2.1). */
+const interruptedSourceStarts = new Set<string>();
+
+function sourceDispatcherIsAlive(
+  pid: number,
+  reservation: string | null,
+): boolean {
+  if (pid === process.pid)
+    return reservation === null || !interruptedSourceStarts.has(reservation);
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+/** Interval changes only scheduling; cron and timezone can also shape source output (002 §5.4). */
 const SCHEDULING_ONLY_WATCH_KEYS: readonly string[] = ['interval'];
 
 /** Legacy retained revisions may lack permission or contain invalid data. */
@@ -524,7 +524,10 @@ function definitionFingerprint(monitor: MonitorDefinition): string {
   const frontmatter = monitor.frontmatter;
   const watch = Object.fromEntries(
     Object.entries(frontmatter.watch).filter(
-      ([key]) => !SCHEDULING_ONLY_WATCH_KEYS.includes(key),
+      ([key, value]) =>
+        frontmatter.cadence !== undefined ||
+        typeof value !== 'string' ||
+        !SCHEDULING_ONLY_WATCH_KEYS.includes(key),
     ),
   );
   const material = JSON.stringify(
@@ -644,92 +647,6 @@ function hydrateStoredObservationEnvelope(
       (envelope.effectiveUrgency as Urgency | undefined) ??
       effectiveObservationUrgency(envelope.monitor, envelope.observation),
   };
-}
-
-const WEEKDAY_INDEX: Record<string, number> = {
-  sun: 0,
-  mon: 1,
-  tue: 2,
-  wed: 3,
-  thu: 4,
-  fri: 5,
-  sat: 6,
-};
-
-function cronFieldValuesForDate(
-  now: Date,
-  timeZone = 'UTC',
-): [minute: number, hour: number, day: number, month: number, weekday: number] {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    minute: 'numeric',
-    hour: 'numeric',
-    day: 'numeric',
-    month: 'numeric',
-    weekday: 'short',
-    hourCycle: 'h23',
-  }).formatToParts(now);
-
-  const partMap = new Map(parts.map((part) => [part.type, part.value]));
-  const weekdayText = partMap.get('weekday')?.toLowerCase();
-  const weekday = weekdayText ? WEEKDAY_INDEX[weekdayText] : undefined;
-  const minute = Number(partMap.get('minute'));
-  const hour = Number(partMap.get('hour'));
-  const day = Number(partMap.get('day'));
-  const month = Number(partMap.get('month'));
-
-  if (
-    !Number.isFinite(minute) ||
-    !Number.isFinite(hour) ||
-    !Number.isFinite(day) ||
-    !Number.isFinite(month) ||
-    weekday === undefined
-  ) {
-    throw new Error(`Could not derive cron values for timezone "${timeZone}".`);
-  }
-
-  return [minute, hour, day, month, weekday];
-}
-
-export function cronMatchesDate(
-  cron: string,
-  now: Date,
-  timeZone = 'UTC',
-): boolean {
-  const parts = cron.trim().split(/\s+/);
-  if (parts.length !== 5) return false;
-
-  const values = cronFieldValuesForDate(now, timeZone);
-
-  return parts.every((part, index) => {
-    const currentValue = values[index];
-    return currentValue !== undefined && matchCronField(part, currentValue);
-  });
-}
-
-function matchCronField(field: string, value: number): boolean {
-  if (field === '*') return true;
-  if (field.includes(',')) {
-    return field.split(',').some((segment) => matchCronField(segment, value));
-  }
-  if (field.includes('/')) {
-    const [base, stepString] = field.split('/');
-    const step = Number(stepString);
-    if (!Number.isFinite(step) || step <= 0) return false;
-    if (base === '*') return value % step === 0;
-    if (!base) return false;
-    return matchCronField(base, value) && value % step === 0;
-  }
-  if (field.includes('-')) {
-    const parts = field.split('-').map(Number);
-    const start = parts[0];
-    const end = parts[1];
-    if (start === undefined || end === undefined) return false;
-    if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
-    return value >= start && value <= end;
-  }
-  const parsed = Number(field);
-  return Number.isFinite(parsed) && parsed === value;
 }
 
 /** Pacing origin: precise source return, or the end of the legacy recorded second. */
@@ -1584,6 +1501,14 @@ interface DeliveryDecision {
 
 export class AgentMonitorRuntime {
   private readonly admission = sourceAdmissionFor(this);
+  private readonly watchControllers = new Map<
+    AbortController,
+    AdmissionScope & {
+      filePath: string;
+      targetKey?: string;
+      identity: AdmissionIdentity;
+    }
+  >();
 
   /**
    * The per-session dormancy threshold in ms (002 §6.2 / 007 §4.4). Defaults to
@@ -1748,7 +1673,11 @@ export class AgentMonitorRuntime {
           .join(', ')}`,
       );
     }
-    const scopeErrors = validateWatchScope(input.scope, source.scopeSchema);
+    const scopeErrors = validateWatchScope(
+      input.scope,
+      source.scopeSchema,
+      source.name,
+    );
     if (scopeErrors.length > 0) {
       throw new Error(
         `Invalid scope for source "${input.source}": ${scopeErrors.join('; ')}`,
@@ -2274,7 +2203,6 @@ export class AgentMonitorRuntime {
     scan: Awaited<ReturnType<typeof scanMonitors>>,
     now: Date,
     notify: NotifyRuntimeState,
-    lastObservationAt: Date | undefined,
   ): HeldNotifyBarrier {
     // Duplicate ids abort the entire tick before lifecycle or source processing.
     if (scan.duplicateIds.length > 0) {
@@ -2348,6 +2276,7 @@ export class AgentMonitorRuntime {
       validateWatchScope(
         watchConfig(monitor.frontmatter.watch),
         source.scopeSchema,
+        source.name,
       ).length > 0
     ) {
       return invalid;
@@ -2365,9 +2294,6 @@ export class AgentMonitorRuntime {
       }
     } catch {
       return 'capture-invalid';
-    }
-    if (this.scheduleForMonitor(monitor, now, lastObservationAt).error) {
-      return invalid;
     }
     return 'none';
   }
@@ -2459,7 +2385,6 @@ export class AgentMonitorRuntime {
               scan,
               now,
               notifyState,
-              lastObservationAt,
             ),
             now,
           )
@@ -2558,6 +2483,7 @@ export class AgentMonitorRuntime {
       ? validateWatchScope(
           watchConfig(monitor.frontmatter.watch),
           source.scopeSchema,
+          source.name,
         )
       : [`Unknown source "${sourceName}".`];
     if (scopeErrors.length > 0) {
@@ -2616,72 +2542,34 @@ export class AgentMonitorRuntime {
     );
 
     if (notifyFailure) stages.push(notifyFailure);
-    const schedule = notifyFailure
-      ? undefined
-      : this.scheduleForMonitor(monitor, now, lastObservationAt);
-    if (schedule?.error) {
-      // Defensive isolation (issue #297): scheduleForMonitor() never throws —
-      // an invalid IANA timezone surfaces here as `schedule.error` instead.
-      // explainMonitor() MUST NOT mutate runtime state (002 §10.7), so — unlike
-      // the tick path — this does NOT write an observation_history row.
-      //
-      // Stage placement: the failure is in cron/timezone evaluation (002 §10.7
-      // stage 2, "Scheduling"), not observe() (stage 3, "Observation") — the
-      // source was never even called. It is nonetheless rendered as an
-      // 'observation'-stage failure, DELIBERATELY, for consistency with the
-      // tick loop: a live daemon isolates this exact failure into an 'errored'
-      // observation_history row (evaluateMonitorOnTick()'s schedule.error
-      // branch), which the normal history-based rendering below always surfaces
-      // as an 'observation' failure. Placing it in 'scheduling' here would make
-      // the SAME root cause render in different stages depending on whether a
-      // tick had already run — confusing. The MESSAGE states the true cause
-      // (scheduling/timezone, not "the source") so the stage location doesn't
-      // read as a misdiagnosis (PR #433 review, discussion_r3608549689).
-      stages.push(
-        explainStage(
-          'observation',
-          'failure',
-          `This monitor's schedule could not be evaluated, so its source was never observed: ${schedule.error}`,
-          { error: schedule.error },
-        ),
+    if (!notifyFailure) {
+      const schedule = this.scheduleForMonitor(
+        monitor,
+        now,
+        monitorAcquisition(
+          this.store,
+          workspacePath,
+          monitor.id,
+          this.targetAcquisitionKey(monitor),
+        )?.attempted_at_ms,
       );
-      if (rejectedHoldStage) {
-        stages.push(rejectedHoldStage);
-      }
-      return {
-        monitorId: input.monitorId,
-        generatedAt: now,
-        monitor: {
-          id: monitor.id,
-          displayName: monitor.displayName,
-          filePath: monitor.filePath,
-          sourceName,
-          urgency: monitor.frontmatter.urgency,
-        },
-        stages,
-        verdict: explainVerdict(stages),
-        ...rejectedHistory(),
-        materializationRetries,
-      };
-    }
-    if (schedule) {
-      const nextDueAt = schedule.due
-        ? now
-        : new Date(
-            (lastObservationAt?.getTime() ?? now.getTime()) +
-              schedule.nextPollMs,
-          );
+      const nextDueAt = schedule.due ? now : schedule.nextDueAt;
+      const dueDescription = schedule.due
+        ? 'due now'
+        : nextDueAt
+          ? `next due ${nextDueAt.toISOString()}`
+          : 'waiting for a matching cron minute';
       stages.push(
         explainStage(
           'scheduling',
           'ok',
-          lastObservationAt
-            ? `Last tick completed at ${lastObservationAt.toISOString()}; next due ${schedule.due ? 'now' : nextDueAt.toISOString()}.`
-            : 'No completed tick is recorded yet; the monitor is due on the next daemon tick.',
+          `${describeCadence(monitor)}; ${dueDescription}.`,
           {
             due: schedule.due,
-            nextPollMs: schedule.nextPollMs,
-            nextDueAt: nextDueAt.toISOString(),
+            ...(schedule.nextPollMs !== undefined
+              ? { nextPollMs: schedule.nextPollMs }
+              : {}),
+            ...(nextDueAt ? { nextDueAt: nextDueAt.toISOString() } : {}),
             ...(lastObservationAt
               ? { lastObservationAt: lastObservationAt.toISOString() }
               : {}),
@@ -3114,14 +3002,7 @@ export class AgentMonitorRuntime {
           ...describeHeldNotifyWork(
             monitorId,
             state,
-            this.heldReleaseBarrier(
-              monitorId,
-              workspacePath,
-              scan,
-              now,
-              state,
-              lastObservationAt,
-            ),
+            this.heldReleaseBarrier(monitorId, workspacePath, scan, now, state),
             now,
           ),
         );
@@ -3150,6 +3031,7 @@ export class AgentMonitorRuntime {
         ? validateWatchScope(
             watchConfig(monitor.frontmatter.watch),
             source.scopeSchema,
+            source.name,
           )
         : [`Unknown source "${sourceName}".`];
 
@@ -3163,10 +3045,15 @@ export class AgentMonitorRuntime {
           ? this.scheduleForMonitor(
               monitor,
               now,
-              lastObservations.get(monitor.id),
+              monitorAcquisition(
+                this.store,
+                workspacePath,
+                monitor.id,
+                this.targetAcquisitionKey(monitor),
+              )?.attempted_at_ms,
             )
           : undefined;
-      const validationErrors = schedule?.error ? [schedule.error] : scopeErrors;
+      const validationErrors = scopeErrors;
       const valid = validationErrors.length === 0;
       if (!valid) invalidCount += 1;
 
@@ -3187,15 +3074,7 @@ export class AgentMonitorRuntime {
         lastObservations.get(monitor.id) ?? history[0]?.createdAt;
       const neverObserved = lastObservedAt === undefined;
 
-      const nextDueAt =
-        !valid || schedule === undefined
-          ? undefined
-          : schedule.due
-            ? now
-            : new Date(
-                (lastObservedAt?.getTime() ?? now.getTime()) +
-                  schedule.nextPollMs,
-              );
+      const nextDueAt = schedule?.due ? now : schedule?.nextDueAt;
 
       const lastEventAt = lastEvents.get(monitor.id);
 
@@ -3235,10 +3114,7 @@ export class AgentMonitorRuntime {
         neverObserved,
         due: valid && (schedule?.due ?? false),
         ...(nextDueAt ? { nextDueAt } : {}),
-        cadence: describeCadence(
-          monitor.frontmatter.watch,
-          schedule?.nextPollMs,
-        ),
+        cadence: describeCadence(monitor),
         ...(lastEventAt ? { lastEventAt } : {}),
         delivery,
         ...(materializationRetries ? { materializationRetries } : {}),
@@ -3308,6 +3184,7 @@ export class AgentMonitorRuntime {
                 this.ephemeralRecordToMonitor(declaration).frontmatter.watch,
               ),
               liveSource.scopeSchema,
+              liveSource.name,
             );
           } catch {
             scopeErrors = [];
@@ -4331,8 +4208,6 @@ export class AgentMonitorRuntime {
     workspacePath = monitorsDir,
   ): Promise<RuntimeTickResult> {
     const result = await scanMonitors(monitorsDir);
-    this.assertNoDuplicateIds(result, monitorsDir);
-
     const now = new Date();
     const acc: TickAccumulator = {
       evaluated: [],
@@ -4340,6 +4215,32 @@ export class AgentMonitorRuntime {
       erroredObservations: [],
       skippedMonitors: [],
     };
+
+    const invalidCadencePaths = new Set<string>();
+    for (const { filePath, error } of result.errors) {
+      if (!/(?:^|; )cadence(?:[.:])/.test(error)) continue;
+      invalidCadencePaths.add(filePath);
+      acc.skippedMonitors.push({
+        monitorId: monitorIdFromPath(filePath),
+        validationError: error,
+      });
+    }
+    for (const [controller, scope] of this.watchControllers) {
+      if (scope.workspacePath !== workspacePath || controller.signal.aborted)
+        continue;
+      const currentPath = this.admission.currentPath(scope) ?? scope.filePath;
+      if (
+        invalidCadencePaths.has(currentPath) ||
+        (this.isNotifyDefinitionPathAbsent(currentPath) &&
+          !result.monitors.some(
+            ({ monitor }) => monitor.id === scope.monitorId,
+          ))
+      ) {
+        controller.abort();
+        this.admission.retire(scope, scope.identity);
+      }
+    }
+    this.assertNoDuplicateIds(result, monitorsDir);
 
     // Per-session dormancy (002 §6.2 / 007 §4.4): before evaluating anything,
     // transition stale active sessions to dormant and reap their ephemeral
@@ -4676,6 +4577,7 @@ export class AgentMonitorRuntime {
           const errors = validateWatchScope(
             watchConfig(current.monitor.frontmatter.watch),
             source.scopeSchema,
+            source.name,
           );
           if (!errors.length) continue;
           reason = `Invalid monitor definition: ${errors.join('; ')}`;
@@ -4933,6 +4835,18 @@ export class AgentMonitorRuntime {
       // Wake-ups resume only after this synchronous turn. Publish before
       // invoking ingestion so a reentrant Interpret edit cannot be overwritten
       // by this older preparation after the retained span's writes finish.
+      const targetKey = this.targetAcquisitionKey(monitor);
+      for (const [controller, owner] of this.watchControllers) {
+        if (
+          owner.workspacePath === workspacePath &&
+          owner.monitorId === monitor.id &&
+          owner.targetKey !== undefined &&
+          owner.targetKey !== targetKey
+        ) {
+          controller.abort();
+          this.admission.retire(owner, owner.identity);
+        }
+      }
       this.admission.open(scope, monitor);
       const identity = this.admission.deferredPollIdentity(scope);
       if (identity) {
@@ -5116,11 +5030,12 @@ export class AgentMonitorRuntime {
     const preflightErrors = validateWatchScope(
       watchConfig(monitor.frontmatter.watch),
       source.scopeSchema,
+      source.name,
     );
     if (preflightErrors.length > 0) {
       // Held work is protected: close the admission gate so a running watcher or
       // poll cannot commit beside it under the rejected definition. Without held
-      // work, running watchers keep their startup config (002 §2.0, §4.6).
+      // work, only batches already requested may finish (002 §2.0, §4.6).
       if (this.hasHeldNotifyWork(monitor.id, workspacePath)) {
         this.admission.block(
           { workspacePath, monitorId: monitor.id },
@@ -5169,113 +5084,92 @@ export class AgentMonitorRuntime {
       return;
     }
 
-    // Preparation can await Interpret while another rescan closes/replaces the gate.
-    // Active watchers drive their own source (G5).
+    // A watcher owns acquisition, while the tick still owns notify deadlines (002 §2.3).
     const current = this.admission.availablePollPolicy(scope);
-    if (!current || resuming) return;
-    // Only pacing/urgency follow the gate, so the preflighted scope still holds.
-    monitor = this.applyWatchPolicy(monitor, current);
-
-    const { lastObservationAt } = this.store.getMonitorState(
-      monitor.id,
-      workspacePath,
-    );
-    const schedule = this.scheduleForMonitor(monitor, now, lastObservationAt);
-    if (schedule.error) {
-      // Isolate a scheduling failure (issue #297) — e.g. an invalid IANA
-      // timezone — exactly like an observe() failure below: record it on the
-      // tick result and as an 'errored' observation-history row, then skip this
-      // monitor for the tick. A single bad monitor must never abort evaluation
-      // of the rest (AP-per-monitor isolation).
-      acc.erroredObservations.push({
-        monitorId: monitor.id,
-        message: schedule.error,
-      });
-      this.recordDrainedHistory(drainedHistory);
-      try {
-        this.store.recordObservationHistory({
-          monitorId: monitor.id,
-          workspacePath,
-          sourceName,
-          result: 'errored',
-          observationData: { error: schedule.error },
-        });
-      } catch {
-        // best-effort audit — ignore write failures
-      }
-      return;
-    }
-    if (!schedule.due) {
-      // Record skipped monitors so callers can distinguish "not yet due" from
-      // "no monitors found" (issue #152). nextDueAt is computed from the same
-      // scheduling decision — single source of truth, never recomputed.
-      // Fall back to `now` (not epoch 0) when lastObservationAt is absent so
-      // the computed nextDueAt stays meaningful even under partial/missing state.
-      const nextDueAt = new Date(
-        (lastObservationAt?.getTime() ?? now.getTime()) + schedule.nextPollMs,
-      );
-      acc.skippedMonitors.push({ monitorId: monitor.id, nextDueAt });
-
-      // Special case for scheduled-rollup (002 §4.4): the rollup window must
-      // be evaluated on every tick regardless of the source polling interval.
-      // A monitor whose interval has not yet elapsed must still flush its
-      // accumulated batch when the delivery window opens, so we dispatch
-      // with zero new observations to trigger a window check.
-      if (monitor.frontmatter.notify?.strategy === 'rollup') {
-        await this.reportHeldNotifyFlush(
-          this.flushHeldNotifyWork(
-            monitor,
-            now,
-            workspacePath,
-            ephemeralSessionId,
-            drainedHistory,
-          ),
-          monitor.id,
-          workspacePath,
-          sourceName,
+    if (!current || resuming) {
+      if (this.admission.hasWatch(scope))
+        await this.flushMonitorDeadline(
+          monitor,
+          scope,
+          now,
           acc,
           drainedHistory,
+          ephemeralSessionId,
+        );
+      return;
+    }
+    const targetKey = this.targetAcquisitionKey(current);
+    if (targetKey !== this.targetAcquisitionKey(monitor)) return;
+    monitor = this.applyWatchPolicy(monitor, current);
+
+    const identity = this.admission.acquirePoll(scope);
+    if (!identity) return;
+    let attempt;
+    try {
+      attempt = this.acquireSourceAttempt(
+        current,
+        scope,
+        targetKey,
+        ephemeralSessionId,
+      );
+    } catch (error) {
+      this.admission.release(scope, identity);
+      throw error;
+    }
+    if (!attempt?.reservation) {
+      this.admission.release(scope, identity);
+      if (attempt) {
+        acc.skippedMonitors.push(
+          attempt.schedule.nextDueAt
+            ? { monitorId: monitor.id, nextDueAt: attempt.schedule.nextDueAt }
+            : { monitorId: monitor.id, waitingForCron: true },
+        );
+        await this.flushMonitorDeadline(
+          monitor,
+          scope,
+          attempt.now,
+          acc,
+          drainedHistory,
+          ephemeralSessionId,
         );
       }
-
       return;
     }
 
-    // A monitor that drained retained work and then observes counts once.
-    if (!acc.evaluated.includes(monitor.id)) acc.evaluated.push(monitor.id);
-
-    // Two separate try/catch blocks so observe() failures and ingest()
-    // failures are handled independently (issue #46):
-    //
-    // Block 1 — observe(): if observe() throws, we skip ingest() entirely.
-    // Skipping ingest() means setMonitorState() is never called, which is
-    // what preserves the previously-persisted sourceState so the next tick's
-    // diff spans from the last good baseline rather than an empty state.
-    const identity = this.admission.acquirePoll(scope);
-    if (!identity) return;
     let observationResult;
     let expectedSourceState: string;
     let acquiredAtMs: number;
     try {
-      const monitorState = this.store.getMonitorState(
+      const { sourceState } = this.store.getMonitorState(
         monitor.id,
         workspacePath,
       );
-      expectedSourceState = sourceStateToken(monitorState.sourceState);
-      observationResult = await source.observe(
-        watchConfig(monitor.frontmatter.watch),
-        {
-          previousState: monitorState.sourceState,
-          now,
-          workspacePath,
-        },
+      expectedSourceState = sourceStateToken(sourceState);
+      const started = this.startSourceAttempt(
+        current,
+        scope,
+        targetKey,
+        attempt.reservation,
+        (now) =>
+          source.observe(watchConfig(current.frontmatter.watch), {
+            previousState: sourceState,
+            now,
+            workspacePath,
+          }),
+        ephemeralSessionId,
       );
-      // Capture source return separately from the tick's provenance clock.
+      if (!started) {
+        this.admission.release(scope, identity);
+        return;
+      }
+      now = started.now;
+      if (!acc.evaluated.includes(monitor.id)) acc.evaluated.push(monitor.id);
+      observationResult = await started.result;
       acquiredAtMs = Date.now();
     } catch (observeError) {
       // observe() failed: ingest() is NOT called, which preserves sourceState
-      // as described above, and the scheduling timestamp stays where the last
-      // successful observation left it.
+      // and the last successful observation. The acquisition remains durable
+      // so the source cannot be called again before cadence permits (002 §2.1).
       const message =
         observeError instanceof Error
           ? observeError.message
@@ -5960,6 +5854,40 @@ export class AgentMonitorRuntime {
     }
   }
 
+  /** A delivery deadline runs independently of polling and watching (002 §4.3–4.4). */
+  private async flushMonitorDeadline(
+    monitor: MonitorDefinition,
+    scope: AdmissionScope,
+    now: Date,
+    acc: TickAccumulator,
+    drained: DrainedHistory,
+    ephemeralSessionId?: string,
+  ): Promise<void> {
+    const pending = this.store.getMonitorState(
+      scope.monitorId,
+      scope.workspacePath,
+    ).notifyState.pendingDebounce;
+    if (
+      monitor.frontmatter.notify?.strategy !== 'rollup' &&
+      (!pending || new Date(pending.dueAt) > now)
+    )
+      return;
+    await this.reportHeldNotifyFlush(
+      this.flushHeldNotifyWork(
+        monitor,
+        now,
+        scope.workspacePath,
+        ephemeralSessionId,
+        drained,
+      ),
+      scope.monitorId,
+      scope.workspacePath,
+      monitor.frontmatter.watch.type,
+      acc,
+      drained,
+    );
+  }
+
   /**
    * Flush held notify work whose time has come without acquiring new source
    * observations: a rollup window check on a not-due tick (002 §4.4), or a
@@ -6538,11 +6466,12 @@ export class AgentMonitorRuntime {
         const errors = validateWatchScope(
           watchConfig(monitor.frontmatter.watch),
           source.scopeSchema,
+          source.name,
         );
         if (errors.length > 0) {
           // Held work is protected: close the admission gate so an existing watcher
           // or poll cannot commit beside it under the rejected definition. Without
-          // held work, running watchers keep their startup config (002 §2.0, §4.6).
+          // held work, only batches already requested may finish (002 §2.0, §4.6).
           if (this.hasHeldNotifyWork(monitor.id, workspacePath)) {
             this.admission.block(
               { workspacePath, monitorId: monitor.id },
@@ -6563,7 +6492,14 @@ export class AgentMonitorRuntime {
         const identity = canWatch
           ? this.admission.acquireWatch(scope)
           : undefined;
-        if (identity) controllers.set(monitor.id, controller);
+        if (identity) {
+          controllers.set(monitor.id, controller);
+          this.watchControllers.set(controller, {
+            ...scope,
+            filePath: monitor.filePath,
+            identity,
+          });
+        }
         try {
           const errorStart = startup.erroredObservations.length;
           const emittedStart = startup.emittedEventIds.length;
@@ -6607,7 +6543,7 @@ export class AgentMonitorRuntime {
             this.consumeWatch(
               monitor,
               scope,
-              controller.signal,
+              controller,
               identity,
               options.onError,
             ),
@@ -6616,6 +6552,7 @@ export class AgentMonitorRuntime {
           if (identity) {
             controller.abort();
             controllers.delete(monitor.id);
+            this.watchControllers.delete(controller);
             this.admission.release(scope, identity);
           }
           throw error;
@@ -6655,64 +6592,123 @@ export class AgentMonitorRuntime {
   private async consumeWatch(
     monitor: MonitorDefinition,
     scope: AdmissionScope,
-    signal: AbortSignal,
+    controller: AbortController,
     identity: AdmissionIdentity,
     onError?: (monitorId: string, error: Error) => void,
   ): Promise<void> {
     const { workspacePath } = scope;
-    // Ownership is local to this runtime. A stopped or superseded iterator can
-    // still settle a pending next(), but its late batch has no admission rights.
+    const { signal } = controller;
     const ownsWatch = () =>
       !signal.aborted && this.admission.ownsWatch(scope, identity);
+    let iterator: AsyncIterator<ObservationResult> | undefined;
+    let completed = false;
+    let expectedSourceState = '';
     try {
-      // No source factory exists until durable reconciliation permits admission
-      // (002 §4.6). A corrected blocked declaration becomes the initial
-      // execution snapshot; later edits change only its pacing/urgency. The
-      // restart baseline handed to the factory is read in that same turn, and
-      // every batch must still find it persisted when it is admitted.
-      let expectedSourceState = '';
-      const iterable = await this.admission.resumeWatch(
-        scope,
-        identity,
-        signal,
-        (admitted) => {
-          monitor = admitted;
-          const source = this.registry.get(monitor.frontmatter.watch.type);
-          if (!source?.watch) {
-            throw new Error(
-              `Monitor "${monitor.id}" has no available watch source after reconciliation.`,
-            );
-          }
-          const monitorState = this.store.getMonitorState(
+      // Startup keeps the gate closed until retained work and policy reconcile.
+      await this.admission.waitForWatchDefinition(scope, identity, signal);
+      while (ownsWatch()) {
+        if (
+          this.hasRetainedWork(monitor.id, workspacePath) &&
+          !(await this.drainBeforeWatchPull(
             monitor.id,
             workspacePath,
-          );
-          expectedSourceState = sourceStateToken(monitorState.sourceState);
-          return source.watch(watchConfig(monitor.frontmatter.watch), {
-            previousState: monitorState.sourceState,
-            now: new Date(),
-            workspacePath,
             signal,
-          });
-        },
-      );
-      if (!iterable) return;
-      // Work retained before this watcher started (including before a
-      // restart) completes before its first pull (002 §2.7).
-      if (
-        this.hasRetainedWork(monitor.id, workspacePath) &&
-        !(await this.drainBeforeWatchPull(
-          monitor.id,
-          workspacePath,
+            ownsWatch,
+            onError,
+          ))
+        )
+          break;
+
+        const pull = await this.admission.resumeWatch(
+          scope,
+          identity,
           signal,
-          ownsWatch,
-          onError,
-        ))
-      ) {
-        return;
-      }
-      for await (const batch of iterable) {
+          (current) => {
+            const targetKey = this.targetAcquisitionKey(current);
+            if (iterator && targetKey !== this.targetAcquisitionKey(monitor)) {
+              controller.abort();
+              return undefined;
+            }
+            const source = this.registry.get(current.frontmatter.watch.type);
+            if (!source?.watch)
+              throw new Error(
+                `Monitor "${monitor.id}" has no available watch source after reconciliation.`,
+              );
+            const watch = source.watch.bind(source);
+            const next = (now: Date) => {
+              if (!iterator) {
+                monitor = current;
+                const owner = this.watchControllers.get(controller);
+                if (owner) owner.targetKey = targetKey;
+                const { sourceState } = this.store.getMonitorState(
+                  monitor.id,
+                  workspacePath,
+                );
+                expectedSourceState = sourceStateToken(sourceState);
+                iterator = watch(watchConfig(monitor.frontmatter.watch), {
+                  previousState: sourceState,
+                  now,
+                  workspacePath,
+                  signal,
+                })[Symbol.asyncIterator]();
+              }
+              return iterator.next();
+            };
+
+            // Push sources own their subscription and yield batches as they arrive (002 §2.3).
+            if (source.watchMode !== 'pull') {
+              if (!this.readMatchingSourceDefinition(current, targetKey)) {
+                controller.abort();
+                return undefined;
+              }
+              return { result: next(new Date()) };
+            }
+
+            const attempt = this.acquireSourceAttempt(
+              current,
+              scope,
+              targetKey,
+            );
+            if (!attempt) {
+              controller.abort();
+              return undefined;
+            }
+            if (!attempt.reservation) {
+              const nowMs = attempt.now.getTime();
+              const minute = schedulingDefaults.scheduleTickMs;
+              const retryMs =
+                attempt.schedule.nextDueAt?.getTime() ??
+                (Math.floor(nowMs / minute) + 1) * minute;
+              return { delayMs: Math.min(retryMs - nowMs, 2_147_483_647) };
+            }
+
+            const started = this.startSourceAttempt(
+              current,
+              scope,
+              targetKey,
+              attempt.reservation,
+              next,
+            );
+            return started ?? { delayMs: 1 };
+          },
+        );
+        if (!pull) break;
+        if ('delayMs' in pull) {
+          await this.admission.waitForWatchCadence(
+            scope,
+            identity,
+            signal,
+            pull.delayMs,
+          );
+          continue;
+        }
+        const result = await pull.result;
+        if (result.done) {
+          completed = true;
+          break;
+        }
         if (!ownsWatch()) break;
+        const batch = result.value;
         // JavaScript plugins may still use the old bare-observation interface.
         // Refuse it rather than inventing a checkpoint association or silently
         // persisting the batch object itself as a fabricated observation.
@@ -6764,22 +6760,6 @@ export class AgentMonitorRuntime {
           );
         }
         this.refreshWorkspaceSessions(workspacePath);
-        // Abort may arrive while Interpret is suspended. Do not ask the source
-        // for newer input after it has lost ownership of this watcher.
-        if (!ownsWatch()) break;
-        // A retained suffix of this batch completes before the next pull.
-        if (
-          this.hasRetainedWork(monitor.id, workspacePath) &&
-          !(await this.drainBeforeWatchPull(
-            monitor.id,
-            workspacePath,
-            signal,
-            ownsWatch,
-            onError,
-          ))
-        ) {
-          break;
-        }
       }
     } catch (error) {
       if (ownsWatch()) {
@@ -6801,11 +6781,14 @@ export class AgentMonitorRuntime {
         );
       }
     } finally {
-      // for-await closes the iterator on a failed admission or early break.
-      // Every accepted batch has settled by now: the loop awaits each one
-      // before pulling again. Release only this watcher's slot, never a
-      // successor's ownership token; the cache lease is this watcher's own.
-      this.admission.release(scope, identity);
+      try {
+        if (!completed) await iterator?.return?.();
+      } catch (error) {
+        if (ownsWatch()) onError?.(monitor.id, new Error(errorMessage(error)));
+      } finally {
+        this.watchControllers.delete(controller);
+        this.admission.release(scope, identity);
+      }
     }
   }
 
@@ -6837,62 +6820,231 @@ export class AgentMonitorRuntime {
     return state;
   }
 
+  /** Keep an independent clock for each source scope a monitor has selected (002 §2.1). */
+  private targetAcquisitionKey(monitor: MonitorDefinition): string {
+    const { watch, cadence } = monitor.frontmatter;
+    const target = { ...watch };
+    const schema = this.registry.get(watch.type)?.scopeSchema;
+    if (
+      typeof watch['interval'] === 'string' &&
+      /^\d+[smhd]$/.test(watch['interval']) &&
+      (!cadence || !schema || !sourceDeclaresInterval(schema))
+    )
+      delete target['interval'];
+    return createHash('sha256')
+      .update(JSON.stringify(canonicalize(target)))
+      .digest('hex');
+  }
+
   private scheduleForMonitor(
     monitor: MonitorDefinition,
     now: Date,
-    lastObservationAt: Date | undefined,
+    lastAttemptMs: number | undefined,
   ): PollingDecision {
-    const elapsed = now.getTime() - (lastObservationAt?.getTime() ?? 0);
-    const config = watchConfig(monitor.frontmatter.watch);
-    if (monitor.frontmatter.watch.type === 'schedule') {
-      const cron = config['cron'];
-      const timezone = config['timezone'];
-      if (typeof cron !== 'string')
-        return { due: false, nextPollMs: schedulingDefaults.scheduleTickMs };
-      // Defensive isolation (issue #297): an invalid IANA `timezone` makes
-      // Intl.DateTimeFormat throw inside cronFieldValuesForDate(). Authoring-time
-      // validation (the schedule source's scopeSchema, checked by `validate` and
-      // `watch declare`) should reject this before a monitor is ever persisted —
-      // this catch is the last line of defense for a bypassed/legacy value, so a
-      // single bad timezone can never escape as an uncaught throw and abort a
-      // whole tick or crash a read-only diagnostic (explain/doctor).
-      try {
-        const due =
-          cronMatchesDate(
-            cron,
-            now,
-            typeof timezone === 'string' ? timezone : 'UTC',
-          ) && elapsed >= schedulingDefaults.scheduleTickMs;
-        return { due, nextPollMs: schedulingDefaults.scheduleTickMs };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return {
-          due: false,
-          nextPollMs: schedulingDefaults.scheduleTickMs,
-          error: message,
-        };
-      }
+    const cadence = resolveMonitorCadence(monitor.frontmatter);
+    const nowMs = now.getTime();
+    if (cadence.kind === 'cron') {
+      const minute = schedulingDefaults.scheduleTickMs;
+      const matches = cadence.legacy ? cronMatchesDate : monitorCronMatchesDate;
+      return {
+        due:
+          (lastAttemptMs === undefined ||
+            Math.floor(nowMs / minute) > Math.floor(lastAttemptMs / minute)) &&
+          matches(cadence.cron, now, cadence.timezone),
+      };
     }
-
-    if (monitor.frontmatter.watch.type === 'api-poll') {
-      const interval = config['interval'];
-      const ms =
-        typeof interval === 'string'
-          ? parseDuration(interval)
-          : DEFAULT_API_POLL_MS;
-      return { due: elapsed >= ms, nextPollMs: ms };
-    }
-
-    const genericInterval = config['interval'];
-    if (typeof genericInterval === 'string') {
-      const ms = parseDuration(genericInterval);
-      return { due: elapsed >= ms, nextPollMs: ms };
-    }
-
+    const nextDueMs =
+      lastAttemptMs === undefined || cadence.intervalMs === 0
+        ? nowMs
+        : lastAttemptMs + cadence.intervalMs;
     return {
-      due: elapsed >= DEFAULT_FILE_FINGERPRINT_POLL_MS,
-      nextPollMs: DEFAULT_FILE_FINGERPRINT_POLL_MS,
+      due: nowMs >= nextDueMs,
+      nextPollMs: cadence.intervalMs,
+      nextDueAt: new Date(Math.min(nextDueMs, 8.64e15)),
     };
+  }
+
+  private readMatchingSourceDefinition(
+    monitor: MonitorDefinition,
+    targetKey: string,
+  ): MonitorDefinition | undefined {
+    const live = parseMonitorFile(monitor.filePath);
+    if (
+      live.ok &&
+      live.monitor.id === monitor.id &&
+      this.targetAcquisitionKey(live.monitor) === targetKey
+    )
+      return live.monitor;
+    return undefined;
+  }
+
+  /** Recheck the selected definition once SQLite grants the acquisition writer (002 §2.1). */
+  private sourceDefinitionMatches(
+    monitor: MonitorDefinition,
+    targetKey: string,
+    ephemeralSessionId?: string,
+  ): boolean {
+    if (ephemeralSessionId !== undefined)
+      return this.canAdmitEphemeralWork(monitor.id, ephemeralSessionId);
+    const live = this.readMatchingSourceDefinition(monitor, targetKey);
+    return (
+      live !== undefined &&
+      JSON.stringify(resolveMonitorCadence(live.frontmatter)) ===
+        JSON.stringify(resolveMonitorCadence(monitor.frontmatter))
+    );
+  }
+
+  private acquireSourceAttempt(
+    monitor: MonitorDefinition,
+    scope: AdmissionScope,
+    targetKey: string,
+    ephemeralSessionId?: string,
+  ):
+    | { now: Date; schedule: PollingDecision; reservation?: string }
+    | undefined {
+    const { workspacePath, monitorId } = scope;
+    const decide = () => {
+      const row = monitorAcquisition(
+        this.store,
+        workspacePath,
+        monitorId,
+        targetKey,
+      );
+      const now = new Date();
+      return {
+        now,
+        schedule: this.scheduleForMonitor(monitor, now, row?.attempted_at_ms),
+        row,
+      };
+    };
+    const snapshot = decide();
+    if (!snapshot.schedule.due) return snapshot;
+    return storeWriter(this.store)
+      .transaction(() => {
+        if (
+          !this.sourceDefinitionMatches(monitor, targetKey, ephemeralSessionId)
+        )
+          return undefined;
+        const { now, schedule, row } = decide();
+        if (!schedule.due) return { now, schedule };
+        if (row?.dispatching) {
+          // A stopped dispatcher may have entered the source before it stopped.
+          // Re-anchor the cooldown once its process can no longer resume.
+          if (!sourceDispatcherIsAlive(row.dispatching, row.reservation)) {
+            writeMonitorAcquisition(
+              this.store,
+              workspacePath,
+              monitorId,
+              targetKey,
+              now,
+              null,
+            );
+            if (row.reservation)
+              interruptedSourceStarts.delete(row.reservation);
+          }
+          return {
+            now,
+            schedule: this.scheduleForMonitor(monitor, now, now.getTime()),
+          };
+        }
+        const reservation = ulid();
+        writeMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+          now,
+          reservation,
+        );
+        return { now, schedule, reservation };
+      })
+      .immediate();
+  }
+
+  /** Fence a reserved source start and persist uncertainty before any external effect (002 §2.1). */
+  private startSourceAttempt<T>(
+    monitor: MonitorDefinition,
+    scope: AdmissionScope,
+    targetKey: string,
+    reservation: string,
+    start: (now: Date) => T | Promise<T>,
+    ephemeralSessionId?: string,
+  ): { now: Date; result: Promise<T> } | undefined {
+    const { workspacePath, monitorId } = scope;
+    const db = storeWriter(this.store);
+    const readReservation = () => {
+      const row = monitorAcquisition(
+        this.store,
+        workspacePath,
+        monitorId,
+        targetKey,
+      );
+      return row?.reservation === reservation ? row : undefined;
+    };
+    const cadence = resolveMonitorCadence(monitor.frontmatter);
+    const canStart = (now: Date, reservedAtMs: number) =>
+      this.sourceDefinitionMatches(monitor, targetKey, ephemeralSessionId) &&
+      (cadence.kind !== 'cron' ||
+        (Math.floor(now.getTime() / schedulingDefaults.scheduleTickMs) ===
+          Math.floor(reservedAtMs / schedulingDefaults.scheduleTickMs) &&
+          this.scheduleForMonitor(monitor, now, undefined).due));
+    const arm = db.transaction(() => {
+      const row = readReservation();
+      const now = new Date();
+      if (!row || row.dispatching || !canStart(now, row.attempted_at_ms))
+        return undefined;
+      writeMonitorAcquisition(
+        this.store,
+        workspacePath,
+        monitorId,
+        targetKey,
+        now,
+        reservation,
+        process.pid,
+      );
+      return now;
+    });
+    const finish = db.transaction((at: Date) => {
+      if (readReservation())
+        writeMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+          at,
+          null,
+        );
+    });
+    let armedAt: Date | undefined;
+    let result: Promise<T> | undefined;
+    try {
+      armedAt = arm.immediate();
+      if (!armedAt) return undefined;
+      const now = new Date();
+      if (!canStart(now, armedAt.getTime())) {
+        finish.immediate(armedAt);
+        return undefined;
+      }
+      // The durable owner excludes competing starts without running plugin code under a writer.
+      try {
+        result = Promise.resolve(start(now));
+      } catch (error) {
+        result = Promise.reject(
+          error instanceof Error ? error : new Error(errorMessage(error)),
+        );
+      }
+      finish.immediate(
+        cadence.kind === 'cron'
+          ? now
+          : new Date(Math.max(now.getTime(), Date.now())),
+      );
+      return { now, result };
+    } catch (error) {
+      // The caller cannot await a source result if its writer failed.
+      void result?.catch(() => undefined);
+      if (armedAt) interruptedSourceStarts.add(reservation);
+      throw error;
+    }
   }
 
   private dispatchNotify(

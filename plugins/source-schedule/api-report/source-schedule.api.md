@@ -47,6 +47,7 @@ export interface ObservationSource {
     readonly scopeSchema: JsonSchema;
     readonly stateful?: boolean;
     watch?(config: Record<string, unknown>, context: ObservationContext): AsyncIterable<ObservationResult>;
+    readonly watchMode?: 'pull' | 'push';
 }
 
 // @public (undocumented)

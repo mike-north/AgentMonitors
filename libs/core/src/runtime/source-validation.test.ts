@@ -42,6 +42,7 @@ function fixture() {
   const marker = path.join(root, 'effects');
   const source: ObservationSource = {
     name: 'preflight',
+    watchMode: 'pull',
     stateful: true,
     scopeSchema: {
       type: 'object',
@@ -102,12 +103,12 @@ function fixture() {
 describe('source config execution preflight', () => {
   it.each([
     ['wrong type', '  value: 42', { value: 42 }],
+    ['missing required value', '  interval: 1s', { interval: '1s' }],
     [
-      'invalid timezone',
+      'invalid plugin timezone',
       '  value: ok\n  timezone: Not/AZone',
       { value: 'ok', timezone: 'Not/AZone' },
     ],
-    ['missing required value', '  interval: 1s', { interval: '1s' }],
     [
       'unknown property',
       '  value: ok\n  extra: true',
@@ -213,7 +214,7 @@ describe('source config execution preflight', () => {
     f.write('aaa-paused', '  value: fixed\n  interval: 1s', notify);
     const fixed = await restarted.runtime.tick(f.monitorsDir, f.root);
     expect(fixed.skippedMonitors).toEqual([
-      { monitorId: 'zzz-healthy', nextDueAt: new Date('2026-11-05T12:00:40Z') },
+      { monitorId: 'zzz-healthy', nextDueAt: new Date('2026-11-05T12:05:10Z') },
     ]);
     expect(fixed.emittedEventIds).toHaveLength(1);
     expect(readFileSync(f.marker, 'utf8')).toContain(
@@ -479,8 +480,13 @@ describe('source config execution preflight', () => {
     ]);
     f.write('aaa-invalid', '  value: repaired');
     const repaired = await runtime.watchMonitors(f.monitorsDir, f.root);
-    await repaired.stop();
-    expect(repaired.monitorIds).toContain('aaa-invalid');
-    expect(readFileSync(f.marker, 'utf8')).toContain('repaired');
+    try {
+      expect(repaired.monitorIds).toContain('aaa-invalid');
+      await vi.waitFor(() =>
+        expect(readFileSync(f.marker, 'utf8')).toContain('repaired'),
+      );
+    } finally {
+      await repaired.stop();
+    }
   });
 });

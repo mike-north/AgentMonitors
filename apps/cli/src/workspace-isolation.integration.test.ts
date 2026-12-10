@@ -82,6 +82,7 @@ function scaffoldWorkspace(root: string): string {
       '  type: file-fingerprint',
       '  globs:',
       "    - '**/*.ts'",
+      '  interval: 0s',
       'urgency: normal',
       '---',
       '',
@@ -96,21 +97,6 @@ function scaffoldWorkspace(root: string): string {
 /** Write a `.ts` file at the workspace root. */
 function writeTs(root: string, name: string, body: string): void {
   writeFileSync(path.join(root, name), body, 'utf-8');
-}
-
-/**
- * Force the monitor due for `workspacePath` on the next tick without disturbing
- * its persisted source/notify baseline: re-persist the CURRENT state with
- * `lastObservationAt` reset to the epoch so `elapsed >= interval`. Deterministic
- * substitute for waiting out the real file-fingerprint poll interval.
- */
-function forceDue(store: RuntimeStore, workspacePath: string): void {
-  const state = store.getMonitorState(MONITOR_ID, workspacePath);
-  store.setMonitorState(MONITOR_ID, workspacePath, {
-    sourceState: state.sourceState,
-    notifyState: state.notifyState,
-    lastObservationAt: new Date(0),
-  });
 }
 
 /** Every string field of an event a foreign path could hide in. */
@@ -195,7 +181,6 @@ describe('file-fingerprint workspace isolation (issue #345 / #307)', () => {
 
     // ── project2 detects its OWN change, still no leak ────────────────────
     writeTs(project2, 'p2-beta.ts', 'export const b = 2;\n');
-    forceDue(b.store, project2);
     const p2Change = await b.runtime.tick(monitorsDir2, project2);
     expect(p2Change.emittedEventIds).toHaveLength(1);
 
@@ -228,7 +213,6 @@ describe('file-fingerprint workspace isolation (issue #345 / #307)', () => {
     // ── Restart-safety: fresh runtime over the SAME db (daemon restart) ───
     writeTs(project2, 'p2-gamma.ts', 'export const g = 3;\n');
     const c = buildRuntime(dbPath);
-    forceDue(c.store, project2);
     const p2Restart = await c.runtime.tick(monitorsDir2, project2);
     // The pre-restart baseline (p2-alpha, p2-beta) survived, so only the new
     // file is a change — proving scoped state is durable, not re-baselined.
@@ -252,7 +236,6 @@ describe('file-fingerprint workspace isolation (issue #345 / #307)', () => {
     );
 
     // ── project1's own state stayed correct and project1-only throughout ──
-    forceDue(c.store, project1);
     writeTs(project1, 'p1-beta.ts', 'export const b = 1;\n');
     await c.runtime.tick(monitorsDir1, project1);
     const project1Events = c.runtime.listEvents({ workspacePath: project1 });

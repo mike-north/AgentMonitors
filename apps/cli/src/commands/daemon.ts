@@ -364,7 +364,9 @@ function appendSkippedSuffix(
   // Invalid config needs author action, not a fictitious next-due countdown.
   // Include the complete shared diagnostic even when this tick emitted nothing.
   for (const entry of skipped) {
-    if (entry.validationError !== undefined) {
+    if (entry.waitingForCron) {
+      summary += `\n  ${entry.monitorId}: waiting for a matching cron minute`;
+    } else if (entry.validationError !== undefined) {
       summary += `\n  ${entry.monitorId}: skipped — ${entry.validationError}`;
     }
   }

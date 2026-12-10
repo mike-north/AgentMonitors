@@ -69,6 +69,7 @@ function fixture() {
         nextState: { cursor: 1 },
       });
     },
+    watchMode: 'pull',
     async *watch(_config, context) {
       factories++;
       entries.push({
@@ -93,6 +94,13 @@ function fixture() {
       };
       // Pulled again only after the batch above was fully admitted.
       completed++;
+      await new Promise<void>((done) => {
+        if (context.signal.aborted) done();
+        else
+          context.signal.addEventListener('abort', () => done(), {
+            once: true,
+          });
+      });
     },
   };
   const registry = new SourceRegistry();
@@ -115,7 +123,7 @@ function fixture() {
       workspacePath: root,
     }),
   );
-  function edit(policy: string, interval = '1h') {
+  function edit(policy: string, interval = '0s') {
     writeFileSync(
       file,
       `---\nname: Captured title\nwatch:\n  type: startup-source\n  interval: ${interval}\nurgency: normal\nbaseline-strategy: incremental\n${policy}---\nCaptured instructions\n`,
@@ -209,6 +217,7 @@ for (const mode of ['debounce', 'rollup'] as const) {
     } finally {
       await handle.stop();
     }
+    f.edit('', '1h');
     f.reopen();
     const resumed = await f.watch();
     try {
@@ -265,6 +274,7 @@ for (const mode of ['debounce', 'rollup'] as const) {
     } finally {
       await recovered.stop();
     }
+    f.edit('', '1h');
     f.reopen();
     const again = await f.watch();
     try {
@@ -375,6 +385,7 @@ it('a failed startup leaves healthy sibling/workspace watchers and cancellation 
     observe() {
       return Promise.resolve({ observations: [] });
     },
+    watchMode: 'pull',
     async *watch(_config, context) {
       yield {
         observations: [{ title: 'healthy' }],
@@ -397,7 +408,7 @@ it('a failed startup leaves healthy sibling/workspace watchers and cancellation 
   mkdirSync(healthy);
   writeFileSync(
     path.join(healthy, 'MONITOR.md'),
-    '---\nwatch:\n  type: healthy\n---',
+    '---\nwatch:\n  type: healthy\n  interval: 0s\n---',
   );
   const first = await f.watch();
   try {
@@ -410,7 +421,7 @@ it('a failed startup leaves healthy sibling/workspace watchers and cancellation 
     mkdirSync(foreignDir);
     writeFileSync(
       path.join(foreignDir, 'MONITOR.md'),
-      '---\nwatch:\n  type: startup-source\n---',
+      '---\nwatch:\n  type: startup-source\n  interval: 0s\n---',
     );
     const other = await f.current.runtime.watchMonitors(foreign, foreign);
     try {

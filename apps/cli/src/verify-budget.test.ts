@@ -35,14 +35,11 @@ function monitorFrom(frontmatter: string): MonitorDefinition {
 }
 
 describe('resolvePollIntervalMs', () => {
-  it('uses the file-fingerprint default when no interval is declared', () => {
+  it('uses the runtime default when no interval is declared', () => {
     const monitor = monitorFrom(
       'watch:\n  type: file-fingerprint\n  globs:\n    - "*.md"',
     );
-    // service.ts DEFAULT_FILE_FINGERPRINT_POLL_MS = 30_000
-    expect(resolvePollIntervalMs(monitor)).toBe(
-      schedulingDefaults.fileFingerprintPollMs,
-    );
+    expect(resolvePollIntervalMs(monitor)).toBe(300_000);
   });
 
   it('honors an explicit watch.interval', () => {
@@ -52,21 +49,24 @@ describe('resolvePollIntervalMs', () => {
     expect(resolvePollIntervalMs(monitor)).toBe(5_000);
   });
 
-  it('uses the api-poll default when no interval is declared', () => {
+  it('uses the runtime default when no interval is declared', () => {
     const monitor = monitorFrom(
       "watch:\n  type: api-poll\n  url: 'https://example.com'",
     );
-    // service.ts DEFAULT_API_POLL_MS = 300_000
-    expect(resolvePollIntervalMs(monitor)).toBe(schedulingDefaults.apiPollMs);
+    expect(resolvePollIntervalMs(monitor)).toBe(300_000);
   });
 
-  it('uses the 60s tick cadence for cron-driven schedule sources', () => {
-    const monitor = monitorFrom(
-      "watch:\n  type: schedule\n  cron: '*/5 * * * *'",
-    );
-    expect(resolvePollIntervalMs(monitor)).toBe(
-      schedulingDefaults.scheduleTickMs,
-    );
+  it.each([
+    "watch:\n  type: schedule\n  cron: '*/5 * * * *'",
+    "watch:\n  type: file-fingerprint\ncadence:\n  cron: '0 12 * * *'",
+  ])('requires an explicit timeout for cron (%s)', (frontmatter) => {
+    const monitor = monitorFrom(frontmatter);
+    expect(resolvePollIntervalMs(monitor)).toBeUndefined();
+    expect(computeVerifyBudget(monitor)).toBeUndefined();
+    expect(computeVerifyBudget(monitor, 86_400_000)).toMatchObject({
+      baselineMs: 86_400_000,
+      detectMs: 86_400_000,
+    });
   });
 
   it('falls back to the default for a malformed interval rather than throwing', () => {
@@ -75,7 +75,7 @@ describe('resolvePollIntervalMs', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: 'not-a-duration'",
     );
     expect(resolvePollIntervalMs(monitor)).toBe(
-      schedulingDefaults.fileFingerprintPollMs,
+      schedulingDefaults.defaultPollMs,
     );
   });
 });
@@ -162,6 +162,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     expect(budget.intervalMs).toBe(4_000);
     expect(budget.settleMs).toBe(0);
     expect(budget.highClaimSettleMs).toBe(0);
@@ -185,6 +186,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: high",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     // 002 §9.1: high urgency with no explicit notify still gets a default
     // debounce settle before materialization (issue #406) PLUS the
     // claim-settle window before hook-surfacing — both apply only to detect
@@ -212,6 +214,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     expect(budget.noChangeConfirmMs).toBe(4_000 * 2 + 5_000);
     // It must exceed detectMs (single-interval) — that is the whole point of
     // the fix: the old single-interval persistence window undershot what two
@@ -228,6 +231,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     // noChangeConfirmMs (13_000) exceeds detectMs (9_000) for this config, so
     // totalMs must be sized off noChangeConfirmMs, not detectMs.
     expect(budget.noChangeConfirmMs).toBeGreaterThan(budget.detectMs);
@@ -241,13 +245,14 @@ describe('computeVerifyBudget', () => {
   });
 
   it('scales the margin to 25% of a long interval', () => {
-    // api-poll default 300_000 → margin = max(5000, 75_000) = 75_000
+    // The configured interval determines the budget.
     const monitor = monitorFrom(
-      "watch:\n  type: api-poll\n  url: 'https://example.com'",
+      "watch:\n  type: api-poll\n  url: 'https://example.com'\n  interval: 5m",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     expect(budget.marginMs).toBe(75_000);
-    expect(budget.intervalMs).toBe(schedulingDefaults.apiPollMs);
+    expect(budget.intervalMs).toBe(300_000);
   });
 
   // Regression (issue #406): the recommended default config — file-fingerprint
@@ -256,20 +261,21 @@ describe('computeVerifyBudget', () => {
   // end-to-end delivery for this config is interval (30s) + default debounce
   // settle (15s) + claim-settle (15s) = 60s; the pre-fix budget only reached
   // 30s + 0 + 15s + margin(7.5s) = 52.5s.
-  it('covers the real ~60s end-to-end time for the recommended default config (file-fingerprint + high urgency, no notify)', () => {
+  it('covers delivery time for the default cadence and high urgency', () => {
     const monitor = monitorFrom(
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\nurgency: high",
     );
     const budget = computeVerifyBudget(monitor);
-    expect(budget.intervalMs).toBe(schedulingDefaults.fileFingerprintPollMs); // 30_000
+    if (!budget) throw new Error('Expected an interval budget');
+    expect(budget.intervalMs).toBe(schedulingDefaults.defaultPollMs); // 300_000
     expect(budget.settleMs).toBe(
       schedulingDefaults.highUrgencyDefaultDebounceSettleMs,
     ); // 15_000 — the previously-omitted term
     expect(budget.highClaimSettleMs).toBe(
       schedulingDefaults.highUrgencyClaimSettleMs,
     ); // 15_000
-    expect(budget.marginMs).toBe(7_500); // max(5000, 30_000 * 0.25)
-    expect(budget.detectMs).toBe(30_000 + 15_000 + 15_000 + 7_500); // 67_500
+    expect(budget.marginMs).toBe(75_000); // 25% of the common default
+    expect(budget.detectMs).toBe(300_000 + 15_000 + 15_000 + 75_000);
     // The real end-to-end delivery (interval + default settle + claim-settle)
     // is 60_000ms; the budget must be at least that, with margin to spare.
     expect(budget.detectMs).toBeGreaterThanOrEqual(60_000);

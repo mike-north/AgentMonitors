@@ -1903,7 +1903,7 @@ it('reports a drop of a monitor whose source config is now rejected in doctor an
   writeFileSync(path.join(dir, 'MONITOR.md'), DROPPER_SCHEDULE);
   const dbPath = path.join(root, 'state.db');
   await seedDrop(monitors, dbPath, droppingSource);
-  // The bundled schedule source requires a string `cron`.
+  // Legacy schedule metadata still requires a string when cron is supplied.
   writeFileSync(
     path.join(dir, 'MONITOR.md'),
     DROPPER_SCHEDULE.replace('cron: "* * * * *"', 'cron: 5'),

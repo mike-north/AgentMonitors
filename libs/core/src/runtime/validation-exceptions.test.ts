@@ -93,6 +93,7 @@ function fixture() {
         nextState: value,
       };
     },
+    watchMode: 'pull',
     async *watch(config, context) {
       appendFileSync(marker(name, 'watch'), 'started\n');
       const value = String(config['value']);
@@ -420,10 +421,16 @@ describe('source validator exception isolation', () => {
             f.monitorsDir,
             f.root,
           );
-          await handle.stop();
-          expect(handle.monitorIds).toContain('aaa-source');
-          expect(existsSync(f.marker('aaa-source', 'watch'))).toBe(true);
+          try {
+            expect(handle.monitorIds).toContain('aaa-source');
+            await vi.waitFor(() =>
+              expect(existsSync(f.marker('aaa-source', 'watch'))).toBe(true),
+            );
+          } finally {
+            await handle.stop();
+          }
         }
+        vi.setSystemTime(new Date(Date.now() + 1_000));
         const recovered = await current.runtime.tick(f.monitorsDir, f.root);
         expect(
           recovered.skippedMonitors.filter(

@@ -1,7 +1,8 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /**
  * 002 §4.6: factory capability does not exempt existing scoped ownership from
  * startup reconciliation. 002 §2.0: a rejected source config protects held work
- * without reloading a running watcher that has none.
+ * and prevents another source pull after an invalid target edit.
  */
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -98,6 +99,7 @@ async function fixture(mode: 'watch' | 'poll' | 'none') {
       }
       throw new Error('Startup must not start another observation');
     },
+    watchMode: 'pull',
     watch(config, ctx) {
       factories++;
       factoryToken = config.token;
@@ -139,6 +141,7 @@ async function fixture(mode: 'watch' | 'poll' | 'none') {
     async observe() {
       throw new Error('Startup must not poll healthy sources');
     },
+    watchMode: 'pull',
     watch(_config, ctx) {
       healthyFactories++;
       return {
@@ -175,7 +178,9 @@ async function fixture(mode: 'watch' | 'poll' | 'none') {
     return (
       '---\nwatch:\n  type: ' +
       source +
-      '\n  interval: 1h\n  token: ' +
+      (mode === 'watch'
+        ? '\n  interval: 0s\n  token: '
+        : '\n  interval: 1h\n  token: ') +
       JSON.stringify(token) +
       '\nbaseline-strategy: incremental\n' +
       notify +
@@ -273,6 +278,9 @@ async function fixture(mode: 'watch' | 'poll' | 'none') {
     get healthyFactories() {
       return healthyFactories;
     },
+    get watchAborted() {
+      return signal?.aborted ?? false;
+    },
     /** True while the established watcher is waiting for its next batch. */
     get requesting() {
       return next !== undefined;
@@ -316,10 +324,12 @@ async function fixture(mode: 'watch' | 'poll' | 'none') {
       await this.batch([title]);
     },
     due() {
-      store.setMonitorState('held', root, {
-        ...state(),
-        lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-      });
+      recordMonitorAcquisition(
+        store,
+        root,
+        'held',
+        new Date('2000-01-01T00:00:00Z'),
+      );
     },
     healthy() {
       writeFileSync(
@@ -395,7 +405,7 @@ for (const failure of ['scope', 'sqlite'] as const) {
       const afterRepeated = f.state();
       const acceptedAfterRepeat = settled;
       if (failure === 'sqlite') f.client.exec('DROP TRIGGER startup_fault');
-      f.edit();
+      f.edit('watched', 'initial');
       const recovery = await f.startup();
       await settle();
       const recoveredByStartup = f.rows().length === 2;
@@ -452,7 +462,7 @@ it('tick-rejected scope blocks an existing watcher with held work and drains it 
   const rowsWhileBlocked = f.rows();
   const acceptedWhileBlocked = settled;
   const pulledWhileBlocked = f.requesting;
-  f.edit();
+  f.edit('watched', 'initial');
   const recovery = await f.tick();
   expect(await pending.outcome).toBe('admitted');
   await until(() => f.rows().length === 2);
@@ -484,7 +494,7 @@ it('tick-rejected scope blocks an existing watcher with held work and drains it 
 for (const via of ['tick', 'rescan'] as const) {
   it(
     via +
-      '-rejected scope without held work leaves a running watcher on its startup config',
+      '-rejected scope without held work stops the old watcher before its next pull',
     async () => {
       const f = await fixture('watch');
       expect(f.state().notifyState.pendingDebounce).toBeUndefined();
@@ -505,39 +515,17 @@ for (const via of ['tick', 'rescan'] as const) {
         }
       };
       await reject();
-      // 002 §2.0: with nothing held, the watcher keeps ingesting under its
-      // startup snapshot (debounce pacing, original handling).
-      await f.emit('A');
-      let settled = false;
-      const baseline = await f.batch([], { cursor: 999 });
-      void baseline.outcome.then(() => {
-        settled = true;
-      });
-      await settle();
-      expect(settled).toBe(true);
-      expect(await baseline.outcome).toBe('admitted');
-      const accepted = f.state();
-      expect(accepted.notifyState.pendingDebounce?.observations).toHaveLength(
+      // A batch requested before the edit may finish under the admitted policy.
+      // The rejected target cannot authorize a new read (002 §2.0, §2.3).
+      const pending = await f.batch(['A'], { cursor: 999 });
+      expect(await pending.outcome).toBe('dropped');
+      expect(f.watchAborted).toBe(true);
+      expect(f.requesting).toBe(false);
+      expect(f.state().notifyState.pendingDebounce?.observations).toHaveLength(
         1,
       );
-      expect(accepted.sourceState).toEqual({ cursor: 999 });
-      expect(f.rows()).toEqual([]);
-      // Once A is held, the same rejection protects it from later batches.
-      await reject();
-      let later = false;
-      const pending = await f.batch(['B']);
-      void pending.outcome.then(() => {
-        later = true;
-      });
-      expect(f.state()).toEqual(accepted);
-      expect(later).toBe(false);
-      expect(f.requesting).toBe(false);
-      f.edit();
-      await f.tick();
-      expect(await pending.outcome).toBe('admitted');
-      await until(() => f.rows().length === 2);
-      expect(f.rows()).toEqual(AB);
       expect(f.state().sourceState).toEqual({ cursor: 999 });
+      expect(f.rows()).toEqual([]);
       expect(f.factories).toBe(1);
       expect(f.factoryToken).toBe('initial');
       expect(f.observeOnlyCalls).toBe(0);
@@ -548,26 +536,24 @@ for (const via of ['tick', 'rescan'] as const) {
   );
 }
 
-it('valid observe-only startup drains old work while preserving its established watcher and handling', async () => {
+it('valid observe-only startup drains held work and retires the previous target', async () => {
   const f = await fixture('watch');
   await f.emit('A');
   f.edit();
   const startup = await f.startup();
-  const committedBeforeBaseline = f.rows();
-  const baseline = await f.batch([], { cursor: 999 });
-  expect(await baseline.outcome).toBe('admitted');
-  await f.emit('B');
-  const acceptedBeforeTick = f.rows();
   expect(startup.errors).toEqual([]);
   expect(startup.handle.monitorIds).toEqual([]);
-  expect(committedBeforeBaseline).toEqual([AB[0]]);
-  expect(acceptedBeforeTick).toEqual(AB);
-  expect(f.state().sourceState).toEqual({ cursor: 999 });
+  expect(f.rows()).toEqual([AB[0]]);
+  expect(f.watchAborted).toBe(true);
   expect(f.factories).toBe(1);
   expect(f.factoryToken).toBe('initial');
   expect(f.observeOnlyCalls).toBe(0);
   expect(f.oldPollCalls).toBe(0);
   expect(f.state().notifyState.pendingDebounce).toBeUndefined();
+
+  await f.tick();
+  expect(f.observeOnlyCalls).toBe(1);
+  expect(f.oldPollCalls).toBe(0);
   await f.reopen();
 });
 

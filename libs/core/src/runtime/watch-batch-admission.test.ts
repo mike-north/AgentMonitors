@@ -83,7 +83,7 @@ function fixture(source: ObservationSource, adapter?: InterpretAdapter) {
 name: Watch batch
 watch:
   type: watch-batch
-  interval: 1s
+  interval: 0s
 urgency: normal
 payload:
   form: prose
@@ -169,6 +169,7 @@ function source(
     name: 'watch-batch',
     scopeSchema: { type: 'object' },
     observe: () => Promise.resolve({ observations: [] }),
+    watchMode: 'pull',
     watch,
   };
 }
