@@ -213,6 +213,10 @@ export class SourceAdmission {
     }
   }
 
+  hasWatch(scope: AdmissionScope): boolean {
+    return this.slot(scope)?.watch !== undefined;
+  }
+
   hasOwners(scope: AdmissionScope): boolean {
     return this.slot(scope) !== undefined;
   }

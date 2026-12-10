@@ -127,6 +127,7 @@ function fixture(options: { watch?: boolean } = {}) {
     },
     ...(options.watch
       ? {
+          watchMode: 'pull',
           async *watch(_config, context) {
             for (;;) {
               while (queue.length === 0) {

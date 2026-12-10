@@ -283,15 +283,32 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   // `source_state`) is reset.
   migrateMonitorStateToWorkspaceScope(db, sqlite);
 
-  // Acquisition commits before calling a source, independently of its checkpoint (002 §2.1).
-  db.run(sql`
+  // An empty target key carries the acquisition clock from older stores (002 §2.1).
+  const legacyAcquisition =
+    tableExists(sqlite, 'monitor_acquisition') &&
+    !tableHasColumn(sqlite, 'monitor_acquisition', 'target_key');
+  if (legacyAcquisition)
+    sqlite.exec(
+      'ALTER TABLE monitor_acquisition RENAME TO legacy_monitor_acquisition',
+    );
+  sqlite.exec(`
     CREATE TABLE IF NOT EXISTS monitor_acquisition (
       workspace_path TEXT NOT NULL,
       monitor_id TEXT NOT NULL,
+      target_key TEXT NOT NULL DEFAULT '',
       attempted_at_ms INTEGER NOT NULL,
-      PRIMARY KEY (workspace_path, monitor_id)
+      reservation TEXT,
+      dispatching INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (workspace_path, monitor_id, target_key)
     )
   `);
+  if (legacyAcquisition) {
+    sqlite.exec(`
+      INSERT INTO monitor_acquisition (workspace_path, monitor_id, attempted_at_ms)
+      SELECT workspace_path, monitor_id, attempted_at_ms FROM legacy_monitor_acquisition;
+      DROP TABLE legacy_monitor_acquisition
+    `);
+  }
 
   // Ephemeral (agent-declared, session-scoped) monitors (007 §4). Additive —
   // a brand-new table, so a durable DB from an earlier version simply gains it

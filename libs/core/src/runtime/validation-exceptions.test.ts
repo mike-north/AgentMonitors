@@ -93,6 +93,7 @@ function fixture() {
         nextState: value,
       };
     },
+    watchMode: 'pull',
     async *watch(config, context) {
       appendFileSync(marker(name, 'watch'), 'started\n');
       const value = String(config['value']);

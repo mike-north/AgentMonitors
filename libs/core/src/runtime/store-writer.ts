@@ -63,17 +63,44 @@ export function withStoreWriter<Callback extends () => unknown>(
   return runRuntimeTransaction<Callback>(store, action, 'notify-edit');
 }
 
-/** Use the last successful observation only for stores without an acquisition record (002 §2.1). */
-export function lastMonitorAcquisition(
+interface AcquisitionRow {
+  attempted_at_ms: number;
+  reservation: string | null;
+  dispatching: number;
+}
+
+/** Read a target's acquisition, using legacy route state only until a target is known (002 §2.1). @internal */
+export function monitorAcquisition(
   store: object,
   workspacePath: string,
   monitorId: string,
-): number | undefined {
-  const row = storeWriter(store)
+  targetKey: string,
+): AcquisitionRow | undefined {
+  const db = storeWriter(store);
+  const row = db
+    .prepare(
+      `
+    SELECT attempted_at_ms, reservation, dispatching FROM monitor_acquisition
+    WHERE workspace_path = ? AND monitor_id = ? AND target_key = ?
+  `,
+    )
+    .get(workspacePath, monitorId, targetKey) as AcquisitionRow | undefined;
+  if (row) return row;
+  if (
+    db
+      .prepare(
+        `
+    SELECT 1 FROM monitor_acquisition WHERE workspace_path = ? AND monitor_id = ? AND target_key != ''
+  `,
+      )
+      .get(workspacePath, monitorId)
+  )
+    return undefined;
+  const legacy = db
     .prepare(
       `
     SELECT COALESCE(
-      (SELECT attempted_at_ms FROM monitor_acquisition WHERE workspace_path = ? AND monitor_id = ?),
+      (SELECT attempted_at_ms FROM monitor_acquisition WHERE workspace_path = ? AND monitor_id = ? AND target_key = ''),
       (SELECT last_observation_at * 1000 FROM monitor_state WHERE workspace_path = ? AND monitor_id = ?)
     ) AS attempted_at_ms
   `,
@@ -81,25 +108,61 @@ export function lastMonitorAcquisition(
     .get(workspacePath, monitorId, workspacePath, monitorId) as {
     attempted_at_ms: number | null;
   };
-  return row.attempted_at_ms ?? undefined;
+  return legacy.attempted_at_ms === null
+    ? undefined
+    : {
+        attempted_at_ms: legacy.attempted_at_ms,
+        reservation: null,
+        dispatching: 0,
+      };
 }
 
-/** Record acquisition under the same writer lock used to decide it (002 §2.1). */
+/** Write the target's reservation or finalized acquisition under the SQLite writer lock (002 §2.1). @internal */
+export function writeMonitorAcquisition(
+  store: object,
+  workspacePath: string,
+  monitorId: string,
+  targetKey: string,
+  now: Date,
+  reservation: string | null,
+  dispatching = 0,
+): void {
+  storeWriter(store)
+    .prepare(
+      `
+    INSERT INTO monitor_acquisition (workspace_path, monitor_id, target_key, attempted_at_ms, reservation, dispatching)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT (workspace_path, monitor_id, target_key) DO UPDATE
+    SET attempted_at_ms = excluded.attempted_at_ms, reservation = excluded.reservation, dispatching = excluded.dispatching
+  `,
+    )
+    .run(
+      workspacePath,
+      monitorId,
+      targetKey,
+      now.getTime(),
+      reservation,
+      dispatching,
+    );
+}
+
+/** Seed the route's acquisition clock in runtime fixtures. @internal */
 export function recordMonitorAcquisition(
   store: object,
   workspacePath: string,
   monitorId: string,
   now: Date,
 ): void {
-  storeWriter(store)
+  const updated = storeWriter(store)
     .prepare(
       `
-    INSERT INTO monitor_acquisition (workspace_path, monitor_id, attempted_at_ms)
-    VALUES (?, ?, ?)
-    ON CONFLICT (workspace_path, monitor_id) DO UPDATE SET attempted_at_ms = excluded.attempted_at_ms
+    UPDATE monitor_acquisition SET attempted_at_ms = ?, reservation = NULL, dispatching = 0
+    WHERE workspace_path = ? AND monitor_id = ?
   `,
     )
-    .run(workspacePath, monitorId, now.getTime());
+    .run(now.getTime(), workspacePath, monitorId);
+  if (!updated.changes)
+    writeMonitorAcquisition(store, workspacePath, monitorId, '', now, null);
 }
 
 /** Decode each route independently, including routes with no authored definition. @internal */

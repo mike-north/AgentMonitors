@@ -80,6 +80,7 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
       calls++;
       return { observations: queue.splice(0), nextState: { cursor: 1 } };
     },
+    watchMode: 'pull',
     watch(_config, ctx) {
       context = ctx;
       return {

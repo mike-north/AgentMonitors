@@ -1,5 +1,6 @@
 import { monitorCronPattern } from '../runtime/cron.js';
 import { MAX_MONITOR_TAGS } from '../schema/input-limits.js';
+import { sourceDeclaresInterval } from '../schema/validate-scope.js';
 import type { JsonSchema, ObservationSource } from './types.js';
 
 /**
@@ -40,12 +41,9 @@ export function generateMonitorSchema(
                   cron: { type: 'string' },
                   timezone: { type: 'string', minLength: 1 },
                 }
-              : {
-                  interval: {
-                    if: { type: 'string' },
-                    then: { pattern: '^[0-9]+[smhd]$' },
-                  },
-                }),
+              : sourceDeclaresInterval(source.scopeSchema)
+                ? {}
+                : { interval: { type: 'string', pattern: '^[0-9]+[smhd]$' } }),
             ...((source.scopeSchema['properties'] as
               | Record<string, unknown>
               | undefined) ?? {}),

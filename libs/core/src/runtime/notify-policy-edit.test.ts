@@ -58,6 +58,7 @@ function fixture(initial: string, urgency = 'normal') {
   let calls = 0;
   const source: ObservationSource = {
     name: 'edit-source',
+    watchMode: 'pull',
     stateful: true,
     scopeSchema: {
       type: 'object',

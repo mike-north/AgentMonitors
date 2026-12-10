@@ -73,6 +73,7 @@ for (const failure of [
           }
           return { observations: [], nextState: { cursor: 3 } };
         },
+        watchMode: 'pull',
         watch(_config, context) {
           // An idle watcher owns its scope until explicit cancellation, without
           // manufacturing observations or advancing the source baseline.

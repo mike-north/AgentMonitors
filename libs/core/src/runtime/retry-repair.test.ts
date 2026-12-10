@@ -663,6 +663,7 @@ describe('a watcher paused on a terminal retry', () => {
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
       // Resumes after its last checkpoint, like a real cursor-based watcher.
+      watchMode: 'pull',
       async *watch(_config, context) {
         const after = (context.previousState as { after?: string } | undefined)
           ?.after;

@@ -608,6 +608,7 @@ describe('verify artifact ownership at the incoming-observation boundary (#562)'
       name: 'watch-batch',
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
+      watchMode: 'pull',
       async *watch(_config, context) {
         yield {
           observations: [

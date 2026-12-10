@@ -105,8 +105,8 @@ function classify(sql, args, site) {
   // and crash coverage. It does not advance an ingress checkpoint (002 §2.1).
   if (
     sql ===
-      'INSERT INTO monitor_acquisition (workspace_path, monitor_id, attempted_at_ms) VALUES (?, ?, ?) ON CONFLICT (workspace_path, monitor_id) DO UPDATE SET attempted_at_ms = excluded.attempted_at_ms' &&
-    site.includes('recordMonitorAcquisition (')
+      'INSERT INTO monitor_acquisition (workspace_path, monitor_id, target_key, attempted_at_ms, reservation, dispatching) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (workspace_path, monitor_id, target_key) DO UPDATE SET attempted_at_ms = excluded.attempted_at_ms, reservation = excluded.reservation, dispatching = excluded.dispatching' &&
+    site.includes('writeMonitorAcquisition (')
   )
     return 'source-acquisition';
   if (
@@ -495,6 +495,7 @@ globalThis.__ingressTestAttach = (Registry, Runtime) => {
     ) {
       source = {
         ...source,
+        watchMode: 'pull',
         watch: (config, context) => fileWatcher(source, config, context),
       };
     }

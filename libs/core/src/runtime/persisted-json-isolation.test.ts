@@ -32,6 +32,7 @@ function fixture() {
     async observe() {
       return { observations: [{ title: 'Fixture observation' }] };
     },
+    watchMode: 'pull',
     async *watch() {
       yield { observations: [] };
     },
@@ -365,6 +366,7 @@ it.each(['tick', 'watch startup'] as const)(
       async observe() {
         throw new Error('Invalid scope cannot observe');
       },
+      watchMode: 'pull',
       async *watch() {
         yield { observations: [] };
       },

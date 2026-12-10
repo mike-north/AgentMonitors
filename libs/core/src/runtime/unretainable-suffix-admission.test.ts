@@ -157,7 +157,7 @@ Inspect the changes.
         nextState: { cursor: cursor + 1 },
       });
     },
-    ...(watch ? { watch } : {}),
+    ...(watch ? { watch, watchMode: 'pull' as const } : {}),
   };
   const dbPath = path.join(root, 'runtime.db');
   const connect = () => {

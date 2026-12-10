@@ -42,6 +42,7 @@ function fixture() {
   const marker = path.join(root, 'effects');
   const source: ObservationSource = {
     name: 'preflight',
+    watchMode: 'pull',
     stateful: true,
     scopeSchema: {
       type: 'object',

@@ -13,6 +13,7 @@ Use a top-level `cadence` block to configure an interval or cron for any source.
 implicit 30-second interval now default to five minutes. To retain 30-second checks, set
 `cadence.interval: 30s`.
 
-The runtime persists each acquisition attempt before reading the source. Failures and restarts
-honor the same cadence as successful observations, and continuous watchers stop when their
-definitions are removed.
+The runtime coordinates acquisition across processes and tracks a separate cadence for each
+source scope a monitor selects. Pull-driven watchers stop when their target is edited or removed.
+Plugins must declare `watchMode: 'pull'` to have their watcher driven by the runtime. Existing
+plugins without the capability continue through their paced `observe()` method.

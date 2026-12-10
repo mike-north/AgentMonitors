@@ -347,11 +347,11 @@ closed gate records no drop until valid recovery admits it. No downstream exactl
 
 A source-config rejection (002 §2.0) found by a tick or a watcher-startup rescan MUST block a
 running watcher's next batch while the scope has held work, leaving the held work and
-cursor unchanged until valid recovery commits old and new work. Without held work, the same
-rejection MUST NOT close admission by itself: a watcher whose admission is open MUST keep admitting
-batches under its startup config. A watcher already blocked (an unresolved source,
-a failed drain) stays blocked until a valid definition is reconciled, losing nothing it yielded.
-`runtime/notify-observe-only-startup.test.ts` covers both paths for tick and rescan.
+cursor unchanged until valid recovery reconciles the definition. When recovery restores the same
+target, old held work commits before that target's waiting batch. Without held work, the rejection
+allows a batch already requested to finish at an open gate. The rejected edit prevents another
+source acquisition. A watcher already blocked stays blocked until a valid definition is reconciled.
+`runtime/notify-observe-only-startup.test.ts` covers these paths for tick and rescan.
 
 ### 2.6 CLI integration tests
 
@@ -1083,8 +1083,8 @@ after watch consumption. Cleanup MUST report both an existing scenario failure a
 any classification failure, preserving the original cause chain and its stacks in normal
 test output alongside every SQL diagnostic. Current exclusions are unarmed
 startup/restart setup, the exact expired-object-suppression DELETE from its maintenance
-method, the source acquisition upsert covered by the concurrent and killed `daemon once`
-regressions (002 §2.1), and an `errored` audit INSERT reporting the selected injected fault
+method, the source acquisition reservation and dispatch upsert covered by the concurrent,
+superseded, edited, removed, and killed `daemon once` regressions (002 §2.1), and an `errored` audit INSERT reporting the selected injected fault
 (whose outcome is checked separately). Delivery refresh reaches no additional durable writes in these
 fixtures; it has no blanket exclusion. Direct SQL and deferred iterator writes are refused
 with the same diagnostic until they have deliberate interruption support. Writable

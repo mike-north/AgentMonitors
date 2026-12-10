@@ -133,7 +133,9 @@ function setup(specs: MonitorSpec[], options: SetupOptions = {}) {
     registry.register({
       ...cursor,
       name: sourceName,
-      ...(options.watch ? { watch: options.watch } : {}),
+      ...(options.watch
+        ? { watch: options.watch, watchMode: 'pull' as const }
+        : {}),
       async observe(config, context) {
         if (source.fails) {
           calls.push({ monitor: 'm', eventsBefore: eventSummaries(client) });
@@ -483,6 +485,7 @@ describe('watch intake waits for retained work', () => {
       name: 'drain-watch',
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
+      watchMode: 'pull',
       async *watch(_config, context) {
         for (const summary of ['A', 'B']) {
           pulls.push(eventSummaries(client));
@@ -553,6 +556,7 @@ describe('watch intake when a failed attempt cannot be recorded', () => {
       name: 'hot-watch',
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
+      watchMode: 'pull',
       async *watch(_config, context) {
         yield {
           observations: [
@@ -629,6 +633,7 @@ describe('watch intake after a restart', () => {
         name: 'drain-watch',
         scopeSchema: { type: 'object' },
         observe: () => Promise.resolve({ observations: [] }),
+        watchMode: 'pull',
         async *watch(_config, context) {
           // Before the restart the producer yields A and B; after it, C.
           const batch = generation++ === 0 ? ['A', 'B'] : ['C'];

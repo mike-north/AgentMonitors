@@ -3685,6 +3685,176 @@ describe('schedule adapter cadence', () => {
 });
 
 describe('daemon once acquisition across processes', () => {
+  it.each([
+    'removed',
+    'edited',
+    'superseded',
+    'dispatching',
+    'invalid interval',
+  ] as const)(
+    'fences source starts for %s',
+    async (scenario) => {
+      const workspace = mkdtempSync(
+        path.join(shortOwnedTempParent(), 'am-cadence-'),
+      );
+      const monitors = path.join(workspace, 'monitors');
+      const file = path.join(monitors, 'api.md');
+      const dbPath = path.join(workspace, 'runtime.db');
+      const gate = path.join(workspace, 'acquisition');
+      const preload = path.join(
+        CLI_PACKAGE_DIR,
+        'test-fixtures',
+        'cadence-fence-preload.mjs',
+      );
+      const requests: string[] = [];
+      const children: ReturnType<typeof runTick>[] = [];
+      const server = createServer((request, response) => {
+        requests.push(request.url ?? '');
+        response.setHeader('Content-Type', 'application/json');
+        response.end('{"ok": true}');
+      });
+      function runTick(
+        seconds: string,
+        pause?: 'before' | 'after' | 'dispatching',
+      ) {
+        const child = spawn(
+          process.execPath,
+          [
+            '--import',
+            preload,
+            CLI_PATH,
+            'daemon',
+            'once',
+            monitors,
+            '--workspace',
+            workspace,
+            '--format',
+            'json',
+          ],
+          {
+            cwd: workspace,
+            env: {
+              ...process.env,
+              AGENTMONITORS_DB: dbPath,
+              AM_CADENCE_CLOCK: `2026-12-10T12:00:${seconds}Z`,
+              AM_CADENCE_GATE: gate,
+              AM_CADENCE_PAUSE: pause ?? '',
+            },
+          },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+          stdout += chunk;
+        });
+        child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+          stderr += chunk;
+        });
+        const closed = once(child, 'close');
+        return {
+          child,
+          closed,
+          async result() {
+            const [code] = await closed;
+            expect(code, stderr).toBe(0);
+            return JSON.parse(stdout) as {
+              evaluatedMonitors: string[];
+              skippedMonitors: { monitorId: string; validationError: string }[];
+            };
+          },
+        };
+      }
+      mkdirSync(monitors);
+      server.listen(0, '127.0.0.1');
+      try {
+        await once(server, 'listening');
+        const address = server.address();
+        if (!address || typeof address === 'string')
+          throw new Error('Expected TCP listener');
+        const define = (target: string) => {
+          writeFileSync(
+            file,
+            `---\nwatch:\n  type: api-poll\n  url: http://127.0.0.1:${String(address.port)}/${target}\n${scenario === 'invalid interval' ? '  interval: 5' : 'cadence:\n  interval: 1s'}\n---\nObserve target.\n`,
+          );
+        };
+        define('old');
+
+        if (scenario === 'invalid interval') {
+          const invalid = runTick('00');
+          children.push(invalid);
+          expect(await invalid.result()).toMatchObject({
+            evaluatedMonitors: [],
+            skippedMonitors: [
+              {
+                monitorId: 'api',
+                validationError: expect.stringContaining('interval'),
+              },
+            ],
+          });
+          expect(requests).toEqual([]);
+          return;
+        }
+
+        const pausedStart =
+          scenario === 'superseded' || scenario === 'dispatching';
+        const first = runTick(
+          '00',
+          scenario === 'dispatching'
+            ? scenario
+            : pausedStart
+              ? 'after'
+              : 'before',
+        );
+        children.push(first);
+        await expect
+          .poll(() => existsSync(gate + '.ready'), { timeout: 5000 })
+          .toBe(true);
+        if (pausedStart) {
+          const reserved = scenario === 'dispatching';
+          const second = runTick('01');
+          children.push(second);
+          expect((await second.result()).evaluatedMonitors).toEqual(
+            reserved ? [] : ['api'],
+          );
+          expect(requests).toEqual(reserved ? [] : ['/old']);
+          writeFileSync(gate + '.resume', '');
+          expect((await first.result()).evaluatedMonitors).toEqual(
+            reserved ? ['api'] : [],
+          );
+          expect(requests).toEqual(['/old']);
+        } else {
+          const writer = new Database(dbPath);
+          try {
+            writer.exec('BEGIN IMMEDIATE');
+            writeFileSync(gate + '.resume', '');
+            if (scenario === 'edited') define('new');
+            else rmSync(file);
+            writer.exec('COMMIT');
+          } finally {
+            writer.close();
+          }
+          expect((await first.result()).evaluatedMonitors).toEqual([]);
+          expect(requests).toEqual([]);
+          if (scenario === 'edited') {
+            const second = runTick('00');
+            children.push(second);
+            expect((await second.result()).evaluatedMonitors).toEqual(['api']);
+            expect(requests).toEqual(['/new']);
+          }
+        }
+      } finally {
+        for (const { child } of children) child.kill();
+        server.closeAllConnections();
+        await Promise.allSettled([
+          ...children.map(({ closed }) => closed),
+          new Promise<void>((resolve) => server.close(() => resolve())),
+        ]);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
   it.each(['concurrent tick', 'crash after acquisition', 'failed cron fetch'])(
     'paces a shared target after a %s',
     async (scenario) => {

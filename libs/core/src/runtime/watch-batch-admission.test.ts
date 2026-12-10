@@ -169,6 +169,7 @@ function source(
     name: 'watch-batch',
     scopeSchema: { type: 'object' },
     observe: () => Promise.resolve({ observations: [] }),
+    watchMode: 'pull',
     watch,
   };
 }

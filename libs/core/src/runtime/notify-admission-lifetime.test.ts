@@ -483,6 +483,7 @@ function fixture(watched = false) {
     },
     ...(watched
       ? {
+          watchMode: 'pull',
           watch(
             config: Record<string, unknown>,
             context: ObservationContext & { signal: AbortSignal },

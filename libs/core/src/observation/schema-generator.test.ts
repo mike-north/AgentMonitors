@@ -83,7 +83,7 @@ describe('generateMonitorSchema', () => {
       ...fpSchema,
       properties: {
         ...fpSchema.properties,
-        interval: { then: { pattern: '^[0-9]+[smhd]$' } },
+        interval: { type: 'string', pattern: '^[0-9]+[smhd]$' },
       },
     });
   });

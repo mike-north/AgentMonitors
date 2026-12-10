@@ -82,6 +82,7 @@ function fixture(older: 'tick' | 'startup', initialHeld = false) {
         nextState: { cursor: bCalls },
       };
     },
+    watchMode: 'pull',
     async *watch(config, context) {
       if (config.label === 'b' && bCalls === 1 && !initialHeld) {
         bCalls++;

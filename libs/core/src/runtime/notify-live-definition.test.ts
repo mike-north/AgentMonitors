@@ -194,6 +194,7 @@ async function fixture(older: Discovery = 'tick', layout: Layout = 'flat') {
             : [],
       };
     },
+    watchMode: 'pull',
     watch(_config, ctx) {
       return idle(ctx.signal);
     },
@@ -205,6 +206,7 @@ async function fixture(older: Discovery = 'tick', layout: Layout = 'flat') {
       cCalls++;
       return { observations: [], nextState: { cursor: 77 } };
     },
+    watchMode: 'pull',
     watch(_config, ctx) {
       cFactories++;
       return idle(ctx.signal);
@@ -217,6 +219,7 @@ async function fixture(older: Discovery = 'tick', layout: Layout = 'flat') {
       bPolls++;
       return { observations: [] };
     },
+    watchMode: 'pull',
     watch(_config, ctx) {
       bFactories++;
       const owner: WatchGeneration = {

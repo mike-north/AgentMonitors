@@ -102,6 +102,7 @@ function fixture(
     },
     ...(watched
       ? {
+          watchMode: 'pull',
           watch(
             _config: Record<string, unknown>,
             context: ObservationContext & { signal: AbortSignal },

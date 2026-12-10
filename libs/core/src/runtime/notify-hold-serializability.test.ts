@@ -116,6 +116,7 @@ function fixture(
     },
     ...(watched
       ? {
+          watchMode: 'pull',
           async *watch(_config, context) {
             yield* watched();
             drained();

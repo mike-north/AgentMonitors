@@ -51,6 +51,7 @@ registry.register({
   },
   ...(mode === 'watch'
     ? {
+        watchMode: 'pull',
         async *watch() {
           yield {
             observations: [

@@ -3313,6 +3313,7 @@ Handle it.
       name: 'watch-source',
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
+      watchMode: 'pull',
       async *watch(_config, context: ObservationContext) {
         yield {
           observations: [
@@ -3436,6 +3437,7 @@ Handle it.
       name: 'watch-source',
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
+      watchMode: 'pull',
       // eslint-disable-next-line require-yield
       async *watch(_config, context: ObservationContext) {
         await new Promise<void>((resolve) => {
@@ -4044,6 +4046,7 @@ Handle it.
       name: 'watch-ingest-source',
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
+      watchMode: 'pull',
       async *watch(_config, context: ObservationContext) {
         yield {
           observations: [

@@ -21,11 +21,15 @@ import {
 } from './source-admission.js';
 import {
   parseMonitorFile,
+  monitorIdFromPath,
   type ParseOutcome,
 } from '../parser/parse-monitor.js';
 import type { MonitorDefinition, Urgency } from '../schema/types.js';
 import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
-import { validateWatchScope } from '../schema/validate-scope.js';
+import {
+  sourceDeclaresInterval,
+  validateWatchScope,
+} from '../schema/validate-scope.js';
 import { parseDuration } from '../notify/notifier.js';
 import type {
   Observation,
@@ -65,8 +69,8 @@ import {
   withStoreWriter,
   learnNotifyPolicyIdentity,
   commitNotifyPolicyEdit,
-  lastMonitorAcquisition,
-  recordMonitorAcquisition,
+  monitorAcquisition,
+  writeMonitorAcquisition,
   storeWriter,
 } from './store-writer.js';
 import {
@@ -458,6 +462,23 @@ function canonicalize(value: unknown): unknown {
     );
   }
   return value;
+}
+
+/** Record starts whose final write failed so the owning process can recover them (002 §2.1). */
+const interruptedSourceStarts = new Set<string>();
+
+function sourceDispatcherIsAlive(
+  pid: number,
+  reservation: string | null,
+): boolean {
+  if (pid === process.pid)
+    return reservation === null || !interruptedSourceStarts.has(reservation);
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
 }
 
 /** Interval changes only scheduling; cron and timezone can also shape source output (002 §5.4). */
@@ -1482,7 +1503,11 @@ export class AgentMonitorRuntime {
   private readonly admission = sourceAdmissionFor(this);
   private readonly watchControllers = new Map<
     AbortController,
-    AdmissionScope & { filePath: string }
+    AdmissionScope & {
+      filePath: string;
+      targetKey?: string;
+      identity: AdmissionIdentity;
+    }
   >();
 
   /**
@@ -2521,7 +2546,12 @@ export class AgentMonitorRuntime {
       const schedule = this.scheduleForMonitor(
         monitor,
         now,
-        lastMonitorAcquisition(this.store, workspacePath, monitor.id),
+        monitorAcquisition(
+          this.store,
+          workspacePath,
+          monitor.id,
+          this.targetAcquisitionKey(monitor),
+        )?.attempted_at_ms,
       );
       const nextDueAt = schedule.due ? now : schedule.nextDueAt;
       const dueDescription = schedule.due
@@ -3015,7 +3045,12 @@ export class AgentMonitorRuntime {
           ? this.scheduleForMonitor(
               monitor,
               now,
-              lastMonitorAcquisition(this.store, workspacePath, monitor.id),
+              monitorAcquisition(
+                this.store,
+                workspacePath,
+                monitor.id,
+                this.targetAcquisitionKey(monitor),
+              )?.attempted_at_ms,
             )
           : undefined;
       const validationErrors = scopeErrors;
@@ -4173,19 +4208,6 @@ export class AgentMonitorRuntime {
     workspacePath = monitorsDir,
   ): Promise<RuntimeTickResult> {
     const result = await scanMonitors(monitorsDir);
-    // A removed definition no longer owns its watcher (002 §2.3).
-    for (const [controller, scope] of this.watchControllers) {
-      if (scope.workspacePath !== workspacePath) continue;
-      const currentPath = this.admission.currentPath(scope) ?? scope.filePath;
-      if (
-        this.isNotifyDefinitionPathAbsent(currentPath) &&
-        !result.monitors.some(({ monitor }) => monitor.id === scope.monitorId)
-      ) {
-        controller.abort();
-      }
-    }
-    this.assertNoDuplicateIds(result, monitorsDir);
-
     const now = new Date();
     const acc: TickAccumulator = {
       evaluated: [],
@@ -4193,6 +4215,32 @@ export class AgentMonitorRuntime {
       erroredObservations: [],
       skippedMonitors: [],
     };
+
+    const invalidCadencePaths = new Set<string>();
+    for (const { filePath, error } of result.errors) {
+      if (!/(?:^|; )cadence(?:[.:])/.test(error)) continue;
+      invalidCadencePaths.add(filePath);
+      acc.skippedMonitors.push({
+        monitorId: monitorIdFromPath(filePath),
+        validationError: error,
+      });
+    }
+    for (const [controller, scope] of this.watchControllers) {
+      if (scope.workspacePath !== workspacePath || controller.signal.aborted)
+        continue;
+      const currentPath = this.admission.currentPath(scope) ?? scope.filePath;
+      if (
+        invalidCadencePaths.has(currentPath) ||
+        (this.isNotifyDefinitionPathAbsent(currentPath) &&
+          !result.monitors.some(
+            ({ monitor }) => monitor.id === scope.monitorId,
+          ))
+      ) {
+        controller.abort();
+        this.admission.retire(scope, scope.identity);
+      }
+    }
+    this.assertNoDuplicateIds(result, monitorsDir);
 
     // Per-session dormancy (002 §6.2 / 007 §4.4): before evaluating anything,
     // transition stale active sessions to dormant and reap their ephemeral
@@ -4787,6 +4835,18 @@ export class AgentMonitorRuntime {
       // Wake-ups resume only after this synchronous turn. Publish before
       // invoking ingestion so a reentrant Interpret edit cannot be overwritten
       // by this older preparation after the retained span's writes finish.
+      const targetKey = this.targetAcquisitionKey(monitor);
+      for (const [controller, owner] of this.watchControllers) {
+        if (
+          owner.workspacePath === workspacePath &&
+          owner.monitorId === monitor.id &&
+          owner.targetKey !== undefined &&
+          owner.targetKey !== targetKey
+        ) {
+          controller.abort();
+          this.admission.retire(owner, owner.identity);
+        }
+      }
       this.admission.open(scope, monitor);
       const identity = this.admission.deferredPollIdentity(scope);
       if (identity) {
@@ -4975,7 +5035,7 @@ export class AgentMonitorRuntime {
     if (preflightErrors.length > 0) {
       // Held work is protected: close the admission gate so a running watcher or
       // poll cannot commit beside it under the rejected definition. Without held
-      // work, running watchers keep their startup config (002 §2.0, §4.6).
+      // work, only batches already requested may finish (002 §2.0, §4.6).
       if (this.hasHeldNotifyWork(monitor.id, workspacePath)) {
         this.admission.block(
           { workspacePath, monitorId: monitor.id },
@@ -5024,86 +5084,87 @@ export class AgentMonitorRuntime {
       return;
     }
 
-    // Preparation can await Interpret while another rescan closes/replaces the gate.
-    // Active watchers drive their own source (G5).
+    // A watcher owns acquisition, while the tick still owns notify deadlines (002 §2.3).
     const current = this.admission.availablePollPolicy(scope);
-    if (!current || resuming) return;
-    if (
-      !ephemeralSessionId &&
-      this.isNotifyDefinitionPathAbsent(current.filePath)
-    )
+    if (!current || resuming) {
+      if (this.admission.hasWatch(scope))
+        await this.flushMonitorDeadline(
+          monitor,
+          scope,
+          now,
+          acc,
+          drainedHistory,
+          ephemeralSessionId,
+        );
       return;
-    // Only pacing/urgency follow the gate, so the preflighted scope still holds.
+    }
+    const targetKey = this.targetAcquisitionKey(current);
+    if (targetKey !== this.targetAcquisitionKey(monitor)) return;
     monitor = this.applyWatchPolicy(monitor, current);
 
     const identity = this.admission.acquirePoll(scope);
     if (!identity) return;
     let attempt;
     try {
-      attempt = this.acquireSourceAttempt(current, scope);
+      attempt = this.acquireSourceAttempt(
+        current,
+        scope,
+        targetKey,
+        ephemeralSessionId,
+      );
     } catch (error) {
       this.admission.release(scope, identity);
       throw error;
     }
-    const { schedule } = attempt;
-    if (!schedule.due) {
+    if (!attempt?.reservation) {
       this.admission.release(scope, identity);
-      acc.skippedMonitors.push(
-        schedule.nextDueAt
-          ? { monitorId: monitor.id, nextDueAt: schedule.nextDueAt }
-          : { monitorId: monitor.id, waitingForCron: true },
-      );
-
-      // A delivery deadline can arrive between acquisitions (002 §4.3–4.4).
-      const pendingDebounce = this.store.getMonitorState(
-        monitor.id,
-        workspacePath,
-      ).notifyState.pendingDebounce;
-      if (
-        monitor.frontmatter.notify?.strategy === 'rollup' ||
-        (pendingDebounce && new Date(pendingDebounce.dueAt) <= attempt.now)
-      ) {
-        await this.reportHeldNotifyFlush(
-          this.flushHeldNotifyWork(
-            monitor,
-            attempt.now,
-            workspacePath,
-            ephemeralSessionId,
-            drainedHistory,
-          ),
-          monitor.id,
-          workspacePath,
-          sourceName,
+      if (attempt) {
+        acc.skippedMonitors.push(
+          attempt.schedule.nextDueAt
+            ? { monitorId: monitor.id, nextDueAt: attempt.schedule.nextDueAt }
+            : { monitorId: monitor.id, waitingForCron: true },
+        );
+        await this.flushMonitorDeadline(
+          monitor,
+          scope,
+          attempt.now,
           acc,
           drainedHistory,
+          ephemeralSessionId,
         );
       }
-
       return;
     }
-
-    // The committed acquisition time is authoritative for source context and provenance (002 §2.1).
-    now = attempt.now;
-    if (!acc.evaluated.includes(monitor.id)) acc.evaluated.push(monitor.id);
 
     let observationResult;
     let expectedSourceState: string;
     let acquiredAtMs: number;
     try {
-      const monitorState = this.store.getMonitorState(
+      const { sourceState } = this.store.getMonitorState(
         monitor.id,
         workspacePath,
       );
-      expectedSourceState = sourceStateToken(monitorState.sourceState);
-      observationResult = await source.observe(
-        watchConfig(monitor.frontmatter.watch),
-        {
-          previousState: monitorState.sourceState,
-          now,
-          workspacePath,
-        },
+      expectedSourceState = sourceStateToken(sourceState);
+      const started = this.startSourceAttempt(
+        current,
+        scope,
+        targetKey,
+        attempt.reservation,
+        (now) =>
+          source.observe(watchConfig(current.frontmatter.watch), {
+            previousState: sourceState,
+            now,
+            workspacePath,
+          }),
+        ephemeralSessionId,
       );
-      // Capture source return separately from the tick's provenance clock.
+      if (!started) {
+        this.admission.release(scope, identity);
+        return;
+      }
+      now = started.now;
+      if (!acc.evaluated.includes(monitor.id)) acc.evaluated.push(monitor.id);
+      observationResult = await started.result;
       acquiredAtMs = Date.now();
     } catch (observeError) {
       // observe() failed: ingest() is NOT called, which preserves sourceState
@@ -5793,6 +5854,40 @@ export class AgentMonitorRuntime {
     }
   }
 
+  /** A delivery deadline runs independently of polling and watching (002 §4.3–4.4). */
+  private async flushMonitorDeadline(
+    monitor: MonitorDefinition,
+    scope: AdmissionScope,
+    now: Date,
+    acc: TickAccumulator,
+    drained: DrainedHistory,
+    ephemeralSessionId?: string,
+  ): Promise<void> {
+    const pending = this.store.getMonitorState(
+      scope.monitorId,
+      scope.workspacePath,
+    ).notifyState.pendingDebounce;
+    if (
+      monitor.frontmatter.notify?.strategy !== 'rollup' &&
+      (!pending || new Date(pending.dueAt) > now)
+    )
+      return;
+    await this.reportHeldNotifyFlush(
+      this.flushHeldNotifyWork(
+        monitor,
+        now,
+        scope.workspacePath,
+        ephemeralSessionId,
+        drained,
+      ),
+      scope.monitorId,
+      scope.workspacePath,
+      monitor.frontmatter.watch.type,
+      acc,
+      drained,
+    );
+  }
+
   /**
    * Flush held notify work whose time has come without acquiring new source
    * observations: a rollup window check on a not-due tick (002 §4.4), or a
@@ -6361,7 +6456,8 @@ export class AgentMonitorRuntime {
           );
         }
         const scope = { workspacePath, monitorId: monitor.id };
-        const canWatch = typeof source.watch === 'function';
+        const canWatch =
+          source.watchMode === 'pull' && typeof source.watch === 'function';
         // Factory capability does not exempt existing watcher/poll ownership from
         // the current definition's admission boundary. Unowned observe-only scopes
         // remain ordinary polling work, untouched by watcher startup.
@@ -6376,7 +6472,7 @@ export class AgentMonitorRuntime {
         if (errors.length > 0) {
           // Held work is protected: close the admission gate so an existing watcher
           // or poll cannot commit beside it under the rejected definition. Without
-          // held work, running watchers keep their startup config (002 §2.0, §4.6).
+          // held work, only batches already requested may finish (002 §2.0, §4.6).
           if (this.hasHeldNotifyWork(monitor.id, workspacePath)) {
             this.admission.block(
               { workspacePath, monitorId: monitor.id },
@@ -6402,6 +6498,7 @@ export class AgentMonitorRuntime {
           this.watchControllers.set(controller, {
             ...scope,
             filePath: monitor.filePath,
+            identity,
           });
         }
         try {
@@ -6528,13 +6625,21 @@ export class AgentMonitorRuntime {
           identity,
           signal,
           (current) => {
-            if (this.isNotifyDefinitionPathAbsent(current.filePath)) {
+            const targetKey = this.targetAcquisitionKey(current);
+            if (iterator && targetKey !== this.targetAcquisitionKey(monitor)) {
               controller.abort();
               return undefined;
             }
-
-            const attempt = this.acquireSourceAttempt(current, scope);
-            if (!attempt.schedule.due) {
+            const attempt = this.acquireSourceAttempt(
+              current,
+              scope,
+              targetKey,
+            );
+            if (!attempt) {
+              controller.abort();
+              return undefined;
+            }
+            if (!attempt.reservation) {
               const nowMs = attempt.now.getTime();
               const minute = schedulingDefaults.scheduleTickMs;
               const retryMs =
@@ -6543,31 +6648,41 @@ export class AgentMonitorRuntime {
               return { delayMs: Math.min(retryMs - nowMs, 2_147_483_647) };
             }
 
-            // Factory creation and the first pull share one acquisition. Later
-            // pulls reread cadence through the current definition (002 §2.3).
-            if (!iterator) {
-              monitor = current;
-              const source = this.registry.get(monitor.frontmatter.watch.type);
-              if (!source?.watch) {
-                throw new Error(
-                  `Monitor "${monitor.id}" has no available watch source after reconciliation.`,
-                );
-              }
-              const { sourceState } = this.store.getMonitorState(
-                monitor.id,
-                workspacePath,
-              );
-              expectedSourceState = sourceStateToken(sourceState);
-              iterator = source
-                .watch(watchConfig(monitor.frontmatter.watch), {
-                  previousState: sourceState,
-                  now: attempt.now,
-                  workspacePath,
-                  signal,
-                })
-                [Symbol.asyncIterator]();
-            }
-            return { result: iterator.next() };
+            const started = this.startSourceAttempt(
+              current,
+              scope,
+              targetKey,
+              attempt.reservation,
+              (now) => {
+                if (!iterator) {
+                  monitor = current;
+                  const owner = this.watchControllers.get(controller);
+                  if (owner) owner.targetKey = targetKey;
+                  const source = this.registry.get(
+                    monitor.frontmatter.watch.type,
+                  );
+                  if (source?.watchMode !== 'pull' || !source.watch)
+                    throw new Error(
+                      `Monitor "${monitor.id}" has no available pull-driven watch source.`,
+                    );
+                  const { sourceState } = this.store.getMonitorState(
+                    monitor.id,
+                    workspacePath,
+                  );
+                  expectedSourceState = sourceStateToken(sourceState);
+                  iterator = source
+                    .watch(watchConfig(monitor.frontmatter.watch), {
+                      previousState: sourceState,
+                      now,
+                      workspacePath,
+                      signal,
+                    })
+                    [Symbol.asyncIterator]();
+                }
+                return iterator.next();
+              },
+            );
+            return started ?? { delayMs: 1 };
           },
         );
         if (!pull) break;
@@ -6698,6 +6813,22 @@ export class AgentMonitorRuntime {
     return state;
   }
 
+  /** Keep an independent clock for each source scope a monitor has selected (002 §2.1). */
+  private targetAcquisitionKey(monitor: MonitorDefinition): string {
+    const { watch, cadence } = monitor.frontmatter;
+    const target = { ...watch };
+    const schema = this.registry.get(watch.type)?.scopeSchema;
+    if (
+      typeof watch['interval'] === 'string' &&
+      /^\d+[smhd]$/.test(watch['interval']) &&
+      (!cadence || !schema || !sourceDeclaresInterval(schema))
+    )
+      delete target['interval'];
+    return createHash('sha256')
+      .update(JSON.stringify(canonicalize(target)))
+      .digest('hex');
+  }
+
   private scheduleForMonitor(
     monitor: MonitorDefinition,
     now: Date,
@@ -6724,39 +6855,175 @@ export class AgentMonitorRuntime {
     };
   }
 
-  /** An immediate SQLite transaction arbitrates source calls across processes (002 §2.1). */
+  /** Recheck the selected definition once SQLite grants the acquisition writer (002 §2.1). */
+  private sourceDefinitionMatches(
+    monitor: MonitorDefinition,
+    targetKey: string,
+    ephemeralSessionId?: string,
+  ): boolean {
+    if (ephemeralSessionId !== undefined)
+      return this.canAdmitEphemeralWork(monitor.id, ephemeralSessionId);
+    const live = parseMonitorFile(monitor.filePath);
+    return (
+      live.ok &&
+      live.monitor.id === monitor.id &&
+      this.targetAcquisitionKey(live.monitor) === targetKey &&
+      JSON.stringify(resolveMonitorCadence(live.monitor.frontmatter)) ===
+        JSON.stringify(resolveMonitorCadence(monitor.frontmatter))
+    );
+  }
+
   private acquireSourceAttempt(
     monitor: MonitorDefinition,
     scope: AdmissionScope,
-  ) {
+    targetKey: string,
+    ephemeralSessionId?: string,
+  ):
+    | { now: Date; schedule: PollingDecision; reservation?: string }
+    | undefined {
     const { workspacePath, monitorId } = scope;
     const decide = () => {
-      const lastAttemptMs = lastMonitorAcquisition(
+      const row = monitorAcquisition(
         this.store,
         workspacePath,
         monitorId,
+        targetKey,
       );
       const now = new Date();
       return {
         now,
-        schedule: this.scheduleForMonitor(monitor, now, lastAttemptMs),
+        schedule: this.scheduleForMonitor(monitor, now, row?.attempted_at_ms),
+        row,
       };
     };
     const snapshot = decide();
     if (!snapshot.schedule.due) return snapshot;
     return storeWriter(this.store)
       .transaction(() => {
-        const attempt = decide();
-        if (attempt.schedule.due)
-          recordMonitorAcquisition(
-            this.store,
-            workspacePath,
-            monitorId,
-            attempt.now,
-          );
-        return attempt;
+        if (
+          !this.sourceDefinitionMatches(monitor, targetKey, ephemeralSessionId)
+        )
+          return undefined;
+        const { now, schedule, row } = decide();
+        if (!schedule.due) return { now, schedule };
+        if (row?.dispatching) {
+          // A stopped dispatcher may have entered the source before it stopped.
+          // Re-anchor the cooldown once its process can no longer resume.
+          if (!sourceDispatcherIsAlive(row.dispatching, row.reservation)) {
+            writeMonitorAcquisition(
+              this.store,
+              workspacePath,
+              monitorId,
+              targetKey,
+              now,
+              null,
+            );
+            if (row.reservation)
+              interruptedSourceStarts.delete(row.reservation);
+          }
+          return {
+            now,
+            schedule: this.scheduleForMonitor(monitor, now, now.getTime()),
+          };
+        }
+        const reservation = ulid();
+        writeMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+          now,
+          reservation,
+        );
+        return { now, schedule, reservation };
       })
       .immediate();
+  }
+
+  /** Fence a reserved source start and persist uncertainty before any external effect (002 §2.1). */
+  private startSourceAttempt<T>(
+    monitor: MonitorDefinition,
+    scope: AdmissionScope,
+    targetKey: string,
+    reservation: string,
+    start: (now: Date) => T | Promise<T>,
+    ephemeralSessionId?: string,
+  ): { now: Date; result: Promise<T> } | undefined {
+    const { workspacePath, monitorId } = scope;
+    const db = storeWriter(this.store);
+    const readReservation = () => {
+      const row = monitorAcquisition(
+        this.store,
+        workspacePath,
+        monitorId,
+        targetKey,
+      );
+      return row?.reservation === reservation ? row : undefined;
+    };
+    const cadence = resolveMonitorCadence(monitor.frontmatter);
+    const canStart = (now: Date, reservedAtMs: number) =>
+      this.sourceDefinitionMatches(monitor, targetKey, ephemeralSessionId) &&
+      (cadence.kind !== 'cron' ||
+        (Math.floor(now.getTime() / schedulingDefaults.scheduleTickMs) ===
+          Math.floor(reservedAtMs / schedulingDefaults.scheduleTickMs) &&
+          this.scheduleForMonitor(monitor, now, undefined).due));
+    const arm = db.transaction(() => {
+      const row = readReservation();
+      const now = new Date();
+      if (!row || row.dispatching || !canStart(now, row.attempted_at_ms))
+        return undefined;
+      writeMonitorAcquisition(
+        this.store,
+        workspacePath,
+        monitorId,
+        targetKey,
+        now,
+        reservation,
+        process.pid,
+      );
+      return now;
+    });
+    const finish = db.transaction((at: Date) => {
+      if (readReservation())
+        writeMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+          at,
+          null,
+        );
+    });
+    let armedAt: Date | undefined;
+    let result: Promise<T> | undefined;
+    try {
+      armedAt = arm.immediate();
+      if (!armedAt) return undefined;
+      const now = new Date();
+      if (!canStart(now, armedAt.getTime())) {
+        finish.immediate(armedAt);
+        return undefined;
+      }
+      // The durable owner excludes competing starts without running plugin code under a writer.
+      try {
+        result = Promise.resolve(start(now));
+      } catch (error) {
+        result = Promise.reject(
+          error instanceof Error ? error : new Error(errorMessage(error)),
+        );
+      }
+      finish.immediate(
+        cadence.kind === 'cron'
+          ? now
+          : new Date(Math.max(now.getTime(), Date.now())),
+      );
+      return { now, result };
+    } catch (error) {
+      // The caller cannot await a source result if its writer failed.
+      void result?.catch(() => undefined);
+      if (armedAt) interruptedSourceStarts.add(reservation);
+      throw error;
+    }
   }
 
   private dispatchNotify(

@@ -69,6 +69,7 @@ function fixture() {
         nextState: { cursor: 1 },
       });
     },
+    watchMode: 'pull',
     async *watch(_config, context) {
       factories++;
       entries.push({
@@ -384,6 +385,7 @@ it('a failed startup leaves healthy sibling/workspace watchers and cancellation 
     observe() {
       return Promise.resolve({ observations: [] });
     },
+    watchMode: 'pull',
     async *watch(_config, context) {
       yield {
         observations: [{ title: 'healthy' }],

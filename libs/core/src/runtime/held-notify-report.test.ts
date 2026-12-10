@@ -158,6 +158,7 @@ Inspect.
       async observe() {
         return { observations: [] };
       },
+      watchMode: 'pull',
       async *watch(_config, { signal }) {
         yield { observations: [{ title: 'Accepted' }] };
         if (!signal.aborted) {
@@ -261,6 +262,7 @@ Inspect.
       async observe() {
         return { observations: [] };
       },
+      watchMode: 'pull',
       async *watch(_config, { signal }) {
         const aborted = new Promise<void>((resolve) =>
           signal.addEventListener('abort', () => resolve(), { once: true }),

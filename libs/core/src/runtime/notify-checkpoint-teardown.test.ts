@@ -104,6 +104,7 @@ function fixture() {
       pollStarted.resolve(undefined);
       return pollResult.promise;
     },
+    watchMode: 'pull',
     watch(_config, context) {
       const watched: WatchedSource = { context, pulls: 0, returned: false };
       sources.push(watched);

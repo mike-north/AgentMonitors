@@ -52,6 +52,7 @@ function fixture(policy: string) {
         nextState: { cursor: previous.length },
       };
     },
+    watchMode: 'pull',
     watch(_config, context) {
       watched.push(context.previousState);
       // A silent live source admits no batch, so startup reconciliation is

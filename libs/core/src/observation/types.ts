@@ -200,6 +200,11 @@ export interface ObservationSource {
     context: ObservationContext,
   ): Promise<ObservationResult>;
   /**
+   * Opt in to runtime-paced iterator pulls (002 §2.3). Legacy watch factories
+   * without this capability use the source's paced observe() fallback.
+   */
+  readonly watchMode?: 'pull';
+  /**
    * Continuous finite batches of observations and their associated restart state.
    * Use the same result shape as observe(); an empty observations array can
    * checkpoint without new source observations. There is no independent context

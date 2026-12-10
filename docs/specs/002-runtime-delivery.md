@@ -946,9 +946,9 @@ observation, leaving baseline and legitimate notify work intact.
 Continuous `watchMonitors()` startup **MUST** apply the same preflight before
 calling `watch()` or reserving a watcher slot. Invalid monitors are excluded from
 the returned handle and reported through `onError` (or stderr when no callback is
-provided), with the same joined diagnostic. Watchers already running keep their
-startup config; live watcher reload is outside this contract. When the rejected scope
-has held work, its admission closes until valid recovery (§4.6).
+provided), with the same joined diagnostic. A rejected edit prevents further source
+acquisition. An already requested batch may finish under its admitted policy. When the
+rejected scope has held work, its admission closes until valid recovery (§4.6).
 
 `monitor explain` **MUST** report a definition failure and `doctor` **MUST** report
 an invalid monitor with the same diagnostic as `validate`. A rejected monitor's outstanding
@@ -969,7 +969,8 @@ boundaries with source side effects, sibling progress, and restart recovery.
 
 An interval monitor is due when its configured duration has elapsed since its last acquisition
 attempt. The runtime-wide default is five minutes. Monitors are scheduled independently by
-workspace and monitor id.
+workspace, monitor id, and source scope. A target edit can start on its own cadence immediately.
+Returning to a previous target preserves that target's acquisition clock.
 
 ### 2.2 Cron scheduling
 
@@ -978,29 +979,38 @@ allows at most one acquisition per absolute minute, including through clock chan
 Adjacent matching minutes are eligible even when less than 60 seconds apart. A check after a
 window closes does not backfill it.
 
-Before calling a source, the runtime reads the current clock and records acquisition at millisecond
-precision in an immediate SQLite transaction. The same transaction checks that cadence still
-permits acquisition after competing processes have committed. A failed request, rejected result,
-or terminated process still consumes that attempt. The successful observation timestamp, source
-checkpoint, and notify state advance through their usual admission path. When an older store
-first opens, its last successful observation supplies the initial scheduling timestamp until the
-first acquisition is recorded. An interval deadline can be shown as `nextDueAt`. A cron monitor
-outside its window is reported as waiting for a matching minute.
+SQLite serializes acquisition reservations. The runtime rereads the definition under the writer
+and verifies that its source scope and cadence still match. Only the current reservation can arm a
+source start, and a cron reservation can arm only in its original matching minute. An unarmed
+reservation can be superseded at the next eligible check. An armed reservation excludes competing
+starts while its process can resume. The runtime checks the definition again before calling the source
+outside the transaction, then records the start at millisecond precision. If a process dies before
+finalizing an armed reservation, the next eligible check starts a fresh cooldown without calling
+the source.
+
+A failed request or rejected result consumes its attempt. The successful observation timestamp,
+source checkpoint, and notify state advance through their usual admission path. An older store can
+use its last successful observation as the initial route clock until the first target acquisition
+is recorded. An interval deadline can be shown as `nextDueAt`. A cron monitor outside its window
+is reported as waiting for a matching minute.
 
 ### 2.3 Continuous watchers
 
 `AgentMonitorRuntime.watchMonitors(monitorsDir, workspacePath)` scans and validates the tree.
-For each monitor whose source implements `watch()`, it reserves a watcher and pulls finite
-batches on the monitor's cadence. Factory creation and the first pull share one acquisition,
-and each later pull needs its own acquisition. Each batch goes through the same notify, event,
-and session projection pipeline as `observe()`. The source must honor cancellation and perform
-target reads in response to a pull.
+For each monitor whose source implements `watch()` and declares `watchMode: 'pull'`, it
+reserves a watcher and pulls finite batches on the monitor's cadence. Factory creation and the
+first pull share one acquisition, and each later pull needs its own acquisition. Each batch goes
+through the same notify, event, and session projection pipeline as `observe()`. The source must
+honor cancellation and perform target reads in response to a pull. Sources without the explicit
+capability use paced `observe()`, including legacy sources with a `watch()` factory.
 
 An active watcher owns source execution for its monitor. The tick loop still reconciles held
-work and scans for removed definitions. Removing a definition aborts the watcher and fences
-off a late batch. A watcher rechecks the definition path before pulling again. Daemon startup
-creates watchers and shutdown aborts and awaits them through the handle returned by
-`watchMonitors()`.
+work and flushes settled debounce and eligible rollup holds when their delivery deadlines arrive.
+Removing a definition or admitting a new source scope aborts its old watcher and fences off late
+batches. A watcher checks its live definition before pulling again. A tick reports a malformed
+cadence as a validation skip and aborts the affected watcher. The edited target can use
+`observe()` after retirement. Daemon startup creates watchers and shutdown aborts and awaits
+them through the handle returned by `watchMonitors()`.
 
 A watcher releases its slot after admitted work settles on completion, failure, or abort.
 A per-watcher identity prevents teardown from releasing a successor's slot. Once the watcher
@@ -1985,15 +1995,14 @@ gate (a waiting batch or a retained poll result) has not been admitted, so it re
 drop, including a hold refusal (§4.7), is a history outcome, never held work, so it neither keeps
 the gate closed nor is drained by an edit. An outstanding drop stays outstanding across an edit unless the drain materializes an event
 that supersedes it under the §2 rule.
-Reconciliation can resume it without reloading the live source. Its reconciled pacing and
-urgency band govern future yields; its established execution/handling snapshot remains until an
-explicit restart.
+Reconciliation can resume the batch when the target is unchanged. Its reconciled pacing and
+urgency band govern future yields, with the execution and handling snapshot established at
+factory creation. Admitting a different source scope retires the old watcher (§2.3).
 Watcher startup **MUST** reconcile existing scoped watcher/evaluating-poll/deferred-result ownership
-even when the current registered source has no watch factory. Factory capability controls creation,
-not admission for live work. A failed drain, or an invalid scope while held work exists, blocks
-watch batch admission and baseline writes; valid recovery commits old work before they resume.
-No new watcher, source reload or polling is introduced. An observe-only scope without its own live ownership remains untouched
-by watcher startup, even if other scopes have owners.
+even when the current registered source has no watch factory. A failed drain, or an invalid scope
+while held work exists, blocks watch batch admission and baseline writes. Valid recovery commits
+previously accepted work before intake resumes. Startup leaves an observe-only scope without its own
+live ownership untouched, even if other scopes have owners.
 Successful startup drains **MUST** refresh the affected workspace's session
 hook state after commit, even if the source never yields and no tick follows; failed transactions
 must not publish an unread prefix. This rule does not introduce unrelated live-definition reload behavior.
@@ -2031,11 +2040,10 @@ the blocking reason. Current source-scope validation at this boundary protects e
 it does not introduce general observe-time preflight for monitors without held work. When a tick
 or watcher startup rejects a scope (§2.0) that has durable holds or a retained poll result,
 admission closes and a running watcher's next batch waits for valid reconciliation. Without
-such held work, the rejection never closes admission by itself: a watcher whose admission is open
-keeps its startup config, while one already blocked (an unresolved source, a failed drain) stays
-blocked until a valid definition is reconciled, and nothing it yielded is lost.
-There is no implicit cancellation on removal, rename or invalid metadata. Draining retained retries
-(§2) and flushing unchanged policies after source errors are separate contracts, not added by this rule.
+such held work, the rejection leaves an open gate available to a batch already requested, while an
+existing block stays in force until valid reconciliation. Further source calls require a matching
+live definition (§2.3). Retirement fences unaccepted batches; previously accepted holds retain their
+ordinary recovery rules.
 
 **Example.** At 08:00, debounce holds A at normal urgency with instructions X. At 08:00:02 the author
 selects daily rollup and instructions Y. Reconciliation commits A immediately with normal/X and

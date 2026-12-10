@@ -150,6 +150,47 @@ function legacyScheduleTimezoneError(
   return `scope.timezone: "${timezone}" is not a valid IANA time zone name (e.g. "America/New_York", "UTC").`;
 }
 
+/** Detect source ownership of the legacy interval spelling (001 §3.1). @internal */
+export function sourceDeclaresInterval(schema: JsonSchema): boolean {
+  const properties = schema['properties'];
+  if (
+    properties &&
+    typeof properties === 'object' &&
+    Object.hasOwn(properties, 'interval')
+  )
+    return true;
+  const required = schema['required'];
+  if (Array.isArray(required) && required.includes('interval')) return true;
+  const patterns = schema['patternProperties'];
+  if (
+    patterns &&
+    typeof patterns === 'object' &&
+    Object.keys(patterns).some((pattern) => {
+      try {
+        return new RegExp(pattern).test('interval');
+      } catch {
+        return false;
+      }
+    })
+  )
+    return true;
+  const branches = [
+    'allOf',
+    'anyOf',
+    'oneOf',
+    'if',
+    'then',
+    'else',
+    'not',
+  ].flatMap((key) => schema[key] ?? []);
+  return branches.some(
+    (branch: unknown) =>
+      branch !== null &&
+      typeof branch === 'object' &&
+      sourceDeclaresInterval(branch as JsonSchema),
+  );
+}
+
 /**
  * Validate a monitor's `watch` scope (the `watch` block minus `type`) against a
  * source's `scopeSchema`, returning the SAME diagnostics `agentmonitors validate`
@@ -168,22 +209,16 @@ export function validateWatchScope(
   scopeSchema: JsonSchema,
   sourceName?: string,
 ): string[] {
-  const properties = scopeSchema['properties'];
-  const declared =
-    properties && typeof properties === 'object' && !Array.isArray(properties)
-      ? properties
-      : {};
-  // Legacy watch.interval belongs to the runtime. The schedule adapter also
-  // accepts its historical flat metadata (001 §3.1).
+  const ownsInterval = sourceDeclaresInterval(scopeSchema);
   const sourceScope = { ...scope };
-  if (!('interval' in declared)) delete sourceScope['interval'];
+  if (!ownsInterval) delete sourceScope['interval'];
   const errors = validateScope(sourceScope, scopeSchema);
   const interval = scope['interval'];
   if (
-    !('interval' in declared) &&
+    !ownsInterval &&
     !(sourceName === 'schedule' && typeof scope['cron'] === 'string') &&
-    typeof interval === 'string' &&
-    !/^\d+[smhd]$/.test(interval)
+    interval !== undefined &&
+    (typeof interval !== 'string' || !/^\d+[smhd]$/.test(interval))
   )
     errors.push('scope/interval: must be a duration string (e.g., 5m).');
 

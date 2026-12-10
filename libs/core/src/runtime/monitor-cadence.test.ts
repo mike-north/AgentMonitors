@@ -141,6 +141,171 @@ describe('durable monitor cadence', () => {
     },
   );
 
+  it('gives an edited target its own clock and remembers the retired target’s clock', async () => {
+    define('lookup', '  target: old\n', 'cadence:\n  interval: 1h\n');
+    const { runtime, observe } = open();
+    await runtime.tick(monitors, workspace);
+    vi.setSystemTime(new Date('2026-06-01T12:01:00Z'));
+    define('lookup', '  target: new\n', 'cadence:\n  interval: 1h\n');
+    await runtime.tick(monitors, workspace);
+    define('lookup', '  target: old\n', 'cadence:\n  interval: 1h\n');
+    await runtime.tick(monitors, workspace);
+    expect(observe.mock.calls.map(([config]) => config['target'])).toEqual([
+      'old',
+      'new',
+    ]);
+  });
+
+  it('keeps the target clock when adding canonical cadence to a legacy interval', async () => {
+    define('lookup', '  target: same\n  interval: 1h\n');
+    const { runtime, observe } = open();
+    await runtime.tick(monitors, workspace);
+    define(
+      'lookup',
+      '  target: same\n  interval: 1h\n',
+      'cadence:\n  interval: 1h\n',
+    );
+    vi.setSystemTime(new Date('2026-06-01T12:01:55Z'));
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      [],
+    );
+    expect(observe).toHaveBeenCalledOnce();
+  });
+
+  it('preserves a source-owned interval declared through pattern properties', async () => {
+    define('plugin', '  interval: 42\n');
+    const { runtime, observe } = open({
+      scopeSchema: {
+        type: 'object',
+        required: ['interval'],
+        patternProperties: { '^interval$': { type: 'integer' } },
+        additionalProperties: false,
+      },
+    });
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      ['plugin'],
+    );
+    expect(observe).toHaveBeenCalledWith({ interval: 42 }, expect.anything());
+  });
+
+  it('retires a live iterator on a target edit and reports a malformed cadence edit', async () => {
+    define('lookup', '  target: old\n', 'cadence:\n  interval: 1s\n');
+    const reads: unknown[] = [];
+    const closed = vi.fn();
+    const { runtime, observe } = open({
+      watchMode: 'pull',
+      async *watch(config) {
+        try {
+          for (;;) {
+            reads.push(config['target']);
+            yield { observations: [] };
+          }
+        } finally {
+          closed();
+        }
+      },
+    });
+    const handle = await runtime.watchMonitors(monitors, workspace);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toEqual(['old']);
+      define('lookup', '  target: new\n', 'cadence:\n  interval: 2s\n');
+      vi.setSystemTime(new Date('2026-06-01T12:00:57Z'));
+      expect(
+        (await runtime.tick(monitors, workspace)).evaluatedMonitors,
+      ).toEqual(['lookup']);
+      expect(observe).toHaveBeenLastCalledWith(
+        { target: 'new' },
+        expect.anything(),
+      );
+      expect(closed).toHaveBeenCalledOnce();
+      const successor = await runtime.watchMonitors(monitors, workspace);
+      try {
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(reads).toEqual(['old', 'new']);
+        define('lookup', '  target: new\n', 'cadence:\n  interval: soon\n');
+        expect(
+          (await runtime.tick(monitors, workspace)).skippedMonitors,
+        ).toEqual([
+          {
+            monitorId: 'lookup',
+            validationError: expect.stringContaining('cadence'),
+          },
+        ]);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(reads).toEqual(['old', 'new']);
+        expect(closed).toHaveBeenCalledTimes(2);
+        expect(observe).toHaveBeenCalledOnce();
+      } finally {
+        await successor.stop();
+      }
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it('retains a legacy push source through paced polling without starting its background timer', async () => {
+    define('legacy', '', 'cadence:\n  interval: 5m\n');
+    const backgroundRead = vi.fn();
+    const watch = vi.fn(
+      (_config: Record<string, unknown>, context: ObservationContext) => {
+        const timer = setInterval(backgroundRead, 10);
+        context.signal?.addEventListener('abort', () => clearInterval(timer), {
+          once: true,
+        });
+        return (async function* () {
+          yield { observations: [] };
+        })();
+      },
+    );
+    const { runtime, observe } = open({ watch });
+    const handle = await runtime.watchMonitors(monitors, workspace);
+    try {
+      await runtime.tick(monitors, workspace);
+      await vi.advanceTimersByTimeAsync(80);
+      await runtime.tick(monitors, workspace);
+      expect(observe).toHaveBeenCalledOnce();
+      expect(watch).not.toHaveBeenCalled();
+      expect(backgroundRead).not.toHaveBeenCalled();
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it('flushes a settled debounce hold while the watcher is waiting to pull', async () => {
+    define(
+      'lookup',
+      '',
+      'cadence:\n  interval: 1h\nnotify:\n  strategy: debounce\n  settle-for: 5s\n',
+    );
+    const pulled = vi.fn();
+    const { runtime, store } = open({
+      watchMode: 'pull',
+      async *watch() {
+        pulled();
+        yield { observations: [{ title: 'Watch change' }] };
+        pulled();
+      },
+    });
+    const handle = await runtime.watchMonitors(monitors, workspace);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        store.getMonitorState('lookup', workspace).notifyState.pendingDebounce,
+      ).toBeDefined();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(
+        (await runtime.tick(monitors, workspace)).emittedEventIds,
+      ).toHaveLength(1);
+      expect(
+        store.getMonitorState('lookup', workspace).notifyState.pendingDebounce,
+      ).toBeUndefined();
+      expect(pulled).toHaveBeenCalledOnce();
+    } finally {
+      await handle.stop();
+    }
+  });
+
   it('agrees on waiting for cron in tick, doctor, and explain', async () => {
     define('noon', '', noon);
     vi.setSystemTime(new Date('2026-06-01T12:05:04Z'));
@@ -178,7 +343,7 @@ describe('durable monitor cadence', () => {
           yield { observations: [] };
         },
       }));
-      const { runtime, observe } = open({ watch });
+      const { runtime, observe } = open({ watch, watchMode: 'pull' });
       const handle = await runtime.watchMonitors(monitors, workspace);
       try {
         await vi.advanceTimersByTimeAsync(3 * 60_000);
@@ -197,6 +362,7 @@ describe('durable monitor cadence', () => {
     const pulled = vi.fn();
     const closed = vi.fn();
     const { runtime } = open({
+      watchMode: 'pull',
       async *watch(_config, { signal }) {
         try {
           pulled();
