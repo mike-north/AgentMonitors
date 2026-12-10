@@ -192,13 +192,16 @@ it.each(['known', 'legacy'] as const)(
 );
 
 it.each([
-  { mismatched: ['hook', 'channel'], reach: 'none' },
-  { mismatched: ['channel'], reach: 'hook' },
-  { mismatched: ['hook'], reach: 'channel' },
-  { mismatched: [], reach: 'both' },
+  { mismatched: ['hook', 'channel'], reach: 'none', activeLead: true },
+  { mismatched: ['channel'], reach: 'hook', activeLead: true },
+  { mismatched: ['hook'], reach: 'channel', activeLead: true },
+  { mismatched: [], reach: 'both', activeLead: true },
+  { mismatched: ['hook'], reach: 'none', activeLead: false },
+  { mismatched: ['channel'], reach: 'none', activeLead: false },
+  { mismatched: [], reach: 'none', activeLead: false },
 ])(
-  'checks same-version transport installations in text and JSON with reach $reach',
-  async ({ mismatched, reach }) => {
+  'checks transport installations $mismatched with reach $reach and active lead $activeLead',
+  async ({ mismatched, reach, activeLead }) => {
     const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-transport-cli-'));
     vi.stubEnv('XDG_DATA_HOME', workspace);
     const session = {
@@ -260,8 +263,8 @@ it.each([
       invalidCount: 0,
       duplicateIds: [],
       parseErrors: [],
-      leadSessions: [session],
-      hasLeadSession: true,
+      leadSessions: activeLead ? [session] : [],
+      hasLeadSession: activeLead,
     });
     mockedDiagnose.mockResolvedValue({
       sessionId: session.id,
@@ -292,15 +295,31 @@ it.each([
     const report = JSON.parse(String(log.mock.lastCall?.[0]));
     expect(process.exitCode).toBe(expectedExit);
     expect(report).toMatchObject({
+      ok: expectedExit === 0,
+      leadSession: activeLead,
       deliverable: reach !== 'none',
       deliveryWillReachThisSession: reach,
     });
+    if (!activeLead) {
+      const idleDetail = expect.stringContaining(
+        'no lead session is currently open',
+      );
+      expect(text).toContain('◇ delivery-verdict:');
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          name: 'delivery-verdict',
+          status: 'idle',
+          detail: idleDetail,
+        }),
+      );
+      expect(report.verdict).toEqual(idleDetail);
+    }
     if (mismatched.length > 0) {
       expect(text).not.toContain('(healthy)');
       if (reach !== 'none') {
         expect(text).toContain('(deliverable with an installation mismatch)');
       }
-    } else {
+    } else if (activeLead) {
       expect(text).toContain('(healthy)');
     }
     expect(report.transports).toHaveLength(2);
@@ -315,10 +334,11 @@ it.each([
       expect(report.checks).toContainEqual(
         expect.objectContaining({
           name: `transport:${record.transport}`,
-          status: differs ? 'fail' : 'pass',
+          status: differs ? 'fail' : activeLead ? 'pass' : 'idle',
         }),
       );
       if (differs) {
+        expect(text).toContain(`✗ transport:${record.transport}:`);
         expect(status.healthy).toBe(false);
         expect(problem?.detail).toContain(record.cliPath);
         expect(problem?.remediation).toContain('intended installation');

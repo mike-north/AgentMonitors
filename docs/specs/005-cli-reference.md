@@ -2394,9 +2394,10 @@ current invocation. Findings include remediation and leave the exit status to th
 Doctor compares each relevant hook and channel heartbeat's CLI path with the diagnosed executable,
 resolving symlinks. A different installation produces a `cli-path-mismatch` problem with a repair
 in the text and JSON transport sections, even when versions agree. Doctor excludes that route from
-delivery coverage. With an active lead, the affected transport check fails and doctor exits 1. If
-other routes cover delivery, `deliverable` is true and the verdict says delivery is available with
-an installation mismatch. With no active lead, the verdict is idle and the problem remains visible.
+delivery coverage. The affected transport check always fails, even with no active lead. If other
+routes cover delivery, `deliverable` is true and the verdict says delivery is available with an
+installation mismatch. With no active lead and a verified recipient snapshot, the delivery verdict
+can remain idle while the transport check fails.
 
 For active Codex leads, text output reports each session's current delivery route and its reason.
 It also states that idle delivery goes through hooks and `wake-on-delivery` has no effect on
@@ -2478,6 +2479,9 @@ currently open for the workspace (e.g. right after the `setup-monitors` skill's 
 tears down its throwaway daemon and session, §"Verify It Fires"); its `detail` text names this
 explicitly — "expected when no agent session is currently open" — and its remediation is still shown,
 since opening a session is still a useful next step for a user who wants one.
+
+Any `cli-path-mismatch` from a relevant hook or channel heartbeat makes `doctor` exit **1**. This
+applies when the delivery verdict is idle and when another route covers delivery.
 
 `daemon-reachable` is more nuanced (issue #382 item 2): a down daemon is `idle` **only when no lead
 session is registered for the workspace** — the same "nothing is actually open yet" state as above.
@@ -2624,8 +2628,8 @@ longer active remains visible until its heartbeat expires. `channel-session-unma
 Both channel codes remain in
 `transports[].problems[]` and the text Delivery transports block, without additional JSON fields.
 
-When `deliverable` is true, `delivery-verdict` passes. A transport check can fail for
-`cli-path-mismatch`. Other defects in an unused route remain visible in its health and problem fields.
+When `deliverable` is true, `delivery-verdict` passes. A `cli-path-mismatch` still fails the affected
+transport check. Other defects in an unused route remain visible in its health and problem fields.
 A channel serving another session with no matching hook route leaves delivery unavailable and exits 1.
 Checks unrelated to delivery can independently cause exit 1. A workspace without an active session
 has an idle delivery verdict and exits 0 when all other checks pass, skip, or stay idle.

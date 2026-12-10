@@ -735,36 +735,10 @@ function notConfiguredRemediation(transport: TransportName): string {
  * Append the delivery-transport checks (issue #425) — "what is the listening
  * method for this session, and is it healthy?".
  *
- * Exit-code discipline mirrors the existing `daemon-reachable`/`lead-session`
- * treatment: a `fail` here must mean something is genuinely broken, never
- * merely "not in use right now". Two states are therefore deliberately NOT
- * failures:
- *
- * - **No lead session.** Nothing is listening because no agent session is open.
- *   That is the expected idle state, not a degradation — including for a
- *   transport that DID report in during some past session: a heartbeat left
- *   behind by an uncleanly-killed process (SIGKILL, host crash) is stale or
- *   misbound evidence about a session that is no longer open, not a live
- *   failure of anything happening now (005 §15). Gating on `hasLeadSession`
- *   here, the same way the `!configured` branch already does, is what keeps a
- *   single dead heartbeat from failing every future `doctor` run in this
- *   workspace forever. `readTransportHeartbeats` itself never reaps — GC is a
- *   write-path-only responsibility (issue #425 review, round 6) — so a lapsed
- *   record is durable across every `doctor` run until some transport
- *   actually writes again; this gate is what keeps every one of those reads
- *   honest in the meantime.
- * - **A lead session, but no transport has ever reported in.** Reached by every
- *   flow that registers a session without running a delivery transport (a
- *   `session start` in a script, a freshly-opened session that has not yet had
- *   its first `UserPromptSubmit`). Failing here would cry wolf on a setup that
- *   is about to be fine on the very next prompt.
- *
- * Everything else — a transport bound to another workspace, a lapsed
- * heartbeat, muted reminders — involves a transport that DID report in AND a
- * lead session that IS currently open, so it is reported as a genuine `fail`
- * with its own remediation. The pre-existing `daemon-reachable` check already
- * fails the "daemon died under a live session" case, so this section never
- * needs to double-report it to be loud.
+ * Installation mismatches fail whenever reported. Other route defects fail
+ * their checks only when an active lead lacks delivery. Workspaces with no
+ * active lead and sessions waiting for their first heartbeat can remain idle
+ * (005 §15).
  */
 function transportChecks(
   health: DeliveryTransportHealth,
@@ -815,8 +789,15 @@ function transportChecks(
     }
 
     const summary = transportSummary(transport);
+    const blocking = transport.problems.filter(
+      (problem) =>
+        problem.code === 'cli-path-mismatch' ||
+        (hasLeadSession &&
+          !health.deliverable &&
+          failsTransportCheck(problem.code)),
+    );
 
-    if (!hasLeadSession) {
+    if (!hasLeadSession && blocking.length === 0) {
       checks.push({
         name,
         status: 'idle',
@@ -826,15 +807,6 @@ function transportChecks(
       });
       continue;
     }
-
-    // Installation mismatches fail the workspace health check even when
-    // another route covers delivery. Other route defects affect this check
-    // only when delivery itself fails.
-    const blocking = transport.problems.filter(
-      (problem) =>
-        problem.code === 'cli-path-mismatch' ||
-        (!health.deliverable && failsTransportCheck(problem.code)),
-    );
 
     if (blocking.length === 0) {
       const unproven = transport.problems.some(
