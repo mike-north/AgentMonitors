@@ -1338,6 +1338,8 @@ describe('acquisition pacing across restart', () => {
     let calls = 0;
     f.source.observe = async () => {
       calls++;
+      // Advance the clock after the source starts to model a delayed result (002 §4.3).
+      await Promise.resolve();
       clockTime += 5_000;
       return { observations: [{ title: `poll-${calls}` }], nextState: calls };
     };
@@ -1347,13 +1349,8 @@ describe('acquisition pacing across restart', () => {
         ?.dueAt,
     ).toBe(new Date(NOW.getTime() + 6_000).toISOString());
     clockTime = NOW.getTime() + 5_500;
-    // Poll admission checks whole-second persisted cadence; force the next due tick without changing its hold.
-    const state = f.store.getMonitorState('span', f.root);
-    f.store.setMonitorState('span', f.root, {
-      ...state,
-      lastObservationAt: new Date(NOW.getTime() - 1_000),
-    });
     await f.runtime.tick(f.monitorsDir, f.root);
+    expect(calls).toBe(2);
     expect(
       f.reader.getMonitorState('span', f.root).notifyState.pendingDebounce
         ?.dueAt,
@@ -1365,14 +1362,6 @@ describe('acquisition pacing across restart', () => {
     clockTime = NOW.getTime() + 11_499;
     await runtime.tick(f.monitorsDir, f.root);
     expect(f.reader.listEvents()).toHaveLength(0);
-    const heldState = new RuntimeStore(reopened.db).getMonitorState(
-      'span',
-      f.root,
-    );
-    new RuntimeStore(reopened.db).setMonitorState('span', f.root, {
-      ...heldState,
-      lastObservationAt: new Date(NOW.getTime() - 1_000),
-    });
     clockTime++;
     await runtime.tick(f.monitorsDir, f.root);
     expect(f.reader.listEvents()).toHaveLength(2);
