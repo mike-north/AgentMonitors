@@ -20,6 +20,15 @@ export const COMMAND_LIFE_ENV = 'AGENTMONITORS_COMMAND_LIFE';
 /** Bound status-query argv below macOS ARG_MAX, independently of survivor count. */
 const DARWIN_STATUS_BATCH_SIZE = 2048;
 
+/** A stalled system utility must not stall command cleanup in production. */
+const SYSTEM_READ_TIMEOUT_MS = 5_000;
+
+/** Deadline per macOS boot or status subprocess. @internal */
+export interface ISystemReadOptions {
+  /** Null leaves deadline enforcement to the caller. */
+  readonly timeoutMs?: number | null;
+}
+
 /** A missing mark is distinct from an unreadable mark. @internal */
 export type CommandMarks =
   | {
@@ -37,15 +46,19 @@ export type CommandMarks =
     }
   | { readonly supported: false; readonly reason: string };
 
-/** System utilities are bounded, own their direct child, and never log their output. */
-function systemRead(file: string, args: string[]): Promise<string> {
+/** Owns the direct subprocess and keeps its output out of failure diagnostics. */
+function systemRead(
+  file: string,
+  args: string[],
+  { timeoutMs = SYSTEM_READ_TIMEOUT_MS }: ISystemReadOptions = {},
+): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       file,
       args,
       {
         env: { ...process.env, LC_ALL: 'C' },
-        timeout: 5_000,
+        timeout: timeoutMs ?? 0,
         killSignal: 'SIGKILL',
         maxBuffer: 32 * 1024 * 1024,
       },
@@ -63,13 +76,15 @@ function systemRead(file: string, args: string[]): Promise<string> {
 }
 
 /** Boot identity prevents Linux start ticks or old numeric identifiers crossing boots. @internal */
-export async function readBootIdentity(): Promise<string | undefined> {
+export async function readBootIdentity(
+  options?: ISystemReadOptions,
+): Promise<string | undefined> {
   try {
     if (process.platform === 'linux')
       return (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
     if (process.platform === 'darwin')
       return (
-        await systemRead('/usr/sbin/sysctl', ['-n', 'kern.boottime'])
+        await systemRead('/usr/sbin/sysctl', ['-n', 'kern.boottime'], options)
       ).trim();
   } catch {
     /* Missing evidence always withholds cleanup, never guesses a boot. */
@@ -137,6 +152,7 @@ export type CommandTerminalEvidence = 'terminated' | 'running' | 'unavailable';
  */
 export async function readDarwinCommandTerminals(
   records: readonly ProcessIdentityRecord[],
+  options?: ISystemReadOptions,
 ): Promise<ReadonlyMap<number, CommandTerminalEvidence>> {
   const states = new Map<number, CommandTerminalEvidence>();
   if (records.length === 0) return states;
@@ -159,15 +175,19 @@ export async function readDarwinCommandTerminals(
     offset += DARWIN_STATUS_BATCH_SIZE
   ) {
     try {
-      const output = await systemRead('/bin/ps', [
-        '-p',
-        remaining
-          .slice(offset, offset + DARWIN_STATUS_BATCH_SIZE)
-          .map((record) => record.pid)
-          .join(','),
-        '-o',
-        'pid=,stat=,lstart=',
-      ]);
+      const output = await systemRead(
+        '/bin/ps',
+        [
+          '-p',
+          remaining
+            .slice(offset, offset + DARWIN_STATUS_BATCH_SIZE)
+            .map((record) => record.pid)
+            .join(','),
+          '-o',
+          'pid=,stat=,lstart=',
+        ],
+        options,
+      );
       for (const line of output.split('\n')) {
         const match = /^\s*(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
         const record = byPid.get(Number(match?.[1]));
@@ -213,6 +233,7 @@ export async function readDarwinCommandTerminals(
  */
 export async function readCommandTerminal(
   record: ProcessIdentityRecord,
+  options?: ISystemReadOptions,
 ): Promise<CommandTerminalEvidence> {
   try {
     const reading = await readProcessTable();
@@ -231,12 +252,11 @@ export async function readCommandTerminal(
       return /^[ZXx]$/.test(state ?? '') ? 'terminated' : 'running';
     }
     if (process.platform === 'darwin') {
-      const output = await systemRead('/bin/ps', [
-        '-p',
-        String(record.pid),
-        '-o',
-        'stat=,lstart=',
-      ]);
+      const output = await systemRead(
+        '/bin/ps',
+        ['-p', String(record.pid), '-o', 'stat=,lstart='],
+        options,
+      );
       const match = /^\s*(\S+)\s+(.+?)\s*$/.exec(output);
       if (match?.[1] === undefined || match[2] === undefined)
         return 'unavailable';

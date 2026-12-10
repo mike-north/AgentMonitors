@@ -7,7 +7,9 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { CommandProcessJournal } from './command-process-journal.js';
 import {
+  readBootIdentity,
   readCommandMarks,
+  readCommandTerminal,
   readDarwinCommandTerminals,
 } from './command-process-marks.js';
 import { readDarwinCommandMarks } from './darwin-command-marks.js';
@@ -31,7 +33,74 @@ afterEach(() => {
   for (const dir of directories.splice(0))
     rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
+
+/** Model a slow successful macOS utility, including Node's configured timeout. */
+function slowIdentityQueries(): void {
+  vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+    if (
+      !Array.isArray(args) ||
+      typeof options !== 'object' ||
+      options === null ||
+      typeof callback !== 'function'
+    ) {
+      throw new Error('Expected an identity query with a timeout option');
+    }
+    const output = args.includes('kern.boottime')
+      ? 'boot\n'
+      : args.includes('pid=,stat=,lstart=')
+        ? '4242 Z survivor\n'
+        : 'Z survivor\n';
+    const response = setTimeout(() => {
+      clearTimeout(deadline);
+      callback(null, output, '');
+    }, 6_000);
+    const deadline = options.timeout
+      ? setTimeout(() => {
+          clearTimeout(response);
+          callback(new Error('timed out'), '', '');
+        }, options.timeout)
+      : undefined;
+    return Object.create(null);
+  });
+}
+
+it.each([
+  { timeoutMs: null, boot: 'boot', terminal: 'terminated' },
+  { timeoutMs: undefined, boot: undefined, terminal: 'unavailable' },
+] as const)(
+  'preserves boot and terminal evidence semantics with timeout $timeoutMs',
+  async ({ timeoutMs, boot, terminal }) => {
+    vi.useFakeTimers();
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const record = { pid: 4242, pgid: 4242, startTime: 'survivor' };
+    vi.mocked(readProcessTable).mockResolvedValue({
+      supported: true,
+      processes: [record],
+    });
+    slowIdentityQueries();
+
+    const options = timeoutMs === null ? { timeoutMs } : undefined;
+    const bootReading = readBootIdentity(options);
+    const terminalReading = readCommandTerminal(record, options);
+    const batchReading = readDarwinCommandTerminals([record], options);
+    await vi.advanceTimersByTimeAsync(timeoutMs === null ? 6_000 : 5_000);
+
+    expect(
+      vi.mocked(execFile).mock.calls.map(([, , options]) => options),
+    ).toEqual(
+      Array(3).fill(
+        expect.objectContaining({ timeout: timeoutMs === null ? 0 : 5_000 }),
+      ),
+    );
+    await expect(bootReading).resolves.toBe(boot);
+    await expect(terminalReading).resolves.toBe(terminal);
+    await expect(batchReading).resolves.toEqual(
+      new Map([[record.pid, terminal]]),
+    );
+  },
+);
 
 /** System ps still contains nonce-shaped diagnostic argv, independent of kernel envp. */
 function darwinQueries(pids: readonly number[], nonce: string): void {
