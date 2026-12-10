@@ -2367,7 +2367,9 @@ does not set the root: it can pin `socket` and `db` independently, exposed in `l
 the paths selected by the current invocation in `selectedPaths`. With a live report, the database
 actually read is `environment.daemon.db`, captured at daemon startup. Offline reports read
 `selectedPaths.db`. The `environment.daemon` object also records the serving process's binary and
-data root when known. `versions` contains `cli`, `daemon` and `channel`. The channel version comes
+data root when known. The daemon captures these as real absolute paths at startup. A relative data
+root is resolved in the serving process's working directory. Doctor compares these identities
+directly with its own startup paths. `versions` contains `cli`, `daemon` and `channel`. The channel version comes
 from its transport heartbeat. Serving-process fields are optional in the report reply. Missing fields
 are shown as `unknown` in text and `null` in JSON.
 

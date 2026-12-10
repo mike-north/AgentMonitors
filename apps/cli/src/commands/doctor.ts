@@ -1295,11 +1295,17 @@ export const doctorCommand = new Command('doctor')
         : workspaceMonitorsDir(workspace);
 
       const state = readLocalState(workspace);
+      const dataRoot = resolveDataRootInfo();
+      const dataRootRealPath = resolvePathIdentity(
+        dataRoot.path,
+        environmentSystem.realpath,
+      );
       let environment = collectEnvironment({
         argv: process.argv,
         cliRealPath: loadedCliPath,
         env: process.env,
-        dataRoot: resolveDataRootInfo(),
+        dataRoot,
+        dataRootRealPath,
         localState: state,
         cliVersion: getCliVersion(),
         daemonVersion: undefined,
@@ -1328,7 +1334,8 @@ export const doctorCommand = new Command('doctor')
           argv: process.argv,
           cliRealPath: loadedCliPath,
           env: process.env,
-          dataRoot: resolveDataRootInfo(),
+          dataRoot,
+          dataRootRealPath,
           localState: state,
           cliVersion: getCliVersion(),
           daemonVersion: undefined,
@@ -1552,7 +1559,8 @@ export const doctorCommand = new Command('doctor')
           argv: process.argv,
           cliRealPath: loadedCliPath,
           env: process.env,
-          dataRoot: resolveDataRootInfo(),
+          dataRoot,
+          dataRootRealPath,
           localState: state,
           cliVersion: getCliVersion(),
           daemonVersion: daemonRunning ? report.daemonVersion : undefined,

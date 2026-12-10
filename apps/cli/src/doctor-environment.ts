@@ -27,6 +27,7 @@ export interface EnvironmentInput {
   cliRealPath?: string | undefined;
   env: NodeJS.ProcessEnv;
   dataRoot: DataRootResolution;
+  dataRootRealPath?: string;
   localState: LocalState;
   cliVersion: string;
   daemonVersion: string | undefined;
@@ -169,7 +170,7 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
   if (wrapper) {
     findings.push(wrapper);
   }
-  const dataRoot = resolve(input.dataRoot.path);
+  const dataRoot = input.dataRootRealPath ?? resolve(input.dataRoot.path);
   const tempRoots = input.tempRoots.map(resolve);
   const isTemporary = (target: string): boolean =>
     tempRoots.some((root) => contains(root, target));
@@ -226,7 +227,8 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
         'Stop the old daemon and restart it using the intended CLI installation.',
     });
   }
-  if (input.daemonBinary && binary && resolve(input.daemonBinary) !== binary) {
+  // Compare the serving process's startup paths as reported.
+  if (input.daemonBinary && binary && input.daemonBinary !== binary) {
     findings.push({
       code: 'daemon-binary-mismatch',
       detail: `Daemon binary ${input.daemonBinary} differs from CLI ${binary}.`,
@@ -234,7 +236,7 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
         'Stop the daemon and restart it using the intended CLI installation.',
     });
   }
-  if (input.daemonDataRoot && resolve(input.daemonDataRoot) !== dataRoot) {
+  if (input.daemonDataRoot && input.daemonDataRoot !== dataRoot) {
     findings.push({
       code: 'daemon-root-mismatch',
       detail: `Daemon data root ${input.daemonDataRoot} differs from CLI data root ${input.dataRoot.path}.`,

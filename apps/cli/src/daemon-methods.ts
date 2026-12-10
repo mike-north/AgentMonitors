@@ -10,7 +10,7 @@ import {
 import { z } from 'zod';
 import type { CodexSessionDeliveryStatus } from './codex-delivery.js';
 import { getCliVersion, loadedCliPath } from './cli-version.js';
-import { resolveDataRoot } from './workspace-paths.js';
+import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
 import {
   deliveryClaimReply,
   deliveryEventReply,
@@ -213,6 +213,8 @@ interface DispatchContext {
   runtime: AgentMonitorRuntime;
   /** Database identity captured when composing the serving runtime. */
   dbPath?: string | undefined;
+  /** Data root identity captured when the serving process starts. */
+  dataRoot?: string;
   stop: () => void;
   reapAfterMs: number;
   codexDeliveryStatus:
@@ -573,16 +575,26 @@ export const daemonMethods = {
   'doctor.report': method(
     doctorReportParamsSchema,
     doctorReply,
-    async (params, { runtime, codexDeliveryStatus, dbPath }) => {
+    async (
+      params,
+      {
+        runtime,
+        codexDeliveryStatus,
+        dbPath,
+        dataRoot = resolvePathIdentity(resolveDataRoot()),
+      },
+    ) => {
       const report = await runtime.doctorReport({
         monitorsDir: params.monitorsDir,
         workspacePath: params.workspacePath,
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
       });
-      const daemonBinary = loadedCliPath ?? process.argv[1];
+      const invoked = process.argv[1];
+      const daemonBinary =
+        loadedCliPath ?? (invoked ? resolvePathIdentity(invoked) : undefined);
       const daemonEnvironment = {
         daemonVersion: getCliVersion(),
-        daemonDataRoot: resolveDataRoot(),
+        daemonDataRoot: dataRoot,
         ...(daemonBinary ? { daemonBinary } : {}),
         ...(dbPath ? { daemonDbPath: dbPath } : {}),
       };

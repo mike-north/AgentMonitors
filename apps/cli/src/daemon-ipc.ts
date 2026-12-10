@@ -40,7 +40,7 @@ import {
   type DaemonParams,
   type DaemonResult,
 } from './daemon-methods.js';
-import { resolveDataRoot } from './workspace-paths.js';
+import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
 
 export type { DaemonStatusResult } from './daemon-replies.js';
 
@@ -618,6 +618,7 @@ export function createDaemonServer({
   close(): Promise<void>;
 } {
   ensureSocketDir(socketPath);
+  const dataRoot = resolvePathIdentity(resolveDataRoot());
 
   let serverClosed = false;
   const server = net.createServer((socket) => {
@@ -724,6 +725,7 @@ export function createDaemonServer({
           daemonMethods[request.method].dispatch(request.params, {
             runtime,
             dbPath,
+            dataRoot,
             stop,
             reapAfterMs: reapAfterMs ?? 0,
             codexDeliveryStatus,
