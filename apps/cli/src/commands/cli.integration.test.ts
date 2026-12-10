@@ -6223,6 +6223,44 @@ Handle it.
     expect(report.summary.passed + report.summary.failed).toBeGreaterThan(0);
   });
 
+  it('reports the loaded entry in the built CLI and daemon despite startup path environment overrides', async () => {
+    const dir = path.join(tempDir, 'doctor-startup-entry');
+    const monitorsDir = path.join(dir, '.claude', 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    const socket = doctorSocket('startup-entry');
+    const db = path.join(dir, 'state.db');
+    const fakeEntry = path.join(dir, 'other.cjs');
+    writeFileSync(fakeEntry, '');
+    writeLocalState(dir, { enabled: true, socket, db });
+    const env = {
+      XDG_DATA_HOME: dir,
+      AGENTMONITORS_DB: db,
+      AGENTMONITORS_STARTUP_CLI_PATH_FOR_TEST: fakeEntry,
+      AGENTMONITORS_DAEMON_BINARY: fakeEntry,
+    };
+    const daemon = await startDaemon(monitorsDir, dir, env, socket);
+    try {
+      const result = runWithEnv(
+        ['doctor', '--workspace', dir, '--json'],
+        env,
+        dir,
+      );
+      expect(result.exitCode).toBe(0);
+      const realEntry = realpathSync(CLI_PATH);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        ok: true,
+        daemon: { running: true },
+        environment: {
+          binary: { resolved: realEntry },
+          daemon: { binary: realEntry },
+        },
+      });
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
+  });
+
   it('reports the database opened at daemon startup after the workspace pin changes', async () => {
     const dir = path.join(tempDir, 'doctor-live-database-pin');
     const monitorsDir = path.join(dir, '.claude', 'monitors');

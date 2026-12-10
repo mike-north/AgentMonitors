@@ -215,6 +215,7 @@ interface DispatchContext {
   dbPath?: string | undefined;
   /** Data root identity captured when the serving process starts. */
   dataRoot?: string;
+  startupCliPathForTest?: string | undefined;
   stop: () => void;
   reapAfterMs: number;
   codexDeliveryStatus:
@@ -582,6 +583,7 @@ export const daemonMethods = {
         codexDeliveryStatus,
         dbPath,
         dataRoot = resolvePathIdentity(resolveDataRoot()),
+        startupCliPathForTest,
       },
     ) => {
       const report = await runtime.doctorReport({
@@ -590,8 +592,11 @@ export const daemonMethods = {
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
       });
       const invoked = process.argv[1];
+      // The built CLI always reports its own loaded entry.
       const daemonBinary =
-        loadedCliPath ?? (invoked ? resolvePathIdentity(invoked) : undefined);
+        loadedCliPath ??
+        startupCliPathForTest ??
+        (invoked ? resolvePathIdentity(invoked) : undefined);
       const daemonEnvironment = {
         daemonVersion: getCliVersion(),
         daemonDataRoot: dataRoot,
