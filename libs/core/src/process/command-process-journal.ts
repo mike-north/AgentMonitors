@@ -1215,7 +1215,16 @@ function isLegacyCommandJournal(filename: string): boolean {
     const { tables } = inspectCommandJournal(
       probe.prepare(commandJournalCatalog).all(),
     );
-    if (tables.size === 0) return false;
+    if (tables.size === 0) {
+      // The immutable probe sees the main file. The catalog can still be in the WAL.
+      if (
+        (statSync(`${filename}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 0
+      )
+        throw new Error(
+          'legacy command journal catalog may be in an uncheckpointed WAL',
+        );
+      return false;
+    }
     if (tables.size !== 3)
       throw new Error('incomplete legacy command journal schema');
     return true;

@@ -355,7 +355,7 @@ legacy journal I/O. New lives and sweep receipts go to the workspace journal. Ea
 `<configured-db>.commands.sqlite` from the working directory captured at open. It verifies the
 legacy table definitions through a read-only catalog probe before opening the file writable for
 SQLite's rollback recovery. The writable connection reads the legacy schema and lives in a single
-SQLite snapshot.
+SQLite snapshot. An uncheckpointed WAL whose catalog cannot be verified produces an incomplete pass.
 A sidecar that appears after open is visible to a later sweep. An older daemon can continue writing
 to its own journal. The sweep applies the same owner and signal checks to both stores, and it
 writes PID hints and retires lives in the store that already contains them. Legacy rows and

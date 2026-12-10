@@ -439,6 +439,37 @@ it('preserves an unrelated database and its sibling rollback pathname', async ()
   expect(readFileSync(sidecar)).toEqual(before);
 });
 
+it('withholds cleanup when the legacy catalog is still only in the WAL', async () => {
+  const sidecar = `${filename}.commands.sqlite`;
+  const writer = new Database(sidecar);
+  connections.push(writer);
+  writer.pragma('journal_mode = WAL');
+  const legacy = legacyDatabase();
+  recordLife(legacy, {
+    pid: 12001,
+    pgid: 12001,
+    startTime: 'running legacy owner',
+  });
+  const journal = openJournal();
+  recordLife(workspaceReader(), {
+    pid: 12003,
+    pgid: 12003,
+    startTime: 'dead owner',
+  });
+
+  expect(await journal.sweep()).toMatchObject({
+    status: 'incomplete',
+    outcomes: [
+      {
+        status: 'abstained',
+        reason: expect.stringContaining('uncheckpointed WAL'),
+      },
+    ],
+  });
+  expect(readProcessTable).not.toHaveBeenCalled();
+  expect(lives(legacy)).toEqual([legacyLife]);
+});
+
 it('uses the original working directory when opening the configured sidecar', async () => {
   const a = path.join(workspace, 'a');
   const b = path.join(workspace, 'b');
