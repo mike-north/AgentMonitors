@@ -151,7 +151,7 @@ it.skipIf(process.platform !== 'darwin').each(['retitled', 'empty-argv0'])(
       ).toBe(true);
       // Deliberately omit numeric hints: discovery itself must retain uncertainty
       // rather than silently losing a worker with an ambiguous argv layout.
-      const sql = new Database(`${db}.commands.sqlite`);
+      const sql = new Database(db);
       try {
         sql.prepare('UPDATE command_lives SET owner=?').run(
           JSON.stringify({
@@ -246,7 +246,7 @@ it.skipIf(process.platform !== 'darwin')(
       if (!reading.supported) throw new Error(reading.reason);
       expect([...reading.marks.keys()].sort()).toEqual([...ordinary].sort());
       expect(reading.unreadable?.sort()).toEqual([...empty].sort());
-      const sql = new Database(`${db}.commands.sqlite`);
+      const sql = new Database(db);
       try {
         sql.prepare('UPDATE command_lives SET owner=?').run(
           JSON.stringify({

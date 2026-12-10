@@ -159,7 +159,7 @@ export function createDb(dbPath: string): RuntimeDb {
 }
 
 /** Open a native connection under the shared permission and schema contract (002 §3.1–3.2). @internal */
-function openWorkspaceDatabase(dbPath: string): BetterSQLiteClient {
+export function openWorkspaceDatabase(dbPath: string): BetterSQLiteClient {
   if (dbPath === ':memory:') {
     return openSqlite(dbPath);
   }
@@ -184,6 +184,23 @@ const migrations = [
     version: inboxArchiveVersion,
     apply: (sqlite: BetterSQLiteClient) => {
       sqlite.exec('ALTER TABLE inbox_items RENAME TO legacy_inbox_items');
+    },
+  },
+  {
+    version: 3,
+    apply: (sqlite: BetterSQLiteClient) => {
+      sqlite.exec(`
+        CREATE TABLE command_lives (
+          life TEXT PRIMARY KEY, workspace TEXT NOT NULL, boot TEXT NOT NULL,
+          owner TEXT NOT NULL, vnode TEXT
+        );
+        CREATE TABLE command_pids (
+          life TEXT NOT NULL, pid INTEGER NOT NULL, PRIMARY KEY (life, pid)
+        );
+        CREATE TABLE restart_sweeps (
+          id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, result TEXT NOT NULL
+        );
+      `);
     },
   },
 ];

@@ -118,8 +118,8 @@ function diagnostics():
       status: string;
     }
   | undefined {
-  if (!existsSync(`${db}.commands.sqlite`)) return undefined;
-  const sql = new Database(`${db}.commands.sqlite`);
+  if (!existsSync(db)) return undefined;
+  const sql = new Database(db);
   try {
     const row = sql
       .prepare('SELECT result FROM restart_sweeps ORDER BY id DESC LIMIT 1')
@@ -333,7 +333,7 @@ describe.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')(
           );
           const daemon = await start();
           await expect.poll(() => sockets.size, { timeout: 5000 }).toBe(1);
-          const sql = new Database(`${db}.commands.sqlite`);
+          const sql = new Database(db);
           let command: number;
           try {
             const row = sql.prepare('SELECT pid FROM command_pids').get();
@@ -440,7 +440,7 @@ describe.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')(
         expect(ownedWorkerTerminated(command)).toBe(false);
         // A legacy or incomplete life row cannot authorize fallback proof, even
         // while its command still holds the exact token's inherited descriptor.
-        const sql = new Database(`${db}.commands.sqlite`);
+        const sql = new Database(db);
         try {
           sql.prepare('UPDATE command_lives SET vnode = NULL').run();
         } finally {
@@ -653,7 +653,7 @@ describe.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')(
         // pointing at an owned, responsive unrelated process. No OS PID churn is required.
         // A life is admitted only by actual command execution, not an idle startup.
         await orphan('tree');
-        const prior = new Database(`${db}.commands.sqlite`);
+        const prior = new Database(db);
         const lifeRow = prior
           .prepare('SELECT life FROM command_lives LIMIT 1')
           .get();
@@ -692,7 +692,7 @@ describe.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')(
         if (!table.supported) throw new Error(table.reason);
         const identity = table.processes.find((p) => p.pid === unrelated.pid);
         expect(identity).toBeDefined();
-        const sql = new Database(`${db}.commands.sqlite`);
+        const sql = new Database(db);
         try {
           sql
             .prepare(

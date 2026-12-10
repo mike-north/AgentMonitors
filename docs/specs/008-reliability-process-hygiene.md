@@ -332,13 +332,14 @@ spawn after cancellation (`plugins/source-command-poll/src/self-bound.test.ts`).
 ### 4.2 The restart sweep (current Linux and macOS cleanup for command-poll; adjacent hygiene remains target — #426)
 
 Before its first tick, the daemon reconciles command work from dead previous lives in its
-workspace. A separate owner-only SQLite journal beside the runtime database
-(`<db>.commands.sqlite`) commits a random daemon-life nonce, boot identity, workspace and daemon
+workspace. The owner-only workspace database contains `command_lives`, `command_pids`, and
+`restart_sweeps`. The journal uses its own connection with `synchronous = FULL` and commits a
+random daemon-life nonce, boot identity, workspace and daemon
 `(pid, pgid, startTime)` at the first awaited command admission, before any command can spawn. The command source applies that nonce as
 `AGENTMONITORS_COMMAND_LIFE` after the authored environment and synchronously records the direct
 PID before returning to the event loop. Ownership admission is awaited before spawn: the life row is
-created only when a command actually needs its mark. Opening a journal with no previous admitted
-lives records a complete empty sweep without boot, process-table or environment queries. Pending
+created only when a command actually needs its mark. A sweep with readable journals and no previous admitted
+lives records a complete empty pass without boot, process-table or environment queries. Pending
 old lives are still reconciled before IPC readiness and the first tick; this is not deferred
 cleanup. No command timeout or test timeout is extended. A SIGKILL during spawn still leaves the precommitted nonce
 available for discovery. Normal direct-child exit retains both the life nonce and the numeric
@@ -349,9 +350,22 @@ Unavailable discovery retains hints. Spawn/exit bookkeeping during a read retain
 hint; older unchanged empty hints can still retire under continuous unrelated admissions. An
 earlier snapshot cannot retire refreshed work. The life nonce remains available for marked detached work.
 
+Migration 3 creates the workspace journal tables (002 §3.2). Opening the workspace performs no
+legacy journal I/O. New lives and sweep receipts go to the workspace journal. Each sweep also reads
+the existing `<configured-db>.commands.sqlite` file through a writable connection so SQLite can
+recover a hot rollback journal. The configured filename follows the same rule as earlier releases.
+A sidecar that appears after open is visible to a later sweep. An older daemon can continue writing
+to its own journal. The sweep applies the same owner and signal checks to both stores, and it
+writes PID hints and retires lives in the store that already contains them. Legacy rows and
+historical receipts are never copied. Once its lives are retired, the old file stays in place.
+If the legacy journal cannot be read, the sweep records an incomplete receipt and withholds
+cleanup because it cannot account for every owner.
+
 On macOS, that same pre-spawn admission commits the canonical path, unsigned device and inode
 of a fresh, exclusively created `0600` regular file in the journal's owner-only
-`<db>.commands.sqlite.tokens` directory. File and directory reservations are synchronized before
+`<canonical-db>.commands.sqlite.tokens` directory for new lives. Legacy lives retain the
+`<configured-db>.commands.sqlite.tokens` directory used by the earlier journal. File and
+directory reservations are synchronized before
 the FULL-synchronous life-row commit returns. Resource-limit capture and other pre-spawn refusals
 occur after this admission. A crash between file creation and row commit leaves an inert orphan
 file: the sweep MUST NOT discover authority by scanning token files or reconstructing missing

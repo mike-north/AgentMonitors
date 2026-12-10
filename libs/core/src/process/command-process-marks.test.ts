@@ -144,7 +144,7 @@ async function previousLife(pids: readonly number[]) {
   darwinQueries(pids, '');
   const nonce = (await journal.environment()).AGENTMONITORS_COMMAND_LIFE ?? '';
   for (const pid of pids) journal.spawned(pid);
-  const sql = new Database(`${db}.commands.sqlite`);
+  const sql = new Database(db);
   sql
     .prepare('UPDATE command_lives SET owner = ?')
     .run(JSON.stringify({ pid: 99, pgid: 99, startTime: 'dead' }));

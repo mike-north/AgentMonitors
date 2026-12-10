@@ -956,9 +956,10 @@ rows, indexes, trigger definitions and metadata; tests inject real SQLite DDL ra
 than a fabricated error or public fault-injection API.
 
 Workspace schema ledger tests (002 §3.2) require a fresh open and each released shape to reach the
-current version. Fresh databases and version 1 databases with empty or populated inboxes converge
-on the same version 2 schema. Queued and acknowledged rows retain every value in
-`legacy_inbox_items`, and sessions, events and delivery rows survive. Replaying pre-ledger startup
+current version. Fresh databases and databases upgraded from versions 1 and 2 converge on the same
+version 3 schema. A version 1 upgrade archives the inbox and creates the command journal. Queued
+and acknowledged rows retain every value in `legacy_inbox_items`, and sessions, events and
+delivery rows survive. Replaying pre-ledger startup
 DDL can recreate an empty `inbox_items` table alongside the archive, with primary-key indexes for
 both tables and retained named indexes still attached to the archive. The current opener leaves
 both tables as it found them.
@@ -1286,6 +1287,14 @@ a completed empty pass. On macOS, the current reader cannot obtain environment-o
 the command and descendant survive with per-PID unproven-ownership abstentions, and the pass is
 incomplete. An argv-only nonce must never authorize a signal on either platform. Readiness is condition-based; every daemon and orphan has failure-safe,
 owned-process cleanup. Record five consecutive suite timings when accepting changes here.
+
+Command journal storage tests (008 §4.2) require a legacy process to remain writable across
+a workspace upgrade, including an admission made after the new journal opens. A hot legacy
+rollback journal must recover on sweep with every previously committed hint still in the sidecar.
+A sweep with lives in both stores must report outcomes for both and retire each from its own store.
+Alias tests preserve the configured sidecar spelling and ignore unrelated files. A failed read
+of the legacy journal records an incomplete receipt while the workspace remains usable. The
+workspace journal's separate connection uses `synchronous = FULL`.
 
 Core journal tests cover pre-spawn durability attribution without a recorded child PID, live-owner
 exclusion, signal-time mark loss, changed process start time, unavailable identity evidence,

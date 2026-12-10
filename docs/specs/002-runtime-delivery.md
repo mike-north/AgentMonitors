@@ -1748,6 +1748,9 @@ table. Current code ignores it on subsequent opens. SQLite assigns the recreated
 primary-key index. Named indexes carried by the archive keep their names, so repeating
 `CREATE INDEX IF NOT EXISTS` with one of those names leaves it attached to the archive.
 
+Migration 3 adds the workspace command journal tables
+([008 §4.2](./008-reliability-process-hygiene.md#42-the-restart-sweep-current-linux-and-macos-cleanup-for-command-poll-adjacent-hygiene-remains-target--426)).
+
 After setting up the connection, every opener MUST check the ledger under an immediate writer
 transaction, including when the initial check found the current version. Each pending migration
 commits its changes with its ledger entry. A failed migration leaves its starting version intact.
@@ -1755,10 +1758,10 @@ Concurrent openers resume at the last committed version. Opening a current datab
 migrations. Opening a newer database MUST report the path and both version numbers.
 
 For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
-fails. A later successful open commits both rebuilds and version 1. `storage/db.migration.test.ts`
-checks rollback, fresh and current opens, future-version refusal, archival of queued and acknowledged
-rows, and pre-ledger startup DDL on version 2. `storage/db.released-shapes.test.ts` exercises released
-schemas and their retained rows.
+fails. A later successful open commits both rebuilds with version 1 before applying migrations 2
+and 3. `storage/db.migration.test.ts` checks rollback, fresh and current opens, future-version
+refusal, archival of queued and acknowledged rows, journal creation, and pre-ledger startup DDL
+after archival. `storage/db.released-shapes.test.ts` exercises released schemas and their retained rows.
 
 ## 4. Notify Dispatch
 
