@@ -25,7 +25,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { buildTextDiff } from './diff.js';
 import { RuntimeStore } from './store.js';
 

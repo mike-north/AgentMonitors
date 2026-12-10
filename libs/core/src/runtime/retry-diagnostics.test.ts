@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database, { type Database as BetterSQLiteClient } from 'better-sqlite3';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import * as monitorScanning from '../parser/scan-monitors.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { AgentMonitorRuntime } from './service.js';

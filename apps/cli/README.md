@@ -1,7 +1,7 @@
 # @agentmonitors/cli
 
 The `agentmonitors` command-line interface: validate and scan monitors, run the daemon, query
-events and the legacy inbox, and deliver signals into Claude Code sessions via hooks/MCP.
+events, and deliver signals into Claude Code sessions via hooks/MCP.
 
 Most users should install the short, unscoped
 [`agentmonitors`](https://www.npmjs.com/package/agentmonitors) package instead — it's a thin

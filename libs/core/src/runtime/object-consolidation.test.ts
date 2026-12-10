@@ -41,7 +41,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationResult,
@@ -138,9 +138,9 @@ Review the spec change.
 /**
  * Claim the away recipient's pending catch-up at a normal-urgency lifecycle the
  * way the daemon does (turn-idle surfaces low/normal payload-less; turn-
- * interruptible surfaces the normal inbox prompt). For asserting the consolidated
+ * interruptible surfaces the normal reminder). For asserting the consolidated
  * delivered SET + per-recipient deltas we read the store directly (the daemon's
- * `claimDelivery` payload for normal urgency is the generic inbox prompt, not the
+ * `claimDelivery` payload for normal urgency is the generic reminder, not the
  * event list — but the same `collapseNetForClaim` runs underneath it).
  */
 function claimConsolidated(

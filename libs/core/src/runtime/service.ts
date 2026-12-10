@@ -243,8 +243,7 @@ function describeCadence(cadence: MonitorCadence): string {
  * (002 §9.2/§9.3). This is the message a `DeliveryClaim` with no event bodies
  * carries.
  *
- * Two properties, each fixing a defect of the former `NORMAL_INBOX_PROMPT`
- * (`'AgentMon messages are available. Read the inbox.'`, issue #438):
+ * Two properties keep the reminder usable across delivery transports (002 §9.2):
  *
  * 1. **No product-name attribution.** Attribution is a property of the delivery
  *    SURFACE, owned by each transport — the hook adapter prefixes its own label
@@ -252,10 +251,8 @@ function describeCadence(cadence: MonitorCadence): string {
  *    (its `<channel source="agentmonitors">` tag already names the source).
  *    Emitting "AgentMon" here double-attributed the channel. So the runtime,
  *    per the host-agnostic-core rule, emits only the semantic message.
- * 2. **No reference to the legacy `inbox` model.** `inbox_items` is
- *    non-authoritative (002 §12); the authoritative path is
- *    events/session-projection. "Read the inbox" pointed at a deprecated
- *    concept with no runnable referent.
+ * 2. **Use runtime delivery terms.** Refer to the current session's pending
+ *    events (002 §12).
  *
  * **No CLI verb, either (PR #445 review, finding 2).** A prior revision of
  * this function also embedded the concrete `agentmonitors events list`/`ack`

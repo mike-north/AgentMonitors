@@ -51,7 +51,7 @@ import {
 import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import { claimDeliveryClient } from '../runtime-client.js';
 import type { TransportHeartbeat } from '../transport-heartbeat.js';
-import { epoch, fixture } from './ingress-harness.test-support.js';
+import { epoch, fixture, stop } from './ingress-harness.test-support.js';
 import {
   buildChannelTruncatedMarker,
   CHANNEL_DEFERRED_MARKER,
@@ -605,11 +605,12 @@ describe('CLI --help', () => {
   it('shows help text', () => {
     const result = run(['--help']);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('Durable observation and inbox delivery');
+    expect(result.stdout).toContain('Durable observation and event delivery');
     expect(result.stdout).toContain('init');
     expect(result.stdout).toContain('validate');
     expect(result.stdout).toContain('scan');
-    expect(result.stdout).toContain('inbox');
+    expect(result.stdout).toContain('events');
+    expect(result.stdout).not.toContain('inbox');
   });
 });
 
@@ -4558,7 +4559,7 @@ describe('schema generate', () => {
   });
 });
 
-describe('session list and close', () => {
+describe('session lifecycle', () => {
   it('lists an open session and marks it dormant on close', async () => {
     const dir = path.join(tempDir, 'session-lifecycle');
     const monitorsDir = path.join(dir, '.claude', 'monitors');
@@ -4630,6 +4631,74 @@ describe('session list and close', () => {
       await daemon.waitForExit();
     }
   }, 30_000);
+
+  it('catches up on events emitted while dormant after a daemon restart', async () => {
+    const scenario = await fixture('poll', 'immediate');
+    try {
+      const daemon = await scenario.start();
+      const hostSessionId = 'returning-lead';
+      const session = await scenario.open(hostSessionId);
+      const closed = await scenario.rpc('session.close', {
+        sessionId: session.id,
+      });
+      expect(closed.status).toBe('dormant');
+
+      const first = await scenario.change(
+        daemon,
+        'first change',
+        epoch + 2_000,
+      );
+      const second = await scenario.change(
+        daemon,
+        'second change',
+        epoch + 4_000,
+      );
+      expect(first.emittedEventIds).toHaveLength(1);
+      expect(second.emittedEventIds).toHaveLength(1);
+
+      await stop(daemon);
+      await scenario.start(epoch + 5_000);
+      const env = { AGENTMONITORS_SOCKET: scenario.socket };
+      const cli = (args: string[]) => {
+        const result = runWithEnv(args, env, scenario.root);
+        expect(result.exitCode, result.stderr).toBe(0);
+        return result.stdout;
+      };
+      expect(
+        cli([
+          'session',
+          'open',
+          '--host-session-id',
+          hostSessionId,
+          '--format',
+          'id',
+        ]).trim(),
+      ).toBe(session.id);
+
+      const unread = () =>
+        JSON.parse(
+          cli([
+            'events',
+            'list',
+            '--session',
+            session.id,
+            '--unread',
+            '--format',
+            'json',
+          ]),
+        ) as { id: string }[];
+      expect(
+        unread()
+          .map(({ id }) => id)
+          .sort(),
+      ).toEqual([...first.emittedEventIds, ...second.emittedEventIds].sort());
+
+      cli(['events', 'ack', '--session', session.id]);
+      expect(unread()).toEqual([]);
+    } finally {
+      await scenario.cleanup();
+    }
+  });
 });
 
 // Issue #338 item 4: `session open --format id` prints just the bare session
@@ -7755,36 +7824,11 @@ This monitor has a typo'd timezone.
   });
 });
 
-describe('inbox list', () => {
-  it('returns empty list', () => {
-    const result = run(['inbox', 'list', '--format', 'json']);
-    expect(result.exitCode).toBe(0);
-    const parsed = JSON.parse(result.stdout);
-    expect(parsed).toEqual([]);
-  });
-
-  it('rejects invalid --state value', () => {
-    const result = run(['inbox', 'list', '--state', 'banana']);
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr).toContain("'banana'");
-  });
-
-  it('rejects invalid --urgency value', () => {
-    const result = run(['inbox', 'list', '--urgency', 'extreme']);
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr).toContain("'extreme'");
-  });
-
-  it('rejects invalid --format value', () => {
-    const result = run(['inbox', 'list', '--format', 'xml']);
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr).toContain("'xml'");
-  });
-
-  it('rejects invalid --since date', () => {
-    const result = run(['inbox', 'list', '--since', 'not-a-date']);
+describe('removed inbox command', () => {
+  it('reports inbox as an unknown command', () => {
+    const result = run(['inbox', 'list']);
     expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain('valid ISO 8601 date');
+    expect(result.stderr).toContain("unknown command 'inbox'");
   });
 });
 
@@ -13580,7 +13624,7 @@ describe('hook deliver: oversized single-event marker socket scoping (issue #358
 // (single in-process tick, no socket, no long-running process) so there is no
 // orphan-daemon risk. `-wal`/`-shm` are checkpointed away when the one-shot
 // process exits, so their owner-only modes are asserted in-process against the
-// live connection in `libs/core/src/inbox/db-permissions.test.ts` instead.
+// live connection in `libs/core/src/storage/db-permissions.test.ts` instead.
 // ---------------------------------------------------------------------------
 describe.skipIf(process.platform === 'win32')(
   'owner-only local data via the real binary (issue #292)',
@@ -13620,38 +13664,6 @@ describe.skipIf(process.platform === 'win32')(
     });
   },
 );
-
-// ---------------------------------------------------------------------------
-// Inbox commands fail cleanly (not with a raw stack trace) when the database
-// cannot be opened (issue #292 review). The six subcommands construct the db
-// via a bare `createDb`; a failure there must reach the CLI's error handling
-// and exit non-zero with a clean message, not crash with an unhandled throw.
-// ---------------------------------------------------------------------------
-describe('inbox commands fail cleanly on an unopenable database (issue #292)', () => {
-  it('inbox list exits 1 with a clean error and no raw stack trace', () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-inbox-err-'));
-    try {
-      // A regular file sits where the db's parent directory should be, so the
-      // db's directory setup fails. Previously this surfaced as an uncaught
-      // throw with a raw stack; it must now be a clean `Error: …` + exit 1.
-      const blocker = path.join(root, 'blocker');
-      writeFileSync(blocker, 'x');
-      const dbPath = path.join(blocker, 'inbox.db');
-
-      const result = spawnSync('node', [CLI_PATH, 'inbox', 'list'], {
-        encoding: 'utf-8',
-        env: { ...process.env, AGENTMONITORS_DB: dbPath },
-      });
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('Error:');
-      // A clean reported error, not an unhandled exception stack trace.
-      expect(result.stderr).not.toMatch(/\n\s+at /);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
 
 // ---------------------------------------------------------------------------
 // Ephemeral monitors — `watch` verbs (007 §4 / 005 §14.4), issue #312.

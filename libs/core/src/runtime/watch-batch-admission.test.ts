@@ -13,7 +13,7 @@ import type {
   InterpretInput,
   InterpretResult,
 } from '../adapter/interpret.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationContext,
@@ -95,7 +95,7 @@ Inspect the changes.
   const dbPath = path.join(root, 'runtime.db');
   const connect = () => {
     const db = createDb(dbPath);
-    // The branded InboxDb hides the driver; tests inspect only owned durable rows.
+    // The branded RuntimeDb hides the driver; tests inspect only owned durable rows.
     const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
     resource.clients.push(client);
     return { db, client };

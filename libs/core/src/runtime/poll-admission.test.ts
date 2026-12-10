@@ -21,7 +21,7 @@ import type {
   InterpretInput,
   InterpretResult,
 } from '../adapter/interpret.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import type { ObservationSource } from '../observation/types.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { AgentMonitorRuntime } from './service.js';
@@ -177,7 +177,7 @@ Inspect the changes.
   const dbPath = path.join(root, 'runtime.db');
   const connect = () => {
     const db = createDb(dbPath);
-    // InboxDb intentionally hides its SQLite client; tests use it solely for
+    // RuntimeDb intentionally hides its SQLite client; tests use it solely for
     // independent durable-row assertions and owned connection cleanup.
     const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
     owned.clients.push(client);

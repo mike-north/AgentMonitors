@@ -2,11 +2,11 @@
 
 > **Status:** Draft
 > **Depends on:** [000-principles.md](./000-principles.md), [001-monitor-definition.md](./001-monitor-definition.md)
-> **Covers:** polling, source state, notify dispatch, event materialization, session projection, hook state, delivery lifecycle, daemon IPC, agent adapter contract, legacy inbox relationship, persistence schema
+> **Covers:** polling, source state, notify dispatch, event materialization, session projection, hook state, delivery lifecycle, daemon IPC, agent adapter contract, persistence schema
 
 ## 1. Overview
 
-This document specifies how authored monitors become delivered work signals. It defines the runtime tick loop, monitor scheduling, event persistence, session-aware projection, hook state materialization, delivery claims, the daemon and IPC layer, the agent adapter contract, and the relationship between the runtime event model and the older inbox item model.
+This document specifies how authored monitors become delivered work signals. It defines the runtime tick loop, monitor scheduling, event persistence, session-aware projection, hook state materialization, delivery claims, the daemon and IPC layer, the agent adapter contract, and the database schema.
 
 ### Why a dedicated runtime spec?
 
@@ -22,7 +22,7 @@ The repository's most important behavior lives here: not merely detecting change
 | Session projection and hook state | PP4, AP1, BP2           |
 | Daemon and IPC                    | PP4, AP3                |
 | Agent integration (adapters)      | AP1, AP3                |
-| Legacy inbox split                | AP2                     |
+| Pending work storage              | AP2                     |
 
 ## 1.1 Post-Processing Pipeline Model
 
@@ -71,7 +71,7 @@ Observe → [Compose] → Shape → Pace → ⟦per-recipient seam⟧ → Diff �
 > co-registered recipients still share the single computation.
 >
 > Verified: the per-recipient baseline cursor `session_object_cursor`
-> (`libs/core/src/inbox/schema.ts`, denormalized `baseline_content` for prune-immunity) and the
+> (`libs/core/src/storage/schema.ts`, denormalized `baseline_content` for prune-immunity) and the
 > per-recipient delta `session_event_state.diff_text`. `RuntimeStore.insertEvent`
 > (`libs/core/src/runtime/store.ts`) materializes ONE shared event, then for each projected lead
 > session diffs the shaped artifact against that session's own cursor (seeding a first-time recipient
@@ -115,7 +115,7 @@ recipient's first projected event has no position, and its first claim advances 
 > `libs/core/src/runtime/monotonic-cursor.test.ts` (high before normal, low and recap after newer
 > claims, repeated claims, restart between claims, equal-second tie-break in both claim orders, later-committed event with
 > an earlier observation time, a cursor moved without its position) and
-> `libs/core/src/inbox/db.released-shapes.test.ts` (upgrade of a
+> `libs/core/src/storage/db.released-shapes.test.ts` (upgrade of a
 > released cursor table).
 
 This seam is what makes fan-out cheap: the expensive shared work (acquire, reduce, render, settle)
@@ -651,7 +651,7 @@ adapter boundary); `libs/core/src/runtime/service.ts` — `interpretMaterialized
 for `payload.form: prose` and only when an adapter is injected, `runInterpret` records each
 per-recipient verdict and falls back on failure; `libs/core/src/runtime/store.ts` —
 `recordInterpretDecision` plus the `notInterpretSuppressed` delivery exclusion;
-`libs/core/src/inbox/schema.ts` / `db.ts` — the `session_event_state.interpret_decision /
+`libs/core/src/storage/schema.ts` / `db.ts` — the `session_event_state.interpret_decision /
 interpret_reason / interpret_digest` columns (additive migration). Proven by
 `libs/core/src/runtime/interpret-stage.test.ts` (proof criteria a–e: prose-only invocation,
 substantive→deliver-with-digest, not-substantive→no-delivery-with-explainable-reason,
@@ -1395,7 +1395,7 @@ blocked notify edit. `verify-artifact-ownership-retry-drain.test.ts` records it 
 discard.
 `libs/core/src/runtime/atomic-ingest-retry.test.ts` (`retry Interpret after restart`) checks the
 same single row after a restart, for each fault in the admission matrix.
-`libs/core/src/inbox/db.released-shapes.test.ts` opens every released `agent_sessions` shape.
+`libs/core/src/storage/db.released-shapes.test.ts` opens every released `agent_sessions` shape.
 
 ### 2.8 Verify-artifact ownership (_current_)
 
@@ -1512,7 +1512,7 @@ dropped artifact keeps its place among the kept envelopes, with an unfiltered co
 retired-artifact row remove it with no loss, the monitor resumes and a paused watcher wakes, with
 unregistered, foreign-workspace and proof-phase controls that still record the loss or re-arm) and
 `libs/core/src/runtime/verify-artifact-rejected-config.test.ts`; schema in
-`libs/core/src/inbox/schema.ts` (`verify_artifacts`).
+`libs/core/src/storage/schema.ts` (`verify_artifacts`).
 
 ### 2.6 Source-neutral external event contract
 
@@ -1596,7 +1596,7 @@ to treat plugin-owned `sourceState` as opaque JSON.
 Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and
 `libs/core/src/runtime/persisted-json-isolation.test.ts`.
 
-Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/inbox/schema.ts` — `monitorState` table (lines 98–105).
+Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/storage/schema.ts` — `monitorState` table (lines 98–105).
 
 ### 3.1 Local data permission model — the local trust boundary (_current_)
 
@@ -1697,7 +1697,7 @@ artifacts on startup** (BP4, [000 §5](./000-principles.md)).
 
 Verified: `libs/core/src/security/local-permissions.ts` — `ensurePrivateDir`,
 `restrictExistingPathMode`, `withRestrictedUmask`, `writePrivateFileAtomic`, `restrictSocketMode`;
-`libs/core/src/inbox/db.ts` — `createDb`; `libs/core/src/hook-bridge/bridge.ts` +
+`libs/core/src/storage/db.ts` — `createDb`;
 `libs/core/src/runtime/service.ts` — hook-state writes; `apps/cli/src/daemon-ipc.ts` — socket,
 startup lock, and the long-socket-path fallback ([§10.3](#103-socket-path-resolution));
 `apps/cli/src/local-state.ts` — coordination file; `apps/cli/src/detached-spawn.ts` — `openLogFd`
@@ -1708,7 +1708,7 @@ the default location, and the log file itself created `0600`/tightened via
 an earlier run, nor a symlink planted at the log path leaves it world-readable or writes through to
 an unintended target; a descriptor `fchmod` failure closes the descriptor and fails the spawn rather
 than warning and continuing); tests:
-`local-permissions.test.ts`, `inbox/db-permissions.test.ts`, `hook-bridge/bridge.test.ts`,
+`local-permissions.test.ts`, `storage/db-permissions.test.ts`,
 `daemon-ipc.test.ts`, `detached-spawn.test.ts`, `open-log-fd-fail-closed.test.ts`, and the
 real-binary UAT in `apps/cli/src/commands/cli.integration.test.ts`.
 
@@ -1721,6 +1721,33 @@ the ledger name starts at version 0 regardless of its SQLite `user_version` head
 preserves that header and applies the existing schema probes and rebuilds to establish the runtime
 baseline. Subsequent schema changes MUST append a numbered migration.
 
+Migration 2 MUST rename `inbox_items` to `legacy_inbox_items` in both the workspace and shared
+fallback databases, including when the table is empty. Row contents and indexes survive the rename.
+If migration 2 is pending, the opener MUST check for tables, indexes, and views named
+`legacy_inbox_items` case-insensitively before changing the journal mode and again under the
+writer lock. Triggers occupy a separate namespace and survive the archive rename. If the archive
+name is already in use when opening a pre-upgrade database, the opener MUST preserve the database
+and report the database path, each conflicting object's name and type, and how to proceed.
+
+The archive reserves the name `legacy_inbox_items`. Rename or recreate each conflicting object
+under a different name, preserving any dependents, then reopen the database.
+
+Rows written through the removed `InboxService` API stay in the archive with their original
+lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
+
+```sql
+SELECT * FROM legacy_inbox_items;
+```
+
+The archive is outside the runtime delivery pipeline. The replacement session and event commands
+require a running daemon and work with runtime deliveries (§12).
+
+**Mixed-version limitation.** A pre-ledger release can open a migrated database and recreate
+an empty `inbox_items` table. That release's `InboxService` API can write rows to the recreated
+table. Current code ignores it on subsequent opens. SQLite assigns the recreated table its own
+primary-key index. Named indexes carried by the archive keep their names, so repeating
+`CREATE INDEX IF NOT EXISTS` with one of those names leaves it attached to the archive.
+
 After setting up the connection, every opener MUST check the ledger under an immediate writer
 transaction, including when the initial check found the current version. Each pending migration
 commits its changes with its ledger entry. A failed migration leaves its starting version intact.
@@ -1728,9 +1755,10 @@ Concurrent openers resume at the last committed version. Opening a current datab
 migrations. Opening a newer database MUST report the path and both version numbers.
 
 For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
-fails. A later successful open commits both rebuilds and version 1. `inbox/db.migration.test.ts`
-checks rollback, fresh and current opens, and future-version refusal. `inbox/db.released-shapes.test.ts`
-exercises released schemas and their retained rows.
+fails. A later successful open commits both rebuilds and version 1. `storage/db.migration.test.ts`
+checks rollback, fresh and current opens, future-version refusal, archival of queued and acknowledged
+rows, and pre-ledger startup DDL on version 2. `storage/db.released-shapes.test.ts` exercises released
+schemas and their retained rows.
 
 ## 4. Notify Dispatch
 
@@ -2675,7 +2703,7 @@ Bulk acknowledgement selects eligible unread projection IDs without reading even
 It therefore acknowledges projections for malformed tags as well as readable siblings, while
 preserving the existing exclusions for active reservations and suppressed projections.
 
-Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/inbox/schema.ts` — `sessionEventState` columns (lines 86–96).
+Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/storage/schema.ts` — `sessionEventState` columns (lines 86–96).
 
 ### 7.1 Claim expiry (_current_)
 
@@ -2709,10 +2737,10 @@ its urgency's next delivery point (§9), and cycles repeat until acknowledged.
   and the original per-recipient deltas survive expiry and re-claim.
 
 Verified: `libs/core/src/runtime/store.ts` — `pendingEventsForSession()`,
-`deliveryStateForRow()`, `markClaimed()`; `libs/core/src/inbox/db.ts` additive migration;
+`deliveryStateForRow()`, `markClaimed()`; `libs/core/src/storage/db.ts` additive migration;
 `libs/core/src/runtime/claim-ttl.test.ts` (all urgency boundaries, downtime and restart, repeated
 cycles, acknowledgment, recap, lease independence and cursor ordering);
-`libs/core/src/inbox/db.released-shapes.test.ts` (released claim state and reopen preservation). Workspace configuration and daemon/offline agreement are verified by
+`libs/core/src/storage/db.released-shapes.test.ts` (released claim state and reopen preservation). Workspace configuration and daemon/offline agreement are verified by
 `apps/cli/src/claim-ttl.integration.test.ts`, `apps/cli/src/claim-ttl-coordination.integration.test.ts`
 and `apps/cli/src/local-state.test.ts`.
 
@@ -2770,7 +2798,7 @@ Interval and budget defaults and bounds are in [005 §18](./005-cli-reference.md
 
 Verified: `apps/cli/src/commands/post.integration.test.ts` exercises posting, claiming, listing
 and acknowledgement over the local socket with a controlled clock and a reopened database. It also
-checks ID recovery after a committed reply times out. `libs/core/src/inbox/db.migration.test.ts`
+checks ID recovery after a committed reply times out. `libs/core/src/storage/db.migration.test.ts`
 covers legacy projections and keyed replay across database connections.
 
 ## 8. Hook State
@@ -2935,7 +2963,7 @@ Monitored changes are pending.
 Two properties are **normative**:
 
 1. **No product-name attribution.** The runtime **MUST NOT** embed a product name (e.g. `AgentMon`) in the reminder body. Attribution is a property of the delivery **surface**, and is owned by each transport ([006 §5](006-agent-integration.md)): the hook transport prepends its own label because its `additionalContext` arrives in the agent's context window unlabeled; the channel transport prepends **nothing**, because its `<channel source="agentmonitors">` tag already names the source. A product name in the body double-attributed the channel. This also keeps the core host-agnostic — per-surface phrasing lives in the adapter/transport, never in the runtime.
-2. **No reference to the legacy `inbox` model.** `inbox_items` is explicitly non-authoritative ([§12](#12-legacy-inbox-model)); the authoritative path is events/session projection. The former wording (`'AgentMon messages are available. Read the inbox.'`) steered recipients toward a deprecated concept with no runnable referent, and **MUST NOT** reappear in any authoritative delivery string. (The legacy `inbox` CLI surface itself is unchanged.)
+2. **Use runtime delivery terms.** The reminder **MUST** refer to pending events in the current session (§12).
 
 **Self-sufficiency and the acknowledge step are transport-owned (revised by PR #445 review, finding 2).** An earlier revision of this function also embedded the concrete `agentmonitors events list`/`events ack` CLI commands directly in the shared message — but the channel transport pushes this string verbatim into its `<channel>` tag body, and a channel-connected agent acknowledges through the `agentmon_ack` MCP tool ([006 §4.3](006-agent-integration.md)), not the CLI. Baking one transport's verb into the transport-neutral message put conflicting instructions on the channel surface. Each transport now appends its **own** concrete, runnable next step — including the acknowledge step, with the recipient's real session id interpolated (the transport has it on the `DeliveryClaim`/its own render options) — on top of this shared sentence: the hook transport names `agentmonitors events list`/`events ack` directly, with an explicit `--socket <path>` ([006 §5.1.1](006-agent-integration.md#511-attribution-is-transport-owned-delivered-text-is-self-sufficient-issues-438-434)); the channel transport points at its `agentmon_ack` tool instead. Including the ack step somewhere in the delivered payload lets the recipient explicitly complete handling of the observations (issue #434) — this is a property of the **overall rendered payload**, not this shared message alone.
 
@@ -3376,9 +3404,9 @@ surfaces, read-only persistence, stale-owner and recent-declaration clocks,
 interrupted-close database reopen, source restoration, and real release/retention
 outcomes (Refs #574).
 
-The method MUST NOT mutate runtime state. **It MUST scope to the requested workspace.** The inbox DB
-is global (not per-workspace), so the same `monitorId` can exist in multiple workspaces; the
-materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events).
+The method MUST NOT mutate runtime state. **It MUST scope to the requested workspace.** The fallback
+database can contain multiple workspaces with the same `monitorId`. The materialization stage
+filters `monitor_events` to `workspacePath` (plus workspace-agnostic events).
 The explain delivery stage and the doctor delivery rollup MUST scope projections to both sides:
 the event must belong to the requested workspace or have no workspace, and the recipient must
 belong to the requested workspace or be global. For example, a global lead's projection of a
@@ -3529,19 +3557,16 @@ push mid-turn. Standalone normal and low may push on Codex only when the host en
 acceptance. Claude can surface standalone normal mid-turn. The hosts share urgency, settling,
 coalescing and claim-state semantics, while this push timing differs. Idle injection does not wake.
 
-## 12. Relationship to the Legacy Inbox Model
+## 12. Durable pending work (_current_)
 
-The repository still implements an inbox item state machine:
+Each database MUST use `monitor_events` and its `session_event_state` projections as the sole
+record of pending deliveries (AP2). Hook state is derived from these records (§8). A matching lead
+session continues to receive projections for persistent monitors while dormant. For example, if
+two changes are recorded after a session closes, reopening the same host session after a daemon
+restart makes both events available through `events list --unread`. Acknowledging them updates the
+session's projections.
 
-```text
-queued → acked → in-progress → completed|failed → archived
-```
-
-That model remains useful and publicly exposed through `agentmonitors inbox ...` commands, but it is **not** the authoritative runtime delivery path (AP2). The important split is: runtime/session delivery uses `monitor_events` and `session_event_state`; inbox lifecycle commands operate on `inbox_items`. The system therefore has two durable work models in the repo today. This spec is explicit that the runtime/session pipeline is primary for monitor-triggered delivery.
-
-Verified: `libs/core/src/inbox/inbox-service.ts` — `VALID_TRANSITIONS` (lines 37–44); `libs/core/src/inbox/schema.ts` — `inboxItems` table (lines 16–31).
-
-Note: the `inbox_items` table does not share rows with `monitor_events`. They are independent storage paths. The `inbox_items` table has its own `state` column driving the lifecycle machine, whereas `monitor_events` rows are immutable once written; delivery state lives in `session_event_state`.
+Verified by `cli.integration.test.ts` — "catches up on events emitted while dormant after a daemon restart".
 
 ## 13. Example Flows
 
@@ -3590,9 +3615,9 @@ Runtime and persistence tests should be able to prove:
 
 ## 15. Persistence Schema (Appendix)
 
-This section is normative. Column names use the SQLite snake_case form as defined in `libs/core/src/inbox/schema.ts`. All IDs are ULIDs. All timestamps are SQLite `INTEGER` columns stored as Unix epoch seconds (via Drizzle's `{ mode: 'timestamp' }`).
+This section is normative. Column names use the SQLite snake_case form as defined in `libs/core/src/storage/schema.ts`. All IDs are ULIDs. All timestamps are SQLite `INTEGER` columns stored as Unix epoch seconds (via Drizzle's `{ mode: 'timestamp' }`).
 
-Verified: `libs/core/src/inbox/schema.ts` (entire file); `libs/core/src/inbox/db.ts` (DDL, lines 50–156).
+Verified: `libs/core/src/storage/schema.ts` (entire file); `libs/core/src/storage/db.ts` (DDL, lines 50–156).
 
 ### `monitor_events`
 
@@ -3659,7 +3684,7 @@ Stores the full text content of each snapshot for diff computation. Keyed by `(w
 `RuntimeStore.saveSnapshot()` allocates the sequence through SQLite;
 `latestSnapshot()` selects the greatest retained sequence for the scoped object. See
 §5.2 for rollback, deletion, reopen and legacy migration semantics. The public result
-remains `{ content }`. Verified: `runtime/store.ts`, `inbox/schema.ts`, `inbox/db.ts`, and
+remains `{ content }`. Verified: `runtime/store.ts`, `storage/schema.ts`, `storage/db.ts`, and
 `runtime/snapshot-materialization-order.test.ts`.
 
 ### `materialization_retry_outbox`
@@ -3882,7 +3907,7 @@ event. The columns are additive: opening a database whose cursor table lacks the
 the position of each cursor whose `baseline_snapshot_id` names a retained event; any other cursor
 keeps `NULL` and its next claim advances it.
 
-Verified: `libs/core/src/inbox/schema.ts` (`sessionObjectCursor`), `libs/core/src/inbox/db.ts` (DDL + unique index + additive `diff_text` migration), `libs/core/src/runtime/store.ts` (`getSessionObjectCursor` / `seedSessionObjectCursor` / `advanceSessionObjectCursor`).
+Verified: `libs/core/src/storage/schema.ts` (`sessionObjectCursor`), `libs/core/src/storage/db.ts` (DDL + unique index + additive `diff_text` migration), `libs/core/src/runtime/store.ts` (`getSessionObjectCursor` / `seedSessionObjectCursor` / `advanceSessionObjectCursor`).
 
 ### `agent_sessions`
 
@@ -4052,7 +4077,7 @@ re-baseline above).
 | `result`           | TEXT NOT NULL    | `triggered \| suppressed \| no-change \| no-files-matched \| errored \| rebaselined` |
 | `created_at`       | INTEGER NOT NULL |                                                                                      |
 
-Verified: `libs/core/src/inbox/schema.ts` lines 104–113; `libs/core/src/inbox/db.ts` lines 98–107; `libs/core/src/runtime/service.ts` `tick()` catch blocks (including the not-due rollup flush catch), `admitSpan()` unretained-failure rows, `finishMaterializationSpan()` failure rows and result classification, and `consumeWatch()`'s outer catch block.
+Verified: `libs/core/src/storage/schema.ts` lines 104–113; `libs/core/src/storage/db.ts` lines 98–107; `libs/core/src/runtime/service.ts` `tick()` catch blocks (including the not-due rollup flush catch), `admitSpan()` unretained-failure rows, `finishMaterializationSpan()` failure rows and result classification, and `consumeWatch()`'s outer catch block.
 
 ### `verify_artifacts`
 
@@ -4075,26 +4100,6 @@ Indexes: unique `idx_verify_artifacts_object (workspace_path, monitor_id, object
 lookup, and refusal of a key owned by another run); partial
 `idx_verify_artifacts_awaiting_cleanup (workspace_path, owner_session_id) WHERE cleanup_requested_at IS NULL`
 (per-tick reconciliation reads only records still awaiting cleanup).
-
-### `inbox_items`
-
-Legacy inbox table. Driven by `InboxService`, not by the runtime tick loop (§12).
-
-| Column         | Type             | Notes                                                               |
-| -------------- | ---------------- | ------------------------------------------------------------------- |
-| `id`           | TEXT PK          | ULID                                                                |
-| `session_id`   | TEXT nullable    |                                                                     |
-| `monitor_id`   | TEXT NOT NULL    |                                                                     |
-| `state`        | TEXT NOT NULL    | `queued \| acked \| in-progress \| completed \| failed \| archived` |
-| `urgency`      | TEXT NOT NULL    | `low \| normal \| high`                                             |
-| `title`        | TEXT NOT NULL    |                                                                     |
-| `body`         | TEXT NOT NULL    |                                                                     |
-| `snapshot`     | TEXT NOT NULL    | JSON                                                                |
-| `tags`         | TEXT NOT NULL    | JSON array                                                          |
-| `created_at`   | INTEGER NOT NULL |                                                                     |
-| `updated_at`   | INTEGER NOT NULL |                                                                     |
-| `acked_at`     | INTEGER nullable |                                                                     |
-| `completed_at` | INTEGER nullable |                                                                     |
 
 ## 16. External JSON foundation
 

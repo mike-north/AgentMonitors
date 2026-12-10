@@ -26,7 +26,7 @@ import type Database from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { buildTextDiff } from './diff.js';
 import { RuntimeStore } from './store.js';
 import type { Urgency as MonitorUrgency } from '../schema/types.js';

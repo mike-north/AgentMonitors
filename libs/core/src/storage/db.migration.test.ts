@@ -498,7 +498,7 @@ function quoteMigrationIdentifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
-/** Public InboxDb deliberately hides native access; only migration fixtures inspect SQLite directly. */
+/** Public RuntimeDb deliberately hides native access; only migration fixtures inspect SQLite directly. */
 function migrationClient(dbPath: string): Database.Database {
   const client = (createDb(dbPath) as unknown as { $client: Database.Database })
     .$client;
@@ -506,16 +506,299 @@ function migrationClient(dbPath: string): Database.Database {
   return client;
 }
 
+/** Restore version 1 while keeping the exact table shape used by the ledger baseline. */
+function versionOneClient(dbPath: string): Database.Database {
+  const client = migrationClient(dbPath);
+  client.exec(`
+    ALTER TABLE legacy_inbox_items RENAME TO inbox_items;
+    DELETE FROM agentmonitors_migrations WHERE version = 2;
+  `);
+  return client;
+}
+
 describe('workspace schema ledger (002 §3.2)', () => {
-  it('commits migration 1 on a fresh database and reopens without applying more migrations', () => {
+  it('commits both migrations on a fresh database and reopens without schema changes', () => {
     const filename = tempDbPath();
     const first = migrationClient(filename);
-    expect(recordedMigrationVersions(first)).toEqual([1]);
-    expect(first.prepare('SELECT * FROM inbox_items').all()).toEqual([]);
-
+    expect(recordedMigrationVersions(first)).toEqual([1, 2]);
     const before = retainedMigrationState(first);
+    expect(before.data['legacy_inbox_items']).toEqual([]);
+    expect(before.data['inbox_items']).toBeUndefined();
     const reopened = migrationClient(filename);
     expect(retainedMigrationState(reopened)).toEqual(before);
+  });
+
+  it.each(['empty', 'populated'])(
+    'upgrades the %s inbox to the fresh schema and preserves runtime state',
+    (inbox) => {
+      const filename = tempDbPath();
+      const previous = versionOneClient(filename);
+      previous.exec(`
+        INSERT INTO agent_sessions
+          (id, adapter, host_session_id, agent_identity, hook_state_path, status,
+           baseline_at, last_active_at, created_at, updated_at)
+        VALUES ('s', 'claude-code', 'host', 'agent', 'hook.json', 'dormant',
+                100, 100, 100, 100);
+        INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at)
+        VALUES ('e', 'monitor', 'file-fingerprint', 'normal', 'Retained event', 200);
+        INSERT INTO session_event_state (id, session_id, event_id, created_at, updated_at)
+        VALUES ('p', 's', 'e', 200, 200);
+        PRAGMA user_version = 41;
+      `);
+      if (inbox === 'populated') {
+        previous.exec(`
+          INSERT INTO inbox_items
+            (id, session_id, monitor_id, state, urgency, title, body, snapshot, tags,
+             created_at, updated_at, acked_at, completed_at)
+          VALUES
+            ('queued-id', NULL, 'monitor', 'queued', 'normal', 'Queued', 'To review',
+             '{"revision":1}', '["review"]', 300, 300, NULL, NULL),
+            ('acked-id', 's', 'monitor', 'acked', 'high', 'Acknowledged', 'Seen',
+             '{"revision":2}', '["urgent"]', 301, 400, 400, NULL);
+        `);
+      }
+      const before = retainedMigrationState(previous);
+      const {
+        inbox_items: legacyRows,
+        agentmonitors_migrations: _ledger,
+        ...runtimeRows
+      } = before.data;
+      previous.close();
+
+      const migrated = migrationClient(filename);
+      const actual = retainedMigrationState(migrated);
+      const fresh = retainedMigrationState(migrationClient(tempDbPath()));
+      expect(actual.schema).toEqual(fresh.schema);
+      expect(actual.data).toEqual({
+        ...runtimeRows,
+        agentmonitors_migrations: [{ version: 1 }, { version: 2 }],
+        legacy_inbox_items: legacyRows,
+      });
+      expect(actual.metadata['user_version']).toBe(41);
+      expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
+    },
+  );
+
+  it('accepts pre-ledger startup DDL after the upgrade and retains archive indexes', () => {
+    const filename = tempDbPath();
+    const previous = versionOneClient(filename);
+    const operatorIndex =
+      'CREATE INDEX IF NOT EXISTS idx_inbox_items_state ON inbox_items (state)';
+    previous.exec(operatorIndex);
+    previous.exec(`
+      INSERT INTO inbox_items (id, monitor_id, urgency, title, created_at, updated_at)
+      VALUES ('retained-id', 'm', 'normal', 'Retained item', 300, 300);
+    `);
+    previous.close();
+
+    const migrated = migrationClient(filename);
+    const archive = retainedMigrationState(migrated).data['legacy_inbox_items'];
+    migrated.close();
+
+    const older = new Database(filename);
+    migrationClients.add(older);
+    // Released core 0.16.0's table creation and runtime index statements.
+    older.exec(`
+      CREATE TABLE IF NOT EXISTS inbox_items (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        monitor_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued',
+        urgency TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        snapshot TEXT NOT NULL DEFAULT '{}',
+        tags TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        acked_at INTEGER,
+        completed_at INTEGER
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_verify_artifacts_object
+        ON verify_artifacts (workspace_path, monitor_id, object_key);
+      CREATE INDEX IF NOT EXISTS idx_monitor_events_object_sequence
+        ON monitor_events (
+          monitor_id, workspace_path, object_key, sequence, admission_sequence
+        );
+    `);
+    older.exec(operatorIndex);
+    const beforeReopen = retainedMigrationState(older);
+    expect(
+      beforeReopen.schema.filter(
+        ({ type, tbl_name }) =>
+          type === 'index' &&
+          ['inbox_items', 'legacy_inbox_items'].includes(tbl_name),
+      ),
+    ).toMatchObject([
+      { name: 'idx_inbox_items_state', tbl_name: 'legacy_inbox_items' },
+      { name: 'sqlite_autoindex_inbox_items_1', tbl_name: 'inbox_items' },
+      {
+        name: 'sqlite_autoindex_legacy_inbox_items_1',
+        tbl_name: 'legacy_inbox_items',
+      },
+    ]);
+    expect(beforeReopen.data['inbox_items']).toEqual([]);
+    expect(beforeReopen.data['legacy_inbox_items']).toEqual(archive);
+    older.close();
+
+    const reopened = migrationClient(filename);
+    const afterReopen = retainedMigrationState(reopened);
+    expect(afterReopen.schema).toEqual(beforeReopen.schema);
+    expect(afterReopen.data).toEqual(beforeReopen.data);
+    expect(recordedMigrationVersions(reopened)).toEqual([1, 2]);
+    expect(reopened.pragma('integrity_check', { simple: true })).toBe('ok');
+  });
+
+  it.each([
+    {
+      type: 'table',
+      name: 'Legacy_Inbox_Items',
+      version: 0,
+      setup: `CREATE TABLE Legacy_Inbox_Items AS SELECT * FROM inbox_items`,
+      recover: 'ALTER TABLE Legacy_Inbox_Items RENAME TO operator_inbox_backup',
+      recoveredName: 'operator_inbox_backup',
+    },
+    {
+      type: 'index',
+      name: 'legacy_inbox_items',
+      version: 1,
+      setup: 'CREATE INDEX legacy_inbox_items ON inbox_items (state)',
+      recover: `
+        DROP INDEX legacy_inbox_items;
+        CREATE INDEX operator_inbox_state ON inbox_items (state);
+      `,
+      recoveredName: 'operator_inbox_state',
+    },
+  ])(
+    'refuses a version $version inbox archive name collision with a $type and upgrades after recovery',
+    ({ type, name, version, setup, recover, recoveredName }) => {
+      const filename = tempDbPath();
+      const previous =
+        version === 0 ? migrationClient(filename) : versionOneClient(filename);
+      if (version === 0) restoreUnversionedDatabase(previous);
+      previous.pragma('journal_mode = DELETE');
+      previous.exec(`
+        INSERT INTO inbox_items
+          (id, monitor_id, urgency, title, state, created_at, updated_at, acked_at)
+        VALUES ('acknowledged', 'm', 'normal', 'Retained item', 'acked', 300, 400, 400);
+        INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at)
+        VALUES ('e', 'm', 'file-fingerprint', 'normal', 'Retained event', 200);
+      `);
+      previous.exec(setup);
+      const before = retainedMigrationState(previous);
+
+      expect(() => migrationClient(filename)).toThrow(
+        `Database ${previous.name} reserves legacy_inbox_items for the removed inbox archive. Rename or recreate ${type} "${name}" under a different name, preserving any dependent objects, then reopen the database.`,
+      );
+      expect(retainedMigrationState(previous)).toEqual(before);
+
+      previous.exec(recover);
+      const recovered = retainedMigrationState(previous);
+      previous.close();
+
+      const migrated = migrationClient(filename);
+      const after = retainedMigrationState(migrated);
+      expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
+      expect(after.data['legacy_inbox_items']).toEqual(
+        before.data['inbox_items'],
+      );
+      expect(after.data['inbox_items']).toBeUndefined();
+      expect(after.data['monitor_events']).toEqual(
+        before.data['monitor_events'],
+      );
+      expect(after.schema).toContainEqual(
+        expect.objectContaining({
+          name: recoveredName,
+          type,
+          tbl_name: type === 'index' ? 'legacy_inbox_items' : recoveredName,
+        }),
+      );
+      if (type === 'table') {
+        expect(after.data[recoveredName]).toEqual(
+          recovered.data[recoveredName],
+        );
+      }
+      expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
+    },
+  );
+
+  it('archives the inbox with a same-named trigger and preserves its behavior', () => {
+    const filename = tempDbPath();
+    const previous = versionOneClient(filename);
+    previous.exec(`
+      INSERT INTO inbox_items (id, monitor_id, urgency, title, created_at, updated_at)
+      VALUES ('retained', 'm', 'normal', 'Original title', 300, 300);
+      CREATE TABLE operator_audit (id TEXT, title TEXT);
+      CREATE TRIGGER legacy_inbox_items AFTER UPDATE OF title ON inbox_items
+      BEGIN
+        INSERT INTO operator_audit VALUES (NEW.id, NEW.title);
+      END;
+    `);
+    previous.close();
+
+    const migrated = migrationClient(filename);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
+    expect(retainedMigrationState(migrated).schema).toContainEqual(
+      expect.objectContaining({
+        name: 'legacy_inbox_items',
+        type: 'trigger',
+        tbl_name: 'legacy_inbox_items',
+      }),
+    );
+    migrated.exec("UPDATE legacy_inbox_items SET title = 'Updated title'");
+    expect(migrated.prepare('SELECT * FROM operator_audit').all()).toEqual([
+      { id: 'retained', title: 'Updated title' },
+    ]);
+  });
+
+  it('upgrades after recreating a conflicting view and its dependent view in one transaction', () => {
+    const filename = tempDbPath();
+    const previous = versionOneClient(filename);
+    previous.exec(`
+      INSERT INTO inbox_items (id, monitor_id, urgency, title, created_at, updated_at)
+      VALUES ('retained', 'm', 'normal', 'Inbox item', 300, 300);
+      CREATE TABLE operator_records (id TEXT PRIMARY KEY);
+      INSERT INTO operator_records VALUES ('operator-record');
+      CREATE TRIGGER Legacy_Inbox_Items AFTER INSERT ON operator_records
+      BEGIN
+        SELECT 1;
+      END;
+      CREATE VIEW Legacy_Inbox_Items AS SELECT id FROM operator_records;
+      CREATE VIEW operator_consumer AS SELECT id FROM Legacy_Inbox_Items;
+    `);
+    const before = retainedMigrationState(previous);
+    const viewRows = previous.prepare('SELECT * FROM operator_consumer').all();
+
+    expect(() => migrationClient(filename)).toThrow(
+      `Database ${previous.name} reserves legacy_inbox_items for the removed inbox archive. Rename or recreate view "Legacy_Inbox_Items" under a different name, preserving any dependent objects, then reopen the database.`,
+    );
+    expect(retainedMigrationState(previous)).toEqual(before);
+
+    previous.transaction(() => {
+      previous.exec(`
+        CREATE VIEW operator_inbox_view AS SELECT id FROM operator_records;
+        DROP VIEW operator_consumer;
+        CREATE VIEW operator_consumer AS SELECT id FROM operator_inbox_view;
+        DROP VIEW Legacy_Inbox_Items;
+      `);
+    })();
+    previous.close();
+
+    const migrated = migrationClient(filename);
+    const after = retainedMigrationState(migrated);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
+    expect(after.data['legacy_inbox_items']).toEqual(
+      before.data['inbox_items'],
+    );
+    expect(after.schema).toContainEqual(
+      before.schema.find(({ type }) => type === 'trigger'),
+    );
+    expect(migrated.prepare('SELECT * FROM operator_inbox_view').all()).toEqual(
+      viewRows,
+    );
+    expect(migrated.prepare('SELECT * FROM operator_consumer').all()).toEqual(
+      viewRows,
+    );
   });
 
   it('reopens a correctly shaped ledger with a mixed-case name', () => {
@@ -527,7 +810,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     `);
     const before = retainedMigrationState(first);
     const reopened = migrationClient(filename);
-    expect(recordedMigrationVersions(reopened)).toEqual([1]);
+    expect(recordedMigrationVersions(reopened)).toEqual([1, 2]);
     expect(retainedMigrationState(reopened)).toEqual(before);
   });
 
@@ -577,7 +860,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const migrated = migrationClient(filename);
     expect(contention).toMatchObject({ code: 'SQLITE_BUSY' });
     expect(migrated.pragma('journal_mode', { simple: true })).toBe('wal');
-    expect(recordedMigrationVersions(migrated)).toEqual([1]);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
   });
 
   it('refuses a version newer than it supports without changing the schema or journal mode', () => {
@@ -586,13 +869,13 @@ describe('workspace schema ledger (002 §3.2)', () => {
     migrationClients.add(raw);
     raw.exec(`
       CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY CHECK (version > 0));
-      INSERT INTO agentmonitors_migrations VALUES (1), (2);
+      INSERT INTO agentmonitors_migrations VALUES (1), (2), (3);
       CREATE TABLE future_data (value TEXT);
       INSERT INTO future_data VALUES ('retained');
     `);
     const before = retainedMigrationState(raw);
     expect(() => migrationClient(filename)).toThrow(
-      'schema version 2, newer than the supported version 1',
+      'schema version 3, newer than the supported version 2',
     );
     expect(retainedMigrationState(raw)).toEqual(before);
   });
@@ -608,7 +891,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
       writer.exec(`
         BEGIN IMMEDIATE;
         ALTER TABLE monitor_events RENAME COLUMN title TO future_title;
-        INSERT INTO agentmonitors_migrations VALUES (2);
+        INSERT INTO agentmonitors_migrations VALUES (3);
       `);
 
       let observedSetupBusy: unknown;
@@ -646,12 +929,12 @@ describe('workspace schema ledger (002 §3.2)', () => {
       }
 
       expect(() => migrationClient(filename)).toThrow(
-        'schema version 2, newer than the supported version 1',
+        'schema version 3, newer than the supported version 2',
       );
       if (mode === 'delete') {
         expect(observedSetupBusy).toMatchObject({ code: 'SQLITE_BUSY' });
       }
-      expect(recordedMigrationVersions(writer)).toEqual([1, 2]);
+      expect(recordedMigrationVersions(writer)).toEqual([1, 2, 3]);
       expect(columnNames(filename, 'monitor_events')).toContain('future_title');
       expect(writer.pragma('user_version', { simple: true })).toBe(0);
     },
@@ -947,7 +1230,9 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
       }
       for (const [table, rows] of Object.entries(before.data)) {
         if (table === 'sqlite_sequence') continue;
-        const actual = after.data[table];
+        const targetTable =
+          table === 'inbox_items' ? 'legacy_inbox_items' : table;
+        const actual = after.data[targetTable];
         expect(
           actual?.map((row) => {
             if (table !== 'monitor_events' && table !== 'monitor_snapshots')
@@ -990,7 +1275,7 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
           expect(after.metadata[name]).toEqual(value);
         }
       }
-      expect(recordedMigrationVersions(migrated)).toEqual([1]);
+      expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
       expect(after.data['retained_audit']).toEqual([]);
       expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
       expect(migrated.pragma('foreign_key_check')).toEqual([]);

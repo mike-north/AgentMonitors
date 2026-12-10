@@ -256,16 +256,10 @@ export interface CommandProcessOwner {
 export function computeDerivedFacts(snapshot: unknown, now: number, rules: readonly DerivedFactRule[]): DerivedFact[];
 
 // @public
-export function computeHookState(inbox: InboxService): HookState;
-
-// @public
-export function createBridgeCallback(inbox: InboxService, statePath: string): () => void;
-
-// @public
 export function createClaudeInterpretAdapter(options?: ClaudeInterpretAdapterOptions): InterpretAdapter;
 
 // @public
-export function createDb(dbPath: string): InboxDb;
+export function createDb(dbPath: string): RuntimeDb;
 
 // @public
 export function createDebounceNotifier(callback: NotifyCallback, settleMs: number): Notifier;
@@ -433,22 +427,6 @@ export interface EnqueueMaterializationRetryInput {
     monitorId: string;
     sourceName: string;
     workspacePath: string | null;
-}
-
-// @public (undocumented)
-export interface EnqueuePayload {
-    // (undocumented)
-    body?: string;
-    // (undocumented)
-    monitorId: string;
-    // (undocumented)
-    snapshot?: unknown;
-    // (undocumented)
-    tags?: string[];
-    // (undocumented)
-    title: string;
-    // (undocumented)
-    urgency: 'low' | 'normal' | 'high';
 }
 
 // @public
@@ -664,105 +642,8 @@ export interface HookDeliveryHold {
 // @public
 export type HookDeliveryHoldReason = 'settle-window' | 'no-new-work' | 'already-claimed' | 'coalesced-until-ack' | 'reserved-in-flight';
 
-// @public (undocumented)
-export interface HookState {
-    counts?: {
-        queued: number;
-        acked: number;
-        'in-progress': number;
-        failed: number;
-    };
-    // (undocumented)
-    hasPendingHigh?: boolean;
-    // (undocumented)
-    hasPendingLow?: boolean;
-    // (undocumented)
-    hasPendingNormal?: boolean;
-    // (undocumented)
-    latestHighTitles?: string[];
-    sessionId?: string;
-    // (undocumented)
-    unread?: {
-        high: number;
-        normal: number;
-        low: number;
-        total: number;
-    };
-    updatedAt: string;
-    urgent?: UrgentItem[];
-}
-
 // @public
 export type IdentityEvidence = 'live-child-handle' | 'recorded-identity';
-
-// @public (undocumented)
-export interface InboxDb {
-    // (undocumented)
-    readonly [inboxDbBrand]: true;
-}
-
-// @public (undocumented)
-export interface InboxFilter {
-    // (undocumented)
-    monitorId?: string;
-    // (undocumented)
-    since?: Date;
-    // (undocumented)
-    state?: InboxItemState | InboxItemState[];
-    // (undocumented)
-    tags?: string[];
-    // (undocumented)
-    until?: Date;
-    // (undocumented)
-    urgency?: 'low' | 'normal' | 'high';
-}
-
-// @public (undocumented)
-export interface InboxItem {
-    // (undocumented)
-    ackedAt: Date | null;
-    // (undocumented)
-    body: string;
-    // (undocumented)
-    completedAt: Date | null;
-    // (undocumented)
-    createdAt: Date;
-    // (undocumented)
-    id: string;
-    // (undocumented)
-    monitorId: string;
-    // (undocumented)
-    snapshot: unknown;
-    // (undocumented)
-    state: InboxItemState;
-    // (undocumented)
-    tags: string[];
-    // (undocumented)
-    title: string;
-    // (undocumented)
-    updatedAt: Date;
-    // (undocumented)
-    urgency: 'low' | 'normal' | 'high';
-}
-
-// @public (undocumented)
-export type InboxItemState = (typeof inboxItemState)[number];
-
-// @public (undocumented)
-export const inboxItemState: readonly ["queued", "acked", "in-progress", "completed", "failed", "archived"];
-
-// @public
-export class InboxService {
-    constructor(db: InboxDb, onMutation?: () => void);
-    ack(id: string): void;
-    archive(id: string): void;
-    complete(id: string): void;
-    enqueue(payload: EnqueuePayload): string;
-    fail(id: string, error?: string): void;
-    getById(id: string): InboxItem | null;
-    list(filter?: InboxFilter): InboxItem[];
-    start(id: string): void;
-}
 
 // @public
 export interface InterpretAdapter {
@@ -1598,9 +1479,6 @@ export type ProcessTableReading = {
 };
 
 // @public
-export function readBridgeState(statePath: string): HookState | null;
-
-// @public
 export function readMonitorFileSync(filePath: string): string | undefined;
 
 // @public
@@ -1670,6 +1548,12 @@ export function restrictExistingPathMode(targetPath: string, mode: number): void
 export function restrictSocketMode(socketPath: string): void;
 
 // @public (undocumented)
+export interface RuntimeDb {
+    // (undocumented)
+    readonly [runtimeDbBrand]: true;
+}
+
+// @public (undocumented)
 export interface RuntimeStatus {
     // (undocumented)
     activeSessions: number;
@@ -1683,7 +1567,7 @@ export interface RuntimeStatus {
 
 // @public (undocumented)
 export class RuntimeStore {
-    constructor(db: InboxDb, options?: {
+    constructor(db: RuntimeDb, options?: {
         claimTtlMs?: number;
     });
     // (undocumented)
@@ -2202,18 +2086,6 @@ export type Urgency = 'low' | 'normal' | 'high';
 // @public (undocumented)
 export type UrgencyCounts = Record<Urgency, number>;
 
-// @public (undocumented)
-export interface UrgentItem {
-    // (undocumented)
-    createdAt: string;
-    // (undocumented)
-    id: string;
-    // (undocumented)
-    monitorId: string;
-    // (undocumented)
-    title: string;
-}
-
 // @public
 export function validateCelPredicate(expression: string): string | undefined;
 
@@ -2267,9 +2139,6 @@ export interface WatchHandle {
 
 // @public
 export function withRestrictedUmask<T>(fn: () => T): T;
-
-// @public
-export function writeBridgeState(statePath: string, state: HookState): void;
 
 // @public
 export function writePrivateFileAtomic(filePath: string, contents: string, options?: WritePrivateFileAtomicOptions): void;

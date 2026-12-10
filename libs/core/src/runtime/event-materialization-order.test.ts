@@ -12,8 +12,8 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { decodeTime } from 'ulid';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
-import { restoreUnversionedDatabase } from '../inbox/fixtures/unversioned-database.js';
+import { createDb } from '../storage/db.js';
+import { restoreUnversionedDatabase } from '../storage/fixtures/unversioned-database.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { RuntimeStore, computeNetCollapseView } from './store.js';
@@ -36,7 +36,7 @@ function databasePath(): string {
 
 function open(dbPath: string) {
   const db = createDb(dbPath);
-  // InboxDb intentionally hides the native client from the public package API.
+  // RuntimeDb intentionally hides the native client from the public package API.
   const client = (db as unknown as { $client: Database.Database }).$client;
   connections.push(client);
   return { store: new RuntimeStore(db), client };

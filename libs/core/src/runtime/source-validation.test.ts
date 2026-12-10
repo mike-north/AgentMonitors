@@ -18,7 +18,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fileFingerprintSource from '../../../../plugins/source-file-fingerprint/src/index.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { ObservationSource } from '../observation/types.js';
 import { validateWatchScope } from '../schema/validate-scope.js';
@@ -83,7 +83,7 @@ function fixture() {
     return {
       runtime: new AgentMonitorRuntime(store, registry),
       store,
-      // InboxDb intentionally hides its driver; only this restart harness needs
+      // RuntimeDb intentionally hides its driver; only this restart harness needs
       // to close the owned SQLite handle, without adding a production API.
       close: () =>
         (db as unknown as { $client: { close(): void } }).$client.close(),

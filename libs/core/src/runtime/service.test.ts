@@ -9,7 +9,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationContext,
@@ -2758,7 +2758,7 @@ Handle rebaseline.
   });
 
   it('scopes explain events and projections to the explained workspace when the same monitorId exists in two workspaces (issue #94 review, session isolation)', async () => {
-    // The inbox DB is GLOBAL (not per-workspace), so the same monitorId can be
+    // The shared fallback DB can hold multiple workspaces, so a monitorId can be
     // materialized in two different workspaces. `monitor explain` for one
     // workspace must NOT count the other workspace's events or projections
     // (comments 3408123729 + 3408123736).

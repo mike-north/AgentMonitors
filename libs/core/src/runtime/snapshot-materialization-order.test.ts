@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { decodeTime } from 'ulid';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { buildTextDiff } from './diff.js';
 import { RuntimeStore } from './store.js';
 
@@ -32,7 +32,7 @@ function databasePath(): string {
 
 function open(dbPath: string) {
   const db = createDb(dbPath);
-  // InboxDb intentionally hides the native client from the public package API.
+  // RuntimeDb intentionally hides the native client from the public package API.
   const client = (db as unknown as { $client: Database.Database }).$client;
   connections.push(client);
   return { store: new RuntimeStore(db), client };

@@ -8,7 +8,7 @@
 
 ## §1 Overview
 
-The binary is named **`agentmonitors`** and is described as _"Durable observation and inbox delivery for AI agents"_. `--version` is never a hardcoded literal — `apps/cli/src/index.ts`'s `getVersion()` reads it from the CLI package's own `package.json` at runtime, so it always tracks the published release. Do not record a specific version value here; it will drift.
+The binary is named **`agentmonitors`** and is described as _"Durable observation and event delivery for AI agents"_. `--version` is never a hardcoded literal — `apps/cli/src/index.ts`'s `getVersion()` reads it from the CLI package's own `package.json` at runtime, so it always tracks the published release. Do not record a specific version value here; it will drift.
 
 Per AP6, all public CLI behaviour must be derivable from core contracts. The CLI wraps `@agentmonitors/core` and five bundled source packages (`@agentmonitors/source-file-fingerprint`, `@agentmonitors/source-api-poll`, `@agentmonitors/source-command-poll`, `@agentmonitors/source-schedule`, `@agentmonitors/source-incoming-changes`).
 
@@ -40,7 +40,7 @@ Commands divide into two transport modes:
 
 | Mode                                   | Commands                                                                                                                                                       | Mechanism                                                                                                                                                                       |
 | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **In-process** (no socket)             | `init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`, `inbox *`, `daemon once`                                                         | Operates directly on the filesystem and/or SQLite database. No daemon socket required.                                                                                          |
+| **In-process** (no socket)             | `init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`, `daemon once`                                                                    | Operates directly on the filesystem and/or SQLite database. No daemon socket required.                                                                                          |
 | **Daemon socket** (Unix domain socket) | `daemon run`, `daemon status`, `daemon stop`, `session open/close/list`, `events list/ack`, `hook claim`, `hook deliver`, `monitor history`, `monitor explain` | Sends JSON-RPC-style messages over a Unix domain socket via `callDaemon()` in `daemon-ipc.ts`.                                                                                  |
 | **Daemon (agent-facing, _target_)**    | `snapshot`, `diff`, `summary`, `watch`, `inspect` (§14)                                                                                                        | Round-trip the daemon; transport (loopback HTTP vs the Unix socket) is an implementation detail ([007 §2.3](./007-agent-facing-interaction.md)). Read-only or declaration-only. |
 
@@ -101,7 +101,7 @@ JSON error shape.
 
 ### Database path resolution
 
-The SQLite inbox database is resolved in this priority order (implemented in `db-path.ts` for the
+The runtime SQLite database is resolved in this priority order (implemented in `db-path.ts` for the
 bare global default, and `workspace-db-path.ts`'s `resolveWorkspaceDbPath()` for every
 workspace-aware command — `doctor`, `daemon run`, `daemon once`, `daemon status`'s in-process
 fallback, and `session start`'s lazy boot):
@@ -109,7 +109,8 @@ fallback, and `session start`'s lazy boot):
 1. `AGENTMONITORS_DB` environment variable — wins outright (tests/overrides)
 2. An enabled workspace (`.claude/agentmonitors.local.md` has `enabled: true`): the persisted `db:`
    value if one has been written, else the derived per-workspace db (`workspacePaths()` — SHA-256 hash
-   of `resolve(workspacePath)` under `XDG_DATA_HOME ?? ~/.local/share/agentmonitors/workspaces/<hash>/`)
+   of `resolve(workspacePath)`, at `agentmonitors/workspaces/<hash>/inbox.db` under
+   `XDG_DATA_HOME` or `~/.local/share`)
 3. A not-enabled workspace (no project-scoped daemon to isolate to): the shared global default,
    `~/.local/share/agentmonitors/inbox.db`
 
@@ -447,84 +448,14 @@ printed informatively (not just as an exit code) so the specific offending file 
 
 ---
 
-## §5 `inbox` — Manage inbox items
+## §5 Upgrading from the inbox command
 
-**Source:** `apps/cli/src/commands/inbox.ts`
-**Status:** Fully implemented
+The legacy `inbox` command has been removed. With the daemon running, use `agentmonitors session list`
+to find the session ID, then use the event commands to inspect and acknowledge its monitor events.
+[§11](#11-events--query-or-acknowledge-runtime-events)
 
-### Purpose
-
-Query and transition inbox items in the local SQLite database. All subcommands operate in-process (no daemon socket required).
-
-### §5.1 `inbox list`
-
-```
-agentmonitors inbox list [options]
-```
-
-| Flag                  | Type     | Default | Description                                                                 |
-| --------------------- | -------- | ------- | --------------------------------------------------------------------------- |
-| `--state <state>`     | choices  | —       | Filter: `queued`, `acked`, `in-progress`, `completed`, `failed`, `archived` |
-| `--urgency <urgency>` | choices  | —       | Filter: `low`, `normal`, `high`                                             |
-| `--tags <tags>`       | string   | —       | Comma-separated tag filter                                                  |
-| `--monitor <id>`      | string   | —       | Filter by monitor ID                                                        |
-| `--since <date>`      | ISO 8601 | —       | Items created after this date                                               |
-| `--until <date>`      | ISO 8601 | —       | Items created before this date                                              |
-| `--format <format>`   | choices  | `text`  | `text`, `json`                                                              |
-
-**Text output:** one line per item: `[<state>] <id>  <title>  (<urgency>)`
-
-**JSON output:** raw `InboxItem[]` array serialised via `JSON.stringify`.
-
-**Validation:** `--since` and `--until` are validated with `new Date()`; invalid dates call `reportError` and return without querying.
-
-### §5.2 `inbox ack`
-
-```
-agentmonitors inbox ack <id>
-```
-
-Transitions item from `queued` → `acked`. Prints `Acknowledged: <id>` on success. On error prints to stderr and exits 1.
-
-### §5.3 `inbox start`
-
-```
-agentmonitors inbox start <id>
-```
-
-Transitions item to `in-progress`. Prints `Started: <id>` on success.
-
-### §5.4 `inbox complete`
-
-```
-agentmonitors inbox complete <id>
-```
-
-Transitions item to `completed`. Prints `Completed: <id>` on success.
-
-### §5.5 `inbox fail`
-
-```
-agentmonitors inbox fail <id> [--error <message>]
-```
-
-| Flag                | Type   | Default | Description                               |
-| ------------------- | ------ | ------- | ----------------------------------------- |
-| `--error <message>` | string | —       | Optional error message stored on the item |
-
-Transitions item to `failed`. Prints `Failed: <id>` on success.
-
-### §5.6 `inbox archive`
-
-```
-agentmonitors inbox archive <id>
-```
-
-Transitions a `completed` or `failed` item to `archived`. Prints `Archived: <id>` on success.
-
-### Exit codes for inbox transitions
-
-All transition subcommands (`ack`, `start`, `complete`, `fail`, `archive`) print to stderr and set exit code 1 when the transition fails (e.g., invalid state machine transition or item not found).
+Rows written through the removed `InboxService` API are available in SQLite after the database upgrade.
+[002 §3.2](./002-runtime-delivery.md#32-workspace-database-schema-versions-current)
 
 ---
 
@@ -3385,7 +3316,7 @@ Errors set `process.exitCode` (1 for failures, 3 for the unknown outcomes above)
 
 ### Commands with no error handling on `--format json`
 
-`inbox ack/start/complete/fail/archive` and `events ack` do not accept `--format json`; their errors always go to stderr.
+`events ack` reports errors as text on stderr.
 
 ---
 
@@ -3436,12 +3367,6 @@ delivery and acknowledgement lifecycle.
 | `init`     | —          | in-process                                                    | Fully implemented (bootstrap + scaffold)                          |
 | `validate` | —          | in-process                                                    | Fully implemented (full schema)                                   |
 | `scan`     | —          | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `list`     | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `ack`      | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `start`    | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `complete` | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `fail`     | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `archive`  | in-process                                                    | Fully implemented                                                 |
 | `monitor`  | `test`     | in-process                                                    | Fully implemented                                                 |
 | `monitor`  | `history`  | socket (with in-process fallback)                             | Fully implemented                                                 |
 | `monitor`  | `explain`  | socket (with in-process fallback)                             | Fully implemented                                                 |

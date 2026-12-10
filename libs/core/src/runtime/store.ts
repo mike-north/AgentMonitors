@@ -50,7 +50,7 @@ const snapshotUlid = monotonicFactory();
  */
 const observationUlid = monotonicFactory();
 const materializationRetryUlid = monotonicFactory();
-import type { InboxDb } from '../inbox/db.js';
+import type { RuntimeDb } from '../storage/db.js';
 import {
   agentSessions,
   ephemeralMonitors,
@@ -64,7 +64,7 @@ import {
   sessionEventState,
   sessionObjectCursor,
   verifyArtifacts,
-} from '../inbox/schema.js';
+} from '../storage/schema.js';
 import { EPHEMERAL_MONITOR_ID_PREFIX } from './types.js';
 import {
   registerRuntimeTransaction,
@@ -115,12 +115,12 @@ import { isVerifyScratchObjectKey } from './verify-scratch-key.js';
 import { readNotifyState } from './notify-state-reader.js';
 import { eventTagsError, readEventTags } from './event-tags.js';
 
-type InternalInboxDb = BetterSQLite3Database<
-  typeof import('../inbox/schema.js')
+type InternalRuntimeDb = BetterSQLite3Database<
+  typeof import('../storage/schema.js')
 > & { $client: BetterSQLiteClient };
 
-function asInternalDb(db: InboxDb): InternalInboxDb {
-  return db as unknown as InternalInboxDb;
+function asInternalDb(db: RuntimeDb): InternalRuntimeDb {
+  return db as unknown as InternalRuntimeDb;
 }
 
 function parseJson<T>(value: string, fallback: T): T {
@@ -561,7 +561,7 @@ export class RuntimeStore {
    * and register the runtime-owned admission span runner.
    */
   constructor(
-    private readonly db: InboxDb,
+    private readonly db: RuntimeDb,
     options: {
       /** Lifetime of an unacknowledged claim cycle; defaults to 30 minutes. */
       claimTtlMs?: number;
@@ -2248,10 +2248,8 @@ export class RuntimeStore {
     if (query.objectKey)
       conditions.push(eq(monitorEvents.objectKey, query.objectKey));
     if (query.since) conditions.push(gt(monitorEvents.createdAt, query.since));
-    // Scope to the requested workspace plus workspace-agnostic events. The inbox
-    // DB is global; the same monitorId can exist in multiple workspaces, so a
-    // workspace-scoped caller (e.g. `monitor explain`) must not see another
-    // workspace's events (issue #94 review, comment 3408123729).
+    // The shared fallback can hold events from several workspaces with the
+    // same monitor ID. Include only the requested workspace and global events.
     const workspaceCondition = eventWorkspaceCondition(query.workspacePath);
     if (workspaceCondition) conditions.push(workspaceCondition);
 

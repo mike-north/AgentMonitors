@@ -18,7 +18,7 @@ import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationContext,
@@ -141,7 +141,7 @@ function setup(spans: string[][]) {
   const calls: string[][] = [];
   const open = () => {
     const db = createDb(dbPath);
-    // The branded InboxDb hides the driver; tests inspect durable rows directly.
+    // The branded RuntimeDb hides the driver; tests inspect durable rows directly.
     const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
     clients.push(client);
     const store = new RuntimeStore(db);

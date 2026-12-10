@@ -93,20 +93,9 @@ export {
 } from './security/local-permissions.js';
 export type { WritePrivateFileAtomicOptions } from './security/local-permissions.js';
 
-// Inbox
-export { createDb } from './inbox/db.js';
-export type { InboxDb } from './inbox/db.js';
-export { InboxService } from './inbox/inbox-service.js';
-// Backs the `InboxItemState` union below (`typeof inboxItemState[number]`) —
-// exported alongside it so API Extractor can resolve the type without an
-// ae-forgotten-export warning in the checked-in API report.
-export { inboxItemState } from './inbox/schema.js';
-export type {
-  InboxItem,
-  InboxItemState,
-  InboxFilter,
-  EnqueuePayload,
-} from './inbox/types.js';
+// Storage
+export { createDb } from './storage/db.js';
+export type { RuntimeDb } from './storage/db.js';
 
 // Versioned source-neutral envelope admission and semantic identity.
 export {
@@ -165,15 +154,6 @@ export {
   createThrottleNotifier,
 } from './notify/notifier.js';
 export type { Notifier, NotifyCallback } from './notify/types.js';
-
-// Hook bridge
-export {
-  computeHookState,
-  writeBridgeState,
-  readBridgeState,
-  createBridgeCallback,
-} from './hook-bridge/bridge.js';
-export type { HookState, UrgentItem } from './hook-bridge/types.js';
 
 // Runtime
 export {

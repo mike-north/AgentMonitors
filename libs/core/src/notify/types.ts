@@ -6,7 +6,7 @@ export type { NotifyStrategy };
 export type NotifyCallback = (observation: Observation) => void;
 
 /**
- * A notifier controls when observations become inbox items.
+ * A notifier controls when observations become eligible for event materialization.
  *
  * - immediate: every observation fires immediately
  * - debounce: wait for observations to stop, then fire

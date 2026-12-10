@@ -16,8 +16,8 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
-import { restoreUnversionedDatabase } from '../inbox/fixtures/unversioned-database.js';
+import { createDb } from '../storage/db.js';
+import { restoreUnversionedDatabase } from '../storage/fixtures/unversioned-database.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationResult,

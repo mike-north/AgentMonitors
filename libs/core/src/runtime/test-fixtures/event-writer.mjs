@@ -44,7 +44,7 @@ globalThis.Date = new Proxy(NativeDate, {
     return key === 'now' ? () => timestamp : Reflect.get(target, key, receiver);
   },
 });
-const { createDb } = await import(`${sourcePrefix}inbox/db.ts`);
+const { createDb } = await import(`${sourcePrefix}storage/db.ts`);
 const { RuntimeStore } = await import(`${sourcePrefix}runtime/store.ts`);
 
 /** Event payloads retain observation time separately from the frozen ID clock. */
