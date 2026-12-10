@@ -13,6 +13,7 @@ import { afterEach, expect, it } from 'vitest';
 import { callDaemon } from '../daemon-ipc.js';
 import type { DaemonMethod, DaemonParams } from '../daemon-methods.js';
 import { writeLocalState } from '../local-state.js';
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 
 /** Built CLI is the same executable users run; no runtime or SQLite mocks. */
 const CLI_PATH = path.resolve(import.meta.dirname, '../../dist/index.cjs');
@@ -143,7 +144,7 @@ it('preserves unread work across SIGKILL and serves it to the same resumed sessi
   const cli = (args: string[]) =>
     spawnSync(process.execPath, [CLI_PATH, ...args], {
       cwd: workspace,
-      env,
+      env: doctorTestEnv(env, args),
       encoding: 'utf8',
       timeout: 15_000,
     });

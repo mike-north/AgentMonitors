@@ -363,6 +363,13 @@ export const ephemeralMonitorReply: z.ZodType<EphemeralMonitorRecord> =
 /** @internal */
 export type CliDoctorReport = MonitorDoctorReport & {
   codexDelivery?: readonly CodexSessionDeliveryStatus[];
+  /** Version of the process serving this report; older daemons omit it. */
+  daemonVersion?: string;
+  /** Paths resolved in the serving process, absent on older daemons. */
+  daemonDataRoot?: string;
+  daemonBinary?: string;
+  /** Startup database locator for the connection that produced this report. */
+  daemonDbPath?: string;
 };
 
 /** A reply can predate scope confirmation, which the client checks before use. @internal */
@@ -446,6 +453,10 @@ const heldNotifyWork = z.looseObject({
 /** @internal */
 export const doctorReply: z.ZodType<DoctorWireReport> = z.looseObject({
   generatedAt: timestamp,
+  daemonVersion: z.string().exactOptional(),
+  daemonDataRoot: z.string().exactOptional(),
+  daemonBinary: z.string().exactOptional(),
+  daemonDbPath: z.string().exactOptional(),
   monitorsDir: z.string(),
   workspacePath: z.string().exactOptional(),
   monitorsDirExists: z.boolean(),

@@ -9,6 +9,8 @@ import {
 } from '@agentmonitors/core';
 import { z } from 'zod';
 import type { CodexSessionDeliveryStatus } from './codex-delivery.js';
+import { getCliVersion, loadedCliPath } from './cli-version.js';
+import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
 import {
   deliveryClaimReply,
   deliveryEventReply,
@@ -209,6 +211,11 @@ const doctorReportParamsSchema = z.object({
 
 interface DispatchContext {
   runtime: AgentMonitorRuntime;
+  /** Database identity captured when composing the serving runtime. */
+  dbPath?: string | undefined;
+  /** Data root identity captured when the serving process starts. */
+  dataRoot?: string;
+  startupCliPathForTest?: string | undefined;
   stop: () => void;
   reapAfterMs: number;
   codexDeliveryStatus:
@@ -569,15 +576,37 @@ export const daemonMethods = {
   'doctor.report': method(
     doctorReportParamsSchema,
     doctorReply,
-    async (params, { runtime, codexDeliveryStatus }) => {
+    async (
+      params,
+      {
+        runtime,
+        codexDeliveryStatus,
+        dbPath,
+        dataRoot = resolvePathIdentity(resolveDataRoot()),
+        startupCliPathForTest,
+      },
+    ) => {
       const report = await runtime.doctorReport({
         monitorsDir: params.monitorsDir,
         workspacePath: params.workspacePath,
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
       });
-      if (!codexDeliveryStatus) return report;
+      const invoked = process.argv[1];
+      // The built CLI always reports its own loaded entry.
+      const daemonBinary =
+        loadedCliPath ??
+        startupCliPathForTest ??
+        (invoked ? resolvePathIdentity(invoked) : undefined);
+      const daemonEnvironment = {
+        daemonVersion: getCliVersion(),
+        daemonDataRoot: dataRoot,
+        ...(daemonBinary ? { daemonBinary } : {}),
+        ...(dbPath ? { daemonDbPath: dbPath } : {}),
+      };
+      if (!codexDeliveryStatus) return { ...report, ...daemonEnvironment };
       return {
         ...report,
+        ...daemonEnvironment,
         codexDelivery: report.leadSessions
           .filter(
             (session) =>

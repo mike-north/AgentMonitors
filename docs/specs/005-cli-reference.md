@@ -2354,7 +2354,7 @@ installed is the host's side). It never folds in or changes `monitor explain`.
 ### Usage
 
 ```
-agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--format <text|json>]
+agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--format <text|json>] [--json]
 ```
 
 | Flag                 | Default                        | Description                                                                                         |
@@ -2363,8 +2363,54 @@ agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--fo
 | `--workspace <path>` | current working dir            | Workspace to diagnose (session projection + event scoping); resolved to an absolute path            |
 | `--socket <path>`    | resolved default               | Unix domain socket path for the `doctor.report` RPC (also doubles as the daemon-reachability check) |
 | `--format <format>`  | `text`                         | Output format: `text`, `json`                                                                       |
+| `--json`             | off                            | Select JSON output                                                                                  |
+
+### Environment
+
+Text output includes an Environment section, and JSON includes an `environment` object, including
+when a report fails. `binary` identifies the invoked script, the loaded entry's real path, the launcher and the
+first executable file found on `PATH`, following symlinks and skipping directories. `dataRoot`
+has `path` and `source` (`env` for `XDG_DATA_HOME`,
+`default` for the home-based default). The root resolver records that source. Workspace `local.md`
+does not set the root: it can pin `socket` and `db` independently, exposed in `localPins` alongside
+the paths selected by the current invocation in `selectedPaths`. With a live report, the database
+actually read is `environment.daemon.db`, captured at daemon startup. Offline reports read
+`selectedPaths.db`. The `environment.daemon` object also records the serving process's binary and
+data root when known. The daemon captures these as real absolute paths at startup. A relative data
+root is resolved in the serving process's working directory. Doctor compares these identities
+directly with its own startup paths. `versions` contains `cli`, `daemon` and `channel`. The channel version comes
+from its transport heartbeat. Serving-process fields are optional in the report reply. Missing fields
+are shown as `unknown` in text and `null` in JSON.
+
+For example, after changing a workspace pin from `old.db` to `new.db` while its daemon is running,
+`selectedPaths.db` shows `new.db`, `environment.daemon.db` shows `old.db`, and
+`daemon-db-mismatch` directs the operator to check the configuration and restart the daemon.
+
+`findings` is an array of `{ code, detail, remediation }` diagnostics. `binary-wrapper` identifies a
+different Node entry point on `PATH` or a shell launcher whose literal configuration points to a
+different CLI or overrides relevant environment variables. Doctor inspects launchers without
+executing them. Forwarding to the same installation with the same environment produces no warning.
+A launcher whose behavior depends on shell expansion or control flow can remain unverified.
+
+`data-root-temporary` and `database-temporary` independently flag the root and selected database
+under a known temporary directory. Containment follows symlinks through the deepest existing
+ancestor, including on first use. The database check applies to on-disk paths.
+`local-path-mismatch` flags a pinned socket or database outside the root and allows the workspace's
+derived short-socket fallback. `daemon-binary-mismatch`, `daemon-root-mismatch` and
+`daemon-db-mismatch` compare known serving-process evidence with the current invocation. Each
+produces a failed check of the same name and exits 1. Other findings, including
+`daemon-version-mismatch`, are advisory.
 
 ### Transport and data source
+
+Doctor compares each relevant hook and channel heartbeat's `cliRealPath` with the loaded CLI entry.
+Each writer captures the real path at startup and retains it across heartbeat refreshes. Older
+records without `cliRealPath` remain readable and use their symlink-resolved `cliPath`. A different
+installation produces `cli-path-mismatch` with a repair in text and JSON, even when versions agree.
+Doctor excludes that route from delivery coverage. A known difference in the transport's data root
+also excludes the route and is reported as `environment-mismatch`. Each mismatch fails the affected
+transport check, including when there is no active lead. Another working route can keep
+`deliverable` true, and without an active lead the delivery verdict can remain idle.
 
 For active Codex leads, text output reports each session's current delivery route and its reason.
 It also states that idle delivery goes through hooks and `wake-on-delivery` has no effect on
@@ -2393,10 +2439,8 @@ for the case there genuinely is no live daemon to ask (its own report is then re
 committed state, same as before). The database and socket are resolved for the workspace the same way
 the daemon resolves them: `AGENTMONITORS_DB` / `AGENTMONITORS_SOCKET` win, then an enabled workspace's
 persisted `.claude/agentmonitors.local.md` `db:` / `socket:` (or the derived per-workspace paths), then
-the global defaults. As of issue #335, this is enforced symmetrically: `daemon run`/`daemon once` —
-including a directly-invoked one with no flags beyond `[monitorsDir]`, exactly as the Getting Started
-guide instructs — apply the identical resolution when binding, so `doctor`'s guess is never a _guess_
-against a workspace-enabled project; it is guaranteed to be the daemon's actual db/socket. The
+the global defaults. `daemon run`/`daemon once` apply the same resolution rules when binding; a
+different environment or stale workspace pin can nevertheless select different paths. The
 `daemon-reachable` check uses `doctor.report` rather than a separate ping, but a later diagnosis connection failure
 or a failed refresh connection revokes the earlier reachability result.
 
@@ -2412,7 +2456,7 @@ or a failed refresh connection revokes the earlier reachability result.
 | `monitors-valid`     | every discovered monitor validates (no scope/parse/dup errors)                                        | Run `agentmonitors validate <dir>` and fix the reported errors (`skip` when there are no monitors)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `daemon-reachable`   | the daemon answered the report and subsequent required requests                                       | Start it with `agentmonitors daemon run`, or let a Claude Code session start it automatically — `idle` when it doesn't and no lead session is registered (nothing is actually broken); **`fail`** when it doesn't but a lead session IS registered (issue #382 — an agent session is open with no daemon serving it, almost certainly a mid-session crash), see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `lead-session`       | a lead session is registered for this workspace                                                       | Open a Claude Code session (the `SessionStart` hook runs `agentmonitors session start`, which lazy-boots the daemon and registers a lead session automatically); to do it by hand with no plugin, pipe a hook payload to that same command — `echo '{"session_id":"manual-cli-session","cwd":"<path>"}' \| agentmonitors session start`. It recommends `session start`, **not** `session open`, because `session open`'s `--host-session-id` is a required option with no meaningful value for a manual CLI user — a copy-pasted `session open` fails with `error: required option '--host-session-id' not specified` (issue #387). The failure `detail` and remediation both **name the exact workspace path searched** (issue #335), so a future db/socket-derivation mismatch is self-diagnosing: compare it directly against `agentmonitors session list`'s workspace column; `idle` (not `fail`) when no lead session is registered, see below |
-| `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12): re-resolve the workspace / respawn the transport; `idle` when it has never reported in with a lead session open, `skip` when it has never reported in and no lead session is open, and `idle` even when it HAS reported in (possibly with problems) if no lead session is currently open — nothing needs delivery right now, so a stale/misbound record from a past session is not a live failure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12). A known installation or data root mismatch always fails. Other route defects are evaluated for active leads. A transport that has never reported in is usually `idle` with an active lead and `skip` otherwise.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `delivery-verdict`   | every active lead has a usable route and delivery is not currently blocked                            | Names the blocker and affected host. Suppression remediation names exact claimed event IDs and the resolved socket, never an ack-all command. The verdict is `idle` under the conditions below. An active Codex lead with no usable route fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
@@ -2448,6 +2492,11 @@ currently open for the workspace (e.g. right after the `setup-monitors` skill's 
 tears down its throwaway daemon and session, §"Verify It Fires"); its `detail` text names this
 explicitly — "expected when no agent session is currently open" — and its remediation is still shown,
 since opening a session is still a useful next step for a user who wants one.
+
+Any known serving daemon binary, database, or data root mismatch makes `doctor` exit **1** with
+`ok: false` in JSON. A relevant hook or channel heartbeat with `cli-path-mismatch` or a known data
+root mismatch also produces that result. These rules apply when the delivery verdict is idle and
+when another route covers delivery.
 
 `daemon-reachable` is more nuanced (issue #382 item 2): a down daemon is `idle` **only when no lead
 session is registered for the workspace** — the same "nothing is actually open yet" state as above.
@@ -2507,6 +2556,7 @@ may already have claimed work. These diagnostics remain on stderr and do not cha
 | `workspace-mismatch`             | This session's transport is bound to a **different workspace** than the monitors                                            |
 | `socket-mismatch`                | Same workspace, but bound to a different (usually dead) daemon socket                                                       |
 | `environment-mismatch`           | The transport resolved a different `HOME` / data root, so it reads a different db                                           |
+| `cli-path-mismatch`              | The transport heartbeat reports a different CLI installation, even after resolving symlinks                                 |
 | `reminders-suppressed`           | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                                      |
 | `heartbeat-newer-schema`         | A newer heartbeat record is present, with unknown transport and workspace binding (advisory, 006 §12.9)                     |
 | `heartbeat-stale`                | A transport registered but its lease lapsed — presumed killed without cleanup                                               |
@@ -2593,11 +2643,12 @@ longer active remains visible until its heartbeat expires. `channel-session-unma
 Both channel codes remain in
 `transports[].problems[]` and the text Delivery transports block, without additional JSON fields.
 
-When `deliverable` is true, every delivery-transport check and `delivery-verdict` is non-failing.
-Defects in an unused route remain visible in its health and problem fields. A channel serving another
-session with no matching hook route still leaves delivery unavailable and exits 1. Checks unrelated
-to delivery can independently cause exit 1; no active session remains idle and exits 0 when no other
-check fails.
+When `deliverable` is true, `delivery-verdict` passes. A known installation or data root mismatch
+still fails the affected transport check. Other defects in an unused route remain visible in its
+health and problem fields.
+A channel serving another session with no matching hook route leaves delivery unavailable and exits 1.
+Checks unrelated to delivery can independently cause exit 1. A workspace without an active session
+has an idle delivery verdict and exits 0 when all other checks pass, skip, or stay idle.
 
 Verified: `apps/cli/src/transport-health.ts` (`computeTransportHealth`, `buildTransport`),
 `apps/cli/src/commands/doctor.ts` (`transportChecks`), `apps/cli/src/transport-health.test.ts`, and
@@ -2613,18 +2664,12 @@ reminders are currently suppressed is still the listening _method_, but nothing 
 arrive — reporting only the method is what let a real CI failure go undelivered while every surface
 looked green.
 
-**Exit code.** A `transport:<name>` check is `fail` only for a transport that DID report in, is
-genuinely broken (misbound, stale — advisory codes never count), delivery is unavailable through
-other routes, **and a lead session is currently registered for this workspace**.
-"A lead session exists but no transport has reported in yet" is
-`idle`, not `fail` — it is the ordinary state of a script-registered session or a freshly-opened one
-that has not yet had its first prompt, and failing there would cry wolf on a setup that is about to
-be fine. With no lead session at all, both transport checks are `idle`/`skip` and the verdict is
-`idle` — this now holds even for a transport that DID report in during some past session: a heartbeat
-left behind by an uncleanly-killed process (SIGKILL, host crash) is stale or misbound evidence about a
-session that is no longer open, not a live failure of anything happening now. Every `idle` transport
-check — configured or not — still carries a non-null `remediation` naming a concrete next step, never
-a bare status glyph.
+**Exit code.** A known installation or data root mismatch always fails `transport:<name>` and
+makes `doctor` exit 1. An active lead can also fail a transport check when registry inspection fails
+or when a reported route defect leaves delivery unavailable through other routes. A workspace
+without an active lead normally has `idle` or `skip` transport checks and an `idle` delivery verdict.
+An active lead waiting for a first heartbeat has an `idle` transport check when evidence is
+readable. Every `idle` transport check includes a concrete next step in `remediation`.
 
 **Registry garbage collection.** The transport heartbeat registry (006 §12) is reaped opportunistically
 on the **write path only** — never on read. `doctor` (and every other reader) only ever reads the
@@ -2956,12 +3001,13 @@ and can never count toward `deliveryWillReachThisSession`.
 
 `checks[]` always appears in the fixed order above (`project-enabled`, `monitors-directory`,
 `monitors-valid`, `daemon-reachable`, `lead-session`, one `monitor:<id>` per discovered monitor,
-then `transport:hook`, `transport:channel`, `delivery-verdict`). `transports[]` is always exactly
+then `transport:hook`, `transport:channel`, `delivery-verdict`, followed by any failed daemon
+provenance checks). `transports[]` is always exactly
 two entries, `hook` then `channel`, present even when neither has reported in (`configured: false`)
 — an absent key would be indistinguishable from a transport nobody checked. Each monitor's
 `delivery` counts are all `0` when no lead-session projection is present and the daemon supplies
-classified counts. Errors (e.g. an unreadable store) use the standard `reportError()` shape
-(`{ "error": "..." }` to stdout in JSON mode, `Error: …` to stderr otherwise) and exit 1.
+classified counts. Errors such as an unreadable store exit 1. JSON writes `{ "error": "...", "environment": { ... } }`
+to stdout. Text writes the Environment section and `Error: …` to stderr.
 
 ---
 

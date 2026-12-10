@@ -1063,8 +1063,12 @@ describe('isTransportHeartbeat', () => {
     ttlMs: 1000,
   };
 
-  it('accepts a well-formed record', () => {
+  it('accepts records with and without the startup entry identity', () => {
     expect(isTransportHeartbeat(valid)).toBe(true);
+    expect(
+      isTransportHeartbeat({ ...valid, cliRealPath: '/opt/cli.cjs' }),
+    ).toBe(true);
+    expect(isTransportHeartbeat({ ...valid, cliRealPath: 42 })).toBe(false);
   });
 
   it.each([

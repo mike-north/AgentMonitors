@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ensurePrivateDir, writePrivateFileAtomic } from '@agentmonitors/core';
 import type { ChannelRouteSnapshot } from './channel-route.js';
-import { getCliVersion } from './cli-version.js';
+import { getCliVersion, loadedCliPath } from './cli-version.js';
 import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
 
 /**
@@ -107,8 +107,10 @@ export interface TransportHeartbeat {
   transport: TransportName;
   /** OS process id of the writer at the time it last heartbeat. */
   pid: number;
-  /** Resolved CLI entry point (`process.argv[1]`), or `''` if unavailable. */
+  /** CLI invocation path (`process.argv[1]`), or `''` if unavailable. */
   cliPath: string;
+  /** Real path of the loaded CLI entry captured at process startup. */
+  cliRealPath?: string;
   /** Node binary running the transport (`process.execPath`). */
   execPath: string;
   /** `@agentmonitors/cli` version, read from its manifest — never a literal. */
@@ -423,6 +425,7 @@ export function writeTransportHeartbeat(
     transport: input.transport,
     pid: process.pid,
     cliPath: process.argv[1] ?? '',
+    ...(loadedCliPath ? { cliRealPath: loadedCliPath } : {}),
     execPath: process.execPath,
     version: getCliVersion(),
     home: os.homedir(),
@@ -554,6 +557,7 @@ export function isTransportHeartbeat(
     return false;
   }
   const optionalStrings = [
+    'cliRealPath',
     'hostSessionId',
     'sessionId',
     'lastDeliveryAt',

@@ -40,7 +40,7 @@ import {
   type DaemonParams,
   type DaemonResult,
 } from './daemon-methods.js';
-import { resolveDataRoot } from './workspace-paths.js';
+import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
 
 export type { DaemonStatusResult } from './daemon-replies.js';
 
@@ -75,6 +75,10 @@ interface DaemonResponse {
 
 export interface DaemonServerOptions {
   runtime: AgentMonitorRuntime;
+  /** Startup database locator of this runtime, once known by its owner. */
+  dbPath?: string;
+  /** Built CLI entry for fixtures that start this server in the test process. @internal */
+  startupCliPathForTest?: string;
   socketPath: string;
   onStop?: () => void;
   /** Read daemon-local Codex verification state for the report's active lead sessions. */
@@ -606,6 +610,8 @@ function ensureOwnerPrivateTmpDir(dir: string): void {
 
 export function createDaemonServer({
   runtime,
+  dbPath,
+  startupCliPathForTest,
   socketPath,
   onStop,
   reapAfterMs,
@@ -615,6 +621,10 @@ export function createDaemonServer({
   close(): Promise<void>;
 } {
   ensureSocketDir(socketPath);
+  const dataRoot = resolvePathIdentity(resolveDataRoot());
+  const testStartupEntry = startupCliPathForTest
+    ? resolvePathIdentity(startupCliPathForTest)
+    : undefined;
 
   let serverClosed = false;
   const server = net.createServer((socket) => {
@@ -720,6 +730,9 @@ export function createDaemonServer({
         .then(() =>
           daemonMethods[request.method].dispatch(request.params, {
             runtime,
+            dbPath,
+            dataRoot,
+            startupCliPathForTest: testStartupEntry,
             stop,
             reapAfterMs: reapAfterMs ?? 0,
             codexDeliveryStatus,

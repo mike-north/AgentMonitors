@@ -1,6 +1,34 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+/**
+ * Preserve the filesystem identity of paths that will be created on first use.
+ * The deepest resolvable parent supplies the canonical prefix for a missing tail.
+ * @internal
+ */
+export function resolvePathIdentity(
+  value: string,
+  realpath: (file: string) => string = realpathSync,
+): string {
+  const absolute = path.resolve(value);
+  let ancestor = absolute;
+  for (;;) {
+    try {
+      return path.resolve(
+        realpath(ancestor),
+        path.relative(ancestor, absolute),
+      );
+    } catch {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        return absolute;
+      }
+      ancestor = parent;
+    }
+  }
+}
 
 export interface WorkspacePaths {
   /** The per-workspace data directory. */
@@ -22,10 +50,26 @@ export interface WorkspacePaths {
  * `transport-health.ts`) can never silently diverge from its own copy — the
  * exact bug class it exists to catch.
  */
+/** The root and the precedence rule that selected it. @internal */
+export interface DataRootResolution {
+  path: string;
+  source: 'env' | 'default';
+}
+
+/** Resolve the shared root and retain its origin for diagnostics. @internal */
+export function resolveDataRootInfo(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+): DataRootResolution {
+  const override = env['XDG_DATA_HOME'];
+  return override !== undefined
+    ? { path: override, source: 'env' }
+    : { path: path.join(home, '.local', 'share'), source: 'default' };
+}
+
+/** Return the shared root used for workspace derivation. */
 export function resolveDataRoot(): string {
-  return (
-    process.env['XDG_DATA_HOME'] ?? path.join(os.homedir(), '.local', 'share')
-  );
+  return resolveDataRootInfo().path;
 }
 
 /**

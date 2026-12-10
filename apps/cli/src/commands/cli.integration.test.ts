@@ -12,13 +12,16 @@ import {
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,6 +29,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 import Database from 'better-sqlite3';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -44,6 +48,7 @@ import {
 } from '../channel-push-confirmation.js';
 import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import { claimDeliveryClient } from '../runtime-client.js';
+import type { TransportHeartbeat } from '../transport-heartbeat.js';
 import { epoch, fixture } from './ingress-harness.test-support.js';
 import {
   buildChannelTruncatedMarker,
@@ -109,11 +114,15 @@ interface DaemonHandle {
 function run(args: string[], cwd?: string): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: { ...process.env, AGENTMONITORS_DB: ':memory:' },
+    env: doctorTestEnv({ ...process.env, AGENTMONITORS_DB: ':memory:' }, args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -132,11 +141,15 @@ function runWithEnv(
 ): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: { ...process.env, ...env },
+    env: doctorTestEnv({ ...process.env, ...env }, args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -184,11 +197,15 @@ function runWithCleanEnv(
 ): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: cleanEnv(env),
+    env: doctorTestEnv(cleanEnv(env), args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -5736,7 +5753,11 @@ Handle it.
         execFile(
           process.execPath,
           [CLI_PATH, 'doctor', '--workspace', dir],
-          { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8' },
+          {
+            cwd: dir,
+            env: doctorTestEnv({ ...process.env, ...env }, ['doctor']),
+            encoding: 'utf8',
+          },
           (error, stdout, stderr) =>
             resolve({ exitCode: error?.code ?? 0, stdout, stderr }),
         );
@@ -5746,7 +5767,7 @@ Handle it.
         exitCode: 1,
         stdout: '',
         stderr: expect.stringMatching(
-          /too old for workspace-scoped diagnostics.*restart/i,
+          /Environment:[\s\S]*too old for workspace-scoped diagnostics.*restart/i,
         ),
       });
     } finally {
@@ -6200,6 +6221,83 @@ Handle it.
       netSuppressed: 0,
     });
     expect(report.summary.passed + report.summary.failed).toBeGreaterThan(0);
+  });
+
+  it('reports the loaded entry in the built CLI and daemon despite startup path environment overrides', async () => {
+    const dir = path.join(tempDir, 'doctor-startup-entry');
+    const monitorsDir = path.join(dir, '.claude', 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    const socket = doctorSocket('startup-entry');
+    const db = path.join(dir, 'state.db');
+    const fakeEntry = path.join(dir, 'other.cjs');
+    writeFileSync(fakeEntry, '');
+    writeLocalState(dir, { enabled: true, socket, db });
+    const env = {
+      XDG_DATA_HOME: dir,
+      AGENTMONITORS_DB: db,
+      AGENTMONITORS_STARTUP_CLI_PATH_FOR_TEST: fakeEntry,
+      AGENTMONITORS_DAEMON_BINARY: fakeEntry,
+    };
+    const daemon = await startDaemon(monitorsDir, dir, env, socket);
+    try {
+      const result = runWithEnv(
+        ['doctor', '--workspace', dir, '--json'],
+        env,
+        dir,
+      );
+      expect(result.exitCode).toBe(0);
+      const realEntry = realpathSync(CLI_PATH);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        ok: true,
+        daemon: { running: true },
+        environment: {
+          binary: { resolved: realEntry },
+          daemon: { binary: realEntry },
+        },
+      });
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
+  });
+
+  it('reports the database opened at daemon startup after the workspace pin changes', async () => {
+    const dir = path.join(tempDir, 'doctor-live-database-pin');
+    const monitorsDir = path.join(dir, '.claude', 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    const socket = doctorSocket('live-db');
+    const oldDb = path.join(dir, 'old.db');
+    const newDb = path.join(dir, 'new.db');
+    const env = { XDG_DATA_HOME: dir, AGENTMONITORS_DB: '' };
+    writeLocalState(dir, { enabled: true, socket, db: oldDb });
+    const daemon = await startDaemon(monitorsDir, dir, env, socket);
+    try {
+      writeLocalState(dir, { enabled: true, socket, db: newDb });
+      const result = runWithEnv(
+        ['doctor', '--workspace', dir, '--json'],
+        env,
+        dir,
+      );
+      expect(result.exitCode).toBe(1);
+      const { environment, ok } = JSON.parse(result.stdout);
+      expect(ok).toBe(false);
+      expect(environment.selectedPaths.db).toBe(newDb);
+      expect(environment.daemon.db).toBe(realpathSync(oldDb));
+      expect(environment.findings).toContainEqual(
+        expect.objectContaining({
+          code: 'daemon-db-mismatch',
+          remediation: expect.stringContaining('Restart the daemon'),
+        }),
+      );
+      const text = runWithEnv(['doctor', '--workspace', dir], env, dir);
+      expect(text.exitCode).toBe(1);
+      expect(text.stdout).toContain('✗ daemon-db-mismatch:');
+      expect(text.stdout).toContain('Restart the daemon');
+      expect(existsSync(newDb)).toBe(false);
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
   });
 
   // --- Issue #373 criterion 1/3: rollup matches ground truth against a LIVE
@@ -8862,6 +8960,7 @@ describe('channel serve host confirmation (issue #535)', () => {
   async function startServe(
     f: ServeFixture,
     onPush: (meta: Record<string, string>) => void,
+    cliPath = CLI_PATH,
   ): Promise<Client> {
     const start = runWithStdin(
       ['session', 'start'],
@@ -8894,7 +8993,7 @@ describe('channel serve host confirmation (issue #535)', () => {
         // Launch the server the way the shipped plugin does (.mcp.json), so the
         // host-recorded origin it must match is the plugin-qualified name.
         args: [
-          CLI_PATH,
+          cliPath,
           'channel',
           'serve',
           '--host-server-name',
@@ -8954,16 +9053,20 @@ describe('channel serve host confirmation (issue #535)', () => {
     ) as { id: string; deliveryState?: string }[];
   }
 
-  function channelRoute(f: ServeFixture): unknown {
+  function channelHeartbeat(f: ServeFixture) {
     const registry = path.join(f.dataHome, 'agentmonitors', 'transports');
     for (const name of readdirSync(registry)) {
       if (!name.startsWith('channel-')) continue;
       const record = JSON.parse(
         readFileSync(path.join(registry, name), 'utf-8'),
-      ) as { hostSessionId?: string; channelRoute?: unknown };
-      if (record.hostSessionId === f.hostSessionId) return record.channelRoute;
+      ) as TransportHeartbeat;
+      if (record.hostSessionId === f.hostSessionId) return record;
     }
     return undefined;
+  }
+
+  function channelRoute(f: ServeFixture) {
+    return channelHeartbeat(f)?.channelRoute;
   }
 
   async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
@@ -9029,6 +9132,94 @@ describe('channel serve host confirmation (issue #535)', () => {
       await cleanup(f, client);
     }
   }, 40_000);
+
+  it('rejects a confirmed channel from the earlier installation after retargeting its bin symlink', async () => {
+    const f = serveFixture('retargeted');
+    let client: Client | undefined;
+    try {
+      const cliRoot = path.resolve(path.dirname(CLI_PATH), '..');
+      const installation = path.join(f.ws, 'other-installation');
+      const originalCli = path.join(installation, 'dist', 'index.cjs');
+      mkdirSync(path.dirname(originalCli), { recursive: true });
+      copyFileSync(CLI_PATH, originalCli);
+      copyFileSync(
+        path.join(cliRoot, 'package.json'),
+        path.join(installation, 'package.json'),
+      );
+      symlinkSync(
+        path.join(cliRoot, 'node_modules'),
+        path.join(installation, 'node_modules'),
+        'dir',
+      );
+      const bin = path.join(f.ws, 'cli.cjs');
+      symlinkSync(originalCli, bin, 'file');
+      client = await startServe(
+        f,
+        (meta) => {
+          appendFileSync(
+            f.transcriptPath,
+            channelTranscriptLine(
+              f.hostSessionId,
+              meta['delivery_id'] ?? '',
+              'plugin:agentmonitors:agentmonitors',
+            ),
+          );
+        },
+        bin,
+      );
+
+      expect(
+        await waitFor(() => channelRoute(f)?.state === 'confirmed', 15_000),
+      ).toBe(true);
+      const initialHeartbeat = channelHeartbeat(f);
+      expect(initialHeartbeat).toMatchObject({
+        cliPath: bin,
+        cliRealPath: realpathSync(originalCli),
+        version: run(['--version']).stdout.trim(),
+      });
+      rmSync(bin);
+      symlinkSync(CLI_PATH, bin, 'file');
+      expect(
+        await waitFor(() => {
+          const heartbeat = channelHeartbeat(f);
+          return (
+            heartbeat !== undefined &&
+            heartbeat.updatedAt !== initialHeartbeat?.updatedAt
+          );
+        }, 15_000),
+      ).toBe(true);
+
+      const doctor = runWithEnv(
+        ['doctor', '--workspace', f.ws, '--json'],
+        f.env,
+        f.ws,
+      );
+      expect(doctor.exitCode).toBe(1);
+      expect(JSON.parse(doctor.stdout)).toMatchObject({
+        ok: false,
+        deliverable: false,
+        deliveryWillReachThisSession: 'none',
+        transports: expect.arrayContaining([
+          expect.objectContaining({
+            name: 'channel',
+            route: expect.objectContaining({ state: 'confirmed' }),
+            problems: expect.arrayContaining([
+              expect.objectContaining({
+                code: 'cli-path-mismatch',
+                detail: expect.stringContaining(realpathSync(originalCli)),
+              }),
+            ]),
+          }),
+        ]),
+      });
+      const text = runWithEnv(['doctor', '--workspace', f.ws], f.env, f.ws);
+      expect(text.exitCode).toBe(1);
+      expect(text.stdout).toContain('✗ transport:channel:');
+      expect(text.stdout).toContain('[cli-path-mismatch]');
+    } finally {
+      await cleanup(f, client);
+    }
+  }, 45_000);
 
   it('a push the host never records is released to the hook path, and the channel stops pushing for the rest of its process', async () => {
     const f = serveFixture('nolistener');

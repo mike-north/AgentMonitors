@@ -11,6 +11,49 @@ import {
 } from '@agentmonitors/core';
 import { expect, it, vi } from 'vitest';
 import { daemonMethods } from './daemon-methods.js';
+import { getCliVersion } from './cli-version.js';
+
+it('includes the serving daemon version and startup database and accepts an older reply without them', async ({
+  onTestFinished,
+}) => {
+  const db = createDb(':memory:');
+  onTestFinished(() => db.$client.close());
+  const runtime = new AgentMonitorRuntime(
+    new RuntimeStore(db),
+    new SourceRegistry(),
+    [],
+  );
+  const context = {
+    runtime,
+    dbPath: ':memory:',
+    stop: vi.fn(),
+    reapAfterMs: 0,
+    codexDeliveryStatus: undefined,
+  };
+  const report = await daemonMethods['doctor.report'].dispatch(
+    { monitorsDir: '/missing', workspacePath: '/workspace' },
+    context,
+  );
+  expect(report.daemonVersion).toBe(getCliVersion());
+  expect(report.daemonDataRoot).toBeTruthy();
+  expect(report.daemonBinary).toBeTruthy();
+  expect(report.daemonDbPath).toBe(':memory:');
+  const wire = JSON.parse(JSON.stringify(report));
+  expect(daemonMethods['doctor.report'].decode(wire).daemonDbPath).toBe(
+    ':memory:',
+  );
+  expect(daemonMethods['doctor.report'].decode(wire).daemonVersion).toBe(
+    getCliVersion(),
+  );
+  delete wire.daemonVersion;
+  delete wire.daemonDbPath;
+  expect(
+    daemonMethods['doctor.report'].decode(wire).daemonDbPath,
+  ).toBeUndefined();
+  expect(
+    daemonMethods['doctor.report'].decode(wire).daemonVersion,
+  ).toBeUndefined();
+});
 
 it('preserves workspace, binding and projection on a reopen with a legacy empty workspace', async ({
   onTestFinished,

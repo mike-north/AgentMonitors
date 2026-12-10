@@ -21,6 +21,7 @@ import { writeLocalState } from '../local-state.js';
 import { callDaemon } from '../daemon-ipc.js';
 import { UNREADABLE_HEARTBEAT_REAP_AGE_MS } from '../transport-heartbeat.js';
 import { ensurePrivateDir } from '@agentmonitors/core';
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 
 /**
  * Delivery-transport health, driven through the real CLI (issue #425).
@@ -65,7 +66,7 @@ function runProcess(
 ): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: { ...process.env, ...env },
+    env: doctorTestEnv({ ...process.env, ...env }, args),
     cwd,
     // Bounded, unlike the parallel suite's helper: these drive a live daemon,
     // and vitest cannot interrupt a synchronous `execFileSync` — an unbounded
@@ -73,7 +74,11 @@ function runProcess(
     timeout: 60_000,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -85,7 +90,7 @@ function runProcess(
   }
 }
 
-/** Every doctor scenario must keep successful delivery checks free of failures. */
+/** With consistent installations, successful delivery has no failed transport checks. */
 function runWithEnv(
   args: string[],
   env: Record<string, string>,
@@ -446,7 +451,7 @@ This monitor fires on a schedule.
       schemaVersion: 1,
       transport,
       pid: 4242,
-      cliPath: '/usr/local/bin/agentmonitors',
+      cliPath: CLI_PATH,
       execPath: process.execPath,
       version: CLI_VERSION,
       home: process.env['HOME'] ?? tmpdir(),

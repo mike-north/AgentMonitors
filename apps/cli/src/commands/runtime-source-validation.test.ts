@@ -1,4 +1,5 @@
 /** Built CLI proof that preflight is visible and precedes command execution. */
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -11,31 +12,45 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 
+function runCli(root: string, ...args: string[]) {
+  const result = spawnSync(
+    process.execPath,
+    [path.resolve(import.meta.dirname, '../../dist/index.cjs'), ...args],
+    {
+      encoding: 'utf8',
+      cwd: root,
+      env: doctorTestEnv(
+        {
+          ...process.env,
+          AGENTMONITORS_DB: path.join(root, 'state.db'),
+          AGENTMONITORS_SOCKET: path.join(root, 'missing.sock'),
+        },
+        args,
+      ),
+      timeout: 10000,
+    },
+  );
+  if (result.error) throw result.error;
+  return result;
+}
+
 it('shows validate diagnostics in tick, explain and doctor while preventing command effects', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'am-preflight-cli-'));
   const monitorsDir = path.join(root, 'monitors');
   const dir = path.join(monitorsDir, 'invalid');
   const marker = path.join(root, 'ran');
   mkdirSync(dir, { recursive: true });
-  const run = (...args: string[]) =>
-    spawnSync(
-      process.execPath,
-      [path.resolve(__dirname, '../../dist/index.cjs'), ...args],
-      {
-        encoding: 'utf8',
-        cwd: root,
-        env: {
-          ...process.env,
-          AGENTMONITORS_DB: path.join(root, 'state.db'),
-          AGENTMONITORS_SOCKET: path.join(root, 'missing.sock'),
-        },
-        timeout: 10000,
-      },
-    );
+  const run = (...args: string[]) => runCli(root, ...args);
+  const command = [
+    process.execPath,
+    '-e',
+    "require('node:fs').appendFileSync(process.argv[1], 'ran'); console.log(JSON.stringify({ items: [] }));",
+    marker,
+  ];
   const write = (strategy: string) =>
     writeFileSync(
       path.join(dir, 'MONITOR.md'),
-      `---\nname: Invalid\nwatch:\n  type: command-poll\n  command: ${JSON.stringify(['sh', '-c', `echo ran >> "${marker}"; echo '{"items":[]}'`])}\n  change-detection:\n    strategy: ${strategy}\n    collection:\n      path: .items\n      key: .id\nurgency: normal\n---\nHandle it.\n`,
+      `---\nname: Invalid\nwatch:\n  type: command-poll\n  command: ${JSON.stringify(command)}\n  change-detection:\n    strategy: ${strategy}\n    collection:\n      path: .items\n      key: .id\nurgency: normal\n---\nHandle it.\n`,
     );
   try {
     write('text-diff');
@@ -112,21 +127,7 @@ it('keeps malformed-duration diagnostics consistent across validate, tick, expla
     );
   }
   writeFileSync(path.join(root, 'watched.txt'), 'baseline');
-  const run = (...args: string[]) =>
-    spawnSync(
-      process.execPath,
-      [path.resolve(__dirname, '../../dist/index.cjs'), ...args],
-      {
-        encoding: 'utf8',
-        cwd: root,
-        timeout: 10000,
-        env: {
-          ...process.env,
-          AGENTMONITORS_DB: path.join(root, 'state.db'),
-          AGENTMONITORS_SOCKET: path.join(root, 'missing.sock'),
-        },
-      },
-    );
+  const run = (...args: string[]) => runCli(root, ...args);
   try {
     const validation = run('validate', monitorsDir, '--format', 'json');
     expect(validation.status).toBe(1);
