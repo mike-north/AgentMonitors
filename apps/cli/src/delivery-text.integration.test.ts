@@ -526,27 +526,39 @@ describe('coalesced reminder sizing (issue #719)', () => {
       const preview = h.runtime.previewSettledHighDelivery.bind(h.runtime);
       const reserve = h.runtime.reserveDelivery.bind(h.runtime);
       const snapshots: string[][] = [];
-      vi.spyOn(h.runtime, 'previewSettledHighDelivery').mockImplementation(
-        (sessionId) => {
-          const events = preview(sessionId);
-          snapshots.push(events.map(({ eventId }) => eventId));
-          return events;
-        },
-      );
+      const recordPreview = (events: DeliveryClaim['events']) => {
+        snapshots.push(events.map(({ eventId }) => eventId));
+      };
+      if (transport === 'hook') {
+        vi.spyOn(h.runtime, 'previewSettledHighDelivery').mockImplementation(
+          (sessionId) => {
+            const events = preview(sessionId);
+            recordPreview(events);
+            return events;
+          },
+        );
+      } else {
+        const previewDelivery = h.runtime.previewDelivery.bind(h.runtime);
+        vi.spyOn(h.runtime, 'previewDelivery').mockImplementation((...args) => {
+          const claim = previewDelivery(...args);
+          recordPreview(claim?.events ?? []);
+          return claim;
+        });
+      }
 
       let reminderId: string | undefined;
       let oversizedReservationId: string | undefined;
       const releaseSpy = vi.spyOn(h.runtime, 'releaseDelivery');
       const reserveSpy = vi
         .spyOn(h.runtime, 'reserveDelivery')
-        .mockImplementation((sessionId, lifecycle, maxEvents) => {
+        .mockImplementation((sessionId, lifecycle, maxEvents, options) => {
           if (reserveSpy.mock.calls.length === 1) {
             const competing = reserve(sessionId, lifecycle, 1);
             expect(
               competing?.claim.events.map(({ eventId }) => eventId),
             ).toEqual([firstId]);
             reminderId = h.emit('normal', 'reminder');
-            const oversized = reserve(sessionId, lifecycle, maxEvents);
+            const oversized = reserve(sessionId, lifecycle, maxEvents, options);
             if (!oversized) throw new Error('Expected the first reservation');
             oversizedReservationId = oversized.reservationId;
             expect(
@@ -580,7 +592,7 @@ describe('coalesced reminder sizing (issue #719)', () => {
             return oversized;
           }
 
-          const retry = reserve(sessionId, lifecycle, maxEvents);
+          const retry = reserve(sessionId, lifecycle, maxEvents, options);
           if (remainder === 'leased') {
             const competing = reserve(sessionId, lifecycle, 1);
             expect(
