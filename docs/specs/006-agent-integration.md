@@ -59,12 +59,10 @@ A **delivery transport** is the generalization. Every transport **MUST**:
 - respect projection — only **lead** sessions receive deliveries
   ([002 §6](./002-runtime-delivery.md)).
 
-> **Design note (realization).** The seam does **not** require an in-process `DeliveryTransport`
-> abstraction. The hook-state behavior stays in the runtime + adapter, and the channel transport is
-> realized **out-of-process**: an MCP server that consumes the daemon's existing IPC
-> (`session.open`, `hook.claim`/`claimDelivery`, `events.ack`). So the transport boundary is the
-> **daemon IPC surface** ([002 §10](./002-runtime-delivery.md)), not a new core type — a transport is
-> anything that drives that IPC to surface `DeliveryClaim`s while honoring the rules above.
+The channel runs out of process as an MCP server backed by the daemon's existing IPC
+([002 §10](./002-runtime-delivery.md)). Its CLI delivery driver (§2.2) takes that IPC client as
+an input. The runtime remains responsible for which session rows are eligible and how they are
+claimed.
 
 ### 2.1 The Interpret adapter is upstream of transports, not a transport
 
@@ -95,6 +93,56 @@ the same trust principle stated in [002 §1.1.8](./002-runtime-delivery.md#118-i
 Verified: `libs/core/src/adapter/interpret.ts` — the `InterpretAdapter` interface and the concrete
 `createClaudeInterpretAdapter` shell-out; `libs/core/src/runtime/service.ts` — `runInterpret` invokes
 the adapter upstream of any transport (after Diff, before Deliver), never re-derived at Deliver.
+
+### 2.2 Delivery driver (_current for channel_)
+
+The CLI delivery driver (`apps/cli/src/delivery-core.ts`) owns reservation sizing, rendering and
+sanitization through a shared render policy, direct-post preparation, and settlement. The adapter
+declares its supported lifecycles, content limit and measurement unit, and whether it accepts
+direct posts. Its `surface` operation receives the rendered payload and reports `confirmed`,
+`unconfirmed`, or `failed`.
+
+For an unsupported lifecycle the driver returns `idle` without previewing or reserving. The
+reservation client MUST apply the same direct-post eligibility to preview and reservation so a
+post that the adapter cannot surface stays available to a route that accepts it. The runtime
+applies this eligibility to the previewed unread counts and before deciding whether high work
+is pending and whether a normal reminder is due. For example, a route without direct-post support can lease a fitting high
+monitor update or a standalone normal reminder while a post is pending. The channel uses the
+established 20,000 UTF-16-code-unit content limit and accepts direct posts.
+
+For a strict-cap `turn-interruptible` renderer, the driver MUST size whole events before
+reserving and request only the selected event IDs ([002 §10.5](./002-runtime-delivery.md#105-exposed-socket-commands)).
+For example, with a 20-byte cap, an 80-byte update ahead of a 2-byte update remains available
+to other routes while the 2-byte update is leased and delivered. If no previewed event fits,
+the driver returns `idle`. Renderers that support single-event truncation use the existing
+ordered count limit and unread recovery marker (§5.5).
+
+The driver MUST render and measure a standalone reminder before requesting its lease, including
+on routes that support truncating a single event. For example, a 30-byte normal reminder stays
+available to other routes when the driver polls with a 20-byte cap. The reservation request
+identifies the approved reminder claim, including its unread counts. A changed reminder, a
+delivery that replaces the approved reminder, or a newly due unmeasured reminder stays unleased.
+If more high-priority work settles after the lease, the driver includes the pending-work marker
+when the rendered reminder still fits. Otherwise it uses the measured reminder.
+
+The channel's sizing preview records session activity when no claim is available
+([002 §6.2](./002-runtime-delivery.md#62-per-session-dormancy-current)). When a running daemon
+rejects the selected-preview request as unsupported, the channel writes a compatibility
+diagnostic to stderr and uses the legacy preview and bounded reservation calls for that binding.
+
+The driver uses the §5.5 sizing and recheck loop, then renders the accepted reservation.
+It checks coverage and the content limit before preparing any offers. It prepares rendered
+direct posts before calling `surface`, as required by §4.5.1. Only `confirmed` authorizes commit.
+A failed or unconfirmed surface releases the reservation and leaves monitor work eligible for
+another route. A failed release leaves the lease to expire. Prepared posts follow the existing
+offer and unread-history rules in §4.5.1. A confirmed surface yields `surfaced` after commit or
+`surfaced-uncommitted` if the lease has already lapsed. Commit errors propagate with an uncertain
+result. For the channel, a missing confirmation source yields
+`no-confirmation-source` before the driver starts (§4.5.2).
+
+Verified by `apps/cli/src/delivery-core.test.ts`, `apps/cli/src/delivery-core.integration.test.ts`,
+and the channel cycle and daemon integration tests
+referenced in §4.5.2.
 
 ## 3. Hook-State Transport (Current)
 
@@ -424,9 +472,10 @@ monitor claims after output.
 
 > **Status: implemented** (issue #300). Verified: the core `reserveDelivery` / `commitDelivery` /
 > `releaseDelivery` methods (`libs/core/src/runtime/service.ts`, backed by the in-memory
-> `DeliveryReservationRegistry`), their `hook.reserve` / `hook.commit` / `hook.release` daemon IPC
-> methods, the channel's `runChannelDeliveryCycle` (`apps/cli/src/commands/channel.ts`), and the tests
-> in `libs/core/src/runtime/delivery-reservations.test.ts` and `apps/cli/src/commands/cli.integration.test.ts`
+> `DeliveryReservationRegistry`), the channel's `hook.previewSelected` / `hook.reserveSelected` /
+> `hook.commit` / `hook.release` daemon IPC methods, `runChannelDeliveryCycle`
+> (`apps/cli/src/commands/channel.ts`), and the tests in
+> `libs/core/src/runtime/delivery-reservations.test.ts` and `apps/cli/src/commands/cli.integration.test.ts`
 > ("channel reserve → commit/release delivery cycle").
 
 For **monitor events**, a transport that surfaces claims over a **fallible** channel (the channel MCP push can reject or the
@@ -438,9 +487,8 @@ claim expires (§4.5) even though nothing surfaced them
 
 The channel therefore surfaces monitor claims in three steps, per poll:
 
-1. **Reserve** (`reserveDelivery` → `hook.reserve`): compute and render the same `DeliveryClaim` a
-   direct claim would, and **lease** its rows (§4.5) — but perform **no** durable state change. The
-   rows stay `unread` and **unclaimed**.
+1. **Reserve** (`hook.previewSelected` → `hook.reserveSelected`): size the claim and **lease** the
+   selected rows (§2.2, §4.5). The rows stay `unread` and **unclaimed**.
 2. **Push** the claim as the `notifications/claude/channel` event.
 3. Once the **host confirms** the push reached the session (§4.5.2), **commit** (`commitDelivery` →
    `hook.commit`): now mark the reserved rows claimed ("was surfaced", BP2 — still **not**
@@ -472,7 +520,8 @@ Monitor delivery guarantees (issue #300):
   3. **Rejects** — an IPC/transport error on the commit call itself. Whether the daemon applied the
      commit before the response was lost is **genuinely uncertain**: the rows may be claimed, or may
      still be `pending`. The transport MUST treat this case as distinct from (2), never assuming
-     "uncommitted" — it reports the uncertainty rather than asserting either state.
+     "uncommitted" — it reports the uncertainty rather than asserting either state. The channel
+     writes the uncertainty to stderr and retains the host confirmation in its heartbeat.
      Cases (2) and (3) both mean the transport **MUST NOT** treat the push as a successful claim, but
      only case (2) is a **known** re-deliverable-pending state; case (3) is a possible **duplicate**
      surface in that rare window, never a **lost** delivery (the safe direction, PP1).
@@ -1148,17 +1197,18 @@ which event blocks it presented when committing so that omitted post offers stay
 own, much larger content ceiling.** It is not exempt from boundedness — a coalesced high-urgency push previewed,
 sized, and rendered without limit would make a single `notifications/claude/channel` payload
 unbounded — but unlike the hook path it is not sizing to a single turn's context budget, so its
-ceiling is deliberately generous. `channel serve` previews the settled-high delivery
-(`previewSettledHighDeliveryClient`), sizes whole blocks via `packChannelEventsUnderCap`
-(`apps/cli/src/channel-render.ts`), and passes the result as `reserveDelivery`'s `maxEvents` before
-reserving — the identical pattern §5.5 describes above for the hook path, differing only in the block
-joiner (`\n\n`, no fixed header) and the deferral marker (bracket-free, since the channel sanitizes
-`<>[]` out of `content`, §4.6). A reminder claim (no settled-high events) needs no sizing and omits
-`maxEvents`, claiming the full claim exactly as before.
+ceiling is deliberately generous. `channel serve` previews the claim via `hook.previewSelected`,
+sizes whole high-priority blocks via `packChannelEventsUnderCap`
+(`apps/cli/src/channel-render.ts`), and passes the result as `hook.reserveSelected`'s `maxEvents`.
+For a standalone reminder it sends the measured claim (§2.2). With an older daemon that rejects
+`hook.previewSelected`, it uses `hook.preview`, `hook.previewReminder`, and `hook.reserve`.
+The channel's block joiner is `\n\n` with no fixed header. Its marker is bracket-free because the
+channel sanitizes `<>[]` out of `content` (§4.6).
 
-The channel uses the same post-reservation deferral rule as the hook. Both transports cover the
-over-cap race, a newly settled remainder, and a competing lease released during a reminder-only
-reservation in `channel-delivery-cycle.test.ts` and `hook-deliver-reserve.test.ts`.
+The channel rechecks for deferred work after leasing, including after a standalone reminder.
+The bounded sizing, recheck, and reminder deferral cases are covered by
+`channel-delivery-cycle.test.ts` and `delivery-core.integration.test.ts`. Hook cases are covered by
+`hook-deliver-reserve.test.ts`.
 
 **The single-event pathological case's marker differs from the deferred-remainder marker, because
 rendering — and therefore this mid-truncation — happens BEFORE the reservation is committed (issue

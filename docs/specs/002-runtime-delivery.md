@@ -2503,7 +2503,8 @@ tab is killed, or the end hook never fires. For those cases the runtime defines 
 dormancy trigger by inactivity**:
 
 - A session's `lastActiveAt` advances whenever it is opened/resumed ([§6.1](#61-session-identity)) or
-  touched by a delivery claim (`touchSession`, [§9](#9-delivery-lifecycles)).
+  touched by a delivery claim or reservation. The channel also requests activity updates on idle
+  sizing previews ([§10.5](#105-exposed-socket-commands)).
 - On each tick, **before** evaluating monitors, the runtime transitions every `active` session in the
   ticked workspace whose `lastActiveAt` is at or before `now − DEFAULT_SESSION_DORMANCY_MS`
   (default **30 minutes**) to `status = 'dormant'` (setting `dormantAt`), via the same path as an
@@ -3183,6 +3184,26 @@ A returns the A row and the global row. The same query without a workspace
 returns all three.
 
 The complete dispatch table is in `apps/cli/src/daemon-methods.ts`.
+
+**Selected delivery reservations (_current_).** `hook.previewSelected` and
+`hook.reserveSelected` take the same session, lifecycle, and direct-post eligibility.
+The preview returns the current claim without leasing rows. It records session activity on an
+empty result when the caller supplies `touchSessionWhenIdle: true`. Both methods MUST apply the
+eligibility before making the lifecycle decision. For example, an excluded direct post
+does not hold a normal reminder.
+
+An optional event ID array on `hook.reserveSelected` restricts the eligible settled-high
+representatives for `turn-interruptible`, preserving runtime order and leasing only the
+corresponding event groups. A stale or ineligible ID never selects a substitute high event.
+For example, the requested second update may be leased while the first remains available
+for a different route.
+
+A supplied `expectedReminder` claim MUST match the recomputed claim before any lease is
+taken, including when newly settled high-priority events take precedence over the reminder.
+A null expectation declines all eventless claims. Omitting the field permits an ordinary
+reminder when the runtime would offer one.
+The real socket regressions are in `apps/cli/src/delivery-core.integration.test.ts`.
+
 The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
 and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
 

@@ -9,7 +9,7 @@ import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { stripVTControlCharacters } from 'node:util';
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { ulid } from 'ulid';
 import { _monitorCommandLine } from '../commands/shell-arguments.js';
 import { writePrivateFileAtomic } from '../security/local-permissions.js';
@@ -3477,8 +3477,19 @@ export class AgentMonitorRuntime {
     options?: {
       /** Background transport polling is not evidence of session activity. */
       passive?: boolean;
+      /** Eligible settled-high representatives to lease for a turn-interruptible delivery. */
+      eventIds?: readonly string[];
+      /** Whether direct posts are eligible for this route. Defaults to true. */
+      includeDirectPosts?: boolean;
+      /** A measured standalone reminder. Null requires a delivery with event bodies. */
+      expectedReminder?: DeliveryClaim | null;
     },
   ): DeliveryReservation | null {
+    if (options?.eventIds !== undefined && lifecycle !== 'turn-interruptible') {
+      throw new Error(
+        'Selecting reservation events requires turn-interruptible delivery',
+      );
+    }
     if (!options?.passive) this.store.touchSession(sessionId);
     const now = new Date();
     const decision = this.decideDelivery(
@@ -3486,8 +3497,19 @@ export class AgentMonitorRuntime {
       lifecycle,
       maxEvents,
       this.deliveryDecisionNow(),
+      options?.eventIds,
+      options?.includeDirectPosts,
     );
     if (!decision) return null;
+    const expectedReminder = options?.expectedReminder;
+    if (
+      expectedReminder === null
+        ? decision.claim.events.length === 0
+        : expectedReminder !== undefined &&
+          !isDeepStrictEqual(decision.claim, expectedReminder)
+    ) {
+      return null;
+    }
     const { reservationId, expiresAt } = this.reservations.add({
       sessionId: decision.sessionId,
       candidates: decision.candidates,
@@ -3703,11 +3725,17 @@ export class AgentMonitorRuntime {
     lifecycle: DeliveryLifecycle,
     maxEvents?: number,
     now = new Date(),
+    eventIds?: readonly string[],
+    includeDirectPosts = true,
   ): DeliveryDecision | null {
+    const unreadHigh = this.store.unreadEventsForSession(sessionId, 'high');
     const unreadCounts = {
       low: this.store.unreadEventsForSession(sessionId, 'low').length,
       normal: this.store.unreadEventsForSession(sessionId, 'normal').length,
-      high: this.store.unreadEventsForSession(sessionId, 'high').length,
+      high: includeDirectPosts
+        ? unreadHigh.length
+        : unreadHigh.filter((event) => event.monitorId !== POST_MONITOR_ID)
+            .length,
     };
     const sessionUnreadCounts = {
       ...unreadCounts,
@@ -3715,7 +3743,10 @@ export class AgentMonitorRuntime {
     };
 
     if (lifecycle === 'turn-interruptible') {
-      const highUnread = this.pendingForClaim(sessionId, 'high');
+      const pendingHigh = this.pendingForClaim(sessionId, 'high');
+      const highUnread = includeDirectPosts
+        ? pendingHigh
+        : pendingHigh.filter((event) => event.monitorId !== POST_MONITOR_ID);
       const settledHigh = highUnread.filter((event) =>
         isSettledHigh(event, now.getTime()),
       );
@@ -3740,7 +3771,12 @@ export class AgentMonitorRuntime {
         // are folded away and (at apply time) recorded claimed-but-suppressed.
         // The decision is the pure {@link computeNetCollapseView}; the mutating
         // collapse runs only in {@link applyDelivery} over the surfaced groups.
-        const representatives = computeNetCollapseView(settledHigh).delivered;
+        const { delivered } = computeNetCollapseView(settledHigh);
+        const selected = eventIds === undefined ? undefined : new Set(eventIds);
+        const representatives = selected
+          ? delivered.filter((event) => selected.has(event.id))
+          : delivered;
+        if (representatives.length === 0) return null;
 
         // Cap the surfaced set to what a length-bounded transport asked for
         // (issue #299). We CLAIM only the events actually rendered, never the
@@ -3878,9 +3914,11 @@ export class AgentMonitorRuntime {
     if (lifecycle === 'post-compact') {
       // Put eligible posts first so both the event cap and the renderer's
       // character cap leave room for an offer. Keep their oldest-first order.
-      const pendingPosts = this.pendingForClaim(sessionId, 'high').filter(
-        (event) => event.monitorId === POST_MONITOR_ID,
-      );
+      const pendingPosts = includeDirectPosts
+        ? this.pendingForClaim(sessionId, 'high').filter(
+            (event) => event.monitorId === POST_MONITOR_ID,
+          )
+        : [];
       const unreadMonitors = this.store
         .unreadEventsForSession(sessionId)
         .filter((event) => event.monitorId !== POST_MONITOR_ID);
@@ -3936,6 +3974,27 @@ export class AgentMonitorRuntime {
     }
 
     return null;
+  }
+
+  /** Preview the delivery for the route's eligibility without leasing rows (006 §2.2). */
+  previewDelivery(
+    sessionId: string,
+    lifecycle: DeliveryLifecycle,
+    includeDirectPosts = true,
+    options?: { touchSessionWhenIdle?: boolean },
+  ): DeliveryClaim | null {
+    const claim =
+      this.decideDelivery(
+        sessionId,
+        lifecycle,
+        undefined,
+        this.deliveryDecisionNow(),
+        undefined,
+        includeDirectPosts,
+      )?.claim ?? null;
+    if (!claim && options?.touchSessionWhenIdle)
+      this.store.touchSession(sessionId);
+    return claim;
   }
 
   /**

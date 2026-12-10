@@ -31,6 +31,7 @@ import type {
   CliDoctorReport,
   DaemonDeliveryReservation,
 } from './daemon-replies.js';
+import type { DaemonParams } from './daemon-methods.js';
 import { createRuntime } from './runtime.js';
 import { callDaemon, type DaemonStatusResult } from './daemon-ipc.js';
 
@@ -255,6 +256,22 @@ export async function reserveDeliveryClient(
     },
     socketPath ? { socketPath } : {},
   );
+}
+
+/** Lease a delivery under the route's eligibility and sizing constraints (006 §2.2). @internal */
+export function reserveSelectedDeliveryClient(
+  socketPath: string,
+  selection: DaemonParams<'hook.reserveSelected'>,
+): Promise<DaemonDeliveryReservation | null> {
+  return callDaemon('hook.reserveSelected', selection, { socketPath });
+}
+
+/** Preview the claim under the same eligibility as reservation (006 §2.2). @internal */
+export function previewSelectedDeliveryClient(
+  socketPath: string,
+  selection: DaemonParams<'hook.previewSelected'>,
+): Promise<DeliveryClaim | null> {
+  return callDaemon('hook.previewSelected', selection, { socketPath });
 }
 
 /** Acquire permission to present the rendered direct-post offers once. */
