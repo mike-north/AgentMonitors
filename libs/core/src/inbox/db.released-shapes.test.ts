@@ -29,7 +29,10 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RuntimeStore } from '../runtime/store.js';
 import { createDb } from './db.js';
-import { restoreUnversionedDatabase } from './fixtures/unversioned-database.js';
+import {
+  recordedMigrationVersions,
+  restoreUnversionedDatabase,
+} from './fixtures/unversioned-database.js';
 
 const sql = String.raw;
 
@@ -360,7 +363,7 @@ describe('opening a database written by a released version (#569)', () => {
     original.close();
 
     const migrated = openWithCurrentCode(dbPath);
-    expect(migrated.pragma('user_version', { simple: true })).toBe(1);
+    expect(recordedMigrationVersions(migrated)).toEqual([1]);
 
     // Every seeded value survives in its own column; the only additions are the
     // private order key (rowid order, 002 §5.2) and columns added after it.
@@ -404,13 +407,41 @@ describe('opening a database written by a released version (#569)', () => {
 
     // Reopening is a no-op: nothing is rebuilt twice.
     const reopened = openWithCurrentCode(dbPath);
-    expect(reopened.pragma('user_version', { simple: true })).toBe(1);
+    expect(recordedMigrationVersions(reopened)).toEqual([1]);
     expect(rowsByRowid(reopened, 'monitor_events')).toHaveLength(
       shape.events.length + 1,
     );
     expectObjectsSurvive(objectsBefore, explicitSchemaObjects(reopened));
     expectVerifyArtifactSchema(reopened);
   });
+
+  it.each([1, 41])(
+    'migrates a released database with an unrelated user_version of %i',
+    (headerVersion) => {
+      const dbPath = tempDbPath();
+      const shape = shapeNamed('0.0.1–0.3.0 with event_kind');
+      seedReleasedShape(dbPath, {
+        ...shape,
+        extraDDL: `PRAGMA user_version = ${String(headerVersion)}`,
+      });
+
+      const db = createDb(dbPath);
+      const events = new RuntimeStore(db).listEvents();
+      expect(events).toHaveLength(shape.events.length);
+      expect(events).toEqual(
+        expect.arrayContaining(
+          shape.events.map(({ id, title }) =>
+            expect.objectContaining({ id, title }),
+          ),
+        ),
+      );
+      const persisted = rawClient(dbPath);
+      expect(recordedMigrationVersions(persisted)).toEqual([1]);
+      expect(persisted.pragma('user_version', { simple: true })).toBe(
+        headerVersion,
+      );
+    },
+  );
 
   it('carries a legacy-only column with its declared type and default, relaxing a NOT NULL that has no default', () => {
     const dbPath = tempDbPath();

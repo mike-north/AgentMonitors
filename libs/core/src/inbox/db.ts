@@ -180,16 +180,25 @@ const migrations = [
   },
 ];
 
+const migrationLedger = 'agentmonitors_migrations';
+
 function readSchemaVersion(sqlite: BetterSQLiteClient): number {
-  const version = sqlite.pragma('user_version', { simple: true }) as number;
+  if (!tableExists(sqlite, migrationLedger)) return 0;
+  const version = sqlite
+    .prepare<
+      [],
+      number
+    >(`SELECT COALESCE(MAX(version), 0) FROM ${migrationLedger}`)
+    .pluck()
+    .get();
+  if (version === undefined || !Number.isSafeInteger(version) || version < 0) {
+    throw new Error(
+      `Database ${sqlite.name} has invalid schema version ${String(version)}.`,
+    );
+  }
   if (version > migrations.length) {
     throw new Error(
       `Database ${sqlite.name} has schema version ${String(version)}, newer than the supported version ${String(migrations.length)}. Upgrade Agent Monitors to open it.`,
-    );
-  }
-  if (version < 0) {
-    throw new Error(
-      `Database ${sqlite.name} has invalid schema version ${String(version)}.`,
     );
   }
   return version;
@@ -223,38 +232,45 @@ function enableWal(sqlite: BetterSQLiteClient): void {
   }
 }
 
-function migrateSchema(sqlite: BetterSQLiteClient, version: number): void {
+function migrateSchema(sqlite: BetterSQLiteClient): void {
   const defaultSynchronous = sqlite.pragma('synchronous', {
     simple: true,
   }) as number;
   sqlite.pragma('synchronous = FULL');
-  // Re-read after acquiring the writer lock so competing openers can advance
-  // the ledger between steps without replaying a committed migration (002 §3.2).
+  // Check under the writer lock after connection setup and between steps
+  // so this opener also refuses a concurrently committed newer version (002 §3.2).
   const advance = sqlite.transaction(() => {
     const current = readSchemaVersion(sqlite);
     const next = migrations[current];
-    if (!next) return current;
+    if (!next) return false;
     if (next.version !== current + 1) {
       throw new Error(
         `Missing database migration for schema version ${String(current + 1)}.`,
       );
     }
+    if (current === 0)
+      sqlite.exec(`CREATE TABLE IF NOT EXISTS ${migrationLedger} (
+        version INTEGER PRIMARY KEY CHECK (version > 0)
+      )`);
     next.apply(sqlite);
-    sqlite.pragma(`user_version = ${String(next.version)}`);
-    return next.version;
+    sqlite
+      .prepare(`INSERT INTO ${migrationLedger} (version) VALUES (?)`)
+      .run(next.version);
+    return true;
   });
-  let current = version;
-  while (current < migrations.length) current = advance.immediate();
+  while (advance.immediate()) {
+    // Each step commits before the next ledger check.
+  }
   sqlite.pragma(`synchronous = ${String(defaultSynchronous)}`);
 }
 
 function openSqlite(filename: string): BetterSQLiteClient {
   const sqlite = new Database(filename, { timeout: SQLITE_BUSY_TIMEOUT_MS });
   try {
-    const version = readSchemaVersion(sqlite);
+    readSchemaVersion(sqlite);
     enableWal(sqlite);
     sqlite.pragma('foreign_keys = ON');
-    if (version < migrations.length) migrateSchema(sqlite, version);
+    migrateSchema(sqlite);
     return sqlite;
   } catch (error) {
     sqlite.close();

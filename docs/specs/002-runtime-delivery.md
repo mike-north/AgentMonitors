@@ -1696,14 +1696,16 @@ real-binary UAT in `apps/cli/src/commands/cli.integration.test.ts`.
 
 ### 3.2 Workspace database schema versions (_current_)
 
-SQLite `PRAGMA user_version` is the schema ledger. Version 0 covers fresh databases and databases
-written before the ledger existed. Migration 1 applies the existing schema probes and rebuilds to
-establish the runtime baseline. Subsequent schema changes MUST append a numbered migration.
+The `agentmonitors_migrations` table records one row per committed migration. A database without
+this table starts at version 0, regardless of its SQLite `user_version` header. Migration 1 preserves
+that header and applies the existing schema probes and rebuilds to establish the runtime baseline.
+Subsequent schema changes MUST append a numbered migration.
 
-Each pending migration MUST re-read the version under an immediate writer transaction and commit
-its changes with the new version. A failed migration leaves its starting version intact. Concurrent
-openers resume at the last committed version. Opening a current database requires no migration or
-schema writer lock. Opening a newer database MUST report the path and both version numbers.
+After setting up the connection, every opener MUST check the ledger under an immediate writer
+transaction, including when the initial check found the current version. Each pending migration
+commits its changes with its ledger entry. A failed migration leaves its starting version intact.
+Concurrent openers resume at the last committed version. Opening a current database applies no
+migrations. Opening a newer database MUST report the path and both version numbers.
 
 For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
 fails. A later successful open commits both rebuilds and version 1. `inbox/db.migration.test.ts`

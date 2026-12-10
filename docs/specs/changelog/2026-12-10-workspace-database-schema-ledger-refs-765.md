@@ -1,5 +1,6 @@
-## 2026-12-10 — Workspace database schema ledger (002 §3.2, 004 §2, Refs #765)
+## 2026-12-10 — Workspace database schema ledger (002 §3.2, 004 §3.4, Refs #765)
 
-Workspace databases record their schema version and commit each numbered migration with its ledger
-advance. The first migration establishes the baseline for released databases. Opening a database
-from a newer release reports the version mismatch.
+Workspace databases record each numbered migration in a dedicated ledger in the same transaction as
+its schema changes. The first migration establishes the baseline for released databases and preserves
+their SQLite `user_version` header. An opener checks the ledger under a writer lock after connection
+setup and reports a version mismatch if the database is newer than the release.
