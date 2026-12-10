@@ -47,7 +47,7 @@ The current repository contains both public-facing docs and implementation code.
 
 **AP1: The runtime/session event pipeline is the authoritative delivery model.** The primary integration path is monitor -> observation -> persisted `monitor_events` -> `session_event_state` projection -> hook delivery.
 
-**AP2: The legacy inbox item lifecycle is separate.** The `inbox_items` state machine remains implemented and exposed, but it is not the authoritative event delivery model for runtime-emitted monitor events.
+**AP2: The runtime owns pending work.** Within each database, the event log and its per-session projections are the sole record of pending deliveries.
 
 **AP3: The runtime is a poll-and-project engine.** The runtime scans monitors, evaluates due sources, persists source state and notify state, emits events, and refreshes hook state for matching sessions.
 

@@ -4,7 +4,7 @@ import type {
   NotifyConfig,
   Urgency,
 } from '../schema/types.js';
-import type { ephemeralMonitorStatus } from '../inbox/schema.js';
+import type { ephemeralMonitorStatus } from '../storage/schema.js';
 import type { Observation } from '../observation/types.js';
 import type { DuplicateMonitorId } from '../parser/scan-monitors.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
@@ -385,11 +385,10 @@ export interface EventQuery {
   sinceBaseline?: boolean;
   since?: Date;
   /**
-   * Restrict results to events materialized for this workspace, plus
-   * workspace-agnostic (`workspacePath === null`) events. The inbox DB is global
-   * and the same `monitorId` may exist in multiple workspaces, so callers that
-   * reason about a single workspace (e.g. `monitor explain`) MUST scope by this
-   * to avoid leaking other workspaces' events (issue #94 review).
+   * Restrict results to events from this workspace and workspace-agnostic
+   * (`workspacePath === null`) events. Callers such as `monitor explain` scope
+   * by workspace because the shared fallback can hold events from several
+   * workspaces with the same monitor ID.
    */
   workspacePath?: string;
 }

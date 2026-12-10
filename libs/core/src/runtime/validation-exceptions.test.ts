@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { JsonSchema, ObservationSource } from '../observation/types.js';
 import { validateWatchScope } from '../schema/validate-scope.js';
@@ -122,7 +122,7 @@ function fixture() {
       schema,
       store,
       runtime: new AgentMonitorRuntime(store, registry, [claudeCodeAdapter]),
-      // InboxDb hides its driver; only this owned restart harness closes it.
+      // RuntimeDb hides its driver; only this owned restart harness closes it.
       close: () =>
         (db as unknown as { $client: { close(): void } }).$client.close(),
     };

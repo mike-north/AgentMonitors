@@ -65,6 +65,10 @@ same daemon call, different surface:
 `<id>` is the AgentMon session id from `agentmonitors session list`. Both surfaces call the exact
 same daemon IPC (`events.ack`, `hook.claim`) — see 006 §6.1 for the code-level proof.
 
+If you used the retired `agentmonitors inbox` command, run `agentmonitors session list` to find the
+session ID, then use the `events list` and `events ack` commands above to review and acknowledge
+its pending deliveries.
+
 ## Distribution
 
 This plugin is published as content in the repo's colocated

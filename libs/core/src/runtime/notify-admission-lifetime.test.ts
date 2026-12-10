@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { parseMonitor } from '../parser/parse-monitor.js';
 import { SourceRegistry } from '../observation/registry.js';

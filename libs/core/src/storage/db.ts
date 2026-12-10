@@ -19,14 +19,14 @@ import {
 } from '../security/local-permissions.js';
 import * as schema from './schema.js';
 
-type InternalInboxDb = BetterSQLite3Database<typeof schema> & {
+type InternalRuntimeDb = BetterSQLite3Database<typeof schema> & {
   $client: BetterSQLiteClient;
 };
 
-declare const inboxDbBrand: unique symbol;
+declare const runtimeDbBrand: unique symbol;
 
-export interface InboxDb {
-  readonly [inboxDbBrand]: true;
+export interface RuntimeDb {
+  readonly [runtimeDbBrand]: true;
 }
 
 /**
@@ -151,11 +151,11 @@ export function resetSqliteArtifactModeCacheForTest(): void {
  *
  * @param dbPath - Path to the SQLite database file, or ':memory:' for in-memory
  */
-export function createDb(dbPath: string): InboxDb {
+export function createDb(dbPath: string): RuntimeDb {
   // The public brand keeps Drizzle's schema types out of declaration rollups.
   return drizzle(openWorkspaceDatabase(dbPath), {
     schema,
-  }) as unknown as InboxDb;
+  }) as unknown as RuntimeDb;
 }
 
 /** Open a native connection under the shared permission and schema contract (002 §3.1–3.2). @internal */
@@ -176,6 +176,12 @@ const migrations = [
     version: 1,
     apply: (sqlite: BetterSQLiteClient) => {
       buildSchema(drizzle(sqlite, { schema }), sqlite);
+    },
+  },
+  {
+    version: 2,
+    apply: (sqlite: BetterSQLiteClient) => {
+      sqlite.exec('DROP TABLE IF EXISTS inbox_items');
     },
   },
 ];
@@ -309,7 +315,8 @@ function openSqlite(filename: string): BetterSQLiteClient {
 /**
  * Migration 1 brings unversioned databases to the runtime baseline (002 §3.2).
  */
-function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
+function buildSchema(db: InternalRuntimeDb, sqlite: BetterSQLiteClient): void {
+  // Preserve the version 1 schema here. The next migration retires this table.
   db.run(sql`
     CREATE TABLE IF NOT EXISTS inbox_items (
       id TEXT PRIMARY KEY,
@@ -1241,7 +1248,7 @@ function migrateSnapshotMaterializationOrder(sqlite: BetterSQLiteClient): void {
  * reset. Runs inside {@link buildSchema}'s immediate transaction.
  */
 function migrateMonitorStateToWorkspaceScope(
-  db: InternalInboxDb,
+  db: InternalRuntimeDb,
   sqlite: BetterSQLiteClient,
 ): void {
   // Read every legacy row BEFORE any drop so nothing durable is lost. A legacy

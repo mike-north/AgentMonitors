@@ -130,7 +130,7 @@ Interpret → Deliver → [React]`:
 > suppressed; `incremental` 3-ordered-deltas contrast; missed-nothing degenerate; backward-compat;
 > divergent-baseline Interpret → 2 calls, identical → 1 fanned; shared-chain keeps all N) and the
 > updated `net`/rollup tests in `libs/core/src/runtime/service.test.ts`. Files touched:
-> `libs/core/src/runtime/service.ts`, `store.ts`, `types.ts`, `libs/core/src/inbox/schema.ts` / `db.ts`.
+> `libs/core/src/runtime/service.ts`, `store.ts`, `types.ts`, `libs/core/src/storage/schema.ts` / `db.ts`.
 > See [002 §1.1.2 / §1.1.7 / §1.1.8](./002-runtime-delivery.md) (now _current_, G10 complete) and
 > [spec-changelog.md](./spec-changelog.md).
 
@@ -199,7 +199,7 @@ Interpret → Deliver → [React]`:
 > so "why nothing fired" is inspectable (C12). Wired in `interpretMaterializedObservation`/`runInterpret`
 > (`libs/core/src/runtime/service.ts`), with the per-recipient verdict persisted via
 > `recordInterpretDecision` and excluded-when-suppressed from delivery (`libs/core/src/runtime/store.ts`),
-> on new `session_event_state.interpret_*` columns (`libs/core/src/inbox/schema.ts` / `db.ts`). Proven
+> on new `session_event_state.interpret_*` columns (`libs/core/src/storage/schema.ts` / `db.ts`). Proven
 > by `libs/core/src/runtime/interpret-stage.test.ts` (proof criteria a–e with a deterministic fake
 > adapter) and `libs/core/src/adapter/interpret.test.ts`. This completes the G11–G15
 > post-processing-pipeline wave. See [spec-changelog.md](./spec-changelog.md).
@@ -335,7 +335,7 @@ Interpret → Deliver → [React]`:
 - **Files (anticipated):**
   - `libs/core/src/runtime/service.ts` (`reapDormantSessions`, ephemeral cancel);
   - `libs/core/src/runtime/store.ts`;
-  - `libs/core/src/inbox/schema.ts`;
+  - `libs/core/src/storage/schema.ts`;
   - `apps/cli/src/commands/{session,hook,channel,doctor}.ts`.
 - **Proof:** the success criteria of #396, #636, #468, #462 and #535 (milestone "M3 — Delivery is
   honest on Claude").

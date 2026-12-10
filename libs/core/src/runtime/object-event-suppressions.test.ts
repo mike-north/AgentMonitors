@@ -30,7 +30,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fileSource from '../../../../plugins/source-file-fingerprint/src/index.js';
 import apiSource from '../../../../plugins/source-api-poll/src/index.js';
 import scheduleSource from '../../../../plugins/source-schedule/src/index.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { RuntimeStore } from './store.js';

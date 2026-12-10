@@ -1564,12 +1564,9 @@ Transport and integration tests should be able to prove:
   cheaper, non-destructive half of the fix (telling the recipient how to acknowledge, §5.1.1) is what
   ships instead; whether to additionally auto-ack is a deliberate model change that needs an explicit
   decision alongside issue #435, not an implementation detail of the delivery renderer.
-- **Follow-ups from issue #438, deliberately out of scope of the wording fix:** a channel-native
-  `agentmon_inbox` tool (list unread + claim, so a channel-connected agent completes the loop without
-  shelling out) and an agent-invocable `/agentmonitors:inbox` slash command or skill. Both are
-  genuinely useful and are **enabled** by the per-transport seam §5.1.1 establishes — each surface can
-  now name its own best verb — but both add host-specific surface area well beyond the delivered-text
-  contract, so they are tracked separately rather than bundled into it.
+- **Follow-ups from issue #438.** A channel-native tool and an agent-invocable skill for listing
+  unread events and claiming deliveries remain separate proposals. Any such surface would use the
+  runtime's session-scoped event pipeline ([002 §12](./002-runtime-delivery.md#12-durable-pending-work-current)).
 - **Multi-host (§11):** the concrete per-host lifecycle-hook names, session-identity signals, and
   workspace-binding mechanisms for Codex and Cursor (CLI + desktop) are **not yet pinned** — they
   **MUST** be confirmed with a per-host probe diagnostic (the `experiments/channel-probe` pattern

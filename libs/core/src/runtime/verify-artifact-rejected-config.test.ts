@@ -14,7 +14,7 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import fileSource from '../../../../plugins/source-file-fingerprint/src/index.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { validateWatchScope } from '../schema/validate-scope.js';
 import { AgentMonitorRuntime } from './service.js';
@@ -47,7 +47,7 @@ it("keeps a reaped owner's scratch deletion out of a later lead through rejected
         undefined,
         { sessionDormancyMs: 60000 },
       ),
-      // InboxDb hides the driver; this harness closes only its owned connection
+      // RuntimeDb hides the driver; this harness closes only its owned connection
       // to prove durable pause/recovery without adding a production API.
       close: () =>
         (db as unknown as { $client: { close(): void } }).$client.close(),

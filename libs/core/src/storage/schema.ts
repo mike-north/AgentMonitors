@@ -1,32 +1,6 @@
 import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
-export const inboxItemState = [
-  'queued',
-  'acked',
-  'in-progress',
-  'completed',
-  'failed',
-  'archived',
-] as const;
-export type InboxItemState = (typeof inboxItemState)[number];
-
 export const urgencyValues = ['low', 'normal', 'high'] as const;
-
-export const inboxItems = sqliteTable('inbox_items', {
-  id: text('id').primaryKey(),
-  sessionId: text('session_id'),
-  monitorId: text('monitor_id').notNull(),
-  state: text('state', { enum: inboxItemState }).notNull().default('queued'),
-  urgency: text('urgency', { enum: urgencyValues }).notNull(),
-  title: text('title').notNull(),
-  body: text('body').notNull().default(''),
-  snapshot: text('snapshot').notNull().default('{}'),
-  tags: text('tags').notNull().default('[]'),
-  createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
-  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
-  ackedAt: integer('acked_at', { mode: 'timestamp' }),
-  completedAt: integer('completed_at', { mode: 'timestamp' }),
-});
 
 export const agentSessionStatus = ['active', 'dormant'] as const;
 export type AgentSessionStatus = (typeof agentSessionStatus)[number];

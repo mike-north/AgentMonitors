@@ -1,10 +1,10 @@
 ---
-applyTo: 'libs/core/src/runtime/**/*.ts,libs/core/src/adapter/**/*.ts,libs/core/src/inbox/**/*.ts'
+applyTo: 'libs/core/src/runtime/**/*.ts,libs/core/src/adapter/**/*.ts,libs/core/src/storage/**/*.ts'
 ---
 
 # Runtime And Adapter Review Guidance
 
-- Treat the shared event log as the source of truth and session-scoped inbox or
+- Treat the shared event log as the source of truth and session-scoped
   delivery records as projections.
 - Preserve durable session semantics across daemon restarts and machine reboots.
 - Do not accidentally share baselines, unread state, or acknowledgment state

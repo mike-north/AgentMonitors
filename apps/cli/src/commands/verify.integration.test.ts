@@ -103,7 +103,7 @@ function verifyArtifactsIn(dbPath: string | undefined): VerifyArtifactRecord[] {
   try {
     return new RuntimeStore(db).listVerifyArtifacts();
   } finally {
-    // InboxDb hides its driver; close only the connection opened here.
+    // RuntimeDb hides its driver; close only the connection opened here.
     (db as unknown as { $client: { close(): void } }).$client.close();
   }
 }

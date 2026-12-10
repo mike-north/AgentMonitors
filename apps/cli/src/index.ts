@@ -3,7 +3,6 @@ import { getCliVersion } from './cli-version.js';
 import { initCommand } from './commands/init.js';
 import { validateCommand } from './commands/validate.js';
 import { scanCommand } from './commands/scan.js';
-import { inboxCommand } from './commands/inbox.js';
 import { monitorTestCommand } from './commands/monitor-test.js';
 import { sourceCommand } from './commands/source.js';
 import { schemaCommand } from './commands/schema.js';
@@ -22,13 +21,12 @@ const program = new Command();
 
 program
   .name('agentmonitors')
-  .description('Durable observation and inbox delivery for AI agents')
+  .description('Durable observation and event delivery for AI agents')
   .version(getCliVersion());
 
 program.addCommand(initCommand);
 program.addCommand(validateCommand);
 program.addCommand(scanCommand);
-program.addCommand(inboxCommand);
 program.addCommand(monitorTestCommand);
 program.addCommand(sourceCommand);
 program.addCommand(schemaCommand);

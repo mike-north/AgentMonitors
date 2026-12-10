@@ -21,7 +21,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fileSource from '../../../../plugins/source-file-fingerprint/src/index.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
@@ -102,7 +102,7 @@ function harness(source: ObservationSource = fileSource) {
   const open = () => {
     const db = createDb(path.join(root, 'state.db'));
     const store = new RuntimeStore(db);
-    // InboxDb hides the driver; the harness closes only its own connection to
+    // RuntimeDb hides the driver; the harness closes only its own connection to
     // model a daemon stop and a later restart on the same database file.
     const client = (
       db as unknown as { $client: { close(): void; open: boolean } }

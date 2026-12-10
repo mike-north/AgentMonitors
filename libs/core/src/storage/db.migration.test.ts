@@ -498,7 +498,7 @@ function quoteMigrationIdentifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
-/** Public InboxDb deliberately hides native access; only migration fixtures inspect SQLite directly. */
+/** Public RuntimeDb deliberately hides native access; only migration fixtures inspect SQLite directly. */
 function migrationClient(dbPath: string): Database.Database {
   const client = (createDb(dbPath) as unknown as { $client: Database.Database })
     .$client;
@@ -507,15 +507,50 @@ function migrationClient(dbPath: string): Database.Database {
 }
 
 describe('workspace schema ledger (002 §3.2)', () => {
-  it('commits migration 1 on a fresh database and reopens without applying more migrations', () => {
+  it('commits both migrations on a fresh database and reopens without schema changes', () => {
     const filename = tempDbPath();
     const first = migrationClient(filename);
-    expect(recordedMigrationVersions(first)).toEqual([1]);
-    expect(first.prepare('SELECT * FROM inbox_items').all()).toEqual([]);
+    expect(recordedMigrationVersions(first)).toEqual([1, 2]);
+    expect(
+      first
+        .prepare("SELECT name FROM sqlite_schema WHERE name = 'inbox_items'")
+        .get(),
+    ).toBeUndefined();
 
     const before = retainedMigrationState(first);
     const reopened = migrationClient(filename);
     expect(retainedMigrationState(reopened)).toEqual(before);
+  });
+
+  it('drops legacy inbox rows from a version 1 database and preserves runtime state', () => {
+    const filename = tempDbPath();
+    const previous = migrationClient(filename);
+    previous.exec(`
+      INSERT INTO agent_sessions
+        (id, adapter, host_session_id, agent_identity, hook_state_path, status,
+         baseline_at, last_active_at, created_at, updated_at)
+      VALUES ('s', 'claude-code', 'host', 'agent', 'hook.json', 'dormant',
+              100, 100, 100, 100);
+      INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at)
+      VALUES ('e', 'monitor', 'file-fingerprint', 'normal', 'Retained event', 200);
+      INSERT INTO session_event_state (id, session_id, event_id, created_at, updated_at)
+      VALUES ('p', 's', 'e', 200, 200);
+      PRAGMA user_version = 41;
+    `);
+    const expected = retainedMigrationState(previous);
+    previous.exec(`
+      DELETE FROM agentmonitors_migrations WHERE version = 2;
+      CREATE TABLE inbox_items (id TEXT PRIMARY KEY, state TEXT NOT NULL);
+      INSERT INTO inbox_items VALUES ('legacy', 'queued');
+    `);
+    previous.close();
+
+    const migrated = migrationClient(filename);
+    const actual = retainedMigrationState(migrated);
+    expect(actual.schema).toEqual(expected.schema);
+    expect(actual.data).toEqual(expected.data);
+    expect(actual.metadata['user_version']).toBe(41);
+    expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
   });
 
   it('reopens a correctly shaped ledger with a mixed-case name', () => {
@@ -527,7 +562,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     `);
     const before = retainedMigrationState(first);
     const reopened = migrationClient(filename);
-    expect(recordedMigrationVersions(reopened)).toEqual([1]);
+    expect(recordedMigrationVersions(reopened)).toEqual([1, 2]);
     expect(retainedMigrationState(reopened)).toEqual(before);
   });
 
@@ -577,7 +612,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const migrated = migrationClient(filename);
     expect(contention).toMatchObject({ code: 'SQLITE_BUSY' });
     expect(migrated.pragma('journal_mode', { simple: true })).toBe('wal');
-    expect(recordedMigrationVersions(migrated)).toEqual([1]);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
   });
 
   it('refuses a version newer than it supports without changing the schema or journal mode', () => {
@@ -586,13 +621,13 @@ describe('workspace schema ledger (002 §3.2)', () => {
     migrationClients.add(raw);
     raw.exec(`
       CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY CHECK (version > 0));
-      INSERT INTO agentmonitors_migrations VALUES (1), (2);
+      INSERT INTO agentmonitors_migrations VALUES (1), (2), (3);
       CREATE TABLE future_data (value TEXT);
       INSERT INTO future_data VALUES ('retained');
     `);
     const before = retainedMigrationState(raw);
     expect(() => migrationClient(filename)).toThrow(
-      'schema version 2, newer than the supported version 1',
+      'schema version 3, newer than the supported version 2',
     );
     expect(retainedMigrationState(raw)).toEqual(before);
   });
@@ -608,7 +643,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
       writer.exec(`
         BEGIN IMMEDIATE;
         ALTER TABLE monitor_events RENAME COLUMN title TO future_title;
-        INSERT INTO agentmonitors_migrations VALUES (2);
+        INSERT INTO agentmonitors_migrations VALUES (3);
       `);
 
       let observedSetupBusy: unknown;
@@ -646,12 +681,12 @@ describe('workspace schema ledger (002 §3.2)', () => {
       }
 
       expect(() => migrationClient(filename)).toThrow(
-        'schema version 2, newer than the supported version 1',
+        'schema version 3, newer than the supported version 2',
       );
       if (mode === 'delete') {
         expect(observedSetupBusy).toMatchObject({ code: 'SQLITE_BUSY' });
       }
-      expect(recordedMigrationVersions(writer)).toEqual([1, 2]);
+      expect(recordedMigrationVersions(writer)).toEqual([1, 2, 3]);
       expect(columnNames(filename, 'monitor_events')).toContain('future_title');
       expect(writer.pragma('user_version', { simple: true })).toBe(0);
     },
@@ -990,7 +1025,7 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
           expect(after.metadata[name]).toEqual(value);
         }
       }
-      expect(recordedMigrationVersions(migrated)).toEqual([1]);
+      expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
       expect(after.data['retained_audit']).toEqual([]);
       expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
       expect(migrated.pragma('foreign_key_check')).toEqual([]);

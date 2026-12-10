@@ -40,18 +40,11 @@ Approximate mapping from the prior single-page draft:
 | Validation implications                 | [004-validation-testing.md](./004-validation-testing.md) |
 | CLI commands                            | [005-cli-reference.md](./005-cli-reference.md)           |
 
-## 3. Runtime vs Inbox Clarification
+## 3. Runtime delivery storage
 
-The biggest structural clarification this spec set introduces is the split between:
-
-- the runtime/session event pipeline, and
-- the legacy inbox item lifecycle.
-
-Avoid prose that collapses those into one system unless the code is later changed to make
-that statement true. Current source-of-truth wording:
-
-- `monitor_events` + `session_event_state` are the primary runtime delivery path.
-- `inbox_items` is still implemented and public, but separate.
+`monitor_events` and `session_event_state` hold event history and per-session delivery state.
+The numbered migration in [002 §3.2](./002-runtime-delivery.md#32-workspace-database-schema-versions-current)
+removes the retired `inbox_items` table from either database location.
 
 ## 4. Current Implementation Gaps That Must Stay Explicit
 

@@ -4,7 +4,7 @@
  * RuntimeStore surface.
  */
 import type { Database } from 'better-sqlite3';
-import type { InboxDb } from '../inbox/db.js';
+import type { RuntimeDb } from '../storage/db.js';
 import { eventTagsError, readEventTags } from './event-tags.js';
 import { POST_MONITOR_ID } from './message-policy.js';
 import {
@@ -26,8 +26,8 @@ import {
 const connections = new WeakMap<object, Database>();
 
 /** Bind a store to its existing driver; never open a second descriptor. @internal */
-export function registerStoreWriter(store: object, db: InboxDb): void {
-  // InboxDb erases the Drizzle driver from its public API; this is the same
+export function registerStoreWriter(store: object, db: RuntimeDb): void {
+  // RuntimeDb erases the Drizzle driver from its public API; this is the same
   // concrete connection owned by RuntimeStore, not a separately opened handle.
   connections.set(store, (db as unknown as { $client: Database }).$client);
 }

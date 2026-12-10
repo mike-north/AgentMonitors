@@ -17,8 +17,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
-import { createDb, type InboxDb } from '../inbox/db.js';
-import { agentSessions } from '../inbox/schema.js';
+import { createDb, type RuntimeDb } from '../storage/db.js';
+import { agentSessions } from '../storage/schema.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationContext,
@@ -115,7 +115,7 @@ interface Harness {
   registry: SourceRegistry;
   workspace: string;
   monitorsDir: string;
-  db: InboxDb;
+  db: RuntimeDb;
 }
 
 function makeHarness(
@@ -148,7 +148,11 @@ function makeHarness(
  * wall time, not injectable). Writes directly through the same drizzle handle
  * the store uses internally.
  */
-function backdateLastActive(db: InboxDb, sessionId: string, when: Date): void {
+function backdateLastActive(
+  db: RuntimeDb,
+  sessionId: string,
+  when: Date,
+): void {
   (db as unknown as BetterSQLite3Database)
     .update(agentSessions)
     .set({ lastActiveAt: when, updatedAt: when })

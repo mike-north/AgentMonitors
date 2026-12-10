@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
-import { restoreUnversionedDatabase } from '../inbox/fixtures/unversioned-database.js';
+import { createDb } from '../storage/db.js';
+import { restoreUnversionedDatabase } from '../storage/fixtures/unversioned-database.js';
 import { RuntimeStore } from './store.js';
 
 it.each([
