@@ -358,8 +358,12 @@ A sidecar that appears after open is visible to a later sweep. An older daemon c
 to its own journal. The sweep applies the same owner and signal checks to both stores, and it
 writes PID hints and retires lives in the store that already contains them. Legacy rows and
 historical receipts are never copied. Once its lives are retired, the old file stays in place.
-If the legacy journal cannot be read, the sweep records an incomplete receipt and withholds
-cleanup because it cannot account for every owner.
+The sweep recognizes the workspace database only once if the sidecar is an alias of that file.
+A life recorded in two distinct journals gets one abstention and makes the sweep incomplete.
+Both copies and their hints are retained, and neither copy authorizes cleanup for that life.
+If the legacy journal cannot be read, or its life and PID records are exposed through views,
+the sweep records an incomplete receipt and withholds cleanup because it cannot account for
+every owner.
 
 On macOS, that same pre-spawn admission commits the canonical path, unsigned device and inode
 of a fresh, exclusively created `0600` regular file in the journal's owner-only

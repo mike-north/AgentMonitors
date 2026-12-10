@@ -26,7 +26,10 @@ import {
   readCommandMarks,
   readCommandTerminal,
 } from './command-process-marks.js';
-import { readProcessTable } from './process-table.js';
+import {
+  readProcessTable,
+  type ProcessIdentityRecord,
+} from './process-table.js';
 
 vi.mock('./process-table.js', () => ({ readProcessTable: vi.fn() }));
 vi.mock('./command-process-marks.js', () => ({
@@ -368,6 +371,138 @@ it('reports a failed legacy read as incomplete and leaves the workspace usable',
   expect(readFileSync(`${filename}.commands.sqlite`, 'utf8')).toBe(
     'invalid sidecar',
   );
+});
+
+it('rejects unrelated views before reconciliation and completes the workspace receipt', async () => {
+  const unrelated = new Database(`${filename}.commands.sqlite`);
+  connections.push(unrelated);
+  unrelated.exec(`
+    CREATE TABLE inventory (life TEXT, workspace TEXT, boot TEXT, owner TEXT);
+    CREATE VIEW command_lives AS SELECT * FROM inventory;
+    CREATE VIEW command_pids AS SELECT life, 12002 AS pid FROM inventory;
+  `);
+  unrelated
+    .prepare('INSERT INTO inventory VALUES (?, ?, ?, ?)')
+    .run(legacyLife, workspace, 'earlier-boot', 'null');
+
+  const journal = openJournal();
+  const receipt = await journal.sweep();
+  expect(receipt).toMatchObject({
+    status: 'incomplete',
+    outcomes: [
+      {
+        status: 'abstained',
+        reason: expect.stringContaining(
+          'expected command_lives and command_pids tables',
+        ),
+      },
+    ],
+  });
+  const current = workspaceReader();
+  expect(
+    current.prepare('SELECT result FROM restart_sweeps').pluck().all(),
+  ).toEqual([JSON.stringify(receipt)]);
+  expect(await journal.environment()).toHaveProperty(
+    'AGENTMONITORS_COMMAND_LIFE',
+  );
+  expect(lives(unrelated)).toEqual([legacyLife]);
+  expect(
+    unrelated.prepare('SELECT pid FROM command_pids').pluck().all(),
+  ).toEqual([12002]);
+});
+
+function recordLife(db: Database.Database, owner: ProcessIdentityRecord): void {
+  db.prepare(
+    'INSERT INTO command_lives (life, workspace, boot, owner) VALUES (?, ?, ?, ?)',
+  ).run(legacyLife, workspace, boot, JSON.stringify(owner));
+}
+
+it('records one abstention and preserves both copies of a repeated life and PID hint', async () => {
+  const journal = openJournal();
+  const current = workspaceReader();
+  const legacy = legacyDatabase();
+  for (const store of [current, legacy]) {
+    recordLife(store, { pid: 12003, pgid: 12003, startTime: 'dead owner' });
+    store
+      .prepare('INSERT INTO command_pids VALUES (?, ?)')
+      .run(legacyLife, 12002);
+  }
+  expect(await journal.sweep()).toMatchObject({
+    status: 'incomplete',
+    outcomes: [
+      {
+        life: legacyLife,
+        status: 'abstained',
+        reason: expect.stringContaining('both journals'),
+      },
+    ],
+  });
+  for (const store of [current, legacy]) {
+    expect(lives(store)).toEqual([legacyLife]);
+    expect(store.prepare('SELECT pid FROM command_pids').pluck().all()).toEqual(
+      [12002],
+    );
+  }
+});
+
+it.skipIf(process.platform === 'win32')(
+  'reconciles a sidecar symlink to the workspace database only once',
+  async () => {
+    const journal = openJournal();
+    const owner = { pid: 12001, pgid: 12001, startTime: 'running owner' };
+    recordLife(workspaceReader(), owner);
+    symlinkSync(filename, `${filename}.commands.sqlite`);
+    vi.mocked(readProcessTable).mockResolvedValue({
+      supported: true,
+      processes: [owner],
+    });
+
+    expect(await journal.sweep()).toMatchObject({
+      status: 'complete',
+      outcomes: [{ life: legacyLife, pid: owner.pid, status: 'owner-alive' }],
+    });
+  },
+);
+
+it('withholds signals when a repeated life has a live owner in the legacy journal', async () => {
+  const journal = openJournal();
+  const current = workspaceReader();
+  const legacy = legacyDatabase();
+  const liveOwner = { pid: 12001, pgid: 12001, startTime: 'running owner' };
+  const worker = { pid: 12002, pgid: 12002, startTime: 'running worker' };
+  recordLife(current, { pid: 12003, pgid: 12003, startTime: 'dead owner' });
+  recordLife(legacy, liveOwner);
+  vi.mocked(readProcessTable).mockResolvedValue({
+    supported: true,
+    processes: [liveOwner, worker],
+  });
+  vi.mocked(readCommandMarks).mockResolvedValue({
+    supported: true,
+    marks: new Map([[worker.pid, legacyLife]]),
+  });
+  vi.mocked(readCommandTerminal).mockImplementation(async ({ pid }) =>
+    pid === liveOwner.pid ? 'running' : 'terminated',
+  );
+
+  const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+  try {
+    const receipt = await journal.sweep();
+    expect(kill).not.toHaveBeenCalled();
+    expect(receipt).toMatchObject({
+      status: 'incomplete',
+      outcomes: [
+        {
+          life: legacyLife,
+          status: 'abstained',
+          reason: expect.stringContaining('both journals'),
+        },
+      ],
+    });
+    expect(lives(current)).toEqual([legacyLife]);
+    expect(lives(legacy)).toEqual([legacyLife]);
+  } finally {
+    kill.mockRestore();
+  }
 });
 
 it('keeps command writes FULL-synchronous on their own workspace connection', () => {

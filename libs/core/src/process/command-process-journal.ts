@@ -81,8 +81,9 @@ const identitySchema = z.object({
   pgid: z.number().int(),
   startTime: z.string(),
 });
+const lifeIdSchema = z.uuid();
 const lifeSchema = z.object({
-  life: z.uuid(),
+  life: lifeIdSchema,
   boot: z.string(),
   vnode: z.string().nullable().optional(),
   owner: z.string().transform((value, context) => {
@@ -97,6 +98,7 @@ const lifeSchema = z.object({
 const pidSchema = z.object({ pid: z.number().int().positive() });
 
 interface IJournalLife {
+  readonly life: string | undefined;
   readonly source: Database.Database;
   readonly tokenDirectory: string | undefined;
   readonly row: ReturnType<typeof lifeSchema.safeParse>;
@@ -286,7 +288,12 @@ export class CommandProcessJournal implements CommandProcessOwner {
       const legacyPath = this.legacyPath;
       if (legacyPath !== undefined) {
         try {
-          legacy = readLegacyJournal(legacyPath, this.workspace, this.life);
+          legacy = readLegacyJournal(
+            legacyPath,
+            this.sql.name,
+            this.workspace,
+            this.life,
+          );
           if (legacy !== undefined) lives.push(...legacy.lives);
         } catch (error) {
           const message =
@@ -294,11 +301,12 @@ export class CommandProcessJournal implements CommandProcessOwner {
           legacyFailure = `Legacy command journal ${legacyPath}: ${message}`;
         }
       }
-      // Only validated lives in this workspace contribute vnode proof (008 §4.2).
+      const duplicates = duplicateJournalLives(lives);
+      // Only validated, unique lives contribute vnode proof (008 §4.2).
       const tokens: CommandLifeToken[] = [];
       if (process.platform === 'darwin' && legacyFailure === undefined) {
         for (const { row, tokenDirectory } of lives) {
-          if (!row.success) continue;
+          if (!row.success || duplicates.has(row.data.life)) continue;
           const token = this.recordedToken(
             row.data.life,
             row.data.vnode,
@@ -308,7 +316,7 @@ export class CommandProcessJournal implements CommandProcessOwner {
         }
       }
       return await withDarwinCommandMarkReader(
-        () => this.reconcile(lives, legacyFailure),
+        () => this.reconcile(lives, duplicates, legacyFailure),
         tokens,
       );
     } finally {
@@ -339,10 +347,15 @@ export class CommandProcessJournal implements CommandProcessOwner {
 
   /** One reconciliation scope retains a single helper while every gate still reads fresh evidence. */
   private async reconcile(
-    lives: Readonly<ReturnType<typeof readJournalLives>>,
+    lives: readonly IJournalLife[],
+    duplicates: ReadonlySet<string>,
     legacyFailure: string | undefined,
   ): Promise<RestartSweepResult> {
-    const outcomes: RestartSweepOutcome[] = [];
+    const outcomes: RestartSweepOutcome[] = Array.from(duplicates, (life) => ({
+      status: 'abstained',
+      life,
+      reason: 'Command life is recorded in both journals',
+    }));
     const startedAt = new Date().toISOString();
     const receipt = this.sql
       .prepare('INSERT INTO restart_sweeps(workspace,result) VALUES(?,?)')
@@ -446,7 +459,8 @@ export class CommandProcessJournal implements CommandProcessOwner {
         .filter(([, state]) => state !== 'terminated')
         .map(([pid]) => pid),
     );
-    for (const { row: parsed, source, tokenDirectory } of lives) {
+    for (const { life, row: parsed, source, tokenDirectory } of lives) {
+      if (life !== undefined && duplicates.has(life)) continue;
       if (!parsed.success) {
         complete = false;
         outcomes.push({
@@ -1108,8 +1122,22 @@ export class CommandProcessJournal implements CommandProcessOwner {
       }
       save('running');
     }
-    return finish(complete ? 'complete' : 'incomplete');
+    return finish(
+      complete && duplicates.size === 0 ? 'complete' : 'incomplete',
+    );
   }
+}
+
+/** A repeated life cannot authorize cleanup from either store (008 §4.2). */
+function duplicateJournalLives(lives: readonly IJournalLife[]): Set<string> {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { life } of lives) {
+    if (life === undefined) continue;
+    if (seen.has(life)) duplicates.add(life);
+    seen.add(life);
+  }
+  return duplicates;
 }
 
 /** Life records retain their original write and retirement authority (008 §4.2). */
@@ -1121,32 +1149,60 @@ function readJournalLives(
   vnodeColumn: 'vnode' | 'NULL' = 'vnode',
 ): IJournalLife[] {
   return source
-    .prepare(
+    .prepare<[string, string], { life: unknown }>(
       `SELECT life, boot, owner, ${vnodeColumn} AS vnode FROM command_lives WHERE workspace = ? AND life != ?`,
     )
     .all(workspace, currentLife)
-    .map((raw) => ({ source, tokenDirectory, row: lifeSchema.safeParse(raw) }));
+    .map((raw) => ({
+      life: lifeIdSchema.safeParse(raw.life).data,
+      source,
+      tokenDirectory,
+      row: lifeSchema.safeParse(raw),
+    }));
 }
 
 /** Open only the configured sidecar. SQLite can recover its rollback journal before reading (008 §4.2). */
 function readLegacyJournal(
   filename: string,
+  workspaceFilename: string,
   workspace: string,
   currentLife: string,
 ) {
-  const file = statSync(filename, { throwIfNoEntry: false });
+  const file = statSync(filename, { bigint: true, throwIfNoEntry: false });
   if (file === undefined) return undefined;
   if (!file.isFile()) throw new Error('expected a regular file');
+
+  // An alias of the open workspace database supplies no additional journal (008 §4.2).
+  const workspaceFile = statSync(workspaceFilename, {
+    bigint: true,
+    throwIfNoEntry: false,
+  });
+  if (
+    workspaceFile !== undefined &&
+    file.ino !== 0n &&
+    file.ino === workspaceFile.ino &&
+    file.dev === workspaceFile.dev
+  )
+    return undefined;
 
   return withRestrictedUmask(() => {
     // A missing sidecar stays absent even if it disappears after stat (008 §4.2).
     const source = new Database(filename, { fileMustExist: true });
     try {
       source.pragma('synchronous = FULL');
+      const tables = source
+        .prepare<[], { type: string }>(
+          `SELECT type FROM pragma_table_list
+           WHERE schema = 'main' AND name IN ('command_lives', 'command_pids')`,
+        )
+        .all();
+      if (tables.length === 0) return { source, lives: [] };
+      if (tables.length !== 2 || tables.some(({ type }) => type !== 'table')) {
+        throw new Error('expected command_lives and command_pids tables');
+      }
       const columns = z
         .array(z.object({ name: z.string() }))
         .parse(source.pragma('table_info(command_lives)'));
-      if (columns.length === 0) return { source, lives: [] };
       const directory = path.join(
         realpathSync(path.dirname(filename)),
         `${path.basename(filename)}.tokens`,
