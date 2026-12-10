@@ -955,6 +955,16 @@ rebuild and trigger restoration boundaries must roll back the whole original sch
 rows, indexes, trigger definitions and metadata; tests inject real SQLite DDL rather
 than a fabricated error or public fault-injection API.
 
+Workspace schema ledger tests (002 §3.2) require a fresh open and each released shape to reach version 1.
+Pre-ledger databases with arbitrary SQLite `user_version` values retain their headers and rows.
+A case-insensitive ledger name collision with an incompatible schema is refused without changing
+the operator table, workspace schema, or retained rows. A correctly shaped ledger with a
+mixed-case name remains readable on reopen.
+A current open applies no migrations. A newer ledger is refused both when already committed and when
+another connection commits during a rollback-to-WAL transition or before the opener takes the writer
+lock in WAL mode. The first open retries a WAL transition that encounters a busy reader. A native
+rebuild fault rolls back migration 1 with version 0 intact.
+
 `inbox/db.released-shapes.test.ts` requires opening a database in each `monitor_events` /
 `monitor_snapshots` layout a released version created (0.0.1–0.3.0 with `event_kind`,
 0.4.0–0.8.0, 0.9.0–0.13.0 with `baseline_strategy`) to succeed with every event and

@@ -1689,6 +1689,26 @@ than warning and continuing); tests:
 `daemon-ipc.test.ts`, `detached-spawn.test.ts`, `open-log-fd-fail-closed.test.ts`, and the
 real-binary UAT in `apps/cli/src/commands/cli.integration.test.ts`.
 
+### 3.2 Workspace database schema versions (_current_)
+
+The `agentmonitors_migrations` table records one row per committed migration. Its single column is
+`version INTEGER PRIMARY KEY CHECK (version > 0)`. Openers look up the name case-insensitively and
+MUST refuse an incompatible schema at that name before applying any migration. A database without
+the ledger name starts at version 0 regardless of its SQLite `user_version` header. Migration 1
+preserves that header and applies the existing schema probes and rebuilds to establish the runtime
+baseline. Subsequent schema changes MUST append a numbered migration.
+
+After setting up the connection, every opener MUST check the ledger under an immediate writer
+transaction, including when the initial check found the current version. Each pending migration
+commits its changes with its ledger entry. A failed migration leaves its starting version intact.
+Concurrent openers resume at the last committed version. Opening a current database applies no
+migrations. Opening a newer database MUST report the path and both version numbers.
+
+For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
+fails. A later successful open commits both rebuilds and version 1. `inbox/db.migration.test.ts`
+checks rollback, fresh and current opens, and future-version refusal. `inbox/db.released-shapes.test.ts`
+exercises released schemas and their retained rows.
+
 ## 4. Notify Dispatch
 
 Notify dispatch converts observations returned by a source into emitted observations that should become durable events.

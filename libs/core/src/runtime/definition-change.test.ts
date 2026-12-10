@@ -17,6 +17,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { createDb } from '../inbox/db.js';
+import { restoreUnversionedDatabase } from '../inbox/fixtures/unversioned-database.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationResult,
@@ -518,6 +519,7 @@ describe('explain reports pending events that predate the current definition (is
     // with the already-materialized row still in it.
     const dbFile = path.join(fixture.rootDir, 'agentmon.db');
     const raw = new Database(dbFile);
+    restoreUnversionedDatabase(raw);
     raw.exec('ALTER TABLE monitor_events DROP COLUMN definition_fingerprint');
     expect(
       raw

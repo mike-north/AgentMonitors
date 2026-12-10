@@ -29,6 +29,10 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RuntimeStore } from '../runtime/store.js';
 import { createDb } from './db.js';
+import {
+  recordedMigrationVersions,
+  restoreUnversionedDatabase,
+} from './fixtures/unversioned-database.js';
 
 const sql = String.raw;
 
@@ -359,6 +363,7 @@ describe('opening a database written by a released version (#569)', () => {
     original.close();
 
     const migrated = openWithCurrentCode(dbPath);
+    expect(recordedMigrationVersions(migrated)).toEqual([1]);
 
     // Every seeded value survives in its own column; the only additions are the
     // private order key (rowid order, 002 §5.2) and columns added after it.
@@ -402,12 +407,76 @@ describe('opening a database written by a released version (#569)', () => {
 
     // Reopening is a no-op: nothing is rebuilt twice.
     const reopened = openWithCurrentCode(dbPath);
+    expect(recordedMigrationVersions(reopened)).toEqual([1]);
     expect(rowsByRowid(reopened, 'monitor_events')).toHaveLength(
       shape.events.length + 1,
     );
     expectObjectsSurvive(objectsBefore, explicitSchemaObjects(reopened));
     expectVerifyArtifactSchema(reopened);
   });
+
+  it.each([1, 41])(
+    'migrates a released database with an unrelated user_version of %i',
+    (headerVersion) => {
+      const dbPath = tempDbPath();
+      const shape = shapeNamed('0.0.1–0.3.0 with event_kind');
+      seedReleasedShape(dbPath, {
+        ...shape,
+        extraDDL: `PRAGMA user_version = ${String(headerVersion)}`,
+      });
+
+      const db = createDb(dbPath);
+      const events = new RuntimeStore(db).listEvents();
+      expect(events).toHaveLength(shape.events.length);
+      expect(events).toEqual(
+        expect.arrayContaining(
+          shape.events.map(({ id, title }) =>
+            expect.objectContaining({ id, title }),
+          ),
+        ),
+      );
+      const persisted = rawClient(dbPath);
+      expect(recordedMigrationVersions(persisted)).toEqual([1]);
+      expect(persisted.pragma('user_version', { simple: true })).toBe(
+        headerVersion,
+      );
+    },
+  );
+
+  it.each([
+    ['agentmonitors_migrations', 1],
+    ['AgentMonitors_Migrations', 7],
+  ] as const)(
+    'refuses the pre-ledger table %s without writing to the database',
+    (table, operatorVersion) => {
+      const dbPath = tempDbPath();
+      seedReleasedShape(dbPath, {
+        ...shapeNamed('0.0.1–0.3.0 with event_kind'),
+        extraDDL: `
+          CREATE TABLE ${table} (
+            version INTEGER PRIMARY KEY,
+            applied_by TEXT DEFAULT 'operator'
+          );
+          INSERT INTO ${table} (version) VALUES (${String(operatorVersion)});
+        `,
+      });
+
+      const observer = rawClient(dbPath);
+      const readState = () => ({
+        schema: observer
+          .prepare('SELECT * FROM sqlite_schema ORDER BY name')
+          .all(),
+        events: rowsByRowid(observer, 'monitor_events'),
+        operatorRows: rowsByRowid(observer, table),
+        journalMode: observer.pragma('journal_mode', { simple: true }),
+      });
+      const before = readState();
+      expect(() => openWithCurrentCode(dbPath)).toThrow(
+        `unexpected schema for migration ledger table ${table}`,
+      );
+      expect(readState()).toEqual(before);
+    },
+  );
 
   it('carries a legacy-only column with its declared type and default, relaxing a NOT NULL that has no default', () => {
     const dbPath = tempDbPath();
@@ -1008,6 +1077,7 @@ describe('opening session_object_cursor written by a released version (002 §1.1
     const older = insert('a1', 1);
     const newer = insert('a2', 2);
     const client = rawClient(dbPath);
+    restoreUnversionedDatabase(client);
     client.exec(sql`
       DELETE FROM session_object_cursor;
       ALTER TABLE session_object_cursor DROP COLUMN baseline_event_created_at;

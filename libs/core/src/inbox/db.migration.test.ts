@@ -29,6 +29,10 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from './db.js';
+import {
+  recordedMigrationVersions,
+  restoreUnversionedDatabase,
+} from './fixtures/unversioned-database.js';
 import { RuntimeStore } from '../runtime/store.js';
 
 const tempRoots: string[] = [];
@@ -385,9 +389,7 @@ describe('monitor_state / observation_history workspace migration (#345 / #307)'
       },
     ]);
 
-    // First open migrates; second open re-runs the migration path against the
-    // already-migrated schema. This is the same code two concurrent first-opens
-    // race on, serialized by the immediate transaction — it must be a no-op.
+    // The first open upgrades the store. The second uses the committed schema.
     createDb(dbPath);
     const store = new RuntimeStore(createDb(dbPath));
 
@@ -504,6 +506,158 @@ function migrationClient(dbPath: string): Database.Database {
   return client;
 }
 
+describe('workspace schema ledger (002 §3.2)', () => {
+  it('commits migration 1 on a fresh database and reopens without applying more migrations', () => {
+    const filename = tempDbPath();
+    const first = migrationClient(filename);
+    expect(recordedMigrationVersions(first)).toEqual([1]);
+    expect(first.prepare('SELECT * FROM inbox_items').all()).toEqual([]);
+
+    const before = retainedMigrationState(first);
+    const reopened = migrationClient(filename);
+    expect(retainedMigrationState(reopened)).toEqual(before);
+  });
+
+  it('reopens a correctly shaped ledger with a mixed-case name', () => {
+    const filename = tempDbPath();
+    const first = migrationClient(filename);
+    first.exec(`
+      ALTER TABLE agentmonitors_migrations RENAME TO ledger_before_rename;
+      ALTER TABLE ledger_before_rename RENAME TO AgentMonitors_Migrations;
+    `);
+    const before = retainedMigrationState(first);
+    const reopened = migrationClient(filename);
+    expect(recordedMigrationVersions(reopened)).toEqual([1]);
+    expect(retainedMigrationState(reopened)).toEqual(before);
+  });
+
+  it('refuses a ledger missing the positive version constraint', () => {
+    const filename = tempDbPath();
+    const raw = new Database(filename);
+    migrationClients.add(raw);
+    raw.exec(`
+      CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY);
+      INSERT INTO agentmonitors_migrations VALUES (1);
+    `);
+    const before = retainedMigrationState(raw);
+    expect(() => migrationClient(filename)).toThrow(
+      'unexpected schema for migration ledger table agentmonitors_migrations',
+    );
+    expect(retainedMigrationState(raw)).toEqual(before);
+  });
+
+  it('retries the WAL transition after a competing reader releases its lock', () => {
+    const filename = tempDbPath();
+    const reader = new Database(filename);
+    migrationClients.add(reader);
+    reader.exec('CREATE TABLE legacy_probe (value TEXT); BEGIN');
+    reader.prepare('SELECT value FROM legacy_probe').all();
+
+    const nativePragma = Database.prototype.pragma;
+    let contention: unknown;
+    vi.spyOn(Database.prototype, 'pragma').mockImplementation(function (
+      this: Database.Database,
+      ...args: Parameters<Database.Database['pragma']>
+    ) {
+      if (args[0] !== 'journal_mode = WAL' || !reader.inTransaction) {
+        return nativePragma.apply(this, args);
+      }
+      nativePragma.call(this, 'busy_timeout = 0');
+      try {
+        return nativePragma.apply(this, args);
+      } catch (error) {
+        contention = error;
+        throw error;
+      } finally {
+        reader.exec('ROLLBACK');
+        nativePragma.call(this, 'busy_timeout = 5000');
+      }
+    });
+
+    const migrated = migrationClient(filename);
+    expect(contention).toMatchObject({ code: 'SQLITE_BUSY' });
+    expect(migrated.pragma('journal_mode', { simple: true })).toBe('wal');
+    expect(recordedMigrationVersions(migrated)).toEqual([1]);
+  });
+
+  it('refuses a version newer than it supports without changing the schema or journal mode', () => {
+    const filename = tempDbPath();
+    const raw = new Database(filename);
+    migrationClients.add(raw);
+    raw.exec(`
+      CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY CHECK (version > 0));
+      INSERT INTO agentmonitors_migrations VALUES (1), (2);
+      CREATE TABLE future_data (value TEXT);
+      INSERT INTO future_data VALUES ('retained');
+    `);
+    const before = retainedMigrationState(raw);
+    expect(() => migrationClient(filename)).toThrow(
+      'schema version 2, newer than the supported version 1',
+    );
+    expect(retainedMigrationState(raw)).toEqual(before);
+  });
+
+  it.each(['delete', 'wal'] as const)(
+    'refuses a newer migration committed while opening from %s mode',
+    (mode) => {
+      const filename = tempDbPath();
+      migrationClient(filename).close();
+      const writer = new Database(filename);
+      migrationClients.add(writer);
+      writer.pragma(`journal_mode = ${mode}`);
+      writer.exec(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE monitor_events RENAME COLUMN title TO future_title;
+        INSERT INTO agentmonitors_migrations VALUES (2);
+      `);
+
+      let observedSetupBusy: unknown;
+      if (mode === 'delete') {
+        const nativePragma = Database.prototype.pragma;
+        vi.spyOn(Database.prototype, 'pragma').mockImplementation(function (
+          this: Database.Database,
+          ...args: Parameters<Database.Database['pragma']>
+        ) {
+          migrationClients.add(this);
+          if (args[0] !== 'journal_mode = WAL' || !writer.inTransaction) {
+            return nativePragma.apply(this, args);
+          }
+          nativePragma.call(this, 'busy_timeout = 0');
+          try {
+            return nativePragma.apply(this, args);
+          } catch (error) {
+            observedSetupBusy = error;
+            throw error;
+          } finally {
+            writer.exec('COMMIT');
+            nativePragma.call(this, 'busy_timeout = 5000');
+          }
+        });
+      } else {
+        const nativeTransaction = Database.prototype.transaction;
+        vi.spyOn(Database.prototype, 'transaction').mockImplementation(
+          function (this: Database.Database, callback) {
+            migrationClients.add(this);
+            // Let the newer migration commit before the opener takes its writer lock.
+            if (writer.inTransaction) writer.exec('COMMIT');
+            return nativeTransaction.call(this, callback);
+          },
+        );
+      }
+
+      expect(() => migrationClient(filename)).toThrow(
+        'schema version 2, newer than the supported version 1',
+      );
+      if (mode === 'delete') {
+        expect(observedSetupBusy).toMatchObject({ code: 'SQLITE_BUSY' });
+      }
+      expect(recordedMigrationVersions(writer)).toEqual([1, 2]);
+      expect(columnNames(filename, 'monitor_events')).toContain('future_title');
+      expect(writer.pragma('user_version', { simple: true })).toBe(0);
+    },
+  );
+});
+
 /** Capture supplied durable input for equality checks; this is not a generated expected-output snapshot. */
 function retainedMigrationState(client: Database.Database) {
   const schema = client
@@ -547,6 +701,7 @@ function seedTriggerMigration(
   fixture: ITriggerMigrationCase,
 ): void {
   const client = migrationClient(dbPath);
+  restoreUnversionedDatabase(client);
   if (fixture.legacy === 'both' || fixture.legacy === 'events') {
     client.exec(`DROP TABLE monitor_events; ${legacyEventsDDL}`);
   }
@@ -831,9 +986,11 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
         );
       }
       for (const [name, value] of Object.entries(before.metadata)) {
-        if (name !== 'schema_version')
+        if (name !== 'schema_version') {
           expect(after.metadata[name]).toEqual(value);
+        }
       }
+      expect(recordedMigrationVersions(migrated)).toEqual([1]);
       expect(after.data['retained_audit']).toEqual([]);
       expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
       expect(migrated.pragma('foreign_key_check')).toEqual([]);

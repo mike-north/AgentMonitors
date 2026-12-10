@@ -13,6 +13,7 @@ import Database from 'better-sqlite3';
 import { decodeTime } from 'ulid';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from '../inbox/db.js';
+import { restoreUnversionedDatabase } from '../inbox/fixtures/unversioned-database.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { RuntimeStore, computeNetCollapseView } from './store.js';
@@ -156,6 +157,7 @@ async function commitPair(dbPath: string): Promise<string[]> {
 
 /** Exact pre-sequence event shape, with its logical references left in place. */
 function restoreLegacyEvents(client: Database.Database): void {
+  restoreUnversionedDatabase(client);
   client.exec(`
     CREATE TABLE legacy_events (
       id TEXT PRIMARY KEY, workspace_path TEXT, monitor_id TEXT NOT NULL,
