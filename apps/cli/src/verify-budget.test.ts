@@ -22,6 +22,7 @@ import {
   deriveScratchTriggerPath,
   isLiteralGlob,
   resolveSettleMs,
+  withVerifyBudgetFloor,
 } from './verify-budget.js';
 import { registerCoreSources } from './sources.js';
 
@@ -292,6 +293,30 @@ describe('computeVerifyBudget', () => {
     // The real end-to-end delivery (interval + default settle + claim-settle)
     // is 60_000ms; the budget must be at least that, with margin to spare.
     expect(budget.detectMs).toBeGreaterThanOrEqual(60_000);
+  });
+});
+
+describe('workspace verify budget floor', () => {
+  it('keeps the larger allowance for each phase independently', () => {
+    const monitor = monitorFrom(
+      "watch:\n  type: file-fingerprint\n  globs: ['*.md']",
+    );
+    const conservative = computeVerifyBudget(monitor, { intervalMs: 300_000 });
+    const daemon = computeVerifyBudget(monitor, {
+      intervalMs: 1_000,
+      pollMs: 120_000,
+    });
+    if (!conservative || !daemon) throw new Error('Expected interval budgets');
+
+    expect(withVerifyBudgetFloor(daemon, conservative)).toMatchObject({
+      intervalMs: 1_000,
+      baselineMs: 375_000,
+      detectMs: 375_000,
+      noChangeConfirmMs: 675_000,
+      postObserveBudgetMs: 125_000,
+      scratchSuppressTtlMs: 675_000,
+      totalMs: 1_175_000,
+    });
   });
 });
 

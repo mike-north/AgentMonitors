@@ -3239,10 +3239,10 @@ The reply resolves the monitor against the daemon's own sources and monitor dire
 the daemon's configured `--poll-ms`. Each acquisition in the budget includes one wake interval, and
 the materialization budget allows another wake to release a settled notification. For example, a
 30-second monitor with a 120-second wake interval budgets up to 150 seconds per acquisition before
-margin. The default observe window is the larger of the daemon-derived window and the earlier
-window based on authored timing and a five-minute default. This preserves time for notifications
-when the daemon runs a different monitor definition. If timing is unavailable, the earlier budget
-applies. Isolated runs use the CLI's bundled source defaults.
+margin. For each phase, the earlier budget based on authored timing and a five-minute default
+sets a minimum. The baseline, trigger, observe, materialization, delivery, and scratch cleanup
+each use the larger of their daemon-derived and earlier allowances. If timing is unavailable,
+the earlier budget applies. Isolated runs use the CLI's bundled source defaults.
 
 Cron monitors require `--timeout-ms`. This value budgets each phase independently. Allow time
 for a matching window in both baseline and detection, including notify and claim settling.

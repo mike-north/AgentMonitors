@@ -27,6 +27,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer, type Server as HttpServer } from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
@@ -664,13 +665,13 @@ describe('agentmonitors verify --use-workspace-daemon (issues #407/#418)', () =>
     args: string[],
     cwd: string,
     env: Record<string, string>,
-    nodeArgs: string[] = [],
+    { nodeArgs = [], timeout }: { nodeArgs?: string[]; timeout?: number } = {},
   ): Promise<RunResult> {
     return new Promise((resolve) => {
       execFile(
         CLI[0],
         [...nodeArgs, CLI[1], ...args],
-        { encoding: 'utf-8', env, cwd },
+        { encoding: 'utf-8', env, cwd, timeout },
         (error, stdout, stderr) => {
           const status = (error as { code?: unknown } | null)?.code;
           resolve({
@@ -714,9 +715,30 @@ describe('agentmonitors verify --use-workspace-daemon (issues #407/#418)', () =>
         "cadence:\n  interval: '10s'\nnotify:\n  strategy: debounce\n  settle-for: '90s'",
       expectedBudgetSeconds: 675,
     },
+    {
+      scenario: 'a daemon with a slow API baseline',
+      legacy: false,
+      pollMs: 1_000,
+      daemonSettings: "cadence:\n  interval: '1s'",
+      baselineDelayMs: 11_000,
+    },
+    {
+      scenario: 'a daemon with a slow trigger command',
+      legacy: false,
+      pollMs: 1_000,
+      daemonSettings: "cadence:\n  interval: '1s'",
+      triggerCmd: 'sleep 12 && printf changed >> watched.md',
+    },
   ])(
     'waits for a real observation from $scenario',
-    async ({ legacy, pollMs, daemonSettings, expectedBudgetSeconds }) => {
+    async ({
+      legacy,
+      pollMs,
+      daemonSettings,
+      expectedBudgetSeconds,
+      baselineDelayMs,
+      triggerCmd = 'printf changed >> watched.md',
+    }) => {
       const ws = mkdtempSync(path.join(tempDir, 'timing-'));
       const socketDir = mkdtempSync(path.join(tmpdir(), 'amt-'));
       const socketPath = path.join(socketDir, 'd.sock');
@@ -730,12 +752,14 @@ describe('agentmonitors verify --use-workspace-daemon (issues #407/#418)', () =>
         AGENTMONITORS_SOCKET: socketPath,
         AGENTMONITORS_DB: path.join(socketDir, 'verify.db'),
       };
-      // Run the normal daemon and CLI paths on the same accelerated clock so the
-      // historical five-minute cadence can be covered without a five-minute test.
-      const preload = path.join(ws, 'clock.cjs');
-      writeFileSync(
-        preload,
-        `
+      const nodeArgs: string[] = [];
+      if (expectedBudgetSeconds !== undefined) {
+        // Accelerate the cadence scenarios. The slow baseline and trigger
+        // cases use real time for the HTTP response and subprocess timeout.
+        const preload = path.join(ws, 'clock.cjs');
+        writeFileSync(
+          preload,
+          `
 const RealDate = Date;
 const epoch = ${String(Date.now())};
 const now = () => epoch + (RealDate.now() - epoch) * 20;
@@ -747,22 +771,45 @@ const scheduleTimeout = globalThis.setTimeout;
 globalThis.setTimeout = (callback, ms, ...args) =>
   scheduleTimeout(callback, Math.max(1, ms / 20), ...args);
 `,
-      );
-      const nodeArgs = ['--require', preload];
+        );
+        nodeArgs.push('--require', preload);
+      }
       const id = 'docs-watch';
-      const watch = "watch:\n  type: file-fingerprint\n  globs: ['watched.md']";
       const daemonRoot = path.join(ws, 'serving-daemon');
-      writeMonitor(ws, id, watch);
-      // The CLI sees a local file source with its 30s default. The daemon's
-      // separate definition exercises remote cadence discovery and, for the
-      // legacy case, emulates main's 5m default.
-      writeMonitor(daemonRoot, id, `${watch}\n${daemonSettings}`);
-      writeFileSync(path.join(ws, 'watched.md'), 'baseline');
+      const watchedFile = path.join(ws, 'watched.md');
+      writeFileSync(watchedFile, 'baseline');
 
       let daemon: ChildProcess | undefined;
       let relay: net.Server | undefined;
+      let baselineServer: HttpServer | undefined;
+      let baselineTimer: NodeJS.Timeout | undefined;
       let legacyTimingRequests = 0;
       try {
+        let watch = "watch:\n  type: file-fingerprint\n  globs: ['watched.md']";
+        if (baselineDelayMs !== undefined) {
+          let requestCount = 0;
+          baselineServer = createServer((_request, response) => {
+            const body = JSON.stringify({
+              content: readFileSync(watchedFile, 'utf8'),
+            });
+            const reply = () => {
+              response.setHeader('Content-Type', 'application/json');
+              response.end(body);
+            };
+            if (requestCount++ === 0)
+              baselineTimer = setTimeout(reply, baselineDelayMs);
+            else reply();
+          });
+          baselineServer.listen(0, '127.0.0.1');
+          await once(baselineServer, 'listening');
+          const address = baselineServer.address();
+          if (!address || typeof address === 'string')
+            throw new Error('Expected a TCP port');
+          watch = `watch:\n  type: api-poll\n  url: http://127.0.0.1:${String(address.port)}/`;
+        }
+        writeMonitor(ws, id, watch);
+        // The serving definition can set a different cadence or notify policy.
+        writeMonitor(daemonRoot, id, `${watch}\n${daemonSettings}`);
         expect(runWs(['init', '--enable-only'], ws, daemonEnv).exitCode).toBe(
           0,
         );
@@ -841,14 +888,14 @@ globalThis.setTimeout = (callback, ms, ...args) =>
             '--format',
             'json',
             '--trigger-cmd',
-            'printf changed >> watched.md',
+            triggerCmd,
           ],
           ws,
           {
             ...daemonEnv,
             AGENTMONITORS_SOCKET: legacy ? legacySocket : socketPath,
           },
-          nodeArgs,
+          { nodeArgs, timeout: 35_000 },
         );
         await assertVerifySucceeded(result, () =>
           listObservationHistoryClient(
@@ -856,7 +903,11 @@ globalThis.setTimeout = (callback, ms, ...args) =>
             socketPath,
           ),
         );
-        expect(result.stderr).toContain(`/ ~${String(expectedBudgetSeconds)}s`);
+        if (expectedBudgetSeconds !== undefined) {
+          expect(result.stderr).toContain(
+            `/ ~${String(expectedBudgetSeconds)}s`,
+          );
+        }
         expect(legacyTimingRequests).toBe(legacy ? 1 : 0);
       } finally {
         if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
@@ -866,6 +917,12 @@ globalThis.setTimeout = (callback, ms, ...args) =>
         }
         if (relay)
           await new Promise<void>((resolve) => relay.close(() => resolve()));
+        clearTimeout(baselineTimer);
+        if (baselineServer) {
+          const server = baselineServer;
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
         rmSync(socketDir, { recursive: true, force: true });
       }
     },

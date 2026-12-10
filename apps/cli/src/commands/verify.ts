@@ -62,6 +62,7 @@ import {
   deliveryLifecycleForUrgency,
   deriveScratchTriggerPath,
   isLiteralGlob,
+  withVerifyBudgetFloor,
   type VerifyBudget,
   type VerifyObservationTiming,
 } from '../verify-budget.js';
@@ -717,12 +718,10 @@ interface RunOptions {
   daemon: IsolatedDaemon;
   budget: VerifyBudget;
   detectCapMs: number;
-  /** Compatibility minimum for the derived observe window in workspace mode. */
-  observeBudgetFloorMs: number;
   /**
    * True when an explicit `--timeout-ms` caps the post-trigger phases.
    * Only derived budgets may extend the observe window for the no-change
-   * discriminator (issue #442 round 19) or the workspace compatibility floor.
+   * discriminator (issue #442 round 19).
    */
   timeoutOverridden: boolean;
   manual: boolean;
@@ -762,15 +761,6 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
   // authority. Unset against a daemon that predates ownership, where cleanup
   // falls back to the finite tombstone below.
   let ownedArtifactRunId: string | undefined;
-  // #414: TTL for the legacy scratch tombstone, used only against a daemon that
-  // predates artifact ownership — long enough for the file's deletion to
-  // re-materialize and be swept AFTER verify has exited. Derived from the
-  // monitor's own detect budget so a long-interval monitor gets a
-  // proportionally longer window.
-  const suppressTtlMs = Math.max(
-    detectCapMs + budget.intervalMs + budget.settleMs,
-    60_000,
-  );
   // The stage currently being polled, so a mid-flight daemon crash blames the
   // stage that was actually in progress — not the last COMPLETED stage (an
   // off-by-one that also duplicated that stage's name). Advanced before each
@@ -802,7 +792,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     ) {
       try {
         await cleanupScratchEvents(trigger, monitor.id, workspace, daemon, {
-          ttlMs: suppressTtlMs,
+          ttlMs: budget.scratchSuppressTtlMs,
           retractWaitMs: TEARDOWN_RETRACT_WAIT_MS,
           ownedArtifactRunId,
         });
@@ -1006,12 +996,12 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       positiveAfterId,
     );
     const observeWindow = createObserveWindow(positiveAfterId, negativeAfterId);
-    // Derived budgets allow two acquisition cycles and the workspace floor.
+    // Derived budgets allow two acquisition cycles.
     // An explicit timeout remains the cap, measured after trigger exit.
     const observeDeadline = resolveObserveDeadline(
       observeFrom,
       detectDeadline,
-      Math.max(budget.noChangeConfirmMs, opts.observeBudgetFloorMs),
+      budget.noChangeConfirmMs,
       timeoutOverridden,
     );
     const observeBudgetMs = observeDeadline - observeFrom;
@@ -1087,7 +1077,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     // within one interval, leaving `budget.postObserveBudgetMs` (settle +
     // high-claim-settle + margin) for materialize/deliver. But the observe
     // stage's OWN deadline can extend past `detectDeadline` for the
-    // no-change discriminator or workspace floor. A real `triggered` row landing in that
+    // no-change discriminator. A real `triggered` row landing in that
     // extension window would otherwise hand materialize/deliver an
     // already-expired `detectDeadline` and zero remaining time, failing
     // `budget-exceeded` even though the event is durable (reproduced
@@ -1200,7 +1190,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     // verify merely edits is `cleanup: 'none'` and never touched.
     if (useWorkspaceDaemon && trigger && trigger.cleanup !== 'none') {
       await cleanupScratchEvents(trigger, monitor.id, workspace, daemon, {
-        ttlMs: suppressTtlMs,
+        ttlMs: budget.scratchSuppressTtlMs,
         retractWaitMs: detectCapMs,
         ownedArtifactRunId,
       });
@@ -1658,12 +1648,6 @@ export const verifyCommand = new Command('verify')
           },
           overrideMs,
         );
-        // The attached daemon can be using different notify settings. Keep the
-        // original observe budget as a floor when adopting its acquisition timing.
-        const observeBudgetFloorMs = useWorkspace
-          ? Math.max(budget.detectMs, budget.noChangeConfirmMs)
-          : 0;
-
         daemon = useWorkspace
           ? await useWorkspaceDaemon(monitorsDir, workspace)
           : await bootIsolatedDaemon(monitorsDir, workspace);
@@ -1673,7 +1657,14 @@ export const verifyCommand = new Command('verify')
             monitor.id,
             workspace,
           );
-          if (timing) budget = requireVerifyBudget(monitor, timing, overrideMs);
+          if (timing) {
+            const daemonBudget = requireVerifyBudget(
+              monitor,
+              timing,
+              overrideMs,
+            );
+            budget = withVerifyBudgetFloor(daemonBudget, budget);
+          }
         }
 
         const result = await runVerification({
@@ -1682,7 +1673,6 @@ export const verifyCommand = new Command('verify')
           daemon,
           budget,
           detectCapMs: overrideMs ?? budget.detectMs,
-          observeBudgetFloorMs,
           timeoutOverridden: overrideMs !== undefined,
           manual: options.manual === true,
           useWorkspaceDaemon: useWorkspace,

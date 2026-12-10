@@ -16,4 +16,4 @@ precedence, and `verify` uses the same interval as the runtime. `resolveMonitorC
 single-argument signature. Call `resolveMonitorCadenceForSource` to include source metadata.
 
 When `verify` attaches to a workspace daemon, it budgets for that daemon's effective monitor
-interval and wake interval. The earlier conservative budget is the minimum default observe window.
+interval and wake interval. Each phase keeps the earlier conservative budget as its minimum.

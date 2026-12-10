@@ -81,7 +81,7 @@ export interface VerifyBudget {
   marginMs: number;
   /** Budget to establish the first (baseline) observation (ms). */
   baselineMs: number;
-  /** Budget to detect + deliver the triggered change after baseline (ms). */
+  /** Budget for the trigger command and, separately, for detection and delivery (ms). */
   detectMs: number;
   /**
    * Wall-clock budget the observe stage needs to DECISIVELY confirm a
@@ -118,6 +118,8 @@ export interface VerifyBudget {
    * extended past its own `detectDeadline`).
    */
   postObserveBudgetMs: number;
+  /** Lifetime of a legacy scratch-file suppression marker (issue #414). */
+  scratchSuppressTtlMs: number;
   /**
    * Total end-to-end budget (ms) — the worst-case default maximum, including
    * the round-20 materialize/deliver extension: `baselineMs +
@@ -154,9 +156,9 @@ export interface VerifyObservationTiming {
 export function computeVerifyBudget(
   monitor: MonitorDefinition,
   { intervalMs, pollMs = 0 }: VerifyObservationTiming,
-  cronTimeoutMs?: number,
+  timeoutMs?: number,
 ): VerifyBudget | undefined {
-  const intervalBudgetMs = intervalMs ?? cronTimeoutMs;
+  const intervalBudgetMs = intervalMs ?? timeoutMs;
   if (intervalBudgetMs === undefined) return undefined;
   const settleMs = resolveSettleMs(monitor);
   const highClaimSettleMs =
@@ -183,6 +185,40 @@ export function computeVerifyBudget(
     detectMs,
     noChangeConfirmMs,
     postObserveBudgetMs,
+    scratchSuppressTtlMs: Math.max(
+      (timeoutMs ?? detectMs) + (intervalMs ?? 0) + settleMs,
+      60_000,
+    ),
+    totalMs:
+      baselineMs + Math.max(detectMs, noChangeConfirmMs) + postObserveBudgetMs,
+  };
+}
+
+/** Apply the compatibility minimum independently to each daemon-derived budget. @internal */
+export function withVerifyBudgetFloor(
+  daemon: VerifyBudget,
+  conservative: VerifyBudget,
+): VerifyBudget {
+  const baselineMs = Math.max(daemon.baselineMs, conservative.baselineMs);
+  const detectMs = Math.max(daemon.detectMs, conservative.detectMs);
+  const noChangeConfirmMs = Math.max(
+    daemon.noChangeConfirmMs,
+    conservative.noChangeConfirmMs,
+  );
+  const postObserveBudgetMs = Math.max(
+    daemon.postObserveBudgetMs,
+    conservative.postObserveBudgetMs,
+  );
+  return {
+    ...daemon,
+    baselineMs,
+    detectMs,
+    noChangeConfirmMs,
+    postObserveBudgetMs,
+    scratchSuppressTtlMs: Math.max(
+      daemon.scratchSuppressTtlMs,
+      conservative.scratchSuppressTtlMs,
+    ),
     totalMs:
       baselineMs + Math.max(detectMs, noChangeConfirmMs) + postObserveBudgetMs,
   };
