@@ -717,14 +717,12 @@ interface RunOptions {
   daemon: IsolatedDaemon;
   budget: VerifyBudget;
   detectCapMs: number;
+  /** Compatibility minimum for the derived observe window in workspace mode. */
+  observeBudgetFloorMs: number;
   /**
-   * True when `detectCapMs` came from an explicit `--timeout-ms`, not the
-   * default derived budget. The observe stage's no-change discriminator
-   * (issue #442 round 19) only extends its deadline past `detectCapMs` to fit
-   * `budget.noChangeConfirmMs` in the DEFAULT case — an explicit override is
-   * honored as the operator's real cap, so a timeout shorter than one
-   * interval still fails fast with `budget-exceeded` rather than being
-   * silently stretched.
+   * True when an explicit `--timeout-ms` caps the post-trigger phases.
+   * Only derived budgets may extend the observe window for the no-change
+   * discriminator (issue #442 round 19) or the workspace compatibility floor.
    */
   timeoutOverridden: boolean;
   manual: boolean;
@@ -1008,12 +1006,12 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       positiveAfterId,
     );
     const observeWindow = createObserveWindow(positiveAfterId, negativeAfterId);
-    // Only derived budgets may extend to fit two full observation cycles. An
-    // explicit timeout remains the operator's cap, measured after trigger exit.
+    // Derived budgets allow two acquisition cycles and the workspace floor.
+    // An explicit timeout remains the cap, measured after trigger exit.
     const observeDeadline = resolveObserveDeadline(
       observeFrom,
       detectDeadline,
-      budget.noChangeConfirmMs,
+      Math.max(budget.noChangeConfirmMs, opts.observeBudgetFloorMs),
       timeoutOverridden,
     );
     const observeBudgetMs = observeDeadline - observeFrom;
@@ -1088,9 +1086,8 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     // #442 round 20: `detectDeadline` was sized assuming observe resolves
     // within one interval, leaving `budget.postObserveBudgetMs` (settle +
     // high-claim-settle + margin) for materialize/deliver. But the observe
-    // stage's OWN deadline can extend past `detectDeadline` (up to
-    // `noChangeConfirmMs`, for the two-distinct-row `no-change`
-    // discriminator above) — so a real `triggered` row landing in that
+    // stage's OWN deadline can extend past `detectDeadline` for the
+    // no-change discriminator or workspace floor. A real `triggered` row landing in that
     // extension window would otherwise hand materialize/deliver an
     // already-expired `detectDeadline` and zero remaining time, failing
     // `budget-exceeded` even though the event is durable (reproduced
@@ -1661,6 +1658,11 @@ export const verifyCommand = new Command('verify')
           },
           overrideMs,
         );
+        // The attached daemon can be using different notify settings. Keep the
+        // original observe budget as a floor when adopting its acquisition timing.
+        const observeBudgetFloorMs = useWorkspace
+          ? Math.max(budget.detectMs, budget.noChangeConfirmMs)
+          : 0;
 
         daemon = useWorkspace
           ? await useWorkspaceDaemon(monitorsDir, workspace)
@@ -1680,6 +1682,7 @@ export const verifyCommand = new Command('verify')
           daemon,
           budget,
           detectCapMs: overrideMs ?? budget.detectMs,
+          observeBudgetFloorMs,
           timeoutOverridden: overrideMs !== undefined,
           manual: options.manual === true,
           useWorkspaceDaemon: useWorkspace,

@@ -3239,8 +3239,10 @@ The reply resolves the monitor against the daemon's own sources and monitor dire
 the daemon's configured `--poll-ms`. Each acquisition in the budget includes one wake interval, and
 the materialization budget allows another wake to release a settled notification. For example, a
 30-second monitor with a 120-second wake interval budgets up to 150 seconds per acquisition before
-margin. If timing is unavailable, `verify` uses the earlier budget based on authored timing and a
-five-minute default. Isolated runs use the CLI's bundled source defaults.
+margin. The default observe window is the larger of the daemon-derived window and the earlier
+window based on authored timing and a five-minute default. This preserves time for notifications
+when the daemon runs a different monitor definition. If timing is unavailable, the earlier budget
+applies. Isolated runs use the CLI's bundled source defaults.
 
 Cron monitors require `--timeout-ms`. This value budgets each phase independently. Allow time
 for a matching window in both baseline and detection, including notify and claim settling.
@@ -3260,9 +3262,8 @@ and notify defaults as the runtime tick, through `resolveMonitorCadenceForSource
 `postObserveBudgetMs` adds notify settle, high-urgency claim settle, the known wake interval, and
 margin. This budget starts when observe succeeds, which gives materialization and delivery time
 to finish even when the observation arrives after the `detect` deadline (issue #442 round 20,
-step 6 above). The worst-case derived `totalMs` is
-`baselineMs + max(detectMs, noChangeConfirmMs) + postObserveBudgetMs`. An explicit `--timeout-ms`
-remains the cap throughout the post-trigger phases.
+step 6 above). The derived polling budget sums `baselineMs`, the effective observe window, and
+`postObserveBudgetMs`. An explicit `--timeout-ms` remains the cap throughout the post-trigger phases.
 
 ### Output
 

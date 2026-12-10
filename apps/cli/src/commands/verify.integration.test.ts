@@ -696,19 +696,27 @@ describe('agentmonitors verify --use-workspace-daemon (issues #407/#418)', () =>
       scenario: 'a daemon with a 120s wake interval',
       legacy: false,
       pollMs: 120_000,
-      daemonInterval: '45s',
-      expectedBudgetSeconds: 341,
+      daemonSettings: "cadence:\n  interval: '240s'",
+      expectedBudgetSeconds: 780,
     },
     {
       scenario: 'an older daemon without timing metadata',
       legacy: true,
       pollMs: 1_000,
-      daemonInterval: '5m',
+      daemonSettings: "cadence:\n  interval: '5m'",
+      expectedBudgetSeconds: 675,
+    },
+    {
+      scenario: 'a daemon with a 90s debounce absent from the local definition',
+      legacy: false,
+      pollMs: 1_000,
+      daemonSettings:
+        "cadence:\n  interval: '10s'\nnotify:\n  strategy: debounce\n  settle-for: '90s'",
       expectedBudgetSeconds: 675,
     },
   ])(
     'waits for a real observation from $scenario',
-    async ({ legacy, pollMs, daemonInterval, expectedBudgetSeconds }) => {
+    async ({ legacy, pollMs, daemonSettings, expectedBudgetSeconds }) => {
       const ws = mkdtempSync(path.join(tempDir, 'timing-'));
       const socketDir = mkdtempSync(path.join(tmpdir(), 'amt-'));
       const socketPath = path.join(socketDir, 'd.sock');
@@ -748,11 +756,7 @@ globalThis.setTimeout = (callback, ms, ...args) =>
       // The CLI sees a local file source with its 30s default. The daemon's
       // separate definition exercises remote cadence discovery and, for the
       // legacy case, emulates main's 5m default.
-      writeMonitor(
-        daemonRoot,
-        id,
-        `${watch}\ncadence:\n  interval: '${daemonInterval}'`,
-      );
+      writeMonitor(daemonRoot, id, `${watch}\n${daemonSettings}`);
       writeFileSync(path.join(ws, 'watched.md'), 'baseline');
 
       let daemon: ChildProcess | undefined;
