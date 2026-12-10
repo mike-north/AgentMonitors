@@ -3,7 +3,6 @@ import { hasMagic } from 'glob';
 import {
   defaultNotifyConfigForUrgency,
   parseDuration,
-  resolveMonitorCadence,
   schedulingDefaults,
   type MonitorDefinition,
   type Urgency,
@@ -13,10 +12,8 @@ import {
  * `verify` derives a *poll budget* — an upper bound on how long a real change
  * legitimately takes to reach a session — from the monitor's own declared
  * timing, so it never silently under-shoots the way a fixed 40s loop did
- * (issue #399). The interval/settle inputs to that budget come straight from
- * the runtime's canonical `schedulingDefaults` (002 §4.4 / §9.1), so this
- * estimate can never drift from the daemon's real cadences the way a
- * hand-mirrored copy would.
+ * (issue #399). The budget uses the same cadence and notify resolution as
+ * the runtime (002 §2.1 / §4.4 / §9.1).
  */
 
 /**
@@ -30,14 +27,6 @@ import {
  */
 function globHasMagic(glob: string): boolean {
   return hasMagic(glob, { magicalBraces: true });
-}
-
-/** A cron cadence has no fixed polling interval (005 §16). */
-export function resolvePollIntervalMs(
-  monitor: MonitorDefinition,
-): number | undefined {
-  const cadence = resolveMonitorCadence(monitor.frontmatter);
-  return cadence.kind === 'interval' ? cadence.intervalMs : undefined;
 }
 
 /**
@@ -92,7 +81,7 @@ export interface VerifyBudget {
   marginMs: number;
   /** Budget to establish the first (baseline) observation (ms). */
   baselineMs: number;
-  /** Budget to detect + deliver the triggered change after baseline (ms). */
+  /** Budget for the trigger command and, separately, for detection and delivery (ms). */
   detectMs: number;
   /**
    * Wall-clock budget the observe stage needs to DECISIVELY confirm a
@@ -100,7 +89,7 @@ export interface VerifyBudget {
    * observation-history rows both reporting `no-change` — not just one stale
    * row persisting — which takes roughly two full ticks (one to record the
    * first post-trigger `no-change`, a second full interval later to confirm
-   * it wasn't a one-off). `2 * intervalMs + marginMs`; no settle term, since a
+   * it wasn't a one-off). `2 * (intervalMs + pollMs) + marginMs`; no settle term, since a
    * genuine no-change tick never enters a notify settle window. `verify.ts`
    * extends the observe stage's deadline to at least this value — but ONLY
    * when using the default derived budget; an explicit `--timeout-ms` is
@@ -111,8 +100,8 @@ export interface VerifyBudget {
   /**
    * Budget granted to the materialize + deliver stages, counted from the
    * moment the observe stage actually resolves — `settleMs + highClaimSettleMs
-   * + marginMs` (i.e. `detectMs - intervalMs`, the portion of `detectMs` that
-   * isn't the observe-stage interval term).
+   * + pollMs + marginMs`, the portion left after one observation interval and
+   * daemon wake.
    *
    * `detectDeadline` (`observeFrom + detectMs`) is sized on the assumption
    * observe resolves within one interval, leaving this remainder for
@@ -129,6 +118,8 @@ export interface VerifyBudget {
    * extended past its own `detectDeadline`).
    */
   postObserveBudgetMs: number;
+  /** Lifetime of a legacy scratch-file suppression marker (issue #414). */
+  scratchSuppressTtlMs: number;
   /**
    * Total end-to-end budget (ms) — the worst-case default maximum, including
    * the round-20 materialize/deliver extension: `baselineMs +
@@ -142,9 +133,15 @@ export interface VerifyBudget {
   totalMs: number;
 }
 
+/** A null interval denotes cron. Omit pollMs when using the local or legacy budget. @internal */
+export interface VerifyObservationTiming {
+  intervalMs: number | null;
+  pollMs?: number;
+}
+
 /**
- * Compute the interval-aware verify budget from a monitor's own declared
- * timing (issue #399 criterion 2). The budget has two phases:
+ * Compute the verify budget from the effective observation timing and the
+ * monitor's notify settings (issue #399 criterion 2). The budget has two phases:
  *
  * - **baseline** — up to one interval (plus margin) for the daemon's first tick
  *   to establish the monitor's baseline (no event on the first observation).
@@ -152,16 +149,16 @@ export interface VerifyBudget {
  *   the change, plus the notify settle, plus (for high urgency) the claim-settle
  *   window, plus margin.
  *
- * The margin is `max(5s, 25% of interval)` — it absorbs daemon poll granularity
- * and clock skew without dwarfing a short interval. Callers may override the
- * total with an explicit `--timeout-ms`.
+ * A reported wake interval is allowed after each observation interval and
+ * again for releasing a held notification. The margin is
+ * `max(5s, 25% of interval)`. An explicit `--timeout-ms` caps detection.
  */
 export function computeVerifyBudget(
   monitor: MonitorDefinition,
-  cronTimeoutMs?: number,
+  { intervalMs, pollMs = 0 }: VerifyObservationTiming,
+  timeoutMs?: number,
 ): VerifyBudget | undefined {
-  const intervalMs = resolvePollIntervalMs(monitor);
-  const intervalBudgetMs = intervalMs ?? cronTimeoutMs;
+  const intervalBudgetMs = intervalMs ?? timeoutMs;
   if (intervalBudgetMs === undefined) return undefined;
   const settleMs = resolveSettleMs(monitor);
   const highClaimSettleMs =
@@ -169,17 +166,16 @@ export function computeVerifyBudget(
       ? schedulingDefaults.highUrgencyClaimSettleMs
       : 0;
   const marginMs = Math.max(5_000, Math.ceil(intervalBudgetMs * 0.25));
+  const acquisitionMs = intervalBudgetMs + pollMs;
+  const postObserveBudgetMs = settleMs + highClaimSettleMs + pollMs + marginMs;
   const baselineMs =
-    intervalMs === undefined ? intervalBudgetMs : intervalBudgetMs + marginMs;
+    intervalMs === null ? intervalBudgetMs : acquisitionMs + marginMs;
   const detectMs =
-    intervalMs === undefined
+    intervalMs === null
       ? intervalBudgetMs
-      : intervalBudgetMs + settleMs + highClaimSettleMs + marginMs;
+      : acquisitionMs + postObserveBudgetMs;
   const noChangeConfirmMs =
-    intervalMs === undefined
-      ? intervalBudgetMs
-      : intervalBudgetMs * 2 + marginMs;
-  const postObserveBudgetMs = settleMs + highClaimSettleMs + marginMs;
+    intervalMs === null ? intervalBudgetMs : acquisitionMs * 2 + marginMs;
   return {
     intervalMs: intervalMs ?? 0,
     settleMs,
@@ -189,6 +185,40 @@ export function computeVerifyBudget(
     detectMs,
     noChangeConfirmMs,
     postObserveBudgetMs,
+    scratchSuppressTtlMs: Math.max(
+      (timeoutMs ?? detectMs) + (intervalMs ?? 0) + settleMs,
+      60_000,
+    ),
+    totalMs:
+      baselineMs + Math.max(detectMs, noChangeConfirmMs) + postObserveBudgetMs,
+  };
+}
+
+/** Apply the compatibility minimum independently to each daemon-derived budget. @internal */
+export function withVerifyBudgetFloor(
+  daemon: VerifyBudget,
+  conservative: VerifyBudget,
+): VerifyBudget {
+  const baselineMs = Math.max(daemon.baselineMs, conservative.baselineMs);
+  const detectMs = Math.max(daemon.detectMs, conservative.detectMs);
+  const noChangeConfirmMs = Math.max(
+    daemon.noChangeConfirmMs,
+    conservative.noChangeConfirmMs,
+  );
+  const postObserveBudgetMs = Math.max(
+    daemon.postObserveBudgetMs,
+    conservative.postObserveBudgetMs,
+  );
+  return {
+    ...daemon,
+    baselineMs,
+    detectMs,
+    noChangeConfirmMs,
+    postObserveBudgetMs,
+    scratchSuppressTtlMs: Math.max(
+      daemon.scratchSuppressTtlMs,
+      conservative.scratchSuppressTtlMs,
+    ),
     totalMs:
       baselineMs + Math.max(detectMs, noChangeConfirmMs) + postObserveBudgetMs,
   };

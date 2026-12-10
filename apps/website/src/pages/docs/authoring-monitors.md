@@ -276,8 +276,10 @@ commit.
 
 Set cadence in a top-level block alongside `watch`. Use `cadence.interval` for a duration or
 `cadence.cron` for a five-field schedule with optional `cadence.timezone` (default `UTC`).
-When omitted, the runtime uses a five-minute interval. Existing `watch.interval` settings
-and legacy `schedule` definitions still work.
+When the monitor omits cadence, the source supplies the default interval. `file-fingerprint`,
+`command-poll`, and `incoming-changes` check every 30 seconds. `api-poll` and bare `schedule`
+monitors run every five minutes. Existing `watch.interval` settings and legacy `schedule`
+definitions still work.
 
 ### `schedule`
 

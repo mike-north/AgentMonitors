@@ -61,6 +61,7 @@ export interface ObservationResult {
 
 // @public
 export interface ObservationSource {
+    readonly defaultPollMs?: number;
     readonly name: string;
     observe(config: Record<string, unknown>, context: ObservationContext): Promise<ObservationResult>;
     readonly scopeSchema: JsonSchema;

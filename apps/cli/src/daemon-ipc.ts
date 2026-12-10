@@ -37,6 +37,7 @@ import {
   decodeDaemonReply,
   isDaemonMethod,
   type DaemonMethod,
+  type DaemonObservationLoop,
   type DaemonParams,
   type DaemonResult,
 } from './daemon-methods.js';
@@ -81,6 +82,8 @@ export interface DaemonServerOptions {
   startupCliPathForTest?: string;
   socketPath: string;
   onStop?: () => void;
+  /** Startup configuration of the loop that acquires observations. */
+  observationLoop?: DaemonObservationLoop;
   /** Read daemon-local Codex verification state for the report's active lead sessions. */
   codexDeliveryStatus?: (
     session: import('@agentmonitors/core').AgentSessionRecord,
@@ -615,6 +618,7 @@ export function createDaemonServer({
   socketPath,
   onStop,
   reapAfterMs,
+  observationLoop,
   codexDeliveryStatus,
 }: DaemonServerOptions): {
   listen(): Promise<void>;
@@ -735,6 +739,7 @@ export function createDaemonServer({
             startupCliPathForTest: testStartupEntry,
             stop,
             reapAfterMs: reapAfterMs ?? 0,
+            observationLoop,
             codexDeliveryStatus,
           }),
         )

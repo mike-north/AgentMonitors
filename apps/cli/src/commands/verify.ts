@@ -15,6 +15,8 @@ import { Command, Option } from 'commander';
 import {
   claudeCodeAdapter,
   isChildUnreaped,
+  resolveMonitorCadence,
+  resolveMonitorCadenceForSource,
   scanMonitors,
   sendVerifiedSignal,
   SourceRegistry,
@@ -34,7 +36,9 @@ import { registerCoreSources } from '../sources.js';
 import { cliEntry } from '../detached-spawn.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
 import {
+  callDaemon,
   daemonAvailable,
+  DaemonConnectionError,
   DaemonUnsupportedRequestError,
   resolveSocketPath,
   waitForDaemonAvailable,
@@ -58,7 +62,9 @@ import {
   deliveryLifecycleForUrgency,
   deriveScratchTriggerPath,
   isLiteralGlob,
+  withVerifyBudgetFloor,
   type VerifyBudget,
+  type VerifyObservationTiming,
 } from '../verify-budget.js';
 import {
   createObserveWindow,
@@ -603,6 +609,42 @@ class VerifySetupError extends Error {
   }
 }
 
+async function workspaceVerifyTiming(
+  socketPath: string,
+  monitorId: string,
+  workspacePath: string,
+): Promise<VerifyObservationTiming | null> {
+  try {
+    return await callDaemon(
+      'verify.timing',
+      { monitorId, workspacePath },
+      { socketPath },
+    );
+  } catch (error) {
+    if (
+      error instanceof DaemonUnsupportedRequestError ||
+      error instanceof DaemonConnectionError
+    ) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function requireVerifyBudget(
+  monitor: MonitorDefinition,
+  timing: VerifyObservationTiming,
+  overrideMs: number | undefined,
+): VerifyBudget {
+  const budget = computeVerifyBudget(monitor, timing, overrideMs);
+  if (!budget) {
+    throw new VerifySetupError(
+      'Cron monitors require --timeout-ms. Allow time for a matching window in each of the baseline and detection phases.',
+    );
+  }
+  return budget;
+}
+
 /** Poll until `predicate` returns a non-null value or the deadline passes; abort on daemon exit. */
 async function pollUntil<T>(
   deadline: number,
@@ -677,13 +719,9 @@ interface RunOptions {
   budget: VerifyBudget;
   detectCapMs: number;
   /**
-   * True when `detectCapMs` came from an explicit `--timeout-ms`, not the
-   * default derived budget. The observe stage's no-change discriminator
-   * (issue #442 round 19) only extends its deadline past `detectCapMs` to fit
-   * `budget.noChangeConfirmMs` in the DEFAULT case — an explicit override is
-   * honored as the operator's real cap, so a timeout shorter than one
-   * interval still fails fast with `budget-exceeded` rather than being
-   * silently stretched.
+   * True when an explicit `--timeout-ms` caps the post-trigger phases.
+   * Only derived budgets may extend the observe window for the no-change
+   * discriminator (issue #442 round 19).
    */
   timeoutOverridden: boolean;
   manual: boolean;
@@ -723,15 +761,6 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
   // authority. Unset against a daemon that predates ownership, where cleanup
   // falls back to the finite tombstone below.
   let ownedArtifactRunId: string | undefined;
-  // #414: TTL for the legacy scratch tombstone, used only against a daemon that
-  // predates artifact ownership — long enough for the file's deletion to
-  // re-materialize and be swept AFTER verify has exited. Derived from the
-  // monitor's own detect budget so a long-interval monitor gets a
-  // proportionally longer window.
-  const suppressTtlMs = Math.max(
-    detectCapMs + budget.intervalMs + budget.settleMs,
-    60_000,
-  );
   // The stage currently being polled, so a mid-flight daemon crash blames the
   // stage that was actually in progress — not the last COMPLETED stage (an
   // off-by-one that also duplicated that stage's name). Advanced before each
@@ -763,7 +792,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     ) {
       try {
         await cleanupScratchEvents(trigger, monitor.id, workspace, daemon, {
-          ttlMs: suppressTtlMs,
+          ttlMs: budget.scratchSuppressTtlMs,
           retractWaitMs: TEARDOWN_RETRACT_WAIT_MS,
           ownedArtifactRunId,
         });
@@ -967,8 +996,8 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       positiveAfterId,
     );
     const observeWindow = createObserveWindow(positiveAfterId, negativeAfterId);
-    // Only derived budgets may extend to fit two full observation cycles. An
-    // explicit timeout remains the operator's cap, measured after trigger exit.
+    // Derived budgets allow two acquisition cycles.
+    // An explicit timeout remains the cap, measured after trigger exit.
     const observeDeadline = resolveObserveDeadline(
       observeFrom,
       detectDeadline,
@@ -1047,9 +1076,8 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     // #442 round 20: `detectDeadline` was sized assuming observe resolves
     // within one interval, leaving `budget.postObserveBudgetMs` (settle +
     // high-claim-settle + margin) for materialize/deliver. But the observe
-    // stage's OWN deadline can extend past `detectDeadline` (up to
-    // `noChangeConfirmMs`, for the two-distinct-row `no-change`
-    // discriminator above) — so a real `triggered` row landing in that
+    // stage's OWN deadline can extend past `detectDeadline` for the
+    // no-change discriminator. A real `triggered` row landing in that
     // extension window would otherwise hand materialize/deliver an
     // already-expired `detectDeadline` and zero remaining time, failing
     // `budget-exceeded` even though the event is durable (reproduced
@@ -1162,7 +1190,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     // verify merely edits is `cleanup: 'none'` and never touched.
     if (useWorkspaceDaemon && trigger && trigger.cleanup !== 'none') {
       await cleanupScratchEvents(trigger, monitor.id, workspace, daemon, {
-        ttlMs: suppressTtlMs,
+        ttlMs: budget.scratchSuppressTtlMs,
         retractWaitMs: detectCapMs,
         ownedArtifactRunId,
       });
@@ -1602,34 +1630,52 @@ export const verifyCommand = new Command('verify')
         // The source must be registered (else the daemon can never observe it).
         const registry = new SourceRegistry();
         registerCoreSources(registry);
-        if (!registry.get(monitor.frontmatter.watch.type)) {
+        const source = registry.get(monitor.frontmatter.watch.type);
+        if (!source) {
           throw new VerifySetupError(
             `Unknown source "${monitor.frontmatter.watch.type}" for monitor "${monitor.id}". Available: ${registry.names().join(', ')}.`,
           );
         }
 
-        const budget = computeVerifyBudget(monitor, overrideMs);
-        if (!budget) {
-          throw new VerifySetupError(
-            'Cron monitors require --timeout-ms. Allow time for a matching window in each of the baseline and detection phases.',
-          );
-        }
-        const timeoutOverridden = overrideMs !== undefined;
-        const detectCapMs = overrideMs ?? budget.detectMs;
-
-        daemon = options.useWorkspaceDaemon
+        const useWorkspace = options.useWorkspaceDaemon === true;
+        const cadence = useWorkspace
+          ? resolveMonitorCadence(monitor.frontmatter)
+          : resolveMonitorCadenceForSource(monitor.frontmatter, source);
+        let budget = requireVerifyBudget(
+          monitor,
+          {
+            intervalMs: cadence.kind === 'interval' ? cadence.intervalMs : null,
+          },
+          overrideMs,
+        );
+        daemon = useWorkspace
           ? await useWorkspaceDaemon(monitorsDir, workspace)
           : await bootIsolatedDaemon(monitorsDir, workspace);
+        if (useWorkspace) {
+          const timing = await workspaceVerifyTiming(
+            daemon.socketPath,
+            monitor.id,
+            workspace,
+          );
+          if (timing) {
+            const daemonBudget = requireVerifyBudget(
+              monitor,
+              timing,
+              overrideMs,
+            );
+            budget = withVerifyBudgetFloor(daemonBudget, budget);
+          }
+        }
 
         const result = await runVerification({
           monitor,
           workspace,
           daemon,
           budget,
-          detectCapMs,
-          timeoutOverridden,
+          detectCapMs: overrideMs ?? budget.detectMs,
+          timeoutOverridden: overrideMs !== undefined,
           manual: options.manual === true,
-          useWorkspaceDaemon: options.useWorkspaceDaemon === true,
+          useWorkspaceDaemon: useWorkspace,
           triggerCmd: options.triggerCmd,
         });
 

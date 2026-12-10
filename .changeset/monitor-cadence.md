@@ -9,9 +9,7 @@
 ---
 
 Use a top-level `cadence` block to configure an interval or cron for any source. Existing
-`watch.interval` and legacy schedule settings continue to work. Monitors using the previous
-implicit 30-second interval now default to five minutes. To retain 30-second checks, set
-`cadence.interval: 30s`.
+`watch.interval` and legacy schedule settings continue to work.
 
 The runtime coordinates acquisition across processes and tracks a separate cadence for each
 source scope a monitor selects. Pull-driven watchers stop when their target is edited or removed.

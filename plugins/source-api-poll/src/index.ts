@@ -914,6 +914,7 @@ async function observeComposite(
 
 const source: ObservationSource = {
   name: 'api-poll',
+  defaultPollMs: 300_000,
   stateful: true,
   scopeSchema,
 

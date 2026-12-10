@@ -1184,6 +1184,7 @@ export function createCommandPollSource(
 ): ObservationSource {
   return {
     name: 'command-poll',
+    defaultPollMs: 30_000,
     stateful: true,
     scopeSchema,
     observe(

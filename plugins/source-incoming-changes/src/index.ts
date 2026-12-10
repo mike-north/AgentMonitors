@@ -353,6 +353,7 @@ const scopeSchema: JsonSchema = {
 
 const source: ObservationSource = {
   name: 'incoming-changes',
+  defaultPollMs: 30_000,
   stateful: true,
   scopeSchema,
 

@@ -170,7 +170,10 @@ import {
 import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 import { cronMatchesDate, monitorCronMatchesDate } from './cron.js';
-import { resolveMonitorCadence } from './monitor-cadence.js';
+import {
+  resolveMonitorCadenceForSource,
+  type MonitorCadence,
+} from './monitor-cadence.js';
 export { cronMatchesDate } from './cron.js';
 
 /**
@@ -229,8 +232,7 @@ function watchConfig(watch: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** Describe the monitor's effective cadence (001 §3.1). */
-function describeCadence(monitor: MonitorDefinition): string {
-  const cadence = resolveMonitorCadence(monitor.frontmatter);
+function describeCadence(cadence: MonitorCadence): string {
   return cadence.kind === 'cron'
     ? `cron '${cadence.cron}' (${cadence.timezone})`
     : cadence.description;
@@ -2563,7 +2565,7 @@ export class AgentMonitorRuntime {
         explainStage(
           'scheduling',
           'ok',
-          `${describeCadence(monitor)}; ${dueDescription}.`,
+          `${describeCadence(this.cadenceForMonitor(monitor))}; ${dueDescription}.`,
           {
             due: schedule.due,
             ...(schedule.nextPollMs !== undefined
@@ -3114,7 +3116,7 @@ export class AgentMonitorRuntime {
         neverObserved,
         due: valid && (schedule?.due ?? false),
         ...(nextDueAt ? { nextDueAt } : {}),
-        cadence: describeCadence(monitor),
+        cadence: describeCadence(this.cadenceForMonitor(monitor)),
         ...(lastEventAt ? { lastEventAt } : {}),
         delivery,
         ...(materializationRetries ? { materializationRetries } : {}),
@@ -6895,12 +6897,19 @@ export class AgentMonitorRuntime {
       .digest('hex');
   }
 
+  private cadenceForMonitor(monitor: MonitorDefinition): MonitorCadence {
+    return resolveMonitorCadenceForSource(
+      monitor.frontmatter,
+      this.registry.get(monitor.frontmatter.watch.type),
+    );
+  }
+
   private scheduleForMonitor(
     monitor: MonitorDefinition,
     now: Date,
     lastAttemptMs: number | undefined,
   ): PollingDecision {
-    const cadence = resolveMonitorCadence(monitor.frontmatter);
+    const cadence = this.cadenceForMonitor(monitor);
     const nowMs = now.getTime();
     if (cadence.kind === 'cron') {
       const minute = schedulingDefaults.scheduleTickMs;
@@ -6948,8 +6957,8 @@ export class AgentMonitorRuntime {
     const live = this.readMatchingSourceDefinition(monitor, targetKey);
     return (
       live !== undefined &&
-      JSON.stringify(resolveMonitorCadence(live.frontmatter)) ===
-        JSON.stringify(resolveMonitorCadence(monitor.frontmatter))
+      JSON.stringify(this.cadenceForMonitor(live)) ===
+        JSON.stringify(this.cadenceForMonitor(monitor))
     );
   }
 
@@ -7040,7 +7049,7 @@ export class AgentMonitorRuntime {
       );
       return row?.reservation === reservation ? row : undefined;
     };
-    const cadence = resolveMonitorCadence(monitor.frontmatter);
+    const cadence = this.cadenceForMonitor(monitor);
     const canStart = (now: Date, reservedAtMs: number) =>
       this.sourceDefinitionMatches(monitor, targetKey, ephemeralSessionId) &&
       (cadence.kind !== 'cron' ||

@@ -58,6 +58,71 @@ const everyMinute = "cadence:\n  cron: '* * * * *'\n";
 const noon = "cadence:\n  cron: '0 12 * * *'\n";
 
 describe('durable monitor cadence', () => {
+  it.each([NaN, -1, Infinity, 0])(
+    'uses the five-minute fallback with an invalid source default of %s',
+    async (defaultPollMs) => {
+      define('invalid-default');
+      const { runtime, observe } = open({ defaultPollMs });
+      const start = Date.now();
+      for (const elapsedMs of [0, 5_000, 10_000, 30_000, 299_999]) {
+        vi.setSystemTime(start + elapsedMs);
+        await runtime.tick(monitors, workspace);
+      }
+      expect(observe).toHaveBeenCalledOnce();
+
+      const report = await runtime.explainMonitor({
+        monitorId: 'invalid-default',
+        monitorsDir: monitors,
+        workspacePath: workspace,
+      });
+      expect(
+        report.stages.find((stage) => stage.id === 'scheduling'),
+      ).toMatchObject({
+        details: {
+          due: false,
+          nextPollMs: 300_000,
+          nextDueAt: new Date(start + 300_000).toISOString(),
+        },
+      });
+
+      for (const elapsedMs of [300_000, 600_000]) {
+        vi.setSystemTime(start + elapsedMs);
+        await runtime.tick(monitors, workspace);
+      }
+      expect(observe).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('explains the first eligible tick when the plugin default is fractional', async () => {
+    define('fractional-default');
+    const { runtime, observe } = open({ defaultPollMs: 1_500.5 });
+    const start = Date.now();
+    await runtime.tick(monitors, workspace);
+    vi.setSystemTime(start + 1_500);
+    const nextDueAt = new Date(start + 1_501);
+
+    const report = await runtime.explainMonitor({
+      monitorId: 'fractional-default',
+      monitorsDir: monitors,
+      workspacePath: workspace,
+    });
+    expect(
+      report.stages.find((stage) => stage.id === 'scheduling'),
+    ).toMatchObject({
+      details: {
+        due: false,
+        nextPollMs: 1_501,
+        nextDueAt: nextDueAt.toISOString(),
+      },
+    });
+
+    await runtime.tick(monitors, workspace);
+    expect(observe).toHaveBeenCalledOnce();
+    vi.setSystemTime(nextDueAt);
+    await runtime.tick(monitors, workspace);
+    expect(observe).toHaveBeenCalledTimes(2);
+  });
+
   it('does not reacquire a failed cron minute after reopening and preserves the checkpoint', async () => {
     define('cron', '', everyMinute);
     const observe = vi.fn(async () => {

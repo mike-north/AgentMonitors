@@ -350,6 +350,7 @@ function expandGlob(pattern: string, cwd: string | undefined): string[] {
 
 const source: ObservationSource = {
   name: 'file-fingerprint',
+  defaultPollMs: 30_000,
   stateful: true,
   scopeSchema,
 

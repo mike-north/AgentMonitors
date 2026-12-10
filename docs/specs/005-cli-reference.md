@@ -1352,8 +1352,10 @@ whose cron window has not yet opened. This makes a second `daemon once` run with
 next-due window distinguishable from "no monitors found" — the two situations previously produced
 identical output (issue #152).
 
-The runtime-wide default per-monitor observe interval is 5 minutes. Authors may configure a top-level `cadence.interval` or `cadence.cron` with an optional `cadence.timezone` in the `MONITOR.md` frontmatter. Legacy cadence remains accepted (001 §3.1). This observe interval is distinct from daemon `--poll-ms`: `--poll-ms`
-is only how often the daemon wakes up to ask the runtime whether any monitor is due.
+Authors may configure a top-level `cadence.interval` or `cadence.cron` with an optional
+`cadence.timezone` in the `MONITOR.md` frontmatter. Legacy cadence remains accepted (001 §3.1).
+For monitors without an authored cadence, the runtime uses the source's default interval
+(002 §2.1). The daemon's `--poll-ms` controls how often it wakes up to check which monitors are due.
 
 **JSON output (`--format json`):** the raw `RuntimeTickResult` object:
 
@@ -1382,7 +1384,7 @@ agentmonitors daemon run [monitorsDir] [options]
 | `--detach`             | boolean               | `false`                           | Run the daemon in the background and return (issue #389 P1); see **Background mode** below                                                                                                                                       |
 | `--log <path>`         | string                | `<workspace data dir>/daemon.log` | With `--detach`, append the backgrounded daemon's stdout+stderr here (created if missing). **Requires `--detach`** — given without it, the command errors rather than silently discarding the flag (issue #389 review finding 3) |
 
-Starts the daemon loop: creates a Unix domain socket server, listens for IPC commands, then polls `runtime.tick()` at `--poll-ms` intervals. `--poll-ms` is the loop-wake cadence; per-monitor observation is still gated by each monitor's authored cadence.
+Starts the daemon loop: creates a Unix domain socket server, listens for IPC commands, then polls `runtime.tick()` at `--poll-ms` intervals. The runtime gates each monitor's observation by its effective cadence (002 §2.1).
 
 **Db/socket resolution (issue #335):** with no `--socket`/`AGENTMONITORS_DB`/`AGENTMONITORS_SOCKET`
 override, an enabled workspace binds to its persisted-or-derived per-workspace socket and db (the
@@ -3223,7 +3225,7 @@ daemon's captured output — never an ambiguous empty result.
 
 ### Budget (interval-aware)
 
-The interval monitor's poll budget uses its authored interval or the five-minute runtime default,
+The interval monitor's poll budget uses its authored interval or the source's default interval,
 plus the notify **settle** (`debounce`'s `settle-for`; 0
 for `throttle`; and, for `high` urgency with **no** explicit `notify` block, the runtime's default
 15s debounce settle — 002 §9, issue #406) plus, for `high` urgency, the **15s claim-settle** window
@@ -3232,34 +3234,36 @@ for `throttle`; and, for `high` urgency with **no** explicit `notify` block, the
 margin`). Elapsed/ETA progress is printed to **stderr** so the operator is never left staring at
 empty output. For interval monitors, `--timeout-ms` overrides the detect-phase budget.
 
+With `--use-workspace-daemon`, `verify` requests timing from the attached daemon over `verify.timing`.
+The reply resolves the monitor against the daemon's own sources and monitor directory, and includes
+the daemon's configured `--poll-ms`. Each acquisition in the budget includes one wake interval, and
+the materialization budget allows another wake to release a settled notification. For example, a
+30-second monitor with a 120-second wake interval budgets up to 150 seconds per acquisition before
+margin. For each phase, the earlier budget based on authored timing and a five-minute default
+sets a minimum. The baseline, trigger, observe, materialization, delivery, and scratch cleanup
+each use the larger of their daemon-derived and earlier allowances. If timing is unavailable,
+the earlier budget applies. Isolated runs use the CLI's bundled source defaults.
+
 Cron monitors require `--timeout-ms`. This value budgets each phase independently. Allow time
 for a matching window in both baseline and detection, including notify and claim settling.
 
-A third derived figure, `noChangeConfirmMs` (`2 × interval + margin` — no settle term, since a
-genuine `no-change` tick never enters a notify settle window), is the wall-clock budget the observe
-stage's two-distinct-row `no-change` discriminator needs (issue #442 round 19, step 6 above). When
-using the **default** derived budget, `verify` extends the observe stage's own deadline to at least
+`noChangeConfirmMs` covers two observation intervals and their known wake delays, plus margin.
+The observe stage uses this budget to confirm `no-change` with two distinct rows
+(issue #442 round 19, step 6 above). With the **default** derived budget, `verify` extends the
+observe stage's own deadline to at least
 `noChangeConfirmMs` — past the single-interval `detect` deadline the rest of the phase (materialize,
 deliver) was originally sized against — so a genuine no-change verdict has time to gather its second
 confirming row instead of racing the shorter deadline into a spurious `budget-exceeded`. An explicit
 `--timeout-ms` is **never** extended this way: it is the operator's stated cap, so a value shorter
-than one interval still fails fast with `budget-exceeded` rather than being silently stretched. (These
-interval/settle defaults are sourced from the runtime's canonical `schedulingDefaults` export in
-`@agentmonitors/core` — the same values the daemon schedules against, not a hand-mirrored copy — and
-the settle resolution itself calls the same `defaultNotifyConfigForUrgency` function the runtime tick
-uses, so the budget estimate cannot drift from real scheduling or notify defaults.)
+than one interval still fails fast with `budget-exceeded`. The budget uses the same source cadence
+and notify defaults as the runtime tick, through `resolveMonitorCadenceForSource`,
+`defaultNotifyConfigForUrgency`, and `schedulingDefaults` in `@agentmonitors/core`.
 
-A fourth derived figure, `postObserveBudgetMs` (`settleMs + highClaimSettleMs + marginMs`, i.e.
-`detectMs - intervalMs` — the portion of `detectMs` NOT already spent on the observe stage's own
-interval term), is the budget materialize and deliver are re-granted, measured from whenever observe
-actually resolves rather than from the original trigger time (issue #442 round 20, step 6 above). This
-closes a gap the round-19 observe extension opened: a real `triggered` row landing in the extended
-observe window (after the single-interval `detect` deadline but before `noChangeConfirmMs`) would
-otherwise hand materialize/deliver an already-expired deadline and zero remaining time, failing
-`budget-exceeded` even though the event is durable. `totalMs` — the worst-case default maximum a fully
-successful run can take — folds all of this in: `baselineMs + max(detectMs, noChangeConfirmMs) +
-postObserveBudgetMs`. As with the observe extension, this re-grant applies only to the default derived
-budget; an explicit `--timeout-ms` keeps its own value as the hard total cap throughout.
+`postObserveBudgetMs` adds notify settle, high-urgency claim settle, the known wake interval, and
+margin. This budget starts when observe succeeds, which gives materialization and delivery time
+to finish even when the observation arrives after the `detect` deadline (issue #442 round 20,
+step 6 above). The derived polling budget sums `baselineMs`, the effective observe window, and
+`postObserveBudgetMs`. An explicit `--timeout-ms` remains the cap throughout the post-trigger phases.
 
 ### Output
 

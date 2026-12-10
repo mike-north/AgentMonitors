@@ -1,10 +1,8 @@
 /**
  * Unit tests for the verify budget + scratch-trigger helpers (issue #399).
  *
- * The budget math is spec-derived (interval + settle + margin), NOT captured
- * from output: each assertion traces to the runtime's canonical
- * `schedulingDefaults` (exported from `@agentmonitors/core`, consumed by both
- * the daemon in `service.ts` and verify-budget) and 002 §4.4 / §9.1.
+ * The budget math follows the source cadence and notify timings in 002 §2.1,
+ * §4.4 and §9.1.
  *
  * @see docs/specs/002-runtime-delivery.md
  * @see docs/specs/005-cli-reference.md §16
@@ -12,7 +10,9 @@
 import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import {
+  SourceRegistry,
   parseMonitor,
+  resolveMonitorCadenceForSource,
   schedulingDefaults,
   type MonitorDefinition,
 } from '@agentmonitors/core';
@@ -21,9 +21,26 @@ import {
   deliveryLifecycleForUrgency,
   deriveScratchTriggerPath,
   isLiteralGlob,
-  resolvePollIntervalMs,
   resolveSettleMs,
+  withVerifyBudgetFloor,
 } from './verify-budget.js';
+import { registerCoreSources } from './sources.js';
+
+const sources = new SourceRegistry();
+registerCoreSources(sources);
+
+function budgetFor(monitor: MonitorDefinition, cronTimeoutMs?: number) {
+  const source = sources.get(monitor.frontmatter.watch.type);
+  if (!source) throw new Error('Expected a bundled source');
+  const cadence = resolveMonitorCadenceForSource(monitor.frontmatter, source);
+  return computeVerifyBudget(
+    monitor,
+    {
+      intervalMs: cadence.kind === 'interval' ? cadence.intervalMs : null,
+    },
+    cronTimeoutMs,
+  );
+}
 
 function monitorFrom(frontmatter: string): MonitorDefinition {
   const result = parseMonitor(
@@ -34,26 +51,26 @@ function monitorFrom(frontmatter: string): MonitorDefinition {
   return result.monitor;
 }
 
-describe('resolvePollIntervalMs', () => {
-  it('uses the runtime default when no interval is declared', () => {
+describe('verify budget cadence', () => {
+  it('uses the file source default when no interval is declared', () => {
     const monitor = monitorFrom(
       'watch:\n  type: file-fingerprint\n  globs:\n    - "*.md"',
     );
-    expect(resolvePollIntervalMs(monitor)).toBe(300_000);
+    expect(budgetFor(monitor)?.intervalMs).toBe(30_000);
   });
 
   it('honors an explicit watch.interval', () => {
     const monitor = monitorFrom(
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '5s'",
     );
-    expect(resolvePollIntervalMs(monitor)).toBe(5_000);
+    expect(budgetFor(monitor)?.intervalMs).toBe(5_000);
   });
 
-  it('uses the runtime default when no interval is declared', () => {
+  it('uses the API source default when no interval is declared', () => {
     const monitor = monitorFrom(
       "watch:\n  type: api-poll\n  url: 'https://example.com'",
     );
-    expect(resolvePollIntervalMs(monitor)).toBe(300_000);
+    expect(budgetFor(monitor)?.intervalMs).toBe(300_000);
   });
 
   it.each([
@@ -61,9 +78,8 @@ describe('resolvePollIntervalMs', () => {
     "watch:\n  type: file-fingerprint\ncadence:\n  cron: '0 12 * * *'",
   ])('requires an explicit timeout for cron (%s)', (frontmatter) => {
     const monitor = monitorFrom(frontmatter);
-    expect(resolvePollIntervalMs(monitor)).toBeUndefined();
-    expect(computeVerifyBudget(monitor)).toBeUndefined();
-    expect(computeVerifyBudget(monitor, 86_400_000)).toMatchObject({
+    expect(budgetFor(monitor)).toBeUndefined();
+    expect(budgetFor(monitor, 86_400_000)).toMatchObject({
       baselineMs: 86_400_000,
       detectMs: 86_400_000,
     });
@@ -74,9 +90,7 @@ describe('resolvePollIntervalMs', () => {
     const monitor = monitorFrom(
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: 'not-a-duration'",
     );
-    expect(resolvePollIntervalMs(monitor)).toBe(
-      schedulingDefaults.defaultPollMs,
-    );
+    expect(budgetFor(monitor)?.intervalMs).toBe(30_000);
   });
 });
 
@@ -161,7 +175,7 @@ describe('computeVerifyBudget', () => {
     const monitor = monitorFrom(
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
-    const budget = computeVerifyBudget(monitor);
+    const budget = budgetFor(monitor);
     if (!budget) throw new Error('Expected an interval budget');
     expect(budget.intervalMs).toBe(4_000);
     expect(budget.settleMs).toBe(0);
@@ -185,7 +199,7 @@ describe('computeVerifyBudget', () => {
     const monitor = monitorFrom(
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: high",
     );
-    const budget = computeVerifyBudget(monitor);
+    const budget = budgetFor(monitor);
     if (!budget) throw new Error('Expected an interval budget');
     // 002 §9.1: high urgency with no explicit notify still gets a default
     // debounce settle before materialization (issue #406) PLUS the
@@ -213,7 +227,7 @@ describe('computeVerifyBudget', () => {
     const monitor = monitorFrom(
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
-    const budget = computeVerifyBudget(monitor);
+    const budget = budgetFor(monitor);
     if (!budget) throw new Error('Expected an interval budget');
     expect(budget.noChangeConfirmMs).toBe(4_000 * 2 + 5_000);
     // It must exceed detectMs (single-interval) — that is the whole point of
@@ -230,7 +244,7 @@ describe('computeVerifyBudget', () => {
     const monitor = monitorFrom(
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
-    const budget = computeVerifyBudget(monitor);
+    const budget = budgetFor(monitor);
     if (!budget) throw new Error('Expected an interval budget');
     // noChangeConfirmMs (13_000) exceeds detectMs (9_000) for this config, so
     // totalMs must be sized off noChangeConfirmMs, not detectMs.
@@ -249,7 +263,7 @@ describe('computeVerifyBudget', () => {
     const monitor = monitorFrom(
       "watch:\n  type: api-poll\n  url: 'https://example.com'\n  interval: 5m",
     );
-    const budget = computeVerifyBudget(monitor);
+    const budget = budgetFor(monitor);
     if (!budget) throw new Error('Expected an interval budget');
     expect(budget.marginMs).toBe(75_000);
     expect(budget.intervalMs).toBe(300_000);
@@ -265,20 +279,44 @@ describe('computeVerifyBudget', () => {
     const monitor = monitorFrom(
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\nurgency: high",
     );
-    const budget = computeVerifyBudget(monitor);
+    const budget = budgetFor(monitor);
     if (!budget) throw new Error('Expected an interval budget');
-    expect(budget.intervalMs).toBe(schedulingDefaults.defaultPollMs); // 300_000
+    expect(budget.intervalMs).toBe(30_000);
     expect(budget.settleMs).toBe(
       schedulingDefaults.highUrgencyDefaultDebounceSettleMs,
     ); // 15_000 — the previously-omitted term
     expect(budget.highClaimSettleMs).toBe(
       schedulingDefaults.highUrgencyClaimSettleMs,
     ); // 15_000
-    expect(budget.marginMs).toBe(75_000); // 25% of the common default
-    expect(budget.detectMs).toBe(300_000 + 15_000 + 15_000 + 75_000);
+    expect(budget.marginMs).toBe(7_500); // 25% of the file source default
+    expect(budget.detectMs).toBe(30_000 + 15_000 + 15_000 + 7_500);
     // The real end-to-end delivery (interval + default settle + claim-settle)
     // is 60_000ms; the budget must be at least that, with margin to spare.
     expect(budget.detectMs).toBeGreaterThanOrEqual(60_000);
+  });
+});
+
+describe('workspace verify budget floor', () => {
+  it('keeps the larger allowance for each phase independently', () => {
+    const monitor = monitorFrom(
+      "watch:\n  type: file-fingerprint\n  globs: ['*.md']",
+    );
+    const conservative = computeVerifyBudget(monitor, { intervalMs: 300_000 });
+    const daemon = computeVerifyBudget(monitor, {
+      intervalMs: 1_000,
+      pollMs: 120_000,
+    });
+    if (!conservative || !daemon) throw new Error('Expected interval budgets');
+
+    expect(withVerifyBudgetFloor(daemon, conservative)).toMatchObject({
+      intervalMs: 1_000,
+      baselineMs: 375_000,
+      detectMs: 375_000,
+      noChangeConfirmMs: 675_000,
+      postObserveBudgetMs: 125_000,
+      scratchSuppressTtlMs: 675_000,
+      totalMs: 1_175_000,
+    });
   });
 });
 
