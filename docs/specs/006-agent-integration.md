@@ -104,11 +104,11 @@ direct posts. Its `surface` operation receives the rendered payload and reports 
 
 For an unsupported lifecycle the driver returns `idle` without previewing or reserving. The
 reservation client MUST apply the same direct-post eligibility to preview and reservation so a
-post that the adapter cannot surface stays available to a route that accepts it. For example, if
-the first eligible delivery contains a post followed by two updates and only one update fits the
-adapter's byte limit, a client for a route without direct-post support leases only the first
-update. The existing daemon socket channel supplies a client for transports that accept direct
-posts and uses the established 20,000 UTF-16-code-unit content limit.
+post that the adapter cannot surface stays available to a route that accepts it. The runtime
+applies this eligibility to the previewed unread counts and before deciding whether high work
+is pending and whether a normal reminder is due. For example, a route without direct-post support can lease a fitting high
+monitor update or a standalone normal reminder while a post is pending. The channel uses the
+established 20,000 UTF-16-code-unit content limit and accepts direct posts.
 
 For a strict-cap `turn-interruptible` renderer, the driver MUST size whole events before
 reserving and request only the selected event IDs ([002 §10.5](./002-runtime-delivery.md#105-exposed-socket-commands)).
@@ -116,6 +116,13 @@ For example, with a 20-byte cap, an 80-byte update ahead of a 2-byte update rema
 to other routes while the 2-byte update is leased and delivered. If no previewed event fits,
 the driver returns `idle`. Renderers that support single-event truncation use the existing
 ordered count limit and unread recovery marker (§5.5).
+
+The driver MUST render and measure a standalone reminder before requesting its lease on a
+strict-cap route. For example, a 30-byte normal reminder stays available to other routes when
+the driver polls with a 20-byte cap. The reservation request identifies the approved reminder
+claim, including its unread counts. A changed claim or a newly due unmeasured reminder stays
+unleased. An approved standalone reminder uses the measured rendering even if new work settles
+after its lease.
 
 The driver uses the §5.5 sizing and recheck loop, then renders the accepted reservation once.
 It checks coverage and the content limit before preparing any offers. It prepares rendered

@@ -5,6 +5,7 @@ import {
   SourceRegistry,
   createDb,
   type DeliveryEventSummary,
+  type DeliveryLifecycle,
 } from '@agentmonitors/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -20,6 +21,7 @@ import { socketDeliveryReservationSource } from './reserve-sized-delivery.js';
 import {
   commitDeliveryClient,
   preparePostDeliveryClient,
+  previewSelectedDeliveryClient,
   reserveDeliveryClient,
   reserveSelectedDeliveryClient,
 } from './runtime-client.js';
@@ -41,12 +43,16 @@ function fixture() {
     workspacePath: workspace,
   }).id;
   const server = createDaemonServer({ runtime, socketPath });
-  const monitorEvent = (body: string, ageMs: number) =>
+  const monitorEvent = (
+    body: string,
+    ageMs: number,
+    urgency: 'high' | 'normal' | 'low' = 'high',
+  ) =>
     store.insertEvent({
       workspacePath: workspace,
       monitorId: 'monitor',
       sourceName: 'schedule',
-      urgency: 'high',
+      urgency,
       title: 'Monitor update',
       summary: body,
       body,
@@ -63,52 +69,74 @@ function fixture() {
   return { workspace, socketPath, runtime, server, sessionId, monitorEvent };
 }
 
+function textRoute(
+  { socketPath, sessionId }: ReturnType<typeof fixture>,
+  {
+    max = 20,
+    acceptsDirectPosts = true,
+    canTruncateSingleEvent = false,
+    lifecycle = LIFECYCLE,
+  }: {
+    max?: number;
+    acceptsDirectPosts?: boolean;
+    canTruncateSingleEvent?: boolean;
+    lifecycle?: DeliveryLifecycle;
+  } = {},
+) {
+  const client = {
+    ...socketDeliveryReservationSource(socketPath),
+    preparePosts: vi.fn((id: string, eventIds: string[], truncated?: string) =>
+      preparePostDeliveryClient(id, socketPath, eventIds, truncated),
+    ),
+    commit: vi.fn((id: string) => commitDeliveryClient(id, socketPath)),
+  };
+  const text = (events: DeliveryEventSummary[]) =>
+    events.map((event) => event.body).join('\n');
+  const surface = vi.fn(async () => 'confirmed' as const);
+  const cycle = () =>
+    runDeliveryCycle(
+      sessionId,
+      lifecycle,
+      client,
+      {
+        canTruncateSingleEvent,
+        renderReminderFooter: () => '',
+        pack: (events, cap, measure) =>
+          events.filter(
+            (_event, index) => measure(text(events.slice(0, index + 1))) <= cap,
+          ).length,
+        fit: (events, _deferred, cap, measure) => ({
+          fits: measure(text(events)) <= cap,
+          includedCount: 0,
+        }),
+        render: (claim) => ({
+          payload: {
+            content: claim.events.length ? text(claim.events) : claim.message,
+          },
+          presentedCount: claim.events.length,
+        }),
+      },
+      {
+        capabilities: {
+          acceptsDirectPosts,
+          contentLimit: { max, unit: 'utf8-bytes' },
+          lifecycles: [lifecycle],
+        },
+        surface,
+      },
+    );
+  return { client, cycle, surface };
+}
+
 it('leases the 2-byte event behind the 80-byte head on a 20-byte route (006 §2.2)', async () => {
-  const { workspace, socketPath, runtime, server, sessionId, monitorEvent } =
-    fixture();
+  const f = fixture();
+  const { workspace, socketPath, runtime, server, sessionId, monitorEvent } = f;
   try {
     await server.listen();
     const oversized = monitorEvent('é'.repeat(40), 61_000);
     const small = monitorEvent('é', 60_000);
     const reserve = vi.spyOn(runtime, 'reserveDelivery');
-    const text = (events: DeliveryEventSummary[]) =>
-      events.map((event) => event.body).join('\n');
-    const surface = vi.fn(async () => 'confirmed' as const);
-    const cycle = () =>
-      runDeliveryCycle(
-        sessionId,
-        LIFECYCLE,
-        {
-          ...socketDeliveryReservationSource(socketPath),
-          preparePosts: (id, events, truncated) =>
-            preparePostDeliveryClient(id, socketPath, events, truncated),
-          commit: (id) => commitDeliveryClient(id, socketPath),
-        },
-        {
-          renderReminderFooter: () => '',
-          pack: (events, cap, measure) =>
-            events.filter(
-              (_event, index) =>
-                measure(text(events.slice(0, index + 1))) <= cap,
-            ).length,
-          fit: (events, _deferred, cap, measure) => ({
-            fits: measure(text(events)) <= cap,
-            includedCount: 0,
-          }),
-          render: (claim) => ({
-            payload: { content: text(claim.events) },
-            presentedCount: claim.events.length,
-          }),
-        },
-        {
-          capabilities: {
-            acceptsDirectPosts: true,
-            contentLimit: { max: 20, unit: 'utf8-bytes' },
-            lifecycles: [LIFECYCLE],
-          },
-          surface,
-        },
-      );
+    const { cycle, surface } = textRoute(f);
 
     await expect(cycle()).resolves.toBe('surfaced');
     await expect(cycle()).resolves.toBe('idle');
@@ -120,7 +148,12 @@ it('leases the 2-byte event behind the 80-byte head on a 20-byte route (006 §2.
       ),
     ).toEqual([small.id]);
     await expect(
-      reserveSelectedDeliveryClient(sessionId, socketPath, [small.id]),
+      reserveSelectedDeliveryClient(socketPath, {
+        sessionId,
+        lifecycle: LIFECYCLE,
+        includeDirectPosts: true,
+        eventIds: [small.id],
+      }),
     ).resolves.toBeNull();
     const fallback = await reserveDeliveryClient(
       sessionId,
@@ -133,6 +166,159 @@ it('leases the 2-byte event behind the 80-byte head on a 20-byte route (006 §2.
   } finally {
     await server.close();
     rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+it('delivers a fitting monitor to a truncating no-post route (006 §2.2)', async () => {
+  const f = fixture();
+  try {
+    await f.server.listen();
+    const post = f.runtime.postMessage({
+      sessionId: f.sessionId,
+      body: 'A direct post.',
+    });
+    f.monitorEvent('é', 60_000);
+    const reserve = vi.spyOn(f.runtime, 'reserveDelivery');
+    const { client, cycle, surface } = textRoute(f, {
+      acceptsDirectPosts: false,
+      canTruncateSingleEvent: true,
+    });
+    await expect(cycle()).resolves.toBe('surfaced');
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(
+      f.sessionId,
+      LIFECYCLE,
+      1,
+      expect.objectContaining({ includeDirectPosts: false }),
+    );
+    expect(surface).toHaveBeenCalledExactlyOnceWith({ content: 'é' });
+    expect(client.preparePosts).not.toHaveBeenCalled();
+    const fallback = await reserveDeliveryClient(
+      f.sessionId,
+      LIFECYCLE,
+      f.socketPath,
+    );
+    expect(fallback?.claim.events.map((event) => event.eventId)).toEqual([
+      post.eventId,
+    ]);
+  } finally {
+    await f.server.close();
+    rmSync(f.workspace, { recursive: true, force: true });
+  }
+});
+
+it('delivers a normal reminder while a direct post is pending on another route (006 §2.2)', async () => {
+  const f = fixture();
+  try {
+    await f.server.listen();
+    const normal = f.monitorEvent('A normal update.', 60_000, 'normal');
+    const post = f.runtime.postMessage({
+      sessionId: f.sessionId,
+      body: 'A direct post.',
+    });
+    const { client, cycle, surface } = textRoute(f, {
+      acceptsDirectPosts: false,
+      max: 64 * 1024,
+    });
+
+    await expect(cycle()).resolves.toBe('surfaced');
+    await expect(cycle()).resolves.toBe('idle');
+    expect(surface).toHaveBeenCalledExactlyOnceWith({
+      content: 'Monitored changes are pending.',
+    });
+    expect(client.preparePosts).not.toHaveBeenCalled();
+    expect(f.runtime.listEvents({ sessionId: f.sessionId })).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: normal.id, deliveryState: 'claimed' }),
+        expect.objectContaining({ id: post.eventId, deliveryState: 'unread' }),
+      ]),
+    );
+    const fallback = await reserveDeliveryClient(
+      f.sessionId,
+      LIFECYCLE,
+      f.socketPath,
+    );
+    expect(fallback?.claim.events.map((event) => event.eventId)).toEqual([
+      post.eventId,
+    ]);
+  } finally {
+    await f.server.close();
+    rmSync(f.workspace, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  ['turn-interruptible', 'normal'],
+  ['turn-idle', 'low'],
+] as const)(
+  'leaves a 30-byte %s reminder unleased on a 20-byte route (006 §2.2)',
+  async (lifecycle, urgency) => {
+    const f = fixture();
+    try {
+      await f.server.listen();
+      f.monitorEvent('An update.', 60_000, urgency);
+      const reserve = vi.spyOn(f.runtime, 'reserveDelivery');
+      const { client, cycle, surface } = textRoute(f, { lifecycle });
+
+      await expect(cycle()).resolves.toBe('idle');
+      await expect(cycle()).resolves.toBe('idle');
+      expect(reserve).not.toHaveBeenCalled();
+      expect(surface).not.toHaveBeenCalled();
+      expect(client.commit).not.toHaveBeenCalled();
+      const fallback = await reserveDeliveryClient(
+        f.sessionId,
+        lifecycle,
+        f.socketPath,
+      );
+      expect(fallback?.claim).toMatchObject({
+        urgency,
+        message: 'Monitored changes are pending.',
+        events: [],
+      });
+    } finally {
+      await f.server.close();
+      rmSync(f.workspace, { recursive: true, force: true });
+    }
+  },
+);
+
+it('declines a reminder whose visible claim changed after sizing (006 §2.2)', async () => {
+  const f = fixture();
+  try {
+    await f.server.listen();
+    f.monitorEvent('An update.', 60_000, 'normal');
+    const selection = {
+      sessionId: f.sessionId,
+      lifecycle: LIFECYCLE,
+      includeDirectPosts: false,
+    };
+    const expectedReminder = await previewSelectedDeliveryClient(
+      f.socketPath,
+      selection,
+    );
+    expect(expectedReminder?.unreadCounts.normal).toBe(1);
+    const request = { ...selection, eventIds: [], expectedReminder };
+    f.runtime.postMessage({ sessionId: f.sessionId, body: 'A direct post.' });
+    const measured = await reserveSelectedDeliveryClient(f.socketPath, request);
+    expect(measured?.claim).toEqual(expectedReminder);
+    if (!measured) throw new Error('Missing reminder reservation');
+    await socketDeliveryReservationSource(f.socketPath).release(
+      measured.reservationId,
+    );
+    f.monitorEvent('One more update.', 59_000, 'normal');
+    await expect(
+      reserveSelectedDeliveryClient(f.socketPath, request),
+    ).resolves.toBeNull();
+    const updated = await reserveSelectedDeliveryClient(
+      f.socketPath,
+      selection,
+    );
+    expect(updated?.claim).toMatchObject({
+      urgency: 'normal',
+      unreadCounts: { normal: 2 },
+    });
+  } finally {
+    await f.server.close();
+    rmSync(f.workspace, { recursive: true, force: true });
   }
 });
 

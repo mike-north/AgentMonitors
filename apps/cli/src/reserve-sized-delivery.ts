@@ -1,5 +1,5 @@
-import { POST_MONITOR_ID } from '@agentmonitors/core';
 import type {
+  DeliveryClaim,
   DeliveryReservation,
   DeliveryEventSummary,
   DeliveryLifecycle,
@@ -12,6 +12,7 @@ import {
 } from './codex-hook-deadline.js';
 import {
   previewCoalescedReminderClient,
+  previewSelectedDeliveryClient,
   previewSettledHighDeliveryClient,
   releaseDeliveryClient,
   reserveDeliveryClient,
@@ -50,6 +51,7 @@ export interface BoundDeliverySizing extends Omit<
 > {
   measure?: (text: string) => number;
   selectWholeEvents?: boolean;
+  reminderFits?: (claim: DeliveryClaim) => boolean;
   renderReminderFooter: (
     reminder: string | undefined,
     sessionId: string,
@@ -63,15 +65,22 @@ export interface DeliverySelection {
   includeDirectPosts: boolean;
 }
 
+/** Limits applied before the socket or runtime grants a lease (006 §2.2). @internal */
+export interface DeliveryReservationConstraints {
+  maxEvents?: number | undefined;
+  eventIds?: string[] | undefined;
+  expectedReminder?: DeliveryClaim | null | undefined;
+}
+
 /** The reservation operations used by the sizing loop (006 §5.5). @internal */
 export interface DeliveryReservationSource {
+  previewDelivery(selection: DeliverySelection): Promise<DeliveryClaim | null>;
   previewEvents(selection: DeliverySelection): Promise<DeliveryEventSummary[]>;
   previewReminder(selection: DeliverySelection): Promise<string | undefined>;
   /** Apply eligibility and any event selection before leasing rows. */
   reserve(
     selection: DeliverySelection,
-    maxEvents?: number,
-    eventIds?: string[],
+    constraints: DeliveryReservationConstraints,
   ): Promise<ReservedDelivery | null>;
   release(reservationId: string): Promise<void>;
 }
@@ -80,34 +89,45 @@ export interface DeliveryReservationSource {
 export function socketDeliveryReservationSource(
   socketPath: string,
 ): DeliveryReservationSource {
+  const previewDelivery = (selection: DeliverySelection) =>
+    previewSelectedDeliveryClient(socketPath, selection);
   return {
-    previewEvents({ sessionId, includeDirectPosts }) {
-      const preview = previewSettledHighDeliveryClient(sessionId, socketPath);
-      return includeDirectPosts
-        ? preview
-        : preview.then((events) =>
-            events.filter((event) => event.monitorId !== POST_MONITOR_ID),
-          );
-    },
-    previewReminder: ({ sessionId }) =>
-      previewCoalescedReminderClient(sessionId, socketPath),
-    reserve: (
-      { sessionId, lifecycle, includeDirectPosts },
-      maxEvents,
-      eventIds,
-    ) => {
-      if (eventIds !== undefined) {
-        return reserveSelectedDeliveryClient(sessionId, socketPath, eventIds);
+    previewDelivery,
+    previewEvents: (selection) =>
+      selection.includeDirectPosts
+        ? previewSettledHighDeliveryClient(selection.sessionId, socketPath)
+        : previewDelivery(selection).then((claim) => claim?.events ?? []),
+    previewReminder: (selection) =>
+      selection.includeDirectPosts
+        ? previewCoalescedReminderClient(selection.sessionId, socketPath)
+        : previewDelivery(selection).then((claim) => claim?.coalescedReminder),
+    reserve: (selection, constraints) => {
+      if (usesSelectedReservation(selection, constraints)) {
+        return reserveSelectedDeliveryClient(socketPath, {
+          ...selection,
+          ...constraints,
+        });
       }
-      if (!includeDirectPosts) {
-        throw new Error(
-          'The socket reservation protocol requires direct-post support',
-        );
-      }
-      return reserveDeliveryClient(sessionId, lifecycle, socketPath, maxEvents);
+      return reserveDeliveryClient(
+        selection.sessionId,
+        selection.lifecycle,
+        socketPath,
+        constraints.maxEvents,
+      );
     },
     release: (id) => releaseDeliveryClient(id, socketPath),
   };
+}
+
+function usesSelectedReservation(
+  selection: DeliverySelection,
+  { eventIds, expectedReminder }: DeliveryReservationConstraints,
+): boolean {
+  return (
+    !selection.includeDirectPosts ||
+    eventIds !== undefined ||
+    expectedReminder !== undefined
+  );
 }
 
 /** A reservation and its cleanup operations. @internal */
@@ -155,13 +175,9 @@ async function discardInvalidLease(
 async function reserveAndRecheck(
   selection: DeliverySelection,
   client: DeliveryReservationSource,
-  maxEvents?: number,
-  eventIds?: string[],
+  constraints: DeliveryReservationConstraints,
 ): Promise<SizedDelivery | null> {
-  const reservation =
-    eventIds === undefined
-      ? await client.reserve(selection, maxEvents)
-      : await client.reserve(selection, maxEvents, eventIds);
+  const reservation = await client.reserve(selection, constraints);
   if (!reservation) return null;
 
   let releaseAttempt: Promise<void> | undefined;
@@ -177,11 +193,19 @@ async function reserveAndRecheck(
     release,
     untrack: trackHookReservation(release),
   };
+  if (constraints.expectedReminder && reservation.claim.events.length === 0) {
+    // Use the approved reminder rendering even if new work settles after the lease (006 §2.2).
+    return { ...lease, moreDeferred: false };
+  }
   try {
     const reservedIds = new Set(
       reservation.claim.events.map((event) => event.eventId),
     );
-    const stillSettled = await deadlineWait(client.previewEvents(selection));
+    const stillSettled = await deadlineWait(
+      usesSelectedReservation(selection, constraints)
+        ? client.previewDelivery(selection).then((claim) => claim?.events ?? [])
+        : client.previewEvents(selection),
+    );
     const deferredWorkspaces = stillSettled
       .filter((event) => !reservedIds.has(event.eventId))
       .map((event) => event.workspacePath);
@@ -205,7 +229,7 @@ export function reserveDeliveryWithCleanup(
   return reserveAndRecheck(
     { sessionId, lifecycle, includeDirectPosts: true },
     socketDeliveryReservationSource(socketPath),
-    maxEvents,
+    { maxEvents },
   );
 }
 
@@ -264,6 +288,7 @@ export async function reserveSizedDeliveryForSelection(
     cap,
     measure = (text) => text.length,
     selectWholeEvents = false,
+    reminderFits,
     renderReminderFooter,
     pack,
     fit,
@@ -271,12 +296,28 @@ export async function reserveSizedDeliveryForSelection(
 ): Promise<SizedDelivery | null> {
   let forcedCap: number | undefined;
   for (let attempt = 1; attempt <= MAX_RESERVE_ATTEMPTS; attempt++) {
-    const [preview, reminder] = await deadlineWait(
-      Promise.all([
-        client.previewEvents(selection),
-        client.previewReminder(selection),
-      ]),
-    );
+    const planned =
+      !selection.includeDirectPosts ||
+      reminderFits !== undefined ||
+      selectWholeEvents
+        ? await deadlineWait(client.previewDelivery(selection))
+        : undefined;
+    if (planned === null) return null;
+    const [preview, reminder] = planned
+      ? ([planned.events, planned.coalescedReminder] as const)
+      : await deadlineWait(
+          Promise.all([
+            client.previewEvents(selection),
+            client.previewReminder(selection),
+          ]),
+        );
+    let expectedReminder: DeliveryClaim | null | undefined = reminderFits
+      ? null
+      : undefined;
+    if (reminderFits && planned?.events.length === 0) {
+      if (!reminderFits(planned)) return null;
+      expectedReminder = planned;
+    }
     let maxEvents = forcedCap;
     let eventIds: string[] | undefined;
     if (selectWholeEvents) {
@@ -304,12 +345,11 @@ export async function reserveSizedDeliveryForSelection(
       const packedCount = pack(preview, cap - measure(footer));
       maxEvents = Math.max(1, Math.min(packedCount, forcedCap ?? packedCount));
     }
-    const lease = await reserveAndRecheck(
-      selection,
-      client,
+    const lease = await reserveAndRecheck(selection, client, {
       maxEvents,
       eventIds,
-    );
+      expectedReminder,
+    });
     if (!lease) return null;
 
     const claim = lease.reservation.claim;

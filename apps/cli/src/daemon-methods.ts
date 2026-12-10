@@ -125,10 +125,18 @@ const hookClaimParamsSchema = z.object({
 const hookPreviewParamsSchema = z.object({
   sessionId: z.string(),
 });
-const hookReserveSelectedParamsSchema = z.object({
-  sessionId: z.string(),
-  eventIds: z.array(z.string()),
-});
+const hookDeliverySelectionParamsSchema = hookClaimParamsSchema
+  .pick({ sessionId: true, lifecycle: true })
+  .extend({ includeDirectPosts: z.boolean() });
+const hookReserveSelectedParamsSchema =
+  hookDeliverySelectionParamsSchema.extend({
+    maxEvents: hookClaimParamsSchema.shape.maxEvents,
+    eventIds: z.array(z.string()).optional(),
+    expectedReminder: deliveryClaimReply
+      .refine((claim) => claim.mode === 'delivery' && claim.events.length === 0)
+      .nullable()
+      .optional(),
+  });
 // Reserve → commit/release: the atomic surfacing protocol (006 §4, issue #300).
 // `hook.reserve` shares `hook.claim`'s params (it renders the same claim but
 // defers marking it claimed); `hook.commit`/`hook.release` carry the opaque
@@ -446,10 +454,28 @@ export const daemonMethods = {
   'hook.reserveSelected': method(
     hookReserveSelectedParamsSchema,
     deliveryReservationReply.nullable(),
-    ({ sessionId, eventIds }, { runtime }) =>
-      runtime.reserveDelivery(sessionId, 'turn-interruptible', undefined, {
+    (
+      {
+        sessionId,
+        lifecycle,
+        maxEvents,
+        includeDirectPosts,
         eventIds,
+        expectedReminder,
+      },
+      { runtime },
+    ) =>
+      runtime.reserveDelivery(sessionId, lifecycle, maxEvents, {
+        includeDirectPosts,
+        ...(eventIds === undefined ? {} : { eventIds }),
+        ...(expectedReminder === undefined ? {} : { expectedReminder }),
       }),
+  ),
+  'hook.previewSelected': method(
+    hookDeliverySelectionParamsSchema,
+    deliveryClaimReply.nullable(),
+    ({ sessionId, lifecycle, includeDirectPosts }, { runtime }) =>
+      runtime.previewDelivery(sessionId, lifecycle, includeDirectPosts),
   ),
   'hook.preparePosts': method(
     hookPreparePostsParamsSchema,

@@ -5,3 +5,6 @@ driver that sizes, renders, prepares, and settles a reservation. Channel deliver
 with its existing content limit, confirmation evidence, and delivery outcomes. Strict-cap routes
 lease selected event IDs, leaving oversized updates available for other routes. The channel
 reports uncertain commit results on stderr.
+
+Selected delivery previews and reservations apply direct-post eligibility before choosing a
+delivery. A strict-cap route measures standalone reminders before leasing them.

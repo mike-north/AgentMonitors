@@ -9,7 +9,10 @@ import {
   type DeliveryAdapter,
   type DeliveryRenderer,
 } from './delivery-core.js';
-import type { DeliverySelection } from './reserve-sized-delivery.js';
+import type {
+  DeliveryReservationConstraints,
+  DeliverySelection,
+} from './reserve-sized-delivery.js';
 
 interface Payload {
   content: string;
@@ -54,6 +57,10 @@ function setup(events: DeliveryEventSummary[]) {
     events,
   };
   const client = {
+    previewDelivery: vi.fn(async (selection: DeliverySelection) => ({
+      ...claim,
+      events: eligible(selection),
+    })),
     previewEvents: vi.fn(async (selection: DeliverySelection) =>
       eligible(selection),
     ),
@@ -61,8 +68,7 @@ function setup(events: DeliveryEventSummary[]) {
     reserve: vi.fn(
       async (
         selection: DeliverySelection,
-        maxEvents?: number,
-        eventIds?: string[],
+        { maxEvents, eventIds }: DeliveryReservationConstraints,
       ) => ({
         reservationId: RESERVATION,
         claim: {
@@ -191,8 +197,7 @@ describe('delivery core (006 §2.2)', () => {
         lifecycle: LIFECYCLE,
         includeDirectPosts: false,
       },
-      undefined,
-      ['one'],
+      { eventIds: ['one'], expectedReminder: null, maxEvents: undefined },
     );
     expect(adapter.surface).toHaveBeenCalledExactlyOnceWith({ content: 'é' });
     expect(client.preparePosts).not.toHaveBeenCalled();
@@ -205,6 +210,7 @@ describe('delivery core (006 §2.2)', () => {
       runDeliveryCycle(SESSION, 'turn-idle', client, renderer, adapter),
     ).resolves.toBe('idle');
     expect(client.previewEvents).not.toHaveBeenCalled();
+    expect(client.previewDelivery).not.toHaveBeenCalled();
     expect(client.reserve).not.toHaveBeenCalled();
     expect(adapter.surface).not.toHaveBeenCalled();
   });

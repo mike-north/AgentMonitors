@@ -95,6 +95,7 @@ export async function runDeliveryCycle<Payload extends { content: string }>(
     contentLimit.unit === 'utf8-bytes'
       ? (content) => Buffer.byteLength(content, 'utf8')
       : (content) => content.length;
+  const checkReminder = !renderer.canTruncateSingleEvent || !acceptsDirectPosts;
   const lease = await reserveSizedDeliveryForSelection(
     { sessionId, lifecycle, includeDirectPosts: acceptsDirectPosts },
     client,
@@ -103,6 +104,19 @@ export async function runDeliveryCycle<Payload extends { content: string }>(
       measure,
       selectWholeEvents:
         lifecycle === 'turn-interruptible' && !renderer.canTruncateSingleEvent,
+      ...(checkReminder
+        ? {
+            reminderFits: (claim: DeliveryClaim) => {
+              const { payload, presentedCount } = renderer.render(
+                claim,
+                false,
+                cap,
+                measure,
+              );
+              return presentedCount === 0 && measure(payload.content) <= cap;
+            },
+          }
+        : {}),
       renderReminderFooter: renderer.renderReminderFooter,
       pack: (events, budget) => renderer.pack(events, budget, measure),
       fit: (events, moreDeferred, budget) =>
