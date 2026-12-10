@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -12,10 +13,12 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import { ensurePrivateDir } from '@agentmonitors/core';
+import { shouldReap } from './reap-decision.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CHANNEL_HEARTBEAT_TTL_MS,
@@ -23,10 +26,12 @@ import {
   TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
   UNREADABLE_HEARTBEAT_REAP_AGE_MS,
   canReadHeartbeatRecord,
-  heartbeatMatchesBinding,
+  channelReapProtectionUntil,
+  heartbeatBindingMismatch,
   initializeTransportRegistry,
   isHeartbeatStale,
   isTransportHeartbeat,
+  matchingChannelHeartbeats,
   readTransportHeartbeats,
   readTransportHeartbeatsResult,
   reapExpiredHeartbeats,
@@ -73,6 +78,16 @@ const interleaving = vi.hoisted(
     descriptors: Set<number>;
   } => ({ descriptors: new Set() }),
 );
+
+vi.mock('node:fs/promises', async (importOriginal) => ({
+  ...(await importOriginal<typeof fsPromises>()),
+}));
+
+function markChannelWriterGone(): void {
+  vi.spyOn(process, 'kill').mockImplementation(() => {
+    throw Object.assign(new Error('writer exited'), { code: 'ESRCH' });
+  });
+}
 
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -180,6 +195,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   expect(interleaving.descriptors.size).toBe(0);
   delete interleaving.candidate;
   delete interleaving.failure;
@@ -206,6 +222,7 @@ describe('candidate failure isolation', () => {
   it.each(['open', 'fstat', 'read', 'lstat'] as const)(
     'retains both candidate kinds after %s failure without leaking a descriptor or making artifacts',
     (stage) => {
+      markChannelWriterGone();
       const now = new Date('2026-11-25T12:00:00Z');
       const old = new Date(
         now.getTime() - UNREADABLE_HEARTBEAT_REAP_AGE_MS - 1000,
@@ -269,9 +286,14 @@ describe('candidate failure isolation', () => {
     expect(interleaving.descriptors.size).toBe(0);
   });
 
-  it.each([1, 12345, UNREADABLE_HEARTBEAT_REAP_AGE_MS * 2])(
-    'uses the readable record own ttlMs=%s with a strict age boundary',
-    (ttlMs) => {
+  it.each([
+    [1, 1],
+    [12345, 12345],
+    [1e20, 3 * CHANNEL_HEARTBEAT_TTL_MS],
+  ])(
+    'uses channel ttlMs=%s capped to %s with a strict cleanup boundary',
+    (ttlMs, effectiveTtlMs) => {
+      markChannelWriterGone();
       const now = new Date('2026-11-25T12:00:00Z');
       expect(
         writeTransportHeartbeat({
@@ -286,9 +308,13 @@ describe('candidate failure isolation', () => {
       if (!name) throw new Error('missing heartbeat');
 
       expect(readTransportHeartbeatsResult().readFailed).toBe(false);
-      reapExpiredHeartbeats(new Date(now.getTime() + ttlMs));
+      const grace =
+        CHANNEL_HEARTBEAT_TTL_MS + Math.floor(CHANNEL_HEARTBEAT_TTL_MS / 3);
+      reapExpiredHeartbeats(new Date(now.getTime() + effectiveTtlMs + grace));
       expect(readdirSync(transportRegistryDir())).toEqual([name]);
-      reapExpiredHeartbeats(new Date(now.getTime() + ttlMs + 1));
+      reapExpiredHeartbeats(
+        new Date(now.getTime() + effectiveTtlMs + grace + 1),
+      );
       expect(readdirSync(transportRegistryDir())).toEqual([]);
     },
   );
@@ -332,8 +358,9 @@ describe('identity-checked heartbeat cleanup', () => {
   );
 
   it('retains an equal-size equal-mtime replacement published before lstat when inode numbers are unavailable', () => {
+    markChannelWriterGone();
     const now = new Date('2026-11-25T12:00:00Z');
-    const old = new Date(now.getTime() - CHANNEL_HEARTBEAT_TTL_MS - 1000);
+    const old = new Date(now.getTime() - 3 * CHANNEL_HEARTBEAT_TTL_MS);
     const input = {
       transport: 'channel' as const,
       workspacePath: WORKSPACE,
@@ -372,6 +399,7 @@ describe('identity-checked heartbeat cleanup', () => {
   it.each(['unreadable', 'stale-valid'] as const)(
     'retains a fresh replacement of a %s candidate',
     (kind) => {
+      markChannelWriterGone();
       const now = new Date();
       const old = new Date(
         now.getTime() - UNREADABLE_HEARTBEAT_REAP_AGE_MS - 1000,
@@ -415,6 +443,7 @@ describe('identity-checked heartbeat cleanup', () => {
   ])(
     'leaves only the original $kind file after an unlink failure and reaps it on a later pass (zero inode: $zeroInode)',
     ({ kind, zeroInode }) => {
+      markChannelWriterGone();
       const now = new Date();
       const old = new Date(
         now.getTime() - UNREADABLE_HEARTBEAT_REAP_AGE_MS - 1000,
@@ -1276,7 +1305,26 @@ describe('heartbeat key collisions (issue #425 review)', () => {
 });
 
 describe('opportunistic registry GC (issue #425 review)', () => {
+  it('retains a stale channel record throughout the reap protection window', () => {
+    markChannelWriterGone();
+    const now = new Date('2026-07-19T11:00:00.000Z');
+    writeTransportHeartbeat({
+      transport: 'channel',
+      workspacePath: WORKSPACE,
+      socketPath: SOCKET,
+      now,
+    });
+    const deadline =
+      now.getTime() +
+      2 * CHANNEL_HEARTBEAT_TTL_MS +
+      CHANNEL_HEARTBEAT_TTL_MS / 3;
+    reapExpiredHeartbeats(new Date(deadline - 1));
+    expect(readTransportHeartbeats()).toHaveLength(1);
+    reapExpiredHeartbeats(new Date(deadline + 1));
+    expect(readTransportHeartbeats()).toHaveLength(0);
+  });
   it('reaps an expired-past-TTL record from disk while still reporting it for THIS read', () => {
+    markChannelWriterGone();
     const writtenAt = new Date('2026-07-19T11:00:00.000Z');
     writeTransportHeartbeat({
       transport: 'channel',
@@ -1305,6 +1353,38 @@ describe('opportunistic registry GC (issue #425 review)', () => {
     reapExpiredHeartbeats(readAt);
     expect(readTransportHeartbeats()).toHaveLength(0);
   });
+
+  it.each([80_000, -120_000])(
+    'retains a live channel during another heartbeat write after a %i ms clock step',
+    (step) => {
+      const now = new Date('2026-12-09T12:00:00Z');
+      writeTransportHeartbeat({
+        transport: 'channel',
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+        now,
+      });
+      writeTransportHeartbeat({
+        transport: 'hook',
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+        now: new Date(now.getTime() + step),
+      });
+      expect(
+        readTransportHeartbeats()
+          .map(({ transport }) => transport)
+          .sort(),
+      ).toEqual(['channel', 'hook']);
+
+      markChannelWriterGone();
+      reapExpiredHeartbeats(new Date(now.getTime() + step));
+      expect(
+        readTransportHeartbeats().some(
+          ({ transport }) => transport === 'channel',
+        ),
+      ).toBe(false);
+    },
+  );
 
   it('does not reap a record that is still within its lease', () => {
     const writtenAt = new Date('2026-07-19T11:00:00.000Z');
@@ -1384,17 +1464,15 @@ describe('isHeartbeatStale', () => {
     ).toBe(true);
   });
 
-  it('honors the record’s own ttl rather than a reader-side constant', () => {
-    // A future writer heartbeating on a different cadence must stay correct
-    // without every reader being updated in lockstep.
+  it('honors a channel ttl above the default and below the cap', () => {
     expect(
       isHeartbeatStale(
         {
           ...base,
-          ttlMs: 3_600_000,
+          ttlMs: 60_000,
           updatedAt: '2026-07-19T12:00:00.000Z',
         },
-        new Date('2026-07-19T12:30:00.000Z'),
+        new Date('2026-07-19T12:01:00.000Z'),
       ),
     ).toBe(false);
   });
@@ -1639,7 +1717,12 @@ describe('readTransportHeartbeatsResult (PR #461 finding 1)', () => {
   });
 });
 
-describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
+describe('heartbeat binding', () => {
+  const heartbeatMatchesBinding = (
+    record: TransportHeartbeat,
+    binding: { workspacePath: string; socketPath: string },
+  ) => heartbeatBindingMismatch(record, binding) === undefined;
+
   function heartbeat(
     overrides: Partial<TransportHeartbeat> = {},
   ): TransportHeartbeat {
@@ -1668,6 +1751,266 @@ describe('heartbeatMatchesBinding (PR #461 finding 2)', () => {
         socketPath: SOCKET,
       }),
     ).toBe(true);
+  });
+
+  it('stores an absolute channel socket using the writer working directory', () => {
+    const socket = path.join(dataHome, 'daemon.sock');
+    writeFileSync(socket, '');
+    writeTransportHeartbeat({
+      transport: 'channel',
+      workspacePath: dataHome,
+      socketPath: path.relative(process.cwd(), socket),
+      hostSessionId: 'relative-socket',
+    });
+    const stored = readTransportHeartbeats()[0]?.socketPath ?? '';
+    expect(path.isAbsolute(stored)).toBe(true);
+    expect(realpathSync.native(stored)).toBe(realpathSync.native(socket));
+  });
+
+  it.skipIf(process.platform === 'win32').each([true, false])(
+    'follows a symlink before resolving a socket parent component (exists: %s)',
+    async (exists) => {
+      const workspace = path.join(dataHome, 'workspace');
+      const nested = path.join(workspace, 'nested');
+      const alias = path.join(dataHome, 'alias');
+      mkdirSync(nested, { recursive: true });
+      symlinkSync(nested, alias);
+      const socket = path.join(workspace, 'daemon.sock');
+      const socketThroughAlias = `${alias}/../daemon.sock`;
+      if (exists) writeFileSync(socket, '');
+
+      const record = heartbeat({ socketPath: socketThroughAlias });
+      const binding = { workspacePath: WORKSPACE, socketPath: socket };
+      expect(heartbeatMatchesBinding(record, binding)).toBe(true);
+      await expect(
+        matchingChannelHeartbeats([record], binding),
+      ).resolves.toEqual([record]);
+      expect(
+        writeTransportHeartbeat({
+          transport: 'channel',
+          workspacePath: workspace,
+          socketPath: socketThroughAlias,
+          hostSessionId: 'parent-component',
+        })?.socketPath,
+      ).toBe(socketThroughAlias);
+    },
+  );
+
+  it('keeps a channel attached through symlinked workspace and socket paths', () => {
+    const real = path.join(dataHome, 'real');
+    const link = path.join(dataHome, 'link');
+    mkdirSync(real);
+    symlinkSync(real, link);
+    const socket = path.join(real, 'daemon.sock');
+    writeFileSync(socket, 'socket identity');
+    const attached = heartbeatMatchesBinding(
+      heartbeat({
+        workspacePath: link,
+        socketPath: path.join(link, 'daemon.sock'),
+      }),
+      { workspacePath: real, socketPath: socket },
+    );
+    expect(
+      shouldReap({
+        openCount: 0,
+        channelAttached: attached,
+        hasSeenSession: true,
+        idleSince: 0,
+        now: 100_000,
+        reapAfterMs: 40_000,
+        bootGraceMs: 0,
+      }).reap,
+    ).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'skips sockets for distinct workspaces and shares asynchronous alias lookups per scan',
+    async () => {
+      const workspacePath = path.join(dataHome, 'workspace');
+      const socketPath = path.join(workspacePath, 'daemon.sock');
+      const alias = path.join(dataHome, 'alias');
+      const socketAlias = path.join(alias, 'alternate.sock');
+      mkdirSync(workspacePath);
+      symlinkSync(workspacePath, alias);
+      writeFileSync(socketPath, 'socket identity');
+      symlinkSync(socketPath, socketAlias);
+      const same = heartbeat({ workspacePath, socketPath });
+      const aliased = heartbeat({
+        workspacePath: alias,
+        socketPath: socketAlias,
+      });
+      const others = Array.from({ length: 100 }, (_, i) => {
+        const other = path.join(dataHome, `other-${String(i)}`);
+        return heartbeat({
+          workspacePath: other,
+          socketPath: path.join(dataHome, `other-${String(i)}.sock`),
+        });
+      });
+      const native = vi.spyOn(realpathSync, 'native');
+      const asyncRealpath = vi.spyOn(fsPromises, 'realpath');
+      const wrongSocket = heartbeat({
+        workspacePath,
+        socketPath: path.join(workspacePath, 'different.sock'),
+      });
+      const scans = () =>
+        matchingChannelHeartbeats(
+          [same, same, aliased, aliased, wrongSocket, ...others],
+          { workspacePath, socketPath },
+        );
+      await expect(scans()).resolves.toEqual([same, same, aliased, aliased]);
+      expect(native).not.toHaveBeenCalled();
+      const otherSockets = new Set(others.map((record) => record.socketPath));
+      expect(
+        asyncRealpath.mock.calls.filter(([candidate]) =>
+          otherSockets.has(String(candidate)),
+        ),
+      ).toHaveLength(0);
+      for (const value of [workspacePath, socketPath, alias, socketAlias]) {
+        expect(
+          asyncRealpath.mock.calls.filter(([candidate]) => candidate === value),
+        ).toHaveLength(1);
+      }
+      await expect(scans()).resolves.toHaveLength(4);
+      expect(
+        asyncRealpath.mock.calls.filter(([candidate]) => candidate === alias),
+      ).toHaveLength(2);
+    },
+  );
+
+  it.each(['workspacePath', 'socketPath'] as const)(
+    'keeps a timed-out %s alias eligible until it can rule out a match',
+    async (field) => {
+      const workspacePath = path.join(dataHome, 'workspace');
+      const socketPath = path.join(workspacePath, 'daemon.sock');
+      const binding = { workspacePath, socketPath };
+      const exact = heartbeat(binding);
+      const aliasPath = `${path.dirname(binding[field])}${path.sep}.${path.sep}${path.basename(binding[field])}`;
+      const alias = heartbeat({ ...binding, [field]: aliasPath });
+      const { promise: pendingLookup, resolve } =
+        Promise.withResolvers<string>();
+      vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) =>
+        value === aliasPath ? pendingLookup : String(value),
+      );
+      vi.useFakeTimers();
+      let matched: TransportHeartbeat[] | undefined;
+      const matches = matchingChannelHeartbeats([exact, alias], binding).then(
+        (records) => {
+          matched = records;
+        },
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(50);
+        expect(matched).toEqual([exact, alias]);
+
+        resolve(path.join(dataHome, 'different-identity'));
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(
+          matchingChannelHeartbeats([exact, alias], binding),
+        ).resolves.toEqual([exact]);
+      } finally {
+        resolve(binding[field]);
+        vi.useRealTimers();
+        await matches;
+      }
+    },
+  );
+
+  it('compares missing paths by their resolved spelling without throwing', () => {
+    const missing = path.join(dataHome, 'missing');
+    expect(
+      heartbeatMatchesBinding(
+        heartbeat({ workspacePath: missing, socketPath: missing }),
+        {
+          workspacePath: path.join(dataHome, '.', 'missing'),
+          socketPath: missing,
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it('derives bounded channel protection from the declared lease and rejects invalid timestamps', () => {
+    const now = new Date('2026-07-19T12:01:00.000Z');
+    expect(channelReapProtectionUntil(heartbeat(), now)).toBe(
+      Date.parse('2026-07-19T12:00:00.000Z') +
+        2 * CHANNEL_HEARTBEAT_TTL_MS +
+        Math.floor(CHANNEL_HEARTBEAT_TTL_MS / 3),
+    );
+    expect(
+      channelReapProtectionUntil(heartbeat({ updatedAt: 'bad' }), now),
+    ).toBeUndefined();
+    expect(
+      channelReapProtectionUntil(
+        heartbeat({ updatedAt: '2099-01-01T00:00:00.000Z' }),
+        now,
+      ),
+    ).toBeUndefined();
+    expect(
+      channelReapProtectionUntil(heartbeat({ transport: 'hook' }), now),
+    ).toBeUndefined();
+  });
+
+  it('keeps a stale matching channel from reaping until its grace expires', () => {
+    const record = heartbeat();
+    const now =
+      Date.parse(record.updatedAt) +
+      CHANNEL_HEARTBEAT_TTL_MS +
+      CHANNEL_HEARTBEAT_TTL_MS / 3;
+    expect(
+      heartbeatMatchesBinding(record, {
+        workspacePath: WORKSPACE,
+        socketPath: SOCKET,
+      }),
+    ).toBe(true);
+    const until = channelReapProtectionUntil(record, new Date(now));
+    expect(until).toBeDefined();
+    if (until === undefined) throw new Error('missing channel protection');
+    const input = {
+      openCount: 0,
+      channelAttached: false,
+      channelProtectedUntil: until,
+      hasSeenSession: true,
+      idleSince: now - 1000,
+      now,
+      reapAfterMs: 1,
+      bootGraceMs: 0,
+    };
+    expect(shouldReap(input).reap).toBe(false);
+    expect(shouldReap({ ...input, now: until }).reap).toBe(true);
+  });
+
+  it('anchors a channel lease after a backward clock correction to observation time', () => {
+    const record = heartbeat();
+    const now = new Date(Date.parse(record.updatedAt) - 6_000);
+    expect(isHeartbeatStale(record, now)).toBe(false);
+    expect(channelReapProtectionUntil(record, now)).toBe(
+      now.getTime() + 2 * CHANNEL_HEARTBEAT_TTL_MS + 10_000,
+    );
+  });
+
+  it('keeps a channel record through cleanup after a backward clock correction', () => {
+    const record = heartbeat();
+    writeTransportHeartbeat({
+      transport: 'channel',
+      workspacePath: record.workspacePath,
+      socketPath: record.socketPath,
+      hostSessionId: 'clock-correction',
+      now: new Date(record.updatedAt),
+    });
+    reapExpiredHeartbeats(new Date(Date.parse(record.updatedAt) - 6_000));
+    expect(readTransportHeartbeats()).toHaveLength(1);
+  });
+
+  it('bounds an oversized current-schema channel lease without changing hook TTLs', () => {
+    const record = heartbeat({ ttlMs: 1e20 });
+    const writtenAt = Date.parse(record.updatedAt);
+    const maxTtl = 3 * CHANNEL_HEARTBEAT_TTL_MS;
+    const grace = CHANNEL_HEARTBEAT_TTL_MS + 10_000;
+    expect(channelReapProtectionUntil(record, new Date(writtenAt))).toBe(
+      writtenAt + maxTtl + grace,
+    );
+    const now = new Date(writtenAt + maxTtl + 1);
+    expect(isHeartbeatStale(record, now)).toBe(true);
+    expect(isHeartbeatStale({ ...record, transport: 'hook' }, now)).toBe(false);
   });
 
   it('matches through a trailing slash on either side', () => {

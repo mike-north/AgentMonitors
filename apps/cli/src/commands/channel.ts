@@ -48,7 +48,7 @@ import {
 } from '../integer-option.js';
 import { reportError } from '../output.js';
 import {
-  CHANNEL_HEARTBEAT_TTL_MS,
+  CHANNEL_HEARTBEAT_REFRESH_MS,
   removeTransportHeartbeat,
   writeTransportHeartbeat,
 } from '../transport-heartbeat.js';
@@ -565,10 +565,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // (below) already avoids for the reserve/commit/release IPC itself. A third
   // of the TTL comfortably re-arms the lease well before it could expire, and
   // is independent of how long any single poll's round trip takes.
-  const heartbeatTimer = setInterval(
-    heartbeat,
-    Math.floor(CHANNEL_HEARTBEAT_TTL_MS / 3),
-  );
+  const heartbeatTimer = setInterval(heartbeat, CHANNEL_HEARTBEAT_REFRESH_MS);
   heartbeatTimer.unref();
 
   const recordOutcome = (outcome: ChannelDeliveryOutcome): void => {
