@@ -53,6 +53,10 @@ including their acknowledgement timestamps. Open the upgraded database in SQLite
 SELECT * FROM legacy_inbox_items;
 ```
 
+If the upgrade reports an object already using `legacy_inbox_items`, use the path in the error to
+find the affected database. Rename the object, or drop it if you no longer need it, then reopen
+the database. To keep an index, recreate it under a different name.
+
 See the schema migration and mixed-version behavior in
 [002 §3.2](./002-runtime-delivery.md#32-workspace-database-schema-versions-current).
 

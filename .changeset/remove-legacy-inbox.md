@@ -15,3 +15,7 @@ their acknowledgement timestamps. Open the upgraded database in SQLite to read t
 ```sql
 SELECT * FROM legacy_inbox_items;
 ```
+
+If the database already has an object named `legacy_inbox_items`, the upgrade reports the
+database path and the object's name and type. Rename or drop the conflicting object, then
+reopen the database.

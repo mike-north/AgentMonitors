@@ -649,6 +649,79 @@ describe('workspace schema ledger (002 §3.2)', () => {
     expect(reopened.pragma('integrity_check', { simple: true })).toBe('ok');
   });
 
+  it.each([
+    {
+      type: 'table',
+      name: 'Legacy_Inbox_Items',
+      version: 0,
+      setup: `CREATE TABLE Legacy_Inbox_Items AS SELECT * FROM inbox_items`,
+      recover: 'ALTER TABLE Legacy_Inbox_Items RENAME TO operator_inbox_backup',
+      recoveredName: 'operator_inbox_backup',
+    },
+    {
+      type: 'index',
+      name: 'legacy_inbox_items',
+      version: 1,
+      setup: 'CREATE INDEX legacy_inbox_items ON inbox_items (state)',
+      recover: `
+        DROP INDEX legacy_inbox_items;
+        CREATE INDEX operator_inbox_state ON inbox_items (state);
+      `,
+      recoveredName: 'operator_inbox_state',
+    },
+  ])(
+    'refuses a version $version inbox archive name collision with a $type and upgrades after recovery',
+    ({ type, name, version, setup, recover, recoveredName }) => {
+      const filename = tempDbPath();
+      const previous =
+        version === 0 ? migrationClient(filename) : versionOneClient(filename);
+      if (version === 0) restoreUnversionedDatabase(previous);
+      previous.pragma('journal_mode = DELETE');
+      previous.exec(`
+        INSERT INTO inbox_items
+          (id, monitor_id, urgency, title, state, created_at, updated_at, acked_at)
+        VALUES ('acknowledged', 'm', 'normal', 'Retained item', 'acked', 300, 400, 400);
+        INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at)
+        VALUES ('e', 'm', 'file-fingerprint', 'normal', 'Retained event', 200);
+      `);
+      previous.exec(setup);
+      const before = retainedMigrationState(previous);
+
+      expect(() => migrationClient(filename)).toThrow(
+        `Database ${previous.name} cannot archive inbox items because ${type} "${name}" already exists. Rename or drop that ${type}, then reopen the database.`,
+      );
+      expect(retainedMigrationState(previous)).toEqual(before);
+
+      previous.exec(recover);
+      const recovered = retainedMigrationState(previous);
+      previous.close();
+
+      const migrated = migrationClient(filename);
+      const after = retainedMigrationState(migrated);
+      expect(recordedMigrationVersions(migrated)).toEqual([1, 2]);
+      expect(after.data['legacy_inbox_items']).toEqual(
+        before.data['inbox_items'],
+      );
+      expect(after.data['inbox_items']).toBeUndefined();
+      expect(after.data['monitor_events']).toEqual(
+        before.data['monitor_events'],
+      );
+      expect(after.schema).toContainEqual(
+        expect.objectContaining({
+          name: recoveredName,
+          type,
+          tbl_name: type === 'index' ? 'legacy_inbox_items' : recoveredName,
+        }),
+      );
+      if (type === 'table') {
+        expect(after.data[recoveredName]).toEqual(
+          recovered.data[recoveredName],
+        );
+      }
+      expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
+    },
+  );
+
   it('reopens a correctly shaped ledger with a mixed-case name', () => {
     const filename = tempDbPath();
     const first = migrationClient(filename);

@@ -170,6 +170,8 @@ function openWorkspaceDatabase(dbPath: string): BetterSQLiteClient {
   return withRestrictedUmask(() => openSqlite(canonicalPath));
 }
 
+const inboxArchiveVersion = 2;
+
 /** Append one migration for each schema version (002 §3.2). */
 const migrations = [
   {
@@ -179,7 +181,7 @@ const migrations = [
     },
   },
   {
-    version: 2,
+    version: inboxArchiveVersion,
     apply: (sqlite: BetterSQLiteClient) => {
       sqlite.exec('ALTER TABLE inbox_items RENAME TO legacy_inbox_items');
     },
@@ -240,6 +242,26 @@ function readSchemaVersion(sqlite: BetterSQLiteClient): number | undefined {
   return version;
 }
 
+function checkPendingInboxArchive(
+  sqlite: BetterSQLiteClient,
+  version: number,
+): void {
+  if (version >= inboxArchiveVersion) return;
+  const conflict = sqlite
+    .prepare<[], { name: string; type: string }>(
+      `SELECT name, type FROM main.sqlite_schema
+       WHERE name = 'legacy_inbox_items' COLLATE NOCASE`,
+    )
+    .get();
+  // The preflight can observe an archive committed by another opener after
+  // reading the ledger. In that case the archive is already in place.
+  if (conflict && (readSchemaVersion(sqlite) ?? 0) < inboxArchiveVersion) {
+    throw new Error(
+      `Database ${sqlite.name} cannot archive inbox items because ${conflict.type} "${conflict.name}" already exists. Rename or drop that ${conflict.type}, then reopen the database.`,
+    );
+  }
+}
+
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
 
 /** A journal-mode transition can return SQLITE_BUSY without calling SQLite's busy handler (002 §3.2). */
@@ -280,6 +302,7 @@ function migrateSchema(sqlite: BetterSQLiteClient): void {
     const current = version ?? 0;
     const next = migrations[current];
     if (!next) return false;
+    checkPendingInboxArchive(sqlite, current);
     if (next.version !== current + 1) {
       throw new Error(
         `Missing database migration for schema version ${String(current + 1)}.`,
@@ -301,7 +324,7 @@ function migrateSchema(sqlite: BetterSQLiteClient): void {
 function openSqlite(filename: string): BetterSQLiteClient {
   const sqlite = new Database(filename, { timeout: SQLITE_BUSY_TIMEOUT_MS });
   try {
-    readSchemaVersion(sqlite);
+    checkPendingInboxArchive(sqlite, readSchemaVersion(sqlite) ?? 0);
     enableWal(sqlite);
     sqlite.pragma('foreign_keys = ON');
     migrateSchema(sqlite);
