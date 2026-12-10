@@ -1,6 +1,6 @@
 /**
  * Kernel ownership evidence must never confuse diagnostic arguments with envp.
- * The test runner's budget is the only wall-clock bound on these reads and sweeps.
+ * The runner bounds these cases without imposing separate deadlines on kernel reads.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
@@ -37,6 +37,22 @@ vi.mock(import('./process-table.js'), async (importOriginal) => {
       platform === 'darwin'
         ? original.readDarwinProcessTable({ timeoutMs: null })
         : original.readProcessTable(platform),
+  };
+});
+
+// Use native boot and terminal evidence even if sysctl or ps responds slowly.
+vi.mock(import('./command-process-marks.js'), async (importOriginal) => {
+  const original = await importOriginal();
+  const options = { timeoutMs: null };
+  return {
+    ...original,
+    readBootIdentity: () => original.readBootIdentity(options),
+    readCommandTerminal: (
+      record: Parameters<typeof original.readCommandTerminal>[0],
+    ) => original.readCommandTerminal(record, options),
+    readDarwinCommandTerminals: (
+      records: Parameters<typeof original.readDarwinCommandTerminals>[0],
+    ) => original.readDarwinCommandTerminals(records, options),
   };
 });
 
@@ -148,23 +164,30 @@ it.skipIf(process.platform !== 'darwin').each(['retitled', 'empty-argv0'])(
         sql.close();
       }
       const restarted = CommandProcessJournal.open(db, root);
-      let receipt;
+      const kill = vi.spyOn(process, 'kill');
       try {
-        receipt = await restarted.sweep();
+        const receipt = await restarted.sweep();
+        expect(receipt.outcomes).toContainEqual(
+          expect.objectContaining({
+            pid: child.pid,
+            ...(reading.marks.has(child.pid)
+              ? { status: 'reaped' }
+              : {
+                  status: 'abstained',
+                  reason: expect.stringMatching(/environment|ownership/i),
+                }),
+          }),
+        );
+        // A detached fixture is also the leader of its own process group.
+        if (!reading.marks.has(child.pid)) {
+          expect(kill.mock.calls.map(([id]) => Math.abs(id))).not.toContain(
+            child.pid,
+          );
+        }
       } finally {
+        kill.mockRestore();
         restarted.close();
       }
-      expect(receipt.outcomes).toContainEqual(
-        expect.objectContaining({
-          pid: child.pid,
-          ...(reading.marks.has(child.pid)
-            ? { status: 'reaped' }
-            : {
-                status: 'abstained',
-                reason: expect.stringMatching(/environment|ownership/i),
-              }),
-        }),
-      );
     } finally {
       journal.close();
     }
@@ -181,30 +204,41 @@ it.skipIf(process.platform !== 'darwin')(
     const journal = CommandProcessJournal.open(db, root);
     try {
       const life = await journal.environment();
-      const ordinary: number[] = [];
-      const empty: number[] = [];
-      for (let residue = 0; residue < 8; residue++) {
+      const executables = Array.from({ length: 8 }, (_, residue) => {
         const executable = path.join(root, 'n' + 'x'.repeat(residue));
         copyFileSync(process.execPath, executable);
-        for (const emptyFirst of [false, true]) {
-          const child = spawn(
-            executable,
-            ['-e', 'setInterval(()=>{},1000);process.send("ready")'],
-            {
-              cwd: root,
-              argv0: emptyFirst ? '' : executable,
-              detached: true,
-              env: { ...life, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
-              stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-            },
-          );
-          children.push(child);
-          await once(child, 'message');
-          if (child.pid === undefined)
-            throw new Error('Missing aligned fixture PID');
-          (emptyFirst ? empty : ordinary).push(child.pid);
-        }
-      }
+        return executable;
+      });
+      // Each child's startup can overlap with the others under the runner's budget.
+      const fixtures = await Promise.all(
+        executables.flatMap((executable) =>
+          [false, true].map(async (emptyFirst) => {
+            const child = spawn(
+              executable,
+              ['-e', 'setInterval(()=>{},1000);process.send("ready")'],
+              {
+                cwd: root,
+                argv0: emptyFirst ? '' : executable,
+                detached: true,
+                env: { ...life, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+                stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+              },
+            );
+            children.push(child);
+            await once(child, 'message');
+            if (child.pid === undefined) {
+              throw new Error('Missing aligned fixture PID');
+            }
+            return { pid: child.pid, emptyFirst };
+          }),
+        ),
+      );
+      const ordinary = fixtures
+        .filter((child) => !child.emptyFirst)
+        .map((child) => child.pid);
+      const empty = fixtures
+        .filter((child) => child.emptyFirst)
+        .map((child) => child.pid);
       const reading = await withDarwinCommandMarkReader(() =>
         readCommandMarks([...ordinary, ...empty]),
       );
@@ -225,13 +259,15 @@ it.skipIf(process.platform !== 'darwin')(
         sql.close();
       }
       const restarted = CommandProcessJournal.open(db, root);
+      const kill = vi.spyOn(process, 'kill');
       try {
         const receipt = await restarted.sweep();
+        const signalTargets = kill.mock.calls.map(([id]) => Math.abs(id));
         for (const pid of ordinary)
           expect(receipt.outcomes).toContainEqual(
             expect.objectContaining({ pid, status: 'reaped' }),
           );
-        for (const pid of empty)
+        for (const pid of empty) {
           expect(receipt.outcomes).toContainEqual(
             expect.objectContaining({
               pid,
@@ -239,7 +275,10 @@ it.skipIf(process.platform !== 'darwin')(
               reason: expect.stringMatching(/environment|ownership/i),
             }),
           );
+          expect(signalTargets).not.toContain(pid);
+        }
       } finally {
+        kill.mockRestore();
         restarted.close();
       }
     } finally {
