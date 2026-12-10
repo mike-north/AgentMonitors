@@ -29,6 +29,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from './db.js';
+import { restoreUnversionedDatabase } from './fixtures/unversioned-database.js';
 import { RuntimeStore } from '../runtime/store.js';
 
 const tempRoots: string[] = [];
@@ -385,9 +386,7 @@ describe('monitor_state / observation_history workspace migration (#345 / #307)'
       },
     ]);
 
-    // First open migrates; second open re-runs the migration path against the
-    // already-migrated schema. This is the same code two concurrent first-opens
-    // race on, serialized by the immediate transaction — it must be a no-op.
+    // The first open upgrades the store. The second uses the committed schema.
     createDb(dbPath);
     const store = new RuntimeStore(createDb(dbPath));
 
@@ -504,6 +503,72 @@ function migrationClient(dbPath: string): Database.Database {
   return client;
 }
 
+describe('workspace schema ledger (002 §3.2)', () => {
+  it('commits migration 1 on a fresh database and reopens without a writer lock', () => {
+    const filename = tempDbPath();
+    const first = migrationClient(filename);
+    expect(first.pragma('user_version', { simple: true })).toBe(1);
+    expect(first.prepare('SELECT * FROM inbox_items').all()).toEqual([]);
+
+    first.exec('BEGIN IMMEDIATE');
+    try {
+      const reopened = migrationClient(filename);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(1);
+      reopened.close();
+    } finally {
+      first.exec('ROLLBACK');
+    }
+  });
+
+  it('retries the WAL transition after a competing reader releases its lock', () => {
+    const filename = tempDbPath();
+    const reader = new Database(filename);
+    migrationClients.add(reader);
+    reader.exec('CREATE TABLE legacy_probe (value TEXT); BEGIN');
+    reader.prepare('SELECT value FROM legacy_probe').all();
+
+    const nativePragma = Database.prototype.pragma;
+    let contention: unknown;
+    vi.spyOn(Database.prototype, 'pragma').mockImplementation(function (
+      this: Database.Database,
+      ...args: Parameters<Database.Database['pragma']>
+    ) {
+      if (args[0] !== 'journal_mode = WAL' || !reader.inTransaction) {
+        return nativePragma.apply(this, args);
+      }
+      nativePragma.call(this, 'busy_timeout = 0');
+      try {
+        return nativePragma.apply(this, args);
+      } catch (error) {
+        contention = error;
+        throw error;
+      } finally {
+        reader.exec('ROLLBACK');
+        nativePragma.call(this, 'busy_timeout = 5000');
+      }
+    });
+
+    const migrated = migrationClient(filename);
+    expect(contention).toMatchObject({ code: 'SQLITE_BUSY' });
+    expect(migrated.pragma('journal_mode', { simple: true })).toBe('wal');
+    expect(migrated.pragma('user_version', { simple: true })).toBe(1);
+  });
+
+  it('refuses a version newer than it supports without changing the schema or journal mode', () => {
+    const filename = tempDbPath();
+    const raw = new Database(filename);
+    migrationClients.add(raw);
+    raw.exec(
+      "CREATE TABLE future_data (value TEXT); INSERT INTO future_data VALUES ('retained'); PRAGMA user_version = 2",
+    );
+    const before = retainedMigrationState(raw);
+    expect(() => migrationClient(filename)).toThrow(
+      'schema version 2, newer than the supported version 1',
+    );
+    expect(retainedMigrationState(raw)).toEqual(before);
+  });
+});
+
 /** Capture supplied durable input for equality checks; this is not a generated expected-output snapshot. */
 function retainedMigrationState(client: Database.Database) {
   const schema = client
@@ -547,6 +612,7 @@ function seedTriggerMigration(
   fixture: ITriggerMigrationCase,
 ): void {
   const client = migrationClient(dbPath);
+  restoreUnversionedDatabase(client);
   if (fixture.legacy === 'both' || fixture.legacy === 'events') {
     client.exec(`DROP TABLE monitor_events; ${legacyEventsDDL}`);
   }
@@ -559,7 +625,6 @@ function seedTriggerMigration(
     CREATE TABLE retained_audit (kind TEXT NOT NULL, ref TEXT NOT NULL, related_count INTEGER NOT NULL);
     CREATE TABLE retained_auxiliary (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     INSERT INTO retained_auxiliary VALUES ('aux', 'unchanged');
-    PRAGMA user_version=41;
     PRAGMA application_id=534;
   `);
   client
@@ -831,9 +896,11 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
         );
       }
       for (const [name, value] of Object.entries(before.metadata)) {
-        if (name !== 'schema_version')
+        if (name !== 'schema_version' && name !== 'user_version') {
           expect(after.metadata[name]).toEqual(value);
+        }
       }
+      expect(after.metadata['user_version']).toBe(1);
       expect(after.data['retained_audit']).toEqual([]);
       expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
       expect(migrated.pragma('foreign_key_check')).toEqual([]);

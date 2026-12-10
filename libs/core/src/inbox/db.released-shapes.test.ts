@@ -29,6 +29,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RuntimeStore } from '../runtime/store.js';
 import { createDb } from './db.js';
+import { restoreUnversionedDatabase } from './fixtures/unversioned-database.js';
 
 const sql = String.raw;
 
@@ -359,6 +360,7 @@ describe('opening a database written by a released version (#569)', () => {
     original.close();
 
     const migrated = openWithCurrentCode(dbPath);
+    expect(migrated.pragma('user_version', { simple: true })).toBe(1);
 
     // Every seeded value survives in its own column; the only additions are the
     // private order key (rowid order, 002 §5.2) and columns added after it.
@@ -402,6 +404,7 @@ describe('opening a database written by a released version (#569)', () => {
 
     // Reopening is a no-op: nothing is rebuilt twice.
     const reopened = openWithCurrentCode(dbPath);
+    expect(reopened.pragma('user_version', { simple: true })).toBe(1);
     expect(rowsByRowid(reopened, 'monitor_events')).toHaveLength(
       shape.events.length + 1,
     );
@@ -1008,6 +1011,7 @@ describe('opening session_object_cursor written by a released version (002 §1.1
     const older = insert('a1', 1);
     const newer = insert('a2', 2);
     const client = rawClient(dbPath);
+    restoreUnversionedDatabase(client);
     client.exec(sql`
       DELETE FROM session_object_cursor;
       ALTER TABLE session_object_cursor DROP COLUMN baseline_event_created_at;

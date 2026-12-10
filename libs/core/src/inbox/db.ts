@@ -32,14 +32,7 @@ export interface InboxDb {
 /**
  * Add `column` (`type`) to `table` if it does not already exist. SQLite has no
  * `ADD COLUMN IF NOT EXISTS`, so we probe with {@link tableHasColumn} first. Used
- * for additive, backward-compatible schema evolution on durable DBs created by an
- * earlier version (no destructive migration framework exists yet).
- *
- * The `ALTER` is guarded against a "duplicate column name" race: `createDb` is
- * called unguarded from every CLI entry point, so a concurrent first-open could
- * add the column between our check and the `ALTER`. We run inside an immediate
- * transaction ({@link buildDb}) to serialize that, but treat the duplicate-column
- * error as benign anyway — iff the column now exists.
+ * by the unversioned-schema baseline (002 §3.2).
  */
 function addColumnIfMissing(
   client: BetterSQLiteClient,
@@ -159,69 +152,118 @@ export function resetSqliteArtifactModeCacheForTest(): void {
  * @param dbPath - Path to the SQLite database file, or ':memory:' for in-memory
  */
 export function createDb(dbPath: string): InboxDb {
+  // The public brand keeps Drizzle's schema types out of declaration rollups.
+  return drizzle(openWorkspaceDatabase(dbPath), {
+    schema,
+  }) as unknown as InboxDb;
+}
+
+/** Open a native connection under the shared permission and schema contract (002 §3.1–3.2). @internal */
+function openWorkspaceDatabase(dbPath: string): BetterSQLiteClient {
   if (dbPath === ':memory:') {
-    return buildDb(dbPath);
+    return openSqlite(dbPath);
   }
   ensurePrivateDir(path.dirname(dbPath));
   const canonicalPath = resolveSqlitePath(dbPath);
   ensurePrivateDir(path.dirname(canonicalPath));
   restrictSqliteArtifactModes(canonicalPath);
-  return withRestrictedUmask(() => buildDb(canonicalPath));
+  return withRestrictedUmask(() => openSqlite(canonicalPath));
+}
+
+/** Append one migration for each schema version (002 §3.2). */
+const migrations = [
+  {
+    version: 1,
+    apply: (sqlite: BetterSQLiteClient) => {
+      buildSchema(drizzle(sqlite, { schema }), sqlite);
+    },
+  },
+];
+
+function readSchemaVersion(sqlite: BetterSQLiteClient): number {
+  const version = sqlite.pragma('user_version', { simple: true }) as number;
+  if (version > migrations.length) {
+    throw new Error(
+      `Database ${sqlite.name} has schema version ${String(version)}, newer than the supported version ${String(migrations.length)}. Upgrade Agent Monitors to open it.`,
+    );
+  }
+  if (version < 0) {
+    throw new Error(
+      `Database ${sqlite.name} has invalid schema version ${String(version)}.`,
+    );
+  }
+  return version;
+}
+
+const SQLITE_BUSY_TIMEOUT_MS = 5000;
+
+/** A journal-mode transition can return SQLITE_BUSY without calling SQLite's busy handler (002 §3.2). */
+function enableWal(sqlite: BetterSQLiteClient): void {
+  const deadline = performance.now() + SQLITE_BUSY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      sqlite.pragma('journal_mode = WAL');
+      return;
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (
+        !(error instanceof Database.SqliteError) ||
+        error.code !== 'SQLITE_BUSY' ||
+        remaining <= 0
+      ) {
+        throw error;
+      }
+      Atomics.wait(
+        new Int32Array(new SharedArrayBuffer(4)),
+        0,
+        0,
+        Math.min(10, remaining),
+      );
+    }
+  }
+}
+
+function migrateSchema(sqlite: BetterSQLiteClient, version: number): void {
+  const defaultSynchronous = sqlite.pragma('synchronous', {
+    simple: true,
+  }) as number;
+  sqlite.pragma('synchronous = FULL');
+  // Re-read after acquiring the writer lock so competing openers can advance
+  // the ledger between steps without replaying a committed migration (002 §3.2).
+  const advance = sqlite.transaction(() => {
+    const current = readSchemaVersion(sqlite);
+    const next = migrations[current];
+    if (!next) return current;
+    if (next.version !== current + 1) {
+      throw new Error(
+        `Missing database migration for schema version ${String(current + 1)}.`,
+      );
+    }
+    next.apply(sqlite);
+    sqlite.pragma(`user_version = ${String(next.version)}`);
+    return next.version;
+  });
+  let current = version;
+  while (current < migrations.length) current = advance.immediate();
+  sqlite.pragma(`synchronous = ${String(defaultSynchronous)}`);
+}
+
+function openSqlite(filename: string): BetterSQLiteClient {
+  const sqlite = new Database(filename, { timeout: SQLITE_BUSY_TIMEOUT_MS });
+  try {
+    const version = readSchemaVersion(sqlite);
+    enableWal(sqlite);
+    sqlite.pragma('foreign_keys = ON');
+    if (version < migrations.length) migrateSchema(sqlite, version);
+    return sqlite;
+  } catch (error) {
+    sqlite.close();
+    throw error;
+  }
 }
 
 /**
- * Open the SQLite connection and materialize the schema. Extracted from
- * {@link createDb} so the whole synchronous open+build can run inside a
- * restricted-umask window for on-disk databases.
- */
-function buildDb(dbPath: string): InboxDb {
-  const sqlite = new Database(dbPath);
-  sqlite.pragma('journal_mode = WAL');
-  sqlite.pragma('foreign_keys = ON');
-  // Wait for a concurrent first-open's migration transaction to commit rather
-  // than failing with SQLITE_BUSY (see `buildSchema`'s immediate transaction).
-  sqlite.pragma('busy_timeout = 5000');
-
-  /*
-   * This cast is deliberate.
-   *
-   * Drizzle returns a schema-parameterized database type here:
-   * `BetterSQLite3Database<typeof schema> & { $client: ... }`.
-   *
-   * That exact public type is fine for TypeScript, but it causes API Extractor
-   * to either emit forgotten-export warnings or fail outright when generating
-   * declaration rollups, because the rolled-up public surface ends up depending
-   * on the local schema module symbol.
-   *
-   * We therefore erase the schema generic at the public alias boundary and cast
-   * the concrete Drizzle instance to an opaque `InboxDb`. This keeps the runtime
-   * type correct, preserves the methods we use internally via `asInternalDb()`,
-   * and allows declaration rollups to avoid leaking Drizzle's schema-parameterized
-   * types into consumer-facing `.d.ts` output.
-   */
-  const db = drizzle(sqlite, { schema }) as unknown as InternalInboxDb;
-
-  // Serialize the whole schema build + migrations under a single immediate
-  // transaction. `createDb` runs unguarded from every CLI entry point against
-  // the same default DB, so two processes can first-open concurrently, and the
-  // check-then-DROP/ALTER migration sequences are individually non-atomic.
-  // `BEGIN IMMEDIATE` makes a second opener wait (up to the busy_timeout) for
-  // the first to commit and then observe the already-migrated schema — so it
-  // cannot double-DROP a just-migrated table or race an ALTER into a
-  // "duplicate column name" error.
-  sqlite
-    .transaction(() => {
-      buildSchema(db, sqlite);
-    })
-    .immediate();
-
-  return db as unknown as InboxDb;
-}
-
-/**
- * Create every table and run the additive / re-baseline migrations. Invoked
- * inside {@link buildDb}'s immediate transaction so the whole thing is atomic
- * against a concurrent first-open.
+ * Migration 1 brings unversioned databases to the runtime baseline (002 §3.2).
  */
 function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   db.run(sql`

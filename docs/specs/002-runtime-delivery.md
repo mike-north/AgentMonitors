@@ -1694,6 +1694,22 @@ than warning and continuing); tests:
 `daemon-ipc.test.ts`, `detached-spawn.test.ts`, `open-log-fd-fail-closed.test.ts`, and the
 real-binary UAT in `apps/cli/src/commands/cli.integration.test.ts`.
 
+### 3.2 Workspace database schema versions (_current_)
+
+SQLite `PRAGMA user_version` is the schema ledger. Version 0 covers fresh databases and databases
+written before the ledger existed. Migration 1 applies the existing schema probes and rebuilds to
+establish the runtime baseline. Subsequent schema changes MUST append a numbered migration.
+
+Each pending migration MUST re-read the version under an immediate writer transaction and commit
+its changes with the new version. A failed migration leaves its starting version intact. Concurrent
+openers resume at the last committed version. Opening a current database requires no migration or
+schema writer lock. Opening a newer database MUST report the path and both version numbers.
+
+For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
+fails. A later successful open commits both rebuilds and version 1. `inbox/db.migration.test.ts`
+checks rollback, fresh and current opens, and future-version refusal. `inbox/db.released-shapes.test.ts`
+exercises released schemas and their retained rows.
+
 ## 4. Notify Dispatch
 
 Notify dispatch converts observations returned by a source into emitted observations that should become durable events.

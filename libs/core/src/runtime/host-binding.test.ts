@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { expect, it, vi } from 'vitest';
 import { createDb } from '../inbox/db.js';
+import { restoreUnversionedDatabase } from '../inbox/fixtures/unversioned-database.js';
 import { RuntimeStore } from './store.js';
 
 it.each([
@@ -183,6 +184,7 @@ it('migrates old rows without granting wake permission or inventing a binding', 
     createdAt: new Date(),
   });
   const client = (db as unknown as { $client: Database }).$client;
+  restoreUnversionedDatabase(client);
   client.exec('ALTER TABLE agent_sessions DROP COLUMN control_socket_path');
   client.exec('ALTER TABLE agent_sessions DROP COLUMN thread_id');
   client.exec('ALTER TABLE monitor_events DROP COLUMN wake_on_delivery');
