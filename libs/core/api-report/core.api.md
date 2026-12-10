@@ -1631,7 +1631,10 @@ export function reportSignalAbstention(abstention: SignalAbstention): void;
 export function resolveDottedPath(root: unknown, path: string): unknown;
 
 // @public
-export function resolveMonitorCadence(frontmatter: MonitorFrontmatter, source?: Pick<ObservationSource, 'defaultPollMs'>): MonitorCadence;
+export function resolveMonitorCadence(frontmatter: MonitorFrontmatter): MonitorCadence;
+
+// @public
+export function resolveMonitorCadenceForSource(frontmatter: MonitorFrontmatter, source: Pick<ObservationSource, 'defaultPollMs'> | undefined): MonitorCadence;
 
 // @public
 export interface RestartSweepOutcome {

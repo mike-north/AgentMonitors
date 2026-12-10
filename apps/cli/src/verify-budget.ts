@@ -3,7 +3,7 @@ import { hasMagic } from 'glob';
 import {
   defaultNotifyConfigForUrgency,
   parseDuration,
-  resolveMonitorCadence,
+  resolveMonitorCadenceForSource,
   schedulingDefaults,
   type MonitorDefinition,
   type ObservationSource,
@@ -152,7 +152,7 @@ export function computeVerifyBudget(
   source: ObservationSource,
   cronTimeoutMs?: number,
 ): VerifyBudget | undefined {
-  const cadence = resolveMonitorCadence(monitor.frontmatter, source);
+  const cadence = resolveMonitorCadenceForSource(monitor.frontmatter, source);
   const intervalMs =
     cadence.kind === 'interval' ? cadence.intervalMs : undefined;
   const intervalBudgetMs = intervalMs ?? cronTimeoutMs;

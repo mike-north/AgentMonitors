@@ -97,50 +97,53 @@ describe.each([
   );
 });
 
-it('keeps an older API plugin on its five-minute cadence', async () => {
-  // The older API plugin has the same source implementation without this field.
-  const legacyApiPoll = { ...apiPoll };
-  delete legacyApiPoll.defaultPollMs;
-  const registry = new SourceRegistry();
-  registry.register(legacyApiPoll);
+it.each(['api-poll', 'legacy-api-alias'])(
+  'keeps an older API plugin registered as %s on its five-minute cadence',
+  async (sourceName) => {
+    // The older API plugin has the same source implementation without this field.
+    const legacyApiPoll = { ...apiPoll, name: sourceName };
+    delete legacyApiPoll.defaultPollMs;
+    const registry = new SourceRegistry();
+    registry.register(legacyApiPoll);
 
-  const requests: number[] = [];
-  const server = createServer((_request, response) => {
-    requests.push(Date.now());
-    response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end('{}');
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  onTestFinished(
-    () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-        server.closeAllConnections();
-      }),
-  );
-  const address = server.address();
-  if (!address || typeof address === 'string')
-    throw new Error('Expected a TCP port');
-  const { start, monitorPath, tickAt } = cadenceFixture(
-    registry,
-    `watch:\n  type: api-poll\n  url: http://127.0.0.1:${String(address.port)}/\n`,
-  );
+    const requests: number[] = [];
+    const server = createServer((_request, response) => {
+      requests.push(Date.now());
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end('{}');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+          server.closeAllConnections();
+        }),
+    );
+    const address = server.address();
+    if (!address || typeof address === 'string')
+      throw new Error('Expected a TCP port');
+    const { start, monitorPath, tickAt } = cadenceFixture(
+      registry,
+      `watch:\n  type: ${sourceName}\n  url: http://127.0.0.1:${String(address.port)}/\n`,
+    );
 
-  for (const elapsedMs of [0, 30_000, 60_000, 90_000, 299_999]) {
-    await tickAt(elapsedMs);
-  }
-  expect(requests).toEqual([start]);
-  await tickAt(300_000);
-  expect(requests).toEqual([start, start + 300_000]);
-  const parsed = parseMonitorFile(monitorPath);
-  if (!parsed.ok) throw new Error(parsed.error);
-  expect(resolveMonitorCadence(parsed.monitor.frontmatter)).toEqual({
-    kind: 'interval',
-    intervalMs: 300_000,
-    description: 'every 300s',
-  });
-});
+    for (const elapsedMs of [0, 30_000, 60_000, 90_000, 299_999]) {
+      await tickAt(elapsedMs);
+    }
+    expect(requests).toEqual([start]);
+    await tickAt(300_000);
+    expect(requests).toEqual([start, start + 300_000]);
+    const parsed = parseMonitorFile(monitorPath);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(resolveMonitorCadence(parsed.monitor.frontmatter)).toEqual({
+      kind: 'interval',
+      intervalMs: 300_000,
+      description: 'every 300s',
+    });
+  },
+);
 
 it('emits bare schedule triggers at startup and every five minutes', async () => {
   const registry = new SourceRegistry();

@@ -3246,7 +3246,7 @@ deliver) was originally sized against — so a genuine no-change verdict has tim
 confirming row instead of racing the shorter deadline into a spurious `budget-exceeded`. An explicit
 `--timeout-ms` is **never** extended this way: it is the operator's stated cap, so a value shorter
 than one interval still fails fast with `budget-exceeded`. The budget uses the same source cadence
-and notify defaults as the runtime tick, through `resolveMonitorCadence`,
+and notify defaults as the runtime tick, through `resolveMonitorCadenceForSource`,
 `defaultNotifyConfigForUrgency`, and `schedulingDefaults` in `@agentmonitors/core`.
 
 A fourth derived figure, `postObserveBudgetMs` (`settleMs + highClaimSettleMs + marginMs`, i.e.

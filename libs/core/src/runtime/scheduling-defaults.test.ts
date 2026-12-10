@@ -12,7 +12,7 @@ import { schedulingDefaults } from './scheduling-defaults.js';
 
 describe('schedulingDefaults', () => {
   it('matches the spec-defined poll cadences and settle window (ms)', () => {
-    // 002 §2.1: compatibility values for interval polling.
+    // 002 §2.1: legacy per-source values and the runtime's shared fallback.
     expect(schedulingDefaults.fileFingerprintPollMs).toBe(30_000);
     expect(schedulingDefaults.apiPollMs).toBe(300_000);
     expect(schedulingDefaults.defaultPollMs).toBe(300_000);

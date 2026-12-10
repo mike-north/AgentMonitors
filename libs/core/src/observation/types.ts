@@ -192,7 +192,7 @@ export interface ObservationSource {
   readonly name: string;
   /** JSON Schema fragment describing this source's `scope` configuration */
   readonly scopeSchema: JsonSchema;
-  /** Finite, positive observation interval in milliseconds when the monitor supplies no cadence. */
+  /** Finite, positive observation interval, rounded up to whole milliseconds when used. */
   readonly defaultPollMs?: number;
   /** Whether this source requires a baseline before detecting changes (default: false) */
   readonly stateful?: boolean;

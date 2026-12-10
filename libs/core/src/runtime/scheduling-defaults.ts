@@ -8,7 +8,7 @@ export const schedulingDefaults = {
    * Legacy API value. Use the source's default to resolve monitor cadence.
    */
   fileFingerprintPollMs: 30_000,
-  /** Legacy API value for the former shared observation interval. */
+  /** Fallback observation interval for sources without a valid default (002 §2.1). */
   defaultPollMs: 300_000,
   /**
    * Legacy API value. Use the source's default to resolve monitor cadence.

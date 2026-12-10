@@ -171,7 +171,7 @@ import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 import { cronMatchesDate, monitorCronMatchesDate } from './cron.js';
 import {
-  resolveMonitorCadence,
+  resolveMonitorCadenceForSource,
   type MonitorCadence,
 } from './monitor-cadence.js';
 export { cronMatchesDate } from './cron.js';
@@ -6839,7 +6839,7 @@ export class AgentMonitorRuntime {
   }
 
   private cadenceForMonitor(monitor: MonitorDefinition): MonitorCadence {
-    return resolveMonitorCadence(
+    return resolveMonitorCadenceForSource(
       monitor.frontmatter,
       this.registry.get(monitor.frontmatter.watch.type),
     );

@@ -3,22 +3,22 @@ import type { ObservationSource } from '../observation/types.js';
 import type { MonitorFrontmatter } from '../schema/types.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 
-const DEFAULT_POLL_MS = 30_000;
-// These sources already had five-minute intervals before they supplied metadata.
-const LEGACY_SOURCE_DEFAULTS = new Map<string, number>([
-  ['api-poll', schedulingDefaults.apiPollMs],
-  ['schedule', schedulingDefaults.defaultPollMs],
-]);
-
 /** The effective observation cadence for an authored monitor. @public */
 export type MonitorCadence =
   | { kind: 'interval'; intervalMs: number; description: string }
   | { kind: 'cron'; cron: string; timezone: string; legacy: boolean };
 
-/** Resolve authored cadence, legacy frontmatter, or the source's default (001 §3.1). */
+/** Resolve authored and legacy cadence settings with the shared fallback. @public */
 export function resolveMonitorCadence(
   frontmatter: MonitorFrontmatter,
-  source?: Pick<ObservationSource, 'defaultPollMs'>,
+): MonitorCadence {
+  return resolveMonitorCadenceForSource(frontmatter, undefined);
+}
+
+/** Resolve authored cadence, legacy timing, or the registered source's default. @public */
+export function resolveMonitorCadenceForSource(
+  frontmatter: MonitorFrontmatter,
+  source: Pick<ObservationSource, 'defaultPollMs'> | undefined,
 ): MonitorCadence {
   const { cadence, watch } = frontmatter;
   if (cadence && 'cron' in cadence) {
@@ -55,8 +55,8 @@ export function resolveMonitorCadence(
     typeof sourceDefault === 'number' &&
     Number.isFinite(sourceDefault) &&
     sourceDefault > 0
-      ? sourceDefault
-      : (LEGACY_SOURCE_DEFAULTS.get(watch.type) ?? DEFAULT_POLL_MS);
+      ? Math.ceil(sourceDefault)
+      : schedulingDefaults.defaultPollMs;
   return {
     kind: 'interval',
     intervalMs,

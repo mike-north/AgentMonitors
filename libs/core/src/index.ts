@@ -195,6 +195,7 @@ export { MaterializationRetrySerializationError } from './runtime/retry-envelope
 export { schedulingDefaults } from './runtime/scheduling-defaults.js';
 export {
   resolveMonitorCadence,
+  resolveMonitorCadenceForSource,
   type MonitorCadence,
 } from './runtime/monitor-cadence.js';
 export {
