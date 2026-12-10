@@ -956,8 +956,12 @@ rows, indexes, trigger definitions and metadata; tests inject real SQLite DDL ra
 than a fabricated error or public fault-injection API.
 
 Workspace schema ledger tests (002 §3.2) require a fresh open and each released shape to reach the
-current version. Migration 2 removes a populated `inbox_items` table from a version 1 database and
-preserves its sessions, events and delivery rows.
+current version. Fresh databases and version 1 databases with empty or populated inboxes converge
+on the same version 2 schema. Queued and acknowledged rows retain every value in
+`legacy_inbox_items`, and sessions, events and delivery rows survive. Replaying pre-ledger startup
+DDL can recreate an empty `inbox_items` table alongside the archive, with primary-key indexes for
+both tables and retained named indexes still attached to the archive. The current opener leaves
+both tables as it found them.
 Pre-ledger databases with arbitrary SQLite `user_version` values retain their headers and rows.
 A case-insensitive ledger name collision with an incompatible schema is refused without changing
 the operator table, workspace schema, or retained rows. A correctly shaped ledger with a

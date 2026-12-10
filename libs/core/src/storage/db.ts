@@ -181,7 +181,7 @@ const migrations = [
   {
     version: 2,
     apply: (sqlite: BetterSQLiteClient) => {
-      sqlite.exec('DROP TABLE IF EXISTS inbox_items');
+      sqlite.exec('ALTER TABLE inbox_items RENAME TO legacy_inbox_items');
     },
   },
 ];

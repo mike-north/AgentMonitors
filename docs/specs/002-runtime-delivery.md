@@ -1721,9 +1721,23 @@ the ledger name starts at version 0 regardless of its SQLite `user_version` head
 preserves that header and applies the existing schema probes and rebuilds to establish the runtime
 baseline. Subsequent schema changes MUST append a numbered migration.
 
-Migration 2 drops the retired `inbox_items` table and its rows when present. It applies when either
-a workspace database or the shared fallback database opens. It preserves the database file and
-the runtime tables.
+Migration 2 MUST rename `inbox_items` to `legacy_inbox_items` in both the workspace and shared
+fallback databases, including when the table is empty. Row contents and indexes survive the rename.
+Rows written through the removed `InboxService` API stay in the archive with their original
+lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
+
+```sql
+SELECT * FROM legacy_inbox_items;
+```
+
+The archive is outside the runtime delivery pipeline. The replacement session and event commands
+require a running daemon and work with runtime deliveries (§12).
+
+**Mixed-version limitation.** A pre-ledger release can open a migrated database and recreate
+an empty `inbox_items` table. That release's `InboxService` API can write rows to the recreated
+table. Current code ignores it on subsequent opens. SQLite assigns the recreated table its own
+primary-key index. Named indexes carried by the archive keep their names, so repeating
+`CREATE INDEX IF NOT EXISTS` with one of those names leaves it attached to the archive.
 
 After setting up the connection, every opener MUST check the ledger under an immediate writer
 transaction, including when the initial check found the current version. Each pending migration
@@ -1733,8 +1747,9 @@ migrations. Opening a newer database MUST report the path and both version numbe
 
 For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
 fails. A later successful open commits both rebuilds and version 1. `storage/db.migration.test.ts`
-checks rollback, fresh and current opens, and future-version refusal. `storage/db.released-shapes.test.ts`
-exercises released schemas and their retained rows.
+checks rollback, fresh and current opens, future-version refusal, archival of queued and acknowledged
+rows, and pre-ledger startup DDL on version 2. `storage/db.released-shapes.test.ts` exercises released
+schemas and their retained rows.
 
 ## 4. Notify Dispatch
 

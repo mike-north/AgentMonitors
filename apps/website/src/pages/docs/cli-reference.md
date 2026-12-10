@@ -423,9 +423,10 @@ printf '{"session_id":"claude-abc123","cwd":"%s"}' "$PWD" | agentmonitors sessio
 
 ## `events` — query or acknowledge runtime events
 
-Use `events list --session <id> --unread` and `events ack --session <id>` to review and acknowledge
-pending deliveries after upgrading from the retired `inbox` command. Get the session ID from
-`agentmonitors session list`.
+With the daemon running, use `events list --session <id> --unread` and `events ack --session <id>`
+to review and acknowledge pending deliveries. Get the session ID from `agentmonitors session list`.
+After upgrading, rows from the retired `InboxService` API are available in SQLite with
+`SELECT * FROM legacy_inbox_items;`.
 
 ### `events list`
 

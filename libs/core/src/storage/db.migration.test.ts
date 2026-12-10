@@ -506,51 +506,147 @@ function migrationClient(dbPath: string): Database.Database {
   return client;
 }
 
+/** Restore version 1 while keeping the exact table shape used by the ledger baseline. */
+function versionOneClient(dbPath: string): Database.Database {
+  const client = migrationClient(dbPath);
+  client.exec(`
+    ALTER TABLE legacy_inbox_items RENAME TO inbox_items;
+    DELETE FROM agentmonitors_migrations WHERE version = 2;
+  `);
+  return client;
+}
+
 describe('workspace schema ledger (002 §3.2)', () => {
   it('commits both migrations on a fresh database and reopens without schema changes', () => {
     const filename = tempDbPath();
     const first = migrationClient(filename);
     expect(recordedMigrationVersions(first)).toEqual([1, 2]);
-    expect(
-      first
-        .prepare("SELECT name FROM sqlite_schema WHERE name = 'inbox_items'")
-        .get(),
-    ).toBeUndefined();
-
     const before = retainedMigrationState(first);
+    expect(before.data['legacy_inbox_items']).toEqual([]);
+    expect(before.data['inbox_items']).toBeUndefined();
     const reopened = migrationClient(filename);
     expect(retainedMigrationState(reopened)).toEqual(before);
   });
 
-  it('drops legacy inbox rows from a version 1 database and preserves runtime state', () => {
+  it.each(['empty', 'populated'])(
+    'upgrades the %s inbox to the fresh schema and preserves runtime state',
+    (inbox) => {
+      const filename = tempDbPath();
+      const previous = versionOneClient(filename);
+      previous.exec(`
+        INSERT INTO agent_sessions
+          (id, adapter, host_session_id, agent_identity, hook_state_path, status,
+           baseline_at, last_active_at, created_at, updated_at)
+        VALUES ('s', 'claude-code', 'host', 'agent', 'hook.json', 'dormant',
+                100, 100, 100, 100);
+        INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at)
+        VALUES ('e', 'monitor', 'file-fingerprint', 'normal', 'Retained event', 200);
+        INSERT INTO session_event_state (id, session_id, event_id, created_at, updated_at)
+        VALUES ('p', 's', 'e', 200, 200);
+        PRAGMA user_version = 41;
+      `);
+      if (inbox === 'populated') {
+        previous.exec(`
+          INSERT INTO inbox_items
+            (id, session_id, monitor_id, state, urgency, title, body, snapshot, tags,
+             created_at, updated_at, acked_at, completed_at)
+          VALUES
+            ('queued-id', NULL, 'monitor', 'queued', 'normal', 'Queued', 'To review',
+             '{"revision":1}', '["review"]', 300, 300, NULL, NULL),
+            ('acked-id', 's', 'monitor', 'acked', 'high', 'Acknowledged', 'Seen',
+             '{"revision":2}', '["urgent"]', 301, 400, 400, NULL);
+        `);
+      }
+      const before = retainedMigrationState(previous);
+      const {
+        inbox_items: legacyRows,
+        agentmonitors_migrations: _ledger,
+        ...runtimeRows
+      } = before.data;
+      previous.close();
+
+      const migrated = migrationClient(filename);
+      const actual = retainedMigrationState(migrated);
+      const fresh = retainedMigrationState(migrationClient(tempDbPath()));
+      expect(actual.schema).toEqual(fresh.schema);
+      expect(actual.data).toEqual({
+        ...runtimeRows,
+        agentmonitors_migrations: [{ version: 1 }, { version: 2 }],
+        legacy_inbox_items: legacyRows,
+      });
+      expect(actual.metadata['user_version']).toBe(41);
+      expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
+    },
+  );
+
+  it('accepts pre-ledger startup DDL after the upgrade and retains archive indexes', () => {
     const filename = tempDbPath();
-    const previous = migrationClient(filename);
+    const previous = versionOneClient(filename);
+    const operatorIndex =
+      'CREATE INDEX IF NOT EXISTS idx_inbox_items_state ON inbox_items (state)';
+    previous.exec(operatorIndex);
     previous.exec(`
-      INSERT INTO agent_sessions
-        (id, adapter, host_session_id, agent_identity, hook_state_path, status,
-         baseline_at, last_active_at, created_at, updated_at)
-      VALUES ('s', 'claude-code', 'host', 'agent', 'hook.json', 'dormant',
-              100, 100, 100, 100);
-      INSERT INTO monitor_events (id, monitor_id, source_name, urgency, title, created_at)
-      VALUES ('e', 'monitor', 'file-fingerprint', 'normal', 'Retained event', 200);
-      INSERT INTO session_event_state (id, session_id, event_id, created_at, updated_at)
-      VALUES ('p', 's', 'e', 200, 200);
-      PRAGMA user_version = 41;
-    `);
-    const expected = retainedMigrationState(previous);
-    previous.exec(`
-      DELETE FROM agentmonitors_migrations WHERE version = 2;
-      CREATE TABLE inbox_items (id TEXT PRIMARY KEY, state TEXT NOT NULL);
-      INSERT INTO inbox_items VALUES ('legacy', 'queued');
+      INSERT INTO inbox_items (id, monitor_id, urgency, title, created_at, updated_at)
+      VALUES ('retained-id', 'm', 'normal', 'Retained item', 300, 300);
     `);
     previous.close();
 
     const migrated = migrationClient(filename);
-    const actual = retainedMigrationState(migrated);
-    expect(actual.schema).toEqual(expected.schema);
-    expect(actual.data).toEqual(expected.data);
-    expect(actual.metadata['user_version']).toBe(41);
-    expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
+    const archive = retainedMigrationState(migrated).data['legacy_inbox_items'];
+    migrated.close();
+
+    const older = new Database(filename);
+    migrationClients.add(older);
+    // Released core 0.16.0's table creation and runtime index statements.
+    older.exec(`
+      CREATE TABLE IF NOT EXISTS inbox_items (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        monitor_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued',
+        urgency TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        snapshot TEXT NOT NULL DEFAULT '{}',
+        tags TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        acked_at INTEGER,
+        completed_at INTEGER
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_verify_artifacts_object
+        ON verify_artifacts (workspace_path, monitor_id, object_key);
+      CREATE INDEX IF NOT EXISTS idx_monitor_events_object_sequence
+        ON monitor_events (
+          monitor_id, workspace_path, object_key, sequence, admission_sequence
+        );
+    `);
+    older.exec(operatorIndex);
+    const beforeReopen = retainedMigrationState(older);
+    expect(
+      beforeReopen.schema.filter(
+        ({ type, tbl_name }) =>
+          type === 'index' &&
+          ['inbox_items', 'legacy_inbox_items'].includes(tbl_name),
+      ),
+    ).toMatchObject([
+      { name: 'idx_inbox_items_state', tbl_name: 'legacy_inbox_items' },
+      { name: 'sqlite_autoindex_inbox_items_1', tbl_name: 'inbox_items' },
+      {
+        name: 'sqlite_autoindex_legacy_inbox_items_1',
+        tbl_name: 'legacy_inbox_items',
+      },
+    ]);
+    expect(beforeReopen.data['inbox_items']).toEqual([]);
+    expect(beforeReopen.data['legacy_inbox_items']).toEqual(archive);
+    older.close();
+
+    const reopened = migrationClient(filename);
+    const afterReopen = retainedMigrationState(reopened);
+    expect(afterReopen.schema).toEqual(beforeReopen.schema);
+    expect(afterReopen.data).toEqual(beforeReopen.data);
+    expect(recordedMigrationVersions(reopened)).toEqual([1, 2]);
+    expect(reopened.pragma('integrity_check', { simple: true })).toBe('ok');
   });
 
   it('reopens a correctly shaped ledger with a mixed-case name', () => {
@@ -982,7 +1078,9 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
       }
       for (const [table, rows] of Object.entries(before.data)) {
         if (table === 'sqlite_sequence') continue;
-        const actual = after.data[table];
+        const targetTable =
+          table === 'inbox_items' ? 'legacy_inbox_items' : table;
+        const actual = after.data[targetTable];
         expect(
           actual?.map((row) => {
             if (table !== 'monitor_events' && table !== 'monitor_snapshots')

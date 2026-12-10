@@ -43,8 +43,18 @@ Approximate mapping from the prior single-page draft:
 ## 3. Runtime delivery storage
 
 `monitor_events` and `session_event_state` hold event history and per-session delivery state.
-The numbered migration in [002 §3.2](./002-runtime-delivery.md#32-workspace-database-schema-versions-current)
-removes the retired `inbox_items` table from either database location.
+The replacement CLI commands `events list` and `events ack` require a running daemon.
+
+Migration 2 renames the retired `inbox_items` table to `legacy_inbox_items` in either database
+location, even when empty. Rows written through the removed `InboxService` API stay in that table,
+including their acknowledgement timestamps. Open the upgraded database in SQLite to read them.
+
+```sql
+SELECT * FROM legacy_inbox_items;
+```
+
+See the schema migration and mixed-version behavior in
+[002 §3.2](./002-runtime-delivery.md#32-workspace-database-schema-versions-current).
 
 ## 4. Current Implementation Gaps That Must Stay Explicit
 

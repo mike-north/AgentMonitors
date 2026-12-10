@@ -450,9 +450,12 @@ printed informatively (not just as an exit code) so the specific offending file 
 
 ## §5 Upgrading from the inbox command
 
-The legacy `inbox` command has been removed. Use `agentmonitors session list` to find the session ID,
-then use [§11](#11-events--query-or-acknowledge-runtime-events) to inspect and acknowledge its
-monitor events.
+The legacy `inbox` command has been removed. With the daemon running, use `agentmonitors session list`
+to find the session ID, then use the event commands to inspect and acknowledge its monitor events.
+[§11](#11-events--query-or-acknowledge-runtime-events)
+
+Rows written through the removed `InboxService` API are available in SQLite after the database upgrade.
+[002 §3.2](./002-runtime-delivery.md#32-workspace-database-schema-versions-current)
 
 ---
 
