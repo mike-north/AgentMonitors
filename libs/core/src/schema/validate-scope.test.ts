@@ -213,6 +213,24 @@ describe('validateWatchScope — schedule timezone (issue #297)', () => {
     expect(errors.join(' ')).toContain('Not/AZone');
   });
 
+  it('validates a named non-schedule source whose schema declares timezone', () => {
+    const sourceScope = {
+      type: 'object',
+      properties: { timezone: { type: 'string' } },
+      required: ['timezone'],
+    };
+    expect(
+      validateWatchScope({ timezone: 'Not/AZone' }, sourceScope, 'calendar'),
+    ).toEqual([expect.stringContaining('Not/AZone')]);
+    expect(
+      validateWatchScope(
+        { timezone: 'Europe/London' },
+        sourceScope,
+        'calendar',
+      ),
+    ).toEqual([]);
+  });
+
   // Regression test for PR #433 review (discussion_r3608549682): the
   // supplemental timezone check must be gated on the SOURCE'S OWN scopeSchema
   // declaring a `timezone` property — not applied unconditionally to every

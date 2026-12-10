@@ -118,6 +118,46 @@ describe('durable monitor cadence', () => {
     expect(observe).toHaveBeenCalledTimes(1);
   });
 
+  it('waits a full interval after a legacy observation stored at second precision', async () => {
+    define('seconds', '  interval: 1s\n');
+    const previous = open();
+    previous.store.setMonitorState('seconds', workspace, {
+      lastObservationAt: new Date('2026-06-01T12:00:00.900Z'),
+      notifyState: {},
+    });
+    expect(
+      previous.store.getMonitorState('seconds', workspace).lastObservationAt,
+    ).toEqual(new Date('2026-06-01T12:00:00Z'));
+
+    const { runtime, observe } = open();
+    const nextDueAt = new Date('2026-06-01T12:00:01.999Z');
+    for (const timestamp of ['12:00:01.000', '12:00:01.998']) {
+      vi.setSystemTime(new Date(`2026-06-01T${timestamp}Z`));
+      expect((await runtime.tick(monitors, workspace)).skippedMonitors).toEqual(
+        [{ monitorId: 'seconds', nextDueAt }],
+      );
+    }
+    expect(observe).not.toHaveBeenCalled();
+    vi.setSystemTime(nextDueAt);
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      ['seconds'],
+    );
+    expect(observe).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a zero interval immediately due with legacy observation state', async () => {
+    define('seconds', '  interval: 0s\n');
+    const { runtime, observe, store } = open();
+    store.setMonitorState('seconds', workspace, {
+      lastObservationAt: new Date(),
+      notifyState: {},
+    });
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      ['seconds'],
+    );
+    expect(observe).toHaveBeenCalledOnce();
+  });
+
   it.each(['', noon])(
     'keeps plugin-owned cron and timezone with cadence %j',
     async (cadence) => {
@@ -248,58 +288,63 @@ describe('durable monitor cadence', () => {
     }
   });
 
-  it('delivers legacy watch-only events without pacing the push iterator or polling its fallback', async () => {
-    const file = define('legacy', '  interval: 1h\n');
-    const backgroundRead = vi.fn();
-    const watch = vi.fn(
-      (_config: Record<string, unknown>, context: ObservationContext) => {
-        const push = Promise.withResolvers<undefined>();
-        const stopped = Promise.withResolvers<undefined>();
-        const timer = setInterval(() => {
-          backgroundRead();
-          push.resolve(undefined);
-        }, 10);
-        context.signal?.addEventListener(
-          'abort',
-          () => {
-            clearInterval(timer);
+  it.each([undefined, 'push'] as const)(
+    'delivers legacy watch-only events with watch mode %s',
+    async (watchMode) => {
+      const file = define('legacy', '  interval: 1h\n');
+      const backgroundRead = vi.fn();
+      const watch = vi.fn(
+        (_config: Record<string, unknown>, context: ObservationContext) => {
+          const push = Promise.withResolvers<undefined>();
+          const stopped = Promise.withResolvers<undefined>();
+          const timer = setInterval(() => {
+            backgroundRead();
             push.resolve(undefined);
-            stopped.resolve(undefined);
-          },
-          { once: true },
-        );
-        return (async function* () {
-          yield { observations: [{ title: 'Watch-only first' }] };
-          await push.promise;
-          yield { observations: [{ title: 'Watch-only second' }] };
-          await stopped.promise;
-        })();
-      },
-    );
-    const { runtime, observe } = open({ watch });
-    const handle = await runtime.watchMonitors(monitors, workspace);
-    try {
-      await vi.advanceTimersByTimeAsync(20);
-      await runtime.tick(monitors, workspace);
-      expect(handle.monitorIds).toEqual(['legacy']);
-      expect(watch).toHaveBeenCalledOnce();
-      expect(backgroundRead).toHaveBeenCalledTimes(2);
-      expect(observe).not.toHaveBeenCalled();
-      expect(
-        runtime
-          .listEvents({ monitorId: 'legacy', workspacePath: workspace })
-          .map((event) => event.summary)
-          .sort(),
-      ).toEqual(['Watch-only first', 'Watch-only second']);
+          }, 10);
+          context.signal?.addEventListener(
+            'abort',
+            () => {
+              clearInterval(timer);
+              push.resolve(undefined);
+              stopped.resolve(undefined);
+            },
+            { once: true },
+          );
+          return (async function* () {
+            yield { observations: [{ title: 'Watch-only first' }] };
+            await push.promise;
+            yield { observations: [{ title: 'Watch-only second' }] };
+            await stopped.promise;
+          })();
+        },
+      );
+      const { runtime, observe } = open(
+        watchMode ? { watch, watchMode } : { watch },
+      );
+      const handle = await runtime.watchMonitors(monitors, workspace);
+      try {
+        await vi.advanceTimersByTimeAsync(20);
+        await runtime.tick(monitors, workspace);
+        expect(handle.monitorIds).toEqual(['legacy']);
+        expect(watch).toHaveBeenCalledOnce();
+        expect(backgroundRead).toHaveBeenCalledTimes(2);
+        expect(observe).not.toHaveBeenCalled();
+        expect(
+          runtime
+            .listEvents({ monitorId: 'legacy', workspacePath: workspace })
+            .map((event) => event.summary)
+            .sort(),
+        ).toEqual(['Watch-only first', 'Watch-only second']);
 
-      rmSync(file);
-      await runtime.tick(monitors, workspace);
-      await vi.advanceTimersByTimeAsync(20);
-      expect(backgroundRead).toHaveBeenCalledTimes(2);
-    } finally {
-      await handle.stop();
-    }
-  });
+        rmSync(file);
+        await runtime.tick(monitors, workspace);
+        await vi.advanceTimersByTimeAsync(20);
+        expect(backgroundRead).toHaveBeenCalledTimes(2);
+      } finally {
+        await handle.stop();
+      }
+    },
+  );
 
   it('flushes a settled debounce hold while the watcher is waiting to pull', async () => {
     define(
@@ -395,7 +440,10 @@ describe('durable monitor cadence', () => {
       async *watch(_config, { signal }) {
         try {
           pulled();
-          yield { observations: [], nextState: { cursor: 1 } };
+          yield {
+            observations: [{ title: 'Pull-only event' }],
+            nextState: { cursor: 1 },
+          };
           pulled();
           secondPull.resolve(undefined);
           await new Promise<void>((done) =>
@@ -412,6 +460,9 @@ describe('durable monitor cadence', () => {
     try {
       await vi.advanceTimersByTimeAsync(999);
       expect(pulled).toHaveBeenCalledTimes(1);
+      expect(
+        runtime.listEvents({ monitorId: 'watch', workspacePath: workspace }),
+      ).toMatchObject([{ summary: 'Pull-only event' }]);
       await vi.advanceTimersByTimeAsync(1);
       await secondPull.promise;
       rmSync(file);

@@ -24,7 +24,8 @@ Every source plugin **MUST** implement the `ObservationSource` interface. The re
 are `name`, `scopeSchema`, and `observe(config, context)`. A source **MAY** also declare
 `stateful` and `watch(config, context)`. A plugin with a pull-driven watcher opts in by
 declaring `watchMode: 'pull'` and **MUST** limit target acquisition to iterator pulls.
-Legacy push watchers can manage their own subscriptions and yield batches as they arrive.
+A source that omits `watchMode` or declares `watchMode: 'push'` can manage its own subscription
+and yield batches as they arrive.
 Both modes **MUST** stop promptly on abort. The runtime drives `observe()` on the tick loop for
 sources without `watch()` (NP4, 002 §2.3). No bundled source implements `watch()` today.
 
@@ -50,7 +51,7 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
 | `scopeSchema`              | `readonly JsonSchema`              | Yes      | JSON Schema fragment describing this source's per-source config (the `watch:` block minus `type`).                     |
 | `stateful`                 | `readonly boolean?`                | No       | If `true`, the first successful call establishes a baseline (PP6). Defaults to `false` when absent.                    |
 | `observe(config, context)` | `Promise<ObservationResult>`       | Yes      | One-shot observation: check for changes and return any observations.                                                   |
-| `watchMode`                | `readonly 'pull'?`                 | No       | Explicitly declares a pull-driven watcher.                                                                             |
+| `watchMode`                | `readonly ('pull' \| 'push')?`     | No       | Chooses pull-driven watching or a push subscription. Defaults to push.                                                 |
 | `watch?(config, context)`  | `AsyncIterable<ObservationResult>` | No       | Supplies finite batches through runtime-paced pulls or a source-managed subscription. Stops on `context.signal` abort. |
 
 `JsonSchema` is typed as `Record<string, unknown>`, making it a plain object describing a JSON Schema fragment.

@@ -6854,7 +6854,9 @@ export class AgentMonitorRuntime {
       };
     }
     const nextDueMs =
-      lastAttemptMs === undefined ? nowMs : lastAttemptMs + cadence.intervalMs;
+      lastAttemptMs === undefined || cadence.intervalMs === 0
+        ? nowMs
+        : lastAttemptMs + cadence.intervalMs;
     return {
       due: nowMs >= nextDueMs,
       nextPollMs: cadence.intervalMs,

@@ -200,10 +200,10 @@ export interface ObservationSource {
     context: ObservationContext,
   ): Promise<ObservationResult>;
   /**
-   * Opt in to runtime-paced iterator pulls (002 §2.3). Sources that omit this
-   * property can supply batches from a source-managed push subscription.
+   * Select runtime-paced iterator pulls or a source-managed push subscription
+   * (002 §2.3). The default is push for existing watch sources.
    */
-  readonly watchMode?: 'pull';
+  readonly watchMode?: 'pull' | 'push';
   /**
    * Continuous finite batches of observations and their associated restart state.
    * Use the same result shape as observe(); an empty observations array can

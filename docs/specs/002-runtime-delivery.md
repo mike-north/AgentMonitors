@@ -991,7 +991,9 @@ the source.
 A failed request or rejected result consumes its attempt. The successful observation timestamp,
 source checkpoint, and notify state advance through their usual admission path. An older store can
 use its last successful observation as the initial route clock until the first target acquisition
-is recorded. An interval deadline can be shown as `nextDueAt`. A cron monitor outside its window
+is recorded. For a legacy timestamp stored at second precision, the runtime uses the last
+millisecond of that second for the first cooldown. A zero interval remains immediately eligible.
+An interval deadline can be shown as `nextDueAt`. A cron monitor outside its window
 is reported as waiting for a matching minute.
 
 ### 2.3 Continuous watchers
@@ -1000,8 +1002,9 @@ is reported as waiting for a matching minute.
 For each monitor whose source implements `watch()`, it reserves a watcher and consumes finite
 batches. A source that declares `watchMode: 'pull'` gets runtime-paced iterator pulls. Factory
 creation and the first pull share one acquisition, and each later pull needs its own acquisition.
-Pull-driven sources perform target reads in response to pulls. A legacy push source owns its
-subscription and the runtime consumes batches as they arrive. Both watcher modes must honor
+Pull-driven sources perform target reads in response to pulls. Sources that omit `watchMode` or
+declare `watchMode: 'push'` manage their own subscriptions. The runtime consumes push batches as
+they arrive. Both watcher modes must honor
 cancellation, and each batch goes through the same notify, event, and session projection
 pipeline as `observe()`. Sources without `watch()` use paced `observe()`.
 

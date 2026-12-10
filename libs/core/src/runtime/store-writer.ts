@@ -96,12 +96,14 @@ export function monitorAcquisition(
       .get(workspacePath, monitorId)
   )
     return undefined;
+  // The older observation clock only identifies a second. Use its last
+  // millisecond so the first interval after upgrading cannot start early.
   const legacy = db
     .prepare(
       `
     SELECT COALESCE(
       (SELECT attempted_at_ms FROM monitor_acquisition WHERE workspace_path = ? AND monitor_id = ? AND target_key = ''),
-      (SELECT last_observation_at * 1000 FROM monitor_state WHERE workspace_path = ? AND monitor_id = ?)
+      (SELECT last_observation_at * 1000 + 999 FROM monitor_state WHERE workspace_path = ? AND monitor_id = ?)
     ) AS attempted_at_ms
   `,
     )
