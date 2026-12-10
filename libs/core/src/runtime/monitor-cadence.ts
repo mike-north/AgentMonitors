@@ -1,15 +1,18 @@
 import { parseDuration } from '../notify/notifier.js';
+import type { ObservationSource } from '../observation/types.js';
 import type { MonitorFrontmatter } from '../schema/types.js';
-import { schedulingDefaults } from './scheduling-defaults.js';
+
+const DEFAULT_POLL_MS = 30_000;
 
 /** The effective observation cadence for an authored monitor. @public */
 export type MonitorCadence =
   | { kind: 'interval'; intervalMs: number; description: string }
   | { kind: 'cron'; cron: string; timezone: string; legacy: boolean };
 
-/** Resolve canonical cadence and the two legacy frontmatter forms (001 §3.1). */
+/** Resolve authored cadence, legacy frontmatter, or the source's default (001 §3.1). */
 export function resolveMonitorCadence(
   frontmatter: MonitorFrontmatter,
+  source?: Pick<ObservationSource, 'defaultPollMs'>,
 ): MonitorCadence {
   const { cadence, watch } = frontmatter;
   if (cadence && 'cron' in cadence) {
@@ -34,15 +37,17 @@ export function resolveMonitorCadence(
     };
   }
   const interval = cadence?.interval ?? watch['interval'];
-  return typeof interval === 'string' && /^\d+[smhd]$/.test(interval)
-    ? {
-        kind: 'interval',
-        intervalMs: parseDuration(interval),
-        description: `every ${interval}`,
-      }
-    : {
-        kind: 'interval',
-        intervalMs: schedulingDefaults.defaultPollMs,
-        description: `every ${String(schedulingDefaults.defaultPollMs / 1000)}s`,
-      };
+  if (typeof interval === 'string' && /^\d+[smhd]$/.test(interval)) {
+    return {
+      kind: 'interval',
+      intervalMs: parseDuration(interval),
+      description: `every ${interval}`,
+    };
+  }
+  const intervalMs = source?.defaultPollMs ?? DEFAULT_POLL_MS;
+  return {
+    kind: 'interval',
+    intervalMs,
+    description: `every ${String(intervalMs / 1000)}s`,
+  };
 }

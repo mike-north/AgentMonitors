@@ -183,11 +183,11 @@ describe('AgentMonitorRuntime', () => {
     calls.length = 0;
     vi.advanceTimersByTime(30_000);
     await runtime.tick(monitors, root);
-    expect(calls).toEqual([]);
+    expect(calls).toEqual(['default']);
     calls.length = 0;
     vi.advanceTimersByTime(30_000);
     await runtime.tick(monitors, root);
-    expect(calls).toEqual(['fast']);
+    expect(calls.sort()).toEqual(['default', 'fast']);
     calls.length = 0;
     vi.advanceTimersByTime(240_000);
     await runtime.tick(monitors, root);

@@ -164,8 +164,10 @@ Source schemas may also define an `interval` attribute, including through `patte
 validates that attribute against the source schema and recognizes only duration strings as the
 legacy cadence alias. A source that does not declare an `interval` attribute accepts a duration
 string there.
-When neither a cadence block nor a legacy schedule or interval is present, the interval is
-five minutes. The daemon wakes on its own loop interval and each monitor is admitted independently.
+When neither a cadence block nor a legacy schedule or interval is present, the runtime uses the
+[source's default interval](./002-runtime-delivery.md#21-due-scheduling). For example, a
+`file-fingerprint` monitor defaults to 30 seconds and can set `cadence.interval: 10s` to check
+more frequently. The daemon wakes on its own loop interval and admits each monitor independently.
 
 > Authoring principle: `watch.type` names the _intent_ (`file-fingerprint`, `api-poll`, `schedule`, `incoming-changes`, …), never a mechanism. This removes the "which event do I subscribe to?" question from the authoring surface.
 

@@ -1602,13 +1602,14 @@ export const verifyCommand = new Command('verify')
         // The source must be registered (else the daemon can never observe it).
         const registry = new SourceRegistry();
         registerCoreSources(registry);
-        if (!registry.get(monitor.frontmatter.watch.type)) {
+        const source = registry.get(monitor.frontmatter.watch.type);
+        if (!source) {
           throw new VerifySetupError(
             `Unknown source "${monitor.frontmatter.watch.type}" for monitor "${monitor.id}". Available: ${registry.names().join(', ')}.`,
           );
         }
 
-        const budget = computeVerifyBudget(monitor, overrideMs);
+        const budget = computeVerifyBudget(monitor, source, overrideMs);
         if (!budget) {
           throw new VerifySetupError(
             'Cron monitors require --timeout-ms. Allow time for a matching window in each of the baseline and detection phases.',

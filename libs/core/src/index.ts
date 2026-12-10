@@ -191,9 +191,7 @@ export {
   RuntimeStore,
 } from './runtime/store.js';
 export { MaterializationRetrySerializationError } from './runtime/retry-envelope.js';
-// Canonical runtime scheduling/notify default timings — the single source of
-// truth the daemon schedules against, exported so timing-aware consumers (the
-// CLI `verify` budget) reason from the real values instead of hand-mirrored copies.
+// Shared cron and notify timings used by the runtime and CLI.
 export { schedulingDefaults } from './runtime/scheduling-defaults.js';
 export {
   resolveMonitorCadence,

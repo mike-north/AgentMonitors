@@ -6,6 +6,7 @@ import {
   resolveMonitorCadence,
   schedulingDefaults,
   type MonitorDefinition,
+  type ObservationSource,
   type Urgency,
 } from '@agentmonitors/core';
 
@@ -13,10 +14,8 @@ import {
  * `verify` derives a *poll budget* — an upper bound on how long a real change
  * legitimately takes to reach a session — from the monitor's own declared
  * timing, so it never silently under-shoots the way a fixed 40s loop did
- * (issue #399). The interval/settle inputs to that budget come straight from
- * the runtime's canonical `schedulingDefaults` (002 §4.4 / §9.1), so this
- * estimate can never drift from the daemon's real cadences the way a
- * hand-mirrored copy would.
+ * (issue #399). The budget uses the same cadence and notify resolution as
+ * the runtime (002 §2.1 / §4.4 / §9.1).
  */
 
 /**
@@ -30,14 +29,6 @@ import {
  */
 function globHasMagic(glob: string): boolean {
   return hasMagic(glob, { magicalBraces: true });
-}
-
-/** A cron cadence has no fixed polling interval (005 §16). */
-export function resolvePollIntervalMs(
-  monitor: MonitorDefinition,
-): number | undefined {
-  const cadence = resolveMonitorCadence(monitor.frontmatter);
-  return cadence.kind === 'interval' ? cadence.intervalMs : undefined;
 }
 
 /**
@@ -158,9 +149,12 @@ export interface VerifyBudget {
  */
 export function computeVerifyBudget(
   monitor: MonitorDefinition,
+  source: ObservationSource,
   cronTimeoutMs?: number,
 ): VerifyBudget | undefined {
-  const intervalMs = resolvePollIntervalMs(monitor);
+  const cadence = resolveMonitorCadence(monitor.frontmatter, source);
+  const intervalMs =
+    cadence.kind === 'interval' ? cadence.intervalMs : undefined;
   const intervalBudgetMs = intervalMs ?? cronTimeoutMs;
   if (intervalBudgetMs === undefined) return undefined;
   const settleMs = resolveSettleMs(monitor);

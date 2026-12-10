@@ -31,6 +31,7 @@ const scopeSchema: JsonSchema = {
 
 const source: ObservationSource = {
   name: 'schedule',
+  defaultPollMs: 60_000,
   scopeSchema,
 
   observe(

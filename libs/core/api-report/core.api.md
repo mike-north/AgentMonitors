@@ -1408,6 +1408,7 @@ export interface ObservationResult {
 
 // @public
 export interface ObservationSource {
+    readonly defaultPollMs?: number;
     readonly name: string;
     observe(config: Record<string, unknown>, context: ObservationContext): Promise<ObservationResult>;
     readonly scopeSchema: JsonSchema;
@@ -1630,7 +1631,7 @@ export function reportSignalAbstention(abstention: SignalAbstention): void;
 export function resolveDottedPath(root: unknown, path: string): unknown;
 
 // @public
-export function resolveMonitorCadence(frontmatter: MonitorFrontmatter): MonitorCadence;
+export function resolveMonitorCadence(frontmatter: MonitorFrontmatter, source?: Pick<ObservationSource, 'defaultPollMs'>): MonitorCadence;
 
 // @public
 export interface RestartSweepOutcome {

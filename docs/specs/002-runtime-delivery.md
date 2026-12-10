@@ -967,10 +967,23 @@ boundaries with source side effects, sibling progress, and restart recovery.
 
 ### 2.1 Due scheduling
 
-An interval monitor is due when its configured duration has elapsed since its last acquisition
-attempt. The runtime-wide default is five minutes. Monitors are scheduled independently by
-workspace, monitor id, and source scope. A target edit can start on its own cadence immediately.
-Returning to a previous target preserves that target's acquisition clock.
+An interval monitor is due when its effective interval has elapsed since its last acquisition
+attempt. The runtime **MUST** use the monitor's configured cadence when present, including legacy
+settings (001 §3.1). Otherwise it uses the source's `defaultPollMs`, with a 30-second fallback
+for plugins that omit it. The bundled source defaults are:
+
+| Source             | Default interval |
+| ------------------ | ---------------- |
+| `file-fingerprint` | 30 seconds       |
+| `api-poll`         | 5 minutes        |
+| `command-poll`     | 30 seconds       |
+| `incoming-changes` | 30 seconds       |
+| `schedule`         | 1 minute         |
+
+Monitors are scheduled independently by workspace, monitor id, and source scope. A target edit
+can start on its own cadence immediately. Returning to a previous target preserves that target's
+acquisition clock. `apps/cli/src/source-cadence.test.ts` checks both default and authored intervals
+for each bundled source, including the tick immediately before the next acquisition is due.
 
 ### 2.2 Cron scheduling
 

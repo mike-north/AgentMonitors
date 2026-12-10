@@ -112,7 +112,7 @@ agentmonitors monitor test .claude/monitors/my-first-monitor/MONITOR.md
 > **Note:** `file-fingerprint` and `api-poll` use a baseline-then-detect pattern. The first
 > run establishes the baseline; `monitor test` runs a second observation automatically so
 > you can see the change-detection in action. For daemon delivery, `file-fingerprint`
-> re-checks files on a five-minute interval by default. Set `cadence.interval` to tune that cadence.
+> re-checks files every 30 seconds by default. Set `cadence.interval` to tune that cadence.
 
 ## Scan all monitors
 
@@ -349,10 +349,9 @@ echo "// verify $(date)" >> example.ts
 # This loop's 20 x 2s = 40s budget assumes step (b)'s shortened `interval: 5s`
 # and `settle-for: 5s`. Size it to `interval + settle-for` for whatever values
 # you're actually running with — the same formula step 6 budgets for
-# `hook deliver`, one stage later (+ its own fixed ~15s claim-settle). At
-# the unshortened five-minute default interval, a fixed 40s loop can
-# run out before the event ever materializes, with no error — just an empty
-# `[]`; widen the retry count instead of assuming something's broken.
+# `hook deliver`, one stage later (+ its own fixed ~15s claim-settle).
+# With the default 30s file check and 15s high-urgency settle, the event can
+# take longer than this 40s loop. Increase the retry count for that setup.
 for i in $(seq 1 20); do
   OUT=$(agentmonitors events list --socket "$SOCKET" --session "$AGENTMON_SESSION_ID" --unread --format json)
   [ "$(node -e "console.log(JSON.parse(process.argv[1]).length)" "$OUT")" -ge 1 ] && break
