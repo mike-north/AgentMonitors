@@ -138,7 +138,7 @@ function fixture(
 name: Suffix
 watch:
   type: suffix-source
-  interval: ${mode === 'rollup' ? '1h' : '1s'}
+  interval: ${mode === 'rollup' ? '1h' : watch ? '0s' : '1s'}
 urgency: normal
 baseline-strategy: incremental
 ${mode === 'rollup' ? 'notify:\n  strategy: rollup\n  window: "1 * * * *"\n  timezone: UTC\n' : ''}---

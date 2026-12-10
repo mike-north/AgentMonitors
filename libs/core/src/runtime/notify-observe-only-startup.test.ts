@@ -1,3 +1,4 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /**
  * 002 §4.6: factory capability does not exempt existing scoped ownership from
  * startup reconciliation. 002 §2.0: a rejected source config protects held work
@@ -175,7 +176,9 @@ async function fixture(mode: 'watch' | 'poll' | 'none') {
     return (
       '---\nwatch:\n  type: ' +
       source +
-      '\n  interval: 1h\n  token: ' +
+      (mode === 'watch'
+        ? '\n  interval: 0s\n  token: '
+        : '\n  interval: 1h\n  token: ') +
       JSON.stringify(token) +
       '\nbaseline-strategy: incremental\n' +
       notify +
@@ -316,10 +319,12 @@ async function fixture(mode: 'watch' | 'poll' | 'none') {
       await this.batch([title]);
     },
     due() {
-      store.setMonitorState('held', root, {
-        ...state(),
-        lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-      });
+      recordMonitorAcquisition(
+        store,
+        root,
+        'held',
+        new Date('2000-01-01T00:00:00Z'),
+      );
     },
     healthy() {
       writeFileSync(

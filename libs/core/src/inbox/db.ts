@@ -283,6 +283,16 @@ function buildSchema(db: InternalInboxDb, sqlite: BetterSQLiteClient): void {
   // `source_state`) is reset.
   migrateMonitorStateToWorkspaceScope(db, sqlite);
 
+  // Acquisition commits before calling a source, independently of its checkpoint (002 §2.1).
+  db.run(sql`
+    CREATE TABLE IF NOT EXISTS monitor_acquisition (
+      workspace_path TEXT NOT NULL,
+      monitor_id TEXT NOT NULL,
+      attempted_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (workspace_path, monitor_id)
+    )
+  `);
+
   // Ephemeral (agent-declared, session-scoped) monitors (007 §4). Additive —
   // a brand-new table, so a durable DB from an earlier version simply gains it
   // on the next open. Keyed to the declaring session; survives a daemon restart

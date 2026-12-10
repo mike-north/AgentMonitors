@@ -21,6 +21,8 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { once } from 'node:events';
+import { createServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
@@ -3635,6 +3637,202 @@ This monitor has a typo'd timezone.
     expect(result.stdout).toContain('aaa-bad-timezone:');
     expect(result.stdout).toContain('Not/AZone');
   });
+});
+
+describe('schedule adapter cadence', () => {
+  it('accepts default, interval, and legacy cron with an explicit interval', () => {
+    const workspace = mkdtempSync(
+      path.join(shortOwnedTempParent(), 'am-schedule-'),
+    );
+    try {
+      const definitions = [
+        ['default', ''],
+        ['interval', 'cadence:\n  interval: 1m\n'],
+        ['legacy', "  cron: '* * * * *'\n  timezone: UTC\n  interval: 5m\n"],
+      ] as const;
+      for (const [id, settings] of definitions) {
+        writeFileSync(
+          path.join(workspace, `${id}.md`),
+          `---\nwatch:\n  type: schedule\n${settings}---\nReport a tick.\n`,
+        );
+      }
+      expect(run(['validate', workspace], workspace).exitCode).toBe(0);
+      const tick = run(
+        [
+          'daemon',
+          'once',
+          workspace,
+          '--workspace',
+          workspace,
+          '--format',
+          'json',
+        ],
+        workspace,
+      );
+      expect(tick.exitCode, tick.stderr).toBe(0);
+      expect(JSON.parse(tick.stdout)).toMatchObject({
+        evaluatedMonitors: ['default', 'interval', 'legacy'],
+        emittedEventIds: [
+          expect.any(String),
+          expect.any(String),
+          expect.any(String),
+        ],
+      });
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('daemon once acquisition across processes', () => {
+  it.each(['concurrent tick', 'crash after acquisition', 'failed cron fetch'])(
+    'paces a shared target after a %s',
+    async (scenario) => {
+      const workspace = mkdtempSync(
+        path.join(shortOwnedTempParent(), 'am-cadence-'),
+      );
+      const dbPath = path.join(workspace, 'runtime.db');
+      const monitors = path.join(workspace, 'monitors');
+      mkdirSync(monitors);
+      const request = Promise.withResolvers<ServerResponse>();
+      const cron = scenario === 'failed cron fetch';
+      const clockFile = path.join(workspace, 'clock.cjs');
+      if (cron) {
+        writeFileSync(
+          clockFile,
+          `
+const timestamp = Date.parse('2026-06-01T12:00:15Z');
+globalThis.Date = new Proxy(Date, {
+  construct(target, args) {
+    return Reflect.construct(target, args.length ? args : [timestamp]);
+  },
+  get(target, key, receiver) {
+    return key === 'now' ? () => timestamp : Reflect.get(target, key, receiver);
+  },
+});
+`,
+        );
+      }
+      let calls = 0;
+      const server = createServer((_req, response) => {
+        calls += 1;
+        if (cron) {
+          response.statusCode = 503;
+          response.end('temporarily unavailable');
+        }
+        if (calls === 1) request.resolve(response);
+        else if (!cron) response.end('{"ok": true}');
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Expected TCP listener');
+      writeFileSync(
+        path.join(monitors, 'api.md'),
+        `---\nwatch:\n  type: api-poll\n  url: http://127.0.0.1:${String(address.port)}/target\n${cron ? "cadence:\n  cron: '* * * * *'" : '  interval: 5m'}\n---\nObserve target.\n`,
+      );
+      function tick() {
+        const child = spawn(
+          process.execPath,
+          [
+            ...(cron ? ['--require', clockFile] : []),
+            CLI_PATH,
+            'daemon',
+            'once',
+            monitors,
+            '--workspace',
+            workspace,
+            '--format',
+            'json',
+          ],
+          {
+            cwd: workspace,
+            env: { ...process.env, AGENTMONITORS_DB: dbPath },
+          },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString();
+        });
+        const closed = new Promise<{
+          code: number | null;
+          signal: NodeJS.Signals | null;
+        }>((resolve, reject) => {
+          child.once('error', reject);
+          child.once('close', (code, signal) => resolve({ code, signal }));
+        });
+        return {
+          child,
+          closed,
+          async result() {
+            expect((await closed).code, stderr).toBe(0);
+            return JSON.parse(stdout) as {
+              evaluatedMonitors: string[];
+              erroredObservations: { monitorId: string; message: string }[];
+              skippedMonitors: unknown[];
+            };
+          },
+        };
+      }
+      const first = tick();
+      let second: ReturnType<typeof tick> | undefined;
+      let deadline: NodeJS.Timeout | undefined;
+      try {
+        const firstResponse = await Promise.race([
+          request.promise,
+          first.closed.then(() => {
+            throw new Error('The first tick exited before issuing its request');
+          }),
+          new Promise<never>((_, reject) => {
+            deadline = setTimeout(
+              () => reject(new Error('Timed out waiting for the HTTP request')),
+              5_000,
+            );
+          }),
+        ]);
+        if (scenario === 'crash after acquisition') {
+          first.child.kill('SIGKILL');
+          expect((await first.closed).signal).toBe('SIGKILL');
+        }
+        if (cron) {
+          expect((await first.result()).erroredObservations).toEqual([
+            { monitorId: 'api', message: expect.stringContaining('503') },
+          ]);
+        }
+        second = tick();
+        const result = await second.result();
+        expect(result.evaluatedMonitors).toEqual([]);
+        expect(result.skippedMonitors).toEqual([
+          cron
+            ? { monitorId: 'api', waitingForCron: true }
+            : { monitorId: 'api', nextDueAt: expect.any(String) },
+        ]);
+        expect(calls).toBe(1);
+        if (scenario === 'concurrent tick') {
+          firstResponse.setHeader('Content-Type', 'application/json');
+          firstResponse.end('{"ok": true}');
+          expect((await first.result()).evaluatedMonitors).toEqual(['api']);
+        }
+      } finally {
+        clearTimeout(deadline);
+        first.child.kill();
+        second?.child.kill();
+        server.closeAllConnections();
+        await Promise.allSettled([
+          first.closed,
+          second?.closed,
+          new Promise<void>((resolve) => server.close(() => resolve())),
+        ]);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
 });
 
 /**
@@ -13310,13 +13508,13 @@ describe('ephemeral monitors: watch declare/list/cancel (007 §4 / 005 §14.4)',
     const dir = path.join(tempDir, 'watch-scope-parity');
     const monitorsDir = path.join(dir, '.claude', 'monitors', 'bad-schedule');
     mkdirSync(monitorsDir, { recursive: true });
-    // A schedule monitor missing the required `cron` — invalid scope.
     writeFileSync(
       path.join(monitorsDir, 'MONITOR.md'),
       `---
 watch:
   type: schedule
-  timezone: UTC
+  cron: '* * * * *'
+  timezone: Not/AZone
 urgency: normal
 ---
 Bad schedule scope.
@@ -13335,7 +13533,7 @@ Bad schedule scope.
     };
     const scopeError = validateOutput.errors[0]?.error;
     expect(scopeError).toBeTruthy();
-    expect(scopeError).toContain('cron');
+    expect(scopeError).toContain('Not/AZone');
 
     // Path 2: `watch declare` rejects the SAME bad scope through the SAME
     // validateScope path — the error message contains the identical scope
@@ -13381,7 +13579,9 @@ Bad schedule scope.
           '--session',
           session.id,
           '--scope',
-          'timezone=UTC',
+          'cron=* * * * *',
+          '--scope',
+          'timezone=Not/AZone',
           '--format',
           'text',
         ],

@@ -1,3 +1,4 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /** 002 §4.6 / accepted #556: asynchronous admissions retain work and release retired snapshots. */
 import {
   mkdtempSync,
@@ -277,10 +278,12 @@ for (const interleaving of [
           )?.observations,
         ).toHaveLength(1);
         for (const record of store.listActiveEphemeralMonitors(root)) {
-          store.setMonitorState(record.id, root, {
-            ...store.getMonitorState(record.id, root),
-            lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-          });
+          recordMonitorAcquisition(
+            store,
+            root,
+            record.id,
+            new Date('2000-01-01T00:00:00Z'),
+          );
         }
         const pending = runtime.tick(dir, root);
         await started.promise;
@@ -544,7 +547,7 @@ function fixture(watched = false) {
   ) {
     writeFileSync(
       file,
-      `---\nwatch:\n  type: admission-source\n  interval: 1h\n  label: ${nextLabel}\nbaseline-strategy: incremental\n${policy}---\n${body}\n`,
+      `---\nwatch:\n  type: admission-source\n  interval: ${watched ? '0s' : '1h'}\n  label: ${nextLabel}\nbaseline-strategy: incremental\n${policy}---\n${body}\n`,
     );
     const monitor = parseMonitor(readFileSync(file, 'utf8'), file).monitor;
     if (!monitor) throw new Error('Invalid test definition');
@@ -589,10 +592,12 @@ function fixture(watched = false) {
     },
     tick: () => current.runtime.tick(dir, root),
     due() {
-      current.store.setMonitorState('held', root, {
-        ...state(),
-        lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-      });
+      recordMonitorAcquisition(
+        current.store,
+        root,
+        'held',
+        new Date('2000-01-01T00:00:00Z'),
+      );
     },
     fault() {
       current.client.exec(
@@ -837,7 +842,7 @@ for (const retirement of ['cancel', 'close', 'dormant'] as const) {
   });
 }
 
-it('persistent poll snapshots retire after deletion; live blocked watcher state survives until its own stop', async () => {
+it('persistent poll and watcher snapshots retire after deletion', async () => {
   const f = fixture(true);
   await f.tick();
   expect(f.policies().size).toBe(0);
@@ -848,11 +853,16 @@ it('persistent poll snapshots retire after deletion; live blocked watcher state 
   rmSync(f.file);
   await f.tick();
   expect(f.state()).toEqual(original);
-  expect(f.policies().size).toBe(1);
+  await turns();
+  expect(f.policies().size).toBe(0);
   await handle.stop();
   expect(f.policies().size).toBe(0);
   expect(f.state()).toEqual(original);
   f.edit();
+  writeFileSync(
+    f.file,
+    readFileSync(f.file, 'utf8').replace('interval: 0s', 'interval: 1h'),
+  );
   await f.tick();
   expect(f.policies().size).toBe(0);
 });
@@ -869,10 +879,12 @@ for (const retirement of ['cancel', 'close', 'dormant'] as const) {
     });
     await f.tick();
     const state = () => f.current.store.getMonitorState(record.id, f.root);
-    f.current.store.setMonitorState(record.id, f.root, {
-      ...state(),
-      lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-    });
+    recordMonitorAcquisition(
+      f.current.store,
+      f.root,
+      record.id,
+      new Date('2000-01-01T00:00:00Z'),
+    );
     const original = state();
     const slow = f.tick();
     await f.started.promise;
@@ -948,6 +960,7 @@ it('reopen before deferred admission preserves accepted holds/cursor and reobser
       nextState: { cursor: 999 },
     };
   };
+  f.due();
   await f.tick();
   expect(f.rows()).toEqual(['A', 'B']);
   expect(f.state().sourceState).toEqual({ cursor: 999 });

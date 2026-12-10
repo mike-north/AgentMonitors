@@ -20,7 +20,7 @@ Section §13 (the cursor protocol) remains a normative **target** rule that is n
 
 ## 2. Source Contract
 
-Every source plugin **MUST** implement the `ObservationSource` interface. The required members are: `name`, `scopeSchema`, and `observe(config, context)`. A source **MAY** also declare `stateful` and `watch(config, context)`. The runtime drives `observe()` on the tick loop for every source, and additionally drives `watch()` continuously for sources that implement it (NP4); a watched monitor is driven only by its watcher (the tick loop skips its `observe()`). No bundled source opts into `watch()` today, but the execution path exists and is exercised end-to-end.
+Every source plugin **MUST** implement the `ObservationSource` interface. The required members are: `name`, `scopeSchema`, and `observe(config, context)`. A source **MAY** also declare `stateful` and `watch(config, context)`. The runtime drives `observe()` on the tick loop or paces `watch()` iterator pulls for an active watcher (NP4, 002 §2.3). A watch source must limit target acquisition to requests from the iterator and stop promptly on abort. No bundled source opts into `watch()` today, but the execution path exists and is exercised end-to-end.
 
 ### 2.1 TypeScript types
 
@@ -929,7 +929,7 @@ watch:
 Required field: `url` (string). Important optional fields: `method`, `headers`, `interval`, `auth`, `timeout`
 (request/body deadline, default `30s` — see §4.9), `change-detection`.
 
-`interval` and `cron` are monitor cadence settings, validated and used by the runtime rather than declared by the source. The default is 5 minutes for every source (001 §3.1).
+The top-level `cadence` configures the observation interval or cron for every source. The runtime also accepts legacy `watch.interval` and uses a five-minute default (001 §3.1).
 
 `method` defaults to `GET` in the schema and in the `fetch` call if absent from config.
 
@@ -1274,7 +1274,10 @@ watch:
   label: Daily review
 ```
 
-Required field: `cron` (string). Optional fields: `timezone` (string), `label` (string). The source remains a tick adapter for compatibility; the runtime interprets cron and timezone as monitor cadence for every source.
+Optional source field: `label` (string). The source emits a tick when called. Its monitor
+can set an interval or cron through `cadence`, or use the runtime default. Legacy
+`watch.cron` and `watch.timezone` remain supported by the runtime and carry through to
+the historical observation metadata.
 
 ### 5.2 Behavior
 
@@ -1282,11 +1285,17 @@ The `schedule` source does **not** declare `stateful`, so it defaults to statele
 
 The source does not decide when it is due — that is the runtime's responsibility. Whenever `observe()` is called, it emits **exactly one observation** (verified: `plugins/source-schedule/src/index.ts` lines 59–77):
 
+With legacy `watch.cron`:
+
 - `title` and `summary`: `label` if provided, otherwise `"Scheduled trigger: <cron>"`
 - `payload`: `{ cron, timezone: timezone ?? 'UTC' }`
 - `objectKey`: `<cron>`
 - `queryScope`: `{ cron: <cron>, timezone: <resolved-timezone> }`
 - `snapshot`: `{ cron, timezone: <resolved-timezone>, triggeredAt: context.now.toISOString() }`
+
+Without legacy cron metadata, the title and summary use `label` or `"Scheduled trigger"`.
+The object key is `tick`, payload and query scope are empty objects, and the snapshot
+contains `triggeredAt`.
 
 `timezone` resolves to `'UTC'` when not provided in config. There is no IANA timezone validation in the plugin itself — the scheduling engine owns timezone interpretation.
 

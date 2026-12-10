@@ -11,6 +11,8 @@ import {
   claudeCodeAdapter,
 } from '../../index.js';
 
+import { recordMonitorAcquisition } from '../store-writer.js';
+
 const [mode, dbPath, monitorsDir, workspacePath, epoch] = process.argv.slice(2);
 const timestamp = Number(epoch);
 const NativeDate = Date;
@@ -61,7 +63,6 @@ registry.register({
             ],
             nextState: 'watch-winner',
           };
-          finished();
         },
       }
     : {}),
@@ -70,11 +71,20 @@ const runtime = new AgentMonitorRuntime(store, registry, [claudeCodeAdapter], {
   name: 'child-recording',
   interpret(input) {
     calls.push(input.delta);
+    if (mode === 'watch' && calls.length === 4) finished();
     return Promise.resolve({ decision: 'deliver', digest: input.delta });
   },
 });
 try {
   let result;
+  if (mode !== 'notdue') {
+    recordMonitorAcquisition(
+      store,
+      workspacePath,
+      'rollup',
+      new Date(timestamp - 3 * 60 * 60 * 1000),
+    );
+  }
   if (mode === 'watch') {
     const handle = await runtime.watchMonitors(monitorsDir, workspacePath);
     try {
@@ -83,13 +93,6 @@ try {
       await handle.stop();
     }
   } else {
-    if (mode === 'due') {
-      const state = store.getMonitorState('rollup', workspacePath);
-      store.setMonitorState('rollup', workspacePath, {
-        ...state,
-        lastObservationAt: new Date(timestamp - 3 * 60 * 60 * 1000),
-      });
-    }
     result = await runtime.tick(monitorsDir, workspacePath);
   }
   process.stdout.write(

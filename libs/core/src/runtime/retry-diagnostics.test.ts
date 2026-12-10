@@ -199,9 +199,7 @@ describe('retained-work diagnostics', () => {
           ],
         });
         expect(report.verdict.status).toBe('failure');
-        expect(report.verdict.stage).toBe(
-          kind === 'schedule' ? 'observation' : 'definition',
-        );
+        expect(report.verdict.stage).toBe('definition');
         expect(JSON.stringify(report)).not.toContain('PRIVATE');
         expect(store.getMaterializationRetry(row.id)).toEqual(before);
         expect(store.listEvents()).toEqual([]);
@@ -764,7 +762,7 @@ describe('#495 explain scan/admission coherence', () => {
             expect(report.events).toEqual([]);
             expect(report.verdict).toMatchObject({
               status: 'failure',
-              stage: kind === 'schedule' ? 'observation' : 'definition',
+              stage: 'definition',
             });
           }
         } finally {

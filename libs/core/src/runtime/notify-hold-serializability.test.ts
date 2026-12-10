@@ -89,7 +89,7 @@ function fixture(
   const edit = (nextPolicy: string) =>
     writeFileSync(
       file,
-      `---\nname: Held\nwatch:\n  type: cursor-source\n  interval: 1s\nurgency: ${urgency}\nbaseline-strategy: incremental\n${nextPolicy}---\nInstructions\n`,
+      `---\nname: Held\nwatch:\n  type: cursor-source\n  interval: ${watched ? '0s' : '1s'}\nurgency: ${urgency}\nbaseline-strategy: incremental\n${nextPolicy}---\nInstructions\n`,
     );
   edit(policy);
 

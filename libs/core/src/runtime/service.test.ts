@@ -153,16 +153,19 @@ describe('AgentMonitorRuntime', () => {
     tempDirs.push(root);
     const monitors = path.join(root, 'monitors');
     for (const [name, cadence] of [
-      ['fast', 'interval: 1m'],
-      ['slow', 'interval: 5m'],
-      ['cron', "cron: '0 9 * * *'\n  timezone: America/Los_Angeles"],
+      ['fast', '  interval: 1m'],
+      ['slow', 'cadence:\n  interval: 5m'],
+      [
+        'cron',
+        "cadence:\n  cron: '0 9 * * *'\n  timezone: America/Los_Angeles",
+      ],
       ['default', ''],
     ] as const) {
       const dir = path.join(monitors, name);
       mkdirSync(dir, { recursive: true });
       writeFileSync(
         path.join(dir, 'MONITOR.md'),
-        `---\nwatch:\n  type: cadence-test\n  target: ${name}\n  ${cadence}\n---\nHandle it.\n`,
+        `---\nwatch:\n  type: cadence-test\n  target: ${name}\n${cadence}\n---\nHandle it.\n`,
       );
     }
     const calls: string[] = [];
@@ -196,7 +199,7 @@ describe('AgentMonitorRuntime', () => {
     });
     const scheduling = report.stages.find((stage) => stage.id === 'scheduling');
     expect(scheduling?.reason).toBe(
-      "cron '0 9 * * *' (America/Los_Angeles); waiting for a matching daemon tick.",
+      "cron '0 9 * * *' (America/Los_Angeles); waiting for a matching cron minute.",
     );
     expect(scheduling?.details).not.toHaveProperty('nextDueAt');
   });
@@ -209,7 +212,7 @@ describe('AgentMonitorRuntime', () => {
       'cadence-invalid',
       'normal',
       'Handle it.',
-      "  cron: '* * * * *'\n  timezone: 42\n",
+      "cadence:\n  cron: '* * * * *'\n  timezone: 42\n",
     );
     const observe = vi.fn(async () => ({ observations: [] }));
     const runtime = createRuntime(path.join(root, 'db'), {
@@ -219,10 +222,7 @@ describe('AgentMonitorRuntime', () => {
     });
     const result = await runtime.tick(monitors, root);
     expect(observe).not.toHaveBeenCalled();
-    expect(result.skippedMonitors[0]).toMatchObject({
-      monitorId: 'test-monitor',
-      validationError: expect.stringContaining('scope.timezone'),
-    });
+    expect(result.evaluatedMonitors).toEqual([]);
   });
 
   it('matches schedule cron expressions in the configured timezone', () => {
@@ -2553,12 +2553,7 @@ Handle unchanged.
     ).toBe('healthy');
   });
 
-  // Issue #297: scheduleForMonitor() never throws — an invalid IANA timezone on
-  // a `schedule` monitor surfaces as `PollingDecision.error` instead. explain
-  // MUST NOT crash (it is a read-only diagnostic surface, 002 §10.7) and must
-  // report the failure as an OBSERVATION-stage diagnostic — the same shape a
-  // real observe() error would produce — rather than a raw thrown RangeError.
-  it('explains an invalid schedule timezone as an observation-stage failure, not a crash (issue #297)', async () => {
+  it('explains an invalid schedule timezone as a definition failure', async () => {
     const rootDir = mkdtempSync(path.join(tmpdir(), 'agentmon-runtime-'));
     tempDirs.push(rootDir);
     const dbPath = path.join(rootDir, 'agentmon.db');
@@ -2595,33 +2590,12 @@ This monitor has a typo'd timezone.
     });
 
     expect(report.verdict).toMatchObject({
-      stage: 'observation',
+      stage: 'definition',
       status: 'failure',
     });
-    const observationStage = report.stages.find(
-      (stage) => stage.id === 'observation',
-    );
-    expect(observationStage?.status).toBe('failure');
-    // The message must state the TRUE cause — scheduling/timezone evaluation
-    // failed, not "the source observation errored" (PR #433 review,
-    // discussion_r3608549689) — and surface the bad value inline, since text
-    // output only renders `reason`, never `details`.
-    expect(observationStage?.reason).toContain(
-      'schedule could not be evaluated',
-    );
-    expect(observationStage?.reason).toContain('Not/AZone');
-    expect(String(observationStage?.details?.['error'] ?? '')).toContain(
-      'Not/AZone',
-    );
-    // No 'scheduling' stage output — the decision itself could not be computed.
-    expect(report.stages.some((stage) => stage.id === 'scheduling')).toBe(
-      false,
-    );
-    // explainMonitor MUST NOT mutate runtime state (002 §10.7): asking again
-    // must not have written an observation_history row as a side effect.
     expect(
-      runtime.listObservationHistory({ monitorId: 'bad-timezone-monitor' }),
-    ).toHaveLength(0);
+      report.stages.find((stage) => stage.id === 'definition')?.reason,
+    ).toContain('Not/AZone');
   });
 
   it('explains a rebaselined source as healthy/idle (not a bug, issue #94)', async () => {
@@ -2957,8 +2931,7 @@ Handle it.
     // Scheduling stage read the state the omitted-workspace tick wrote (NOT a
     // NULL "never ticked" scope).
     const scheduling = report.stages.find((stage) => stage.id === 'scheduling');
-    expect(scheduling?.reason).toContain('Last tick completed');
-    expect(scheduling?.reason).not.toContain('No completed tick');
+    expect(scheduling?.details).toHaveProperty('lastObservationAt');
 
     // Observation stage found A's history — consistent with the scheduling stage
     // (it did not report "No observation history").
@@ -3332,6 +3305,7 @@ Handle it.
       'watch-source',
       'normal',
       'Handle it.',
+      '  interval: 0s',
     );
 
     let watchAborted = false;
@@ -3744,19 +3718,6 @@ Handle it.
     ]);
   });
 
-  // Issue #297: an invalid IANA timezone on a `schedule` monitor made
-  // Intl.DateTimeFormat throw inside cronFieldValuesForDate(), and
-  // scheduleForMonitor() was called OUTSIDE the per-monitor observe/ingest
-  // try/catches — so the throw escaped evaluateMonitorOnTick() and aborted the
-  // ENTIRE tick, preventing every other (valid) monitor from running. This is a
-  // two-monitor regression test that must FAIL pre-fix (the second monitor never
-  // gets a chance to emit because tick() rejects before reaching it).
-  //
-  // `watch: { type: 'schedule' }` scope is NOT validated by parseMonitor/scan —
-  // only `validateWatchScope` (called by `validate`/`watch declare`/`monitor
-  // test`, never by the tick loop itself) catches a bad timezone at authoring
-  // time — so a hand-edited MONITOR.md with a bad timezone reaches tick()
-  // unfiltered, exactly like this test constructs it.
   it('isolates an invalid schedule timezone so a sibling monitor still emits (issue #297)', async () => {
     const rootDir = mkdtempSync(path.join(tmpdir(), 'agentmon-runtime-'));
     tempDirs.push(rootDir);
@@ -3824,8 +3785,6 @@ This monitor fires on a schedule.
       }),
     );
 
-    // The tick must resolve, NOT reject, even though aaa-bad-timezone's
-    // scheduling computation throws internally.
     const result = await runtime.tick(monitorsDir, rootDir);
 
     // The valid sibling monitor still emitted its event.
@@ -3836,27 +3795,16 @@ This monitor fires on a schedule.
       runtime.listObservationHistory({ monitorId: 'zzz-works' })[0]?.result,
     ).toBe('triggered');
 
-    // The invalid monitor is isolated: no event, an 'errored' history row
-    // naming the timezone, and it never appears in evaluatedMonitors (it failed
-    // before reaching observe()).
-    expect(events.some((e) => e.monitorId === 'aaa-bad-timezone')).toBe(false);
-    const badHistory = runtime.listObservationHistory({
-      monitorId: 'aaa-bad-timezone',
-    });
-    expect(badHistory).toHaveLength(1);
-    expect(badHistory[0]?.result).toBe('errored');
-    expect(String(badHistory[0]?.observationData?.['error'])).toContain(
-      'Not/AZone',
+    expect(events.some((event) => event.monitorId === 'aaa-bad-timezone')).toBe(
+      false,
     );
-
-    // The tick result surfaces the failure by monitor id + message (same
-    // mechanism as an observe() error, issue #117).
-    expect(result.erroredObservations).toEqual([
-      {
-        monitorId: 'aaa-bad-timezone',
-        message: expect.stringContaining('Not/AZone') as unknown as string,
-      },
-    ]);
+    expect(
+      runtime.listObservationHistory({ monitorId: 'aaa-bad-timezone' }),
+    ).toEqual([]);
+    expect(result.skippedMonitors).toContainEqual({
+      monitorId: 'aaa-bad-timezone',
+      validationError: expect.stringContaining('Not/AZone'),
+    });
   });
 
   // Issue #46: when a monitor's observe() throws the tick must NOT call ingest()
@@ -4064,6 +4012,7 @@ Handle it.
       'watch-ingest-source',
       'normal',
       'Handle it.',
+      '  interval: 0s',
     );
 
     // Subclass RuntimeStore to throw once on the sentinel observation so

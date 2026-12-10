@@ -43,6 +43,7 @@ function cronFieldValuesForDate(
   return [minute, hour, day, month, weekday];
 }
 
+/** Match legacy schedule and rollup expressions with their original step semantics. */
 export function cronMatchesDate(
   cron: string,
   now: Date,
@@ -84,40 +85,78 @@ function matchCronField(field: string, value: number): boolean {
   return Number.isFinite(parsed) && parsed === value;
 }
 
-/** Validate the five numeric cron fields accepted by the matcher (001 §3.1). */
-export function isValidCron(cron: string): boolean {
+const bounds = [
+  [0, 59],
+  [0, 23],
+  [1, 31],
+  [1, 12],
+  [0, 6],
+] as const;
+
+/** A legacy expression must still match at least one value in each field (001 §3.1). @internal */
+export function isValidLegacyCron(cron: string): boolean {
   const fields = cron.trim().split(/\s+/);
-  const bounds = [
-    [0, 59],
-    [0, 23],
-    [1, 31],
-    [1, 12],
-    [0, 6],
-  ] as const;
   return (
-    fields.length === 5 &&
-    fields.every((field, index) => {
-      const bound = bounds[index];
-      if (!bound) return false;
-      return field.split(',').every((segment) => {
-        const match = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/.exec(segment);
-        if (
-          !match ||
-          (match[2] !== undefined &&
-            (!Number.isSafeInteger(Number(match[2])) || Number(match[2]) < 1))
-        )
-          return false;
-        const base = match[1];
-        if (!base) return false;
-        if (base === '*') return true;
-        const numbers = base.split('-').map(Number);
-        const [start, end] = numbers;
-        return (
-          numbers.every((number) => number >= bound[0] && number <= bound[1]) &&
-          start !== undefined &&
-          (end === undefined || start <= end)
-        );
-      });
+    fields.length === bounds.length &&
+    bounds.every(([min, max], index) => {
+      const field = fields[index];
+      if (field === undefined) return false;
+      for (let value = min; value <= max; value++) {
+        if (matchCronField(field, value)) return true;
+      }
+      return false;
     })
   );
+}
+
+const fields = bounds.map(([min, max]) => {
+  const number = `0*(?:${Array.from({ length: max - min + 1 }, (_, i) => min + i).join('|')})`;
+  const step = '(?:/0*[1-9][0-9]*)?';
+  const segment = `(?:\\*${step}|${number}-${number}${step}|${number})`;
+  return `${segment}(?:,${segment})*`;
+});
+
+/** Numeric field bounds and grammar shared with the editor schema (001 §3.1). */
+export const monitorCronPattern = `^\\s*${fields.join('\\s+')}\\s*$`;
+
+function cronSegments(field: string, min: number, max: number) {
+  return field.split(',').map((segment) => {
+    const [base = '', step = '1'] = segment.split('/');
+    const [start = min, end = start] = base.split('-').map(Number);
+    return base === '*'
+      ? { start: min, end: max, step: Number(step) }
+      : { start, end, step: Number(step) };
+  });
+}
+
+const monitorCronRegex = new RegExp(monitorCronPattern);
+
+export function isValidCron(cron: string): boolean {
+  if (!monitorCronRegex.test(cron)) return false;
+  const parts = cron.trim().split(/\s+/);
+  return bounds.every(([min, max], index) =>
+    cronSegments(parts[index] ?? '', min, max).every(
+      ({ start, end, step }) => start <= end && Number.isSafeInteger(step),
+    ),
+  );
+}
+
+/** Match the validated monitor cadence grammar (001 §3.1). */
+export function monitorCronMatchesDate(
+  cron: string,
+  now: Date,
+  timeZone: string,
+): boolean {
+  const parts = cron.trim().split(/\s+/);
+  const values = cronFieldValuesForDate(now, timeZone);
+  return bounds.every(([min, max], index) => {
+    const value = values[index];
+    return (
+      value !== undefined &&
+      cronSegments(parts[index] ?? '', min, max).some(
+        ({ start, end, step }) =>
+          value >= start && value <= end && (value - start) % step === 0,
+      )
+    );
+  });
 }

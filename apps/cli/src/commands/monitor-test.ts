@@ -470,6 +470,7 @@ monitorTestCommand
     const scopeErrors = validateWatchScope(
       monitorWatchConfig,
       source.scopeSchema,
+      source.name,
     );
     if (scopeErrors.length > 0) {
       reportError(`Invalid monitor scope: ${scopeErrors.join('; ')}`, json);

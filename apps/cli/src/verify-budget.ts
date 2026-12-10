@@ -3,6 +3,7 @@ import { hasMagic } from 'glob';
 import {
   defaultNotifyConfigForUrgency,
   parseDuration,
+  resolveMonitorCadence,
   schedulingDefaults,
   type MonitorDefinition,
   type Urgency,
@@ -31,30 +32,12 @@ function globHasMagic(glob: string): boolean {
   return hasMagic(glob, { magicalBraces: true });
 }
 
-/** Read the flat per-source `watch` config (everything but `type`). */
-function watchConfig(watch: MonitorDefinition['frontmatter']['watch']): {
-  type: string;
-  [key: string]: unknown;
-} {
-  return watch;
-}
-
-/**
- * Resolve the monitor's effective observation interval in ms, mirroring the
- * runtime's `scheduleForMonitor` (service.ts): an explicit `watch.interval`
- * wins when set; otherwise the runtime-wide default. Cron-driven monitors — there is no fixed interval — so the daemon's 60s
- * evaluation cadence is used as the budget proxy.
- */
-export function resolvePollIntervalMs(monitor: MonitorDefinition): number {
-  const config = watchConfig(monitor.frontmatter.watch);
-  const rawInterval = config['interval'];
-  const explicit =
-    typeof rawInterval === 'string'
-      ? parseDurationSafe(rawInterval)
-      : undefined;
-  if (typeof config['cron'] === 'string')
-    return schedulingDefaults.scheduleTickMs;
-  return explicit ?? schedulingDefaults.defaultPollMs;
+/** A cron cadence has no fixed polling interval (005 §16). */
+export function resolvePollIntervalMs(
+  monitor: MonitorDefinition,
+): number | undefined {
+  const cadence = resolveMonitorCadence(monitor.frontmatter);
+  return cadence.kind === 'interval' ? cadence.intervalMs : undefined;
 }
 
 /**
@@ -173,20 +156,32 @@ export interface VerifyBudget {
  * and clock skew without dwarfing a short interval. Callers may override the
  * total with an explicit `--timeout-ms`.
  */
-export function computeVerifyBudget(monitor: MonitorDefinition): VerifyBudget {
+export function computeVerifyBudget(
+  monitor: MonitorDefinition,
+  cronTimeoutMs?: number,
+): VerifyBudget | undefined {
   const intervalMs = resolvePollIntervalMs(monitor);
+  const intervalBudgetMs = intervalMs ?? cronTimeoutMs;
+  if (intervalBudgetMs === undefined) return undefined;
   const settleMs = resolveSettleMs(monitor);
   const highClaimSettleMs =
     monitor.frontmatter.urgency === 'high'
       ? schedulingDefaults.highUrgencyClaimSettleMs
       : 0;
-  const marginMs = Math.max(5_000, Math.ceil(intervalMs * 0.25));
-  const baselineMs = intervalMs + marginMs;
-  const detectMs = intervalMs + settleMs + highClaimSettleMs + marginMs;
-  const noChangeConfirmMs = intervalMs * 2 + marginMs;
+  const marginMs = Math.max(5_000, Math.ceil(intervalBudgetMs * 0.25));
+  const baselineMs =
+    intervalMs === undefined ? intervalBudgetMs : intervalBudgetMs + marginMs;
+  const detectMs =
+    intervalMs === undefined
+      ? intervalBudgetMs
+      : intervalBudgetMs + settleMs + highClaimSettleMs + marginMs;
+  const noChangeConfirmMs =
+    intervalMs === undefined
+      ? intervalBudgetMs
+      : intervalBudgetMs * 2 + marginMs;
   const postObserveBudgetMs = settleMs + highClaimSettleMs + marginMs;
   return {
-    intervalMs,
+    intervalMs: intervalMs ?? 0,
     settleMs,
     highClaimSettleMs,
     marginMs,

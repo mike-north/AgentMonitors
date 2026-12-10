@@ -131,10 +131,11 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
       workspacePath: foreignRoot,
     }),
   );
+  let interval = '1h';
   function edit(next = policy, band = urgency, body = 'Captured instructions') {
     writeFileSync(
       file,
-      `---\nwatch:\n  type: boundary-source\n  interval: 1h\nurgency: ${band}\nbaseline-strategy: incremental\n${next}---\n${body}\n`,
+      `---\nwatch:\n  type: boundary-source\n  interval: ${interval}\nurgency: ${band}\nbaseline-strategy: incremental\n${next}---\n${body}\n`,
     );
     const monitor = parseMonitor(readFileSync(file, 'utf8'), file).monitor;
     if (!monitor) throw new Error('Invalid test definition');
@@ -197,6 +198,11 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
     },
     async watch(complete = false) {
       finishImmediately = complete;
+      interval = '0s';
+      writeFileSync(
+        file,
+        readFileSync(file, 'utf8').replace('interval: 1h', 'interval: 0s'),
+      );
       const handle = await current.runtime.watchMonitors(monitors, root);
       handles.push(handle);
       await turns();

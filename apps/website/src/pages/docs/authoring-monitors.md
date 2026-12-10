@@ -274,7 +274,10 @@ state; they can stay stale until a fetch or pull updates local refs. Use `incomi
 want to react after the local commit graph advances through a pull, merge, fast-forward, or local
 commit.
 
-Any source can set `watch.interval` or `watch.cron` with an optional `watch.timezone` (default `UTC`). When neither cadence is set, the runtime observes every 5 minutes. Each monitor runs on its own cadence; the daemon loop interval is separate.
+Set cadence in a top-level block alongside `watch`. Use `cadence.interval` for a duration or
+`cadence.cron` for a five-field schedule with optional `cadence.timezone` (default `UTC`).
+When omitted, the runtime uses a five-minute interval. Existing `watch.interval` settings
+and legacy `schedule` definitions still work.
 
 ### `schedule`
 

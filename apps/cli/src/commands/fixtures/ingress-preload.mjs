@@ -101,6 +101,14 @@ function classify(sql, args, site) {
   if (!span) return undefined;
   if (control.stage === undefined) return 'setup-and-restart';
   if (admission.getStore()) return 'scenario';
+  // Cadence admission is a separate durable transaction with its own process
+  // and crash coverage. It does not advance an ingress checkpoint (002 §2.1).
+  if (
+    sql ===
+      'INSERT INTO monitor_acquisition (workspace_path, monitor_id, attempted_at_ms) VALUES (?, ?, ?) ON CONFLICT (workspace_path, monitor_id) DO UPDATE SET attempted_at_ms = excluded.attempted_at_ms' &&
+    site.includes('recordMonitorAcquisition (')
+  )
+    return 'source-acquisition';
   if (
     sql ===
       'delete from "object_event_suppressions" where "object_event_suppressions"."expires_at" <= ?' &&

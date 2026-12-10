@@ -1,3 +1,4 @@
+import { monitorFrontmatterSchema } from './monitor-schema.js';
 import { describe, expect, it } from 'vitest';
 import {
   invalidTimezoneError,
@@ -232,40 +233,49 @@ describe('validateWatchScope — schedule timezone (issue #297)', () => {
 });
 
 describe('monitor cadence validation', () => {
-  const sourceSchema = {
-    type: 'object',
-    properties: {},
-    additionalProperties: false,
-  };
-  it.each(['nope', '60 * * * *', '* * * * */0', '* * *'])(
+  const watch = { type: 'strict-source' };
+
+  it.each(['nope', '60 * * * *', '* * * * */0', '* * *', '5/2 * * * *'])(
     'rejects invalid cron %s',
     (cron) => {
-      expect(validateWatchScope({ cron }, sourceSchema).join(' ')).toContain(
-        'scope.cron',
-      );
+      expect(
+        monitorFrontmatterSchema.safeParse({ watch, cadence: { cron } })
+          .success,
+      ).toBe(false);
     },
   );
-  it('rejects an invalid timezone and conflicting cadence', () => {
-    expect(
-      validateWatchScope(
-        { cron: '* * * * *', timezone: 'Not/AZone' },
-        sourceSchema,
-      ).join(' '),
-    ).toContain('scope.timezone');
-    expect(
-      validateWatchScope(
-        { cron: '* * * * *', interval: '5m' },
-        sourceSchema,
-      ).join(' '),
-    ).toContain('mutually exclusive');
+
+  it.each([
+    { cron: '* * * * *', timezone: 'Not/AZone' },
+    { cron: '* * * * *', interval: '5m' },
+    { timezone: 'UTC' },
+  ])('rejects invalid cadence %j', (cadence) => {
+    expect(monitorFrontmatterSchema.safeParse({ watch, cadence }).success).toBe(
+      false,
+    );
   });
-  it('accepts generic cadence for a strict source schema', () => {
+
+  it('rejects dormant legacy steps while preserving working stepped schedules', () => {
+    expect(
+      validateWatchScope({ cron: '5/2 * * * *' }, scheduleScope, 'schedule'),
+    ).toContain(
+      'scope.cron: must be a five-field cron expression with a matching value in each field.',
+    );
     expect(
       validateWatchScope(
-        { cron: '0 9 * * 1-5', timezone: 'UTC' },
-        sourceSchema,
+        { cron: '4/2 * * * *', interval: '5m' },
+        scheduleScope,
+        'schedule',
       ),
     ).toEqual([]);
-    expect(validateWatchScope({ interval: '5m' }, sourceSchema)).toEqual([]);
+  });
+
+  it('allows legacy intervals alongside strict source scopes', () => {
+    expect(
+      validateWatchScope(
+        { interval: '5m' },
+        { type: 'object', additionalProperties: false },
+      ),
+    ).toEqual([]);
   });
 });

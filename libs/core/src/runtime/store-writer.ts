@@ -63,6 +63,45 @@ export function withStoreWriter<Callback extends () => unknown>(
   return runRuntimeTransaction<Callback>(store, action, 'notify-edit');
 }
 
+/** Use the last successful observation only for stores without an acquisition record (002 §2.1). */
+export function lastMonitorAcquisition(
+  store: object,
+  workspacePath: string,
+  monitorId: string,
+): number | undefined {
+  const row = storeWriter(store)
+    .prepare(
+      `
+    SELECT COALESCE(
+      (SELECT attempted_at_ms FROM monitor_acquisition WHERE workspace_path = ? AND monitor_id = ?),
+      (SELECT last_observation_at * 1000 FROM monitor_state WHERE workspace_path = ? AND monitor_id = ?)
+    ) AS attempted_at_ms
+  `,
+    )
+    .get(workspacePath, monitorId, workspacePath, monitorId) as {
+    attempted_at_ms: number | null;
+  };
+  return row.attempted_at_ms ?? undefined;
+}
+
+/** Record acquisition under the same writer lock used to decide it (002 §2.1). */
+export function recordMonitorAcquisition(
+  store: object,
+  workspacePath: string,
+  monitorId: string,
+  now: Date,
+): void {
+  storeWriter(store)
+    .prepare(
+      `
+    INSERT INTO monitor_acquisition (workspace_path, monitor_id, attempted_at_ms)
+    VALUES (?, ?, ?)
+    ON CONFLICT (workspace_path, monitor_id) DO UPDATE SET attempted_at_ms = excluded.attempted_at_ms
+  `,
+    )
+    .run(workspacePath, monitorId, now.getTime());
+}
+
 /** Decode each route independently, including routes with no authored definition. @internal */
 export function* workspaceNotifyStates(
   store: object,

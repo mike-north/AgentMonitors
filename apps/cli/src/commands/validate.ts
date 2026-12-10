@@ -115,6 +115,7 @@ export const validateCommand = new Command('validate')
       const allScopeErrors = validateWatchScope(
         watchConfig,
         source.scopeSchema,
+        source.name,
       );
 
       if (allScopeErrors.length > 0) {

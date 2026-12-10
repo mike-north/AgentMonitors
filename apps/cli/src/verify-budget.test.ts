@@ -39,10 +39,7 @@ describe('resolvePollIntervalMs', () => {
     const monitor = monitorFrom(
       'watch:\n  type: file-fingerprint\n  globs:\n    - "*.md"',
     );
-    // The common runtime default applies.
-    expect(resolvePollIntervalMs(monitor)).toBe(
-      schedulingDefaults.defaultPollMs,
-    );
+    expect(resolvePollIntervalMs(monitor)).toBe(300_000);
   });
 
   it('honors an explicit watch.interval', () => {
@@ -56,19 +53,20 @@ describe('resolvePollIntervalMs', () => {
     const monitor = monitorFrom(
       "watch:\n  type: api-poll\n  url: 'https://example.com'",
     );
-    // The common runtime default applies.
-    expect(resolvePollIntervalMs(monitor)).toBe(
-      schedulingDefaults.defaultPollMs,
-    );
+    expect(resolvePollIntervalMs(monitor)).toBe(300_000);
   });
 
-  it('uses the 60s tick cadence for cron-driven schedule sources', () => {
-    const monitor = monitorFrom(
-      "watch:\n  type: schedule\n  cron: '*/5 * * * *'",
-    );
-    expect(resolvePollIntervalMs(monitor)).toBe(
-      schedulingDefaults.scheduleTickMs,
-    );
+  it.each([
+    "watch:\n  type: schedule\n  cron: '*/5 * * * *'",
+    "watch:\n  type: file-fingerprint\ncadence:\n  cron: '0 12 * * *'",
+  ])('requires an explicit timeout for cron (%s)', (frontmatter) => {
+    const monitor = monitorFrom(frontmatter);
+    expect(resolvePollIntervalMs(monitor)).toBeUndefined();
+    expect(computeVerifyBudget(monitor)).toBeUndefined();
+    expect(computeVerifyBudget(monitor, 86_400_000)).toMatchObject({
+      baselineMs: 86_400_000,
+      detectMs: 86_400_000,
+    });
   });
 
   it('falls back to the default for a malformed interval rather than throwing', () => {
@@ -164,6 +162,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     expect(budget.intervalMs).toBe(4_000);
     expect(budget.settleMs).toBe(0);
     expect(budget.highClaimSettleMs).toBe(0);
@@ -187,6 +186,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: high",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     // 002 §9.1: high urgency with no explicit notify still gets a default
     // debounce settle before materialization (issue #406) PLUS the
     // claim-settle window before hook-surfacing — both apply only to detect
@@ -214,6 +214,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     expect(budget.noChangeConfirmMs).toBe(4_000 * 2 + 5_000);
     // It must exceed detectMs (single-interval) — that is the whole point of
     // the fix: the old single-interval persistence window undershot what two
@@ -230,6 +231,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  interval: '4s'\nurgency: normal",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     // noChangeConfirmMs (13_000) exceeds detectMs (9_000) for this config, so
     // totalMs must be sized off noChangeConfirmMs, not detectMs.
     expect(budget.noChangeConfirmMs).toBeGreaterThan(budget.detectMs);
@@ -248,6 +250,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: api-poll\n  url: 'https://example.com'\n  interval: 5m",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     expect(budget.marginMs).toBe(75_000);
     expect(budget.intervalMs).toBe(300_000);
   });
@@ -263,6 +266,7 @@ describe('computeVerifyBudget', () => {
       "watch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\nurgency: high",
     );
     const budget = computeVerifyBudget(monitor);
+    if (!budget) throw new Error('Expected an interval budget');
     expect(budget.intervalMs).toBe(schedulingDefaults.defaultPollMs); // 300_000
     expect(budget.settleMs).toBe(
       schedulingDefaults.highUrgencyDefaultDebounceSettleMs,

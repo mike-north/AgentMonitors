@@ -154,6 +154,7 @@ function fixture(policy: string) {
     async startup() {
       const errors: { monitorId: string; message: string }[] = [];
       const factories = watched.length;
+      this.due();
       handles.push(
         await current.runtime.watchMonitors(dir, root, {
           onError: (error) => errors.push(error),
@@ -178,7 +179,7 @@ function fixture(policy: string) {
     due() {
       current.client
         .prepare(
-          "UPDATE monitor_state SET last_observation_at=1 WHERE monitor_id='held' AND workspace_path=?",
+          "UPDATE monitor_acquisition SET attempted_at_ms=1000 WHERE monitor_id='held' AND workspace_path=?",
         )
         .run(root);
     },

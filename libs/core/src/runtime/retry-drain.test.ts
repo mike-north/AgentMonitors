@@ -1,3 +1,4 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /**
  * Retained materialization work is drained before newer source input
  * (002 §2.7). For one monitor, every retry in the outbox completes, in the
@@ -679,7 +680,7 @@ describe('watch intake after a restart', () => {
       expect(errors).toEqual([]);
 
       // A later tick drains the retained batch in order, then opens the gate.
-      clock.advance(2_000);
+      clock.advance(300_000);
       const tick = await after.runtime.tick(monitorsDir, root);
       expect(tick.emittedEventIds).toHaveLength(2);
       await vi.waitFor(() =>
@@ -1176,7 +1177,7 @@ describe('history of a tick that drains retained work', () => {
     expect(eventSummaries(client)).toEqual(['A']);
   });
 
-  it('records drained retries before the errored row of a schedule that cannot be evaluated', async () => {
+  it('keeps retained retries when a schedule definition is rejected', async () => {
     const clock = stubClock();
     const f = setup([{ id: 'm', spans: [['A', 'B'], ['C']] }], {
       sourceName: 'schedule',
@@ -1192,13 +1193,15 @@ describe('history of a tick that drains retained work', () => {
       "cron: '* * * * *'\ntimezone: Not/AZone",
     );
     clock.advance(2_000);
-    expect(await tickRows(runtime, f)).toEqual([
+    const tick = await runtime.tick(f.monitorsDir, f.root);
+    expect(tick.skippedMonitors).toEqual([
       {
-        result: 'errored',
-        observationData: { error: expect.stringContaining('Not/AZone') },
+        monitorId: 'm',
+        validationError: expect.stringContaining('Not/AZone'),
       },
-      { result: 'triggered', observationData: { observed: 0, emitted: 2 } },
     ]);
+    expect(eventSummaries(client)).toEqual([]);
+    expect(retrySummaries(client)).toEqual(['A', 'B']);
   });
 
   it('records drained retries before the errored row of an ingest that throws', async () => {
@@ -1347,10 +1350,12 @@ Handle it.
       // A is held; a second poll then waits in the source.
       edit('notify:\n  strategy: debounce\n  settle-for: 1h\n');
       await runtime.tick(dir, root);
-      store.setMonitorState('held', root, {
-        ...state(),
-        lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-      });
+      recordMonitorAcquisition(
+        store,
+        root,
+        'held',
+        new Date('2000-01-01T00:00:00Z'),
+      );
       const slow = runtime.tick(dir, root);
       await started.promise;
 
@@ -1392,6 +1397,7 @@ Handle it.
             nextState: { cursor: 1 },
           }),
       });
+      clock.advance(3_600_000);
       failSummary(other.client, 'C');
       await new AgentMonitorRuntime(other.store, otherRegistry, [
         claudeCodeAdapter,

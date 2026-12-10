@@ -1,4 +1,3 @@
-import { isValidCron } from '../runtime/cron.js';
 /**
  * Shared source-config preflight for authoring, diagnostics, and execution. A
  * validator failure is a rejection diagnostic; it must not authorize observation
@@ -6,6 +5,7 @@ import { isValidCron } from '../runtime/cron.js';
  */
 import { Validator, type Schema } from '@cfworker/json-schema';
 import type { JsonSchema } from '../observation/types.js';
+import { isValidLegacyCron } from '../runtime/cron.js';
 
 /**
  * Validate a monitor's `scope` object against a source's `scopeSchema` fragment
@@ -135,6 +135,12 @@ export function invalidTimezoneError(
   scopeSchema: JsonSchema,
 ): string | undefined {
   if (!scopeSchemaDeclaresTimezone(scopeSchema)) return undefined;
+  return legacyScheduleTimezoneError(watchConfig);
+}
+
+function legacyScheduleTimezoneError(
+  watchConfig: Record<string, unknown>,
+): string | undefined {
   const timezone = watchConfig['timezone'];
   if (timezone === undefined) return undefined;
   // A wrong-typed `timezone` is already reported by the JSON Schema `type:
@@ -155,45 +161,54 @@ export function invalidTimezoneError(
  *
  * @param scope - The monitor's source-specific `scope` object (no `type` key).
  * @param scopeSchema - The source's `scopeSchema` JSON Schema fragment.
+ * @param sourceName - Source identity, used for legacy schedule metadata.
  */
 export function validateWatchScope(
   scope: Record<string, unknown>,
   scopeSchema: JsonSchema,
+  sourceName?: string,
 ): string[] {
   const properties = scopeSchema['properties'];
   const declared =
     properties && typeof properties === 'object' && !Array.isArray(properties)
-      ? (properties as Record<string, unknown>)
+      ? properties
       : {};
-  const sourceScope = Object.fromEntries(
-    Object.entries(scope).filter(
-      ([key]) =>
-        !['interval', 'cron', 'timezone'].includes(key) || key in declared,
-    ),
-  );
+  // Legacy watch.interval belongs to the runtime. The schedule adapter also
+  // accepts its historical flat metadata (001 §3.1).
+  const sourceScope = { ...scope };
+  if (!('interval' in declared)) delete sourceScope['interval'];
   const errors = validateScope(sourceScope, scopeSchema);
   const interval = scope['interval'];
-  const cron = scope['cron'];
-  const timezone = scope['timezone'];
   if (
-    interval !== undefined &&
-    (typeof interval !== 'string' || !/^\d+[smhd]$/.test(interval))
+    !('interval' in declared) &&
+    !(sourceName === 'schedule' && typeof scope['cron'] === 'string') &&
+    typeof interval === 'string' &&
+    !/^\d+[smhd]$/.test(interval)
   )
     errors.push('scope/interval: must be a duration string (e.g., 5m).');
-  if (cron !== undefined && (typeof cron !== 'string' || !isValidCron(cron)))
-    errors.push('scope.cron: must be a valid five-field cron expression.');
-  if (interval !== undefined && cron !== undefined)
-    errors.push('scope: interval and cron are mutually exclusive.');
-  if (
-    timezone !== undefined &&
-    cron !== undefined &&
-    (typeof timezone !== 'string' || !isValidIanaTimeZone(timezone))
-  )
-    errors.push(
-      `scope.timezone: ${typeof timezone === 'string' ? timezone : '(non-string value)'} is not a valid IANA time zone name.`,
-    );
+
   const collectionError = changeDetectionCollectionError(scope);
-  const timezoneError = invalidTimezoneError(scope, scopeSchema);
+  const timezoneError =
+    sourceName === 'schedule'
+      ? legacyScheduleTimezoneError(scope)
+      : sourceName === undefined
+        ? invalidTimezoneError(scope, scopeSchema)
+        : undefined;
+  if (sourceName === 'schedule') {
+    const cron = scope['cron'];
+    if (
+      cron !== undefined &&
+      (typeof cron !== 'string' || !isValidLegacyCron(cron))
+    )
+      errors.push(
+        'scope.cron: must be a five-field cron expression with a matching value in each field.',
+      );
+    if (
+      scope['timezone'] !== undefined &&
+      typeof scope['timezone'] !== 'string'
+    )
+      errors.push('scope.timezone: must be a string.');
+  }
   const supplementalErrors = [collectionError, timezoneError].filter(
     (message): message is string => message !== undefined,
   );

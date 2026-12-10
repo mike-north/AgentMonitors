@@ -337,6 +337,7 @@ export const tickReply: z.ZodType<RuntimeTickResult> = z.looseObject({
   skippedMonitors: z.array(
     z.union([
       z.looseObject({ monitorId: z.string(), nextDueAt: timestamp }),
+      z.looseObject({ monitorId: z.string(), waitingForCron: z.literal(true) }),
       z.looseObject({ monitorId: z.string(), validationError: z.string() }),
     ]),
   ),

@@ -422,6 +422,7 @@ describe('whole poll span before Interpret', () => {
       );
       const reopened = new RuntimeStore(f.connect().db);
       const restarted = f.makeRuntime(reopened);
+      clockTime += 1_000;
       const tick = restarted.tick(f.monitorsDir, f.root);
       try {
         await atFirstInterpret(f, tick);
@@ -429,7 +430,7 @@ describe('whole poll span before Interpret', () => {
         expect(f.reader.getMonitorState('span', f.root)).toEqual({
           sourceState: 2,
           notifyState: POLICY_IDENTITY_ONLY,
-          lastObservationAt: new Date(NOW.getTime() + 2000),
+          lastObservationAt: new Date(NOW.getTime() + 3000),
         });
         expect(f.sourceStates).toEqual([undefined, 1, 1]);
       } finally {
@@ -588,6 +589,7 @@ describe('whole poll span before Interpret', () => {
     expect(f.reader.listMaterializationRetries()).toEqual([]);
     expect(f.barrier.calls).toEqual([]);
     const restarted = f.makeRuntime(new RuntimeStore(f.connect().db));
+    clockTime += 1_000;
     await restarted.tick(f.monitorsDir, f.root);
     expect(f.sourceStates).toEqual([undefined, undefined]);
     expect(

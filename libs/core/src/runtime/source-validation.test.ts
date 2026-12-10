@@ -102,11 +102,6 @@ function fixture() {
 describe('source config execution preflight', () => {
   it.each([
     ['wrong type', '  value: 42', { value: 42 }],
-    [
-      'invalid timezone',
-      '  value: ok\n  timezone: Not/AZone',
-      { value: 'ok', timezone: 'Not/AZone' },
-    ],
     ['missing required value', '  interval: 1s', { interval: '1s' }],
     [
       'unknown property',
@@ -479,8 +474,13 @@ describe('source config execution preflight', () => {
     ]);
     f.write('aaa-invalid', '  value: repaired');
     const repaired = await runtime.watchMonitors(f.monitorsDir, f.root);
-    await repaired.stop();
-    expect(repaired.monitorIds).toContain('aaa-invalid');
-    expect(readFileSync(f.marker, 'utf8')).toContain('repaired');
+    try {
+      expect(repaired.monitorIds).toContain('aaa-invalid');
+      await vi.waitFor(() =>
+        expect(readFileSync(f.marker, 'utf8')).toContain('repaired'),
+      );
+    } finally {
+      await repaired.stop();
+    }
   });
 });

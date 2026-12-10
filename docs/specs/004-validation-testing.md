@@ -1083,8 +1083,9 @@ after watch consumption. Cleanup MUST report both an existing scenario failure a
 any classification failure, preserving the original cause chain and its stacks in normal
 test output alongside every SQL diagnostic. Current exclusions are unarmed
 startup/restart setup, the exact expired-object-suppression DELETE from its maintenance
-method, and an `errored` audit INSERT reporting the selected injected fault (whose outcome
-is checked separately). Delivery refresh reaches no additional durable writes in these
+method, the source acquisition upsert covered by the concurrent and killed `daemon once`
+regressions (002 §2.1), and an `errored` audit INSERT reporting the selected injected fault
+(whose outcome is checked separately). Delivery refresh reaches no additional durable writes in these
 fixtures; it has no blanket exclusion. Direct SQL and deferred iterator writes are refused
 with the same diagnostic until they have deliberate interruption support. Writable
 iterators MUST be wrapped whenever created: creation and every supported `next`,

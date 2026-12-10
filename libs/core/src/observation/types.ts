@@ -205,6 +205,10 @@ export interface ObservationSource {
    * checkpoint without new source observations. There is no independent context
    * checkpoint callback. Legacy bare-observation yields are unsupported.
    *
+   * The runtime owns cadence (002 §2.3). Acquire at most one batch per pull,
+   * and perform target reads only in response to pulls. Background prefetch
+   * would bypass cadence. The factory and first pull share one acquisition.
+   *
    * The runtime admits each complete batch before Interpret or the next iterator
    * pull. Failed admission stops the iterator with the old baseline unchanged.
    * Source acquisition must remain replayable from that baseline; committing a

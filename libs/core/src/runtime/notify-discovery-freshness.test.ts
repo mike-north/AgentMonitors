@@ -1,3 +1,4 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /** 002 §4.6: discovered files must still authorize policy mutation after earlier scopes await. */
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -171,10 +172,12 @@ function fixture(older: 'tick' | 'startup', initialHeld = false) {
     async suspend() {
       await tick();
       for (const id of ['a', 'b'])
-        store.setMonitorState(id, root, {
-          ...store.getMonitorState(id, root),
-          lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-        });
+        recordMonitorAcquisition(
+          store,
+          root,
+          id,
+          new Date('2000-01-01T00:00:00Z'),
+        );
       blocking = true;
       if (older === 'startup') edit('a', '');
       const task = older === 'tick' ? tick() : watch();
@@ -261,7 +264,8 @@ for (const replacement of [
         ({ scope }) =>
           scope.workspacePath === f.root && scope.monitorId === 'b',
       );
-    expect(state?.policy).toBeNull();
+    if (replacement === 'removed-file') expect(state).toBeUndefined();
+    else expect(state?.policy).toBeNull();
     expect(f.reopen()).toEqual(held);
   });
 }

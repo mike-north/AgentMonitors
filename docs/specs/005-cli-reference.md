@@ -1352,7 +1352,7 @@ whose cron window has not yet opened. This makes a second `daemon once` run with
 next-due window distinguishable from "no monitors found" — the two situations previously produced
 identical output (issue #152).
 
-The runtime-wide default per-monitor observe interval is 5 minutes. Authors may configure `watch.interval: <duration>` or `watch.cron` with an optional `watch.timezone` in the `MONITOR.md` frontmatter. This observe interval is distinct from daemon `--poll-ms`: `--poll-ms`
+The runtime-wide default per-monitor observe interval is 5 minutes. Authors may configure a top-level `cadence.interval` or `cadence.cron` with an optional `cadence.timezone` in the `MONITOR.md` frontmatter. Legacy cadence remains accepted (001 §3.1). This observe interval is distinct from daemon `--poll-ms`: `--poll-ms`
 is only how often the daemon wakes up to ask the runtime whether any monitor is due.
 
 **JSON output (`--format json`):** the raw `RuntimeTickResult` object:
@@ -1382,7 +1382,7 @@ agentmonitors daemon run [monitorsDir] [options]
 | `--detach`             | boolean               | `false`                           | Run the daemon in the background and return (issue #389 P1); see **Background mode** below                                                                                                                                       |
 | `--log <path>`         | string                | `<workspace data dir>/daemon.log` | With `--detach`, append the backgrounded daemon's stdout+stderr here (created if missing). **Requires `--detach`** — given without it, the command errors rather than silently discarding the flag (issue #389 review finding 3) |
 
-Starts the daemon loop: creates a Unix domain socket server, listens for IPC commands, then polls `runtime.tick()` at `--poll-ms` intervals. `--poll-ms` is the loop-wake cadence; per-monitor observation is still gated by each monitor's schedule or `watch.interval`.
+Starts the daemon loop: creates a Unix domain socket server, listens for IPC commands, then polls `runtime.tick()` at `--poll-ms` intervals. `--poll-ms` is the loop-wake cadence; per-monitor observation is still gated by each monitor's authored cadence.
 
 **Db/socket resolution (issue #335):** with no `--socket`/`AGENTMONITORS_DB`/`AGENTMONITORS_SOCKET`
 override, an enabled workspace binds to its persisted-or-derived per-workspace socket and db (the
@@ -3167,15 +3167,17 @@ daemon's captured output — never an ambiguous empty result.
 
 ### Budget (interval-aware)
 
-The poll budget is derived from the monitor's **own** declared timing (issue #399 criterion 2), not
-a fixed 40s: `interval` (an explicit `watch.interval`, else the source default — file-fingerprint
-30s, api-poll 300s, schedule's 60s tick) plus the notify **settle** (`debounce`'s `settle-for`; 0
+The interval monitor's poll budget uses its authored interval or the five-minute runtime default,
+plus the notify **settle** (`debounce`'s `settle-for`; 0
 for `throttle`; and, for `high` urgency with **no** explicit `notify` block, the runtime's default
 15s debounce settle — 002 §9, issue #406) plus, for `high` urgency, the **15s claim-settle** window
 (002 §9.1), plus a margin of `max(5s, 25% of interval)`. Two phases are budgeted separately —
 **baseline** (`interval + margin`) and **detect** (`interval + settle + high-claim-settle +
 margin`). Elapsed/ETA progress is printed to **stderr** so the operator is never left staring at
-empty output; `--timeout-ms` overrides the detect-phase budget.
+empty output. For interval monitors, `--timeout-ms` overrides the detect-phase budget.
+
+Cron monitors require `--timeout-ms`. This value budgets each phase independently. Allow time
+for a matching window in both baseline and detection, including notify and claim settling.
 
 A third derived figure, `noChangeConfirmMs` (`2 × interval + margin` — no settle term, since a
 genuine `no-change` tick never enters a notify settle window), is the wall-clock budget the observe

@@ -120,6 +120,7 @@ Each monitor frontmatter object **MUST** contain:
 | `shape`             | object   | no       | Deterministic Shape declaration: derived facts + render (see [§5.1](#51-shape-declaration-current))                                      |
 | `payload`           | object   | no       | Author-declared payload form + transform (see [§5.2](#52-payload-form-current))                                                          |
 | `baseline-strategy` | string   | no       | How the per-recipient Diff spans a catch-up span — `net` (default) or `incremental` (see [§3.7](#37-baseline-strategy-current))          |
+| `cadence`           | object   | no       | Observation interval or cron schedule, shared across source types (see §3.1)                                                             |
 | `wake-on-delivery`  | boolean  | no       | Current authoring and event permission; defaults to `false`. Idle wake behavior remains target (see [§3.8](#38-wake-on-delivery-target)) |
 | `tags`              | string[] | no       | Tags for later filtering                                                                                                                 |
 
@@ -127,23 +128,39 @@ Each monitor frontmatter object **MUST** contain:
 
 ### 3.1 `watch`
 
-The `watch` block is the authoring surface for _what to observe_. It **MUST** be an object with a `type` key; cadence and source configuration are carried flat alongside `type`.
+The `watch` block is the authoring surface for _what to observe_. It **MUST** be an object with a `type` key; source configuration is carried flat alongside `type`.
 
 ```yaml
 watch:
   type: file-fingerprint # source plugin name, kebab-case
   globs:
     - 'src/**/*.ts' # per-source config flat inside watch:
-  interval: 5m # scheduling hint (also inside watch:)
+cadence:
+  interval: 5m
 ```
 
 **`watch.type`** identifies the observation source plugin. It **MUST** match the pattern `/^[a-z][a-z0-9-]*$/`: it must start with a lowercase letter, and subsequent characters may be lowercase letters, digits, or hyphens. The type value is the key used to resolve the plugin in the source registry and select the source adapter.
 
 > Verified: `libs/core/src/schema/monitor-schema.ts` — `watch.type` is validated via `z.string().min(1).regex(/^[a-z][a-z0-9-]*$/, 'watch.type must be kebab-case')`.
 
-**Per-source config** is everything in the `watch` block except `type`. These keys are passed directly to the source plugin's `observe()` / `watch()` methods. The core schema imposes no constraints on these keys beyond their container being an object; full validation is delegated to each source's `scopeSchema`.
+**Per-source config** is everything in the `watch` block except `type`. The source receives
+these keys in `observe()` and `watch()`. The source's `scopeSchema` validates its configuration,
+and the core validates runtime-owned settings.
 
-**Cadence** is monitor configuration for every source. Set `watch.interval` to a duration, or set `watch.cron` to a five-field numeric cron expression and optionally `watch.timezone` to an IANA timezone (default `UTC`). Interval and cron are mutually exclusive. If neither is set, the runtime uses a 5-minute interval. Validation rejects malformed expressions and invalid timezones. Monitors maintain independent observation times. Existing schedule monitors retain their cron and timezone fields, and explicit API polling intervals retain their meaning. The daemon wake interval is separate from observation cadence.
+**Cadence** is monitor configuration for every source. Use a top-level `cadence` block with
+`interval: <duration>` or `cron: <expression>`. Cron accepts an optional `timezone` recognized by
+the runtime's time-zone database and defaults to UTC. Its five numeric fields are minute
+(0–59), hour (0–23), day of month (1–31), month (1–12), and day of week (0–6, starting Sunday).
+Each field accepts values, inclusive ranges, wildcards, and comma-separated lists. Positive steps
+apply to a wildcard or range and start at the bottom of that wildcard or range. All five fields
+must match. The parser rejects invalid field bounds, steps, and time zones.
+
+When `cadence` is absent, the runtime accepts the legacy `watch.interval` duration. The
+`schedule` source's legacy `watch.cron` and optional `watch.timezone` still work. Legacy cron
+takes precedence over a coexisting `watch.interval` and preserves its original matching rules.
+Other sources keep their own `watch.cron` and `watch.timezone` scope attributes.
+When neither a cadence block nor a legacy schedule or interval is present, the interval is
+five minutes. The daemon wakes on its own loop interval and each monitor is admitted independently.
 
 > Authoring principle: `watch.type` names the _intent_ (`file-fingerprint`, `api-poll`, `schedule`, `incoming-changes`, …), never a mechanism. This removes the "which event do I subscribe to?" question from the authoring surface.
 

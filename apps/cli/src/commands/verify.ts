@@ -821,7 +821,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       },
       () => {
         progress(
-          `establishing baseline… ${String(Math.round((Date.now() - startedAt) / 1000))}s (interval ${String(Math.round(budget.intervalMs / 1000))}s)`,
+          `establishing baseline… ${String(Math.round((Date.now() - startedAt) / 1000))}s${budget.intervalMs > 0 ? ` (interval ${String(Math.round(budget.intervalMs / 1000))}s)` : ''}`,
         );
       },
     );
@@ -1535,7 +1535,7 @@ export const verifyCommand = new Command('verify')
   )
   .option(
     '--timeout-ms <ms>',
-    'Override the post-trigger detection budget in milliseconds; default is derived from the monitor interval + settle',
+    'Set the post-trigger detection budget in milliseconds. Required for cron, where it also sets the baseline budget',
     collectIntegerOption,
   )
   .addOption(
@@ -1608,7 +1608,12 @@ export const verifyCommand = new Command('verify')
           );
         }
 
-        const budget = computeVerifyBudget(monitor);
+        const budget = computeVerifyBudget(monitor, overrideMs);
+        if (!budget) {
+          throw new VerifySetupError(
+            'Cron monitors require --timeout-ms. Allow time for a matching window in each of the baseline and detection phases.',
+          );
+        }
         const timeoutOverridden = overrideMs !== undefined;
         const detectCapMs = overrideMs ?? budget.detectMs;
 

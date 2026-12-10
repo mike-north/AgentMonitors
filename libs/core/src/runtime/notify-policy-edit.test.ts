@@ -459,6 +459,7 @@ it('active watcher skip cannot strand a drain and a blocked batch backpressures 
     if (!context.signal) throw new Error('Watcher signal was not supplied.');
     return batches(context.signal);
   };
+  vi.setSystemTime(new Date(Date.now() + 60 * 60 * 1_000));
   const handle = await f.current.runtime.watchMonitors(
     path.join(f.root, 'monitors'),
     f.root,
@@ -466,7 +467,7 @@ it('active watcher skip cannot strand a drain and a blocked batch backpressures 
   try {
     // The factory runs once the reconciled gate admits it, after startup returns.
     await vi.waitFor(() => expect(factories).toBe(1));
-    f.edit('');
+    f.edit('', 'normal', 'Edited handling', '0s');
     f.current.client.exec(
       "CREATE TRIGGER edit_fault BEFORE INSERT ON monitor_events BEGIN SELECT RAISE(ABORT, 'blocked'); END",
     );
@@ -950,6 +951,7 @@ it('live watchers adopt reconciled pacing without reloading execution or handlin
     if (!context.signal) throw new Error('Watcher signal was not supplied.');
     return batches(context.signal);
   };
+  vi.setSystemTime(new Date(Date.now() + 60 * 60 * 1_000));
   const handle = await f.current.runtime.watchMonitors(
     path.join(f.root, 'monitors'),
     f.root,

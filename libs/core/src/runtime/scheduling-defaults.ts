@@ -23,7 +23,7 @@ export const schedulingDefaults = {
    */
   apiPollMs: 300_000,
   /**
-   * The minimum elapsed interval between cron-driven observations.
+   * The width of one cron minute.
    */
   scheduleTickMs: 60_000,
   /**

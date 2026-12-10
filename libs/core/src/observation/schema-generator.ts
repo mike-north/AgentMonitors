@@ -1,3 +1,4 @@
+import { monitorCronPattern } from '../runtime/cron.js';
 import { MAX_MONITOR_TAGS } from '../schema/input-limits.js';
 import type { JsonSchema, ObservationSource } from './types.js';
 
@@ -34,13 +35,21 @@ export function generateMonitorSchema(
         watch: {
           ...source.scopeSchema,
           properties: {
+            ...(source.name === 'schedule'
+              ? {
+                  cron: { type: 'string' },
+                  timezone: { type: 'string', minLength: 1 },
+                }
+              : {
+                  interval: {
+                    if: { type: 'string' },
+                    then: { pattern: '^[0-9]+[smhd]$' },
+                  },
+                }),
             ...((source.scopeSchema['properties'] as
               | Record<string, unknown>
               | undefined) ?? {}),
             type: { type: 'string' },
-            interval: { type: 'string', pattern: '^\\d+[smhd]$' },
-            cron: { type: 'string', pattern: '^\\s*\\S+(?:\\s+\\S+){4}\\s*$' },
-            timezone: { type: 'string', minLength: 1 },
           },
         },
       },
@@ -65,13 +74,18 @@ export function generateMonitorSchema(
       watch: {
         type: 'object',
         required: ['type'],
-        not: { required: ['interval', 'cron'] },
+        properties: { type: { type: 'string', enum: sourceNames } },
+      },
+      cadence: {
+        type: 'object',
+        additionalProperties: false,
         properties: {
-          type: { type: 'string', enum: sourceNames },
           interval: { type: 'string', pattern: '^[0-9]+[smhd]$' },
-          cron: { type: 'string', pattern: '^\\s*\\S+(?:\\s+\\S+){4}\\s*$' },
+          cron: { type: 'string', pattern: monitorCronPattern },
           timezone: { type: 'string', minLength: 1 },
         },
+        dependencies: { timezone: ['cron'] },
+        oneOf: [{ required: ['interval'] }, { required: ['cron'] }],
       },
       // A bare level (`normal`) or an authored band `lo..hi` (`normal..high`).
       // This editor-hint schema enforces only the *shape* of each bound; the
