@@ -827,15 +827,16 @@ function transportChecks(
       continue;
     }
 
-    // Route defects stay visible in the transport block and JSON health fields.
-    // A usable alternative route makes delivery successful, so an optional
-    // transport must not independently turn that delivery result into a failure.
-    // Pipeline failures belong to the delivery verdict rather than each row.
-    const blocking = transport.problems.filter((problem) =>
-      failsTransportCheck(problem.code),
+    // Installation mismatches fail the workspace health check even when
+    // another route covers delivery. Other route defects affect this check
+    // only when delivery itself fails.
+    const blocking = transport.problems.filter(
+      (problem) =>
+        problem.code === 'cli-path-mismatch' ||
+        (!health.deliverable && failsTransportCheck(problem.code)),
     );
 
-    if (health.deliverable || blocking.length === 0) {
+    if (blocking.length === 0) {
       const unproven = transport.problems.some(
         (problem) => problem.code === 'channel-route-unproven',
       );

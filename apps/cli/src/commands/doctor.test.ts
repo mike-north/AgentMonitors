@@ -191,9 +191,14 @@ it.each(['known', 'legacy'] as const)(
   },
 );
 
-it.each(['alternate', 'symlink'] as const)(
-  'compares %s same-version transport installations in text and JSON',
-  async (installation) => {
+it.each([
+  { mismatched: ['hook', 'channel'], reach: 'none' },
+  { mismatched: ['channel'], reach: 'hook' },
+  { mismatched: ['hook'], reach: 'channel' },
+  { mismatched: [], reach: 'both' },
+])(
+  'checks same-version transport installations in text and JSON with reach $reach',
+  async ({ mismatched, reach }) => {
     const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-transport-cli-'));
     vi.stubEnv('XDG_DATA_HOME', workspace);
     const session = {
@@ -205,12 +210,12 @@ it.each(['alternate', 'symlink'] as const)(
       hook: path.join(workspace, 'hook.cjs'),
       channel: path.join(workspace, 'channel.cjs'),
     };
-    for (const cliPath of Object.values(paths)) {
-      if (installation === 'symlink') {
+    for (const [transport, cliPath] of Object.entries(paths)) {
+      if (mismatched.includes(transport)) {
+        writeFileSync(cliPath, '');
+      } else {
         expect(process.argv[1]).toBeTruthy();
         symlinkSync(path.resolve(process.argv[1] ?? ''), cliPath, 'file');
-      } else {
-        writeFileSync(cliPath, '');
       }
     }
     const records = (['hook', 'channel'] as const).map((transport) => ({
@@ -273,14 +278,31 @@ it.each(['alternate', 'symlink'] as const)(
       vi.unstubAllEnvs();
       rmSync(workspace, { recursive: true, force: true });
     });
+    process.exitCode = 0;
     await doctorCommand.parseAsync(['--workspace', workspace], {
       from: 'user',
     });
     const text = String(log.mock.lastCall?.[0]);
+    const expectedExit = mismatched.length > 0 ? 1 : 0;
+    expect(process.exitCode).toBe(expectedExit);
+    process.exitCode = 0;
     await doctorCommand.parseAsync(['--workspace', workspace, '--json'], {
       from: 'user',
     });
     const report = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(process.exitCode).toBe(expectedExit);
+    expect(report).toMatchObject({
+      deliverable: reach !== 'none',
+      deliveryWillReachThisSession: reach,
+    });
+    if (mismatched.length > 0) {
+      expect(text).not.toContain('(healthy)');
+      if (reach !== 'none') {
+        expect(text).toContain('(deliverable with an installation mismatch)');
+      }
+    } else {
+      expect(text).toContain('(healthy)');
+    }
     expect(report.transports).toHaveLength(2);
     for (const record of records) {
       const status = report.transports.find(
@@ -289,7 +311,14 @@ it.each(['alternate', 'symlink'] as const)(
       const problem = status.problems.find(
         (entry: { code: string }) => entry.code === 'cli-path-mismatch',
       );
-      if (installation === 'alternate') {
+      const differs = mismatched.includes(record.transport);
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          name: `transport:${record.transport}`,
+          status: differs ? 'fail' : 'pass',
+        }),
+      );
+      if (differs) {
         expect(status.healthy).toBe(false);
         expect(problem?.detail).toContain(record.cliPath);
         expect(problem?.remediation).toContain('intended installation');

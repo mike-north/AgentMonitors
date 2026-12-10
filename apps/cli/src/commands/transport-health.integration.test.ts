@@ -90,7 +90,7 @@ function runProcess(
   }
 }
 
-/** Every doctor scenario must keep successful delivery checks free of failures. */
+/** With consistent installations, successful delivery has no failed transport checks. */
 function runWithEnv(
   args: string[],
   env: Record<string, string>,
@@ -451,7 +451,7 @@ This monitor fires on a schedule.
       schemaVersion: 1,
       transport,
       pid: 4242,
-      cliPath: '/usr/local/bin/agentmonitors',
+      cliPath: CLI_PATH,
       execPath: process.execPath,
       version: CLI_VERSION,
       home: process.env['HOME'] ?? tmpdir(),

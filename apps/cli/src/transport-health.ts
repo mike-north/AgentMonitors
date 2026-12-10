@@ -1627,6 +1627,16 @@ function buildVerdict(
   if (diagnosisUnavailable) {
     return `${base}, but NOT deliverable: whether reminders are suppressed could not be determined (the daemon's delivery-diagnosis request failed) — see the problems above.`;
   }
+  if (
+    deliverable &&
+    transports.some((transport) =>
+      transport.problems.some(
+        (problem) => problem.code === 'cli-path-mismatch',
+      ),
+    )
+  ) {
+    return `${base} (deliverable with an installation mismatch).`;
+  }
   return deliverable
     ? codexRoutes.some((route) => route.degraded)
       ? `${base} (degraded: Codex push unavailable; hooks provide fallback).`

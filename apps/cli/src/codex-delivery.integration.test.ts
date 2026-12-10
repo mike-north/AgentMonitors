@@ -732,23 +732,13 @@ describe('Codex delivery on the shared control socket', () => {
     installTrustedFixtureHooks(f.root, codexHome);
     const childEnv = { ...process.env, CODEX_HOME: codexHome };
     const delivery = f.transport({ timeoutMs: 100 });
-    const doctor = async (format: 'text' | 'json') => {
-      const child = spawn(
-        process.execPath,
-        [
-          join(import.meta.dirname, '../dist/index.cjs'),
-          'doctor',
-          '--workspace',
-          f.root,
-          '--dir',
-          f.root,
-          '--socket',
-          f.socketPath,
-          '--format',
-          format,
-        ],
-        { cwd: f.root, env: doctorTestEnv(childEnv, ['doctor']) },
-      );
+    const cliPath = join(import.meta.dirname, '../dist/index.cjs');
+    const runCli = async (args: string[], input?: string) => {
+      const child = spawn(process.execPath, [cliPath, ...args], {
+        cwd: f.root,
+        env: doctorTestEnv(childEnv, args),
+      });
+      child.stdin.end(input);
       let stdout = '';
       child.stdout.on('data', (chunk: Buffer) => {
         stdout += chunk.toString();
@@ -759,6 +749,18 @@ describe('Codex delivery on the shared control socket', () => {
       });
       return { stdout, code };
     };
+    const doctor = (format: 'text' | 'json') =>
+      runCli([
+        'doctor',
+        '--workspace',
+        f.root,
+        '--dir',
+        f.root,
+        '--socket',
+        f.socketPath,
+        '--format',
+        format,
+      ]);
     await delivery.poll();
     expect((await doctor('text')).stdout).toContain(
       'Codex "shared": app-server push.',
@@ -788,14 +790,18 @@ describe('Codex delivery on the shared control socket', () => {
       ],
     });
     expect(none.code).toBe(1);
-    writeTransportHeartbeat({
-      transport: 'hook',
-      adapter: 'codex',
-      workspacePath: f.root,
-      socketPath: f.socketPath,
-      hostSessionId: 'shared',
-      sessionId: id,
-    });
+    const hook = await runCli(
+      ['hook', 'deliver', '--host', 'codex'],
+      JSON.stringify({
+        cwd: f.root,
+        session_id: 'shared',
+        hook_event_name: 'UserPromptSubmit',
+      }),
+    );
+    expect(hook.code).toBe(0);
+    expect(readTransportHeartbeats()).toContainEqual(
+      expect.objectContaining({ transport: 'hook', sessionId: id, cliPath }),
+    );
     const fallback = await doctor('text');
     expect(fallback.stdout).toContain('hook fallback (degraded)');
     expect(fallback.stdout).toContain('thread not loaded');

@@ -2393,8 +2393,10 @@ current invocation. Findings include remediation and leave the exit status to th
 
 Doctor compares each relevant hook and channel heartbeat's CLI path with the diagnosed executable,
 resolving symlinks. A different installation produces a `cli-path-mismatch` problem with a repair
-in the text and JSON transport sections, even when versions agree. A transport with this problem
-does not count as a healthy route. Other working routes can still cover delivery.
+in the text and JSON transport sections, even when versions agree. Doctor excludes that route from
+delivery coverage. With an active lead, the affected transport check fails and doctor exits 1. If
+other routes cover delivery, `deliverable` is true and the verdict says delivery is available with
+an installation mismatch. With no active lead, the verdict is idle and the problem remains visible.
 
 For active Codex leads, text output reports each session's current delivery route and its reason.
 It also states that idle delivery goes through hooks and `wake-on-delivery` has no effect on
@@ -2535,6 +2537,7 @@ may already have claimed work. These diagnostics remain on stderr and do not cha
 | `workspace-mismatch`             | This session's transport is bound to a **different workspace** than the monitors                                            |
 | `socket-mismatch`                | Same workspace, but bound to a different (usually dead) daemon socket                                                       |
 | `environment-mismatch`           | The transport resolved a different `HOME` / data root, so it reads a different db                                           |
+| `cli-path-mismatch`              | The transport heartbeat reports a different CLI installation, even after resolving symlinks                                 |
 | `reminders-suppressed`           | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                                      |
 | `heartbeat-newer-schema`         | A newer heartbeat record is present, with unknown transport and workspace binding (advisory, 006 §12.9)                     |
 | `heartbeat-stale`                | A transport registered but its lease lapsed — presumed killed without cleanup                                               |
@@ -2621,11 +2624,11 @@ longer active remains visible until its heartbeat expires. `channel-session-unma
 Both channel codes remain in
 `transports[].problems[]` and the text Delivery transports block, without additional JSON fields.
 
-When `deliverable` is true, every delivery-transport check and `delivery-verdict` is non-failing.
-Defects in an unused route remain visible in its health and problem fields. A channel serving another
-session with no matching hook route still leaves delivery unavailable and exits 1. Checks unrelated
-to delivery can independently cause exit 1; no active session remains idle and exits 0 when no other
-check fails.
+When `deliverable` is true, `delivery-verdict` passes. A transport check can fail for
+`cli-path-mismatch`. Other defects in an unused route remain visible in its health and problem fields.
+A channel serving another session with no matching hook route leaves delivery unavailable and exits 1.
+Checks unrelated to delivery can independently cause exit 1. A workspace without an active session
+has an idle delivery verdict and exits 0 when all other checks pass, skip, or stay idle.
 
 Verified: `apps/cli/src/transport-health.ts` (`computeTransportHealth`, `buildTransport`),
 `apps/cli/src/commands/doctor.ts` (`transportChecks`), `apps/cli/src/transport-health.test.ts`, and
