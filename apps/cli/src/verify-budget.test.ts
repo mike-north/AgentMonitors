@@ -12,6 +12,7 @@ import { describe, it, expect } from 'vitest';
 import {
   SourceRegistry,
   parseMonitor,
+  resolveMonitorCadenceForSource,
   schedulingDefaults,
   type MonitorDefinition,
 } from '@agentmonitors/core';
@@ -30,7 +31,14 @@ registerCoreSources(sources);
 function budgetFor(monitor: MonitorDefinition, cronTimeoutMs?: number) {
   const source = sources.get(monitor.frontmatter.watch.type);
   if (!source) throw new Error('Expected a bundled source');
-  return computeVerifyBudget(monitor, source, cronTimeoutMs);
+  const cadence = resolveMonitorCadenceForSource(monitor.frontmatter, source);
+  return computeVerifyBudget(
+    monitor,
+    {
+      intervalMs: cadence.kind === 'interval' ? cadence.intervalMs : null,
+    },
+    cronTimeoutMs,
+  );
 }
 
 function monitorFrom(frontmatter: string): MonitorDefinition {

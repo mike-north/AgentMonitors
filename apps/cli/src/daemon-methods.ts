@@ -162,6 +162,16 @@ const monitorExplainParamsSchema = z.object({
   historyLimit: z.number().int().positive().optional(),
   eventLimit: z.number().int().positive().optional(),
 });
+const verifyTimingParamsSchema = z.object({
+  monitorId: z.string().min(1),
+  workspacePath: z.string().min(1),
+});
+const verifyTimingReply = z
+  .object({
+    intervalMs: z.number().nonnegative().nullable(),
+    pollMs: z.number().int().positive(),
+  })
+  .nullable();
 // Operator repair of one terminal materialization retry (005 `monitor retry`).
 // The route is required: a retry is only repaired through the exact
 // workspace/monitor it was admitted in, never by id alone.
@@ -209,6 +219,13 @@ const doctorReportParamsSchema = z.object({
   historyLimit: z.number().int().positive().optional(),
 });
 
+/** Startup configuration of the loop that acquires observations. @internal */
+export interface DaemonObservationLoop {
+  monitorsDir: string;
+  workspacePath: string;
+  pollMs: number;
+}
+
 interface DispatchContext {
   runtime: AgentMonitorRuntime;
   /** Database identity captured when composing the serving runtime. */
@@ -218,6 +235,7 @@ interface DispatchContext {
   startupCliPathForTest?: string | undefined;
   stop: () => void;
   reapAfterMs: number;
+  observationLoop: DaemonObservationLoop | undefined;
   codexDeliveryStatus:
     | ((
         session: ReturnType<AgentMonitorRuntime['openSession']>,
@@ -526,6 +544,31 @@ export const daemonMethods = {
         ? {}
         : { workspacePath: params.workspacePath }),
     }),
+  ),
+  'verify.timing': method(
+    verifyTimingParamsSchema,
+    verifyTimingReply,
+    async ({ monitorId, workspacePath }, { runtime, observationLoop }) => {
+      if (observationLoop?.workspacePath !== workspacePath) return null;
+      const { monitorsDir, pollMs } = observationLoop;
+      const report = await runtime.explainMonitor({
+        monitorId,
+        monitorsDir,
+        workspacePath,
+        historyLimit: 1,
+        eventLimit: 1,
+      });
+      const scheduling = report.stages.find(
+        (stage) => stage.id === 'scheduling',
+      );
+      if (scheduling?.status !== 'ok' || !scheduling.details) return null;
+      const timing = verifyTimingReply.safeParse({
+        // A successful cron scheduling stage has no fixed interval.
+        intervalMs: scheduling.details['nextPollMs'] ?? null,
+        pollMs,
+      });
+      return timing.success ? timing.data : null;
+    },
   ),
   'retry.rearm': method(
     retryRearmParamsSchema,

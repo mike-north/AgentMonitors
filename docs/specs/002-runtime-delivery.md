@@ -3173,6 +3173,7 @@ The daemon socket exposes the following commands from the method table:
 | `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`                      |
 | `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                           |
 | `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                      |
+| `verify.timing`                  | Returns the serving daemon's effective monitor interval and configured wake interval for workspace verification    |
 | `daemon.tick`                    | Runs one tick on the specified monitors directory                                                                  |
 | `verifyArtifacts.register`       | Registers exact ownership of a verify scratch artifact before it is created (§2.8); returns `VerifyArtifactRecord` |
 | `verifyArtifacts.requestCleanup` | The owner's cleanup request after its proof (§2.8); returns `VerifyArtifactCleanupResult`                          |
@@ -3199,6 +3200,12 @@ same monitor, a request scoped to A removes the A and global rows, returns
 
 Verified: `libs/core/src/runtime/store.ts` (`retractObjectEvents`) and the socket
 regression test in `apps/cli/src/daemon-ipc.test.ts`.
+
+**Workspace verification timing (_current_).** `verify.timing` accepts `monitorId` and
+`workspacePath`. The serving daemon looks up the monitor in its own startup monitor directory
+and returns its effective `intervalMs` from scheduling and its configured `pollMs`.
+`intervalMs` is `null` for cron. A `null` reply means timing is unavailable for the requested
+route, so `verify` uses the compatibility budget described in [005 §16](./005-cli-reference.md#budget-interval-aware).
 
 ### 10.6 CLI commands that round-trip through the socket
 

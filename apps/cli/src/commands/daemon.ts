@@ -449,6 +449,7 @@ async function runOwnedLoop(
     dbPath: openedDbPath,
     socketPath,
     reapAfterMs,
+    observationLoop: { monitorsDir, workspacePath, pollMs },
     codexDeliveryStatus: (session) => codex.status(session),
     onStop: stop,
   });

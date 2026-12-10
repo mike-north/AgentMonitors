@@ -15,6 +15,8 @@ import { Command, Option } from 'commander';
 import {
   claudeCodeAdapter,
   isChildUnreaped,
+  resolveMonitorCadence,
+  resolveMonitorCadenceForSource,
   scanMonitors,
   sendVerifiedSignal,
   SourceRegistry,
@@ -34,7 +36,9 @@ import { registerCoreSources } from '../sources.js';
 import { cliEntry } from '../detached-spawn.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
 import {
+  callDaemon,
   daemonAvailable,
+  DaemonConnectionError,
   DaemonUnsupportedRequestError,
   resolveSocketPath,
   waitForDaemonAvailable,
@@ -59,6 +63,7 @@ import {
   deriveScratchTriggerPath,
   isLiteralGlob,
   type VerifyBudget,
+  type VerifyObservationTiming,
 } from '../verify-budget.js';
 import {
   createObserveWindow,
@@ -601,6 +606,42 @@ class VerifySetupError extends Error {
     super(message);
     this.name = 'VerifySetupError';
   }
+}
+
+async function workspaceVerifyTiming(
+  socketPath: string,
+  monitorId: string,
+  workspacePath: string,
+): Promise<VerifyObservationTiming | null> {
+  try {
+    return await callDaemon(
+      'verify.timing',
+      { monitorId, workspacePath },
+      { socketPath },
+    );
+  } catch (error) {
+    if (
+      error instanceof DaemonUnsupportedRequestError ||
+      error instanceof DaemonConnectionError
+    ) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function requireVerifyBudget(
+  monitor: MonitorDefinition,
+  timing: VerifyObservationTiming,
+  overrideMs: number | undefined,
+): VerifyBudget {
+  const budget = computeVerifyBudget(monitor, timing, overrideMs);
+  if (!budget) {
+    throw new VerifySetupError(
+      'Cron monitors require --timeout-ms. Allow time for a matching window in each of the baseline and detection phases.',
+    );
+  }
+  return budget;
 }
 
 /** Poll until `predicate` returns a non-null value or the deadline passes; abort on daemon exit. */
@@ -1609,28 +1650,39 @@ export const verifyCommand = new Command('verify')
           );
         }
 
-        const budget = computeVerifyBudget(monitor, source, overrideMs);
-        if (!budget) {
-          throw new VerifySetupError(
-            'Cron monitors require --timeout-ms. Allow time for a matching window in each of the baseline and detection phases.',
-          );
-        }
-        const timeoutOverridden = overrideMs !== undefined;
-        const detectCapMs = overrideMs ?? budget.detectMs;
+        const useWorkspace = options.useWorkspaceDaemon === true;
+        const cadence = useWorkspace
+          ? resolveMonitorCadence(monitor.frontmatter)
+          : resolveMonitorCadenceForSource(monitor.frontmatter, source);
+        let budget = requireVerifyBudget(
+          monitor,
+          {
+            intervalMs: cadence.kind === 'interval' ? cadence.intervalMs : null,
+          },
+          overrideMs,
+        );
 
-        daemon = options.useWorkspaceDaemon
+        daemon = useWorkspace
           ? await useWorkspaceDaemon(monitorsDir, workspace)
           : await bootIsolatedDaemon(monitorsDir, workspace);
+        if (useWorkspace) {
+          const timing = await workspaceVerifyTiming(
+            daemon.socketPath,
+            monitor.id,
+            workspace,
+          );
+          if (timing) budget = requireVerifyBudget(monitor, timing, overrideMs);
+        }
 
         const result = await runVerification({
           monitor,
           workspace,
           daemon,
           budget,
-          detectCapMs,
-          timeoutOverridden,
+          detectCapMs: overrideMs ?? budget.detectMs,
+          timeoutOverridden: overrideMs !== undefined,
           manual: options.manual === true,
-          useWorkspaceDaemon: options.useWorkspaceDaemon === true,
+          useWorkspaceDaemon: useWorkspace,
           triggerCmd: options.triggerCmd,
         });
 

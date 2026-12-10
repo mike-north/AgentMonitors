@@ -16,6 +16,7 @@ import {
   type ChildProcess,
   type ExecFileSyncOptions,
 } from 'node:child_process';
+import { once } from 'node:events';
 import {
   appendFileSync,
   existsSync,
@@ -663,11 +664,12 @@ describe('agentmonitors verify --use-workspace-daemon (issues #407/#418)', () =>
     args: string[],
     cwd: string,
     env: Record<string, string>,
+    nodeArgs: string[] = [],
   ): Promise<RunResult> {
     return new Promise((resolve) => {
       execFile(
         CLI[0],
-        [CLI[1], ...args],
+        [...nodeArgs, CLI[1], ...args],
         { encoding: 'utf-8', env, cwd },
         (error, stdout, stderr) => {
           const status = (error as { code?: unknown } | null)?.code;
@@ -688,6 +690,183 @@ describe('agentmonitors verify --use-workspace-daemon (issues #407/#418)', () =>
   afterAll(() => {
     rmSync(tempDir, { recursive: true, force: true });
   });
+
+  it.each([
+    {
+      scenario: 'a daemon with a 120s wake interval',
+      legacy: false,
+      pollMs: 120_000,
+      daemonInterval: '45s',
+      expectedBudgetSeconds: 341,
+    },
+    {
+      scenario: 'an older daemon without timing metadata',
+      legacy: true,
+      pollMs: 1_000,
+      daemonInterval: '5m',
+      expectedBudgetSeconds: 675,
+    },
+  ])(
+    'waits for a real observation from $scenario',
+    async ({ legacy, pollMs, daemonInterval, expectedBudgetSeconds }) => {
+      const ws = mkdtempSync(path.join(tempDir, 'timing-'));
+      const socketDir = mkdtempSync(path.join(tmpdir(), 'amt-'));
+      const socketPath = path.join(socketDir, 'd.sock');
+      const legacySocket = path.join(socketDir, 'old.sock');
+      const daemonEnv = {
+        ...Object.fromEntries(
+          Object.entries(process.env).filter(
+            (entry): entry is [string, string] => entry[1] !== undefined,
+          ),
+        ),
+        AGENTMONITORS_SOCKET: socketPath,
+        AGENTMONITORS_DB: path.join(socketDir, 'verify.db'),
+      };
+      // Run the normal daemon and CLI paths on the same accelerated clock so the
+      // historical five-minute cadence can be covered without a five-minute test.
+      const preload = path.join(ws, 'clock.cjs');
+      writeFileSync(
+        preload,
+        `
+const RealDate = Date;
+const epoch = ${String(Date.now())};
+const now = () => epoch + (RealDate.now() - epoch) * 20;
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [now()])); }
+  static now() { return now(); }
+};
+const scheduleTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, ms, ...args) =>
+  scheduleTimeout(callback, Math.max(1, ms / 20), ...args);
+`,
+      );
+      const nodeArgs = ['--require', preload];
+      const id = 'docs-watch';
+      const watch = "watch:\n  type: file-fingerprint\n  globs: ['watched.md']";
+      const daemonRoot = path.join(ws, 'serving-daemon');
+      writeMonitor(ws, id, watch);
+      // The CLI sees a local file source with its 30s default. The daemon's
+      // separate definition exercises remote cadence discovery and, for the
+      // legacy case, emulates main's 5m default.
+      writeMonitor(
+        daemonRoot,
+        id,
+        `${watch}\ncadence:\n  interval: '${daemonInterval}'`,
+      );
+      writeFileSync(path.join(ws, 'watched.md'), 'baseline');
+
+      let daemon: ChildProcess | undefined;
+      let relay: net.Server | undefined;
+      let legacyTimingRequests = 0;
+      try {
+        expect(runWs(['init', '--enable-only'], ws, daemonEnv).exitCode).toBe(
+          0,
+        );
+        if (legacy) {
+          relay = net.createServer((client) => {
+            client.on('error', () => undefined);
+            client.setEncoding('utf8');
+            let pending = '';
+            client.on('data', (chunk: string) => {
+              pending += chunk;
+              const newline = pending.indexOf('\n');
+              if (newline < 0) return;
+              client.removeAllListeners('data');
+              const line = pending.slice(0, newline + 1);
+              if (
+                (JSON.parse(line) as { method: string }).method ===
+                'verify.timing'
+              ) {
+                legacyTimingRequests++;
+                client.end(
+                  '{"id":"invalid","error":"Invalid JSON request.","code":"unsupported_request"}\n',
+                );
+                return;
+              }
+              const upstream = net.createConnection(socketPath);
+              upstream.on('error', () => client.destroy());
+              upstream.on('connect', () => upstream.write(line));
+              upstream.pipe(client);
+            });
+          });
+          relay.listen(legacySocket);
+          await once(relay, 'listening');
+        }
+
+        daemon = spawn(
+          CLI[0],
+          [
+            ...nodeArgs,
+            CLI[1],
+            'daemon',
+            'run',
+            path.join(daemonRoot, '.claude', 'monitors'),
+            '--workspace',
+            ws,
+            '--poll-ms',
+            String(pollMs),
+            '--reap-after-ms',
+            '0',
+          ],
+          { cwd: ws, env: daemonEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        let output = '';
+        daemon.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+          output += chunk;
+        });
+        daemon.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+          output += chunk;
+        });
+        const bootDeadline = Date.now() + 10_000;
+        while (
+          !output.includes('AgentMon daemon listening') &&
+          daemon.exitCode === null &&
+          Date.now() < bootDeadline
+        ) {
+          await delay(20);
+        }
+        expect(output).toContain('AgentMon daemon listening');
+
+        const result = await runWsAsync(
+          [
+            'verify',
+            id,
+            '--workspace',
+            ws,
+            '--use-workspace-daemon',
+            '--format',
+            'json',
+            '--trigger-cmd',
+            'printf changed >> watched.md',
+          ],
+          ws,
+          {
+            ...daemonEnv,
+            AGENTMONITORS_SOCKET: legacy ? legacySocket : socketPath,
+          },
+          nodeArgs,
+        );
+        await assertVerifySucceeded(result, () =>
+          listObservationHistoryClient(
+            { monitorId: id, workspacePath: ws, limit: 10 },
+            socketPath,
+          ),
+        );
+        expect(result.stderr).toContain(`/ ~${String(expectedBudgetSeconds)}s`);
+        expect(legacyTimingRequests).toBe(legacy ? 1 : 0);
+      } finally {
+        if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
+          const exit = once(daemon, 'exit');
+          daemon.kill('SIGTERM');
+          await exit;
+        }
+        if (relay)
+          await new Promise<void>((resolve) => relay.close(() => resolve()));
+        rmSync(socketDir, { recursive: true, force: true });
+      }
+    },
+    45_000,
+  );
 
   it('leaves NO scratch-file event for a later session, but still delivers a real change afterward', async () => {
     // Per-attempt isolation: a unique workspace + socket dir so a retry never

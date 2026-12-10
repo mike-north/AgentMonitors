@@ -14,3 +14,6 @@ sources without a valid `defaultPollMs` use five minutes. Plugins can declare a 
 default interval, which the runtime rounds up to whole milliseconds. An authored cadence takes
 precedence, and `verify` uses the same interval as the runtime. `resolveMonitorCadence` retains its
 single-argument signature. Call `resolveMonitorCadenceForSource` to include source metadata.
+
+When `verify` attaches to a workspace daemon, it budgets for that daemon's effective monitor
+interval and wake interval. Daemons that cannot report timing use the earlier conservative budget.
