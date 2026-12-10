@@ -1380,7 +1380,7 @@ agentmonitors daemon run [monitorsDir] [options]
 | `--workspace <path>`   | string                | `process.cwd()`                   | Workspace path for session projection and per-workspace db/socket resolution (resolved to an absolute path)                                                                                                                      |
 | `--poll-ms <ms>`       | number (string)       | `30000`                           | Polling interval in milliseconds; whole number from `1` to `2147483647` inclusive                                                                                                                                                |
 | `--socket <path>`      | string                | resolved default                  | Unix domain socket path for the daemon                                                                                                                                                                                           |
-| `--reap-after-ms <ms>` | number (string)       | `300000`                          | Whole number from `0` to `2147483647` inclusive, in ms with no active sessions; `0` disables idle reaping                                                                                                                        |
+| `--reap-after-ms <ms>` | number (string)       | `300000`                          | Idle interval in milliseconds. Whole number from `0` to `2147483647` inclusive. `0` disables idle reaping.                                                                                                                       |
 | `--detach`             | boolean               | `false`                           | Run the daemon in the background and return (issue #389 P1); see **Background mode** below                                                                                                                                       |
 | `--log <path>`         | string                | `<workspace data dir>/daemon.log` | With `--detach`, append the backgrounded daemon's stdout+stderr here (created if missing). **Requires `--detach`** — given without it, the command errors rather than silently discarding the flag (issue #389 review finding 3) |
 
@@ -1444,7 +1444,13 @@ and `unref`'d, so it outlives the shell that started it; `daemon stop` reaches i
 
 **Signal handling:** `SIGINT` and `SIGTERM` trigger a graceful stop (closes the socket, exits the loop).
 
-**Idle reaping:** after each tick, counts active sessions for the workspace. If none have been active continuously for `--reap-after-ms` ms, the daemon stops itself. Disabled when `--reap-after-ms 0`.
+**Idle reaping** runs after each tick. `--reap-after-ms` accepts whole milliseconds from `0` to
+`2,147,483,647` inclusive. Zero disables idle reaping. An active session or an attached channel
+resets the idle interval. The daemon stops on the first successful reap check after both the
+required idle interval and any observed channel protection deadline have elapsed. Until a session
+has registered, the required idle interval is at least 10 seconds. A channel deadline includes
+40 seconds of grace after its capped lease, and still applies if the heartbeat is removed.
+See [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a).
 
 **Stdout per tick (when events emitted _or_ one or more monitors errored):**
 `Emitted <n> event(s) from <n> monitor(s).` — when one or more monitors' `observe()` errored, the
@@ -1679,7 +1685,10 @@ one-line ack `AgentMon: session <id> ended` is written to **stderr** (issue #420
 `session start`'s registration ack. The quiet-return paths above (no `session_id`, not enabled, no
 socket, unreachable daemon, or no matching session) stay fully silent.
 
-After all sessions for a workspace are closed, the daemon's idle reaper will stop it within `reap-after-ms`.
+After all sessions for a workspace are closed, a channel that keeps refreshing its heartbeat can
+keep the daemon running. If its heartbeat is removed, the next idle check can start the idle
+interval, and any previously observed channel protection deadline still applies. With idle reaping
+enabled, the daemon stops at a tick once both deadlines have elapsed. See [§9.2](#92-daemon-run--continuous-loop).
 
 **Designed for use as a `Stop` hook** in Claude Code.
 
@@ -2666,9 +2675,10 @@ readable. Every `idle` transport check includes a concrete next step in `remedia
 on the **write path only** — never on read. `doctor` (and every other reader) only ever reads the
 registry; a record found to be expired past its own declared TTL is reported accurately in that run's
 verdict (`[heartbeat-stale]`) but is never removed as a side effect of being read. Reaping instead
-happens the next time a transport actually WRITES a heartbeat (`writeTransportHeartbeat`, e.g. the
+happens on a subsequent transport heartbeat write (`writeTransportHeartbeat`, e.g. the
 next `channel serve` poll or `hook deliver` invocation anywhere on the machine) — a live process
-re-registering is the genuine reconciliation event; a bystander's read is not. Without this, a
+re-registering is the genuine reconciliation event; a bystander's read is not. Stale channel
+records remain until their reaping grace expires (006 §12.8). Without cleanup, a
 transport that dies without cleanup (SIGKILL, host crash — the exact case the TTL exists for) would
 leave its record on disk forever, and every future `doctor` run in that workspace would report
 `[heartbeat-stale]` permanently, including with no lead session ever open again — directly

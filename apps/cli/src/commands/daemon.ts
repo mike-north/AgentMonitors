@@ -35,11 +35,13 @@ import {
 } from '../daemon-ipc.js';
 import { daemonStatusClient, daemonTickClient } from '../runtime-client.js';
 import { shouldReap, BOOT_GRACE_MS } from '../reap-decision.js';
+import { ChannelReapLease } from '../channel-reap-lease.js';
 import {
-  heartbeatMatchesBinding,
   initializeTransportRegistry,
-  isHeartbeatStale,
+  matchingChannelHeartbeats,
   readTransportHeartbeatsResult,
+  type ReadTransportHeartbeatsResult,
+  type TransportHeartbeat,
 } from '../transport-heartbeat.js';
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
@@ -49,6 +51,10 @@ import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
 /** Push readiness and host lifecycle polling are independent of source observation cadence. */
 const CODEX_POLL_MS = 3000;
+
+function heartbeatBindingKey(record: TransportHeartbeat): string {
+  return JSON.stringify([record.workspacePath, record.socketPath]);
+}
 
 /**
  * `daemon status` reads either the live daemon's own `status` response
@@ -448,6 +454,7 @@ async function runOwnedLoop(
 
   let idleSince: number | null = null;
   let hasSeenSession = false;
+  const channelLease = new ChannelReapLease();
 
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
@@ -531,15 +538,6 @@ async function runOwnedLoop(
       // logged and skipped, not left to escape the loop and kill the daemon
       // the way the protected tick above already handles its own errors.
       try {
-        const now = Date.now();
-        const nowDate = new Date(now);
-        const workspaceSessions = runtime
-          .listSessions()
-          .filter((s) => s.workspacePath === workspacePath);
-        const openCount = workspaceSessions.filter(
-          (s) => s.status === 'active',
-        ).length;
-        const anySession = workspaceSessions.length > 0;
         // A live channel-transport heartbeat for this workspace suppresses
         // reaping (issue #435 Option A). Only the CHANNEL transport: it is the
         // long-lived process that pushes into an idle agent and fires no hooks
@@ -548,24 +546,58 @@ async function runOwnedLoop(
         // "wired-up" TTL would wrongly pin the daemon for a day after a session
         // ended — so a hook heartbeat must NOT count here.
         //
-        // Staleness is evaluated against `now` on every check, so a channel
-        // server that died without cleanup stops counting within its TTL (the
-        // lease expires) and normal reaping resumes — the guard that prevents an
-        // orphaned channel server (issue #426) from pinning the daemon alive.
+        // Stale channel evidence grants only a bounded grace period; it cannot
+        // keep a daemon alive indefinitely after the channel has gone away.
         //
-        // Skipped entirely unless the scan could actually change the decision
-        // (issue #435 review, PR #461): `shouldReap` short-circuits to
-        // `reap: false` — ignoring `channelAttached` — both when reaping is
-        // disabled (`reapAfterMs <= 0`) AND when a session is already active
-        // (`openCount > 0`). In either case, scanning and parsing every file in
-        // the machine-wide transport registry every tick is pure wasted I/O
-        // (that registry can hold many transports across many workspaces on a
-        // busy machine). The lease only matters when the daemon is otherwise
-        // about to reap: reaping enabled AND no open session.
+        // Observe channel evidence even while sessions are active, so its
+        // grace survives a record disappearing before the session goes idle.
+        // With reaping disabled, no evidence can affect daemon lifetime.
         const heartbeatScan =
-          reapAfterMs > 0 && openCount === 0
-            ? readTransportHeartbeatsResult()
+          reapAfterMs > 0
+            ? readTransportHeartbeatsResult({ captureWriteIds: true })
             : undefined;
+        const matchingRecords =
+          heartbeatScan && !heartbeatScan.readFailed
+            ? await matchingChannelHeartbeats(
+                heartbeatScan.records,
+                { workspacePath, socketPath },
+                shutdown.signal,
+              )
+            : [];
+        if (isStoppingRequested()) break;
+        const workspaceSessions = runtime
+          .listSessions()
+          .filter((s) => s.workspacePath === workspacePath);
+        const openCount = workspaceSessions.filter(
+          (s) => s.status === 'active',
+        ).length;
+        const anySession = workspaceSessions.length > 0;
+        const now = performance.now();
+        const wallTime = new Date();
+        // Reuse settled binding decisions without starting another lookup.
+        // A newly seen binding is a possible match until the next scan.
+        const matching = new Set(matchingRecords);
+        const rejectedBindings = new Set(
+          heartbeatScan?.records
+            .filter(
+              (record) =>
+                record.transport === 'channel' && !matching.has(record),
+            )
+            .map(heartbeatBindingKey),
+        );
+        const mayMatch = (record: TransportHeartbeat) =>
+          record.transport === 'channel' &&
+          !rejectedBindings.has(heartbeatBindingKey(record));
+        const candidateNames = matchingRecords.flatMap(({ registryWrite }) =>
+          registryWrite ? [registryWrite.name] : [],
+        );
+        // Binding resolution can outlast a refresh or removal of a candidate.
+        const refreshedScan = candidateNames.length
+          ? readTransportHeartbeatsResult({
+              captureWriteIds: true,
+              onlyNames: candidateNames,
+            })
+          : undefined;
         // A registry-directory read failure (transient EMFILE/EACCES, etc.)
         // must NOT be treated as "no channel attached": that is exactly the
         // #435 failure this lease exists to prevent — a live channel simply
@@ -576,43 +608,40 @@ async function runOwnedLoop(
         // ever seen, and the very next tick re-scans from scratch, so a
         // genuinely absent channel resumes normal reaping as soon as reads
         // succeed again.
-        const channelAttached =
-          heartbeatScan !== undefined &&
-          (heartbeatScan.readFailed ||
-            heartbeatScan.records.some(
-              (heartbeat) =>
-                heartbeat.transport === 'channel' &&
-                // A heartbeat's workspace AND socket must both match THIS
-                // daemon's own binding (issue #435 review, PR #461): two
-                // different daemon instances can independently resolve the
-                // SAME workspacePath (e.g. a stale/orphaned daemon from a
-                // prior boot bound to a different socket) — without the
-                // socket check, a live channel bound to a *different* daemon
-                // would wrongly suppress reaping on THIS one, which is the
-                // daemon the channel is not actually keeping alive.
-                heartbeatMatchesBinding(heartbeat, {
-                  workspacePath,
-                  socketPath,
-                }) &&
-                !isHeartbeatStale(heartbeat, nowDate),
-            ));
         // The daemon READS the registry to decide, but never reaps it: GC is a
         // write-path responsibility (006 §12.2) — a lapsed record is removed
         // only when a transport re-registers, so `doctor` keeps reporting the
-        // failure until something recovers. A stale record is already inert to
-        // the decision above (`!isHeartbeatStale` excludes it), so leaving it in
-        // place costs nothing and preserves the evidence the health surface
-        // needs (issue #425 review). Deleting it here would both violate that
-        // contract and erase what `doctor` must still show.
-        const decision = shouldReap({
-          openCount,
-          channelAttached,
-          hasSeenSession: hasSeenSession || anySession,
-          idleSince,
-          now,
-          reapAfterMs,
-          bootGraceMs: BOOT_GRACE_MS,
-        });
+        // failure until a later write. A stale channel record may extend the
+        // bounded grace and also preserves evidence for the health surface.
+        const decide = (scan: ReadTransportHeartbeatsResult | undefined) => {
+          const channelAttached =
+            heartbeatScan !== undefined &&
+            (heartbeatScan.readFailed ||
+              scan?.readFailed === true ||
+              channelLease.observe(
+                scan?.records.filter(mayMatch) ?? [],
+                wallTime,
+                now,
+              ));
+          return shouldReap({
+            openCount,
+            channelAttached,
+            channelProtectedUntil: channelLease.protectedUntil,
+            hasSeenSession: hasSeenSession || anySession,
+            idleSince,
+            now,
+            reapAfterMs,
+            bootGraceMs: BOOT_GRACE_MS,
+          });
+        };
+        let decision = decide(refreshedScan);
+        if (decision.reap) {
+          // A new or rebound channel may have written outside the candidate
+          // set. Check the registry again without starting another lookup wait.
+          decision = decide(
+            readTransportHeartbeatsResult({ captureWriteIds: true }),
+          );
+        }
         idleSince = decision.nextIdleSince;
         hasSeenSession = decision.nextHasSeenSession;
         if (decision.reap) {

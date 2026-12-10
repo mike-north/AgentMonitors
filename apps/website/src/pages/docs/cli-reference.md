@@ -315,7 +315,7 @@ agentmonitors daemon run [monitorsDir] [options]
 | `--workspace <path>`      | `process.cwd()`      | Workspace path for session projection                                        |
 | `--poll-ms <ms>`          | `30000`              | Loop-wake cadence; per-monitor observation is still gated by its own schedule |
 | `--socket <path>`         | resolved default     | Unix domain socket path                                                       |
-| `--reap-after-ms <ms>`    | `300000`             | Stop after this many ms with no active sessions; `0` disables idle reaping   |
+| `--reap-after-ms <ms>`    | `300000`             | Idle interval in whole milliseconds from `0` to `2,147,483,647` inclusive. `0` disables idle reaping. |
 
 ```bash
 agentmonitors daemon run --poll-ms 5000
@@ -323,6 +323,14 @@ agentmonitors daemon run --poll-ms 5000
 
 Starts a Unix socket server and polls `runtime.tick()`. Refuses to start if another daemon is
 already listening on the resolved socket. `SIGINT`/`SIGTERM` trigger a graceful stop.
+
+An active session or an attached channel resets the idle interval. Even after the last session
+closes, a channel that keeps refreshing its heartbeat keeps the daemon running. If that heartbeat
+is removed, any protection already granted still applies. With idle reaping enabled, the daemon
+stops on the first successful reap check after both the required idle interval and any channel
+protection deadline have elapsed. That deadline includes 40 seconds of grace after the heartbeat
+lease, which is capped at 90 seconds. Until a session registers, the required idle interval is
+at least 10 seconds.
 
 ### `daemon status`
 

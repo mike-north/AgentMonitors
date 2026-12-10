@@ -149,10 +149,13 @@ printf '{"session_id":"<host-session-id>","cwd":"%s","hook_event_name":"UserProm
 
 A few explanations to rule out before assuming the monitor broke:
 
-**1. The daemon idle-reaped.** A daemon booted by `session start` stops itself once it has had
-**zero active sessions for `--reap-after-ms`** continuously (default 5 minutes). If the session
-that started it ended, the daemon shuts down — and stays down until the next `session start`
-reboots it. Nothing is lost; it just wasn't running to observe changes in the gap. Confirm with:
+**1. The daemon idle-reaped.** After the last active session closes, a channel that keeps
+refreshing its heartbeat can keep the daemon running. If the heartbeat is removed, any
+previously granted protection still applies, including 40 seconds of grace after its capped
+lease. With idle reaping enabled, the daemon stops on a reap check once both the required idle
+interval and any channel protection deadline have elapsed. `--reap-after-ms` defaults to
+5 minutes and accepts whole milliseconds from `0` to `2,147,483,647` inclusive. Zero disables
+idle reaping. Check the daemon status using the workspace socket.
 
 ```bash
 agentmonitors daemon status --socket <socket-from-agentmonitors.local.md>

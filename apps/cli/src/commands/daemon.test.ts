@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import * as fs from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentMonitorRuntime } from '@agentmonitors/core';
@@ -14,15 +16,31 @@ import {
   waitForDetachIdentityProof,
 } from './daemon.js';
 import { callDaemon, daemonAvailable } from '../daemon-ipc.js';
-import { transportRegistryDir } from '../transport-heartbeat.js';
+import * as daemonIpc from '../daemon-ipc.js';
+import { daemonCommand } from './daemon.js';
+import { MAX_TIMER_DELAY_MS } from '../integer-option.js';
+import {
+  CHANNEL_HEARTBEAT_REFRESH_MS,
+  CHANNEL_HEARTBEAT_TTL_MS,
+  CHANNEL_REAP_STALE_GRACE_MS,
+  readTransportHeartbeatsResult,
+  removeTransportHeartbeat,
+  transportRegistryDir,
+  writeTransportHeartbeat,
+} from '../transport-heartbeat.js';
 import type { SpawnedDaemon } from '../detached-spawn.js';
 
-// Spies (not fully mocks — real fs behavior passes through) on `node:fs` so a
-// single test below can assert `readdirSync` is never called with the
-// transport registry path. Declared with `vi.mock(..., { spy: true })` (hoisted
-// by vitest to the top of the module) since ESM module namespaces are otherwise
-// non-configurable and cannot be `vi.spyOn`'d directly per-test.
-vi.mock('node:fs', { spy: true });
+// Configurable exports let each case instrument real calls or replace IPC at
+// the daemon boundary, with teardown restoring the shared implementations.
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof fs>()),
+}));
+vi.mock('node:fs/promises', async (importOriginal) => ({
+  ...(await importOriginal<typeof fsPromises>()),
+}));
+vi.mock('../daemon-ipc.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof daemonIpc>()),
+}));
 
 const tempRoots: string[] = [];
 
@@ -34,9 +52,84 @@ function tempDir(): string {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('accepts a short positive reap interval at daemon admission', async () => {
+  vi.spyOn(daemonIpc, 'daemonAvailable').mockResolvedValue(true);
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {
+    // Capture admission diagnostics without printing them.
+  });
+  const previousExitCode = process.exitCode;
+  try {
+    await daemonCommand.parseAsync(['run', '--reap-after-ms', '1'], {
+      from: 'user',
+    });
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining('daemon is already running'),
+    );
+  } finally {
+    process.exitCode = previousExitCode;
+  }
+});
+
+it.each(['0', '40000', '2147483647'])(
+  'accepts reap interval %s at daemon admission',
+  async (value) => {
+    vi.spyOn(daemonIpc, 'daemonAvailable').mockResolvedValue(true);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {
+      // Capture admission diagnostics without printing them.
+    });
+    const previousExitCode = process.exitCode;
+    try {
+      await daemonCommand.parseAsync(['run', '--reap-after-ms', value], {
+        from: 'user',
+      });
+      expect(error).toHaveBeenCalledWith(
+        expect.stringContaining('daemon is already running'),
+      );
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+  },
+);
+
+it('rejects a reap interval above the documented timer limit', async () => {
+  const available = vi.spyOn(daemonIpc, 'daemonAvailable');
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {
+    // Capture admission diagnostics without printing them.
+  });
+  const previousExitCode = process.exitCode;
+  try {
+    await daemonCommand.parseAsync(['run', '--reap-after-ms', '2147483648'], {
+      from: 'user',
+    });
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('2147483647'));
+    expect(available).not.toHaveBeenCalled();
+  } finally {
+    process.exitCode = previousExitCode;
+  }
+});
+
+it('documents the reap interval cap and when a channel can delay shutdown', () => {
+  const reference = fs.readFileSync(
+    new URL('../../../../docs/specs/005-cli-reference.md', import.meta.url),
+    'utf8',
+  );
+  const idleReaping = reference.split('**Idle reaping**')[1]?.split('###')[0];
+  expect(idleReaping).toContain(MAX_TIMER_DELAY_MS.toLocaleString('en-US'));
+  const sessionEnd = reference
+    .split('### §10.5 `session end`')[1]
+    ?.split('###')[0];
+  expect(sessionEnd).toMatch(
+    /channel that keeps refreshing its heartbeat\s+can/,
+  );
+  expect(sessionEnd).toMatch(
+    /heartbeat is removed[\s\S]*observed channel protection deadline still applies/,
+  );
 });
 
 /** Validation skips must remain visible even when a continuous tick emits nothing. */
@@ -149,118 +242,537 @@ describe('runLoop — idle-reaping errors do not crash the daemon (issue #398)',
   });
 });
 
-// ---------------------------------------------------------------------------
-// PR #461 review finding 4: the reaper's channel-heartbeat check must not scan
-// the machine-wide transport registry at all when reaping is disabled
-// (`--reap-after-ms 0`) — `shouldReap` short-circuits on that case regardless
-// of `channelAttached`, so the registry `readdirSync` is pure wasted I/O with
-// a disabled reaper. Asserted via a spy on the real `readdirSync` rather than
-// a fake/mocked registry: the property under test is "is the directory read
-// at all", not the read's result.
-// ---------------------------------------------------------------------------
-describe('runLoop — reap registry scan runs only when the lease could matter (PR #461 finding 4)', () => {
-  it('never reads the transport registry directory when reaping is disabled', async () => {
+describe('runLoop — reap registry scan runs only when the lease could matter', () => {
+  /** Observe real registry reads after a full loop iteration with a lead session open. */
+  async function observeRegistryReads(reapAfterMs: number): Promise<number> {
     const dir = tempDir();
     const monitorsDir = path.join(dir, '.claude', 'monitors');
     mkdirSync(monitorsDir, { recursive: true });
     const socketPath = path.join(dir, 'agentmon.sock');
+    vi.stubEnv('XDG_DATA_HOME', dir);
     const registryDir = transportRegistryDir();
-    const readdirSpy = vi.mocked(readdirSync);
+    mkdirSync(registryDir, { recursive: true, mode: 0o700 });
+    const readdirSpy = vi.spyOn(fs, 'readdirSync');
+
+    // Prove the reader reaches this directory before asserting an absence.
+    readTransportHeartbeatsResult();
+    expect(readdirSpy).toHaveBeenCalledWith(registryDir);
     readdirSpy.mockClear();
 
-    const loopPromise = runLoop(
-      monitorsDir,
-      dir,
-      20,
-      socketPath,
-      0,
-      ':memory:',
+    // Codex delivery also uses the registry. Isolate reads made by the reaper.
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    let ticksStarted = 0;
+    vi.spyOn(daemonIpc, 'createDaemonServer').mockImplementation(
+      ({ runtime, onStop }) => ({
+        listen: async () => {
+          runtime.openSession({
+            adapter: 'claude-code',
+            hostSessionId: 'active-session',
+            agentIdentity: 'claude',
+            workspacePath: dir,
+            hookStatePath: path.join(dir, 'hook-state.json'),
+          });
+          const tick = runtime.tick.bind(runtime);
+          vi.spyOn(runtime, 'tick').mockImplementation(async (...args) => {
+            ticksStarted += 1;
+            try {
+              return await tick(...args);
+            } finally {
+              // A second tick proves the first iteration reached the reaper.
+              if (ticksStarted === 2) {
+                onStop();
+              }
+            }
+          });
+        },
+        close: () => Promise.resolve(),
+      }),
     );
 
-    try {
-      const deadline = Date.now() + 2000;
-      // Give the loop a few iterations' worth of time to prove the absence,
-      // not just the first tick.
-      while (
-        Date.now() < deadline &&
-        !(await daemonAvailable(socketPath).catch(() => false))
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    await runLoop(monitorsDir, dir, 20, socketPath, reapAfterMs, ':memory:');
+    expect(ticksStarted).toBe(2);
+    return readdirSpy.mock.calls.filter(([entry]) => entry === registryDir)
+      .length;
+  }
 
-      const registryReads = readdirSpy.mock.calls.filter(
-        (call) => call[0] === registryDir,
-      );
-      expect(registryReads).toHaveLength(0);
-    } finally {
-      await callDaemon('stop', {}, { socketPath }).catch(() => undefined);
-      await loopPromise;
-      // `vi.restoreAllMocks()` in the top-level `afterEach` restores the
-      // `readdirSync` spy after this test — no manual restore needed here.
-    }
+  it('never reads the transport registry directory when reaping is disabled', async () => {
+    await expect(observeRegistryReads(0)).resolves.toBe(0);
   });
 
-  // The other half of the same finding (PR #461 thread 3632150387): the scan is
-  // ALSO wasted while a session is active. `shouldReap` short-circuits to
-  // `reap: false` on `openCount > 0` before it ever consults `channelAttached`,
-  // so a channel lease cannot change the outcome then — reading the registry
-  // every tick with an active session is pure I/O for a value that is ignored.
-  it('never reads the transport registry directory while a session is active (reaping enabled)', async () => {
-    const dir = tempDir();
-    const monitorsDir = path.join(dir, '.claude', 'monitors');
-    mkdirSync(monitorsDir, { recursive: true });
-    const socketPath = path.join(dir, 'agentmon.sock');
-    const registryDir = transportRegistryDir();
-    const readdirSpy = vi.mocked(readdirSync);
+  it('observes channel evidence while a session is active (reaping enabled)', async () => {
+    await expect(observeRegistryReads(60_000)).resolves.toBeGreaterThan(0);
+  });
+});
 
-    // Reaping ENABLED this time — so only an open session, not `reapAfterMs`,
-    // can gate the scan away.
-    const loopPromise = runLoop(
-      monitorsDir,
-      dir,
-      20,
-      socketPath,
-      60_000,
-      ':memory:',
+describe('runLoop — channel lease deadlines', () => {
+  const pollMs = 1_000;
+  const start = Date.parse('2026-12-09T12:00:00Z');
+  const protectionMs = CHANNEL_HEARTBEAT_TTL_MS + CHANNEL_REAP_STALE_GRACE_MS;
+
+  /** Exercise the idle loop with a dormant session and a controllable clock and registry. */
+  async function withDormantSession(
+    exercise: (scenario: {
+      write: (
+        updatedAt: number,
+        ttlMs?: number,
+        hostSessionId?: string,
+      ) => void;
+      remove: () => void;
+      requestStop: () => void;
+      stoppedAt: () => number | undefined;
+      ticksStarted: () => number;
+      workspacePath: string;
+      socketPath: string;
+    }) => Promise<void>,
+    pollIntervalMs = pollMs,
+  ): Promise<void> {
+    vi.useFakeTimers({
+      toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'],
+    });
+    vi.setSystemTime(start);
+    const workspacePath = tempDir();
+    const socketPath = path.join(workspacePath, 'run', 'daemon.sock');
+    mkdirSync(path.dirname(socketPath));
+    vi.stubEnv('XDG_DATA_HOME', workspacePath);
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    let stop: (() => void) | undefined;
+    let stoppedAt: number | undefined;
+    let ticksStarted = 0;
+    vi.spyOn(daemonIpc, 'createDaemonServer').mockImplementation(
+      ({ runtime, onStop }) => ({
+        listen: async () => {
+          stop = onStop;
+          const session = runtime.openSession({
+            adapter: 'claude-code',
+            hostSessionId: 'dormant-session',
+            agentIdentity: 'claude',
+            workspacePath,
+            hookStatePath: path.join(workspacePath, 'hook-state.json'),
+          });
+          runtime.closeSession(session.id);
+          vi.spyOn(runtime, 'tick').mockImplementation(async () => {
+            ticksStarted += 1;
+            return {
+              evaluatedMonitors: [],
+              emittedEventIds: [],
+              erroredObservations: [],
+              skippedMonitors: [],
+            };
+          });
+        },
+        close: async () => {
+          stoppedAt = performance.now();
+        },
+      }),
     );
 
+    const loop = runLoop(
+      workspacePath,
+      workspacePath,
+      pollIntervalMs,
+      socketPath,
+      1,
+      ':memory:',
+    );
     try {
-      const deadline = Date.now() + 2000;
-      while (
-        Date.now() < deadline &&
-        !(await daemonAvailable(socketPath).catch(() => false))
-      ) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-
-      // Open an ACTIVE session for this workspace, so `openCount > 0`.
-      await callDaemon(
-        'session.open',
-        {
-          adapter: 'claude-code',
-          hostSessionId: 'active-session',
-          agentIdentity: 'claude',
-          workspacePath: dir,
-          hookStatePath: path.join(dir, 'hook-state.json'),
+      await exercise({
+        write: (
+          updatedAt,
+          ttlMs = CHANNEL_HEARTBEAT_TTL_MS,
+          hostSessionId = 'channel',
+        ) => {
+          expect(
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath,
+              socketPath,
+              hostSessionId,
+              startedAt: new Date(start - 120_000),
+              now: new Date(updatedAt),
+              ttlMs,
+            }),
+          ).toBeDefined();
         },
-        { socketPath },
-      );
-
-      // Clear only AFTER the session is open, so startup reads (unrelated) do
-      // not count; then prove the reaper does not touch the registry across
-      // several subsequent ticks while the session stays active.
-      readdirSpy.mockClear();
-      await new Promise((resolve) => setTimeout(resolve, 200));
-
-      const registryReads = readdirSpy.mock.calls.filter(
-        (call) => call[0] === registryDir,
-      );
-      expect(registryReads).toHaveLength(0);
+        remove: () =>
+          removeTransportHeartbeat('channel', {
+            workspacePath,
+            hostSessionId: 'channel',
+          }),
+        requestStop: () => stop?.(),
+        stoppedAt: () => stoppedAt,
+        ticksStarted: () => ticksStarted,
+        workspacePath,
+        socketPath,
+      });
     } finally {
-      await callDaemon('stop', {}, { socketPath }).catch(() => undefined);
-      await loopPromise;
+      stop?.();
+      try {
+        await loop;
+      } finally {
+        vi.useRealTimers();
+      }
     }
+  }
+
+  it.each(['continues ticking', 'shuts down on request'])(
+    '%s with a pending workspace lookup',
+    async (outcome) => {
+      await withDormantSession(
+        async ({
+          requestStop,
+          stoppedAt,
+          ticksStarted,
+          workspacePath,
+          socketPath,
+        }) => {
+          const stalledWorkspace = path.join(
+            workspacePath,
+            'stalled-workspace',
+          );
+          const otherWorkspace = path.join(workspacePath, 'other-workspace');
+          const unrelatedSocket = path.join(otherWorkspace, 'daemon.sock');
+          mkdirSync(otherWorkspace);
+          const refresh = () =>
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath: stalledWorkspace,
+              socketPath,
+              hostSessionId: 'stalled-workspace',
+              startedAt: new Date(start),
+            });
+          refresh();
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: otherWorkspace,
+            socketPath: unrelatedSocket,
+            hostSessionId: 'other-workspace',
+          });
+
+          const { promise: pendingLookup, resolve } =
+            Promise.withResolvers<string>();
+          const realpath = vi
+            .spyOn(fsPromises, 'realpath')
+            .mockImplementation(async (value) => {
+              if (value === stalledWorkspace || value === unrelatedSocket) {
+                return pendingLookup;
+              }
+              return fs.realpathSync.native(value);
+            });
+          try {
+            await vi.advanceTimersByTimeAsync(0);
+            expect(ticksStarted()).toBe(1);
+            expect(realpath).toHaveBeenCalledWith(stalledWorkspace);
+            expect(realpath).not.toHaveBeenCalledWith(unrelatedSocket);
+            if (outcome === 'shuts down on request') {
+              requestStop();
+              await vi.advanceTimersByTimeAsync(0);
+              expect(stoppedAt()).toBe(0);
+            } else {
+              await vi.advanceTimersByTimeAsync(pollMs + 50);
+              expect(ticksStarted()).toBe(2);
+              expect(stoppedAt()).toBeUndefined();
+              const refreshes = 8;
+              const elapsedMs = refreshes * CHANNEL_HEARTBEAT_REFRESH_MS;
+              for (
+                let refreshIndex = 0;
+                refreshIndex < refreshes;
+                refreshIndex += 1
+              ) {
+                refresh();
+                await vi.advanceTimersByTimeAsync(CHANNEL_HEARTBEAT_REFRESH_MS);
+              }
+              expect(ticksStarted()).toBe(2 + elapsedMs / pollMs);
+              expect(stoppedAt()).toBeUndefined();
+              expect(
+                realpath.mock.calls.filter(
+                  ([value]) => value === stalledWorkspace,
+                ),
+              ).toHaveLength(1);
+              const stopTime = performance.now();
+              requestStop();
+              await vi.advanceTimersByTimeAsync(0);
+              expect(stoppedAt()).toBe(stopTime);
+            }
+          } finally {
+            // Unblock teardown if an assertion fails while the lookup is pending.
+            resolve(stalledWorkspace);
+          }
+        },
+      );
+    },
+  );
+
+  it('protects a fresh channel whose workspace and socket aliases exceed the shared lookup budget', async () => {
+    await withDormantSession(
+      async ({ stoppedAt, workspacePath, socketPath }) => {
+        const workspaceAlias = path.join(workspacePath, 'workspace-alias');
+        const socketAlias = path.join(
+          workspaceAlias,
+          path.relative(workspacePath, socketPath),
+        );
+        fs.symlinkSync(workspacePath, workspaceAlias, 'junction');
+        fs.writeFileSync(socketPath, 'socket identity');
+        expect(fs.realpathSync.native(workspaceAlias)).toBe(
+          fs.realpathSync.native(workspacePath),
+        );
+        expect(fs.realpathSync.native(socketAlias)).toBe(
+          fs.realpathSync.native(socketPath),
+        );
+
+        const realpath = vi
+          .spyOn(fsPromises, 'realpath')
+          .mockImplementation(async (value) => {
+            const delay =
+              value === workspaceAlias ? 40 : value === socketAlias ? 20 : 0;
+            if (delay > 0) {
+              await new Promise<void>((resolve) => setTimeout(resolve, delay));
+            }
+            return fs.realpathSync.native(value);
+          });
+        const refresh = () =>
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: workspaceAlias,
+            socketPath: socketAlias,
+            hostSessionId: 'channel',
+            startedAt: new Date(start),
+          });
+        expect(refresh()).toBeDefined();
+        await vi.advanceTimersByTimeAsync(pollMs);
+        expect(refresh()).toBeDefined();
+        await vi.advanceTimersByTimeAsync(pollMs);
+        expect(realpath).toHaveBeenCalledWith(workspaceAlias);
+        expect(realpath).toHaveBeenCalledWith(socketAlias);
+        expect(stoppedAt()).toBeUndefined();
+      },
+    );
+  });
+
+  it.each(['workspace', 'socket'] as const)(
+    'observes a refresh before reaping after waiting on the %s alias',
+    async (field) => {
+      const pollIntervalMs = 1_014;
+      const scanStartsAt = 69_966;
+      const refreshAt = 69_976;
+      const scanEndsAt = 70_016;
+
+      await withDormantSession(
+        async ({ stoppedAt, workspacePath, socketPath }) => {
+          const workspaceAlias = path.join(workspacePath, 'workspace-alias');
+          const socketAlias = path.join(
+            workspaceAlias,
+            path.relative(workspacePath, socketPath),
+          );
+          fs.symlinkSync(workspacePath, workspaceAlias, 'junction');
+          fs.writeFileSync(socketPath, 'socket identity');
+          const delayedPath =
+            field === 'workspace' ? workspaceAlias : socketAlias;
+          const { promise: pending, resolve } = Promise.withResolvers<string>();
+          let stalledAt: number | undefined;
+          vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) => {
+            if (value === delayedPath && performance.now() === scanStartsAt) {
+              stalledAt = performance.now();
+              return pending;
+            }
+            return fs.realpathSync.native(value);
+          });
+          const refresh = () =>
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath: workspaceAlias,
+              socketPath: socketAlias,
+              hostSessionId: 'dormant-session',
+              startedAt: new Date(start),
+            });
+
+          try {
+            expect(refresh()).toBeDefined();
+            await vi.advanceTimersByTimeAsync(refreshAt);
+            expect(stalledAt).toBe(scanStartsAt);
+            expect(refresh()?.updatedAt).toBe(
+              new Date(start + refreshAt).toISOString(),
+            );
+            await vi.advanceTimersByTimeAsync(scanEndsAt - refreshAt);
+            expect(stoppedAt()).toBeUndefined();
+            await vi.advanceTimersByTimeAsync(pollIntervalMs);
+            expect(stoppedAt()).toBeUndefined();
+          } finally {
+            resolve(fs.realpathSync.native(delayedPath));
+          }
+        },
+        pollIntervalMs,
+      );
+    },
+  );
+
+  it('checks for a new heartbeat written during binding resolution before stopping', async () => {
+    await withDormantSession(
+      async ({ write, stoppedAt, workspacePath, socketPath }) => {
+        const stalledWorkspace = path.join(workspacePath, 'stalled-workspace');
+        const { promise: pending, resolve } = Promise.withResolvers<string>();
+        vi.spyOn(process, 'kill').mockImplementation(() => {
+          throw Object.assign(new Error('writer exited'), { code: 'ESRCH' });
+        });
+        vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) =>
+          value === stalledWorkspace ? pending : fs.realpathSync.native(value),
+        );
+
+        try {
+          await vi.advanceTimersByTimeAsync(pollMs - 1);
+          expect(
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath: stalledWorkspace,
+              socketPath,
+              hostSessionId: 'stale-channel',
+              now: new Date(start - 2 * protectionMs),
+            }),
+          ).toBeDefined();
+          await vi.advanceTimersByTimeAsync(11);
+          write(Date.now(), undefined, 'dormant-session');
+          await vi.advanceTimersByTimeAsync(40);
+          expect(stoppedAt()).toBeUndefined();
+        } finally {
+          resolve(stalledWorkspace);
+        }
+      },
+    );
+  });
+
+  it('honors the remaining stale grace for a dead writer and after record removal', async () => {
+    await withDormantSession(async ({ write, remove, stoppedAt }) => {
+      vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error('writer exited'), { code: 'ESRCH' });
+      });
+      const ageMs = CHANNEL_HEARTBEAT_TTL_MS + CHANNEL_HEARTBEAT_REFRESH_MS;
+      write(start - ageMs);
+      await vi.advanceTimersByTimeAsync(2 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+
+      remove();
+      const deadline = protectionMs - ageMs;
+      await vi.advanceTimersByTimeAsync(deadline - 3 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(pollMs);
+      expect(stoppedAt()).toBe(deadline);
+    });
+  });
+
+  it('preserves an earlier capped deadline after a shorter replacement and removal', async () => {
+    await withDormantSession(async ({ write, remove, stoppedAt }) => {
+      write(start, 1e20);
+      await vi.advanceTimersByTimeAsync(pollMs);
+      write(start + pollMs);
+      await vi.advanceTimersByTimeAsync(pollMs);
+      remove();
+      await vi.advanceTimersByTimeAsync(protectionMs - pollMs);
+      expect(stoppedAt()).toBeUndefined();
+      const cappedDeadline =
+        3 * CHANNEL_HEARTBEAT_TTL_MS + CHANNEL_REAP_STALE_GRACE_MS;
+      await vi.advanceTimersByTimeAsync(cappedDeadline - protectionMs - pollMs);
+      expect(stoppedAt()).toBe(cappedDeadline);
+    });
+  });
+
+  it('ages an unchanged future-dated lease on the daemon clock through wall-clock steps', async () => {
+    await withDormantSession(async ({ write, stoppedAt }) => {
+      write(start + 6_000);
+      await vi.advanceTimersByTimeAsync(2 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+
+      vi.setSystemTime(start + 10 * protectionMs);
+      await vi.advanceTimersByTimeAsync(2 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+
+      vi.setSystemTime(start - 6_000);
+      await vi.advanceTimersByTimeAsync(protectionMs - 5 * pollMs);
+      expect(stoppedAt()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(pollMs);
+      expect(stoppedAt()).toBe(protectionMs);
+    });
+  });
+
+  it.each([80_000, -120_000])(
+    'renews a heartbeat written before a %i ms wall-clock step',
+    async (step) => {
+      await withDormantSession(async ({ write, remove, stoppedAt }) => {
+        write(start);
+        await vi.advanceTimersByTimeAsync(CHANNEL_HEARTBEAT_REFRESH_MS);
+        write(Date.now());
+        vi.setSystemTime(Date.now() + step);
+
+        await vi.advanceTimersByTimeAsync(pollMs);
+        remove();
+        await vi.advanceTimersByTimeAsync(protectionMs - pollMs);
+        expect(stoppedAt()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(pollMs);
+        expect(stoppedAt()).toBe(
+          CHANNEL_HEARTBEAT_REFRESH_MS + pollMs + protectionMs,
+        );
+      });
+    },
+  );
+
+  it.each([120_000, -120_000])(
+    'grants a bounded first lease after a %i ms wall-clock step',
+    async (step) => {
+      await withDormantSession(async ({ write, stoppedAt }) => {
+        write(start);
+        vi.setSystemTime(start + step);
+        await vi.advanceTimersByTimeAsync(protectionMs - pollMs);
+        expect(stoppedAt()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(pollMs);
+        expect(stoppedAt()).toBe(protectionMs);
+      });
+    },
+  );
+
+  it('observes a refresh whose wall timestamp repeats after a clock step', async () => {
+    await withDormantSession(async ({ write, stoppedAt }) => {
+      write(start);
+      await vi.advanceTimersByTimeAsync(CHANNEL_HEARTBEAT_REFRESH_MS);
+      vi.setSystemTime(start);
+      write(Date.now());
+      await vi.advanceTimersByTimeAsync(
+        protectionMs - CHANNEL_HEARTBEAT_REFRESH_MS,
+      );
+      expect(stoppedAt()).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(CHANNEL_HEARTBEAT_REFRESH_MS + pollMs);
+      expect(stoppedAt()).toBe(
+        protectionMs + CHANNEL_HEARTBEAT_REFRESH_MS + pollMs,
+      );
+    });
+  });
+
+  it('protects a channel still writing a relative socket across a CLI upgrade', async () => {
+    // Preserve native path semantics while keeping the fake-clock test
+    // deterministic if the reader attempts to resolve the relative path.
+    vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) =>
+      fs.realpathSync.native(value),
+    );
+    await withDormantSession(
+      async ({ write, stoppedAt, workspacePath, socketPath }) => {
+        const legacySocket = './daemon.sock';
+        fs.writeFileSync(socketPath, 'socket identity');
+        expect(path.resolve(path.dirname(socketPath), legacySocket)).toBe(
+          socketPath,
+        );
+        expect(path.resolve(workspacePath, legacySocket)).not.toBe(socketPath);
+        for (let i = 0; i < 8; i += 1) {
+          write(Date.now());
+          const [name] = fs.readdirSync(transportRegistryDir());
+          if (!name) throw new Error('missing heartbeat');
+          const file = path.join(transportRegistryDir(), name);
+          const [record] = readTransportHeartbeatsResult().records;
+          fs.writeFileSync(
+            file,
+            JSON.stringify({ ...record, socketPath: legacySocket }),
+          );
+          await vi.advanceTimersByTimeAsync(CHANNEL_HEARTBEAT_REFRESH_MS);
+          expect(stoppedAt()).toBeUndefined();
+        }
+      },
+    );
   });
 });
 
