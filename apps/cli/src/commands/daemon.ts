@@ -40,6 +40,8 @@ import {
   initializeTransportRegistry,
   matchingChannelHeartbeats,
   readTransportHeartbeatsResult,
+  type ReadTransportHeartbeatsResult,
+  type TransportHeartbeat,
 } from '../transport-heartbeat.js';
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
@@ -49,6 +51,10 @@ import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
 /** Push readiness and host lifecycle polling are independent of source observation cadence. */
 const CODEX_POLL_MS = 3000;
+
+function heartbeatBindingKey(record: TransportHeartbeat): string {
+  return JSON.stringify([record.workspacePath, record.socketPath]);
+}
 
 /**
  * `daemon status` reads either the live daemon's own `status` response
@@ -562,6 +568,31 @@ async function runOwnedLoop(
         ).length;
         const anySession = workspaceSessions.length > 0;
         const now = performance.now();
+        const wallTime = new Date();
+        // Reuse settled binding decisions without starting another lookup.
+        // A newly seen binding is a possible match until the next scan.
+        const matching = new Set(matchingRecords);
+        const rejectedBindings = new Set(
+          heartbeatScan?.records
+            .filter(
+              (record) =>
+                record.transport === 'channel' && !matching.has(record),
+            )
+            .map(heartbeatBindingKey),
+        );
+        const mayMatch = (record: TransportHeartbeat) =>
+          record.transport === 'channel' &&
+          !rejectedBindings.has(heartbeatBindingKey(record));
+        const candidateNames = matchingRecords.flatMap(({ registryWrite }) =>
+          registryWrite ? [registryWrite.name] : [],
+        );
+        // Binding resolution can outlast a refresh or removal of a candidate.
+        const refreshedScan = candidateNames.length
+          ? readTransportHeartbeatsResult({
+              captureWriteIds: true,
+              onlyNames: candidateNames,
+            })
+          : undefined;
         // A registry-directory read failure (transient EMFILE/EACCES, etc.)
         // must NOT be treated as "no channel attached": that is exactly the
         // #435 failure this lease exists to prevent — a live channel simply
@@ -572,25 +603,40 @@ async function runOwnedLoop(
         // ever seen, and the very next tick re-scans from scratch, so a
         // genuinely absent channel resumes normal reaping as soon as reads
         // succeed again.
-        const channelAttached =
-          heartbeatScan !== undefined &&
-          (heartbeatScan.readFailed ||
-            channelLease.observe(matchingRecords, new Date(), now));
         // The daemon READS the registry to decide, but never reaps it: GC is a
         // write-path responsibility (006 §12.2) — a lapsed record is removed
         // only when a transport re-registers, so `doctor` keeps reporting the
         // failure until a later write. A stale channel record may extend the
         // bounded grace and also preserves evidence for the health surface.
-        const decision = shouldReap({
-          openCount,
-          channelAttached,
-          channelProtectedUntil: channelLease.protectedUntil,
-          hasSeenSession: hasSeenSession || anySession,
-          idleSince,
-          now,
-          reapAfterMs,
-          bootGraceMs: BOOT_GRACE_MS,
-        });
+        const decide = (scan: ReadTransportHeartbeatsResult | undefined) => {
+          const channelAttached =
+            heartbeatScan !== undefined &&
+            (heartbeatScan.readFailed ||
+              scan?.readFailed === true ||
+              channelLease.observe(
+                scan?.records.filter(mayMatch) ?? [],
+                wallTime,
+                now,
+              ));
+          return shouldReap({
+            openCount,
+            channelAttached,
+            channelProtectedUntil: channelLease.protectedUntil,
+            hasSeenSession: hasSeenSession || anySession,
+            idleSince,
+            now,
+            reapAfterMs,
+            bootGraceMs: BOOT_GRACE_MS,
+          });
+        };
+        let decision = decide(refreshedScan);
+        if (decision.reap) {
+          // A new or rebound channel may have written outside the candidate
+          // set. Check the registry again without starting another lookup wait.
+          decision = decide(
+            readTransportHeartbeatsResult({ captureWriteIds: true }),
+          );
+        }
         idleSince = decision.nextIdleSince;
         hasSeenSession = decision.nextHasSeenSession;
         if (decision.reap) {

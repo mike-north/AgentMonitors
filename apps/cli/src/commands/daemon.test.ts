@@ -324,6 +324,7 @@ describe('runLoop — channel lease deadlines', () => {
       workspacePath: string;
       socketPath: string;
     }) => Promise<void>,
+    pollIntervalMs = pollMs,
   ): Promise<void> {
     vi.useFakeTimers({
       toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'],
@@ -368,7 +369,7 @@ describe('runLoop — channel lease deadlines', () => {
     const loop = runLoop(
       workspacePath,
       workspacePath,
-      pollMs,
+      pollIntervalMs,
       socketPath,
       1,
       ':memory:',
@@ -543,6 +544,97 @@ describe('runLoop — channel lease deadlines', () => {
         expect(realpath).toHaveBeenCalledWith(workspaceAlias);
         expect(realpath).toHaveBeenCalledWith(socketAlias);
         expect(stoppedAt()).toBeUndefined();
+      },
+    );
+  });
+
+  it.each(['workspace', 'socket'] as const)(
+    'observes a refresh before reaping after waiting on the %s alias',
+    async (field) => {
+      const pollIntervalMs = 1_014;
+      const scanStartsAt = 69_966;
+      const refreshAt = 69_976;
+      const scanEndsAt = 70_016;
+
+      await withDormantSession(
+        async ({ stoppedAt, workspacePath, socketPath }) => {
+          const workspaceAlias = path.join(workspacePath, 'workspace-alias');
+          const socketAlias = path.join(
+            workspaceAlias,
+            path.relative(workspacePath, socketPath),
+          );
+          fs.symlinkSync(workspacePath, workspaceAlias, 'junction');
+          fs.writeFileSync(socketPath, 'socket identity');
+          const delayedPath =
+            field === 'workspace' ? workspaceAlias : socketAlias;
+          const { promise: pending, resolve } = Promise.withResolvers<string>();
+          let stalledAt: number | undefined;
+          vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) => {
+            if (value === delayedPath && performance.now() === scanStartsAt) {
+              stalledAt = performance.now();
+              return pending;
+            }
+            return fs.realpathSync.native(value);
+          });
+          const refresh = () =>
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath: workspaceAlias,
+              socketPath: socketAlias,
+              hostSessionId: 'dormant-session',
+              startedAt: new Date(start),
+            });
+
+          try {
+            expect(refresh()).toBeDefined();
+            await vi.advanceTimersByTimeAsync(refreshAt);
+            expect(stalledAt).toBe(scanStartsAt);
+            expect(refresh()?.updatedAt).toBe(
+              new Date(start + refreshAt).toISOString(),
+            );
+            await vi.advanceTimersByTimeAsync(scanEndsAt - refreshAt);
+            expect(stoppedAt()).toBeUndefined();
+            await vi.advanceTimersByTimeAsync(pollIntervalMs);
+            expect(stoppedAt()).toBeUndefined();
+          } finally {
+            resolve(fs.realpathSync.native(delayedPath));
+          }
+        },
+        pollIntervalMs,
+      );
+    },
+  );
+
+  it('checks for a new heartbeat written during binding resolution before stopping', async () => {
+    await withDormantSession(
+      async ({ write, stoppedAt, workspacePath, socketPath }) => {
+        const stalledWorkspace = path.join(workspacePath, 'stalled-workspace');
+        const { promise: pending, resolve } = Promise.withResolvers<string>();
+        vi.spyOn(process, 'kill').mockImplementation(() => {
+          throw Object.assign(new Error('writer exited'), { code: 'ESRCH' });
+        });
+        vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) =>
+          value === stalledWorkspace ? pending : fs.realpathSync.native(value),
+        );
+
+        try {
+          await vi.advanceTimersByTimeAsync(pollMs - 1);
+          expect(
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath: stalledWorkspace,
+              socketPath,
+              hostSessionId: 'stale-channel',
+              now: new Date(start - 2 * protectionMs),
+            }),
+          ).toBeDefined();
+          await vi.advanceTimersByTimeAsync(11);
+          write(Date.now(), undefined, 'dormant-session');
+          await vi.advanceTimersByTimeAsync(40);
+          expect(stoppedAt()).toBeUndefined();
+        } finally {
+          resolve(stalledWorkspace);
+        }
       },
     );
   });

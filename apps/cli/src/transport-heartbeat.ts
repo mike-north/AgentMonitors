@@ -650,8 +650,8 @@ export interface ReadTransportHeartbeatsResult {
 }
 
 /**
- * Read every heartbeat in the machine-wide registry, reporting whether the
- * scan itself succeeded.
+ * Read heartbeats in the machine-wide registry and report whether the scan
+ * succeeded. A caller can narrow the read to names from a previous scan.
  *
  * Unreadable, malformed, or future-schema individual FILES are skipped rather
  * than throwing: one corrupt record must not blind a caller to every other
@@ -676,11 +676,13 @@ export interface ReadTransportHeartbeatsResult {
  */
 export function readTransportHeartbeatsResult(options?: {
   captureWriteIds?: boolean;
+  /** Registry entry names from an earlier scan. */
+  onlyNames?: readonly string[];
 }): ReadTransportHeartbeatsResult {
-  let names: string[];
+  let names: readonly string[];
   try {
     requirePrivateRegistry();
-    names = readdirSync(transportRegistryDir());
+    names = options?.onlyNames ?? readdirSync(transportRegistryDir());
   } catch (error) {
     // A missing directory (ENOENT) is the ordinary state before any transport
     // has ever run on this machine, NOT a read failure — every other error
@@ -718,14 +720,16 @@ export function readTransportHeartbeatsResult(options?: {
       const parsed: unknown = JSON.parse(snapshot.content);
       if (canReadHeartbeatRecord(parsed)) {
         if (options?.captureWriteIds && parsed.transport === 'channel') {
-          // Atomic replacement identifies a refresh even if a clock step
-          // produces the same updatedAt as an earlier write.
+          // Either replacement or changed content identifies a refresh.
           const { dev, ino, mtimeNs, ctimeNs } = snapshot.identity;
+          const contentHash = createHash('sha256')
+            .update(snapshot.content)
+            .digest('hex');
           records.push({
             ...parsed,
             registryWrite: {
               name,
-              identity: [dev, ino, mtimeNs, ctimeNs].join(':'),
+              identity: [dev, ino, mtimeNs, ctimeNs, contentHash].join(':'),
             },
           });
         } else {

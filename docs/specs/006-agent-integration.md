@@ -2233,8 +2233,10 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   and verifies the workspace before looking up the socket. Each scan shares one 50 ms path
   lookup budget and reuses lookups for shared paths within that budget. An unfinished lookup
   keeps the heartbeat eligible to protect its session until the lookup completes or the session
-  ends. Shutdown interrupts the wait. `doctor` reports a socket mismatch when the workspace
-  identities match and the socket identities differ.
+  ends. After binding resolution, the reaper rereads candidate heartbeats before applying
+  their leases and checks for newly published heartbeats before stopping. Shutdown interrupts
+  the wait. `doctor` reports a socket mismatch when the workspace identities match and the
+  socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 
