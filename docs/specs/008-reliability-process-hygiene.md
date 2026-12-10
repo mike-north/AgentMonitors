@@ -351,17 +351,21 @@ hint; older unchanged empty hints can still retire under continuous unrelated ad
 earlier snapshot cannot retire refreshed work. The life nonce remains available for marked detached work.
 
 Migration 3 creates the workspace journal tables (002 §3.2). Opening the workspace performs no
-legacy journal I/O. New lives and sweep receipts go to the workspace journal. Each sweep also reads
-the existing `<configured-db>.commands.sqlite` file through a writable connection so SQLite can
-recover a hot rollback journal. The configured filename follows the same rule as earlier releases.
+legacy journal I/O. New lives and sweep receipts go to the workspace journal. Each sweep looks up
+`<configured-db>.commands.sqlite` from the working directory captured at open. It verifies the
+legacy table definitions through a read-only catalog probe before opening the file writable for
+SQLite's rollback recovery. The writable connection reads the legacy schema and lives in a single
+SQLite snapshot.
 A sidecar that appears after open is visible to a later sweep. An older daemon can continue writing
 to its own journal. The sweep applies the same owner and signal checks to both stores, and it
 writes PID hints and retires lives in the store that already contains them. Legacy rows and
 historical receipts are never copied. Once its lives are retired, the old file stays in place.
 The sweep recognizes the workspace database only once if the sidecar is an alias of that file.
+Migration 3 adopts compatible tables already installed through that alias. Tokens for those lives
+may still use the legacy alias's token directory.
 A life recorded in two distinct journals gets one abstention and makes the sweep incomplete.
 Both copies and their hints are retained, and neither copy authorizes cleanup for that life.
-If the legacy journal cannot be read, or its life and PID records are exposed through views,
+If the legacy journal cannot be read or opened for writes, or its records are exposed through views,
 the sweep records an incomplete receipt and withholds cleanup because it cannot account for
 every owner.
 

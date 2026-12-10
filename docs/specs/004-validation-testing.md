@@ -1292,8 +1292,10 @@ Command journal storage tests (008 §4.2) require a legacy process to remain wri
 a workspace upgrade, including an admission made after the new journal opens. A hot legacy
 rollback journal must recover on sweep with every previously committed hint still in the sidecar.
 A sweep with lives in both stores must report outcomes for both and retire each from its own store.
-Alias tests preserve the configured sidecar spelling, ignore unrelated files, and reconcile
-the workspace only once if the sidecar resolves to the same file. A life repeated in different
+Alias tests preserve the configured sidecar spelling and working directory, protect unrelated
+rollback paths, and reconcile the workspace only once if the sidecar resolves to the same file.
+Migration 3 preserves the lives, hints, and receipts already stored through such an alias.
+Schema and life reads share a snapshot while a legacy writer adds vnode ownership. A life repeated in different
 stores records one abstention and retains both copies, including when one copy reports a live
 owner and the other could authorize a signal. A failed legacy read or a sidecar with views
 in place of the journal tables records an incomplete receipt while the workspace remains usable.

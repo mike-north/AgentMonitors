@@ -17,6 +17,7 @@ import {
   restrictExistingPathMode,
   withRestrictedUmask,
 } from '../security/local-permissions.js';
+import { createWorkspaceCommandJournal } from './command-journal-schema.js';
 import * as schema from './schema.js';
 
 type InternalRuntimeDb = BetterSQLite3Database<typeof schema> & {
@@ -188,20 +189,7 @@ const migrations = [
   },
   {
     version: 3,
-    apply: (sqlite: BetterSQLiteClient) => {
-      sqlite.exec(`
-        CREATE TABLE command_lives (
-          life TEXT PRIMARY KEY, workspace TEXT NOT NULL, boot TEXT NOT NULL,
-          owner TEXT NOT NULL, vnode TEXT
-        );
-        CREATE TABLE command_pids (
-          life TEXT NOT NULL, pid INTEGER NOT NULL, PRIMARY KEY (life, pid)
-        );
-        CREATE TABLE restart_sweeps (
-          id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, result TEXT NOT NULL
-        );
-      `);
-    },
+    apply: createWorkspaceCommandJournal,
   },
 ];
 

@@ -1748,7 +1748,8 @@ table. Current code ignores it on subsequent opens. SQLite assigns the recreated
 primary-key index. Named indexes carried by the archive keep their names, so repeating
 `CREATE INDEX IF NOT EXISTS` with one of those names leaves it attached to the archive.
 
-Migration 3 adds the workspace command journal tables
+Migration 3 adds the workspace command journal tables and preserves compatible tables and rows
+already created through a sidecar alias
 ([008 §4.2](./008-reliability-process-hygiene.md#42-the-restart-sweep-current-linux-and-macos-cleanup-for-command-poll-adjacent-hygiene-remains-target--426)).
 
 After setting up the connection, every opener MUST check the ledger under an immediate writer

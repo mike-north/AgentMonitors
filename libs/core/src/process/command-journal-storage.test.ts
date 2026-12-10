@@ -2,11 +2,14 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -393,7 +396,7 @@ it('rejects unrelated views before reconciliation and completes the workspace re
       {
         status: 'abstained',
         reason: expect.stringContaining(
-          'expected command_lives and command_pids tables',
+          'unexpected command journal schema for command_lives',
         ),
       },
     ],
@@ -416,6 +419,188 @@ function recordLife(db: Database.Database, owner: ProcessIdentityRecord): void {
     'INSERT INTO command_lives (life, workspace, boot, owner) VALUES (?, ?, ?, ?)',
   ).run(legacyLife, workspace, boot, JSON.stringify(owner));
 }
+
+it('preserves an unrelated database and its sibling rollback pathname', async () => {
+  const sidecar = `${filename}.commands.sqlite`;
+  const unrelated = new Database(sidecar);
+  unrelated.exec(
+    "CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('personal database')",
+  );
+  unrelated.close();
+  const sibling = `${sidecar}-journal`;
+  writeFileSync(sibling, 'ordinary user file with notes');
+  const before = readFileSync(sidecar);
+
+  expect(await openJournal().sweep()).toMatchObject({
+    status: 'complete',
+    outcomes: [],
+  });
+  expect(readFileSync(sibling, 'utf8')).toBe('ordinary user file with notes');
+  expect(readFileSync(sidecar)).toEqual(before);
+});
+
+it('uses the original working directory when opening the configured sidecar', async () => {
+  const a = path.join(workspace, 'a');
+  const b = path.join(workspace, 'b');
+  mkdirSync(a);
+  mkdirSync(b);
+  const original = legacyDatabase(path.join(a, 'state.db'));
+  const other = legacyDatabase(path.join(b, 'state.db'));
+  for (const [index, store] of [original, other].entries()) {
+    recordLife(store, { pid: 12003, pgid: 12003, startTime: 'dead owner' });
+    store
+      .prepare('INSERT INTO command_pids VALUES (?, ?)')
+      .run(legacyLife, 12001 + index);
+  }
+  const cwd = process.cwd();
+  try {
+    process.chdir(a);
+    const journal = openJournal('state.db');
+    process.chdir(b);
+    expect(await journal.sweep()).toMatchObject({
+      status: 'complete',
+      outcomes: [{ life: legacyLife, pid: 12001, status: 'gone' }],
+    });
+    expect(lives(original)).toEqual([]);
+    expect(lives(other)).toEqual([legacyLife]);
+    expect(other.prepare('SELECT pid FROM command_pids').pluck().all()).toEqual(
+      [12002],
+    );
+    expect(existsSync(path.join(b, 'state.db'))).toBe(false);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+it('keeps a vnode admission made between legacy schema and life reads for the next sweep', async () => {
+  const writer = legacyDatabase();
+  writer.pragma('journal_mode = WAL');
+  writer.pragma('wal_checkpoint(TRUNCATE)');
+  const tokenDirectory = `${filename}.commands.sqlite.tokens`;
+  mkdirSync(tokenDirectory, { mode: 0o700 });
+  const tokenFile = path.join(tokenDirectory, `${legacyLife}.token`);
+  writeFileSync(tokenFile, '', { mode: 0o600 });
+  const stat = statSync(tokenFile, { bigint: true });
+  const vnode = JSON.stringify({
+    life: legacyLife,
+    path: tokenFile,
+    device: String(stat.dev),
+    inode: String(stat.ino),
+  });
+  const owner = { pid: 12001, pgid: 12001, startTime: 'legacy owner' };
+  const worker = { pid: 12002, pgid: 12002, startTime: 'vnode-only worker' };
+  vi.mocked(readProcessTable).mockResolvedValue({
+    supported: true,
+    processes: [worker],
+  });
+  const journal = openJournal();
+  const legacyPath = realpathSync.native(writer.name);
+  const prepare = Database.prototype.prepare;
+  let committed = false;
+  const intercept = vi
+    .spyOn(Database.prototype, 'prepare')
+    .mockImplementation(function (this: Database.Database, statement: string) {
+      if (
+        !committed &&
+        this.name === legacyPath &&
+        statement.includes('SELECT life, boot, owner')
+      ) {
+        committed = true;
+        writer.transaction(() => {
+          writer.exec('ALTER TABLE command_lives ADD COLUMN vnode TEXT');
+          recordLife(writer, owner);
+          writer.prepare('UPDATE command_lives SET vnode = ?').run(vnode);
+        })();
+      }
+      return prepare.call(this, statement);
+    });
+  try {
+    expect(await journal.sweep()).toMatchObject({
+      status: 'complete',
+      outcomes: [],
+    });
+  } finally {
+    intercept.mockRestore();
+  }
+  expect(committed).toBe(true);
+  expect(
+    writer.prepare('SELECT vnode FROM command_lives').pluck().all(),
+  ).toEqual([vnode]);
+  expect(existsSync(tokenFile)).toBe(true);
+
+  vi.mocked(readProcessTable).mockResolvedValue({
+    supported: true,
+    processes: [owner, worker],
+  });
+  expect(await journal.sweep()).toMatchObject({
+    status: 'complete',
+    outcomes: [{ life: legacyLife, pid: owner.pid, status: 'owner-alive' }],
+  });
+});
+
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'records an incomplete sweep when the verified legacy journal is read-only',
+  async () => {
+    const legacy = legacyDatabase();
+    recordLife(legacy, { pid: 12001, pgid: 12001, startTime: 'dead owner' });
+    const sidecar = legacy.name;
+    legacy.close();
+    chmodSync(sidecar, 0o400);
+
+    const receipt = await openJournal().sweep();
+    expect(receipt).toMatchObject({
+      status: 'incomplete',
+      outcomes: [
+        { status: 'abstained', reason: expect.stringContaining('EACCES') },
+      ],
+    });
+    expect(lives(legacyReader())).toEqual([legacyLife]);
+    expect(
+      workspaceReader()
+        .prepare('SELECT result FROM restart_sweeps')
+        .pluck()
+        .all(),
+    ).toEqual([JSON.stringify(receipt)]);
+  },
+);
+
+it.skipIf(process.platform === 'win32')(
+  'adopts journal tables already installed through a sidecar alias during migration 3',
+  async () => {
+    new Database(filename).close();
+    symlinkSync(filename, `${filename}.commands.sqlite`);
+    const legacy = legacyDatabase();
+    const owner = { pid: 12001, pgid: 12001, startTime: 'running owner' };
+    legacy.exec('ALTER TABLE command_lives ADD COLUMN vnode TEXT');
+    recordLife(legacy, owner);
+    legacy
+      .prepare('INSERT INTO command_pids VALUES (?, ?)')
+      .run(legacyLife, 12002);
+    legacy
+      .prepare('INSERT INTO restart_sweeps VALUES (?, ?, ?)')
+      .run(99, workspace, '{"status":"complete","outcomes":[]}');
+    legacy.close();
+    vi.mocked(readProcessTable).mockResolvedValue({
+      supported: true,
+      processes: [owner],
+    });
+
+    const journal = openJournal();
+    const current = workspaceReader();
+    expect(recordedMigrationVersions(current)).toEqual([1, 2, 3]);
+    expect(lives(current)).toEqual([legacyLife]);
+    expect(
+      current.prepare('SELECT pid FROM command_pids').pluck().all(),
+    ).toEqual([12002]);
+    expect(
+      current.prepare('SELECT id FROM restart_sweeps').pluck().all(),
+    ).toEqual([99]);
+    expect(await journal.sweep()).toMatchObject({
+      status: 'complete',
+      outcomes: [{ life: legacyLife, pid: owner.pid, status: 'owner-alive' }],
+    });
+  },
+);
 
 it('records one abstention and preserves both copies of a repeated life and PID hint', async () => {
   const journal = openJournal();
