@@ -226,9 +226,7 @@ export function validateWatchScope(
   const timezoneError =
     sourceName === 'schedule'
       ? legacyScheduleTimezoneError(scope)
-      : sourceName === undefined
-        ? invalidTimezoneError(scope, scopeSchema)
-        : undefined;
+      : invalidTimezoneError(scope, scopeSchema);
   if (sourceName === 'schedule') {
     const cron = scope['cron'];
     if (

@@ -105,6 +105,11 @@ describe('source config execution preflight', () => {
     ['wrong type', '  value: 42', { value: 42 }],
     ['missing required value', '  interval: 1s', { interval: '1s' }],
     [
+      'invalid plugin timezone',
+      '  value: ok\n  timezone: Not/AZone',
+      { value: 'ok', timezone: 'Not/AZone' },
+    ],
+    [
       'unknown property',
       '  value: ok\n  extra: true',
       { value: 'ok', extra: true },

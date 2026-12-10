@@ -15,5 +15,6 @@ implicit 30-second interval now default to five minutes. To retain 30-second che
 
 The runtime coordinates acquisition across processes and tracks a separate cadence for each
 source scope a monitor selects. Pull-driven watchers stop when their target is edited or removed.
-Plugins must declare `watchMode: 'pull'` to have their watcher driven by the runtime. Existing
-plugins without the capability continue through their paced `observe()` method.
+Pull-driven plugins can declare `watchMode: 'pull'` to use the monitor's cadence. Existing push
+plugins continue delivering events from `watch()` as they arrive. IANA timezone validation applies
+to every source that declares a `timezone` property.

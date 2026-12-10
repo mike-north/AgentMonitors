@@ -40,7 +40,9 @@ The shared helper validates a private schema copy and does not annotate plugin-o
 schema objects. A frozen valid schema must still validate normally. Setup/evaluation
 exceptions are nonempty `Source schema validation failed: <cause>` diagnostics,
 not successful validation and not a reason to abort the whole monitor set. Existing
-scope mismatch and collection/timezone messages remain unchanged. Tests must cover
+scope mismatch and collection/timezone messages remain unchanged. A source schema that declares
+a `timezone` property receives the IANA validation in both the CLI and runtime, including when
+the caller supplies the source name. Tests must cover
 malformed patterns, deep-frozen valid schemas, ordinary valid/invalid scopes, and
 schema immutability, using real registered-source/SQLite tick and watcher-startup
 boundaries. Assert healthy sibling effects, per-monitor diagnostics, retained

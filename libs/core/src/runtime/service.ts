@@ -6456,8 +6456,7 @@ export class AgentMonitorRuntime {
           );
         }
         const scope = { workspacePath, monitorId: monitor.id };
-        const canWatch =
-          source.watchMode === 'pull' && typeof source.watch === 'function';
+        const canWatch = typeof source.watch === 'function';
         // Factory capability does not exempt existing watcher/poll ownership from
         // the current definition's admission boundary. Unowned observe-only scopes
         // remain ordinary polling work, untouched by watcher startup.
@@ -6630,6 +6629,41 @@ export class AgentMonitorRuntime {
               controller.abort();
               return undefined;
             }
+            const source = this.registry.get(current.frontmatter.watch.type);
+            if (!source?.watch)
+              throw new Error(
+                `Monitor "${monitor.id}" has no available watch source after reconciliation.`,
+              );
+            const watch = source.watch.bind(source);
+            const next = (now: Date) => {
+              if (!iterator) {
+                monitor = current;
+                const owner = this.watchControllers.get(controller);
+                if (owner) owner.targetKey = targetKey;
+                const { sourceState } = this.store.getMonitorState(
+                  monitor.id,
+                  workspacePath,
+                );
+                expectedSourceState = sourceStateToken(sourceState);
+                iterator = watch(watchConfig(monitor.frontmatter.watch), {
+                  previousState: sourceState,
+                  now,
+                  workspacePath,
+                  signal,
+                })[Symbol.asyncIterator]();
+              }
+              return iterator.next();
+            };
+
+            // Push sources own their subscription and yield batches as they arrive (002 §2.3).
+            if (source.watchMode !== 'pull') {
+              if (!this.readMatchingSourceDefinition(current, targetKey)) {
+                controller.abort();
+                return undefined;
+              }
+              return { result: next(new Date()) };
+            }
+
             const attempt = this.acquireSourceAttempt(
               current,
               scope,
@@ -6653,34 +6687,7 @@ export class AgentMonitorRuntime {
               scope,
               targetKey,
               attempt.reservation,
-              (now) => {
-                if (!iterator) {
-                  monitor = current;
-                  const owner = this.watchControllers.get(controller);
-                  if (owner) owner.targetKey = targetKey;
-                  const source = this.registry.get(
-                    monitor.frontmatter.watch.type,
-                  );
-                  if (source?.watchMode !== 'pull' || !source.watch)
-                    throw new Error(
-                      `Monitor "${monitor.id}" has no available pull-driven watch source.`,
-                    );
-                  const { sourceState } = this.store.getMonitorState(
-                    monitor.id,
-                    workspacePath,
-                  );
-                  expectedSourceState = sourceStateToken(sourceState);
-                  iterator = source
-                    .watch(watchConfig(monitor.frontmatter.watch), {
-                      previousState: sourceState,
-                      now,
-                      workspacePath,
-                      signal,
-                    })
-                    [Symbol.asyncIterator]();
-                }
-                return iterator.next();
-              },
+              next,
             );
             return started ?? { delayMs: 1 };
           },
@@ -6855,6 +6862,20 @@ export class AgentMonitorRuntime {
     };
   }
 
+  private readMatchingSourceDefinition(
+    monitor: MonitorDefinition,
+    targetKey: string,
+  ): MonitorDefinition | undefined {
+    const live = parseMonitorFile(monitor.filePath);
+    if (
+      live.ok &&
+      live.monitor.id === monitor.id &&
+      this.targetAcquisitionKey(live.monitor) === targetKey
+    )
+      return live.monitor;
+    return undefined;
+  }
+
   /** Recheck the selected definition once SQLite grants the acquisition writer (002 §2.1). */
   private sourceDefinitionMatches(
     monitor: MonitorDefinition,
@@ -6863,12 +6884,10 @@ export class AgentMonitorRuntime {
   ): boolean {
     if (ephemeralSessionId !== undefined)
       return this.canAdmitEphemeralWork(monitor.id, ephemeralSessionId);
-    const live = parseMonitorFile(monitor.filePath);
+    const live = this.readMatchingSourceDefinition(monitor, targetKey);
     return (
-      live.ok &&
-      live.monitor.id === monitor.id &&
-      this.targetAcquisitionKey(live.monitor) === targetKey &&
-      JSON.stringify(resolveMonitorCadence(live.monitor.frontmatter)) ===
+      live !== undefined &&
+      JSON.stringify(resolveMonitorCadence(live.frontmatter)) ===
         JSON.stringify(resolveMonitorCadence(monitor.frontmatter))
     );
   }

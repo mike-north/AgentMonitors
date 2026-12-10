@@ -158,8 +158,9 @@ must match. The parser rejects invalid field bounds, steps, and time zones.
 When `cadence` is absent, the runtime accepts the legacy `watch.interval` duration. The
 `schedule` source's legacy `watch.cron` and optional `watch.timezone` still work. Legacy cron
 takes precedence over a coexisting `watch.interval` and preserves its original matching rules.
-Other sources keep their own `watch.cron` and `watch.timezone` scope attributes. Source schemas
-may also define an `interval` attribute, including through `patternProperties`. The runtime
+Other sources keep their own `watch.cron` and `watch.timezone` scope attributes. A string
+`watch.timezone` must be a recognized IANA zone when the source schema declares that property.
+Source schemas may also define an `interval` attribute, including through `patternProperties`. The runtime
 validates that attribute against the source schema and recognizes only duration strings as the
 legacy cadence alias. A source that does not declare an `interval` attribute accepts a duration
 string there.

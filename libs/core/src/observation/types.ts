@@ -200,8 +200,8 @@ export interface ObservationSource {
     context: ObservationContext,
   ): Promise<ObservationResult>;
   /**
-   * Opt in to runtime-paced iterator pulls (002 §2.3). Legacy watch factories
-   * without this capability use the source's paced observe() fallback.
+   * Opt in to runtime-paced iterator pulls (002 §2.3). Sources that omit this
+   * property can supply batches from a source-managed push subscription.
    */
   readonly watchMode?: 'pull';
   /**
@@ -210,9 +210,10 @@ export interface ObservationSource {
    * checkpoint without new source observations. There is no independent context
    * checkpoint callback. Legacy bare-observation yields are unsupported.
    *
-   * The runtime owns cadence (002 §2.3). Acquire at most one batch per pull,
-   * and perform target reads only in response to pulls. Background prefetch
-   * would bypass cadence. The factory and first pull share one acquisition.
+   * With watchMode: 'pull', the runtime owns cadence (002 §2.3). Acquire at
+   * most one batch per pull and read the target in response to that pull.
+   * The factory and first pull share one acquisition. A legacy push source
+   * manages its own subscription and yields batches as they arrive.
    *
    * The runtime admits each complete batch before Interpret or the next iterator
    * pull. Failed admission stops the iterator with the old baseline unchanged.

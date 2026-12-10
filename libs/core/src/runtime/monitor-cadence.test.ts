@@ -121,7 +121,11 @@ describe('durable monitor cadence', () => {
   it.each(['', noon])(
     'keeps plugin-owned cron and timezone with cadence %j',
     async (cadence) => {
-      define('plugin', '  cron: 42\n  timezone: source-local\n', cadence);
+      define(
+        'plugin',
+        '  cron: 42\n  timezone: America/Los_Angeles\n',
+        cadence,
+      );
       const { runtime, observe } = open({
         scopeSchema: {
           type: 'object',
@@ -135,7 +139,7 @@ describe('durable monitor cadence', () => {
       });
       await runtime.tick(monitors, workspace);
       expect(observe).toHaveBeenCalledWith(
-        { cron: 42, timezone: 'source-local' },
+        { cron: 42, timezone: 'America/Los_Angeles' },
         expect.anything(),
       );
     },
@@ -244,29 +248,54 @@ describe('durable monitor cadence', () => {
     }
   });
 
-  it('retains a legacy push source through paced polling without starting its background timer', async () => {
-    define('legacy', '', 'cadence:\n  interval: 5m\n');
+  it('delivers legacy watch-only events without pacing the push iterator or polling its fallback', async () => {
+    const file = define('legacy', '  interval: 1h\n');
     const backgroundRead = vi.fn();
     const watch = vi.fn(
       (_config: Record<string, unknown>, context: ObservationContext) => {
-        const timer = setInterval(backgroundRead, 10);
-        context.signal?.addEventListener('abort', () => clearInterval(timer), {
-          once: true,
-        });
+        const push = Promise.withResolvers<undefined>();
+        const stopped = Promise.withResolvers<undefined>();
+        const timer = setInterval(() => {
+          backgroundRead();
+          push.resolve(undefined);
+        }, 10);
+        context.signal?.addEventListener(
+          'abort',
+          () => {
+            clearInterval(timer);
+            push.resolve(undefined);
+            stopped.resolve(undefined);
+          },
+          { once: true },
+        );
         return (async function* () {
-          yield { observations: [] };
+          yield { observations: [{ title: 'Watch-only first' }] };
+          await push.promise;
+          yield { observations: [{ title: 'Watch-only second' }] };
+          await stopped.promise;
         })();
       },
     );
     const { runtime, observe } = open({ watch });
     const handle = await runtime.watchMonitors(monitors, workspace);
     try {
+      await vi.advanceTimersByTimeAsync(20);
       await runtime.tick(monitors, workspace);
-      await vi.advanceTimersByTimeAsync(80);
+      expect(handle.monitorIds).toEqual(['legacy']);
+      expect(watch).toHaveBeenCalledOnce();
+      expect(backgroundRead).toHaveBeenCalledTimes(2);
+      expect(observe).not.toHaveBeenCalled();
+      expect(
+        runtime
+          .listEvents({ monitorId: 'legacy', workspacePath: workspace })
+          .map((event) => event.summary)
+          .sort(),
+      ).toEqual(['Watch-only first', 'Watch-only second']);
+
+      rmSync(file);
       await runtime.tick(monitors, workspace);
-      expect(observe).toHaveBeenCalledOnce();
-      expect(watch).not.toHaveBeenCalled();
-      expect(backgroundRead).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(backgroundRead).toHaveBeenCalledTimes(2);
     } finally {
       await handle.stop();
     }

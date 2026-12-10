@@ -997,12 +997,13 @@ is reported as waiting for a matching minute.
 ### 2.3 Continuous watchers
 
 `AgentMonitorRuntime.watchMonitors(monitorsDir, workspacePath)` scans and validates the tree.
-For each monitor whose source implements `watch()` and declares `watchMode: 'pull'`, it
-reserves a watcher and pulls finite batches on the monitor's cadence. Factory creation and the
-first pull share one acquisition, and each later pull needs its own acquisition. Each batch goes
-through the same notify, event, and session projection pipeline as `observe()`. The source must
-honor cancellation and perform target reads in response to a pull. Sources without the explicit
-capability use paced `observe()`, including legacy sources with a `watch()` factory.
+For each monitor whose source implements `watch()`, it reserves a watcher and consumes finite
+batches. A source that declares `watchMode: 'pull'` gets runtime-paced iterator pulls. Factory
+creation and the first pull share one acquisition, and each later pull needs its own acquisition.
+Pull-driven sources perform target reads in response to pulls. A legacy push source owns its
+subscription and the runtime consumes batches as they arrive. Both watcher modes must honor
+cancellation, and each batch goes through the same notify, event, and session projection
+pipeline as `observe()`. Sources without `watch()` use paced `observe()`.
 
 An active watcher owns source execution for its monitor. The tick loop still reconciles held
 work and flushes settled debounce and eligible rollup holds when their delivery deadlines arrive.
