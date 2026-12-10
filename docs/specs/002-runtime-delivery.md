@@ -3183,9 +3183,10 @@ corresponding event groups. A stale or ineligible ID never selects a substitute 
 For example, the requested second update may be leased while the first remains available
 for a different route.
 
-For an eventless claim, the optional `expectedReminder` MUST match the recomputed claim
-before any lease is taken. A null expectation declines all eventless claims. Omitting the
-field permits an ordinary reminder when the runtime would offer one.
+A supplied `expectedReminder` claim MUST match the recomputed claim before any lease is
+taken, including when newly settled high-priority events take precedence over the reminder.
+A null expectation declines all eventless claims. Omitting the field permits an ordinary
+reminder when the runtime would offer one.
 The real socket regressions are in `apps/cli/src/delivery-core.integration.test.ts`.
 
 The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)

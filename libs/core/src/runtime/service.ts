@@ -3624,10 +3624,12 @@ export class AgentMonitorRuntime {
       options?.includeDirectPosts,
     );
     if (!decision) return null;
+    const expectedReminder = options?.expectedReminder;
     if (
-      decision.claim.events.length === 0 &&
-      options?.expectedReminder !== undefined &&
-      !isDeepStrictEqual(decision.claim, options.expectedReminder)
+      expectedReminder === null
+        ? decision.claim.events.length === 0
+        : expectedReminder !== undefined &&
+          !isDeepStrictEqual(decision.claim, expectedReminder)
     ) {
       return null;
     }

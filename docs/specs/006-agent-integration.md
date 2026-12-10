@@ -117,12 +117,13 @@ to other routes while the 2-byte update is leased and delivered. If no previewed
 the driver returns `idle`. Renderers that support single-event truncation use the existing
 ordered count limit and unread recovery marker (§5.5).
 
-The driver MUST render and measure a standalone reminder before requesting its lease on a
-strict-cap route. For example, a 30-byte normal reminder stays available to other routes when
-the driver polls with a 20-byte cap. The reservation request identifies the approved reminder
-claim, including its unread counts. A changed claim or a newly due unmeasured reminder stays
-unleased. An approved standalone reminder uses the measured rendering even if new work settles
-after its lease.
+The driver MUST render and measure a standalone reminder before requesting its lease, including
+on routes that support truncating a single event. For example, a 30-byte normal reminder stays
+available to other routes when the driver polls with a 20-byte cap. The reservation request
+identifies the approved reminder claim, including its unread counts. A changed reminder, a
+delivery that replaces the approved reminder, or a newly due unmeasured reminder stays unleased.
+An approved standalone reminder uses the measured rendering even if new work settles after its
+lease.
 
 The driver uses the §5.5 sizing and recheck loop, then renders the accepted reservation once.
 It checks coverage and the content limit before preparing any offers. It prepares rendered
@@ -466,9 +467,10 @@ monitor claims after output.
 
 > **Status: implemented** (issue #300). Verified: the core `reserveDelivery` / `commitDelivery` /
 > `releaseDelivery` methods (`libs/core/src/runtime/service.ts`, backed by the in-memory
-> `DeliveryReservationRegistry`), their `hook.reserve` / `hook.commit` / `hook.release` daemon IPC
-> methods, the channel's `runChannelDeliveryCycle` (`apps/cli/src/commands/channel.ts`), and the tests
-> in `libs/core/src/runtime/delivery-reservations.test.ts` and `apps/cli/src/commands/cli.integration.test.ts`
+> `DeliveryReservationRegistry`), the channel's `hook.previewSelected` / `hook.reserveSelected` /
+> `hook.commit` / `hook.release` daemon IPC methods, `runChannelDeliveryCycle`
+> (`apps/cli/src/commands/channel.ts`), and the tests in
+> `libs/core/src/runtime/delivery-reservations.test.ts` and `apps/cli/src/commands/cli.integration.test.ts`
 > ("channel reserve → commit/release delivery cycle").
 
 For **monitor events**, a transport that surfaces claims over a **fallible** channel (the channel MCP push can reject or the
@@ -480,9 +482,8 @@ claim expires (§4.5) even though nothing surfaced them
 
 The channel therefore surfaces monitor claims in three steps, per poll:
 
-1. **Reserve** (`reserveDelivery` → `hook.reserve`): compute and render the same `DeliveryClaim` a
-   direct claim would, and **lease** its rows (§4.5) — but perform **no** durable state change. The
-   rows stay `unread` and **unclaimed**.
+1. **Reserve** (`hook.previewSelected` → `hook.reserveSelected`): size the claim and **lease** the
+   selected rows (§2.2, §4.5). The rows stay `unread` and **unclaimed**.
 2. **Push** the claim as the `notifications/claude/channel` event.
 3. Once the **host confirms** the push reached the session (§4.5.2), **commit** (`commitDelivery` →
    `hook.commit`): now mark the reserved rows claimed ("was surfaced", BP2 — still **not**

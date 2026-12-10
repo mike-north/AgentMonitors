@@ -47,10 +47,11 @@ function fixture() {
     body: string,
     ageMs: number,
     urgency: 'high' | 'normal' | 'low' = 'high',
+    monitorId = 'monitor',
   ) =>
     store.insertEvent({
       workspacePath: workspace,
-      monitorId: 'monitor',
+      monitorId,
       sourceName: 'schedule',
       urgency,
       title: 'Monitor update',
@@ -92,6 +93,8 @@ function textRoute(
   };
   const text = (events: DeliveryEventSummary[]) =>
     events.map((event) => event.body).join('\n');
+  const reminderFooter = (message: string | undefined) =>
+    message ? `\n${message}` : '';
   const surface = vi.fn(async () => 'confirmed' as const);
   const cycle = () =>
     runDeliveryCycle(
@@ -100,21 +103,46 @@ function textRoute(
       client,
       {
         canTruncateSingleEvent,
-        renderReminderFooter: () => '',
+        renderReminderFooter: reminderFooter,
         pack: (events, cap, measure) =>
           events.filter(
             (_event, index) => measure(text(events.slice(0, index + 1))) <= cap,
           ).length,
-        fit: (events, _deferred, cap, measure) => ({
-          fits: measure(text(events)) <= cap,
-          includedCount: 0,
-        }),
-        render: (claim) => ({
-          payload: {
-            content: claim.events.length ? text(claim.events) : claim.message,
-          },
-          presentedCount: claim.events.length,
-        }),
+        fit: (events, _deferred, cap, measure) => {
+          const fits =
+            measure(text(events)) <= cap ||
+            (canTruncateSingleEvent &&
+              events.length === 1 &&
+              measure('…') <= cap);
+          return { fits, includedCount: fits ? events.length : 0 };
+        },
+        render: (claim, _deferred, cap, measure) => {
+          const body = claim.events.length ? text(claim.events) : claim.message;
+          const footer = reminderFooter(claim.coalescedReminder);
+          const [event] = claim.events;
+          const content = body + footer;
+          if (
+            canTruncateSingleEvent &&
+            event &&
+            claim.events.length === 1 &&
+            measure(content) > cap
+          ) {
+            let prefix = '';
+            for (const character of body) {
+              if (measure(prefix + character + '…' + footer) > cap) break;
+              prefix += character;
+            }
+            return {
+              payload: { content: prefix + '…' + footer },
+              presentedCount: 1,
+              truncatedEventId: event.eventId,
+            };
+          }
+          return {
+            payload: { content },
+            presentedCount: claim.events.length,
+          };
+        },
       },
       {
         capabilities: {
@@ -247,17 +275,21 @@ it('delivers a normal reminder while a direct post is pending on another route (
 });
 
 it.each([
-  ['turn-interruptible', 'normal'],
-  ['turn-idle', 'low'],
+  ['turn-interruptible', 'normal', false],
+  ['turn-idle', 'low', false],
+  ['turn-interruptible', 'normal', true],
 ] as const)(
-  'leaves a 30-byte %s reminder unleased on a 20-byte route (006 §2.2)',
-  async (lifecycle, urgency) => {
+  'leaves a 30-byte %s %s reminder unleased on a 20-byte route (singleton truncation: %s, 006 §2.2)',
+  async (lifecycle, urgency, canTruncateSingleEvent) => {
     const f = fixture();
     try {
       await f.server.listen();
       f.monitorEvent('An update.', 60_000, urgency);
       const reserve = vi.spyOn(f.runtime, 'reserveDelivery');
-      const { client, cycle, surface } = textRoute(f, { lifecycle });
+      const { client, cycle, surface } = textRoute(f, {
+        lifecycle,
+        canTruncateSingleEvent,
+      });
 
       await expect(cycle()).resolves.toBe('idle');
       await expect(cycle()).resolves.toBe('idle');
@@ -280,6 +312,60 @@ it.each([
     }
   },
 );
+
+it('keeps settled high work available when it replaces a sized standalone reminder (006 §2.2)', async () => {
+  const f = fixture();
+  try {
+    await f.server.listen();
+    f.monitorEvent('A normal update.', 60_000, 'normal');
+    const { client, cycle, surface } = textRoute(f, {
+      max: 64,
+      acceptsDirectPosts: false,
+      canTruncateSingleEvent: true,
+    });
+    const reserve = client.reserve;
+    const release = vi.spyOn(client, 'release');
+    const race = vi
+      .spyOn(client, 'reserve')
+      .mockImplementationOnce(async (selection, constraints) => {
+        expect(constraints).toEqual({
+          expectedReminder: expect.objectContaining({
+            urgency: 'normal',
+            message: 'Monitored changes are pending.',
+            unreadCounts: { low: 0, normal: 1, high: 0, total: 1 },
+            events: [],
+          }),
+          maxEvents: undefined,
+          eventIds: undefined,
+        });
+        const first = f.monitorEvent('a'.repeat(40), 61_000, 'high', 'first');
+        const second = f.monitorEvent('b'.repeat(40), 60_000, 'high', 'second');
+        const result = await reserve(selection, constraints);
+        expect(result).toBeNull();
+
+        const concurrent = await reserveDeliveryClient(
+          f.sessionId,
+          LIFECYCLE,
+          f.socketPath,
+        );
+        expect(concurrent?.claim.events.map((event) => event.eventId)).toEqual([
+          first.id,
+          second.id,
+        ]);
+        expect(concurrent?.claim.coalescedNormalCount).toBe(1);
+        return result;
+      });
+
+    await expect(cycle()).resolves.toBe('idle');
+    expect(race).toHaveBeenCalledTimes(1);
+    expect(release).not.toHaveBeenCalled();
+    expect(surface).not.toHaveBeenCalled();
+    expect(client.commit).not.toHaveBeenCalled();
+  } finally {
+    await f.server.close();
+    rmSync(f.workspace, { recursive: true, force: true });
+  }
+});
 
 it('declines a reminder whose visible claim changed after sizing (006 §2.2)', async () => {
   const f = fixture();

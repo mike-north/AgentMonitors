@@ -7,4 +7,6 @@ lease selected event IDs, leaving oversized updates available for other routes. 
 reports uncertain commit results on stderr.
 
 Selected delivery previews and reservations apply direct-post eligibility before choosing a
-delivery. A strict-cap route measures standalone reminders before leasing them.
+delivery. The driver measures standalone reminders before leasing them, including on routes
+that truncate singleton events. Reservation requires the measured reminder claim to match the
+runtime's current claim, so new high-priority work remains available when it supersedes a reminder.
