@@ -181,9 +181,39 @@ const migrations = [
 ];
 
 const migrationLedger = 'agentmonitors_migrations';
+const createMigrationLedger = `CREATE TABLE ${migrationLedger} (
+  version INTEGER PRIMARY KEY CHECK (version > 0)
+)`;
 
-function readSchemaVersion(sqlite: BetterSQLiteClient): number {
-  if (!tableExists(sqlite, migrationLedger)) return 0;
+/** Compare the catalog DDL to verify the key and check constraint (002 §3.2). */
+function normalizeLedgerSql(sql: string): string {
+  return sql
+    .toLowerCase()
+    .replace(`"${migrationLedger}"`, migrationLedger)
+    .replaceAll(/[ \t\r\n\f]+/g, ' ')
+    .replaceAll(/ ?([()>]) ?/g, '$1')
+    .trim();
+}
+
+const expectedLedgerSql = normalizeLedgerSql(createMigrationLedger);
+
+function readSchemaVersion(sqlite: BetterSQLiteClient): number | undefined {
+  const ledger = sqlite
+    .prepare<[string], { name: string; type: string; sql: string | null }>(
+      `SELECT name, type, sql FROM main.sqlite_schema
+       WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view', 'index')`,
+    )
+    .get(migrationLedger);
+  if (ledger === undefined) return undefined;
+  if (
+    ledger.type !== 'table' ||
+    ledger.sql === null ||
+    normalizeLedgerSql(ledger.sql) !== expectedLedgerSql
+  ) {
+    throw new Error(
+      `Database ${sqlite.name} has an unexpected schema for migration ledger table ${ledger.name}.`,
+    );
+  }
   const version = sqlite
     .prepare<
       [],
@@ -240,7 +270,8 @@ function migrateSchema(sqlite: BetterSQLiteClient): void {
   // Check under the writer lock after connection setup and between steps
   // so this opener also refuses a concurrently committed newer version (002 §3.2).
   const advance = sqlite.transaction(() => {
-    const current = readSchemaVersion(sqlite);
+    const version = readSchemaVersion(sqlite);
+    const current = version ?? 0;
     const next = migrations[current];
     if (!next) return false;
     if (next.version !== current + 1) {
@@ -248,10 +279,7 @@ function migrateSchema(sqlite: BetterSQLiteClient): void {
         `Missing database migration for schema version ${String(current + 1)}.`,
       );
     }
-    if (current === 0)
-      sqlite.exec(`CREATE TABLE IF NOT EXISTS ${migrationLedger} (
-        version INTEGER PRIMARY KEY CHECK (version > 0)
-      )`);
+    if (version === undefined) sqlite.exec(createMigrationLedger);
     next.apply(sqlite);
     sqlite
       .prepare(`INSERT INTO ${migrationLedger} (version) VALUES (?)`)

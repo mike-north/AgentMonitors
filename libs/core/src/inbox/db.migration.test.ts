@@ -518,6 +518,34 @@ describe('workspace schema ledger (002 §3.2)', () => {
     expect(retainedMigrationState(reopened)).toEqual(before);
   });
 
+  it('reopens a correctly shaped ledger with a mixed-case name', () => {
+    const filename = tempDbPath();
+    const first = migrationClient(filename);
+    first.exec(`
+      ALTER TABLE agentmonitors_migrations RENAME TO ledger_before_rename;
+      ALTER TABLE ledger_before_rename RENAME TO AgentMonitors_Migrations;
+    `);
+    const before = retainedMigrationState(first);
+    const reopened = migrationClient(filename);
+    expect(recordedMigrationVersions(reopened)).toEqual([1]);
+    expect(retainedMigrationState(reopened)).toEqual(before);
+  });
+
+  it('refuses a ledger missing the positive version constraint', () => {
+    const filename = tempDbPath();
+    const raw = new Database(filename);
+    migrationClients.add(raw);
+    raw.exec(`
+      CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY);
+      INSERT INTO agentmonitors_migrations VALUES (1);
+    `);
+    const before = retainedMigrationState(raw);
+    expect(() => migrationClient(filename)).toThrow(
+      'unexpected schema for migration ledger table agentmonitors_migrations',
+    );
+    expect(retainedMigrationState(raw)).toEqual(before);
+  });
+
   it('retries the WAL transition after a competing reader releases its lock', () => {
     const filename = tempDbPath();
     const reader = new Database(filename);
@@ -557,7 +585,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const raw = new Database(filename);
     migrationClients.add(raw);
     raw.exec(`
-      CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY);
+      CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY CHECK (version > 0));
       INSERT INTO agentmonitors_migrations VALUES (1), (2);
       CREATE TABLE future_data (value TEXT);
       INSERT INTO future_data VALUES ('retained');

@@ -443,6 +443,41 @@ describe('opening a database written by a released version (#569)', () => {
     },
   );
 
+  it.each([
+    ['agentmonitors_migrations', 1],
+    ['AgentMonitors_Migrations', 7],
+  ] as const)(
+    'refuses the pre-ledger table %s without writing to the database',
+    (table, operatorVersion) => {
+      const dbPath = tempDbPath();
+      seedReleasedShape(dbPath, {
+        ...shapeNamed('0.0.1–0.3.0 with event_kind'),
+        extraDDL: `
+          CREATE TABLE ${table} (
+            version INTEGER PRIMARY KEY,
+            applied_by TEXT DEFAULT 'operator'
+          );
+          INSERT INTO ${table} (version) VALUES (${String(operatorVersion)});
+        `,
+      });
+
+      const observer = rawClient(dbPath);
+      const readState = () => ({
+        schema: observer
+          .prepare('SELECT * FROM sqlite_schema ORDER BY name')
+          .all(),
+        events: rowsByRowid(observer, 'monitor_events'),
+        operatorRows: rowsByRowid(observer, table),
+        journalMode: observer.pragma('journal_mode', { simple: true }),
+      });
+      const before = readState();
+      expect(() => openWithCurrentCode(dbPath)).toThrow(
+        `unexpected schema for migration ledger table ${table}`,
+      );
+      expect(readState()).toEqual(before);
+    },
+  );
+
   it('carries a legacy-only column with its declared type and default, relaxing a NOT NULL that has no default', () => {
     const dbPath = tempDbPath();
     seedReleasedShape(dbPath, {

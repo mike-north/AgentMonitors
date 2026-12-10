@@ -1696,10 +1696,12 @@ real-binary UAT in `apps/cli/src/commands/cli.integration.test.ts`.
 
 ### 3.2 Workspace database schema versions (_current_)
 
-The `agentmonitors_migrations` table records one row per committed migration. A database without
-this table starts at version 0, regardless of its SQLite `user_version` header. Migration 1 preserves
-that header and applies the existing schema probes and rebuilds to establish the runtime baseline.
-Subsequent schema changes MUST append a numbered migration.
+The `agentmonitors_migrations` table records one row per committed migration. Its single column is
+`version INTEGER PRIMARY KEY CHECK (version > 0)`. Openers look up the name case-insensitively and
+MUST refuse an incompatible schema at that name before applying any migration. A database without
+the ledger name starts at version 0 regardless of its SQLite `user_version` header. Migration 1
+preserves that header and applies the existing schema probes and rebuilds to establish the runtime
+baseline. Subsequent schema changes MUST append a numbered migration.
 
 After setting up the connection, every opener MUST check the ledger under an immediate writer
 transaction, including when the initial check found the current version. Each pending migration
