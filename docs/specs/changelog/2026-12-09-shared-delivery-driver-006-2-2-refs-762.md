@@ -10,3 +10,7 @@ Selected delivery previews and reservations apply direct-post eligibility before
 delivery. The driver measures standalone reminders before leasing them, including on routes
 that truncate singleton events. Reservation requires the measured reminder claim to match the
 runtime's current claim, so new high-priority work remains available when it supersedes a reminder.
+
+Idle channel polls refresh session activity. The channel reports unsupported selected previews
+on stderr and continues delivering through the legacy reservation protocol. A reminder includes
+the pending-work marker if new work settles after its lease and the marker fits.

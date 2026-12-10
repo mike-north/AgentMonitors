@@ -95,6 +95,14 @@ export async function runDeliveryCycle<Payload extends { content: string }>(
     contentLimit.unit === 'utf8-bytes'
       ? (content) => Buffer.byteLength(content, 'utf8')
       : (content) => content.length;
+  const fits = (
+    claim: DeliveryClaim,
+    {
+      payload,
+      presentedCount,
+    }: ReturnType<DeliveryRenderer<Payload>['render']>,
+  ) =>
+    presentedCount === claim.events.length && measure(payload.content) <= cap;
   const lease = await reserveSizedDeliveryForSelection(
     { sessionId, lifecycle, includeDirectPosts: acceptsDirectPosts },
     client,
@@ -103,15 +111,8 @@ export async function runDeliveryCycle<Payload extends { content: string }>(
       measure,
       selectWholeEvents:
         lifecycle === 'turn-interruptible' && !renderer.canTruncateSingleEvent,
-      reminderFits: (claim) => {
-        const { payload, presentedCount } = renderer.render(
-          claim,
-          false,
-          cap,
-          measure,
-        );
-        return presentedCount === 0 && measure(payload.content) <= cap;
-      },
+      reminderFits: (claim) =>
+        fits(claim, renderer.render(claim, false, cap, measure)),
       renderReminderFooter: renderer.renderReminderFooter,
       pack: (events, budget) => renderer.pack(events, budget, measure),
       fit: (events, moreDeferred, budget) =>
@@ -130,18 +131,19 @@ export async function runDeliveryCycle<Payload extends { content: string }>(
     if (!acceptsDirectPosts && postIds.length > 0) {
       throw new Error('Reservation included unsupported direct posts');
     }
-    const { payload, presentedCount, truncatedEventId } = renderer.render(
-      claim,
-      lease.moreDeferred,
-      cap,
-      measure,
-    );
+    let rendered = renderer.render(claim, lease.moreDeferred, cap, measure);
     if (
-      presentedCount !== claim.events.length ||
-      measure(payload.content) > cap
+      claim.events.length === 0 &&
+      lease.moreDeferred &&
+      !fits(claim, rendered)
     ) {
+      // Preserve the measured reminder if the pending-work marker does not fit (006 §2.2).
+      rendered = renderer.render(claim, false, cap, measure);
+    }
+    if (!fits(claim, rendered)) {
       throw new Error('Rendered delivery did not fit its reservation');
     }
+    const { payload, truncatedEventId } = rendered;
     // Preparing a post consumes its offer before output (006 §4.5.1).
     if (
       postIds.length > 0 &&

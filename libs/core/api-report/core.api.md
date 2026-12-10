@@ -47,7 +47,9 @@ export class AgentMonitorRuntime {
     };
     preparePostDelivery(reservationId: string, presentedEventIds: readonly string[], truncatedEventId?: string): boolean;
     previewCoalescedReminder(sessionId: string): string | undefined;
-    previewDelivery(sessionId: string, lifecycle: DeliveryLifecycle, includeDirectPosts?: boolean): DeliveryClaim | null;
+    previewDelivery(sessionId: string, lifecycle: DeliveryLifecycle, includeDirectPosts?: boolean, options?: {
+        touchSessionWhenIdle?: boolean;
+    }): DeliveryClaim | null;
     previewSettledHighDelivery(sessionId: string): DeliveryEventSummary[];
     rearmMaterializationRetry(input: MaterializationRetryRepairInput): MaterializationRetryRepairResult;
     // (undocumented)

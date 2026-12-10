@@ -4104,8 +4104,9 @@ export class AgentMonitorRuntime {
     sessionId: string,
     lifecycle: DeliveryLifecycle,
     includeDirectPosts = true,
+    options?: { touchSessionWhenIdle?: boolean },
   ): DeliveryClaim | null {
-    return (
+    const claim =
       this.decideDelivery(
         sessionId,
         lifecycle,
@@ -4113,8 +4114,10 @@ export class AgentMonitorRuntime {
         this.deliveryDecisionNow(),
         undefined,
         includeDirectPosts,
-      )?.claim ?? null
-    );
+      )?.claim ?? null;
+    if (!claim && options?.touchSessionWhenIdle)
+      this.store.touchSession(sessionId);
+    return claim;
   }
 
   /**

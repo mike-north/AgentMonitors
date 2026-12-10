@@ -16,8 +16,12 @@ import {
   commitDeliveryClient,
   openSessionClient,
   preparePostDeliveryClient,
+  previewSelectedDeliveryClient,
 } from '../runtime-client.js';
-import { resolveSocketPath } from '../daemon-ipc.js';
+import {
+  DaemonUnsupportedRequestError,
+  resolveSocketPath,
+} from '../daemon-ipc.js';
 import { readLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import {
@@ -60,6 +64,7 @@ import {
   runDeliveryCycle,
   type DeliveryCapabilities,
   type DeliveryOutcome,
+  type DeliveryReservationClient,
 } from '../delivery-core.js';
 
 /** The configured MCP server name identifies this channel in host evidence. */
@@ -212,6 +217,34 @@ interface ChannelCyclePayload {
   moreDeferred: boolean;
 }
 
+function channelReservationClient(
+  socketPath: string,
+): DeliveryReservationClient {
+  let legacyDaemon = false;
+  return {
+    ...socketDeliveryReservationSource(socketPath),
+    async previewForSizing(selection) {
+      if (legacyDaemon) return undefined;
+      try {
+        return await previewSelectedDeliveryClient(socketPath, {
+          ...selection,
+          touchSessionWhenIdle: true,
+        });
+      } catch (error) {
+        if (!(error instanceof DaemonUnsupportedRequestError)) throw error;
+        legacyDaemon = true;
+        process.stderr.write(
+          'agentmonitors channel: the daemon does not support selected delivery previews; using legacy delivery requests.\n',
+        );
+        return undefined;
+      }
+    },
+    preparePosts: (id, postIds, truncatedEventId) =>
+      preparePostDeliveryClient(id, socketPath, postIds, truncatedEventId),
+    commit: (id) => commitDeliveryClient(id, socketPath),
+  };
+}
+
 /** Run the channel cycle with a claim-level push callback (006 §4.5.2). @internal */
 export function runChannelDeliveryCycle(
   boundSession: string,
@@ -240,6 +273,7 @@ async function runChannelPayloadCycle(
   push: (payload: ChannelCyclePayload, deliveryId: string) => Promise<void>,
   confirmer?: ChannelPushConfirmer,
   recordConfirmation?: () => void,
+  client = channelReservationClient(socketPath),
 ): Promise<DeliveryOutcome> {
   const deliveryId = mintChannelDeliveryId();
   // Establish an evidence source before the driver can reserve work (006 §4.5.2).
@@ -250,12 +284,7 @@ async function runChannelPayloadCycle(
     return await runDeliveryCycle(
       boundSession,
       'turn-interruptible',
-      {
-        ...socketDeliveryReservationSource(socketPath),
-        preparePosts: (id, postIds, truncatedEventId) =>
-          preparePostDeliveryClient(id, socketPath, postIds, truncatedEventId),
-        commit: (id) => commitDeliveryClient(id, socketPath),
-      },
+      client,
       {
         ...channelSizing,
         canTruncateSingleEvent: true,
@@ -537,6 +566,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
     }
   };
 
+  let reservations = channelReservationClient(socketPath);
   const poll = async (): Promise<void> => {
     try {
       const boundSession = await resolveSession();
@@ -559,6 +589,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
             lastDeliveryAt = new Date();
             route.confirmed(lastDeliveryAt);
           },
+          reservations,
         );
         recordOutcome(outcome);
       }
@@ -573,6 +604,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
       // reservation we couldn't release self-expires. Drop the cached session id
       // and retry.
       sessionId = undefined;
+      reservations = channelReservationClient(socketPath);
     }
     // Refresh AFTER the poll settles, on the success and failure paths alike: a
     // server that cannot reach its daemon is still alive and still bound, and

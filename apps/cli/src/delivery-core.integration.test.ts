@@ -10,9 +10,12 @@ import {
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { expect, it, vi } from 'vitest';
+import { CHANNEL_DEFERRED_MARKER } from './channel-render.js';
 import { channelTranscriptLine } from './claude-channel-transcript.test-support.js';
 import { createDaemonServer } from './daemon-ipc.js';
 import { runDeliveryCycle } from './delivery-core.js';
@@ -34,7 +37,8 @@ function fixture() {
   const workspace = mkdtempSync(path.join(tmpdir(), 'am-delivery-driver-'));
   const socketPath = path.join(workspace, 'daemon.sock');
   const store = new RuntimeStore(createDb(':memory:'));
-  const runtime = new AgentMonitorRuntime(store, new SourceRegistry());
+  const registry = new SourceRegistry();
+  const runtime = new AgentMonitorRuntime(store, registry);
   const sessionId = runtime.openSession({
     adapter: 'claude-code',
     hostSessionId: HOST_SESSION,
@@ -67,8 +71,208 @@ function fixture() {
       tags: [],
       createdAt: new Date(Date.now() - ageMs),
     });
-  return { workspace, socketPath, runtime, server, sessionId, monitorEvent };
+  return {
+    workspace,
+    socketPath,
+    runtime,
+    server,
+    sessionId,
+    monitorEvent,
+    registry,
+  };
 }
+
+function channelHost(
+  { workspace, socketPath }: ReturnType<typeof fixture>,
+  daemonSocket = socketPath,
+) {
+  const dataHome = path.join(workspace, 'data');
+  const transcript = path.join(workspace, `${HOST_SESSION}.jsonl`);
+  writeFileSync(transcript, '');
+  vi.stubEnv('XDG_DATA_HOME', dataHome);
+  recordHostTranscriptPath(HOST_SESSION, transcript);
+  const client = new Client({ name: 'delivery-fixture', version: '1.0.0' });
+  const messages: string[] = [];
+  client.fallbackNotificationHandler = async ({ method, params }) => {
+    if (method !== 'notifications/claude/channel') return;
+    const { content, meta } = params as {
+      content: string;
+      meta: Record<string, string>;
+    };
+    messages.push(content);
+    const id = meta[CHANNEL_DELIVERY_ID_META_KEY];
+    if (id) appendFileSync(transcript, channelTranscriptLine(HOST_SESSION, id));
+  };
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      path.resolve(import.meta.dirname, '../dist/index.cjs'),
+      'channel',
+      'serve',
+      '--host-session-id',
+      HOST_SESSION,
+      '--workspace',
+      workspace,
+      '--socket',
+      daemonSocket,
+      '--poll-ms',
+      '100',
+    ],
+    env: { XDG_DATA_HOME: dataHome },
+    stderr: 'pipe',
+  });
+  let stderr = '';
+  transport.stderr?.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString();
+  });
+  return { client, transport, messages, stderr: () => stderr };
+}
+
+it('delivers through the legacy daemon protocol after selected preview is rejected (006 §2.2)', async () => {
+  const f = fixture();
+  const legacySocket = path.join(f.workspace, 'legacy.sock');
+  const methods: string[] = [];
+  const legacy = net.createServer((peer) => {
+    const requests = createInterface({ input: peer });
+    requests.once('line', (line) => {
+      requests.close();
+      const { method } = JSON.parse(line) as { method: string };
+      methods.push(method);
+      if (
+        method === 'hook.previewSelected' ||
+        method === 'hook.reserveSelected'
+      ) {
+        peer.end('{"id":"invalid","error":"Invalid JSON request."}\n');
+        return;
+      }
+      const daemon = net.createConnection(f.socketPath);
+      daemon.on('error', () => peer.destroy());
+      peer.on('close', () => daemon.destroy());
+      daemon.write(`${line}\n`);
+      daemon.pipe(peer);
+    });
+  });
+  const host = channelHost(f, legacySocket);
+  try {
+    const first = f.monitorEvent('A queued monitor update.', 60_000);
+    await f.server.listen();
+    await new Promise<void>((resolve, reject) => {
+      legacy.once('error', reject);
+      legacy.listen(legacySocket, resolve);
+    });
+    await host.client.connect(host.transport);
+    const state = (id: string) =>
+      f.runtime
+        .listEvents({ sessionId: f.sessionId })
+        .find((event) => event.id === id)?.deliveryState;
+    await expect.poll(() => state(first.id)).toBe('claimed');
+    const second = f.monitorEvent('A later monitor update.', 60_000);
+    await expect.poll(() => state(second.id)).toBe('claimed');
+    expect(host.messages).toEqual([
+      expect.stringContaining('A queued monitor update.'),
+      expect.stringContaining('A later monitor update.'),
+    ]);
+    expect(
+      methods.filter((method) => method === 'hook.previewSelected'),
+    ).toHaveLength(1);
+    expect(methods).toContain('hook.reserve');
+    expect(methods).not.toContain('hook.reserveSelected');
+    expect(host.stderr().match(/using legacy delivery requests/g)).toHaveLength(
+      1,
+    );
+  } finally {
+    await host.client.close();
+    if (legacy.listening)
+      await new Promise<void>((resolve) => legacy.close(() => resolve()));
+    await f.server.close();
+    vi.unstubAllEnvs();
+    rmSync(f.workspace, { recursive: true, force: true });
+  }
+}, 10_000);
+
+it('keeps an idle channel session and its ephemeral watch active (002 §6.2)', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const f = fixture();
+  const host = channelHost(f);
+  const observe = vi.fn(async () => ({
+    observations: [
+      {
+        title: 'A watch observed an update.',
+        summary: 'The expected change arrived.',
+        snapshotText: 'changed',
+        objectKey: 'target',
+      },
+    ],
+  }));
+  try {
+    f.registry.register({
+      name: 'ephemeral-source',
+      scopeSchema: {
+        type: 'object',
+        properties: { target: { type: 'string' } },
+        required: ['target'],
+      },
+      observe,
+    });
+    f.runtime.declareEphemeralMonitor({
+      sessionId: f.sessionId,
+      source: 'ephemeral-source',
+      scope: { target: 'fixture' },
+    });
+    const preview = vi.spyOn(f.runtime, 'previewDelivery');
+    const session = () =>
+      f.runtime.listSessions().find(({ id }) => id === f.sessionId);
+    await f.server.listen();
+    await host.client.connect(host.transport);
+    await expect.poll(() => preview.mock.calls.length).toBeGreaterThan(1);
+    const previousPolls = preview.mock.calls.length;
+    const now = new Date(Math.floor(Date.now() / 1_000) * 1_000 + 31 * 60_000);
+    vi.setSystemTime(now);
+    await expect
+      .poll(() => preview.mock.calls.length)
+      .toBeGreaterThan(previousPolls);
+    expect(session()?.lastActiveAt).toEqual(now);
+    await f.runtime.tick(path.join(f.workspace, 'monitors'), f.workspace);
+    expect(session()?.status).toBe('active');
+    expect(f.runtime.listEphemeralMonitors(f.sessionId)).toHaveLength(1);
+    expect(observe).toHaveBeenCalledTimes(1);
+  } finally {
+    await host.client.close();
+    await f.server.close();
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+    rmSync(f.workspace, { recursive: true, force: true });
+  }
+}, 10_000);
+
+it('marks a leased channel reminder when high work settles after reservation (006 §5.5)', async () => {
+  const f = fixture();
+  const host = channelHost(f);
+  try {
+    f.monitorEvent('A normal update.', 60_000, 'normal');
+    const reserve = f.runtime.reserveDelivery.bind(f.runtime);
+    vi.spyOn(f.runtime, 'reserveDelivery').mockImplementationOnce((...args) => {
+      const reminder = reserve(...args);
+      expect(reminder?.claim.events).toEqual([]);
+      f.monitorEvent('A newly settled high update.', 60_000);
+      return reminder;
+    });
+    await f.server.listen();
+    await host.client.connect(host.transport);
+    await expect
+      .poll(() => host.messages[0])
+      .toContain(CHANNEL_DEFERRED_MARKER);
+    expect(host.messages[0]).toContain('Monitored changes are pending.');
+    await expect
+      .poll(() => host.messages[1])
+      .toContain('A newly settled high update.');
+  } finally {
+    await host.client.close();
+    await f.server.close();
+    vi.unstubAllEnvs();
+    rmSync(f.workspace, { recursive: true, force: true });
+  }
+}, 10_000);
 
 function textRoute(
   { socketPath, sessionId }: ReturnType<typeof fixture>,
@@ -116,11 +320,13 @@ function textRoute(
               measure('…') <= cap);
           return { fits, includedCount: fits ? events.length : 0 };
         },
-        render: (claim, _deferred, cap, measure) => {
+        render: (claim, moreDeferred, cap, measure) => {
           const body = claim.events.length ? text(claim.events) : claim.message;
           const footer = reminderFooter(claim.coalescedReminder);
           const [event] = claim.events;
-          const content = body + footer;
+          const pending =
+            !event && moreDeferred ? '\nMore work is pending.' : '';
+          const content = body + footer + pending;
           if (
             canTruncateSingleEvent &&
             event &&
@@ -155,6 +361,31 @@ function textRoute(
     );
   return { client, cycle, surface };
 }
+
+it('surfaces the measured reminder if the pending-work marker would exceed the cap (006 §2.2)', async () => {
+  const f = fixture();
+  try {
+    await f.server.listen();
+    f.monitorEvent('A normal update.', 60_000, 'normal');
+    const reserve = f.runtime.reserveDelivery.bind(f.runtime);
+    vi.spyOn(f.runtime, 'reserveDelivery').mockImplementationOnce((...args) => {
+      const reminder = reserve(...args);
+      expect(reminder?.claim.events).toEqual([]);
+      f.monitorEvent('New high work.', 60_000);
+      return reminder;
+    });
+    const { cycle, surface } = textRoute(f, { max: 30 });
+    await expect(cycle()).resolves.toBe('surfaced');
+    expect(surface).toHaveBeenCalledExactlyOnceWith({
+      content: 'Monitored changes are pending.',
+    });
+    await expect(cycle()).resolves.toBe('surfaced');
+    expect(surface).toHaveBeenLastCalledWith({ content: 'New high work.' });
+  } finally {
+    await f.server.close();
+    rmSync(f.workspace, { recursive: true, force: true });
+  }
+});
 
 it('leases the 2-byte event behind the 80-byte head on a 20-byte route (006 §2.2)', async () => {
   const f = fixture();
@@ -411,15 +642,10 @@ it('declines a reminder whose visible claim changed after sizing (006 §2.2)', a
 it.each(['before', 'after'] as const)(
   'reports an uncertain commit for a host-confirmed push when the daemon fails %s the write (006 §4.5.1)',
   async (failure) => {
-    const { workspace, socketPath, runtime, server, sessionId, monitorEvent } =
-      fixture();
-    const client = new Client({ name: 'delivery-fixture', version: '1.0.0' });
-    const dataHome = path.join(workspace, 'data');
-    vi.stubEnv('XDG_DATA_HOME', dataHome);
+    const f = fixture();
+    const { workspace, runtime, server, sessionId, monitorEvent } = f;
+    const host = channelHost(f);
     try {
-      const transcript = path.join(workspace, `${HOST_SESSION}.jsonl`);
-      writeFileSync(transcript, '');
-      recordHostTranscriptPath(HOST_SESSION, transcript);
       const event = monitorEvent('Host sees this update.', 60_000);
       const commit = runtime.commitDelivery.bind(runtime);
       const fault = vi
@@ -430,38 +656,9 @@ it.each(['before', 'after'] as const)(
         });
       await server.listen();
 
-      client.fallbackNotificationHandler = async ({ method, params }) => {
-        if (method !== 'notifications/claude/channel') return;
-        const { meta } = params as { meta: Record<string, string> };
-        const id = meta[CHANNEL_DELIVERY_ID_META_KEY];
-        if (id)
-          appendFileSync(transcript, channelTranscriptLine(HOST_SESSION, id));
-      };
-      const transport = new StdioClientTransport({
-        command: process.execPath,
-        args: [
-          path.resolve(import.meta.dirname, '../dist/index.cjs'),
-          'channel',
-          'serve',
-          '--host-session-id',
-          HOST_SESSION,
-          '--workspace',
-          workspace,
-          '--socket',
-          socketPath,
-          '--poll-ms',
-          '100',
-        ],
-        env: { XDG_DATA_HOME: dataHome },
-        stderr: 'pipe',
-      });
-      let stderr = '';
-      transport.stderr?.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString();
-      });
-      await client.connect(transport);
+      await host.client.connect(host.transport);
       await expect
-        .poll(() => stderr)
+        .poll(host.stderr)
         .toContain('push confirmed but the commit outcome is uncertain');
       await expect
         .poll(
@@ -478,7 +675,7 @@ it.each(['before', 'after'] as const)(
       ).toBe(failure === 'after' ? 'claimed' : 'unread');
     } finally {
       try {
-        await client.close();
+        await host.client.close();
         await server.close();
       } finally {
         vi.unstubAllEnvs();

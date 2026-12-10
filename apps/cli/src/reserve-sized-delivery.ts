@@ -75,6 +75,10 @@ export interface DeliveryReservationConstraints {
 /** The reservation operations used by the sizing loop (006 §5.5). @internal */
 export interface DeliveryReservationSource {
   previewDelivery(selection: DeliverySelection): Promise<DeliveryClaim | null>;
+  /** Undefined falls back to legacy sizing for a route that can use it. */
+  previewForSizing?(
+    selection: DeliverySelection,
+  ): Promise<DeliveryClaim | null | undefined>;
   previewEvents(selection: DeliverySelection): Promise<DeliveryEventSummary[]>;
   previewReminder(selection: DeliverySelection): Promise<string | undefined>;
   /** Apply eligibility and any event selection before leasing rows. */
@@ -193,10 +197,6 @@ async function reserveAndRecheck(
     release,
     untrack: trackHookReservation(release),
   };
-  if (constraints.expectedReminder && reservation.claim.events.length === 0) {
-    // Use the approved reminder rendering even if new work settles after the lease (006 §2.2).
-    return { ...lease, moreDeferred: false };
-  }
   try {
     const reservedIds = new Set(
       reservation.claim.events.map((event) => event.eventId),
@@ -294,13 +294,17 @@ export async function reserveSizedDeliveryForSelection(
     fit,
   }: BoundDeliverySizing,
 ): Promise<SizedDelivery | null> {
+  const needsSelectedReservation =
+    !selection.includeDirectPosts || selectWholeEvents;
   let forcedCap: number | undefined;
   for (let attempt = 1; attempt <= MAX_RESERVE_ATTEMPTS; attempt++) {
     const planned =
-      !selection.includeDirectPosts ||
-      reminderFits !== undefined ||
-      selectWholeEvents
-        ? await deadlineWait(client.previewDelivery(selection))
+      needsSelectedReservation || reminderFits
+        ? await deadlineWait(
+            needsSelectedReservation || !client.previewForSizing
+              ? client.previewDelivery(selection)
+              : client.previewForSizing(selection),
+          )
         : undefined;
     if (planned === null) return null;
     const [preview, reminder] = planned
@@ -311,9 +315,8 @@ export async function reserveSizedDeliveryForSelection(
             client.previewReminder(selection),
           ]),
         );
-    let expectedReminder: DeliveryClaim | null | undefined = reminderFits
-      ? null
-      : undefined;
+    let expectedReminder: DeliveryClaim | null | undefined =
+      reminderFits && planned ? null : undefined;
     if (reminderFits && planned?.events.length === 0) {
       if (!reminderFits(planned)) return null;
       expectedReminder = planned;

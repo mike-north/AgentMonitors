@@ -2490,7 +2490,8 @@ tab is killed, or the end hook never fires. For those cases the runtime defines 
 dormancy trigger by inactivity**:
 
 - A session's `lastActiveAt` advances whenever it is opened/resumed ([§6.1](#61-session-identity)) or
-  touched by a delivery claim (`touchSession`, [§9](#9-delivery-lifecycles)).
+  touched by a delivery claim or reservation. The channel also requests activity updates on idle
+  sizing previews ([§10.5](#105-exposed-socket-commands)).
 - On each tick, **before** evaluating monitors, the runtime transitions every `active` session in the
   ticked workspace whose `lastActiveAt` is at or before `now − DEFAULT_SESSION_DORMANCY_MS`
   (default **30 minutes**) to `status = 'dormant'` (setting `dormantAt`), via the same path as an
@@ -3173,7 +3174,8 @@ The complete dispatch table is in `apps/cli/src/daemon-methods.ts`.
 
 **Selected delivery reservations (_current_).** `hook.previewSelected` and
 `hook.reserveSelected` take the same session, lifecycle, and direct-post eligibility.
-The preview returns the current claim without leasing rows. Both methods MUST apply the
+The preview returns the current claim without leasing rows. It records session activity on an
+empty result when the caller supplies `touchSessionWhenIdle: true`. Both methods MUST apply the
 eligibility before making the lifecycle decision. For example, an excluded direct post
 does not hold a normal reminder.
 

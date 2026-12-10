@@ -122,10 +122,15 @@ on routes that support truncating a single event. For example, a 30-byte normal 
 available to other routes when the driver polls with a 20-byte cap. The reservation request
 identifies the approved reminder claim, including its unread counts. A changed reminder, a
 delivery that replaces the approved reminder, or a newly due unmeasured reminder stays unleased.
-An approved standalone reminder uses the measured rendering even if new work settles after its
-lease.
+If more high-priority work settles after the lease, the driver includes the pending-work marker
+when the rendered reminder still fits. Otherwise it uses the measured reminder.
 
-The driver uses the §5.5 sizing and recheck loop, then renders the accepted reservation once.
+The channel's sizing preview records session activity when no claim is available
+([002 §6.2](./002-runtime-delivery.md#62-per-session-dormancy-current)). When a running daemon
+rejects the selected-preview request as unsupported, the channel writes a compatibility
+diagnostic to stderr and uses the legacy preview and bounded reservation calls for that binding.
+
+The driver uses the §5.5 sizing and recheck loop, then renders the accepted reservation.
 It checks coverage and the content limit before preparing any offers. It prepares rendered
 direct posts before calling `surface`, as required by §4.5.1. Only `confirmed` authorizes commit.
 A failed or unconfirmed surface releases the reservation and leaves monitor work eligible for
@@ -1192,17 +1197,18 @@ which event blocks it presented when committing so that omitted post offers stay
 own, much larger content ceiling.** It is not exempt from boundedness — a coalesced high-urgency push previewed,
 sized, and rendered without limit would make a single `notifications/claude/channel` payload
 unbounded — but unlike the hook path it is not sizing to a single turn's context budget, so its
-ceiling is deliberately generous. `channel serve` previews the settled-high delivery
-(`previewSettledHighDeliveryClient`), sizes whole blocks via `packChannelEventsUnderCap`
-(`apps/cli/src/channel-render.ts`), and passes the result as `reserveDelivery`'s `maxEvents` before
-reserving — the identical pattern §5.5 describes above for the hook path, differing only in the block
-joiner (`\n\n`, no fixed header) and the deferral marker (bracket-free, since the channel sanitizes
-`<>[]` out of `content`, §4.6). A reminder claim (no settled-high events) needs no sizing and omits
-`maxEvents`, claiming the full claim exactly as before.
+ceiling is deliberately generous. `channel serve` previews the claim via `hook.previewSelected`,
+sizes whole high-priority blocks via `packChannelEventsUnderCap`
+(`apps/cli/src/channel-render.ts`), and passes the result as `hook.reserveSelected`'s `maxEvents`.
+For a standalone reminder it sends the measured claim (§2.2). With an older daemon that rejects
+`hook.previewSelected`, it uses `hook.preview`, `hook.previewReminder`, and `hook.reserve`.
+The channel's block joiner is `\n\n` with no fixed header. Its marker is bracket-free because the
+channel sanitizes `<>[]` out of `content` (§4.6).
 
-The channel uses the same post-reservation deferral rule as the hook. Both transports cover the
-over-cap race, a newly settled remainder, and a competing lease released during a reminder-only
-reservation in `channel-delivery-cycle.test.ts` and `hook-deliver-reserve.test.ts`.
+The channel rechecks for deferred work after leasing, including after a standalone reminder.
+The bounded sizing, recheck, and reminder deferral cases are covered by
+`channel-delivery-cycle.test.ts` and `delivery-core.integration.test.ts`. Hook cases are covered by
+`hook-deliver-reserve.test.ts`.
 
 **The single-event pathological case's marker differs from the deferred-remainder marker, because
 rendering — and therefore this mid-truncation — happens BEFORE the reservation is committed (issue

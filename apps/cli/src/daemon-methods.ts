@@ -472,10 +472,22 @@ export const daemonMethods = {
       }),
   ),
   'hook.previewSelected': method(
-    hookDeliverySelectionParamsSchema,
+    hookDeliverySelectionParamsSchema.extend({
+      touchSessionWhenIdle: z.boolean().optional(),
+    }),
     deliveryClaimReply.nullable(),
-    ({ sessionId, lifecycle, includeDirectPosts }, { runtime }) =>
-      runtime.previewDelivery(sessionId, lifecycle, includeDirectPosts),
+    (
+      {
+        sessionId,
+        lifecycle,
+        includeDirectPosts,
+        touchSessionWhenIdle = false,
+      },
+      { runtime },
+    ) =>
+      runtime.previewDelivery(sessionId, lifecycle, includeDirectPosts, {
+        touchSessionWhenIdle,
+      }),
   ),
   'hook.preparePosts': method(
     hookPreparePostsParamsSchema,
