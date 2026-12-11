@@ -1,6 +1,7 @@
 /** Persistence for one external receipt inside the store's owned transaction (002 §2.6.1). */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { types } from 'node:util';
+import { Buffer } from 'node:buffer';
+import { TextDecoder, types } from 'node:util';
 import { and, eq, lt } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import type { Database } from 'better-sqlite3';
@@ -15,6 +16,7 @@ import type {
   ExternalEventReceiptOperation,
   ExternalEventReceiptRecord,
 } from '../runtime/types.js';
+import { safeDiagnosticText } from '../runtime/diagnostic-text.js';
 import {
   EXTERNAL_EVENT_SCHEMA,
   isWellFormedExternalIdentity,
@@ -29,33 +31,30 @@ type ReceiptDb = BetterSQLite3Database<
 > & {
   $client: Database;
 };
-type ReceiptNumberColumn =
-  | 'objectSequence'
-  | 'attemptCount'
-  | 'acceptedAt'
-  | 'updatedAt'
-  | 'materializedAt'
-  | 'nextAttemptAt';
-type ReceiptRow = Omit<
-  typeof externalEventReceipts.$inferSelect,
-  ReceiptNumberColumn
-> &
-  Record<ReceiptNumberColumn, unknown>;
-type SequenceRow = Omit<
-  typeof externalObjectSequences.$inferSelect,
-  'highestSequence' | 'updatedAt'
-> & {
-  highestSequence: unknown;
-  updatedAt: unknown;
-};
+type ReceiptRow = typeof externalEventReceipts.$inferSelect;
+type RawReceiptRow = Record<keyof ReceiptRow, unknown>;
+type RawSequenceRow = Record<
+  keyof typeof externalObjectSequences.$inferSelect,
+  unknown
+>;
 type Route = Pick<ReceiptRow, 'workspaceIdentity' | 'monitorId' | 'source'>;
 type ReceiptKey = Route & Pick<ReceiptRow, 'upstreamEventId'>;
+type ReceiptStatusKey = Pick<Route, 'workspaceIdentity'> & {
+  receiptId: string;
+};
 type SequenceKey = Route & Pick<ReceiptRow, 'objectId'>;
 type SequenceReceipt = ReceiptKey &
   SequenceKey & { receiptId: string; objectSequence: number };
 
 const inFlightReceipts = new WeakMap<Database, Map<string, SequenceReceipt>>();
 const parseJson = JSON.parse;
+// A leading U+FEFF is part of the stored value, including when it is in a key.
+const storedTextDecoder = new TextDecoder('utf-8', {
+  fatal: true,
+  ignoreBOM: true,
+});
+const utf8ReceiptConnections = new WeakSet<Database>();
+const storedUlid = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
 const receiptCallback = new AsyncLocalStorage<{
   client: Database;
   active: boolean;
@@ -223,6 +222,70 @@ function invalidStoredReceipt(rule: string): never {
   throw new Error(`Stored external event receipt is invalid: ${rule}.`);
 }
 
+/** SQLite casts text to bytes in the database's declared encoding. @internal */
+function requireUtf8ReceiptStorage(client: Database): void {
+  if (utf8ReceiptConnections.has(client)) return;
+  if (client.pragma('encoding', { simple: true }) !== 'UTF-8') {
+    throw new Error('External receipt storage requires UTF-8 SQLite encoding.');
+  }
+  utf8ReceiptConnections.add(client);
+}
+
+const receiptTextColumns = {
+  id: 'id',
+  workspaceIdentity: 'workspace_identity',
+  monitorId: 'monitor_id',
+  source: 'source',
+  upstreamEventId: 'upstream_event_id',
+  semanticHash: 'semantic_hash',
+  objectId: 'object_id',
+  eventKind: 'event_kind',
+  changeKind: 'change_kind',
+  occurredAt: 'occurred_at',
+  outcome: 'outcome',
+  eventIds: 'event_ids',
+};
+const sequenceTextColumns = {
+  id: 'id',
+  workspaceIdentity: 'workspace_identity',
+  monitorId: 'monitor_id',
+  source: 'source',
+  objectId: 'object_id',
+  receiptId: 'receipt_id',
+  upstreamEventId: 'upstream_event_id',
+};
+
+/** Bypass the driver's replacement decoding while preserving NULL and rejecting other types. */
+function selectTextBytes(columns: Record<string, string>): string {
+  return Object.entries(columns)
+    .map(
+      ([key, column]) =>
+        `CASE typeof(${column}) WHEN 'text' THEN CAST(${column} AS BLOB) WHEN 'null' THEN NULL ELSE 0 END AS ${key}`,
+    )
+    .join(', ');
+}
+
+function readSqliteText(value: unknown, invalid: () => never): string {
+  if (!Buffer.isBuffer(value)) return invalid();
+  try {
+    return storedTextDecoder.decode(value);
+  } catch {
+    return invalid();
+  }
+}
+
+function readTextColumns<Key extends string>(
+  row: Record<NoInfer<Key>, unknown>,
+  columns: Record<Key, string>,
+  invalid: () => never,
+): Record<Key, string> {
+  const text = {} as Record<Key, string>;
+  for (const key of Object.keys(columns) as Key[]) {
+    text[key] = readSqliteText(row[key], invalid);
+  }
+  return text;
+}
+
 // Native statements use safeIntegers so SQLite INTEGER is distinguishable from REAL.
 function readSqliteCounter(value: unknown): number | undefined {
   return typeof value === 'bigint' &&
@@ -243,9 +306,15 @@ function readSqliteDate(value: unknown): Date | undefined {
     : undefined;
 }
 
-function readStoredReceipt(row: ReceiptRow): ExternalEventReceiptRecord {
+function readStoredReceipt(row: RawReceiptRow): {
+  receipt: ExternalEventReceiptRecord;
+  workspaceIdentity: string;
+  semanticHash: string;
+} {
   const {
     id: receiptId,
+    workspaceIdentity,
+    semanticHash,
     monitorId,
     source,
     upstreamEventId,
@@ -254,15 +323,22 @@ function readStoredReceipt(row: ReceiptRow): ExternalEventReceiptRecord {
     changeKind,
     occurredAt,
     outcome,
-    lastError,
-  } = row;
+    eventIds: encodedEventIds,
+  } = readTextColumns(row, receiptTextColumns, () =>
+    invalidStoredReceipt('text encoding or storage type'),
+  );
+  const lastError =
+    row.lastError === null
+      ? null
+      : readSqliteText(row.lastError, () =>
+          invalidStoredReceipt('retry state'),
+        );
   const objectSequence = readSqliteCounter(row.objectSequence);
   if (objectSequence === undefined) invalidStoredReceipt('object sequence');
   if (
-    !isIdentity(receiptId) ||
-    !isIdentity(row.workspaceIdentity) ||
-    typeof row.semanticHash !== 'string' ||
-    !/^[0-9a-f]{64}$/.test(row.semanticHash)
+    !storedUlid.test(receiptId) ||
+    !isIdentity(workspaceIdentity) ||
+    !/^[0-9a-f]{64}$/.test(semanticHash)
   ) {
     invalidStoredReceipt('identity or semantic hash');
   }
@@ -288,7 +364,7 @@ function readStoredReceipt(row: ReceiptRow): ExternalEventReceiptRecord {
   const attemptCount = readSqliteCounter(row.attemptCount);
   if (
     attemptCount === undefined ||
-    (lastError !== null && typeof lastError !== 'string')
+    (lastError !== null && safeDiagnosticText(lastError) !== lastError)
   ) {
     invalidStoredReceipt('retry state');
   }
@@ -309,8 +385,7 @@ function readStoredReceipt(row: ReceiptRow): ExternalEventReceiptRecord {
 
   let eventIds: string[] | undefined;
   try {
-    if (typeof row.eventIds === 'string')
-      eventIds = readEventIds(parseJson(row.eventIds));
+    eventIds = readEventIds(parseJson(encodedEventIds));
   } catch {
     invalidStoredReceipt('event IDs');
   }
@@ -346,54 +421,82 @@ function readStoredReceipt(row: ReceiptRow): ExternalEventReceiptRecord {
     }
   }
   return {
-    receiptId,
-    monitorId,
-    source,
-    upstreamEventId,
-    objectId,
-    objectSequence,
-    eventKind,
-    changeKind,
-    occurredAt,
-    outcome,
-    eventIds,
-    attemptCount,
-    lastError,
-    nextAttemptAt,
-    acceptedAt,
-    materializedAt,
-    updatedAt,
+    workspaceIdentity,
+    semanticHash,
+    receipt: {
+      receiptId,
+      monitorId,
+      source,
+      upstreamEventId,
+      objectId,
+      objectSequence,
+      eventKind,
+      changeKind: validation.envelope.changeKind,
+      occurredAt,
+      outcome,
+      eventIds,
+      attemptCount,
+      lastError,
+      nextAttemptAt,
+      acceptedAt,
+      materializedAt,
+      updatedAt,
+    },
   };
 }
 
-const receiptSelection = `SELECT id, workspace_identity AS workspaceIdentity, monitor_id AS monitorId,
-  source, upstream_event_id AS upstreamEventId, semantic_hash AS semanticHash, object_id AS objectId,
-  object_sequence AS objectSequence, event_kind AS eventKind, change_kind AS changeKind,
-  occurred_at AS occurredAt, outcome, event_ids AS eventIds, attempt_count AS attemptCount,
-  last_error AS lastError, next_attempt_at AS nextAttemptAt, accepted_at AS acceptedAt,
+const receiptSelection = `SELECT ${selectTextBytes({ ...receiptTextColumns, lastError: 'last_error' })},
+  object_sequence AS objectSequence, attempt_count AS attemptCount,
+  next_attempt_at AS nextAttemptAt, accepted_at AS acceptedAt,
   materialized_at AS materializedAt, updated_at AS updatedAt FROM external_event_receipts`;
 
-function findStoredReceipt(client: Database, key: ReceiptKey | string) {
+function findStoredReceipt(
+  client: Database,
+  key: ReceiptKey | ReceiptStatusKey,
+) {
   const row =
-    typeof key === 'string'
+    'receiptId' in key
       ? client
-          .prepare<[string], ReceiptRow>(`${receiptSelection} WHERE id = ?`)
+          .prepare<
+            [ReceiptStatusKey],
+            RawReceiptRow
+          >(`${receiptSelection} WHERE workspace_identity COLLATE BINARY = @workspaceIdentity AND id COLLATE BINARY = @receiptId`)
           .safeIntegers()
           .get(key)
       : client
-          .prepare<[ReceiptKey], ReceiptRow>(
+          .prepare<[ReceiptKey], RawReceiptRow>(
             `${receiptSelection}
-        WHERE workspace_identity = @workspaceIdentity AND monitor_id = @monitorId
+        WHERE workspace_identity COLLATE BINARY = @workspaceIdentity AND monitor_id = @monitorId
           AND source = @source AND upstream_event_id = @upstreamEventId`,
           )
           .safeIntegers()
           .get(key);
   if (!row) return undefined;
-  return {
-    receipt: readStoredReceipt(row),
-    workspaceIdentity: row.workspaceIdentity,
-    semanticHash: row.semanticHash,
-  };
+  requireUtf8ReceiptStorage(client);
+  const stored = readStoredReceipt(row);
+  if (
+    stored.workspaceIdentity !== key.workspaceIdentity ||
+    ('receiptId' in key && stored.receipt.receiptId !== key.receiptId)
+  ) {
+    return undefined;
+  }
+  return stored;
+}
+
+/** Read one exact workspace's compact receipt through the shared raw-row decoder. @internal */
+export function readExternalEventReceiptStatus(
+  client: Database,
+  workspaceIdentity: string,
+  receiptId: string,
+): ExternalEventReceiptRecord | null {
+  if (!isIdentity(workspaceIdentity) || !isIdentity(receiptId)) {
+    throw new TypeError(
+      'External event receipt lookup requires nonempty, well-formed Unicode identifiers.',
+    );
+  }
+  return (
+    findStoredReceipt(client, { workspaceIdentity, receiptId })?.receipt ?? null
+  );
 }
 
 const storedEnvelopeFields = [
@@ -433,31 +536,49 @@ function invalidStoredSequence(): never {
   throw new Error('Stored external object sequence is invalid.');
 }
 
+const sequenceSelection = `SELECT ${selectTextBytes(sequenceTextColumns)},
+  highest_sequence AS highestSequence, updated_at AS updatedAt FROM external_object_sequences
+  WHERE workspace_identity COLLATE BINARY = @workspaceIdentity AND monitor_id = @monitorId
+    AND source = @source AND object_id = @objectId`;
+
 /** Validate a mark against its stored receipt or matching in-flight reservation on this connection. @internal */
 export function readExternalObjectSequence(client: Database, key: SequenceKey) {
-  const row = client
-    .prepare<[SequenceKey], SequenceRow>(
-      `SELECT id, workspace_identity AS workspaceIdentity,
-    monitor_id AS monitorId, source, object_id AS objectId, highest_sequence AS highestSequence,
-    receipt_id AS receiptId, upstream_event_id AS upstreamEventId, updated_at AS updatedAt
-    FROM external_object_sequences WHERE workspace_identity = @workspaceIdentity AND monitor_id = @monitorId
-      AND source = @source AND object_id = @objectId`,
-    )
+  if (
+    !isIdentity(key.workspaceIdentity) ||
+    !isIdentity(key.monitorId) ||
+    !isIdentity(key.source) ||
+    !isIdentity(key.objectId)
+  ) {
+    throw new TypeError(
+      'External object sequence lookup requires nonempty, well-formed Unicode identifiers.',
+    );
+  }
+  const raw = client
+    .prepare<[SequenceKey], RawSequenceRow>(sequenceSelection)
     .safeIntegers()
     .get(key);
-  if (!row) return undefined;
-  const highestSequence = readSqliteCounter(row.highestSequence);
-  const updatedAt = readSqliteDate(row.updatedAt);
+  if (!raw) return undefined;
+  requireUtf8ReceiptStorage(client);
+  const row = readTextColumns(raw, sequenceTextColumns, invalidStoredSequence);
+  const highestSequence = readSqliteCounter(raw.highestSequence);
+  const updatedAt = readSqliteDate(raw.updatedAt);
   if (
-    !isIdentity(row.id) ||
-    !isIdentity(row.receiptId) ||
+    row.workspaceIdentity !== key.workspaceIdentity ||
+    row.monitorId !== key.monitorId ||
+    row.source !== key.source ||
+    row.objectId !== key.objectId ||
+    !storedUlid.test(row.id) ||
+    !storedUlid.test(row.receiptId) ||
     !isIdentity(row.upstreamEventId) ||
     highestSequence === undefined ||
     !updatedAt
   ) {
     invalidStoredSequence();
   }
-  const stored = findStoredReceipt(client, row.receiptId);
+  const stored = findStoredReceipt(client, {
+    workspaceIdentity: row.workspaceIdentity,
+    receiptId: row.receiptId,
+  });
   const receipt: SequenceReceipt | undefined = stored
     ? { ...stored.receipt, workspaceIdentity: stored.workspaceIdentity }
     : client.inTransaction
@@ -473,6 +594,15 @@ export function readExternalObjectSequence(client: Database, key: SequenceKey) {
     receipt.objectId !== row.objectId ||
     receipt.upstreamEventId !== row.upstreamEventId ||
     receipt.objectSequence !== highestSequence
+  ) {
+    invalidStoredSequence();
+  }
+  // An enclosing reservation is pending only while its globally unique receipt ID is absent.
+  if (
+    !stored &&
+    client
+      .prepare<[string]>('SELECT 1 FROM external_event_receipts WHERE id = ?')
+      .get(row.receiptId)
   ) {
     invalidStoredSequence();
   }
@@ -555,6 +685,7 @@ export function writeExternalReceipt(
   const key = { workspaceIdentity, monitorId, source, upstreamEventId };
   const identity = receiptIdentity(key);
   const client = db.$client;
+  requireUtf8ReceiptStorage(client);
   const inFlight =
     inFlightReceipts.get(client) ?? new Map<string, SequenceReceipt>();
   if (inFlight.has(identity)) {
@@ -605,7 +736,7 @@ export function writeExternalReceipt(
         updatedAt: acceptedAt,
       })
       .run();
-    const stored = findStoredReceipt(client, receiptId);
+    const stored = findStoredReceipt(client, { workspaceIdentity, receiptId });
     if (!stored) throw new Error('External event receipt was not persisted.');
     if (
       stored.semanticHash !== semanticHash ||

@@ -54,6 +54,8 @@ import type { RuntimeDb } from '../storage/db.js';
 import {
   assertLiveReceiptTransaction,
   prepareExternalReceipt,
+  readExternalEventReceiptStatus,
+  readExternalObjectSequence,
   writeExternalReceipt,
 } from '../external-ingress/receipt.js';
 import {
@@ -83,6 +85,8 @@ import type {
   ExternalEventReceiptDecision,
   ExternalEventReceiptInput,
   ExternalEventReceiptOperation,
+  ExternalEventReceiptRecord,
+  ExternalObjectSequenceRecord,
   MonitorEventRecord,
   MonitorDeliveryProjection,
   MonitorDeliveryState,
@@ -641,6 +645,53 @@ export class RuntimeStore {
     return runRuntimeTransaction(this, () =>
       writeExternalReceipt(db, prepared, operation),
     );
+  }
+
+  /**
+   * Read compact receipt metadata for one exact workspace and receipt ID.
+   * A missing receipt or a receipt in another workspace returns `null`.
+   * @throws Error for a malformed lookup identifier or a corrupt matching row.
+   */
+  externalEventReceiptStatus(
+    workspaceIdentity: string,
+    receiptId: string,
+  ): ExternalEventReceiptRecord | null {
+    return readExternalEventReceiptStatus(
+      asInternalDb(this.db).$client,
+      workspaceIdentity,
+      receiptId,
+    );
+  }
+
+  /**
+   * Read the high-water mark for one exact workspace, monitor, source, and object.
+   * The result is `null` when that route has no mark. A callback on the same
+   * connection can read its enclosing operation's matching reservation.
+   * @throws Error for a malformed lookup identifier or an invalid mark or receipt.
+   */
+  externalObjectSequence(
+    workspaceIdentity: string,
+    monitorId: string,
+    source: string,
+    objectId: string,
+  ): ExternalObjectSequenceRecord | null {
+    const client = asInternalDb(this.db).$client;
+    const route = { workspaceIdentity, monitorId, source, objectId };
+    // The two rows must be read from the same SQLite snapshot (002 §2.6.2).
+    return client
+      .transaction(() => {
+        const mark = readExternalObjectSequence(client, route);
+        if (!mark) return null;
+        const { highestSequence, receiptId, upstreamEventId, updatedAt } = mark;
+        return {
+          ...route,
+          highestSequence,
+          receiptId,
+          upstreamEventId,
+          updatedAt,
+        };
+      })
+      .deferred();
   }
 
   openSession(input: OpenSessionInput): AgentSessionRecord {

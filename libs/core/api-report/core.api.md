@@ -640,6 +640,18 @@ export type ExternalJsonValue = null | boolean | number | string | ExternalJsonV
     [key: string]: ExternalJsonValue;
 };
 
+// @public
+export interface ExternalObjectSequenceRecord {
+    highestSequence: number;
+    monitorId: string;
+    objectId: string;
+    receiptId: string;
+    source: string;
+    updatedAt: Date;
+    upstreamEventId: string;
+    workspaceIdentity: string;
+}
+
 // @public (undocumented)
 export function fingerprintText(content: string): string;
 
@@ -1665,6 +1677,8 @@ export class RuntimeStore {
     // @internal
     endPostResurfacing(sessionId: string, eventId: string): void;
     enqueueMaterializationRetries(inputs: EnqueueMaterializationRetryInput[], now?: Date): MaterializationRetryRecord[];
+    externalEventReceiptStatus(workspaceIdentity: string, receiptId: string): ExternalEventReceiptRecord | null;
+    externalObjectSequence(workspaceIdentity: string, monitorId: string, source: string, objectId: string): ExternalObjectSequenceRecord | null;
     findEphemeralMonitorById(id: string): EphemeralMonitorRecord | null;
     findSessionById(id: string): AgentSessionRecord | null;
     // (undocumented)

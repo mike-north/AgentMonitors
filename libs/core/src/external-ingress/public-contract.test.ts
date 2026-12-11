@@ -177,7 +177,7 @@ describe('public external receipt operation', () => {
     expect(docs).toContain('The caller must keep all durable work synchronous');
   });
 
-  it('accepts and replays with the ESM and CJS entry points', () => {
+  it('accepts, replays, and reads receipts and sequences with both entry points', () => {
     const cjs = createRequire(import.meta.url)(
       '@agentmonitors/core',
     ) as typeof core;
@@ -194,6 +194,39 @@ describe('public external receipt operation', () => {
           throw new Error('unexpected work');
         }),
       ).toEqual({ decision: 'duplicate', receipt: first.receipt });
+      const {
+        workspaceIdentity,
+        envelope: {
+          monitorId,
+          source,
+          objectId,
+          objectSequence,
+          upstreamEventId,
+        },
+      } = receiptInput();
+      expect(
+        store.externalEventReceiptStatus(
+          workspaceIdentity,
+          first.receipt.receiptId,
+        ),
+      ).toEqual(first.receipt);
+      expect(
+        store.externalObjectSequence(
+          workspaceIdentity,
+          monitorId,
+          source,
+          objectId,
+        ),
+      ).toEqual({
+        workspaceIdentity,
+        monitorId,
+        source,
+        objectId,
+        highestSequence: objectSequence,
+        receiptId: first.receipt.receiptId,
+        upstreamEventId,
+        updatedAt: first.receipt.updatedAt,
+      });
     }
   });
 
@@ -204,6 +237,7 @@ describe('public external receipt operation', () => {
         ExternalEventEnvelope, ExternalEventReceiptCompletion, ExternalEventReceiptContext,
         ExternalEventReceiptDecision, ExternalEventReceiptInput, ExternalEventReceiptOperation,
         ExternalEventReceiptOutcome, ExternalEventReceiptRecord,
+        ExternalObjectSequenceRecord,
       } from '@agentmonitors/core';
       type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
       const envelope: Same<ExternalEventReceiptInput['envelope'], ExternalEventEnvelope> = true;
@@ -212,6 +246,11 @@ describe('public external receipt operation', () => {
       const outcome: Same<ExternalEventReceiptRecord['outcome'], ExternalEventReceiptOutcome> = true;
       const exactOutcome: Same<ExternalEventReceiptOutcome, 'materialized' | 'held' | 'suppressed' | 'stale' | 'failed'> = true;
       const decisions: Same<ExternalEventReceiptDecision['decision'], 'accepted' | 'duplicate' | 'conflict'> = true;
+      const receiptQuery: Same<ReturnType<RuntimeStore['externalEventReceiptStatus']>, ExternalEventReceiptRecord | null> = true;
+      const sequenceQuery: Same<ReturnType<RuntimeStore['externalObjectSequence']>, ExternalObjectSequenceRecord | null> = true;
+      const sequenceKeys: Same<keyof ExternalObjectSequenceRecord, 'workspaceIdentity' | 'monitorId' | 'source' | 'objectId' | 'highestSequence' | 'receiptId' | 'upstreamEventId' | 'updatedAt'> = true;
+      const sequenceTime: Same<ExternalObjectSequenceRecord['updatedAt'], Date> = true;
+      const sequenceNumber: Same<ExternalObjectSequenceRecord['highestSequence'], number> = true;
       const store = new RuntimeStore(createDb(':memory:'));
       declare const input: ExternalEventReceiptInput;
       const result: ExternalEventReceiptDecision = store.withExternalEventReceipt(input, ({ receiptId, acceptedAt }) => {
@@ -232,6 +271,10 @@ describe('public external receipt operation', () => {
       const thenable = { outcome: 'held' as const, then() {} };
       // @ts-expect-error A synchronous-looking completion cannot also be a thenable.
       store.withExternalEventReceipt(input, () => thenable);
+      // @ts-expect-error A receipt lookup must name a workspace and a receipt ID.
+      store.externalEventReceiptStatus('receipt-id');
+      // @ts-expect-error A sequence lookup must name all four dimensions.
+      store.externalObjectSequence('/ws', 'monitor', 'source');
     `);
     expect(
       diagnostics.map((d) =>
