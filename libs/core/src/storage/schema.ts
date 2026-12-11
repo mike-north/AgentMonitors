@@ -1,4 +1,9 @@
-import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import {
+  integer,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/sqlite-core';
 
 export const urgencyValues = ['low', 'normal', 'high'] as const;
 
@@ -146,6 +151,68 @@ export const materializationRetryOutbox = sqliteTable(
      */
     admissionSequence: integer('admission_sequence'),
   },
+);
+
+/** Compact idempotency receipts for source-neutral external events (002 §15). @internal */
+export const externalEventReceipts = sqliteTable(
+  'external_event_receipts',
+  {
+    id: text('id').primaryKey(),
+    workspaceIdentity: text('workspace_identity').notNull(),
+    monitorId: text('monitor_id').notNull(),
+    source: text('source').notNull(),
+    upstreamEventId: text('upstream_event_id').notNull(),
+    semanticHash: text('semantic_hash').notNull(),
+    objectId: text('object_id').notNull(),
+    objectSequence: integer('object_sequence').notNull(),
+    eventKind: text('event_kind').notNull(),
+    changeKind: text('change_kind', {
+      enum: ['created', 'modified', 'deleted', 'descoped'],
+    }).notNull(),
+    occurredAt: text('occurred_at').notNull(),
+    outcome: text('outcome', {
+      enum: ['materialized', 'held', 'suppressed', 'stale', 'failed'],
+    }).notNull(),
+    eventIds: text('event_ids').notNull().default('[]'),
+    attemptCount: integer('attempt_count').notNull().default(0),
+    lastError: text('last_error'),
+    nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }),
+    acceptedAt: integer('accepted_at', { mode: 'timestamp' }).notNull(),
+    materializedAt: integer('materialized_at', { mode: 'timestamp' }),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_external_event_receipt_key').on(
+      table.workspaceIdentity,
+      table.monitorId,
+      table.source,
+      table.upstreamEventId,
+    ),
+  ],
+);
+
+/** Highest accepted producer sequence for one external source object (002 §15). @internal */
+export const externalObjectSequences = sqliteTable(
+  'external_object_sequences',
+  {
+    id: text('id').primaryKey(),
+    workspaceIdentity: text('workspace_identity').notNull(),
+    monitorId: text('monitor_id').notNull(),
+    source: text('source').notNull(),
+    objectId: text('object_id').notNull(),
+    highestSequence: integer('highest_sequence').notNull(),
+    receiptId: text('receipt_id').notNull(),
+    upstreamEventId: text('upstream_event_id').notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_external_object_sequence_key').on(
+      table.workspaceIdentity,
+      table.monitorId,
+      table.source,
+      table.objectId,
+    ),
+  ],
 );
 
 /**

@@ -191,6 +191,51 @@ const migrations = [
     version: 3,
     apply: createWorkspaceCommandJournal,
   },
+  {
+    version: 4,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Receipt and sequence storage is independent of source checkpoints (002 §15).
+      sqlite.exec(`
+        CREATE TABLE external_event_receipts (
+          id TEXT PRIMARY KEY NOT NULL,
+          workspace_identity TEXT NOT NULL,
+          monitor_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          upstream_event_id TEXT NOT NULL,
+          semantic_hash TEXT NOT NULL,
+          object_id TEXT NOT NULL,
+          object_sequence INTEGER NOT NULL,
+          event_kind TEXT NOT NULL,
+          change_kind TEXT NOT NULL,
+          occurred_at TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          event_ids TEXT NOT NULL DEFAULT '[]',
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          next_attempt_at INTEGER,
+          accepted_at INTEGER NOT NULL,
+          materialized_at INTEGER,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_external_event_receipt_key
+          ON external_event_receipts (workspace_identity, monitor_id, source, upstream_event_id);
+
+        CREATE TABLE external_object_sequences (
+          id TEXT PRIMARY KEY NOT NULL,
+          workspace_identity TEXT NOT NULL,
+          monitor_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          object_id TEXT NOT NULL,
+          highest_sequence INTEGER NOT NULL,
+          receipt_id TEXT NOT NULL,
+          upstream_event_id TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_external_object_sequence_key
+          ON external_object_sequences (workspace_identity, monitor_id, source, object_id);
+      `);
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';

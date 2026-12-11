@@ -155,7 +155,7 @@ it('keeps an older process writable while upgrading and sees its later admission
     expect((await once(child, 'message'))[0]).toBe('open');
     const journal = openJournal();
     const current = workspaceReader();
-    expect(recordedMigrationVersions(current)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(current)).toEqual([1, 2, 3, 4]);
     expect(lives(current)).toEqual([]);
 
     const admitted = once(child, 'message');
@@ -369,7 +369,7 @@ it('reports a failed legacy read as incomplete and leaves the workspace usable',
     ],
   });
   const current = workspaceReader();
-  expect(recordedMigrationVersions(current)).toEqual([1, 2, 3]);
+  expect(recordedMigrationVersions(current)).toEqual([1, 2, 3, 4]);
   expect(lives(current)).toEqual([mark.AGENTMONITORS_COMMAND_LIFE]);
   expect(readFileSync(`${filename}.commands.sqlite`, 'utf8')).toBe(
     'invalid sidecar',
@@ -618,7 +618,7 @@ it.skipIf(process.platform === 'win32')(
 
     const journal = openJournal();
     const current = workspaceReader();
-    expect(recordedMigrationVersions(current)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(current)).toEqual([1, 2, 3, 4]);
     expect(lives(current)).toEqual([legacyLife]);
     expect(
       current.prepare('SELECT pid FROM command_pids').pluck().all(),

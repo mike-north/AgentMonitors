@@ -252,6 +252,8 @@ const IDENTIFIER_FIELDS = [
   'objectId',
   'eventKind',
 ] as const;
+/** In Unicode mode, paired surrogates are matched as a single code point. */
+const LONE_SURROGATE = /[\uD800-\uDFFF]/u;
 /**
  * The exhaustive record binds validation to the closed v1 field type without
  * exposing an internal tuple in the package declaration rollup. Internal
@@ -472,6 +474,13 @@ export function validateExternalEventEnvelope(
       return failure(
         'payload_too_large',
         `Event envelope field "${field}" is too large.`,
+      );
+    }
+    // SQLite text binding must preserve the admitted identifier exactly (002 §2.6).
+    if (apply(regexpExec, LONE_SURROGATE, [value]) !== null) {
+      return failure(
+        'invalid_envelope',
+        `Event envelope field "${field}" must be well-formed Unicode.`,
       );
     }
   }

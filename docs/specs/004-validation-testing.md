@@ -815,9 +815,37 @@ from [002 §2.6](./002-runtime-delivery.md#26-source-neutral-external-event-cont
 unknown fields, custom/accessor objects, cycles, sparse arrays, invalid timestamps, and unsafe or
 non-finite numbers. Validation errors contain only stable safe text and never echo external state.
 
-This surface currently proves the public contract only. A later change adds receipt persistence and
-the runtime mutation boundary; callers cannot ingest an envelope through the runtime, daemon, or CLI
-yet.
+Identifier tests require each of `monitorId`, `source`, `upstreamEventId`, `objectId`, and
+`eventKind` to refuse both lone high and lone low UTF-16 surrogates with permanent
+`invalid_envelope`, without echoing the input. A valid astral character and literal U+FFFD
+pass through unchanged. In `scope` and `state`, distinct lone surrogates and U+FFFD remain
+distinct after admission and produce different semantic hashes.
+
+The public envelope contract and the [receipt storage schema](./002-runtime-delivery.md#external-ingress-receipts-current-schema-target-reads-and-writes)
+are current. Receipt writes and queries and the runtime mutation boundary remain target behavior.
+
+The receipt schema requires the following on-disk scenarios:
+
+- **Fresh shape.** Both tables have the specified columns and defaults. Each named unique index
+  rejects a duplicate key and allows a change to any single key column. The primary keys reject
+  `NULL`. Both raw SQLite and Drizzle inserts default `event_ids` to `[]`. Timestamp columns
+  round-trip as epoch seconds, and `occurred_at` preserves its text.
+- **Version-3 upgrade.** Opening a database that holds archived inbox, checkpoint, event, and
+  command journal rows creates both empty tables and their indexes, preserves existing rows and
+  schema objects, and records version 4 once. A current database reopens with the same schema and ledger.
+- **Rollback.** A conflicting name on the last index creation leaves version 3, its rows and schema
+  unchanged. A pre-ledger database with the same conflict commits the baseline, inbox archive, and
+  command journal before the receipt migration rolls back. Removing the conflict allows the receipt
+  migration to complete.
+- **Concurrent open.** Several independent processes start together against one fresh database and
+  again against one version-3 database. Each succeeds and sees both tables and indexes and exactly one
+  record per migration. The final file passes `integrity_check` in WAL mode and retains prior events
+  and archived inbox and command life rows.
+- **Separation.** The `monitor_state` columns are unchanged and no foreign keys or triggers link the
+  tables. Writes on either side leave the other side unchanged.
+
+The schema scenarios are verified in `libs/core/src/storage/db.migration.test.ts` and
+`libs/core/src/external-ingress/schema.test.ts`.
 
 **Verified in:** `libs/core/src/external-ingress/json.test.ts`, `contract.test.ts`,
 `contract-boundaries.test.ts`, `admission-safety.test.ts`, and `public-contract.test.ts`.
@@ -956,10 +984,10 @@ rows, indexes, trigger definitions and metadata; tests inject real SQLite DDL ra
 than a fabricated error or public fault-injection API.
 
 Workspace schema ledger tests (002 §3.2) require a fresh open and each released shape to reach the
-current version. Fresh databases and databases upgraded from versions 1 and 2 converge on the same
-version 3 schema. A version 1 upgrade archives the inbox and creates the command journal. Queued
-and acknowledged rows retain every value in `legacy_inbox_items`, and sessions, events and
-delivery rows survive. Replaying pre-ledger startup
+current version. Fresh databases and databases upgraded from versions 1, 2, and 3 converge on the
+same version 4 schema. A version 1 upgrade archives the inbox, creates the command journal, and
+installs receipt storage. Queued and acknowledged rows retain every value in `legacy_inbox_items`,
+and sessions, events and delivery rows survive. Replaying pre-ledger startup
 DDL can recreate an empty `inbox_items` table alongside the archive, with primary-key indexes for
 both tables and retained named indexes still attached to the archive. The current opener leaves
 both tables as it found them.
@@ -968,6 +996,8 @@ the upgrade. The refusal identifies the path, names, types and recovery while pr
 rows, journal mode and ledger. The same file upgrades once the operator resolves the collision
 and preserves its dependent objects. A same-named trigger survives the upgrade and still fires on
 updates to the archive.
+Version-3 databases gain empty receipt tables while retaining the inbox archive, runtime rows, and
+command journal.
 Pre-ledger databases with arbitrary SQLite `user_version` values retain their headers and rows.
 A case-insensitive ledger name collision with an incompatible schema is refused without changing
 the operator table, workspace schema, or retained rows. A correctly shaped ledger with a

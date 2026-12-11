@@ -1,22 +1,38 @@
 import type { Database } from 'better-sqlite3';
 
-/** Derive a pre-ledger fixture before restoring the released table shapes (004 §3.4). @internal */
-export function restoreUnversionedDatabase(client: Database): void {
-  restoreVersionTwoDatabase(client);
+/** Undo receipt storage while retaining the command journal (004 §2.15). @internal */
+export function restoreVersionThreeDatabase(client: Database): void {
   client.exec(`
-    ALTER TABLE legacy_inbox_items RENAME TO inbox_items;
-    DROP TABLE agentmonitors_migrations;
+    DROP TABLE external_event_receipts;
+    DROP TABLE external_object_sequences;
+    DELETE FROM agentmonitors_migrations WHERE version = 4;
   `);
 }
 
 /** Undo the journal migration while retaining the inbox archive (002 §3.2). @internal */
 export function restoreVersionTwoDatabase(client: Database): void {
+  restoreVersionThreeDatabase(client);
   client.exec(`
     DROP TABLE command_lives;
     DROP TABLE command_pids;
     DROP TABLE restart_sweeps;
     DELETE FROM agentmonitors_migrations WHERE version = 3;
   `);
+}
+
+/** Restore the baseline ledger schema before archiving the inbox (004 §3.4). @internal */
+export function restoreVersionOneDatabase(client: Database): void {
+  restoreVersionTwoDatabase(client);
+  client.exec(`
+    ALTER TABLE legacy_inbox_items RENAME TO inbox_items;
+    DELETE FROM agentmonitors_migrations WHERE version = 2;
+  `);
+}
+
+/** Derive a pre-ledger fixture before restoring the released table shapes (004 §3.4). @internal */
+export function restoreUnversionedDatabase(client: Database): void {
+  restoreVersionOneDatabase(client);
+  client.exec('DROP TABLE agentmonitors_migrations');
 }
 
 /** Read the ordered migrations recorded by the workspace (004 §3.4). @internal */

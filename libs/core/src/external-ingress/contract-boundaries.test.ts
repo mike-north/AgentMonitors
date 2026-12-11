@@ -94,6 +94,31 @@ describe('external ingress exact boundaries', () => {
     }
   });
 
+  it.each([
+    'monitorId',
+    'source',
+    'upstreamEventId',
+    'objectId',
+    'eventKind',
+  ] as const)('requires well-formed Unicode in %s', (field) => {
+    for (const surrogate of ['\ud800', '\udfff']) {
+      const error = expectError(
+        envelope({ [field]: `producer-private-${surrogate}` }),
+        'invalid_envelope',
+      );
+      expect(error.message).not.toContain('producer-private');
+      expect(error.message).not.toContain(surrogate);
+    }
+    for (const value of ['build-🚀', 'build-\ufffd']) {
+      const result = validateExternalEventEnvelope(
+        envelope({ [field]: value }),
+      );
+      expect(result.success).toBe(true);
+      if (!result.success) throw new Error(result.error.message);
+      expect(result.envelope[field]).toBe(value);
+    }
+  });
+
   it('enforces exact multibyte token, scope-key, and scope-value limits', () => {
     expect(
       validateExternalEventEnvelope(
@@ -247,6 +272,21 @@ describe('external ingress exact boundaries', () => {
 });
 
 describe('external ingress semantic identity', () => {
+  it.each(['scope', 'state'] as const)(
+    'preserves lone surrogates in %s and hashes them distinctly',
+    (field) => {
+      const hashes = ['\ud800', '\ud801', '\ufffd'].map((value) => {
+        const input = envelope({ [field]: { label: value } });
+        const result = validateExternalEventEnvelope(input);
+        expect(result.success).toBe(true);
+        if (!result.success) throw new Error(result.error.message);
+        expect(result.envelope[field]).toEqual({ label: value });
+        return externalEventSemanticHash(result.envelope);
+      });
+      expect(new Set(hashes).size).toBe(3);
+    },
+  );
+
   it('hashes every field except resumeToken with canonical object-key order', () => {
     const base = envelope({
       scope: { z: 'last', a: ['two', 'one'] },
