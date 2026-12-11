@@ -23,7 +23,8 @@
  * @see ../runtime/store.ts (getMonitorState/setMonitorState keying)
  * @see docs/specs/002-runtime-delivery.md §3 (Persisted Monitor State), §4.4
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -32,6 +33,8 @@ import { createDb } from './db.js';
 import {
   recordedMigrationVersions,
   restoreUnversionedDatabase,
+  restoreVersionOneDatabase,
+  restoreVersionThreeDatabase,
   restoreVersionTwoDatabase,
 } from './fixtures/unversioned-database.js';
 import { RuntimeStore } from '../runtime/store.js';
@@ -510,27 +513,25 @@ function migrationClient(dbPath: string): Database.Database {
 /** Restore version 1 while keeping the exact table shape used by the ledger baseline. */
 function versionOneClient(dbPath: string): Database.Database {
   const client = migrationClient(dbPath);
-  restoreVersionTwoDatabase(client);
-  client.exec(`
-    ALTER TABLE legacy_inbox_items RENAME TO inbox_items;
-    DELETE FROM agentmonitors_migrations WHERE version = 2;
-  `);
+  restoreVersionOneDatabase(client);
   return client;
 }
 
 describe('workspace schema ledger (002 §3.2)', () => {
-  it('commits all three migrations on a fresh database and reopens without schema changes', () => {
+  it('commits all four migrations on a fresh database and reopens without schema changes', () => {
     const filename = tempDbPath();
     const first = migrationClient(filename);
-    expect(recordedMigrationVersions(first)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(first)).toEqual([1, 2, 3, 4]);
     const before = retainedMigrationState(first);
     expect(before.data['legacy_inbox_items']).toEqual([]);
     expect(before.data['inbox_items']).toBeUndefined();
+    expect(before.data['external_event_receipts']).toEqual([]);
+    expect(before.data['external_object_sequences']).toEqual([]);
     const reopened = migrationClient(filename);
     expect(retainedMigrationState(reopened)).toEqual(before);
   });
 
-  it('upgrades version 1 to version 3 with both the inbox archive and command journal', () => {
+  it('upgrades version 1 to the current schema with both the inbox archive and command journal', () => {
     const filename = tempDbPath();
     const journalTables = ['command_lives', 'command_pids', 'restart_sweeps'];
     const previous = versionOneClient(filename);
@@ -548,7 +549,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
 
     const migrated = migrationClient(filename);
     const after = retainedMigrationState(migrated);
-    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4]);
     expect(after.data['legacy_inbox_items']).toEqual(
       before.data['inbox_items'],
     );
@@ -563,7 +564,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     expect(recordedMigrationVersions(archived)).toEqual([1, 2]);
     archived.close();
     const staged = migrationClient(stagedPath);
-    expect(recordedMigrationVersions(staged)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(staged)).toEqual([1, 2, 3, 4]);
     expect(after.schema).toEqual(retainedMigrationState(staged).schema);
     expect(after.schema).toEqual(
       retainedMigrationState(migrationClient(tempDbPath())).schema,
@@ -617,11 +618,14 @@ describe('workspace schema ledger (002 §3.2)', () => {
           { version: 1 },
           { version: 2 },
           { version: 3 },
+          { version: 4 },
         ],
         legacy_inbox_items: legacyRows,
         command_lives: [],
         command_pids: [],
         restart_sweeps: [],
+        external_event_receipts: [],
+        external_object_sequences: [],
       });
       expect(actual.metadata['user_version']).toBe(41);
       expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
@@ -694,7 +698,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const afterReopen = retainedMigrationState(reopened);
     expect(afterReopen.schema).toEqual(beforeReopen.schema);
     expect(afterReopen.data).toEqual(beforeReopen.data);
-    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3, 4]);
     expect(reopened.pragma('integrity_check', { simple: true })).toBe('ok');
   });
 
@@ -747,7 +751,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
 
       const migrated = migrationClient(filename);
       const after = retainedMigrationState(migrated);
-      expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3]);
+      expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4]);
       expect(after.data['legacy_inbox_items']).toEqual(
         before.data['inbox_items'],
       );
@@ -786,7 +790,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     previous.close();
 
     const migrated = migrationClient(filename);
-    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4]);
     expect(retainedMigrationState(migrated).schema).toContainEqual(
       expect.objectContaining({
         name: 'legacy_inbox_items',
@@ -835,7 +839,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
 
     const migrated = migrationClient(filename);
     const after = retainedMigrationState(migrated);
-    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4]);
     expect(after.data['legacy_inbox_items']).toEqual(
       before.data['inbox_items'],
     );
@@ -859,7 +863,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     `);
     const before = retainedMigrationState(first);
     const reopened = migrationClient(filename);
-    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3, 4]);
     expect(retainedMigrationState(reopened)).toEqual(before);
   });
 
@@ -909,7 +913,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const migrated = migrationClient(filename);
     expect(contention).toMatchObject({ code: 'SQLITE_BUSY' });
     expect(migrated.pragma('journal_mode', { simple: true })).toBe('wal');
-    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3]);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4]);
   });
 
   it('refuses a version newer than it supports without changing the schema or journal mode', () => {
@@ -918,13 +922,13 @@ describe('workspace schema ledger (002 §3.2)', () => {
     migrationClients.add(raw);
     raw.exec(`
       CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY CHECK (version > 0));
-      INSERT INTO agentmonitors_migrations VALUES (1), (2), (3), (4);
+      INSERT INTO agentmonitors_migrations VALUES (1), (2), (3), (4), (5);
       CREATE TABLE future_data (value TEXT);
       INSERT INTO future_data VALUES ('retained');
     `);
     const before = retainedMigrationState(raw);
     expect(() => migrationClient(filename)).toThrow(
-      'schema version 4, newer than the supported version 3',
+      'schema version 5, newer than the supported version 4',
     );
     expect(retainedMigrationState(raw)).toEqual(before);
   });
@@ -940,7 +944,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
       writer.exec(`
         BEGIN IMMEDIATE;
         ALTER TABLE monitor_events RENAME COLUMN title TO future_title;
-        INSERT INTO agentmonitors_migrations VALUES (4);
+        INSERT INTO agentmonitors_migrations VALUES (5);
       `);
 
       let observedSetupBusy: unknown;
@@ -978,12 +982,12 @@ describe('workspace schema ledger (002 §3.2)', () => {
       }
 
       expect(() => migrationClient(filename)).toThrow(
-        'schema version 4, newer than the supported version 3',
+        'schema version 5, newer than the supported version 4',
       );
       if (mode === 'delete') {
         expect(observedSetupBusy).toMatchObject({ code: 'SQLITE_BUSY' });
       }
-      expect(recordedMigrationVersions(writer)).toEqual([1, 2, 3, 4]);
+      expect(recordedMigrationVersions(writer)).toEqual([1, 2, 3, 4, 5]);
       expect(columnNames(filename, 'monitor_events')).toContain('future_title');
       expect(writer.pragma('user_version', { simple: true })).toBe(0);
     },
@@ -1026,6 +1030,201 @@ function retainedMigrationState(client: Database.Database) {
   );
   return { schema, data, metadata };
 }
+
+/** Seed archived inbox, runtime, and journal rows before receipt storage (002 §3.2). */
+function seedVersionThreeDatabase(filename: string): Database.Database {
+  const client = migrationClient(filename);
+  restoreVersionThreeDatabase(client);
+  client.exec(`
+    PRAGMA user_version = 41;
+    INSERT INTO legacy_inbox_items
+      (id, monitor_id, state, urgency, title, created_at, updated_at, acked_at)
+    VALUES ('archived-item', 'build-health', 'acked', 'normal', 'Build queued', 100, 200, 200);
+    INSERT INTO monitor_state (id, workspace_path, monitor_id, source_state, notify_state, updated_at)
+    VALUES ('checkpoint', '/workspace-a', 'build-health', '{"cursor":7}', '{}', 1767225600);
+    INSERT INTO monitor_events (id, workspace_path, monitor_id, source_name, urgency, title, created_at)
+    VALUES ('retained-event', '/workspace-a', 'build-health', 'build-system', 'normal', 'Build completed', 1767225600);
+    INSERT INTO command_lives (life, workspace, boot, owner)
+    VALUES ('retained-life', '/workspace-a', 'boot-a', 'null');
+    INSERT INTO command_pids (life, pid) VALUES ('retained-life', 12002);
+    INSERT INTO restart_sweeps (id, workspace, result)
+    VALUES (99, '/workspace-a', '{"status":"complete","outcomes":[]}');
+  `);
+  return client;
+}
+
+describe('external receipt storage migration (002 §3.2, §15)', () => {
+  it('adds empty receipt storage to version 3 and preserves all existing rows and schema objects', () => {
+    const filename = tempDbPath();
+    const original = seedVersionThreeDatabase(filename);
+    expect(recordedMigrationVersions(original)).toEqual([1, 2, 3]);
+    const before = retainedMigrationState(original);
+    original.close();
+
+    const migrated = migrationClient(filename);
+    const after = retainedMigrationState(migrated);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4]);
+    expect(after.data['external_event_receipts']).toEqual([]);
+    expect(after.data['external_object_sequences']).toEqual([]);
+    for (const [table, rows] of Object.entries(before.data)) {
+      if (table !== 'agentmonitors_migrations')
+        expect(after.data[table]).toEqual(rows);
+    }
+    expect(
+      after.schema.filter(
+        ({ tbl_name }) =>
+          !['external_event_receipts', 'external_object_sequences'].includes(
+            tbl_name,
+          ),
+      ),
+    ).toEqual(before.schema);
+    expect(migrated.pragma('user_version', { simple: true })).toBe(41);
+  });
+
+  it('rolls back both tables and their indexes when the final index cannot be created', () => {
+    const filename = tempDbPath();
+    const original = seedVersionThreeDatabase(filename);
+    original.exec(
+      `CREATE INDEX idx_external_object_sequence_key ON monitor_state (monitor_id)`,
+    );
+    const before = retainedMigrationState(original);
+
+    expect(() => migrationClient(filename)).toThrow(
+      'index idx_external_object_sequence_key already exists',
+    );
+    expect(recordedMigrationVersions(original)).toEqual([1, 2, 3]);
+    expect(retainedMigrationState(original)).toEqual(before);
+
+    original.exec('DROP INDEX idx_external_object_sequence_key');
+    original.close();
+    expect(recordedMigrationVersions(migrationClient(filename))).toEqual([
+      1, 2, 3, 4,
+    ]);
+  });
+
+  it('commits the baseline, inbox archive, and command journal before attempting receipt DDL', () => {
+    const filename = tempDbPath();
+    const previous = migrationClient(filename);
+    restoreUnversionedDatabase(previous);
+    previous.exec(`
+      INSERT INTO inbox_items (id, monitor_id, urgency, title, created_at, updated_at)
+      VALUES ('retained', 'm', 'normal', 'Archived on upgrade', 100, 100);
+      CREATE INDEX idx_external_object_sequence_key ON monitor_state (monitor_id);
+    `);
+    const inboxRows = previous.prepare('SELECT * FROM inbox_items').all();
+
+    expect(() => migrationClient(filename)).toThrow(
+      'index idx_external_object_sequence_key already exists',
+    );
+    expect(recordedMigrationVersions(previous)).toEqual([1, 2, 3]);
+    const after = retainedMigrationState(previous);
+    expect(after.data['legacy_inbox_items']).toEqual(inboxRows);
+    expect(after.data['inbox_items']).toBeUndefined();
+    expect(after.data['command_lives']).toEqual([]);
+    expect(after.data['command_pids']).toEqual([]);
+    expect(after.data['restart_sweeps']).toEqual([]);
+    expect(after.data['external_event_receipts']).toBeUndefined();
+    expect(after.data['external_object_sequences']).toBeUndefined();
+  });
+
+  it.each(['fresh', 'version-3'] as const)(
+    'serializes independent processes opening each %s database',
+    async (shape) => {
+      const filenames = Array.from({ length: 3 }, tempDbPath);
+      if (shape === 'version-3') {
+        for (const filename of filenames)
+          seedVersionThreeDatabase(filename).close();
+      }
+
+      const children = Array.from({ length: 4 }, () => {
+        const child = spawn(
+          process.execPath,
+          [
+            '--experimental-transform-types',
+            '--import',
+            path.resolve('src/runtime/__fixtures__/typescript-loader.ts'),
+            path.resolve('src/storage/fixtures/migration-open-child.ts'),
+            ...filenames,
+          ],
+          {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 35_000,
+            killSignal: 'SIGKILL',
+          },
+        );
+        let output = '';
+        let errors = '';
+        child.stdout.setEncoding('utf8').on('data', (chunk) => {
+          output += String(chunk);
+        });
+        child.stderr.setEncoding('utf8').on('data', (chunk) => {
+          errors += String(chunk);
+        });
+        child.once('error', (error) => {
+          errors += String(error);
+        });
+        const closed = new Promise<number | null>((resolve) =>
+          child.once('close', resolve),
+        );
+        return {
+          child,
+          closed,
+          get output() {
+            return output;
+          },
+          get errors() {
+            return errors;
+          },
+        };
+      });
+
+      try {
+        for (const [index, filename] of filenames.entries()) {
+          await vi.waitFor(
+            () => {
+              for (const peer of children) {
+                expect(peer.output, peer.errors).toContain(
+                  `ready ${String(index)}\n`,
+                );
+              }
+            },
+            { timeout: 8_000 },
+          );
+          writeFileSync(`${filename}.open`, 'open');
+        }
+        const codes = await Promise.all(children.map(({ closed }) => closed));
+        expect(codes, children.map(({ errors }) => errors).join('\n')).toEqual([
+          0, 0, 0, 0,
+        ]);
+
+        for (const filename of filenames) {
+          const client = new Database(filename, { readonly: true });
+          migrationClients.add(client);
+          expect(recordedMigrationVersions(client)).toEqual([1, 2, 3, 4]);
+          expect(client.pragma('journal_mode', { simple: true })).toBe('wal');
+          expect(client.pragma('integrity_check', { simple: true })).toBe('ok');
+          expect(
+            client.prepare('SELECT id FROM monitor_events').pluck().all(),
+          ).toEqual(shape === 'version-3' ? ['retained-event'] : []);
+          expect(
+            client.prepare('SELECT id FROM legacy_inbox_items').pluck().all(),
+          ).toEqual(shape === 'version-3' ? ['archived-item'] : []);
+          expect(
+            client.prepare('SELECT life FROM command_lives').pluck().all(),
+          ).toEqual(shape === 'version-3' ? ['retained-life'] : []);
+          client.close();
+        }
+      } finally {
+        for (const { child } of children) {
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill('SIGKILL');
+        }
+        await Promise.all(children.map(({ closed }) => closed));
+      }
+    },
+    40_000,
+  );
+});
 
 /** Seed ordinary rows and references before installing triggers, so any later audit row is an actual side effect. */
 function seedTriggerMigration(
@@ -1324,7 +1523,7 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
           expect(after.metadata[name]).toEqual(value);
         }
       }
-      expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3]);
+      expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4]);
       expect(after.data['retained_audit']).toEqual([]);
       expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
       expect(migrated.pragma('foreign_key_check')).toEqual([]);

@@ -1551,13 +1551,20 @@ Own `__proto__` keys anywhere in scope/state, including nested objects in arrays
 at envelope admission so downstream copying cannot invoke the legacy prototype setter.
 `constructor` and `prototype` remain ordinary data keys.
 
+The `monitorId`, `source`, `upstreamEventId`, `objectId`, and `eventKind` strings MUST be
+well-formed Unicode so SQLite text binding preserves their exact values. Admission refuses
+lone UTF-16 surrogates in these fields with permanent `invalid_envelope` and a diagnostic that
+omits producer content. An astral character such as U+1F680 and a literal U+FFFD are valid.
+Within `scope` and `state`, lone surrogates retain their canonical JSON escapes (§16) and
+distinct values retain distinct semantic hash inputs.
+
 Canonical JSON recursively sorts object keys and preserves array order. The semantic SHA-256 hash
 selects exactly `schema`, `monitorId`, `source`, `upstreamEventId`, `objectId`,
 `objectSequence`, `eventKind`, `changeKind`, `occurredAt`, `scope`, and `state`, excluding
 `resumeToken` and unknown properties, allowing one upstream event to replay from another relay cursor. The
 snapshot object key is `external:` plus canonical JSON for `[source, objectId]`, avoiding delimiter
-collisions. Receipt persistence, ordering decisions, observation mapping, and ingestion remain
-target behavior in §16.1.
+collisions. The receipt and object-sequence storage schema is current (§15). Receipt writes,
+ordering decisions, observation mapping, and ingestion remain target behavior in §16.1.
 
 Verified: `libs/core/src/external-ingress/json.test.ts`, `contract.test.ts`, and
 `contract-boundaries.test.ts`.
@@ -1752,6 +1759,8 @@ Migration 3 adds the workspace command journal tables and preserves compatible t
 already created through a sidecar alias
 ([008 §4.2](./008-reliability-process-hygiene.md#42-the-restart-sweep-current-linux-and-macos-cleanup-for-command-poll-adjacent-hygiene-remains-target--426)).
 
+Migration 4 adds the external receipt and object-sequence tables and their unique indexes (§15).
+
 After setting up the connection, every opener MUST check the ledger under an immediate writer
 transaction, including when the initial check found the current version. Each pending migration
 commits its changes with its ledger entry. A failed migration leaves its starting version intact.
@@ -1759,10 +1768,11 @@ Concurrent openers resume at the last committed version. Opening a current datab
 migrations. Opening a newer database MUST report the path and both version numbers.
 
 For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
-fails. A later successful open commits both rebuilds with version 1 before applying migrations 2
-and 3. `storage/db.migration.test.ts` checks rollback, fresh and current opens, future-version
-refusal, archival of queued and acknowledged rows, journal creation, and pre-ledger startup DDL
-after archival. `storage/db.released-shapes.test.ts` exercises released schemas and their retained rows.
+fails. A later successful open commits both rebuilds with version 1 before applying migrations 2,
+3, and 4. `storage/db.migration.test.ts` checks rollback, fresh and current opens, concurrent opens
+from versions 0 and 3, future-version refusal, archival of queued and acknowledged rows, journal
+creation, receipt schema creation, and pre-ledger startup DDL after archival.
+`storage/db.released-shapes.test.ts` exercises released schemas and their retained rows.
 
 ## 4. Notify Dispatch
 
@@ -4105,6 +4115,71 @@ lookup, and refusal of a key owned by another run); partial
 `idx_verify_artifacts_awaiting_cleanup (workspace_path, owner_session_id) WHERE cleanup_requested_at IS NULL`
 (per-tick reconciliation reads only records still awaiting cleanup).
 
+### External ingress receipts (_current schema, target reads and writes_)
+
+Migration 4 MUST create both tables and their unique indexes in the transaction that records
+version 4 (§3.2). New databases run it after migrations 1, 2, and 3. Version-3 databases gain empty
+tables and retain their existing rows and schema objects, including the inbox archive and command
+journal. If creating either table or index fails, the entire migration rolls back. For example, a
+name collision with the sequence-key index leaves the ledger at version 3 without either receipt
+table.
+
+The tables hold external-event idempotency and ordering state independently of source checkpoints.
+They add no columns to `monitor_state` and have no foreign keys or triggers linking to it.
+
+#### `external_event_receipts`
+
+One compact receipt per accepted upstream event. The receipt stores identity, ordering, and outcome.
+Producer `scope` and `state` are absent.
+
+| Column               | Type             | Notes                                                   |
+| -------------------- | ---------------- | ------------------------------------------------------- |
+| `id`                 | TEXT PK NOT NULL | ULID                                                    |
+| `workspace_identity` | TEXT NOT NULL    | Canonical workspace identity                            |
+| `monitor_id`         | TEXT NOT NULL    | Envelope `monitorId`                                    |
+| `source`             | TEXT NOT NULL    | Envelope `source`                                       |
+| `upstream_event_id`  | TEXT NOT NULL    | Envelope `upstreamEventId`                              |
+| `semantic_hash`      | TEXT NOT NULL    | Semantic SHA-256 (§2.6)                                 |
+| `object_id`          | TEXT NOT NULL    | Envelope `objectId`                                     |
+| `object_sequence`    | INTEGER NOT NULL | Envelope `objectSequence`                               |
+| `event_kind`         | TEXT NOT NULL    | Envelope `eventKind`                                    |
+| `change_kind`        | TEXT NOT NULL    | `created \| modified \| deleted \| descoped`            |
+| `occurred_at`        | TEXT NOT NULL    | The envelope's RFC 3339 text, unchanged                 |
+| `outcome`            | TEXT NOT NULL    | `materialized \| held \| suppressed \| stale \| failed` |
+| `event_ids`          | TEXT NOT NULL    | JSON array of materialized event IDs, defaults to `[]`  |
+| `attempt_count`      | INTEGER NOT NULL | Defaults to `0`                                         |
+| `last_error`         | TEXT nullable    |                                                         |
+| `next_attempt_at`    | INTEGER nullable | Epoch seconds                                           |
+| `accepted_at`        | INTEGER NOT NULL | Epoch seconds                                           |
+| `materialized_at`    | INTEGER nullable | Epoch seconds                                           |
+| `updated_at`         | INTEGER NOT NULL | Epoch seconds                                           |
+
+The unique index `idx_external_event_receipt_key` covers
+`(workspace_identity, monitor_id, source, upstream_event_id)`. Two workspaces can each hold
+a receipt for the same monitor, source, and upstream event ID.
+
+#### `external_object_sequences`
+
+One high-water mark for the highest accepted producer sequence for an external object.
+
+| Column               | Type             | Notes                                     |
+| -------------------- | ---------------- | ----------------------------------------- |
+| `id`                 | TEXT PK NOT NULL | ULID                                      |
+| `workspace_identity` | TEXT NOT NULL    | Canonical workspace identity              |
+| `monitor_id`         | TEXT NOT NULL    | Envelope `monitorId`                      |
+| `source`             | TEXT NOT NULL    | Envelope `source`                         |
+| `object_id`          | TEXT NOT NULL    | Envelope `objectId`                       |
+| `highest_sequence`   | INTEGER NOT NULL |                                           |
+| `receipt_id`         | TEXT NOT NULL    | The receipt that set this high-water mark |
+| `upstream_event_id`  | TEXT NOT NULL    | That receipt's upstream event ID          |
+| `updated_at`         | INTEGER NOT NULL | Epoch seconds                             |
+
+The unique index `idx_external_object_sequence_key` covers
+`(workspace_identity, monitor_id, source, object_id)`.
+
+Verified by `libs/core/src/storage/db.migration.test.ts` and
+`libs/core/src/external-ingress/schema.test.ts` (004 §2.15).
+
 ## 16. External JSON foundation
 
 **Current JSON contract.** `libs/core/src/external-ingress/json.ts` validates and
@@ -4259,7 +4334,8 @@ to validate their existing independent contracts.
 `validateExternalEventEnvelope` admits only the complete
 `agentmonitors.external-event.v1` field set. Unknown fields, including instructions,
 urgency, notify policy and local filesystem paths, MUST be refused. The package-root
-validator exposes admission only; ingestion, persistence and routing remain target behavior.
+validator exposes admission. Migration 4 installs the receipt schema (§15). Receipt writes,
+receipt and sequence queries, ingestion, and routing remain target behavior.
 
 The validator MUST preflight encoded size before canonical JSON validation,
 normalization or fingerprinting. Its descriptor walk counts exact escaped UTF-8
