@@ -254,6 +254,11 @@ const IDENTIFIER_FIELDS = [
 ] as const;
 /** In Unicode mode, paired surrogates are matched as a single code point. */
 const LONE_SURROGATE = /[\uD800-\uDFFF]/u;
+
+/** Check that SQLite UTF-8 binding can preserve an external identity exactly. @internal */
+export function isWellFormedExternalIdentity(value: string): boolean {
+  return apply(regexpExec, LONE_SURROGATE, [value]) === null;
+}
 /**
  * The exhaustive record binds validation to the closed v1 field type without
  * exposing an internal tuple in the package declaration rollup. Internal
@@ -477,7 +482,7 @@ export function validateExternalEventEnvelope(
       );
     }
     // SQLite text binding must preserve the admitted identifier exactly (002 §2.6).
-    if (apply(regexpExec, LONE_SURROGATE, [value]) !== null) {
+    if (!isWellFormedExternalIdentity(value)) {
       return failure(
         'invalid_envelope',
         `Event envelope field "${field}" must be well-formed Unicode.`,

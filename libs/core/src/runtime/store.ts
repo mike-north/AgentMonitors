@@ -52,6 +52,11 @@ const observationUlid = monotonicFactory();
 const materializationRetryUlid = monotonicFactory();
 import type { RuntimeDb } from '../storage/db.js';
 import {
+  assertLiveReceiptTransaction,
+  prepareExternalReceipt,
+  writeExternalReceipt,
+} from '../external-ingress/receipt.js';
+import {
   agentSessions,
   ephemeralMonitors,
   materializationRetryOutbox,
@@ -75,6 +80,9 @@ import type {
   EnqueueMaterializationRetryInput,
   EphemeralMonitorRecord,
   EventQuery,
+  ExternalEventReceiptDecision,
+  ExternalEventReceiptInput,
+  ExternalEventReceiptOperation,
   MonitorEventRecord,
   MonitorDeliveryProjection,
   MonitorDeliveryState,
@@ -120,8 +128,16 @@ type InternalRuntimeDb = BetterSQLite3Database<
 > & { $client: BetterSQLiteClient };
 
 function asInternalDb(db: RuntimeDb): InternalRuntimeDb {
-  return db as unknown as InternalRuntimeDb;
+  const internal = db as unknown as InternalRuntimeDb;
+  assertLiveReceiptTransaction(internal.$client);
+  return internal;
 }
+
+/** Each active writer span can restore the projection caches it touched on this connection. */
+const projectionRollbackFrames = new WeakMap<
+  BetterSQLiteClient,
+  Map<RuntimeStore, string[]>[]
+>();
 
 function parseJson<T>(value: string, fallback: T): T {
   try {
@@ -572,25 +588,58 @@ export class RuntimeStore {
       throw new Error('claimTtlMs must be a positive finite duration');
     }
     registerStoreWriter(this, db);
-    // Runtime-owned spans compose store operations without adding executable
-    // callbacks to the published store API. Cache visibility follows the outer
-    // commit, including when nested event savepoints succeeded before rollback.
+    // Cache visibility follows the outer commit, including when nested event
+    // savepoints on this connection succeeded before rollback.
     // The liveness predicate reads this same owned native connection: SQLite
     // may end the outer transaction without returning through its runner first.
     registerRuntimeTransaction(
       this,
       (operation) => {
-        const previousProjectedSessionIds = this.lastProjectedSessionIds;
+        const client = asInternalDb(this.db).$client;
+        const frames = projectionRollbackFrames.get(client) ?? [];
+        const previous = new Map<RuntimeStore, string[]>();
+        frames.push(previous);
+        projectionRollbackFrames.set(client, frames);
         try {
-          return asInternalDb(this.db)
-            .$client.transaction(operation)
-            .immediate();
+          return client.transaction(operation).immediate();
         } catch (error) {
-          this.lastProjectedSessionIds = previousProjectedSessionIds;
+          for (const [store, ids] of previous)
+            store.lastProjectedSessionIds = ids;
           throw error;
+        } finally {
+          frames.pop();
+          if (frames.length === 0) projectionRollbackFrames.delete(client);
         }
       },
       () => asInternalDb(this.db).$client.inTransaction,
+    );
+  }
+
+  /**
+   * Decide one external event and commit its receipt, sequence mark, and durable
+   * consequence together. A replay with the same semantic hash is a duplicate.
+   * Reusing the key with different content returns a conflict. A sequence at
+   * or below the object's mark records a stale receipt. These paths skip work.
+   *
+   * New work runs synchronously in the writer transaction after reserving the
+   * sequence. Re-entrant calls for other identities on the same connection join
+   * the transaction through savepoints. An active receipt identity cannot enter
+   * again, and a higher nested sequence survives a successful outer call.
+   * Any error rolls back the receipt, sequence, and writes made in the transaction.
+   *
+   * @param input - Exact canonical workspace identity and envelope to validate.
+   * @param operation - Synchronous durable work. See {@link ExternalEventReceiptOperation}.
+   * @param acceptedAt - Local receipt clock, independent of producer occurrence time.
+   */
+  withExternalEventReceipt(
+    input: ExternalEventReceiptInput,
+    operation: ExternalEventReceiptOperation,
+    acceptedAt = new Date(),
+  ): ExternalEventReceiptDecision {
+    const db = asInternalDb(this.db);
+    const prepared = prepareExternalReceipt(input, acceptedAt);
+    return runRuntimeTransaction(this, () =>
+      writeExternalReceipt(db, prepared, operation),
     );
   }
 
@@ -2073,6 +2122,9 @@ export class RuntimeStore {
       })
       .immediate();
 
+    for (const previous of projectionRollbackFrames.get(db.$client) ?? []) {
+      if (!previous.has(this)) previous.set(this, this.lastProjectedSessionIds);
+    }
     this.lastProjectedSessionIds = materialized.projectedSessionIds;
     return materialized.event;
   }

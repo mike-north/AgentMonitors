@@ -821,8 +821,42 @@ Identifier tests require each of `monitorId`, `source`, `upstreamEventId`, `obje
 pass through unchanged. In `scope` and `state`, distinct lone surrogates and U+FFFD remain
 distinct after admission and produce different semantic hashes.
 
-The public envelope contract and the [receipt storage schema](./002-runtime-delivery.md#external-ingress-receipts-current-schema-target-reads-and-writes)
-are current. Receipt writes and queries and the runtime mutation boundary remain target behavior.
+The public envelope contract, [receipt storage schema](./002-runtime-delivery.md#external-ingress-receipts),
+and [receipt operation](./002-runtime-delivery.md#261-receipt-operation-current-store-operation-target-ingestion)
+are current. Standalone receipt and sequence queries and runtime ingress routing remain target
+behavior.
+
+The receipt operation requires these SQLite scenarios:
+
+- **Replay and conflict.** A replay, including from a reopened database or a different relay
+  cursor, returns the original receipt with durable timestamps and safe metadata. A differing
+  state, scope, or sequence returns conflict. Both paths skip the callback and leave rows unchanged.
+  Matching hashes with mismatched stored envelope fields are refused.
+- **Exact identities.** Workspace identity is captured once. Lone high or low surrogates in the
+  workspace or in materialized event IDs fail with no durable writes. Distinct well-formed values
+  round-trip exactly. The operation revalidates envelope identifiers.
+- **Ordering and re-entry.** Equal and lower sequences produce stale receipts, including inside a
+  callback. A higher nested sequence survives the outer call. A nested call for the active receipt
+  key is refused, and a failing outer callback rolls back inner acceptance. A mark with a missing,
+  stale, or mismatching receipt is refused before writes, except for a matching reservation by an
+  enclosing operation on the same connection.
+- **Rollback.** A thrown callback, async function, promise, thenable, invalid completion, omitted
+  sequence insert, or aborted sequence, event, snapshot, or receipt write leaves no partial result.
+  A native rollback refuses further work on the aborted connection, and the guard refuses later
+  calls through that connection in the callback's own async context. Public callback documentation
+  states the caller's obligation for work dispatched through a pre-existing async scope. Projection
+  cache changes on the shared connection roll back, and retried work can commit.
+- **Stored values.** The stored result must satisfy the envelope and outcome checks in 002 §2.6.1.
+  Replays refuse out-of-range integers and TEXT, BLOB, or REAL values in timestamp columns before
+  conversion. An originally accepted leap-second occurrence time replays unchanged.
+- **Concurrent acceptance.** Independent processes racing the same event produce one acceptance and
+  one durable consequence. Other processes see the stored receipt. Contending sequences for one
+  object leave the highest mark.
+- **Public surface.** The ESM and CJS entries expose the operation and trimmed declarations retain
+  the exact receipt types and synchronous callback signature.
+
+These scenarios are verified in `libs/core/src/external-ingress/persistence.test.ts` and
+`public-contract.test.ts`.
 
 The receipt schema requires the following on-disk scenarios:
 

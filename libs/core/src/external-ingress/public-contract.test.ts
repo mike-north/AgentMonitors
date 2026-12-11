@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import ts from 'typescript';
 import * as core from '@agentmonitors/core';
 import { envelope } from './contract.fixtures.js';
+import { receiptInput } from './persistence.fixtures.js';
 
 /** Compile virtual consumer source inside this package, with normal exports resolution. */
 function consumerDiagnostics(source: string): readonly ts.Diagnostic[] {
@@ -151,5 +152,91 @@ describe('public external envelope contract', () => {
       success: false,
       error: { code: 'payload_too_large', retryable: false },
     });
+  });
+});
+
+describe('public external receipt operation', () => {
+  it('publishes the scope and caller obligations of the callback guard', () => {
+    const declarations = ts.createSourceFile(
+      'public.d.ts',
+      readFileSync(new URL('../../dist/public.d.ts', import.meta.url), 'utf8'),
+      ts.ScriptTarget.ES2022,
+    );
+    const operation = declarations.statements.find(
+      (node) =>
+        ts.isTypeAliasDeclaration(node) &&
+        node.name.text === 'ExternalEventReceiptOperation',
+    );
+    if (!operation)
+      throw new Error('expected the public receipt operation declaration');
+    const docs = declarations.text
+      .slice(operation.getFullStart(), operation.getStart(declarations))
+      .replace(/\s*\n\s*\*\s*/g, ' ');
+    expect(docs).toContain("callback's own async context");
+    expect(docs).toContain('pre-existing async scope');
+    expect(docs).toContain('The caller must keep all durable work synchronous');
+  });
+
+  it('accepts and replays with the ESM and CJS entry points', () => {
+    const cjs = createRequire(import.meta.url)(
+      '@agentmonitors/core',
+    ) as typeof core;
+    for (const api of [core, cjs]) {
+      const store = new api.RuntimeStore(api.createDb(':memory:'));
+      const first = store.withExternalEventReceipt(receiptInput(), () => ({
+        outcome: 'held',
+      }));
+      expect(first.decision).toBe('accepted');
+      if (first.decision !== 'accepted')
+        throw new Error('expected an accepted receipt');
+      expect(
+        store.withExternalEventReceipt(receiptInput(), () => {
+          throw new Error('unexpected work');
+        }),
+      ).toEqual({ decision: 'duplicate', receipt: first.receipt });
+    }
+  });
+
+  it('publishes concrete types for the synchronous operation, context and decisions', () => {
+    const diagnostics = consumerDiagnostics(`
+      import { RuntimeStore, createDb } from '@agentmonitors/core';
+      import type {
+        ExternalEventEnvelope, ExternalEventReceiptCompletion, ExternalEventReceiptContext,
+        ExternalEventReceiptDecision, ExternalEventReceiptInput, ExternalEventReceiptOperation,
+        ExternalEventReceiptOutcome, ExternalEventReceiptRecord,
+      } from '@agentmonitors/core';
+      type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+      const envelope: Same<ExternalEventReceiptInput['envelope'], ExternalEventEnvelope> = true;
+      const context: Same<Parameters<ExternalEventReceiptOperation>[0], ExternalEventReceiptContext> = true;
+      const completion: Same<ReturnType<ExternalEventReceiptOperation>, ExternalEventReceiptCompletion> = true;
+      const outcome: Same<ExternalEventReceiptRecord['outcome'], ExternalEventReceiptOutcome> = true;
+      const exactOutcome: Same<ExternalEventReceiptOutcome, 'materialized' | 'held' | 'suppressed' | 'stale' | 'failed'> = true;
+      const decisions: Same<ExternalEventReceiptDecision['decision'], 'accepted' | 'duplicate' | 'conflict'> = true;
+      const store = new RuntimeStore(createDb(':memory:'));
+      declare const input: ExternalEventReceiptInput;
+      const result: ExternalEventReceiptDecision = store.withExternalEventReceipt(input, ({ receiptId, acceptedAt }) => {
+        const id: string = receiptId;
+        const time: Date = acceptedAt;
+        return { outcome: 'held' };
+      });
+      if (result.decision !== 'conflict') {
+        // @ts-expect-error The receipt does not expose its semantic hash.
+        const hash = result.receipt.semanticHash;
+      }
+      // @ts-expect-error Failed is never an initial outcome.
+      store.withExternalEventReceipt(input, () => ({ outcome: 'failed' }));
+      // @ts-expect-error Materialized work names at least one event.
+      store.withExternalEventReceipt(input, () => ({ outcome: 'materialized', eventIds: [] }));
+      // @ts-expect-error The operation must complete synchronously.
+      store.withExternalEventReceipt(input, async () => ({ outcome: 'held' as const }));
+      const thenable = { outcome: 'held' as const, then() {} };
+      // @ts-expect-error A synchronous-looking completion cannot also be a thenable.
+      store.withExternalEventReceipt(input, () => thenable);
+    `);
+    expect(
+      diagnostics.map((d) =>
+        ts.flattenDiagnosticMessageText(d.messageText, '\n'),
+      ),
+    ).toEqual([]);
   });
 });
