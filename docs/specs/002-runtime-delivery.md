@@ -1516,8 +1516,10 @@ unregistered, foreign-workspace and proof-phase controls that still record the l
 
 ### 2.6 Source-neutral external event contract
 
-> **Status: target.** Core publishes envelope admission and identity helpers as building
-> blocks for this capability, including structured validation errors and immutable limits. No runtime, CLI, or daemon method accepts the envelope yet.
+> **Status: current envelope contract and store receipt operation, target ingestion.**
+> Core publishes admission and identity helpers, structured validation errors, and immutable
+> limits. `RuntimeStore.withExternalEventReceipt()` accepts an envelope for receipt persistence
+> (§2.6.1). Runtime routing, CLI ingestion, and daemon ingestion remain target behavior.
 
 `agentmonitors.external-event.v1` represents one producer-reconstructed current-state snapshot. Its
 required top-level fields are `schema`, `monitorId`, `source`, `upstreamEventId`, `objectId`,
@@ -1563,11 +1565,69 @@ selects exactly `schema`, `monitorId`, `source`, `upstreamEventId`, `objectId`,
 `objectSequence`, `eventKind`, `changeKind`, `occurredAt`, `scope`, and `state`, excluding
 `resumeToken` and unknown properties, allowing one upstream event to replay from another relay cursor. The
 snapshot object key is `external:` plus canonical JSON for `[source, objectId]`, avoiding delimiter
-collisions. The receipt and object-sequence storage schema is current (§15). Receipt writes,
-ordering decisions, observation mapping, and ingestion remain target behavior in §16.1.
+collisions. The receipt and object-sequence storage schema (§15) and the store receipt operation
+(§2.6.1) are current. Observation mapping and ingestion remain target behavior in §16.1.
 
 Verified: `libs/core/src/external-ingress/json.test.ts`, `contract.test.ts`, and
 `contract-boundaries.test.ts`.
+
+#### 2.6.1 Receipt operation (_current store operation, target ingestion_)
+
+`RuntimeStore.withExternalEventReceipt(input, operation, acceptedAt?)` decides one event under an
+immediate SQLite writer transaction. The store revalidates the envelope and captures the supplied
+canonical workspace identity once before any lookup or write. Workspace and completion event IDs
+MUST be nonempty, well-formed Unicode strings. SQLite stores the exact identity without Unicode
+normalization. For example, `é` and `e` followed by U+0301 remain distinct workspace keys.
+
+The store makes these decisions in order:
+
+1. **Duplicate or conflict.** An existing receipt with the same `(workspace_identity, monitor_id,
+source, upstream_event_id)` key and semantic hash returns `duplicate` and the stored receipt
+   only when every retained envelope field matches the validated input. A mismatch is corrupt storage.
+   A different hash returns `conflict` with the existing receipt ID. Both paths skip the callback
+   and leave storage unchanged. Changing a relay cursor alone therefore replays the first receipt.
+2. **Stale.** A new receipt with `objectSequence` at or below the object's mark returns `accepted`
+   with outcome `stale`. The store records it for idempotency and leaves the mark and durable work
+   unchanged.
+3. **Accepted.** A new event above the mark, or the first event for an object, reserves the mark at
+   its sequence before invoking `operation`. The callback produces the durable consequence and
+   then the store writes the receipt. The mark, receipt, and callback writes commit together.
+
+Before using a sequence mark, the store MUST verify that its referenced receipt belongs to the
+same workspace, monitor, source, and object, and has the same upstream event ID and sequence. A
+stale receipt cannot support a mark. The only mark that can lack a stored receipt is a matching
+reservation made by an enclosing operation that is still in flight on the same connection. A mark
+that fails these checks aborts acceptance before the callback or any write.
+
+The callback MUST finish synchronously and perform its durable work through the same database
+connection. It returns a `materialized` completion with unique event IDs and an optional
+materialization time (defaulting to the acceptance time), or `held` or `suppressed` without event IDs
+or a materialization time. `failed` remains reserved for exhausted deferred work. The store refuses
+an async function before invocation and rolls back a returned promise or thenable. The guard refuses
+later calls through the receipt's connection in the callback's own async context. A pre-existing
+async scope runs outside that guard. The caller MUST keep all durable work synchronous on the
+receipt's connection and ensure work handed to a pre-existing scope makes no deferred writes. The
+caller MUST propagate a database error that aborts its SQLite transaction.
+
+Re-entrant calls on the same connection use savepoints. The store refuses the exact receipt
+identity while it is being accepted. Because the outer call reserves its sequence first, an outer
+sequence of 2 makes a nested sequence of 1 or 2 stale. A nested sequence of 3 can commit and raises
+the mark to 3, even after the outer call writes its receipt at sequence 2. An outer rollback also
+rolls back the nested work. Any failed write or thrown callback rolls back the affected span,
+including its projection cache changes. If SQLite aborts the whole transaction, further store
+writes in the callback are refused. Independent writers serialize before checking keys and marks.
+
+Receipts returned from this operation contain only durable identifiers, ordering, outcome, retry
+metadata, timestamps, and event correlation. Producer state, scope, cursor, semantic hash, and
+workspace identity are absent. A returned stored receipt MUST pass the envelope field and outcome
+checks. Numeric values MUST use SQLite INTEGER storage and fit their declared ranges. Timestamp
+validation occurs on raw epoch seconds before conversion to `Date`. A materialized receipt requires
+event IDs and a materialization time with no scheduled retry. Other outcomes carry neither event
+correlation nor materialization time. A stale receipt has no retry state, a suppressed receipt has
+no scheduled retry, and a failed receipt requires an attempt and an error with no scheduled retry.
+
+Verified by `libs/core/src/external-ingress/persistence.test.ts` and `public-contract.test.ts`
+(004 §2.15).
 
 ## 3. Persisted Monitor State
 
@@ -4115,7 +4175,11 @@ lookup, and refusal of a key owned by another run); partial
 `idx_verify_artifacts_awaiting_cleanup (workspace_path, owner_session_id) WHERE cleanup_requested_at IS NULL`
 (per-tick reconciliation reads only records still awaiting cleanup).
 
-### External ingress receipts (_current schema, target reads and writes_)
+### External ingress receipts
+
+> **Status: current schema and store operation.** The store writes receipts and sequence marks via
+> §2.6.1. Standalone receipt and sequence queries, observation mapping, and ingestion are target
+> behavior.
 
 Migration 4 MUST create both tables and their unique indexes in the transaction that records
 version 4 (§3.2). New databases run it after migrations 1, 2, and 3. Version-3 databases gain empty
@@ -4129,8 +4193,9 @@ They add no columns to `monitor_state` and have no foreign keys or triggers link
 
 #### `external_event_receipts`
 
-One compact receipt per accepted upstream event. The receipt stores identity, ordering, and outcome.
-Producer `scope` and `state` are absent.
+One compact receipt per decided upstream event, including new events recorded as stale. The
+receipt retains identity, ordering, and outcome for replays. Producer `scope`, `state`, and
+`resumeToken` are absent.
 
 | Column               | Type             | Notes                                                   |
 | -------------------- | ---------------- | ------------------------------------------------------- |
@@ -4160,7 +4225,9 @@ a receipt for the same monitor, source, and upstream event ID.
 
 #### `external_object_sequences`
 
-One high-water mark for the highest accepted producer sequence for an external object.
+One high-water mark for the highest accepted producer sequence for an external object. The receipt
+operation reserves it before durable work and only raises it (§2.6.1). Each exact workspace,
+monitor, source, and object scope advances independently.
 
 | Column               | Type             | Notes                                     |
 | -------------------- | ---------------- | ----------------------------------------- |
@@ -4334,8 +4401,9 @@ to validate their existing independent contracts.
 `validateExternalEventEnvelope` admits only the complete
 `agentmonitors.external-event.v1` field set. Unknown fields, including instructions,
 urgency, notify policy and local filesystem paths, MUST be refused. The package-root
-validator exposes admission. Migration 4 installs the receipt schema (§15). Receipt writes,
-receipt and sequence queries, ingestion, and routing remain target behavior.
+validator exposes admission. Migration 4 installs the receipt schema (§15), and the store receipt
+operation (§2.6.1) is current. Standalone receipt and sequence queries, ingestion, and routing
+remain target behavior.
 
 The validator MUST preflight encoded size before canonical JSON validation,
 normalization or fingerprinting. Its descriptor walk counts exact escaped UTF-8
