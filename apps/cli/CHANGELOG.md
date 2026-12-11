@@ -1,5 +1,177 @@
 # @agentmonitors/cli
 
+## 0.14.0
+
+### Minor Changes
+
+- 6ccf217: Start poll debounce and high-urgency delivery windows when the source returns, preserving the acquisition time across restarts and retries.
+
+  Expose the recorded acquisition time in machine-readable event output.
+
+- e964ce0: Support Codex hook session registration and advisory delivery.
+- fa447fb: Report per-session Codex delivery routes, degraded fallback, and push heartbeats in doctor.
+- b129aba: Install Codex workspace hooks with `init --host codex` and report hook trust and session host mode in doctor.
+- a35a733: Add direct session messages with optional required acknowledgement. Unacknowledged messages can
+  resurface on a configurable schedule and remain visible as needs-attention when the budget is spent.
+- a333d93: Use a top-level `cadence` block to configure an interval or cron for any source. Existing
+  `watch.interval` and legacy schedule settings continue to work.
+
+  The runtime coordinates acquisition across processes and tracks a separate cadence for each
+  source scope a monitor selects. Pull-driven watchers stop when their target is edited or removed.
+  Pull-driven plugins can declare `watchMode: 'pull'` to use the monitor's cadence. Existing push
+  plugins continue delivering events from `watch()` as they arrive and can declare `watchMode: 'push'`
+  explicitly. IANA timezone validation applies to every source that declares a `timezone` property.
+  On upgrade, older observation timestamps preserve the full first interval before the next source call.
+
+- 643286b: Deliver settled high-urgency work into verified Codex lead sessions during an active turn. Reserve work through the shared delivery lifecycle so failed pushes leave monitor events available to hooks. Doctor reports Codex control binding status, and reservations carry their expiry and the wake permission of the entire batch.
+- 4f5ec0d: Remove the legacy `agentmonitors inbox` command and core inbox APIs. With the daemon running,
+  find your session ID with `agentmonitors session list`, then use
+  `agentmonitors events list --session <id> --unread` to review pending deliveries and
+  `agentmonitors events ack --session <id> --event-ids <ids>` to acknowledge selected events.
+
+  Core consumers can import `RuntimeDb` for the return type of `createDb`. On upgrade, rows written
+  through the former `InboxService` API stay in the database in `legacy_inbox_items`, including
+  their acknowledgement timestamps. Open the upgraded database in SQLite to read them:
+
+  ```sql
+  SELECT * FROM legacy_inbox_items;
+  ```
+
+  If a table, index, or view already uses the reserved name `legacy_inbox_items`, the upgrade
+  reports the database path and each conflicting name and type. Rename or recreate each
+  conflicting object under a different name, preserving any dependents, then reopen the database.
+
+### Patch Changes
+
+- d95bbb9: Commit delivery bookkeeping atomically, including the deadline clear for a presented truncated post.
+  Count net-suppressed projections separately in doctor and monitor explain for sessions whose current role is lead.
+  Doctor marks delivery counts unavailable when an older daemon omits the suppressed count.
+- 94bdbe8: The Claude Code channel opens the session transcript before reserving work. Once the channel prepares a delivery, it attempts the send even if the transcript is lost. The send and confirmation share a five-second deadline. The channel commits monitor claims when it finds the host's channel-origin user entry for the exact configured host server identity and the push's `delivery_id`. The shipped plugin configures its plugin-qualified identity explicitly. An unconfirmed push leaves monitor work eligible for installed hooks and stops delivery through that channel process. Claude's `session start` and `hook deliver` handlers supply the transcript path.
+
+  `doctor` reports the channel route and counts a channel as listening while the route is confirmed. If a previously confirmed process loses its transcript, `doctor` calls for a restart. `verify` reports the route as unavailable if it cannot read the registry or a channel record and has no readable confirmation.
+
+  `@agentmonitors/core` adds `scanClaudeTranscriptForChannelPush`, `isClaudeTranscriptPathForSession`, `isChannelDeliveryId`, and `CHANNEL_DELIVERY_ID_META_KEY` for matching Claude Code transcript evidence.
+
+- 2261e50: Fix `agentmonitors verify` counting matching events from other workspaces that share the same daemon database. Workspace-scoped event lookups include events from the requested workspace and global events.
+- ca51d12: Keep Codex workspace hooks bound to the CLI installation that created them and diagnose stale or unavailable hook executables.
+- 1ec2593: Document the Codex 0.172.0 idle delivery route in `doctor` and the monitor authoring guide. Idle Codex delivery goes through hooks, and `wake-on-delivery` has no effect on this version.
+- 3869aef: Show the pending-updates marker in hook and channel deliveries, including reminders, when settled work remains unreserved after the delivery's reservation.
+- 5596304: Show installation, data root, database and version provenance in doctor. Fail known daemon binary, data root and database mismatches. Fail hook or channel installation and data root mismatches even when delivery is idle or another route can deliver. Record the loaded entry path in heartbeats so retargeting a symlink leaves the running installation identifiable. Accept symlinks and launchers that forward to the intended installation without changing its environment.
+
+  Compare the daemon's captured binary and data-root paths directly. Resolve relative data roots in the serving process's working directory.
+
+- 2983eb9: Record a tick whose retry drain completes retained work as `triggered` in monitor history. The tick's single history row now counts the drained events in `emitted`, so `agentmonitors monitor history` shows that a retried event was eventually emitted instead of `no-change`. When the source matched no files or rebaselined on that tick, the row keeps that outcome as `sourceOutcome`, and `agentmonitors monitor explain` still reports it.
+- da1be56: Keep refreshing channels attached across wall-clock steps and CLI upgrades. Preserve bounded
+  idle-reap protection after the heartbeat expires or is removed, and resolve binding aliases
+  without synchronous path lookups during reap checks. Verify the workspace before looking up
+  its socket, and bound the time spent resolving paths. A binding lookup timeout preserves
+  the heartbeat's eligibility for idle-reap protection. The reaper checks for heartbeat
+  writes made during binding resolution before deciding whether to stop.
+- 71d6428: Record durable counts for accepted notify work discarded when an ephemeral monitor is cancelled or its session retires. Show terminal dispositions in doctor and monitor explain after restart.
+
+  Serialize notify admission with declaration and owner retirement so outstanding observations cannot recreate held work. Keep existing holds visible in diagnostics even beside an older disposition.
+
+- 88162f9: Return unacknowledged claims to pending after a restart-safe claim TTL, defaulting to 30 minutes. Configure the shipped runtime with claim-ttl-ms in the workspace coordination file, or use RuntimeStore's claimTtlMs constructor option. Preserve first-surfaced history, recipient cursors and independent delivery reservations.
+
+  Keep lifecycle coordination independent of unapplied claim policy, and resolve offline history policy from its storage workspace without changing audit query scope.
+
+  Preserve the complete claim policy field line, including whitespace, across coordination rewrites.
+
+- 346a61e: Distinguish unreachable daemons from written requests with unknown outcomes. Manual session,
+  event, claim and watch commands now exit 3 when no reply arrives after a request was written,
+  with inspection guidance for mutations. Monitor retry repairs also exit 3 for unknown outcomes.
+- a35a733: Prioritize due posts in bounded recaps and recover committed post IDs after interrupted replies with workspace-scoped request keys.
+
+  Keep post retries on the original workspace and daemon endpoint, including when the recipient moves.
+
+- dadec7d: Keep doctor delivery checks consistent with available delivery routes. Report leftover channel session heartbeats and hook-covered channel gaps as advisories while preserving diagnostics and failures when delivery is unavailable.
+- 6f7d309: Retain incompatible heartbeat evidence for 48 hours before write-path cleanup, and show an advisory for newer heartbeat formats without changing doctor exit status. Doctor continues to leave registry files untouched.
+
+  Doctor shows unknown heartbeat evidence for routes without readable records, prints the newer-format advisory once, and retains each route's own guidance.
+
+  Check an expired heartbeat's file identity before unlinking, without creating cleanup files. Device is always checked; when inode numbers are unavailable, compare ctime and birthtime as well as size and mtime using nanosecond stats. A replacement published after the final identity check can remain absent until the transport's next heartbeat write.
+
+- a35a733: Keep direct posts eligible when a bounded recap omits them. Return the committed event ID and warn separately when hook-state refresh fails.
+- d7afbe8: Report deferred hook work consistently with the delivery's post-reservation recheck while keeping workspace counts scoped.
+- e375797: Scope reminder diagnostics to the requested workspace while retaining global events.
+  Explain and doctor require live workspace confirmation and request a daemon restart when it is
+  unavailable. If the initial request is sent and the selected daemon does not reply, both commands
+  exit with a connection error. Hook debug reports workspace and global events without delaying
+  delivery output.
+- afc9a6f: Apply workspace scope to both events and recipients in monitor explain and doctor delivery diagnostics.
+- 8c2e8b1: Report malformed persisted notify state with its monitor and workspace. `doctor` keeps reporting valid held batches alongside the diagnostic, and `monitor explain` reports a failure at the notify stage. The stored state stays intact. Event tag filters require exact membership in a valid JSON string array.
+
+  Isolate malformed notify state to its owner during inactivity retirement. Delivery can claim valid siblings when an event has malformed tags, and `doctor` reports the affected event in its workspace diagnostics.
+
+  Report malformed tags on individual history results and acknowledge unread projections independently of tag decoding. Preserve the chosen event set when committing a reservation. Keep persisted history visible in `monitor explain` and continue sibling work when a later notify read encounters corruption.
+
+  Drain eligible outbox retries before refusing malformed notify state. Validate held observations and their captured monitor before replacing a batch with a retirement receipt.
+
+- 1c89cb9: Run channel delivery through a shared driver that sizes each reservation and commits only after host confirmation.
+  Allow strict-cap transports to reserve selected events. Report an uncertain channel commit result.
+  Apply direct-post eligibility before choosing a delivery. Measure standalone reminders before leasing them and decline the lease if the claim changes.
+  Keep idle channel sessions active and preserve delivery with older running daemons. Include the pending-work marker on a reminder when it fits.
+- 8185416: Size hook and channel deliveries using the full rendered reminder, including its action instructions. Events that do not fit stay pending for the next delivery.
+- 1c4677c: Restore source-specific observation intervals for monitors without an authored cadence. File,
+  command, and incoming-change monitors check every 30 seconds. API polls, bare schedules, and
+  sources without a valid `defaultPollMs` use five minutes. Plugins can declare a finite, positive
+  default interval, which the runtime rounds up to whole milliseconds. An authored cadence takes
+  precedence, and `verify` uses the same interval as the runtime. `resolveMonitorCadence` retains its
+  single-argument signature. Call `resolveMonitorCadenceForSource` to include source metadata.
+
+  When `verify` attaches to a workspace daemon, it budgets for that daemon's effective monitor
+  interval and wake interval. Each phase keeps the earlier conservative budget as its minimum.
+
+- a35a733: Reject conflicting post keys, prevent duplicate presentation of a post offer after a restart, and preserve the claim timing of monitor events omitted from a recap. Keep truncated posts available in unread history and stop resurfacing them after successful output.
+- 7c737b6: Reject malformed and out-of-range daemon timer, verification timeout, and monitor row-limit options before accessing runtime state. Preserve omitted defaults and `--reap-after-ms 0`, and report exact diagnostics in each command's existing output format.
+
+  Validate every occurrence of a repeated flag. Use the last value when all occurrences are valid.
+
+- bb55983: Derive daemon IPC parameters and replies from each method's contract. Restore dates in CLI client records while keeping the existing JSON socket protocol.
+  Accept legacy hook reservations. Preserve ISO UTC timestamps in live history text and the existing field order in structured CLI output.
+- 57d97bd: Store new command lives and sweep receipts in the workspace database. Reconcile legacy command lives in place through their original journal.
+- 921a16e: Version workspace database schemas and commit each numbered upgrade atomically with its version. Refuse databases newer than the supported schema version.
+- 49e54f1: Limit explicit-ID event retraction to the requesting workspace and global events when a workspace is supplied. Events in other workspaces are preserved and excluded from the removal count.
+- Updated dependencies [6ccf217]
+- Updated dependencies [d95bbb9]
+- Updated dependencies [94bdbe8]
+- Updated dependencies [07ac70e]
+- Updated dependencies [e964ce0]
+- Updated dependencies [69febbf]
+- Updated dependencies [2983eb9]
+- Updated dependencies [a35a733]
+- Updated dependencies [258a26d]
+- Updated dependencies [f235e53]
+- Updated dependencies [4835da7]
+- Updated dependencies [0e1d8a2]
+- Updated dependencies [f354da1]
+- Updated dependencies [a9c4754]
+- Updated dependencies [71d6428]
+- Updated dependencies [88162f9]
+- Updated dependencies [a333d93]
+- Updated dependencies [2d023f5]
+- Updated dependencies [a35a733]
+- Updated dependencies [643286b]
+- Updated dependencies [a35a733]
+- Updated dependencies [7b978c6]
+- Updated dependencies [e375797]
+- Updated dependencies [4f5ec0d]
+- Updated dependencies [afc9a6f]
+- Updated dependencies [8c2e8b1]
+- Updated dependencies [1c89cb9]
+- Updated dependencies [1dba02c]
+- Updated dependencies [1c4677c]
+- Updated dependencies [a35a733]
+- Updated dependencies [57d97bd]
+- Updated dependencies [921a16e]
+- Updated dependencies [49e54f1]
+  - @agentmonitors/core@0.17.0
+  - @agentmonitors/source-api-poll@0.6.3
+  - @agentmonitors/source-command-poll@0.7.1
+  - @agentmonitors/source-file-fingerprint@0.5.3
+  - @agentmonitors/source-incoming-changes@0.4.3
+  - @agentmonitors/source-schedule@0.3.3
+
 ## 0.13.1
 
 ### Patch Changes
