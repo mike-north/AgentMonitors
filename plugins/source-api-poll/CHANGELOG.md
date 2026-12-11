@@ -1,5 +1,65 @@
 # @agentmonitors/source-api-poll
 
+## 0.6.3
+
+### Patch Changes
+
+- a333d93: Use a top-level `cadence` block to configure an interval or cron for any source. Existing
+  `watch.interval` and legacy schedule settings continue to work.
+
+  The runtime coordinates acquisition across processes and tracks a separate cadence for each
+  source scope a monitor selects. Pull-driven watchers stop when their target is edited or removed.
+  Pull-driven plugins can declare `watchMode: 'pull'` to use the monitor's cadence. Existing push
+  plugins continue delivering events from `watch()` as they arrive and can declare `watchMode: 'push'`
+  explicitly. IANA timezone validation applies to every source that declares a `timezone` property.
+  On upgrade, older observation timestamps preserve the full first interval before the next source call.
+
+- 1dba02c: Export `canonicalizeJson` from core so API and command polling share one implementation for comparing parsed JSON. Object key order is ignored recursively, and array order remains significant.
+- 1c4677c: Restore source-specific observation intervals for monitors without an authored cadence. File,
+  command, and incoming-change monitors check every 30 seconds. API polls, bare schedules, and
+  sources without a valid `defaultPollMs` use five minutes. Plugins can declare a finite, positive
+  default interval, which the runtime rounds up to whole milliseconds. An authored cadence takes
+  precedence, and `verify` uses the same interval as the runtime. `resolveMonitorCadence` retains its
+  single-argument signature. Call `resolveMonitorCadenceForSource` to include source metadata.
+
+  When `verify` attaches to a workspace daemon, it budgets for that daemon's effective monitor
+  interval and wake interval. Each phase keeps the earlier conservative budget as its minimum.
+
+- Updated dependencies [6ccf217]
+- Updated dependencies [d95bbb9]
+- Updated dependencies [94bdbe8]
+- Updated dependencies [07ac70e]
+- Updated dependencies [e964ce0]
+- Updated dependencies [69febbf]
+- Updated dependencies [2983eb9]
+- Updated dependencies [a35a733]
+- Updated dependencies [258a26d]
+- Updated dependencies [f235e53]
+- Updated dependencies [4835da7]
+- Updated dependencies [0e1d8a2]
+- Updated dependencies [f354da1]
+- Updated dependencies [a9c4754]
+- Updated dependencies [71d6428]
+- Updated dependencies [88162f9]
+- Updated dependencies [a333d93]
+- Updated dependencies [2d023f5]
+- Updated dependencies [a35a733]
+- Updated dependencies [643286b]
+- Updated dependencies [a35a733]
+- Updated dependencies [7b978c6]
+- Updated dependencies [e375797]
+- Updated dependencies [4f5ec0d]
+- Updated dependencies [afc9a6f]
+- Updated dependencies [8c2e8b1]
+- Updated dependencies [1c89cb9]
+- Updated dependencies [1dba02c]
+- Updated dependencies [1c4677c]
+- Updated dependencies [a35a733]
+- Updated dependencies [57d97bd]
+- Updated dependencies [921a16e]
+- Updated dependencies [49e54f1]
+  - @agentmonitors/core@0.17.0
+
 ## 0.6.2
 
 ### Patch Changes
