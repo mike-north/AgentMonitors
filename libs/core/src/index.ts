@@ -240,6 +240,7 @@ export type {
   ExternalEventReceiptOperation,
   ExternalEventReceiptOutcome,
   ExternalEventReceiptRecord,
+  ExternalObjectSequenceRecord,
   EphemeralMonitorWork,
   RegisterVerifyArtifactInput,
   VerifyArtifactCleanupCause,

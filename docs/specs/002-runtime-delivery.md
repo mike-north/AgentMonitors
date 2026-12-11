@@ -1516,10 +1516,11 @@ unregistered, foreign-workspace and proof-phase controls that still record the l
 
 ### 2.6 Source-neutral external event contract
 
-> **Status: current envelope contract and store receipt operation, target ingestion.**
+> **Status: current envelope contract, store receipt operation and queries, target ingestion.**
 > Core publishes admission and identity helpers, structured validation errors, and immutable
 > limits. `RuntimeStore.withExternalEventReceipt()` accepts an envelope for receipt persistence
-> (§2.6.1). Runtime routing, CLI ingestion, and daemon ingestion remain target behavior.
+> (§2.6.1). The store also exposes receipt and sequence reads (§2.6.2). Runtime routing,
+> CLI ingestion, and daemon ingestion remain target behavior.
 
 `agentmonitors.external-event.v1` represents one producer-reconstructed current-state snapshot. Its
 required top-level fields are `schema`, `monitorId`, `source`, `upstreamEventId`, `objectId`,
@@ -1565,8 +1566,8 @@ selects exactly `schema`, `monitorId`, `source`, `upstreamEventId`, `objectId`,
 `objectSequence`, `eventKind`, `changeKind`, `occurredAt`, `scope`, and `state`, excluding
 `resumeToken` and unknown properties, allowing one upstream event to replay from another relay cursor. The
 snapshot object key is `external:` plus canonical JSON for `[source, objectId]`, avoiding delimiter
-collisions. The receipt and object-sequence storage schema (§15) and the store receipt operation
-(§2.6.1) are current. Observation mapping and ingestion remain target behavior in §16.1.
+collisions. The receipt and object-sequence storage schema (§15), store receipt operation (§2.6.1),
+and store reads (§2.6.2) are current. Observation mapping and ingestion remain target behavior in §16.1.
 
 Verified: `libs/core/src/external-ingress/json.test.ts`, `contract.test.ts`, and
 `contract-boundaries.test.ts`.
@@ -1628,6 +1629,36 @@ no scheduled retry, and a failed receipt requires an attempt and an error with n
 
 Verified by `libs/core/src/external-ingress/persistence.test.ts` and `public-contract.test.ts`
 (004 §2.15).
+
+#### 2.6.2 Receipt and sequence reads (_current store queries, target ingestion_)
+
+Both queries are read-only and require nonempty, well-formed Unicode lookup strings. They match
+the caller's exact scope without normalizing or substituting characters. For example, a workspace
+key containing literal U+FFFD is a valid scope, and a key containing a lone surrogate is refused
+before binding to SQLite.
+
+- `RuntimeStore.externalEventReceiptStatus(workspaceIdentity, receiptId)` returns compact receipt
+  metadata (§2.6.1) or `null` when the ID is absent from that exact workspace. The workspace is
+  matched before the receipt is decoded, including when a receipt in another workspace is corrupt.
+- `RuntimeStore.externalObjectSequence(workspaceIdentity, monitorId, source, objectId)` returns
+  `workspaceIdentity`, `monitorId`, `source`, `objectId`, `highestSequence`, `receiptId`,
+  `upstreamEventId`, and `updatedAt` for exactly that route. A missing route returns `null`.
+
+Receipt decoding is shared with acceptance and replay. It validates stored envelope fields and
+outcomes, checks raw SQLite integer types and ranges before conversion, and refuses unsafe retry
+diagnostics. Receipt storage requires UTF-8 SQLite encoding. The shared decoder reads SQLite TEXT
+as bytes and refuses malformed UTF-8 before field validation. Valid U+FFFD and U+FEFF are preserved.
+Stored receipt and sequence primary IDs and the receipt ID in a mark MUST be ULIDs (§15).
+Lookup arguments still follow the nonempty, well-formed Unicode rule above.
+
+The sequence query uses the same mark validation as the writer (§2.6.1) and reads
+the mark and its receipt in one SQLite snapshot. Inside the accepting connection's receipt
+callback, a correctly matched reservation is visible while its receipt ID is still absent from
+storage. Other connections see committed data. A corrupt matching row or an incoherent mark
+throws an error without including stored values.
+
+Verified by `libs/core/src/external-ingress/persistence-queries.test.ts` and
+`public-contract.test.ts` (004 §2.15).
 
 ## 3. Persisted Monitor State
 
@@ -4177,9 +4208,8 @@ lookup, and refusal of a key owned by another run); partial
 
 ### External ingress receipts
 
-> **Status: current schema and store operation.** The store writes receipts and sequence marks via
-> §2.6.1. Standalone receipt and sequence queries, observation mapping, and ingestion are target
-> behavior.
+> **Status: current schema and store operations.** The store writes receipts and sequence marks via
+> §2.6.1 and reads them via §2.6.2. Observation mapping and ingestion are target behavior.
 
 Migration 4 MUST create both tables and their unique indexes in the transaction that records
 version 4 (§3.2). New databases run it after migrations 1, 2, and 3. Version-3 databases gain empty
@@ -4195,7 +4225,8 @@ They add no columns to `monitor_state` and have no foreign keys or triggers link
 
 One compact receipt per decided upstream event, including new events recorded as stale. The
 receipt retains identity, ordering, and outcome for replays. Producer `scope`, `state`, and
-`resumeToken` are absent.
+`resumeToken` are absent. Compact receipt lookup matches both `workspace_identity` and `id`
+(§2.6.2).
 
 | Column               | Type             | Notes                                                   |
 | -------------------- | ---------------- | ------------------------------------------------------- |
@@ -4227,19 +4258,20 @@ a receipt for the same monitor, source, and upstream event ID.
 
 One high-water mark for the highest accepted producer sequence for an external object. The receipt
 operation reserves it before durable work and only raises it (§2.6.1). Each exact workspace,
-monitor, source, and object scope advances independently.
+monitor, source, and object scope advances independently. The sequence query matches all four
+dimensions and checks the referenced receipt (§2.6.2).
 
-| Column               | Type             | Notes                                     |
-| -------------------- | ---------------- | ----------------------------------------- |
-| `id`                 | TEXT PK NOT NULL | ULID                                      |
-| `workspace_identity` | TEXT NOT NULL    | Canonical workspace identity              |
-| `monitor_id`         | TEXT NOT NULL    | Envelope `monitorId`                      |
-| `source`             | TEXT NOT NULL    | Envelope `source`                         |
-| `object_id`          | TEXT NOT NULL    | Envelope `objectId`                       |
-| `highest_sequence`   | INTEGER NOT NULL |                                           |
-| `receipt_id`         | TEXT NOT NULL    | The receipt that set this high-water mark |
-| `upstream_event_id`  | TEXT NOT NULL    | That receipt's upstream event ID          |
-| `updated_at`         | INTEGER NOT NULL | Epoch seconds                             |
+| Column               | Type             | Notes                                  |
+| -------------------- | ---------------- | -------------------------------------- |
+| `id`                 | TEXT PK NOT NULL | ULID                                   |
+| `workspace_identity` | TEXT NOT NULL    | Canonical workspace identity           |
+| `monitor_id`         | TEXT NOT NULL    | Envelope `monitorId`                   |
+| `source`             | TEXT NOT NULL    | Envelope `source`                      |
+| `object_id`          | TEXT NOT NULL    | Envelope `objectId`                    |
+| `highest_sequence`   | INTEGER NOT NULL |                                        |
+| `receipt_id`         | TEXT NOT NULL    | ULID of the receipt that set this mark |
+| `upstream_event_id`  | TEXT NOT NULL    | That receipt's upstream event ID       |
+| `updated_at`         | INTEGER NOT NULL | Epoch seconds                          |
 
 The unique index `idx_external_object_sequence_key` covers
 `(workspace_identity, monitor_id, source, object_id)`.
@@ -4402,8 +4434,7 @@ to validate their existing independent contracts.
 `agentmonitors.external-event.v1` field set. Unknown fields, including instructions,
 urgency, notify policy and local filesystem paths, MUST be refused. The package-root
 validator exposes admission. Migration 4 installs the receipt schema (§15), and the store receipt
-operation (§2.6.1) is current. Standalone receipt and sequence queries, ingestion, and routing
-remain target behavior.
+operation (§2.6.1) and queries (§2.6.2) are current. Ingestion and routing remain target behavior.
 
 The validator MUST preflight encoded size before canonical JSON validation,
 normalization or fingerprinting. Its descriptor walk counts exact escaped UTF-8

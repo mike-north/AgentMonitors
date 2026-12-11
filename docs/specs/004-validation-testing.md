@@ -822,9 +822,9 @@ pass through unchanged. In `scope` and `state`, distinct lone surrogates and U+F
 distinct after admission and produce different semantic hashes.
 
 The public envelope contract, [receipt storage schema](./002-runtime-delivery.md#external-ingress-receipts),
-and [receipt operation](./002-runtime-delivery.md#261-receipt-operation-current-store-operation-target-ingestion)
-are current. Standalone receipt and sequence queries and runtime ingress routing remain target
-behavior.
+[receipt operation](./002-runtime-delivery.md#261-receipt-operation-current-store-operation-target-ingestion),
+and [receipt and sequence queries](./002-runtime-delivery.md#262-receipt-and-sequence-reads-current-store-queries-target-ingestion)
+are current. Runtime ingress routing remains target behavior.
 
 The receipt operation requires these SQLite scenarios:
 
@@ -856,6 +856,28 @@ The receipt operation requires these SQLite scenarios:
   the exact receipt types and synchronous callback signature.
 
 These scenarios are verified in `libs/core/src/external-ingress/persistence.test.ts` and
+`public-contract.test.ts`.
+
+Receipt and sequence queries require these SQLite scenarios:
+
+- **Exact scope.** A receipt is visible only in its own workspace, and missing or foreign IDs
+  return `null` even when the foreign row is corrupt. Each of the four sequence key dimensions
+  selects only its own route. Malformed Unicode is refused before it can alias a valid key.
+- **Read-only snapshot.** Both queries work on a query-only connection. A sequence lookup sees
+  the mark and referenced receipt from the same snapshot across another connection's commit.
+  Inside an acceptance, only the accepting connection sees the matching reservation. A different
+  pending mark and a mark from a rolled-back reservation are refused.
+- **Corrupt rows.** Both queries reject incorrect SQLite numeric types or ranges. Receipt status
+  refuses malformed metadata and unsafe retry diagnostics. The sequence query applies the writer's
+  mark-coherence rule and refuses a corrupt referenced receipt through the shared decoder.
+- **Stored text and IDs.** The shared decoder refuses malformed UTF-8 in SQLite TEXT before it
+  can alias a valid identifier, event ID, or diagnostic. Literal U+FFFD and U+FEFF round-trip and
+  foreign rows still return `null`. Both primary IDs and the mark's receipt reference must be
+  valid stored ULIDs. Non-UTF-8 SQLite encoding is refused before receipt work starts.
+- **Public surface.** Both package entry points expose the methods, and the trimmed declarations
+  require all lookup dimensions and describe nullable compact results and the sequence record.
+
+These scenarios are verified in `libs/core/src/external-ingress/persistence-queries.test.ts` and
 `public-contract.test.ts`.
 
 The receipt schema requires the following on-disk scenarios:
