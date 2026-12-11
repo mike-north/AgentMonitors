@@ -17,6 +17,7 @@ import {
   restrictExistingPathMode,
   withRestrictedUmask,
 } from '../security/local-permissions.js';
+import { createWorkspaceCommandJournal } from './command-journal-schema.js';
 import * as schema from './schema.js';
 
 type InternalRuntimeDb = BetterSQLite3Database<typeof schema> & {
@@ -159,7 +160,7 @@ export function createDb(dbPath: string): RuntimeDb {
 }
 
 /** Open a native connection under the shared permission and schema contract (002 §3.1–3.2). @internal */
-function openWorkspaceDatabase(dbPath: string): BetterSQLiteClient {
+export function openWorkspaceDatabase(dbPath: string): BetterSQLiteClient {
   if (dbPath === ':memory:') {
     return openSqlite(dbPath);
   }
@@ -185,6 +186,10 @@ const migrations = [
     apply: (sqlite: BetterSQLiteClient) => {
       sqlite.exec('ALTER TABLE inbox_items RENAME TO legacy_inbox_items');
     },
+  },
+  {
+    version: 3,
+    apply: createWorkspaceCommandJournal,
   },
 ];
 
