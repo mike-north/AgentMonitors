@@ -64,11 +64,11 @@ export type {
 export async function openSessionClient(
   input: OpenSessionInput,
   socketPath?: string,
-  includeEndpoint = false,
+  options?: { includeEndpoint?: boolean; startedAt?: number },
 ): Promise<AgentSessionRecord> {
   return await callDaemon(
     'session.open',
-    includeEndpoint ? { ...input, includeEndpoint } : input,
+    { ...input, ...options },
     socketPath ? { socketPath } : {},
   );
 }

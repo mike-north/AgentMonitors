@@ -28,45 +28,45 @@ import {
 } from './workspace-daemon-boot.js';
 import { resolvePathIdentity } from './workspace-paths.js';
 
-/** Shared status content for the hook and channel. @internal */
-export const DELIVERY_OUTAGE_MESSAGE =
-  'Monitor delivery is unavailable. Run `agentmonitors doctor` in this workspace to check the daemon, then restart the session.';
-
 /** Render the explicit restart command using the last serving reply when available. */
 export function deliveryOutageMessage(
   workspace: string,
-  socket: string,
+  failedSocket: string,
   request: WorkspaceSession & { overridden?: boolean },
 ): string {
   const state = readLocalState(workspace);
   const binding = workspaceDaemonBinding(workspace, state);
   const session = readWorkspaceSession(workspace, request);
-  const endpoint = session?.socket === socket ? session.endpoint : undefined;
-  if (
+  const endpoint = session?.endpoint;
+  const socket = session?.socket ?? failedSocket;
+  const workspacePath = endpoint?.workspacePath ?? binding.workspacePath;
+  const defaultBinding =
     !request.overridden &&
     !session?.overridden &&
     socket === binding.socket &&
-    isDefaultWorkspaceBinding(binding) &&
-    (!endpoint || endpoint.defaultDatabase)
-  )
-    return DELIVERY_OUTAGE_MESSAGE;
+    isDefaultWorkspaceBinding(binding);
 
   const quote = shellSingleQuote;
-  const db = endpoint?.db ?? process.env['AGENTMONITORS_DB'] ?? state.db;
+  const dbOverride = process.env['AGENTMONITORS_DB'];
+  const configuredDb =
+    (dbOverride === '' ? undefined : dbOverride) ??
+    state.db ??
+    (defaultBinding ? binding.db : undefined);
+  const db =
+    endpoint?.db ?? (socket === failedSocket ? configuredDb : undefined);
   const inCwd =
     !path.isAbsolute(socket) ||
     (db !== undefined && db !== ':memory:' && !path.isAbsolute(db))
-      ? `cd ${quote(process.cwd())} && `
+      ? `cd ${quote(session?.cwd ?? process.cwd())} && `
       : '';
   const database = db === undefined ? '' : `AGENTMONITORS_DB=${quote(db)} `;
   const monitors =
-    endpoint?.monitorsDir ??
-    path.join(binding.workspacePath, '.claude', 'monitors');
-  const doctor = `${inCwd}${database}agentmonitors doctor --workspace ${quote(binding.workspacePath)} --socket ${quote(socket)} --dir ${quote(monitors)}`;
-  if (db === undefined && session && !endpoint) {
+    endpoint?.monitorsDir ?? path.join(workspacePath, '.claude', 'monitors');
+  const doctor = `${inCwd}${database}agentmonitors doctor --workspace ${quote(workspacePath)} --socket ${quote(socket)} --dir ${quote(monitors)}`;
+  if (db === undefined) {
     return `Monitor delivery is unavailable. Run \`${doctor}\`, then restart the session with the original daemon launch settings.`;
   }
-  const restart = `${inCwd}${database}agentmonitors daemon run --detach --workspace ${quote(binding.workspacePath)} --socket ${quote(socket)} ${quote(monitors)}`;
+  const restart = `${inCwd}${database}agentmonitors daemon run --detach --workspace ${quote(workspacePath)} --socket ${quote(socket)} ${quote(monitors)}`;
   return `Monitor delivery is unavailable. Run \`${doctor}\`, then run \`${restart}\` and restart the session.`;
 }
 

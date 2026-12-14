@@ -3,7 +3,7 @@
 '@agentmonitors/core': patch
 ---
 
-Recover workspace delivery on the verified default socket and database. For a custom endpoint,
-show the diagnostic and manual restart commands when the original settings are known. Share a
-retry delay across failed starts and deduplicate confirmed outage notices. A late delivery
-reservation leaves explicitly closed sessions dormant until they are reopened.
+Recover workspace delivery on the default socket and database verified for the session.
+When recovery fails, show diagnostic and restart commands using the recorded endpoint.
+Retry abandoned starts after backoff and deduplicate confirmed outage notices. An explicitly
+closed session stays dormant until a fresh SessionStart.

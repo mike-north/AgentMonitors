@@ -729,7 +729,8 @@ export class RuntimeStore {
           ? sql`1`
           : sql`${agentSessions.workspacePath} IS ${input.workspacePath}`;
       const preserve = sql`${sameWorkspace} AND ${agentSessions.controlSocketPath} IS NOT NULL AND ${agentSessions.controlSocketPath} != '' AND ${agentSessions.threadId} IS NOT NULL AND ${agentSessions.threadId} != ''`;
-      db.update(agentSessions)
+      const updated = db
+        .update(agentSessions)
         .set({
           agentIdentity: input.agentIdentity,
           role: input.role ?? sql`${agentSessions.role}`,
@@ -750,8 +751,18 @@ export class RuntimeStore {
           dormantAt: null,
           updatedAt: now,
         })
-        .where(eq(agentSessions.id, existing.id))
+        // Check explicit closure in the same write that would resume the row.
+        .where(
+          and(
+            eq(agentSessions.id, existing.id),
+            input.reopenClosed === false
+              ? eq(agentSessions.explicitlyClosed, false)
+              : undefined,
+          ),
+        )
         .run();
+      if (updated.changes === 0)
+        throw new Error('Session has explicitly ended.');
       return this.getSessionById(existing.id);
     }
 
@@ -832,10 +843,20 @@ export class RuntimeStore {
     return row ? rowToSession(row) : null;
   }
 
-  listSessions(): AgentSessionRecord[] {
+  listSessions(
+    session?: Pick<OpenSessionInput, 'adapter' | 'hostSessionId'>,
+  ): AgentSessionRecord[] {
     return asInternalDb(this.db)
       .select()
       .from(agentSessions)
+      .where(
+        session
+          ? and(
+              eq(agentSessions.adapter, session.adapter),
+              eq(agentSessions.hostSessionId, session.hostSessionId),
+            )
+          : undefined,
+      )
       .orderBy(desc(agentSessions.updatedAt))
       .all()
       .map(rowToSession);

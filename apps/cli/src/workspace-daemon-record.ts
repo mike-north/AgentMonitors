@@ -55,11 +55,6 @@ export function databaseIdentity(db: string): string | undefined {
 
 export type DaemonEndpoint = z.infer<typeof daemonEndpointSchema>;
 
-export function daemonEndpointFrom(reply: unknown): DaemonEndpoint | undefined {
-  const result = z.object({ endpoint: daemonEndpointSchema }).safeParse(reply);
-  return result.data?.endpoint;
-}
-
 function sessionRecordPath(
   workspace: string,
   session: WorkspaceSession,
@@ -72,9 +67,18 @@ function sessionRecordPath(
 
 const sessionRecord = z.object({
   socket: z.string(),
+  cwd: z.string().exactOptional(),
   endpoint: daemonEndpointSchema.exactOptional(),
   overridden: z.boolean(),
   openedAt: z.number(),
+});
+
+const sessionEvidence = z.object({
+  id: z.string().min(1),
+  adapter: z.string(),
+  hostSessionId: z.string(),
+  workspacePath: z.string().optional(),
+  endpoint: daemonEndpointSchema.exactOptional(),
 });
 
 /** Store an authoritative reply or invalidate prior evidence from an older daemon. */
@@ -86,20 +90,31 @@ export function recordWorkspaceSession(
   overridden: boolean,
   reply: unknown,
 ): void {
-  const endpoint = daemonEndpointFrom(reply);
+  const { data } = sessionEvidence.safeParse(reply);
+  if (
+    data?.hostSessionId !== session.hostSessionId ||
+    data.adapter !== (session.host === 'codex' ? 'codex' : 'claude-code')
+  )
+    return;
+  const { endpoint } = data;
+  const workspacePath = path.resolve(workspace);
   const file = sessionRecordPath(workspace, session);
+  const relativeEndpoint =
+    !path.isAbsolute(socket) ||
+    (endpoint && endpoint.db !== ':memory:' && !path.isAbsolute(endpoint.db));
   const record = {
     socket,
-    ...(path.resolve(workspace) === endpoint?.workspacePath
-      ? { endpoint }
-      : {}),
+    ...(relativeEndpoint ? { cwd: process.cwd() } : {}),
+    ...(data.workspacePath === workspacePath && endpoint ? { endpoint } : {}),
     overridden,
     openedAt,
   };
   const unchanged = (previous: z.infer<typeof sessionRecord> | undefined) =>
     previous?.openedAt === openedAt &&
     previous.socket === socket &&
+    previous.cwd === record.cwd &&
     previous.overridden === overridden &&
+    previous.endpoint?.workspacePath === record.endpoint?.workspacePath &&
     previous.endpoint?.db === record.endpoint?.db &&
     previous.endpoint?.defaultDatabase === record.endpoint?.defaultDatabase &&
     previous.endpoint?.defaultSocket === record.endpoint?.defaultSocket &&

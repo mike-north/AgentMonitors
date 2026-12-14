@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
 import { Command } from 'commander';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -38,6 +39,7 @@ import {
 import {
   readWorkspaceSession,
   recordWorkspaceSession,
+  type WorkspaceSession,
 } from '../workspace-daemon-record.js';
 import {
   MAX_CHANNEL_CONTENT,
@@ -403,6 +405,56 @@ export function registerChannelToolHandlers(
   });
 }
 
+/** Resolve an existing registration or make the initial channel attachment. @internal */
+export async function attachChannelSession(
+  workspace: string | undefined,
+  socketPath: string,
+  request: WorkspaceSession & { overridden: boolean },
+  previouslyAttached: boolean,
+): Promise<string> {
+  const workspacePath = path.resolve(workspace ?? process.cwd());
+  if (workspaceSessionEnded(workspacePath, request))
+    throw new Error('Host session has ended.');
+  const binding = readWorkspaceSession(workspacePath, request);
+  const input = claudeCodeAdapter.createSessionInput({
+    hostSessionId: request.hostSessionId,
+    ...(workspace ? { workspacePath } : {}),
+  });
+  const session =
+    previouslyAttached || binding
+      ? (
+          await callDaemon(
+            'session.list',
+            {
+              includeEndpoint: true,
+              session: {
+                adapter: input.adapter,
+                hostSessionId: input.hostSessionId,
+              },
+            },
+            { socketPath, timeoutMs: 500 },
+          )
+        ).find(
+          (row) =>
+            row.adapter === input.adapter &&
+            row.hostSessionId === input.hostSessionId &&
+            (!workspace || row.workspacePath === workspacePath),
+        )
+      : await openSessionClient(input, socketPath, { includeEndpoint: true });
+  if (!session) throw new Error('Host session is missing from the daemon.');
+  if (workspaceSessionEnded(workspacePath, request))
+    throw new Error('Host session has ended.');
+  recordWorkspaceSession(
+    workspacePath,
+    socketPath,
+    request,
+    binding?.openedAt ?? session.createdAt.getTime(),
+    request.overridden,
+    session,
+  );
+  return session.id;
+}
+
 /**
  * Run the channel as a two-way MCP server. Outbound: poll the daemon for settled
  * `turn-interruptible` deliveries and push each into the session as a `<channel>`
@@ -463,50 +515,15 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   );
 
   let sessionId: string | undefined;
-  // session.open is idempotent: it resumes the session a SessionStart hook already
-  // opened for this (adapter, hostSessionId), or opens a new one. Shared by the
-  // poll loop and the ack tool.
   const resolveSession = async (): Promise<string> => {
-    if (!request || workspaceSessionEnded(workspacePath, request))
-      throw new Error('no live host session available');
-    const binding = readWorkspaceSession(workspacePath, request);
-    if (sessionId) {
-      const response = await callDaemon(
-        'ping',
-        { includeEndpoint: true },
-        { socketPath, timeoutMs: 500 },
-      );
-      if (binding)
-        recordWorkspaceSession(
-          workspacePath,
-          socketPath,
-          request,
-          binding.openedAt,
-          request.overridden,
-          response,
-        );
-      return sessionId;
-    }
-    const session = await openSessionClient(
-      claudeCodeAdapter.createSessionInput({
-        hostSessionId: request.hostSessionId,
-        ...(workspace ? { workspacePath: workspace } : {}),
-      }),
-      socketPath,
-      true,
-    );
-    if (workspaceSessionEnded(workspacePath, request))
-      throw new Error('host session has ended');
-    recordWorkspaceSession(
-      workspacePath,
+    if (!request) throw new Error('No host session available.');
+    sessionId = await attachChannelSession(
+      workspace,
       socketPath,
       request,
-      binding?.openedAt ?? session.createdAt.getTime(),
-      request.overridden,
-      session,
+      attached,
     );
     attached = true;
-    sessionId = session.id;
     return sessionId;
   };
 

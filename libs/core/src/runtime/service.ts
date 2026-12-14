@@ -2067,8 +2067,10 @@ export class AgentMonitorRuntime {
     return this.store.listVerifyArtifacts(workspacePath);
   }
 
-  listSessions(): AgentSessionRecord[] {
-    return this.store.listSessions();
+  listSessions(
+    session?: Pick<OpenSessionInput, 'adapter' | 'hostSessionId'>,
+  ): AgentSessionRecord[] {
+    return this.store.listSessions(session);
   }
 
   /**

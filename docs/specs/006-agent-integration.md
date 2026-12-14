@@ -980,19 +980,21 @@ with a previously confirmed route can send the advisory after MCP initialization
 delivery when the transcript confirms it. An unproven channel leaves the advisory to hook context
 and `agentmonitors doctor`.
 
-Automatic recovery requires the verified derived per-workspace socket and database. A session on
-a custom endpoint, including one using an explicit socket or `AGENTMONITORS_DB` override, receives
-manual restart instructions. The notice gives `agentmonitors doctor --workspace <path>` and, when
-the settings are known, the shell-quoted daemon start command with the workspace, socket, database
-and monitor directory, followed by a prompt to restart the session. If the original database is
-unknown, the notice directs the reader to use the original launch settings after diagnosis.
+Automatic recovery requires the derived per-workspace socket and database and a serving reply
+that contains the session's row. If recovery cannot start the daemon, the notice gives
+`agentmonitors doctor --workspace <path>` and, when the settings are known, the shell-quoted
+daemon start command with the session's workspace, socket, database, and monitor directory.
+This covers both custom endpoints and the derived defaults, and uses recorded settings after a
+configuration change. If the original database is unknown, the notice directs the reader to use
+the original launch settings after diagnosis.
 
 Hook context carries the `AgentMon: ` prefix. Channel metadata identifies the notification for
 confirmation. The status carries no event or acknowledgment. A shared workspace, socket, host, and
 session marker distinguishes a pending claim from confirmed output. A dead claim owner releases
-eligibility for another route. A healthy attempt clears only the marker generation it observed
-before checking the daemon. Failed output releases its own generation. Output is best effort if
-marker storage is unavailable.
+eligibility for another route. Advisory delivery is at least once. A crash after the host shows
+the notice and before local confirmation can produce a repeat. A healthy attempt clears only the
+marker generation it observed before checking the daemon. Failed output releases its own
+generation. Output is best effort if marker storage is unavailable.
 
 **Unresolved `session_id` (issue #329).** Step 6 writes one line to stderr regardless of `--debug`:
 

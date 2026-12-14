@@ -37,7 +37,7 @@ export class AgentMonitorRuntime {
     // (undocumented)
     listObservationHistory(query?: ObservationHistoryQuery): ObservationHistoryRecord[];
     // (undocumented)
-    listSessions(): AgentSessionRecord[];
+    listSessions(session?: Pick<OpenSessionInput, 'adapter' | 'hostSessionId'>): AgentSessionRecord[];
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     openSession(input: OpenSessionInput): AgentSessionRecord;
@@ -1390,6 +1390,7 @@ export interface OpenSessionInput {
     hookStatePath: string;
     // (undocumented)
     hostSessionId: string;
+    reopenClosed?: boolean;
     // (undocumented)
     role?: AgentSessionRole;
     transportBinding?: TransportBinding | null;
@@ -1738,7 +1739,7 @@ export class RuntimeStore {
     listMaterializationRetries(query?: MaterializationRetryQuery): MaterializationRetryRecord[];
     listObservationHistory(query?: ObservationHistoryQuery): ObservationHistoryRecord[];
     // (undocumented)
-    listSessions(): AgentSessionRecord[];
+    listSessions(session?: Pick<OpenSessionInput, 'adapter' | 'hostSessionId'>): AgentSessionRecord[];
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     markClaimed(sessionId: string, eventIds: string[], lifecycle: string): void;

@@ -474,7 +474,7 @@ export async function runSessionStartAction(
               workspacePath,
             }),
             socket,
-            true,
+            { includeEndpoint: true, startedAt: bootRequest.startedAt },
           ),
         );
         if (!workspaceSessionEnded(workspacePath, bootRequest))

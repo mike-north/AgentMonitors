@@ -81,6 +81,10 @@ beforeEach(() => {
   writeFileSync(db, '');
   writeLocalState(root, { enabled: true, socket, db });
   recordWorkspaceSession(root, socket, request, 1, false, {
+    id: 'runtime-session',
+    adapter: 'codex',
+    hostSessionId: request.hostSessionId,
+    workspacePath: root,
     endpoint: {
       workspacePath: root,
       db,
@@ -120,10 +124,18 @@ it('refuses a replacement file at the same database pathname', async () => {
   expect(spawnDetachedDaemon).not.toHaveBeenCalled();
 });
 
-it('refuses a socket replaced by a listener that did not provide session evidence', async () => {
+it('refuses an unverified replacement on the default socket and gives a restart command', async () => {
   vi.mocked(socketFileIdentity).mockReturnValue('replacement-socket');
   expect(await boot()).toBe('unavailable');
   expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+  const monitors = path.join(root, '.claude', 'monitors');
+  const message = deliveryOutageMessage(root, socket, request);
+  expect(message).toContain(
+    `AGENTMONITORS_DB='${db}' agentmonitors doctor --workspace '${root}' --socket '${socket}' --dir '${monitors}'`,
+  );
+  expect(message).toContain(
+    `AGENTMONITORS_DB='${db}' agentmonitors daemon run --detach --workspace '${root}' --socket '${socket}' '${monitors}'`,
+  );
 });
 
 it.each(['disabled', 'socket', 'db'])(
@@ -153,10 +165,36 @@ it('refuses a copied coordination file in another workspace', async () => {
   expect(spawnDetachedDaemon).not.toHaveBeenCalled();
 });
 
+it('keeps a foreign serving workspace in the notice without admitting recovery', async () => {
+  const servingWorkspace = path.join(root, 'other-workspace');
+  recordWorkspaceSession(root, socket, request, 2, false, {
+    id: 'runtime-session',
+    adapter: 'codex',
+    hostSessionId: request.hostSessionId,
+    workspacePath: root,
+    endpoint: {
+      workspacePath: servingWorkspace,
+      db,
+      defaultDatabase: databaseIdentity(db),
+      defaultSocket: 'original-socket',
+      monitorsDir: path.join(servingWorkspace, '.claude', 'monitors'),
+    },
+  });
+  await expect(boot()).resolves.toBe('unavailable');
+  expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+  expect(deliveryOutageMessage(root, socket, request)).toContain(
+    `--workspace '${servingWorkspace}'`,
+  );
+});
+
 it('refuses a custom database on the derived socket after a different listener replies', async () => {
   const customDb = path.join(root, "manual's.db");
   const monitors = path.join(root, '.claude', 'monitors');
   recordWorkspaceSession(root, socket, request, 1, false, {
+    id: 'runtime-session',
+    adapter: 'codex',
+    hostSessionId: request.hostSessionId,
+    workspacePath: root,
     endpoint: { workspacePath: root, db: customDb, monitorsDir: monitors },
   });
   expect(await boot()).toBe('unavailable');
@@ -170,6 +208,39 @@ it('refuses a custom database on the derived socket after a different listener r
     `AGENTMONITORS_DB='${quotedDb}' agentmonitors daemon run --detach --workspace '${root}' --socket '${socket}' '${monitors}'`,
   );
   expect(notice).toContain('restart the session.');
+});
+
+it('keeps the serving paths in the notice after the workspace is rebound', () => {
+  const servedSocket = path.join(root, "serving's socket");
+  const servedDb = path.join(root, "serving's database");
+  const servedMonitors = path.join(root, "serving's monitors");
+  const servedWorkspace = path.join(root, "serving's workspace");
+  recordWorkspaceSession(root, servedSocket, request, 2, false, {
+    id: 'runtime-session',
+    adapter: 'codex',
+    hostSessionId: request.hostSessionId,
+    workspacePath: root,
+    endpoint: {
+      workspacePath: servedWorkspace,
+      db: servedDb,
+      monitorsDir: servedMonitors,
+    },
+  });
+  const newSocket = path.join(root, 'replacement.sock');
+  writeLocalState(root, {
+    enabled: true,
+    socket: newSocket,
+    db: path.join(root, 'replacement.db'),
+  });
+  const notice = deliveryOutageMessage(root, newSocket, request);
+  const quoted = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  expect(notice).toContain(
+    `AGENTMONITORS_DB=${quoted(servedDb)} agentmonitors doctor --workspace ${quoted(servedWorkspace)} --socket ${quoted(servedSocket)} --dir ${quoted(servedMonitors)}`,
+  );
+  expect(notice).toContain(
+    `AGENTMONITORS_DB=${quoted(servedDb)} agentmonitors daemon run --detach --workspace ${quoted(servedWorkspace)} --socket ${quoted(servedSocket)} ${quoted(servedMonitors)}`,
+  );
+  expect(notice).not.toContain('replacement');
 });
 
 it('refuses an explicit override even when it names the derived socket', async () => {
@@ -247,6 +318,18 @@ it('honors backoff for a recycled launch PID and retries once it expires', async
   expect(spawnDetachedDaemon).not.toHaveBeenCalled();
   writeWorkspaceRecord(file, { ...stale, startedAt: Date.now() - 31_000 });
   expect(await runCodexHook(boot)).toBe('starting');
+  expect(spawnDetachedDaemon).toHaveBeenCalledOnce();
+});
+
+it('retries an ownerless launch after the readiness window and backoff expire', async () => {
+  const file = workspaceRecordPath(root, 'daemon-boot.json');
+  const attempt = { id: 'abandoned', socket, db };
+  writeWorkspaceRecord(file, { ...attempt, startedAt: Date.now() - 20_000 });
+  await expect(runCodexHook(boot)).resolves.toBe('unavailable');
+  expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+
+  writeWorkspaceRecord(file, { ...attempt, startedAt: Date.now() - 60_000 });
+  await expect(runCodexHook(boot)).resolves.toBe('starting');
   expect(spawnDetachedDaemon).toHaveBeenCalledOnce();
 });
 

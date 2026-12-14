@@ -2641,9 +2641,10 @@ Verified: `libs/core/src/runtime/store.ts` — `insertEvent()` filters `sessions
 ### 6.1 Session identity
 
 Opening a session with the same `(adapter, hostSessionId)` pair resumes the existing AgentMon session record instead of creating a duplicate. Closing a session marks it dormant (`status = 'dormant'`, `dormantAt` set) and preserves all history.
-An explicit close stays in force until the session is opened again. A foreground reservation checks
-the close and records activity in the same transaction. Foreground activity can resume a session
-that became dormant by inactivity.
+An explicit close stays in force until a newer SessionStart registers the session again.
+Attachment checks the close in the same write that would resume the row. A foreground
+reservation checks the close and records activity in the same transaction. Attachment and
+foreground activity can resume a session that became dormant by inactivity.
 
 Verified: `libs/core/src/runtime/store.ts` — `openSession()` (lines 102–152): checks for an existing row by `(adapter, hostSessionId)`; if found, sets `status = 'active'` and clears `dormantAt`. `closeSession()` (lines 175–188) sets `status = 'dormant'`.
 
@@ -3213,14 +3214,16 @@ reaping). This is the primary self-termination mechanism for daemons booted by `
 If the persisted `reap-after-ms` is outside the CLI's accepted integer range, lazy boot omits it and uses the daemon default. The session-start diagnostic names the omitted setting and value; the persisted setting is left unchanged.
 
 **Mid-session delivery liveness (#536).** An enabled workspace can recover delivery for a live
-session using its derived socket and database. The session must have received evidence from the
-serving daemon that it used the default endpoint. The stale socket left by the failed listener
+session using its derived socket and database. Recovery evidence comes from a serving reply that
+contains the matching host session row. The stale socket left by the failed listener
 and the database must still match their recorded file identities. A missing or replaced file,
 including a socket removed during clean shutdown, requires a manual restart. A session using a
 custom socket or database, an explicit socket override, or an `AGENTMONITORS_DB` override needs
-a manual restart. Its outage notice gives the workspace's `agentmonitors doctor` command and,
-when the original path settings are known, the `agentmonitors daemon run --detach` command
-with the recorded socket and database. See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329).
+a manual restart. If automatic recovery is refused or fails, the outage notice gives the
+`agentmonitors doctor` and `agentmonitors daemon run --detach` commands when the endpoint is
+known, including for the derived defaults. Both commands use the recorded workspace, socket,
+database, and monitor directory when available, even after configuration changes.
+See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329).
 An unattached channel waits for SessionStart or a manual start. SessionEnd prevents recovery
 for that session. A successful replacement restores access to unread events and source checkpoints.
 
@@ -3233,11 +3236,15 @@ owner-private long-path fallback. Shutdown removes the published inode only if i
 to the closing listener.
 
 Claude hooks and channel polls wait up to eight seconds for readiness, plus a final bounded
-probe. A child that exits before readiness ends the wait, and failed launches back off for 30
-seconds. A foreground Codex hook starts recovery within its existing deadline and returns quietly
+probe. A child that exits before readiness ends the wait. Failed launches back off for 30
+seconds. A launch without a recorded owner can retry after the same backoff once the readiness
+window has passed. A foreground Codex hook starts recovery within its existing deadline and returns quietly
 while the replacement is still starting. A later invocation can deliver when ready or report a
-confirmed failure. The channel rebinds on its next scheduled poll. A failure after a context write
-never produces a second envelope or replays an uncertain claim or commit. See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329)
+confirmed failure. The channel rebinds on its next scheduled poll. A failure after writing monitor
+delivery context ends that attempt without another envelope or a replay of an uncertain claim or
+commit. Outage advisories use at-least-once delivery. A reporter that exits after the host receives
+the advisory and before local confirmation can leave it eligible to be shown again.
+See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329)
 for advisory routing and deduplication.
 
 **Quick-exit when not enabled:** if `.claude/agentmonitors.local.md` is absent or has `enabled` unset/`false`, `session start` returns without opening a session or spawning a daemon — except it is not silent when the project already has monitor definitions sitting unwatched: see the "Monitors-found-but-disabled advisory" bullet in [006 §5.6](./006-agent-integration.md) for the one-line `additionalContext` advisory that case emits (issue #269). A project with no monitor definitions at all stays fully silent, unchanged.
@@ -3354,7 +3361,7 @@ The daemon socket exposes the following commands from the method table:
 | `stop`                           | Requests graceful daemon shutdown                                                                                  |
 | `session.open`                   | Opens or resumes a session; returns `AgentSessionRecord`                                                           |
 | `session.close`                  | Marks a session dormant; returns `AgentSessionRecord`                                                              |
-| `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                 |
+| `session.list`                   | Returns `AgentSessionRecord[]`, optionally filtered by adapter and host session ID                                 |
 | `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                |
 | `events.ack`                     | Acknowledges events for a session                                                                                  |
 | `events.retractObject`           | Retracts explicit event IDs for a monitor and returns the number of rows removed                                   |

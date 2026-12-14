@@ -1482,6 +1482,7 @@ agentmonitors session open --host-session-id <id> [options]
 | `--format <format>`        | choices           | `text`                    | `text`, `json`, `id`                                                                                                                                                                                                                                             |
 
 Calls `claudeCodeAdapter.createSessionInput()` before sending to the daemon (`session.open` IPC method).
+A session that was explicitly closed requires a fresh `session start`.
 
 **Text output:**
 
@@ -1888,8 +1889,8 @@ or the workspace/session is not configured.
 2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). Claude treats `PreToolUse` and `Stop` as unmapped and warns on stderr. Codex silently returns on any event outside its four measured context events, even with an override.
 3. Read `.claude/agentmonitors.local.md` from payload `cwd`, then `CLAUDE_PROJECT_DIR` for Claude only, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
 4. Check daemon availability. Recovery requires the session's verified derived socket and
-   database. An override or custom endpoint requires a manual restart and gets the workspace's
-   diagnostic and restart commands in the outage advisory. A Codex hook returns quietly while a
+   database. If recovery is refused or fails, the outage advisory gives the diagnostic and
+   restart commands when the endpoint is known. A Codex hook returns quietly while a
    detached start is pending (002 §10.2, 006 §5.2.1).
 5. List sessions, find the one matching `session_id` and the selected adapter. If not found → exit 0, print nothing on
    stdout; ALSO write `hook deliver: no session registered for host session id "<id>"` to
@@ -2131,8 +2132,9 @@ channel plugin, not run by hand.
 - `--workspace` — workspace path (default: `$CLAUDE_PROJECT_DIR`).
 
 **Behavior:** declares the `claude/channel` capability **and `tools`**, and connects over stdio. If a
-host session id is available, it resolves the AgentMon session via `session.open` (idempotent) and,
-every `--poll-ms`, attempts a `turn-interruptible` delivery; each reserved `DeliveryClaim` is
+host session id is available, it can use `session.open` for the initial attachment.
+Each subsequent poll verifies the existing session row. Every `--poll-ms`, it attempts a
+`turn-interruptible` delivery; each reserved `DeliveryClaim` is
 rendered into a `<channel>` event (006 §4.2). It also exposes the **`agentmon_ack`** tool: the agent
 calls it with `event_ids` (or none, to ack all unread except any rows leased by in-flight delivery
 reservations — see §11.2's exception) and it routes through `events.ack` for the

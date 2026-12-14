@@ -644,6 +644,7 @@ shutdown. The child checks current authorization before publishing the socket an
 Shutdown releases the lock after closing the journal and removes only the published socket inode
 it created. Locks and pending launches identify their owner by PID and process start identity
 and disregard zombies. A failed child ends the readiness wait and callers share a retry delay.
+An attempt without owner identity also becomes eligible for retry after that delay.
 SessionEnd makes that session ineligible for recovery. See [002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)
 for admission and [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329)
 for outage status.

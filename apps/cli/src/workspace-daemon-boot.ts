@@ -132,7 +132,8 @@ export function authorizedWorkspaceBoot(
     if (
       session?.overridden ||
       session?.socket !== socket ||
-      session.endpoint?.db !== binding.db ||
+      session.endpoint?.workspacePath !== binding.workspacePath ||
+      session.endpoint.db !== binding.db ||
       !session.endpoint.defaultDatabase ||
       session.endpoint.defaultDatabase !== databaseIdentity(binding.db) ||
       !session.endpoint.defaultSocket ||
@@ -260,11 +261,10 @@ export async function bootWorkspaceDaemon(
       if (old?.db === binding.db && !old.ready) {
         if (
           old.failedAt === undefined &&
+          Date.now() - old.startedAt < WORKSPACE_BOOT_TIMEOUT_MS &&
           (!old.owner || daemonProcessAlive(old.owner.pid, old.owner.start))
         )
-          return Date.now() - old.startedAt < WORKSPACE_BOOT_TIMEOUT_MS
-            ? 'starting'
-            : 'unavailable';
+          return 'starting';
         if (Date.now() - (old.failedAt ?? old.startedAt) < BOOT_RETRY_MS)
           return 'unavailable';
       }
