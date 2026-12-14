@@ -3222,9 +3222,10 @@ custom socket or database, an explicit socket override, or an `AGENTMONITORS_DB`
 a manual restart. If automatic recovery is refused or fails, the outage notice gives the
 `agentmonitors doctor` and `agentmonitors daemon run --detach` commands when the endpoint is
 known, including for the derived defaults. Both commands use the recorded workspace and monitor
-directory when available, even after configuration changes. The restart command omits socket and
-database overrides for derived defaults so the restarted daemon publishes default identities;
-custom endpoints retain their recorded overrides.
+directory when available, even after configuration changes. For derived defaults, the restart
+command uses the notice's data root and clears inherited socket and database overrides for that
+invocation. A terminal configured for another workspace therefore still restarts the original
+workspace and the daemon publishes default identities. Custom endpoints use their recorded paths.
 See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329).
 An unattached channel waits for SessionStart or a manual start. SessionEnd prevents recovery
 for that session. A successful replacement restores access to unread events and source checkpoints.
@@ -3241,8 +3242,11 @@ Claude hooks and channel polls wait up to eight seconds for readiness, plus a fi
 probe. A child that exits before readiness ends the wait. Failed launches back off for 30
 seconds. A launch without a recorded owner can retry after the same backoff once the readiness
 window has passed. An attempt with a live owner that has exceeded the readiness window reports
-unavailable without waiting again or spawning another child. A foreground Codex hook starts recovery within its existing deadline and returns quietly
-while the replacement is still starting. A later invocation can deliver when ready or report a
+unavailable immediately if the socket lifetime lock is held. If the lock is free, recovery can
+retry. For example, a child stalled before acquiring the lock cannot block recovery after a later
+daemon fails. `workspace-daemon-boot.test.ts` covers the restart command and both lock outcomes.
+A foreground Codex hook starts recovery within its existing deadline and returns quietly while
+the replacement is still starting. A later invocation can deliver when ready or report a
 confirmed failure. The channel rebinds on its next scheduled poll. A failure after writing monitor
 delivery context ends that attempt without another envelope or a replay of an uncertain claim or
 commit. Outage advisories use at-least-once delivery. A reporter that exits after the host receives

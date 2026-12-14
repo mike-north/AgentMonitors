@@ -26,7 +26,7 @@ import {
   isDefaultWorkspaceBinding,
   workspaceDaemonBinding,
 } from './workspace-daemon-boot.js';
-import { resolvePathIdentity } from './workspace-paths.js';
+import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
 
 /** Render the explicit restart command using the last serving reply when available. */
 export function deliveryOutageMessage(
@@ -74,7 +74,7 @@ export function deliveryOutageMessage(
     !session?.overridden &&
     isDefaultWorkspaceBinding({ workspacePath, socket, db });
   const restart = defaultRestart
-    ? `agentmonitors daemon run --detach --workspace ${quote(workspacePath)} ${quote(monitors)}`
+    ? `${inCwd}XDG_DATA_HOME=${quote(resolveDataRoot())} AGENTMONITORS_SOCKET='' AGENTMONITORS_DB='' agentmonitors daemon run --detach --workspace ${quote(workspacePath)} ${quote(monitors)}`
     : `${inCwd}${database}agentmonitors daemon run --detach --workspace ${quote(workspacePath)} --socket ${quote(socket)} ${quote(monitors)}`;
   return `Monitor delivery is unavailable. Run \`${doctor}\`, then run \`${restart}\` and restart the session.`;
 }

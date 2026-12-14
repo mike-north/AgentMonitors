@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   mkdirSync,
@@ -10,6 +11,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   acquireStartupLock,
@@ -134,28 +136,46 @@ it('refuses an unverified replacement on the default socket and gives a restart 
     `AGENTMONITORS_DB='${db}' agentmonitors doctor --workspace '${root}' --socket '${socket}' --dir '${monitors}'`,
   );
   expect(message).toContain(
-    `agentmonitors daemon run --detach --workspace '${root}' '${monitors}'`,
+    `XDG_DATA_HOME='${data}' AGENTMONITORS_SOCKET='' AGENTMONITORS_DB='' agentmonitors daemon run --detach --workspace '${root}' '${monitors}'`,
   );
 });
 
-it('parses the default restart command with default endpoint identities enabled', async () => {
-  vi.stubEnv('AGENTMONITORS_DB', '');
-  vi.stubEnv('AGENTMONITORS_SOCKET', '');
-  vi.stubEnv('AGENTMONITORS_DEFAULT_ENDPOINT', '');
+it('starts the default endpoint from a shell with endpoint overrides', async () => {
+  writeLocalState(root, { enabled: true });
   const notice = deliveryOutageMessage(root, socket, request);
-  const restart = notice.match(/`(agentmonitors daemon run[^`]*)`/)?.[1];
-  expect(restart).toBeDefined();
-  const args = Array.from(
-    restart!.matchAll(/'([^']*)'|(\S+)/g),
-    (match) => match[1] ?? match[2]!,
+  const restart = notice
+    .split('`')
+    .find((part) => part.includes('agentmonitors daemon run '));
+  if (!restart) throw new Error('Missing restart command');
+  const capture =
+    'agentmonitors() { printf "%s\\000" "$XDG_DATA_HOME" "$AGENTMONITORS_SOCKET" "$AGENTMONITORS_DB" "$@"; }';
+  const { stdout } = await promisify(execFile)(
+    '/bin/sh',
+    ['-c', `${capture}\n${restart}`],
+    {
+      env: {
+        ...process.env,
+        XDG_DATA_HOME: path.join(root, 'other-data'),
+        AGENTMONITORS_SOCKET: path.join(root, 'other.sock'),
+        AGENTMONITORS_DB: path.join(root, 'other.db'),
+      },
+    },
   );
+  const [dataRoot, socketOverride, dbOverride, command, ...args] = stdout
+    .split('\0')
+    .slice(0, -1);
+  expect(command).toBe('daemon');
+  vi.stubEnv('XDG_DATA_HOME', dataRoot);
+  vi.stubEnv('AGENTMONITORS_SOCKET', socketOverride);
+  vi.stubEnv('AGENTMONITORS_DB', dbOverride);
+  vi.stubEnv('AGENTMONITORS_DEFAULT_ENDPOINT', '');
   vi.mocked(spawnDetachedDaemon).mockImplementationOnce(() => {
     throw new Error('test stop');
   });
   const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
   const exitCode = process.exitCode;
   try {
-    await daemonCommand.parseAsync(args.slice(2), { from: 'user' });
+    await daemonCommand.parseAsync(args, { from: 'user' });
     expect(spawnDetachedDaemon).toHaveBeenCalledWith(
       expect.objectContaining({
         defaultEndpoint: true,
@@ -370,6 +390,21 @@ it('reports a stalled live launch without waiting or spawning', async () => {
     releaseStartupLock(socket);
   }
 });
+
+it.each([9_000, 60_000])(
+  'retries a %i ms old live attempt when the socket lock is free',
+  async (age) => {
+    writeWorkspaceRecord(workspaceRecordPath(root, 'daemon-boot.json'), {
+      id: 'stalled',
+      socket,
+      db,
+      startedAt: Date.now() - age,
+      owner: { pid: 4242, start: 'child-start' },
+    });
+    await expect(runCodexHook(boot)).resolves.toBe('starting');
+    expect(spawnDetachedDaemon).toHaveBeenCalledOnce();
+  },
+);
 
 it('retries an ownerless launch after the readiness window and backoff expire', async () => {
   const file = workspaceRecordPath(root, 'daemon-boot.json');

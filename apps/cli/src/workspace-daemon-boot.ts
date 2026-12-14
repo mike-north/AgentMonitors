@@ -258,26 +258,30 @@ export async function bootWorkspaceDaemon(
       );
       if (!binding) return 'unavailable';
       const old = current();
+      let stalledLaunch = false;
       if (old?.db === binding.db && !old.ready) {
+        const liveOwner =
+          old.failedAt === undefined &&
+          old.owner !== undefined &&
+          daemonProcessAlive(old.owner.pid, old.owner.start);
         if (
           old.failedAt === undefined &&
           Date.now() - old.startedAt < WORKSPACE_BOOT_TIMEOUT_MS &&
-          (!old.owner || daemonProcessAlive(old.owner.pid, old.owner.start))
+          (!old.owner || liveOwner)
         )
           return 'starting';
+        stalledLaunch = liveOwner;
         if (
-          old.failedAt === undefined &&
-          old.owner &&
-          daemonProcessAlive(old.owner.pid, old.owner.start)
+          !stalledLaunch &&
+          Date.now() - (old.failedAt ?? old.startedAt) < BOOT_RETRY_MS
         )
-          return 'unavailable';
-        if (Date.now() - (old.failedAt ?? old.startedAt) < BOOT_RETRY_MS)
           return 'unavailable';
       }
       // A draining daemon or a manually started contender may already hold
       // admission. The detached child acquires it independently before I/O.
       ensureSocketDir(binding.socket);
-      if (!acquireStartupLock(binding.socket)) return 'starting';
+      if (!acquireStartupLock(binding.socket))
+        return stalledLaunch ? 'unavailable' : 'starting';
       releaseStartupLock(binding.socket);
       const reap = state.reapAfterMs;
       const validReap =

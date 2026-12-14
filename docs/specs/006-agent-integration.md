@@ -985,10 +985,11 @@ and `agentmonitors doctor`.
 Automatic recovery requires the derived per-workspace socket and database and a serving reply
 that contains the session's row. If recovery cannot start the daemon, the notice gives
 `agentmonitors doctor --workspace <path>` and, when the settings are known, the shell-quoted
-daemon start command with the session's workspace, socket, database, and monitor directory.
-This covers both custom endpoints and the derived defaults, and uses recorded settings after a
-configuration change. If the original database is unknown, the notice directs the reader to use
-the original launch settings after diagnosis.
+daemon start command with the session's workspace and monitor directory. Custom endpoints use
+the recorded socket and database, including after a configuration change. Default restarts use
+the notice's data root and clear inherited socket and database overrides. If the original
+database is unknown, the notice directs the reader to use the original launch settings after
+diagnosis.
 
 Hook context carries the `AgentMon: ` prefix. Channel metadata identifies the notification for
 confirmation. The status carries no event or acknowledgment. A shared workspace, socket, host, and
