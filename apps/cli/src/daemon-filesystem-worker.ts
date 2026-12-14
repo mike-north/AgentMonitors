@@ -1,6 +1,9 @@
 /** Private subprocess entry point for the daemon's filesystem boundary. */
 import { statSync } from 'node:fs';
-import { parseMonitorFile, scanMonitors } from '@agentmonitors/core';
+import {
+  parseMonitorFile,
+  scanMonitorsWithProgress,
+} from '@agentmonitors/core';
 import { resolveChannelBindingAliases } from './transport-heartbeat.js';
 import {
   filesystemRequest,
@@ -19,6 +22,19 @@ function stat(filePath: string): FilesystemResults['stat'] {
   }
 }
 
+function send(message: object): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!process.send || !process.connected) {
+      reject(new Error('Filesystem lookup IPC disconnected'));
+      return;
+    }
+    process.send(message, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
 if (process.send) {
   process.on('disconnect', () => process.exit());
   process.on('message', (message: unknown) => {
@@ -26,25 +42,38 @@ if (process.send) {
       try {
         const request = filesystemRequest.parse(message);
         if (request.kind === 'channel-bindings') {
-          const { matches, abandon } = await resolveChannelBindingAliases(
+          const { abandon, ...value } = await resolveChannelBindingAliases(
             request.records,
             request.binding,
           );
-          process.send?.({ ok: true, value: matches, abandon });
-          return;
-        }
-        const value =
-          request.kind === 'scan'
-            ? await scanMonitors(request.path)
-            : request.kind === 'parse'
+          await send({ ok: true, value, abandon });
+        } else if (request.kind === 'scan') {
+          let nextProgressAt = 0;
+          const { duplicateIds } = await scanMonitorsWithProgress(
+            request.path,
+            {
+              onProgress() {
+                const now = performance.now();
+                if (now < nextProgressAt) return;
+                nextProgressAt = now + 100;
+                void send({ progress: true }).catch(() => process.exit(1));
+              },
+              onOutcome: (outcome) => send({ progress: true, outcome }),
+            },
+          );
+          await send({ ok: true, value: duplicateIds });
+        } else {
+          const value =
+            request.kind === 'parse'
               ? parseMonitorFile(request.path)
               : stat(request.path);
-        process.send?.({ ok: true, value });
+          await send({ ok: true, value });
+        }
       } catch (error) {
-        process.send?.({
+        await send({
           ok: false,
           error: error instanceof Error ? error.message : String(error),
-        });
+        }).catch(() => process.exit(1));
       }
     })();
   });

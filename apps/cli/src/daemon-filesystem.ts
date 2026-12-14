@@ -1,32 +1,36 @@
 /**
  * Filesystem calls on monitor and heartbeat paths can hang indefinitely. The
- * daemon submits fixed operations to killable children, with bounded admission
- * and deadlines. A stalled workspace leaves other workspace slots available.
- * Timed-out children are disconnected and killed through their live handles.
- * Even a child stuck in a kernel wait cannot keep the daemon process open.
+ * daemon delegates them to bounded pools of child processes. A completed scan
+ * publishes results only after its last chunk. A timed-out child leaves live
+ * capacity immediately, and its directory or mount stays isolated until exit.
  */
 import { fork, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   sendVerifiedSignal,
   type MonitorFileAccess,
+  type ParseOutcome,
 } from '@agentmonitors/core';
+import { MonitorLookupScope } from './daemon-monitor-scope.js';
 import {
+  filesystemProgress,
   filesystemReply,
+  type ChannelAliasResult,
   type ChannelBinding,
   type FilesystemRequest,
   type FilesystemResults,
 } from './daemon-filesystem-protocol.js';
 
-const LOOKUP_TIMEOUT_MS = 1_000;
-const MAX_PER_WORKSPACE = 32;
+const LOOKUP_INACTIVITY_MS = 1_000;
+const MAX_PER_DIRECTORY = 32;
 const MAX_PENDING = 128;
 
 interface Lookup {
-  workspace: string;
+  scopes: Set<string>;
   request: FilesystemRequest;
   deadline: number;
-  timer: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
+  scan?: FilesystemResults['scan'];
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 }
@@ -34,49 +38,61 @@ interface Lookup {
 interface Helper {
   child: ChildProcess;
   lookup?: Lookup;
-  dyingWorkspace?: string;
-  retiring?: boolean;
+}
+
+function overlaps(left: Set<string>, right: Set<string>): boolean {
+  return [...left].some((scope) => right.has(scope));
 }
 
 class FilesystemPool {
-  private readonly helpers = new Set<Helper>();
+  private readonly live = new Set<Helper>();
+  private readonly retired = new Map<Helper, Set<string>>();
   private readonly pending = new Set<Lookup>();
   private closed = false;
 
-  constructor(private readonly capacity: number) {}
+  constructor(
+    private readonly capacity: number,
+    private readonly unreapedLimit: number,
+  ) {}
 
   request<T extends FilesystemRequest>(
-    workspace: string,
+    scopes: Set<string>,
     request: T,
   ): Promise<FilesystemResults[T['kind']]> {
     if (this.closed)
       return Promise.reject(new Error('Filesystem lookup stopped'));
     if (
       this.pending.size >= MAX_PENDING ||
-      [...this.pending].filter((lookup) => lookup.workspace === workspace)
-        .length >= MAX_PER_WORKSPACE
+      [...this.pending].filter((lookup) => overlaps(scopes, lookup.scopes))
+        .length >= MAX_PER_DIRECTORY
     ) {
       return Promise.reject(new Error('Filesystem lookup capacity exceeded'));
     }
     return new Promise<unknown>((resolve, reject) => {
-      const lookup: Lookup = {
-        workspace,
+      this.pending.add({
+        scopes,
         request,
-        deadline: performance.now() + LOOKUP_TIMEOUT_MS,
-        timer: setTimeout(() => {
-          this.expire(lookup);
-        }, LOOKUP_TIMEOUT_MS),
+        deadline: 0,
+        ...(request.kind === 'scan'
+          ? { scan: { monitors: [], errors: [], duplicateIds: [] } }
+          : {}),
         resolve,
         reject,
-      };
-      this.pending.add(lookup);
+      });
       this.dispatch();
     }) as Promise<FilesystemResults[T['kind']]>;
   }
 
-  private expire(lookup: Lookup): void {
-    const helper = [...this.helpers].find((entry) => entry.lookup === lookup);
-    if (helper) this.retire(helper);
+  private touch(helper: Helper, lookup: Lookup): void {
+    clearTimeout(lookup.timer);
+    lookup.deadline = performance.now() + LOOKUP_INACTIVITY_MS;
+    lookup.timer = setTimeout(() => {
+      this.expire(helper, lookup);
+    }, LOOKUP_INACTIVITY_MS);
+  }
+
+  private expire(helper: Helper, lookup: Lookup): void {
+    this.retire(helper);
     this.reject(
       lookup,
       new Error(`Filesystem ${lookup.request.kind} lookup timed out`),
@@ -94,11 +110,11 @@ class FilesystemPool {
   }
 
   private retire(helper: Helper): void {
-    if (helper.retiring) return;
-    helper.retiring = true;
-    if (helper.lookup) helper.dyingWorkspace = helper.lookup.workspace;
+    if (!this.live.delete(helper)) return;
+    const { child, lookup } = helper;
+    if (child.pid !== undefined && lookup)
+      this.retired.set(helper, lookup.scopes);
     delete helper.lookup;
-    const { child } = helper;
     if (child.connected) child.disconnect();
     void sendVerifiedSignal(
       { kind: 'spawned-process', handle: child },
@@ -126,11 +142,11 @@ class FilesystemPool {
     child.on('error', (error) => {
       if (helper.lookup) this.reject(helper.lookup, error);
       this.retire(helper);
-      if (child.pid === undefined) this.helpers.delete(helper);
       this.dispatch();
     });
     child.on('exit', () => {
-      this.helpers.delete(helper);
+      this.live.delete(helper);
+      this.retired.delete(helper);
       if (helper.lookup)
         this.reject(
           helper.lookup,
@@ -142,74 +158,99 @@ class FilesystemPool {
       const lookup = helper.lookup;
       if (!lookup) return;
       if (performance.now() >= lookup.deadline) {
-        this.expire(lookup);
+        this.expire(helper, lookup);
         return;
       }
+      if (lookup.scan) {
+        const progress = filesystemProgress.safeParse(message);
+        if (progress.success) {
+          const outcome = progress.data.outcome as ParseOutcome | undefined;
+          if (outcome?.ok) lookup.scan.monitors.push(outcome);
+          else if (outcome) lookup.scan.errors.push(outcome);
+          this.touch(helper, lookup);
+          return;
+        }
+      }
+
       const parsed = filesystemReply.safeParse(message);
       if (!parsed.success || (parsed.data.ok && parsed.data.abandon))
         this.retire(helper);
       else delete helper.lookup;
 
       if (!this.finish(lookup)) return;
-      if (!parsed.success)
+      if (!parsed.success) {
         lookup.reject(new Error('Invalid filesystem lookup reply'));
-      else if (parsed.data.ok) lookup.resolve(parsed.data.value);
-      else lookup.reject(new Error(parsed.data.error));
+      } else if (!parsed.data.ok) {
+        lookup.reject(new Error(parsed.data.error));
+      } else if (lookup.scan) {
+        if (!Array.isArray(parsed.data.value)) {
+          lookup.reject(new Error('Invalid filesystem scan reply'));
+        } else {
+          lookup.scan.duplicateIds = parsed.data
+            .value as FilesystemResults['scan']['duplicateIds'];
+          lookup.resolve(lookup.scan);
+        }
+      } else lookup.resolve(parsed.data.value);
       this.dispatch();
     });
     child.unref();
-    this.helpers.add(helper);
+    this.live.add(helper);
     return helper;
   }
 
   private dispatch(): void {
     if (this.closed) return;
-    const busy = new Set(
-      [...this.helpers].flatMap((helper) => {
-        const workspace = helper.lookup?.workspace ?? helper.dyingWorkspace;
-        return workspace === undefined ? [] : [workspace];
-      }),
+    const busy = [...this.live].flatMap((helper) =>
+      helper.lookup ? [helper.lookup] : [],
     );
     for (const lookup of this.pending) {
-      if (busy.has(lookup.workspace)) continue;
-      if (performance.now() >= lookup.deadline) {
+      if (busy.includes(lookup)) continue;
+      if (
+        this.retired.size >= this.unreapedLimit ||
+        [...this.retired.values()].some((scopes) =>
+          overlaps(scopes, lookup.scopes),
+        )
+      ) {
         this.reject(
           lookup,
-          new Error(`Filesystem ${lookup.request.kind} lookup timed out`),
+          new Error('Filesystem lookup is waiting for a stalled child to exit'),
         );
         continue;
       }
-      let helper = [...this.helpers].find(
-        (entry) => !entry.retiring && !entry.lookup,
-      );
-      if (!helper) {
-        if (this.helpers.size >= this.capacity) break;
-        try {
+      if (busy.some((running) => overlaps(running.scopes, lookup.scopes)))
+        continue;
+      // Reserve room for every running child to retire, if they all get stuck.
+      if (this.retired.size + busy.length >= this.unreapedLimit) continue;
+      let helper = [...this.live].find((entry) => !entry.lookup);
+      try {
+        if (!helper) {
+          if (this.live.size >= this.capacity) continue;
           helper = this.spawn();
-        } catch (error) {
-          this.reject(
-            lookup,
-            error instanceof Error ? error : new Error(String(error)),
-          );
-          continue;
         }
+        const active = helper;
+        active.lookup = lookup;
+        this.touch(active, lookup);
+        active.child.send(lookup.request, (error) => {
+          if (error && active.lookup === lookup) {
+            this.reject(lookup, error);
+            this.retire(active);
+            this.dispatch();
+          }
+        });
+        busy.push(lookup);
+      } catch (error) {
+        this.reject(
+          lookup,
+          error instanceof Error ? error : new Error(String(error)),
+        );
+        if (helper) this.retire(helper);
       }
-      const active = helper;
-      active.lookup = lookup;
-      busy.add(lookup.workspace);
-      active.child.send(lookup.request, (error) => {
-        if (error && active.lookup === lookup) {
-          this.reject(lookup, error);
-          this.retire(active);
-          this.dispatch();
-        }
-      });
     }
   }
 
   close(): void {
     this.closed = true;
-    for (const helper of this.helpers) this.retire(helper);
+    for (const helper of this.live) this.retire(helper);
     for (const lookup of this.pending)
       this.reject(lookup, new Error('Filesystem lookup stopped'));
   }
@@ -217,25 +258,32 @@ class FilesystemPool {
 
 /** Filesystem boundary for a single daemon lifetime. @internal */
 export class DaemonFilesystem implements MonitorFileAccess {
-  private readonly monitors = new FilesystemPool(4);
-  private readonly heartbeats = new FilesystemPool(1);
+  private readonly monitors = new FilesystemPool(4, 16);
+  private readonly heartbeats = new FilesystemPool(1, 8);
+  private readonly monitorScopes = new MonitorLookupScope();
 
-  scan(monitorsDir: string, workspacePath: string) {
-    return this.monitors.request(workspacePath, {
-      kind: 'scan',
-      path: monitorsDir,
-    });
+  scan(monitorsDir: string, _workspacePath?: string) {
+    return this.monitors.request(
+      this.monitorScopes.forPath('scan', monitorsDir),
+      {
+        kind: 'scan',
+        path: monitorsDir,
+      },
+    );
   }
 
   async parse(
     filePath: string,
-    workspacePath: string,
+    _workspacePath?: string,
   ): Promise<FilesystemResults['parse']> {
     try {
-      return await this.monitors.request(workspacePath, {
-        kind: 'parse',
-        path: filePath,
-      });
+      return await this.monitors.request(
+        this.monitorScopes.forPath('parse', filePath),
+        {
+          kind: 'parse',
+          path: filePath,
+        },
+      );
     } catch (error) {
       return {
         ok: false,
@@ -247,13 +295,16 @@ export class DaemonFilesystem implements MonitorFileAccess {
 
   async stat(
     filePath: string,
-    workspacePath: string,
+    _workspacePath?: string,
   ): Promise<FilesystemResults['stat']> {
     try {
-      return await this.monitors.request(workspacePath, {
-        kind: 'stat',
-        path: filePath,
-      });
+      return await this.monitors.request(
+        this.monitorScopes.forPath('stat', filePath),
+        {
+          kind: 'stat',
+          path: filePath,
+        },
+      );
     } catch {
       return 'other';
     }
@@ -262,15 +313,17 @@ export class DaemonFilesystem implements MonitorFileAccess {
   async matchChannelAliases(
     records: ChannelBinding[],
     binding: ChannelBinding,
-  ): Promise<number[]> {
+  ): Promise<ChannelAliasResult | undefined> {
     try {
-      return await this.heartbeats.request('', {
+      // The idle check submits one batch at a time. Retired workers must
+      // release capacity for later batches to inspect independent bindings.
+      return await this.heartbeats.request(new Set(), {
         kind: 'channel-bindings',
         records,
         binding,
       });
     } catch {
-      return [];
+      return undefined;
     }
   }
 

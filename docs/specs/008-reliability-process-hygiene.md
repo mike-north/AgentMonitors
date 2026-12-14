@@ -323,35 +323,40 @@ A stalled lookup for one workspace leaves other workspace ticks runnable and
 cannot keep the daemon process open on shutdown. Source observation and watch
 filesystem work lies outside this rule.
 
-Monitor work uses up to four reusable children per daemon, with one running
-lookup per workspace, at most 32 admitted requests per workspace and 128 across
-the pool. Requests expire one second after admission, including queue and startup
-time. A failed discovery fails the scan. An unavailable definition cannot
-authorize new work, and failed metadata lookup cannot prove absence or authorize
-relocation. Monitor intake still opens nonblocking and accepts regular files only
-([001 monitor input admission](./001-monitor-definition.md#monitor-input-admission-current)).
+Monitor work uses up to four reusable children. Admission groups jobs by their actual lookup
+directory and known mount route. It accepts at most 32 pending jobs per directory or mount and
+128 across the pool. The Linux mount table groups covered paths on the same mounted device,
+including separate mounted spellings. Memory-backed mounts use directory groups so that a
+single special file cannot serialize all work on a shared temporary filesystem. Standard macOS
+volume and automount routes and Windows UNC shares are grouped by their path prefixes. A
+path whose mount identity is unavailable uses its directory group.
 
-Heartbeat alias resolution uses a separate child and a single-flight idle check
-that observation ticks can overlap. A batch admits at most 256 candidate records
-and 256 distinct native path lookups, with a 50 ms lookup budget inside the child
-and a one-second parent deadline. An unfinished lookup yields no binding match for
-the affected record. Exact bindings require no filesystem lookup. A registry
-directory read failure retains its existing lease treatment ([006 §12.8](./006-agent-integration.md)).
-For example, a heartbeat pointing into an unavailable mount cannot postpone a
-scheduled observation or preserve a lease solely through an unresolved alias.
+An admitted job starts its one-second inactivity deadline when assigned to a child. Monitor
+discovery reports progress as directory entries, file reads, and parses complete, and streams
+parsed results with backpressure. A scan is accepted in full when its child completes, including
+duplicate-ID detection. A progressing scan can exceed one second of total elapsed time.
+A failed scan publishes no partial results. An unavailable definition cannot authorize new work,
+and failed metadata lookup cannot prove absence. Monitor intake opens nonblocking and accepts
+regular descriptors ([001 monitor input admission](./001-monitor-definition.md#monitor-input-admission-current)).
 
-On deadline expiry or shutdown, the daemon disconnects the child and sends
-SIGKILL through its verified live handle. A heartbeat batch also retires its child
-when it reports unfinished native calls. An uninterruptible kernel wait may delay
-reaping a child. Its slot remains occupied until exit, while the daemon releases
-its IPC and does not wait for the process to exit during shutdown. For example,
-a monitor scan blocked opening a FIFO during discovery leaves the daemon able to
-finish a healthy workspace's next scheduled observation and exit on SIGTERM.
+Heartbeat alias resolution has a separate child and an independent idle check. A batch admits
+at most 256 records and 256 distinct native lookups, with a 50 ms time budget inside the child
+and a one-second parent inactivity deadline. The reaper revisits unexamined candidates in the
+same sweep. Exact bindings require no filesystem lookup. A registry-directory read failure
+retains its existing lease treatment ([006 §12.8](./006-agent-integration.md)).
 
-**Verified by:** `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
-(discovery, revalidation and heartbeat stalls alongside a healthy scheduled tick
-and SIGTERM), `apps/cli/src/transport-heartbeat.test.ts` (alias identity and timeout),
-and `libs/core/src/parser/scan-monitors.test.ts` (FIFO monitor rejection).
+At expiry or shutdown, the daemon disconnects the child and sends SIGKILL through its verified
+live handle. A heartbeat batch also retires its child when native calls remain outstanding.
+Retirement releases the live slot immediately. An uninterruptible kernel wait can keep a retired
+child unreaped. New monitor jobs for its directory or known mount are refused until it exits.
+The monitor pool reserves space for up to 16 unreaped jobs and the heartbeat pool for up to
+eight. Each running job reserves room to retire, and admission fails when the pool has used its
+full unreaped allowance. Shutdown releases IPC and gives the signal without waiting for child exit.
+
+**Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory and mount scopes, replacement,
+and incremental discovery), `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
+(FIFO isolation and SIGTERM), `apps/cli/src/transport-heartbeat.test.ts` (binding sweeps and
+timeouts), and `libs/core/src/runtime/monitor-cadence.test.ts` (overlapping discovery and cadence).
 
 ## 4. Crash Survival — "it survives its own death without leaving a mess"
 

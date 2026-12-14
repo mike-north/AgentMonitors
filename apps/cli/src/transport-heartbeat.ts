@@ -20,6 +20,7 @@ import { getCliVersion, loadedCliPath } from './cli-version.js';
 import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
 import {
   MAX_CHANNEL_ALIAS_RECORDS,
+  type ChannelAliasResult,
   type ChannelBinding,
 } from './daemon-filesystem-protocol.js';
 
@@ -1047,66 +1048,90 @@ function exactChannelBinding(
   );
 }
 
-/** Select channel bindings without touching any record's paths in the daemon. @internal */
+/** Select channel bindings without touching any record’s paths in the daemon. @internal */
 export async function matchingChannelHeartbeats(
   records: ReadTransportHeartbeatsResult['records'],
   binding: ChannelBinding,
   matchAliases: (
     records: ChannelBinding[],
     binding: ChannelBinding,
-  ) => Promise<number[]>,
+  ) => Promise<ChannelAliasResult | undefined>,
+  signal?: AbortSignal,
 ): Promise<ReadTransportHeartbeatsResult['records']> {
-  const aliases: ChannelBinding[] = [];
-  const positions: number[] = [];
-  const matches = new Set<number>();
-  for (const [index, record] of records.entries()) {
+  const exact = new Set<TransportHeartbeat>();
+  const hinted: ChannelBinding[] = [];
+  const other: ChannelBinding[] = [];
+  // Resolve a spelling once even if several channel sessions share it.
+  const aliases = new Map<string, ChannelBinding>();
+  const key = ({ workspacePath, socketPath }: ChannelBinding) =>
+    JSON.stringify([workspacePath, socketPath]);
+  for (const record of records) {
     if (record.transport !== 'channel') continue;
-    if (exactChannelBinding(record, binding)) matches.add(index);
-    else if (aliases.length < MAX_CHANNEL_ALIAS_RECORDS) {
-      aliases.push({
-        workspacePath: record.workspacePath,
-        socketPath: record.socketPath,
-      });
-      positions.push(index);
+    if (exactChannelBinding(record, binding)) {
+      exact.add(record);
+      continue;
     }
+    const id = key(record);
+    if (aliases.has(id)) continue;
+    const alias = {
+      workspacePath: record.workspacePath,
+      socketPath: record.socketPath,
+    };
+    aliases.set(id, alias);
+    const likely =
+      alias.workspacePath === binding.workspacePath ||
+      alias.socketPath === binding.socketPath;
+    (likely ? hinted : other).push(alias);
   }
-  if (aliases.length > 0) {
-    for (const match of await matchAliases(aliases, binding)) {
-      const position = positions[match];
-      if (position !== undefined) matches.add(position);
+
+  const matches = new Set<string>();
+  const candidates = [...hinted, ...other];
+  for (let index = 0; index < candidates.length && !signal?.aborted; ) {
+    const batch = candidates.slice(index, index + MAX_CHANNEL_ALIAS_RECORDS);
+    const result = await matchAliases(batch, binding);
+    for (const match of result?.matches ?? []) {
+      const alias = batch[match];
+      if (alias) matches.add(key(alias));
     }
+    // The unresolved suffix gets the next budget ahead of any new snapshot.
+    // With no reply, retire the first candidate from this sweep and give
+    // unrelated candidates a fresh helper and budget.
+    index += Math.min(batch.length, Math.max(1, result?.examined ?? 1));
   }
-  return records.filter((_, index) => matches.has(index));
+
+  return records.filter(
+    (record) =>
+      record.transport === 'channel' &&
+      (exact.has(record) || matches.has(key(record))),
+  );
 }
 
 /**
- * Resolve aliases inside the filesystem subprocess. The caller must terminate this
- * process when the batch leaves native calls outstanding. @internal
+ * Resolve aliases inside the filesystem subprocess. A batch that times out
+ * stops admitting native calls and leaves its unexamined suffix for the caller.
+ * The caller terminates this child if it has outstanding native calls. @internal
  */
 export async function resolveChannelBindingAliases(
   records: ChannelBinding[],
   binding: ChannelBinding,
-): Promise<{ matches: number[]; abandon: boolean }> {
-  const unavailable = Symbol('path lookup unavailable');
-  const realpaths = new Map<
-    string,
-    Promise<string | null | typeof unavailable>
-  >();
+): Promise<ChannelAliasResult & { abandon: boolean }> {
+  const timeout = Symbol('path lookup timed out');
+  const deferred = Symbol('path lookup deferred');
+  const realpaths = new Map<string, Promise<string | null | typeof timeout>>();
   let outstanding = 0;
-  let expired = false;
+  const deadlineAt = performance.now() + CHANNEL_BINDING_LOOKUP_TIMEOUT_MS;
   let expire!: () => void;
-  const deadline = new Promise<typeof unavailable>((resolve) => {
+  const deadline = new Promise<typeof timeout>((resolve) => {
     expire = () => {
-      expired = true;
-      resolve(unavailable);
+      resolve(timeout);
     };
   });
   const timer = setTimeout(expire, CHANNEL_BINDING_LOOKUP_TIMEOUT_MS);
   const resolveNative = (absolute: string) => {
     const cached = realpaths.get(absolute);
     if (cached) return cached;
-    if (expired || realpaths.size >= MAX_CHANNEL_REALPATHS)
-      return Promise.resolve<typeof unavailable>(unavailable);
+    if (performance.now() >= deadlineAt) return timeout;
+    if (realpaths.size >= MAX_CHANNEL_REALPATHS) return deferred;
     outstanding++;
     const lookup = realpath(absolute)
       .catch(() => null)
@@ -1120,7 +1145,7 @@ export async function resolveChannelBindingAliases(
     const resolved = await resolveNative(absolute);
     if (resolved !== null) return resolved;
     const parent = await resolveNative(path.dirname(absolute));
-    return parent === unavailable
+    return typeof parent === 'symbol'
       ? parent
       : socketPathWithParent(absolute, parent);
   };
@@ -1128,37 +1153,47 @@ export async function resolveChannelBindingAliases(
     const absolute = absoluteBindingPath(value);
     return (await resolveNative(absolute)) ?? path.resolve(absolute);
   };
-
-  try {
-    const matches = await Promise.all(
-      records.map(async (record) => {
-        if (record.workspacePath !== binding.workspacePath) {
-          const [channelWorkspace, daemonWorkspace] = await Promise.all([
-            resolveWorkspace(record.workspacePath),
-            resolveWorkspace(binding.workspacePath),
-          ]);
-          if (
-            channelWorkspace === unavailable ||
-            channelWorkspace !== daemonWorkspace
-          )
-            return false;
-        }
-        if (
-          !path.isAbsolute(record.socketPath) ||
-          record.socketPath === binding.socketPath
-        )
-          return true;
-        const [channelSocket, daemonSocket] = await Promise.all([
-          resolveSocket(record.socketPath),
-          resolveSocket(binding.socketPath),
-        ]);
-        return channelSocket !== unavailable && channelSocket === daemonSocket;
-      }),
+  const samePath = (
+    left: Awaited<ReturnType<typeof resolveWorkspace>>,
+    right: Awaited<ReturnType<typeof resolveWorkspace>>,
+  ) => {
+    if (left === deferred || right === deferred) return deferred;
+    return typeof left === 'string' && left === right;
+  };
+  const match = async (record: ChannelBinding) => {
+    if (record.workspacePath !== binding.workspacePath) {
+      const sameWorkspace = samePath(
+        ...(await Promise.all([
+          resolveWorkspace(record.workspacePath),
+          resolveWorkspace(binding.workspacePath),
+        ])),
+      );
+      if (sameWorkspace !== true) return sameWorkspace;
+    }
+    if (
+      !path.isAbsolute(record.socketPath) ||
+      record.socketPath === binding.socketPath
+    )
+      return true;
+    return samePath(
+      ...(await Promise.all([
+        resolveSocket(record.socketPath),
+        resolveSocket(binding.socketPath),
+      ])),
     );
-    return {
-      matches: matches.flatMap((match, index) => (match ? [index] : [])),
-      abandon: outstanding > 0,
-    };
+  };
+
+  const matches: number[] = [];
+  let examined = 0;
+  try {
+    for (const record of records) {
+      if (performance.now() >= deadlineAt) break;
+      const result = await match(record);
+      if (result === deferred) break;
+      if (result) matches.push(examined);
+      examined++;
+    }
+    return { matches, examined, abandon: outstanding > 0 };
   } finally {
     clearTimeout(timer);
   }

@@ -1002,18 +1002,18 @@ allows at most one acquisition per absolute minute, including through clock chan
 Adjacent matching minutes are eligible even when less than 60 seconds apart. A check after a
 window closes does not backfill it.
 
-SQLite serializes acquisition reservations. The runtime rereads the definition and verifies its
-source scope and cadence. An offline runtime reads the file under the writer. The daemon obtains
-its definition snapshot through the isolated reader before taking the writer and rechecks the
-cadence clock and admission gate under that writer ([008 §3.4](./008-reliability-process-hygiene.md)).
-Only the current reservation can arm a source start, and a cron reservation can arm only in its
-original matching minute. An unarmed reservation can be superseded at the next eligible check.
-An armed reservation excludes competing starts while its process can resume. Before invoking the
-source outside the transaction, the runtime rereads the definition. The daemon also checks the
-armed reservation, ownership and cadence after that read, then records the start at millisecond
-precision. If a process dies before
-finalizing an armed reservation, the next eligible check starts a fresh cooldown without calling
-the source.
+SQLite serializes source starts. The daemon reads the definition through the isolated reader
+before taking the writer ([008 §3.4](./008-reliability-process-hygiene.md)). An offline runtime reads
+the definition under the writer. The writer checks the selected definition, current owner, gate,
+and durable cadence clock. A rescan of the same definition preserves an in-flight owner.
+A definition read that refuses dispatch leaves the previous cadence clock intact.
+
+Once validation succeeds, the runtime arms the reservation under the writer and invokes the source
+outside the transaction in the same turn. If admission closes or the writer crosses the reserved
+cron minute, the runtime releases the reservation and restores the previous clock.
+An armed reservation excludes competing starts while its process can resume. A started attempt
+records its clock at millisecond precision. If a process dies while a reservation is armed, the
+next eligible check starts a fresh cooldown because the previous process may have called the source.
 
 A failed request or rejected result consumes its attempt. The successful observation timestamp,
 source checkpoint, and notify state advance through their usual admission path. An older store can

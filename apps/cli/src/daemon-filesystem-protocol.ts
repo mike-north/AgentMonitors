@@ -7,6 +7,12 @@ const channelBindingSchema = z.object({
 });
 export type ChannelBinding = z.infer<typeof channelBindingSchema>;
 
+export interface ChannelAliasResult {
+  matches: number[];
+  /** The remaining candidates were deferred without a binding decision. */
+  examined: number;
+}
+
 export const MAX_CHANNEL_ALIAS_RECORDS = 256;
 export const filesystemRequest = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('scan'), path: z.string() }),
@@ -25,11 +31,15 @@ export interface FilesystemResults {
   scan: Awaited<ReturnType<MonitorFileAccess['scan']>>;
   parse: Awaited<ReturnType<MonitorFileAccess['parse']>>;
   stat: Awaited<ReturnType<MonitorFileAccess['stat']>>;
-  'channel-bindings': number[];
+  'channel-bindings': ChannelAliasResult;
 }
 
 // Only the packaged helper can send results. Validate the envelope here;
 // parser data is produced by the same core version on both ends.
+export const filesystemProgress = z.object({
+  progress: z.literal(true),
+  outcome: z.unknown().optional(),
+});
 export const filesystemReply = z.discriminatedUnion('ok', [
   z.object({
     ok: z.literal(true),

@@ -64,6 +64,7 @@ export function withStoreWriter<Callback extends () => unknown>(
 }
 
 interface AcquisitionRow {
+  target_key: string;
   attempted_at_ms: number;
   reservation: string | null;
   dispatching: number;
@@ -80,7 +81,7 @@ export function monitorAcquisition(
   const row = db
     .prepare(
       `
-    SELECT attempted_at_ms, reservation, dispatching FROM monitor_acquisition
+    SELECT target_key, attempted_at_ms, reservation, dispatching FROM monitor_acquisition
     WHERE workspace_path = ? AND monitor_id = ? AND target_key = ?
   `,
     )
@@ -113,6 +114,7 @@ export function monitorAcquisition(
   return legacy.attempted_at_ms === null
     ? undefined
     : {
+        target_key: '',
         attempted_at_ms: legacy.attempted_at_ms,
         reservation: null,
         dispatching: 0,
@@ -146,6 +148,20 @@ export function writeMonitorAcquisition(
       reservation,
       dispatching,
     );
+}
+
+/** Remove a refused start that had no target-specific clock. @internal */
+export function deleteMonitorAcquisition(
+  store: object,
+  workspacePath: string,
+  monitorId: string,
+  targetKey: string,
+): void {
+  storeWriter(store)
+    .prepare(
+      'DELETE FROM monitor_acquisition WHERE workspace_path = ? AND monitor_id = ? AND target_key = ?',
+    )
+    .run(workspacePath, monitorId, targetKey);
 }
 
 /** Seed the route's acquisition clock in runtime fixtures. @internal */

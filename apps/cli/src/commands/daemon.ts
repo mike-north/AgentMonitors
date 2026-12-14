@@ -504,6 +504,7 @@ async function runOwnedLoop(
               { workspacePath, socketPath },
               (records, binding) =>
                 filesystem.matchChannelAliases(records, binding),
+              shutdown.signal,
             )
           : [];
       if (isStoppingRequested()) return;

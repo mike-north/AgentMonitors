@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { scanMonitors } from './scan-monitors.js';
+import { scanMonitors, scanMonitorsWithProgress } from './scan-monitors.js';
 import { readMonitorFileSync } from './read-monitor-file.js';
 
 const yaml = String.raw;
@@ -95,6 +95,33 @@ describe('scanMonitors', () => {
       );
     },
   );
+  it('streams sorted outcomes and preserves duplicate IDs and parse errors', async () => {
+    const base = makeTempDir();
+    createTempMonitor(base, 'dupe', validContent);
+    writeFileSync(path.join(base, 'dupe.md'), validContent);
+    createTempMonitor(base, 'bad', invalidContent);
+    createTempMonitor(path.join(base, 'nested'), 'good', validContent);
+    const outcomes: string[] = [];
+    let progress = 0;
+
+    const streamed = await scanMonitorsWithProgress(base, {
+      onProgress() {
+        progress++;
+      },
+      async onOutcome(outcome) {
+        outcomes.push(outcome.ok ? outcome.monitor.filePath : outcome.filePath);
+      },
+    });
+    expect(streamed).toEqual(await scanMonitors(base));
+    expect(outcomes).toEqual([
+      path.join(base, 'bad', 'MONITOR.md'),
+      path.join(base, 'dupe.md'),
+      path.join(base, 'dupe', 'MONITOR.md'),
+      path.join(base, 'nested', 'good', 'MONITOR.md'),
+    ]);
+    expect(progress).toBeGreaterThan(outcomes.length);
+  });
+
   it('finds MONITOR.md in nested directories', async () => {
     const base = makeTempDir();
     createTempMonitor(base, 'monitor-a', validContent);

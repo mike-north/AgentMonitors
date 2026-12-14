@@ -24,10 +24,15 @@ processControl.fork = (file, args, options) => {
 };
 
 if (AM_STALL_KIND === 'scan') {
-  const read = fs.readdirSync;
+  const open = fsPromises.opendir;
+  fsPromises.opendir = (file, ...args) => {
+    if (file === AM_STALL_PATH) stall();
+    return open(file, ...args);
+  };
+  const readSync = fs.readdirSync;
   fs.readdirSync = (file, ...args) => {
     if (file === AM_STALL_PATH) stall();
-    return read(file, ...args);
+    return readSync(file, ...args);
   };
 }
 

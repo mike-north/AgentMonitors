@@ -342,7 +342,7 @@ describe('runLoop — channel lease deadlines', () => {
       'matchChannelAliases',
     ).mockImplementation(
       async (records, binding) =>
-        (await resolveChannelBindingAliases(records, binding)).matches,
+        await resolveChannelBindingAliases(records, binding),
     );
     const workspacePath = tempDir();
     const socketPath = path.join(workspacePath, 'run', 'daemon.sock');

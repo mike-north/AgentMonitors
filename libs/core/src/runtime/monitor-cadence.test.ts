@@ -8,7 +8,9 @@ import type {
   ObservationContext,
   ObservationSource,
 } from '../observation/types.js';
-import { AgentMonitorRuntime } from './service.js';
+import { parseMonitorFile } from '../parser/parse-monitor.js';
+import { scanMonitors } from '../parser/scan-monitors.js';
+import { AgentMonitorRuntime, type MonitorFileAccess } from './service.js';
 import { RuntimeStore } from './store.js';
 
 let workspace: string;
@@ -37,7 +39,10 @@ function define(id: string, scope = '', cadence = ''): string {
   return file;
 }
 
-function open(source: Partial<ObservationSource> = {}) {
+function open(
+  source: Partial<ObservationSource> = {},
+  monitorFiles?: MonitorFileAccess,
+) {
   const registry = new SourceRegistry();
   const observe = vi.fn(
     async (_config: Record<string, unknown>, _context: ObservationContext) => ({
@@ -51,13 +56,86 @@ function open(source: Partial<ObservationSource> = {}) {
     ...source,
   });
   const store = new RuntimeStore(createDb(path.join(workspace, 'runtime.db')));
-  return { runtime: new AgentMonitorRuntime(store, registry), observe, store };
+  return {
+    runtime: new AgentMonitorRuntime(
+      store,
+      registry,
+      [],
+      undefined,
+      monitorFiles && { monitorFiles },
+    ),
+    observe,
+    store,
+  };
 }
 
 const everyMinute = "cadence:\n  cron: '* * * * *'\n";
 const noon = "cadence:\n  cron: '0 12 * * *'\n";
 
 describe('durable monitor cadence', () => {
+  it('dispatches the due poll when an unchanged rescan completes during its definition read', async () => {
+    define('hourly', '', 'cadence:\n  interval: 1h\n');
+    const entered = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    let reads = 0;
+    const { runtime, observe } = open(
+      {},
+      {
+        scan: (directory) => scanMonitors(directory),
+        async parse(filePath) {
+          const parsed = parseMonitorFile(filePath);
+          if (++reads === 2) {
+            entered.resolve(undefined);
+            await release.promise;
+          }
+          return parsed;
+        },
+        stat: async () => 'other',
+      },
+    );
+
+    const first = runtime.tick(monitors, workspace);
+    try {
+      await entered.promise;
+      expect(
+        (await runtime.tick(monitors, workspace)).evaluatedMonitors,
+      ).toEqual([]);
+    } finally {
+      release.resolve(undefined);
+      await first;
+    }
+    expect((await first).evaluatedMonitors).toEqual(['hourly']);
+    expect(observe).toHaveBeenCalledOnce();
+    expect((await runtime.tick(monitors, workspace)).skippedMonitors).toEqual([
+      { monitorId: 'hourly', nextDueAt: new Date(Date.now() + 3_600_000) },
+    ]);
+  });
+
+  it('leaves cadence due when the definition read refuses dispatch', async () => {
+    define('hourly', '', 'cadence:\n  interval: 1h\n');
+    let reads = 0;
+    const { runtime, observe } = open(
+      {},
+      {
+        scan: (directory) => scanMonitors(directory),
+        async parse(filePath) {
+          return ++reads === 2
+            ? { ok: false, filePath, error: 'Filesystem lookup timed out' }
+            : parseMonitorFile(filePath);
+        },
+        stat: async () => 'other',
+      },
+    );
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      [],
+    );
+    expect(observe).not.toHaveBeenCalled();
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      ['hourly'],
+    );
+    expect(observe).toHaveBeenCalledOnce();
+  });
+
   it.each([NaN, -1, Infinity, 0])(
     'uses the five-minute fallback with an invalid source default of %s',
     async (defaultPollMs) => {

@@ -1775,7 +1775,7 @@ describe('heartbeat binding', () => {
   const matchAliases: Parameters<typeof matchingChannelHeartbeats>[2] = async (
     records,
     binding,
-  ) => (await resolveChannelBindingAliases(records, binding)).matches;
+  ) => await resolveChannelBindingAliases(records, binding);
 
   it.skipIf(process.platform === 'win32').each([true, false])(
     'follows a symlink before resolving a socket parent component (exists: %s)',
@@ -1888,6 +1888,72 @@ describe('heartbeat binding', () => {
     },
   );
 
+  it('examines a healthy binding even when unrelated aliases exhaust the first batch', async () => {
+    const workspacePath = path.join(dataHome, 'workspace');
+    const socketPath = path.join(workspacePath, 'daemon.sock');
+    const workspaceAlias = path.join(dataHome, 'workspace-alias');
+    const socketAlias = path.join(dataHome, 'socket-alias');
+    const binding = { workspacePath, socketPath };
+    const record = heartbeat({
+      workspacePath: workspaceAlias,
+      socketPath: socketAlias,
+    });
+    const others = Array.from({ length: 256 }, (_, index) =>
+      heartbeat({
+        workspacePath: path.join(dataHome, `unrelated-${String(index)}`),
+        socketPath: path.join(dataHome, `socket-${String(index)}`),
+      }),
+    );
+    vi.spyOn(fsPromises, 'realpath').mockImplementation(async (input) =>
+      input === workspaceAlias
+        ? workspacePath
+        : input === socketAlias
+          ? socketPath
+          : String(input),
+    );
+    const batches = vi.fn(matchAliases);
+
+    await expect(
+      matchingChannelHeartbeats([...others, record], binding, batches),
+    ).resolves.toEqual([record]);
+    expect(batches.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('continues the sweep after a stalled alias uses its batch time', async () => {
+    const workspacePath = path.join(dataHome, 'workspace');
+    const socketPath = path.join(workspacePath, 'daemon.sock');
+    const binding = { workspacePath, socketPath };
+    const stalled = heartbeat({
+      ...binding,
+      workspacePath: path.join(dataHome, 'stalled'),
+    });
+    const healthy = heartbeat({
+      ...binding,
+      workspacePath: path.join(dataHome, 'healthy'),
+    });
+    const pending = Promise.withResolvers<string>();
+    vi.spyOn(fsPromises, 'realpath').mockImplementation(async (input) =>
+      input === stalled.workspacePath
+        ? pending.promise
+        : input === healthy.workspacePath
+          ? workspacePath
+          : String(input),
+    );
+    vi.useFakeTimers();
+    const matches = matchingChannelHeartbeats(
+      [stalled, healthy],
+      binding,
+      matchAliases,
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(matches).resolves.toEqual([healthy]);
+    } finally {
+      pending.resolve(stalled.workspacePath);
+      vi.useRealTimers();
+    }
+  });
+
   it.each(['workspacePath', 'socketPath'] as const)(
     'excludes a timed-out %s alias and reports the outstanding lookup',
     async (field) => {
@@ -1909,8 +1975,8 @@ describe('heartbeat binding', () => {
         binding,
         async (records, target) => {
           const result = await resolveChannelBindingAliases(records, target);
-          expect(result).toEqual({ matches: [], abandon: true });
-          return result.matches;
+          expect(result).toEqual({ matches: [], examined: 1, abandon: true });
+          return result;
         },
       ).then((records) => {
         matched = records;

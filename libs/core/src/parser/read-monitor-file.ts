@@ -68,12 +68,16 @@ export function readMonitorFileSync(filePath: string): string | undefined {
  */
 export async function readMonitorFile(
   filePath: string,
+  onProgress?: () => void,
 ): Promise<string | undefined> {
   // O_NONBLOCK prevents a FIFO from waiting for a writer before fstat can
   // reject it. This does not bound operations on a stalled filesystem.
   const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
-    if (!(await file.stat()).isFile()) {
+    onProgress?.();
+    const info = await file.stat();
+    onProgress?.();
+    if (!info.isFile()) {
       throw new Error('Monitor is not a regular file');
     }
     const budget = monitorReadBudget();
@@ -85,6 +89,7 @@ export async function readMonitorFile(
         step.value.length,
         null,
       );
+      onProgress?.();
       step = budget.next(bytesRead);
     }
     return step.value;

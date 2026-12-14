@@ -1282,6 +1282,12 @@ export interface MonitorRuntimeState {
 }
 
 // @public
+export interface MonitorScanOptions {
+    onOutcome?: (outcome: ParseOutcome) => Promise<void>;
+    onProgress?: () => void;
+}
+
+// @public
 export interface Notifier {
     dispose(): void;
     submit(observation: Observation): void;
@@ -1914,6 +1920,9 @@ export function scanClaudeTranscriptForChannelPush(appended: Uint8Array, query: 
 
 // @public
 export function scanMonitors(baseDir: string): Promise<ScanResult>;
+
+// @public
+export function scanMonitorsWithProgress(baseDir: string, options: MonitorScanOptions): Promise<ScanResult>;
 
 // @public (undocumented)
 export interface ScanResult {
