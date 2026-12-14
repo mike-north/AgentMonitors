@@ -4,7 +4,7 @@
  * RuntimeStore surface.
  */
 import type { Database } from 'better-sqlite3';
-import type { InboxDb } from '../inbox/db.js';
+import type { RuntimeDb } from '../storage/db.js';
 import { eventTagsError, readEventTags } from './event-tags.js';
 import { POST_MONITOR_ID } from './message-policy.js';
 import {
@@ -26,8 +26,8 @@ import {
 const connections = new WeakMap<object, Database>();
 
 /** Bind a store to its existing driver; never open a second descriptor. @internal */
-export function registerStoreWriter(store: object, db: InboxDb): void {
-  // InboxDb erases the Drizzle driver from its public API; this is the same
+export function registerStoreWriter(store: object, db: RuntimeDb): void {
+  // RuntimeDb erases the Drizzle driver from its public API; this is the same
   // concrete connection owned by RuntimeStore, not a separately opened handle.
   connections.set(store, (db as unknown as { $client: Database }).$client);
 }
@@ -61,6 +61,110 @@ export function withStoreWriter<Callback extends () => unknown>(
     throw new Error('Notify edit requires an owned writer transaction.');
   }
   return runRuntimeTransaction<Callback>(store, action, 'notify-edit');
+}
+
+interface AcquisitionRow {
+  attempted_at_ms: number;
+  reservation: string | null;
+  dispatching: number;
+}
+
+/** Read a target's acquisition, using legacy route state only until a target is known (002 §2.1). @internal */
+export function monitorAcquisition(
+  store: object,
+  workspacePath: string,
+  monitorId: string,
+  targetKey: string,
+): AcquisitionRow | undefined {
+  const db = storeWriter(store);
+  const row = db
+    .prepare(
+      `
+    SELECT attempted_at_ms, reservation, dispatching FROM monitor_acquisition
+    WHERE workspace_path = ? AND monitor_id = ? AND target_key = ?
+  `,
+    )
+    .get(workspacePath, monitorId, targetKey) as AcquisitionRow | undefined;
+  if (row) return row;
+  if (
+    db
+      .prepare(
+        `
+    SELECT 1 FROM monitor_acquisition WHERE workspace_path = ? AND monitor_id = ? AND target_key != ''
+  `,
+      )
+      .get(workspacePath, monitorId)
+  )
+    return undefined;
+  // The older observation clock only identifies a second. Use its last
+  // millisecond so the first interval after upgrading cannot start early.
+  const legacy = db
+    .prepare(
+      `
+    SELECT COALESCE(
+      (SELECT attempted_at_ms FROM monitor_acquisition WHERE workspace_path = ? AND monitor_id = ? AND target_key = ''),
+      (SELECT last_observation_at * 1000 + 999 FROM monitor_state WHERE workspace_path = ? AND monitor_id = ?)
+    ) AS attempted_at_ms
+  `,
+    )
+    .get(workspacePath, monitorId, workspacePath, monitorId) as {
+    attempted_at_ms: number | null;
+  };
+  return legacy.attempted_at_ms === null
+    ? undefined
+    : {
+        attempted_at_ms: legacy.attempted_at_ms,
+        reservation: null,
+        dispatching: 0,
+      };
+}
+
+/** Write the target's reservation or finalized acquisition under the SQLite writer lock (002 §2.1). @internal */
+export function writeMonitorAcquisition(
+  store: object,
+  workspacePath: string,
+  monitorId: string,
+  targetKey: string,
+  now: Date,
+  reservation: string | null,
+  dispatching = 0,
+): void {
+  storeWriter(store)
+    .prepare(
+      `
+    INSERT INTO monitor_acquisition (workspace_path, monitor_id, target_key, attempted_at_ms, reservation, dispatching)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT (workspace_path, monitor_id, target_key) DO UPDATE
+    SET attempted_at_ms = excluded.attempted_at_ms, reservation = excluded.reservation, dispatching = excluded.dispatching
+  `,
+    )
+    .run(
+      workspacePath,
+      monitorId,
+      targetKey,
+      now.getTime(),
+      reservation,
+      dispatching,
+    );
+}
+
+/** Seed the route's acquisition clock in runtime fixtures. @internal */
+export function recordMonitorAcquisition(
+  store: object,
+  workspacePath: string,
+  monitorId: string,
+  now: Date,
+): void {
+  const updated = storeWriter(store)
+    .prepare(
+      `
+    UPDATE monitor_acquisition SET attempted_at_ms = ?, reservation = NULL, dispatching = 0
+    WHERE workspace_path = ? AND monitor_id = ?
+  `,
+    )
+    .run(now.getTime(), workspacePath, monitorId);
+  if (!updated.changes)
+    writeMonitorAcquisition(store, workspacePath, monitorId, '', now, null);
 }
 
 /** Decode each route independently, including routes with no authored definition. @internal */

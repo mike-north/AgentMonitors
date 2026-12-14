@@ -130,7 +130,7 @@ Interpret → Deliver → [React]`:
 > suppressed; `incremental` 3-ordered-deltas contrast; missed-nothing degenerate; backward-compat;
 > divergent-baseline Interpret → 2 calls, identical → 1 fanned; shared-chain keeps all N) and the
 > updated `net`/rollup tests in `libs/core/src/runtime/service.test.ts`. Files touched:
-> `libs/core/src/runtime/service.ts`, `store.ts`, `types.ts`, `libs/core/src/inbox/schema.ts` / `db.ts`.
+> `libs/core/src/runtime/service.ts`, `store.ts`, `types.ts`, `libs/core/src/storage/schema.ts` / `db.ts`.
 > See [002 §1.1.2 / §1.1.7 / §1.1.8](./002-runtime-delivery.md) (now _current_, G10 complete) and
 > [spec-changelog.md](./spec-changelog.md).
 
@@ -199,7 +199,7 @@ Interpret → Deliver → [React]`:
 > so "why nothing fired" is inspectable (C12). Wired in `interpretMaterializedObservation`/`runInterpret`
 > (`libs/core/src/runtime/service.ts`), with the per-recipient verdict persisted via
 > `recordInterpretDecision` and excluded-when-suppressed from delivery (`libs/core/src/runtime/store.ts`),
-> on new `session_event_state.interpret_*` columns (`libs/core/src/inbox/schema.ts` / `db.ts`). Proven
+> on new `session_event_state.interpret_*` columns (`libs/core/src/storage/schema.ts` / `db.ts`). Proven
 > by `libs/core/src/runtime/interpret-stage.test.ts` (proof criteria a–e with a deterministic fake
 > adapter) and `libs/core/src/adapter/interpret.test.ts`. This completes the G11–G15
 > post-processing-pipeline wave. See [spec-changelog.md](./spec-changelog.md).
@@ -326,23 +326,18 @@ Interpret → Deliver → [React]`:
   - Held notify work of a cancelled or reaped ephemeral monitor stays held forever.
   - An unacknowledged claim returns to pending after its configurable TTL (default 30 minutes),
     remaining unread until acknowledged ([002 §7.1](./002-runtime-delivery.md)).
-  - A channel push to a session with no channel listener is committed as claimed, so the hook path
-    skips it, and the agent sees it only in a later recap.
 - **Target:**
   - Session liveness by host process, with suspension and resume
     ([002 §6.3](./002-runtime-delivery.md), [007 §4.4](./007-agent-facing-interaction.md)).
   - An explicit disposition for held work ([002 §6.4](./002-runtime-delivery.md)).
-  - A channel commit requires host confirmation from the session transcript, with no model-facing
-    probe ([006 §4.5.2](./006-agent-integration.md)).
 - **Governs:** [002](./002-runtime-delivery.md) §6.3, §6.4, §7.1; [007](./007-agent-facing-interaction.md) §4.4;
-  [006](./006-agent-integration.md) §4.5.2, §12.6; [005](./005-cli-reference.md) doctor; PP1, SP4 ([000](./000-principles.md)).
+  [005](./005-cli-reference.md) doctor; PP1, SP4 ([000](./000-principles.md)).
 - **Files (anticipated):**
   - `libs/core/src/runtime/service.ts` (`reapDormantSessions`, ephemeral cancel);
   - `libs/core/src/runtime/store.ts`;
-  - `libs/core/src/adapter/claude.ts`;
-  - `libs/core/src/inbox/schema.ts`;
+  - `libs/core/src/storage/schema.ts`;
   - `apps/cli/src/commands/{session,hook,channel,doctor}.ts`.
-- **Proof:** the success criteria of #396, #636, #468 and #535 (milestone "M3 — Delivery is
+- **Proof:** the success criteria of #396, #636, #468, #462 and #535 (milestone "M3 — Delivery is
   honest on Claude").
 
 ## Test gaps

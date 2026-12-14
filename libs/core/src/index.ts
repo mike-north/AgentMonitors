@@ -93,20 +93,9 @@ export {
 } from './security/local-permissions.js';
 export type { WritePrivateFileAtomicOptions } from './security/local-permissions.js';
 
-// Inbox
-export { createDb } from './inbox/db.js';
-export type { InboxDb } from './inbox/db.js';
-export { InboxService } from './inbox/inbox-service.js';
-// Backs the `InboxItemState` union below (`typeof inboxItemState[number]`) —
-// exported alongside it so API Extractor can resolve the type without an
-// ae-forgotten-export warning in the checked-in API report.
-export { inboxItemState } from './inbox/schema.js';
-export type {
-  InboxItem,
-  InboxItemState,
-  InboxFilter,
-  EnqueuePayload,
-} from './inbox/types.js';
+// Storage
+export { createDb } from './storage/db.js';
+export type { RuntimeDb } from './storage/db.js';
 
 // Versioned source-neutral envelope admission and semantic identity.
 export {
@@ -166,15 +155,6 @@ export {
 } from './notify/notifier.js';
 export type { Notifier, NotifyCallback } from './notify/types.js';
 
-// Hook bridge
-export {
-  computeHookState,
-  writeBridgeState,
-  readBridgeState,
-  createBridgeCallback,
-} from './hook-bridge/bridge.js';
-export type { HookState, UrgentItem } from './hook-bridge/types.js';
-
 // Runtime
 export {
   AgentMonitorRuntime,
@@ -191,10 +171,13 @@ export {
   RuntimeStore,
 } from './runtime/store.js';
 export { MaterializationRetrySerializationError } from './runtime/retry-envelope.js';
-// Canonical runtime scheduling/notify default timings — the single source of
-// truth the daemon schedules against, exported so timing-aware consumers (the
-// CLI `verify` budget) reason from the real values instead of hand-mirrored copies.
+// Shared cron and notify timings used by the runtime and CLI.
 export { schedulingDefaults } from './runtime/scheduling-defaults.js';
+export {
+  resolveMonitorCadence,
+  resolveMonitorCadenceForSource,
+  type MonitorCadence,
+} from './runtime/monitor-cadence.js';
 export {
   buildDiff,
   buildTextDiff,
@@ -250,6 +233,14 @@ export type {
   DoctorDeliveryCounts,
   EphemeralMonitorRecord,
   EphemeralMonitorStatus,
+  ExternalEventReceiptCompletion,
+  ExternalEventReceiptContext,
+  ExternalEventReceiptDecision,
+  ExternalEventReceiptInput,
+  ExternalEventReceiptOperation,
+  ExternalEventReceiptOutcome,
+  ExternalEventReceiptRecord,
+  ExternalObjectSequenceRecord,
   EphemeralMonitorWork,
   RegisterVerifyArtifactInput,
   VerifyArtifactCleanupCause,
@@ -319,6 +310,16 @@ export {
 
 // Adapters
 export { claudeCodeAdapter } from './adapter/claude.js';
+export {
+  CHANNEL_DELIVERY_ID_META_KEY,
+  isChannelDeliveryId,
+  isClaudeTranscriptPathForSession,
+  scanClaudeTranscriptForChannelPush,
+} from './adapter/claude-transcript.js';
+export type {
+  ChannelPushConfirmationQuery,
+  ChannelPushScanResult,
+} from './adapter/claude-transcript.js';
 export { codexAdapter } from './adapter/codex.js';
 export type { AgentRuntimeAdapter } from './adapter/types.js';
 export { createClaudeInterpretAdapter } from './adapter/interpret.js';

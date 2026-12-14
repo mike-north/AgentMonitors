@@ -5,7 +5,7 @@ description: Every agentmonitors command — synopsis, key flags, an example, an
 
 # CLI Reference
 
-The binary is `agentmonitors` ("Durable observation and inbox delivery for AI agents"). This page
+The binary is `agentmonitors` ("Durable observation and event delivery for AI agents"). This page
 is a quick-scan reference card — synopsis, key flags, and a runnable example per command. It is
 not the contract: for full behavior, exit codes, and JSON shapes see
 [spec 005 — CLI Reference](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/005-cli-reference.md)
@@ -37,7 +37,7 @@ unless noted otherwise below.
 ## Transport: in-process vs. daemon socket
 
 Some commands run entirely in-process against the filesystem and/or local SQLite database
-(`init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`, `inbox *`,
+(`init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`,
 `daemon once`, `doctor`). Others round-trip the daemon over a Unix domain socket
 (`daemon run/status/stop`, `session *`, `events *`, `hook *`). `monitor history` and
 `monitor explain` are socket-first but fall back to reading persisted state in-process when no
@@ -112,52 +112,6 @@ agentmonitors scan .claude/monitors
 
 Discovery only — never validates. Exits `0` on any scan result (including zero monitors);
 argument errors (missing directory, path is a file) exit non-zero.
-
----
-
-## `inbox` — manage inbox items
-
-The legacy inbox state machine (`queued → acked → in-progress → completed|failed → archived`).
-All subcommands are in-process. See
-[002-runtime-delivery.md](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/002-runtime-delivery.md)
-§12 for how this relates to the primary monitor-events pipeline.
-
-### `inbox list`
-
-```bash
-agentmonitors inbox list [options]
-```
-
-| Flag                  | Default | Description                                                                  |
-| ---------------------- | ------- | ------------------------------------------------------------------------------ |
-| `--state <state>`     | —        | `queued`, `acked`, `in-progress`, `completed`, `failed`, `archived`           |
-| `--urgency <urgency>` | —        | `low`, `normal`, `high`                                                       |
-| `--tags <tags>`       | —        | Comma-separated tag filter                                                    |
-| `--monitor <id>`      | —        | Filter by monitor ID                                                          |
-| `--since <date>`      | —        | ISO 8601; items created after this date                                       |
-| `--until <date>`      | —        | ISO 8601; items created before this date                                      |
-| `--format <format>`   | `text`   | `text`, `json`                                                                 |
-
-```bash
-agentmonitors inbox list --state queued --format json
-```
-
-### `inbox ack` / `start` / `complete` / `fail` / `archive`
-
-```bash
-agentmonitors inbox ack <id>
-agentmonitors inbox start <id>
-agentmonitors inbox complete <id>
-agentmonitors inbox fail <id> [--error <message>]
-agentmonitors inbox archive <id>
-```
-
-State-transition commands. No `--format` flag — always plain text (`Acknowledged: <id>`, etc.);
-errors go to stderr and exit `1`.
-
-```bash
-agentmonitors inbox ack itm_01hz3k9x2p
-```
 
 ---
 
@@ -315,7 +269,7 @@ agentmonitors daemon run [monitorsDir] [options]
 | `--workspace <path>`      | `process.cwd()`      | Workspace path for session projection                                        |
 | `--poll-ms <ms>`          | `30000`              | Loop-wake cadence; per-monitor observation is still gated by its own schedule |
 | `--socket <path>`         | resolved default     | Unix domain socket path                                                       |
-| `--reap-after-ms <ms>`    | `300000`             | Stop after this many ms with no active sessions; `0` disables idle reaping   |
+| `--reap-after-ms <ms>`    | `300000`             | Idle interval in whole milliseconds from `0` to `2,147,483,647` inclusive. `0` disables idle reaping. |
 
 ```bash
 agentmonitors daemon run --poll-ms 5000
@@ -323,6 +277,14 @@ agentmonitors daemon run --poll-ms 5000
 
 Starts a Unix socket server and polls `runtime.tick()`. Refuses to start if another daemon is
 already listening on the resolved socket. `SIGINT`/`SIGTERM` trigger a graceful stop.
+
+An active session or an attached channel resets the idle interval. Even after the last session
+closes, a channel that keeps refreshing its heartbeat keeps the daemon running. If that heartbeat
+is removed, any protection already granted still applies. With idle reaping enabled, the daemon
+stops on the first successful reap check after both the required idle interval and any channel
+protection deadline have elapsed. That deadline includes 40 seconds of grace after the heartbeat
+lease, which is capped at 90 seconds. Until a session registers, the required idle interval is
+at least 10 seconds.
 
 ### `daemon status`
 
@@ -460,6 +422,11 @@ printf '{"session_id":"claude-abc123","cwd":"%s"}' "$PWD" | agentmonitors sessio
 ---
 
 ## `events` — query or acknowledge runtime events
+
+With the daemon running, use `events list --session <id> --unread` and `events ack --session <id>`
+to review and acknowledge pending deliveries. Get the session ID from `agentmonitors session list`.
+After upgrading, rows from the retired `InboxService` API are available in SQLite with
+`SELECT * FROM legacy_inbox_items;`.
 
 ### `events list`
 

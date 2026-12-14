@@ -22,7 +22,7 @@ import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   Observation,
@@ -138,7 +138,7 @@ function fixture(
 name: Suffix
 watch:
   type: suffix-source
-  interval: ${mode === 'rollup' ? '1h' : '1s'}
+  interval: ${mode === 'rollup' ? '1h' : watch ? '0s' : '1s'}
 urgency: normal
 baseline-strategy: incremental
 ${mode === 'rollup' ? 'notify:\n  strategy: rollup\n  window: "1 * * * *"\n  timezone: UTC\n' : ''}---
@@ -157,12 +157,12 @@ Inspect the changes.
         nextState: { cursor: cursor + 1 },
       });
     },
-    ...(watch ? { watch } : {}),
+    ...(watch ? { watch, watchMode: 'pull' as const } : {}),
   };
   const dbPath = path.join(root, 'runtime.db');
   const connect = () => {
     const db = createDb(dbPath);
-    // InboxDb intentionally hides its SQLite client; tests use it only to
+    // RuntimeDb intentionally hides its SQLite client; tests use it only to
     // install native faults and for independent durable-row assertions.
     const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
     owned.clients.push(client);

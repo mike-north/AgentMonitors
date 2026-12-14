@@ -168,7 +168,7 @@ it.skipIf(process.platform !== 'darwin')(
         if (child.pid === undefined)
           throw new Error('Missing legacy fixture PID');
         first.spawned(child.pid);
-        const sql = new Database(`${db}.commands.sqlite`);
+        const sql = new Database(db);
         try {
           sql.prepare('UPDATE command_lives SET vnode=NULL, owner=?').run(
             JSON.stringify({

@@ -1,4 +1,3 @@
-import path from 'node:path';
 import type {
   HookDeliveryDiagnosis,
   HookDeliveryHold,
@@ -6,12 +5,16 @@ import type {
 import {
   HEARTBEAT_FUTURE_TOLERANCE_MS,
   CODEX_PUSH_VERIFICATION_TTL_MS,
-  heartbeatMatchesBinding,
+  heartbeatBindingMismatch,
+  heartbeatLeaseStartedAt,
+  heartbeatLeaseTtlMs,
   socketPathsMatch,
+  workspacePathsMatch,
   isHeartbeatStale,
   type TransportHeartbeat,
   type TransportName,
 } from './transport-heartbeat.js';
+import type { ChannelRouteEvidence } from './channel-route.js';
 
 /**
  * "What is the listening method for THIS session, and is it actually
@@ -71,6 +74,8 @@ export type TransportProblemCode =
   | 'socket-mismatch'
   /** (b'') A transport resolved a different HOME / data root than we did. */
   | 'environment-mismatch'
+  /** The hook or channel ran a different executable from the diagnosed CLI. */
+  | 'cli-path-mismatch'
   /** (c) Reminders are currently withheld by the coalesced-until-ack guard. */
   | 'reminders-suppressed'
   /** (d) A transport heartbeat exists but its lease has expired. */
@@ -83,8 +88,13 @@ export type TransportProblemCode =
   | 'version-skew'
   /** A registry entry uses an incompatible newer format; binding is unknown. */
   | 'heartbeat-newer-schema'
-  /** The channel is up, but host-side channel registration is unprovable here. */
-  | 'channel-registration-unverified'
+  /**
+   * The channel server is running, but no push from it has been confirmed by
+   * the host (006 §4.5.2): no push yet, no session transcript to confirm
+   * against, or the host did not confirm a push. Disqualifies the channel as a
+   * listening method. Hook coverage is determined independently.
+   */
+  | 'channel-route-unproven'
   /**
    * (c') Whether reminders are suppressed could not be determined for one or
    * more lead sessions — the daemon's `hook.diagnose` call failed (e.g. an
@@ -158,7 +168,6 @@ export function isSharedProblem(code: TransportProblemCode): boolean {
  * `heartbeatProblems` for why each one specifically must not cry wolf).
  */
 const ADVISORY_PROBLEM_CODES: readonly TransportProblemCode[] = [
-  'channel-registration-unverified',
   'version-skew',
   'channel-session-unmatched',
   'heartbeat-newer-schema',
@@ -203,8 +212,23 @@ export function isAdvisoryProblem(
   );
 }
 
+/**
+ * Whether a problem fails its transport's own `doctor` check. Every problem
+ * that disqualifies a transport from listening does, except
+ * `channel-route-unproven`: an unproven route is the ordinary state of a
+ * session started without a channel listener (006 §4.5.2). It removes the
+ * channel from the reach, so if no
+ * other transport listens the delivery verdict fails instead; it never fails
+ * the channel row by itself.
+ */
+export function failsTransportCheck(code: TransportProblemCode): boolean {
+  return disqualifiesFromListening(code) && code !== 'channel-route-unproven';
+}
+
 export interface TransportProblem {
   code: TransportProblemCode;
+  /** Provenance mismatch that fails the check even with idle or alternate delivery. */
+  blocksDoctor?: true;
   /** What is wrong, naming the concrete conflicting values. */
   detail: string;
   /** The exact next step — always a command or a specific action. */
@@ -234,7 +258,62 @@ export interface TransportStatus {
   version?: string;
   /** ISO 8601, or `null` when this transport has never delivered. */
   lastDelivery: string | null;
+  /**
+   * Channel only: whether the channel's pushes are confirmed to reach the
+   * session, from host evidence (006 §4.5.2). `unreported` means the server
+   * predates host confirmation and cannot prove its route.
+   */
+  route?: ChannelRouteReport;
   problems: TransportProblem[];
+}
+
+/** The channel route as `doctor`/`verify` report it (006 §4.5.2). */
+export interface ChannelRouteReport {
+  state: 'confirmed' | 'unproven';
+  evidence: ChannelRouteEvidence | 'unreported';
+  lastConfirmedAt?: string;
+}
+
+/** The route a channel heartbeat reports, treating an absent field as unproven. */
+export function channelRouteOf(
+  heartbeat: TransportHeartbeat,
+): ChannelRouteReport {
+  const route = heartbeat.channelRoute;
+  if (!route) return { state: 'unproven', evidence: 'unreported' };
+  return {
+    state: route.state,
+    evidence: route.evidence,
+    ...(route.lastConfirmedAt
+      ? { lastConfirmedAt: route.lastConfirmedAt }
+      : {}),
+  };
+}
+
+/**
+ * The channel route as one `key=value` token for a transport line, e.g.
+ * `route=confirmed(2026-11-23T17:05:48.034Z)` or `route=unproven(unconfirmed-push)`.
+ */
+export function channelRouteLabel(route: ChannelRouteReport): string {
+  return route.state === 'confirmed'
+    ? `route=confirmed(${route.lastConfirmedAt ?? 'unknown'})`
+    : `route=unproven(${route.evidence})`;
+}
+
+/** Why an unproven route is unproven, in one clause. */
+function unprovenReason(evidence: ChannelRouteReport['evidence']): string {
+  switch (evidence) {
+    case 'no-push-yet':
+    case 'confirmed-push':
+      return 'no push has been confirmed by the host yet';
+    case 'no-transcript':
+      return 'the session transcript is unknown or unreadable, so no push can be confirmed and the channel is not pushing';
+    case 'unconfirmed-push':
+      return 'the host did not confirm a push, which is what a host that loaded the channel without a listener does';
+    case 'push-failed':
+      return 'a push to the host failed';
+    case 'unreported':
+      return 'this channel server predates host confirmation and cannot prove its pushes arrive';
+  }
 }
 
 /** Which listening method will actually reach this session right now. */
@@ -351,6 +430,8 @@ export interface TransportHealthInput {
   diagnosisUnavailableSessionIds: readonly string[];
   /** This CLI's own version, for skew comparison. */
   cliVersion: string;
+  /** Installation identity and the caller's symlink-aware comparison. */
+  expectedCli?: { path: string; matches: (recordedPath: string) => boolean };
   /**
    * `HOME` as THIS command resolves it — supplied by the caller (`doctor`)
    * rather than read here, so `computeTransportHealth` stays a pure function
@@ -360,6 +441,7 @@ export interface TransportHealthInput {
   expectedHome: string;
   /** Data root as THIS command resolves it — same purity rationale. */
   expectedDataRoot: string;
+  resolveDataRootIdentity?: (root: string) => string;
   now: Date;
 }
 
@@ -414,63 +496,42 @@ function bindingProblems(
     'server) so it re-resolves `CLAUDE_PROJECT_DIR`; for hooks, the next ' +
     'prompt re-resolves automatically.';
 
-  // `heartbeatMatchesBinding` is the single shared definition of "does this
-  // heartbeat belong to this workspace/socket" (issue #435 review, PR #461),
-  // used here as a fast path AND in the daemon's reap-lease check — so the two
-  // can never silently diverge on what counts as a mismatch. When it's false,
-  // the two branches below attribute the mismatch to the right code: a
-  // workspace difference is checked directly (also via `path.resolve`, for the
-  // same tolerance to trailing slashes and `.`/`..` segments); anything else is
-  // therefore a socket difference, since workspace has already been confirmed
-  // to match.
-  if (
-    !heartbeatMatchesBinding(heartbeat, {
-      workspacePath: input.workspacePath,
-      socketPath: input.socketPath,
-    })
-  ) {
-    if (
-      path.resolve(heartbeat.workspacePath) !==
-      path.resolve(input.workspacePath)
-    ) {
-      problems.push({
-        code: 'workspace-mismatch',
-        detail:
-          `The ${heartbeat.transport} transport for this host session is bound to ` +
-          `workspace "${heartbeat.workspacePath}", but the monitors you are asking ` +
-          `about live in "${input.workspacePath}". Events for this workspace are ` +
-          `not being delivered to that session — it is listening somewhere else.`,
-        remediation: reconnect,
-      });
-    } else {
-      // Workspace matches, so — per `heartbeatMatchesBinding`'s AND
-      // semantics — the mismatch this branch is reached for can only be the
-      // socket. Reporting both here would read as two problems where there
-      // is one.
-      problems.push({
-        code: 'socket-mismatch',
-        detail:
-          `The ${heartbeat.transport} transport is bound to daemon socket ` +
-          `"${heartbeat.socketPath}", but this workspace now resolves to ` +
-          `"${input.socketPath}". It is polling a different (likely dead) daemon.`,
-        remediation: reconnect,
-      });
-    }
+  const mismatch = heartbeatBindingMismatch(heartbeat, input);
+  if (mismatch === 'workspace') {
+    problems.push({
+      code: 'workspace-mismatch',
+      detail:
+        `The ${heartbeat.transport} transport for this host session is bound to ` +
+        `workspace "${heartbeat.workspacePath}", but the monitors you are asking ` +
+        `about live in "${input.workspacePath}". Events for this workspace are ` +
+        `not being delivered to that session — it is listening somewhere else.`,
+      remediation: reconnect,
+    });
+  } else if (mismatch === 'socket') {
+    problems.push({
+      code: 'socket-mismatch',
+      detail:
+        `The ${heartbeat.transport} transport is bound to daemon socket ` +
+        `"${heartbeat.socketPath}", but this workspace now resolves to ` +
+        `"${input.socketPath}". It is polling a different (likely dead) daemon.`,
+      remediation: reconnect,
+    });
   }
 
-  if (
-    heartbeat.home !== input.expectedHome ||
-    heartbeat.dataRoot !== input.expectedDataRoot
-  ) {
+  const resolveRoot = input.resolveDataRootIdentity;
+  const dataRootMismatch =
+    heartbeat.dataRoot !== input.expectedDataRoot &&
+    (!resolveRoot ||
+      resolveRoot(heartbeat.dataRoot) !== resolveRoot(input.expectedDataRoot));
+  if (heartbeat.home !== input.expectedHome || dataRootMismatch) {
     problems.push({
       code: 'environment-mismatch',
+      ...(dataRootMismatch ? { blocksDoctor: true } : {}),
       detail:
         `The ${heartbeat.transport} transport resolved HOME="${heartbeat.home}" ` +
         `and data root "${heartbeat.dataRoot}", but this command resolves ` +
-        `HOME="${input.expectedHome}" and "${input.expectedDataRoot}". The two ` +
-        `are reading different databases and sockets, so neither can see the ` +
-        `other's state.`,
-      remediation: reconnect,
+        `HOME="${input.expectedHome}" and data root "${input.expectedDataRoot}".`,
+      remediation: `Align HOME and XDG_DATA_HOME for this workspace. ${reconnect}`,
     });
   }
 
@@ -683,12 +744,7 @@ function representativeFreshness(
   heartbeat: TransportHeartbeat,
   now: Date,
 ): number {
-  const parsed = Date.parse(heartbeat.updatedAt);
-  if (Number.isNaN(parsed)) return Number.NEGATIVE_INFINITY;
-  if (now.getTime() - parsed < -HEARTBEAT_FUTURE_TOLERANCE_MS) {
-    return Number.NEGATIVE_INFINITY;
-  }
-  return parsed;
+  return heartbeatLeaseStartedAt(heartbeat, now);
 }
 
 /**
@@ -768,10 +824,8 @@ function selectHeartbeats(
   const candidates = input.heartbeats.filter(
     (heartbeat) => heartbeat.transport === transport,
   );
-  const sameWorkspace = candidates.filter(
-    (heartbeat) =>
-      path.resolve(heartbeat.workspacePath) ===
-      path.resolve(input.workspacePath),
+  const sameWorkspace = candidates.filter((heartbeat) =>
+    workspacePathsMatch(heartbeat.workspacePath, input.workspacePath),
   );
   if (transport !== 'channel') {
     const activeLeadMatches = sameWorkspace.filter((heartbeat) =>
@@ -862,7 +916,7 @@ function heartbeatProblems(
         `session is not an active lead session here. It is somebody else's ` +
         `listener: nothing it receives reaches the session being diagnosed.`,
       remediation:
-        'Start a Claude Code session in this workspace with the AgentMon plugin loaded as a channel, or rely on the hook transport, which delivers without one.',
+        'Start a Claude Code session in this workspace with the AgentMon plugin loaded as a channel, or install the hook transport for this workspace.',
     });
   }
 
@@ -871,7 +925,7 @@ function heartbeatProblems(
       code: 'heartbeat-stale',
       detail:
         `${session}The ${transport} transport last reported at ${heartbeat.updatedAt} ` +
-        `(pid ${String(heartbeat.pid)}), beyond its ${String(heartbeat.ttlMs)}ms ` +
+        `(pid ${String(heartbeat.pid)}), beyond its ${String(heartbeatLeaseTtlMs(heartbeat))}ms ` +
         `lease. It is presumed dead — a server killed without cleanup leaves ` +
         `exactly this trace.`,
       remediation:
@@ -908,24 +962,63 @@ function heartbeatProblems(
     });
   }
 
-  if (transport === 'channel' && !stale) {
-    // Not a defect we can observe: the host never tells the server whether its
-    // `claude/channel` capability was honored, so a server outside the approved
-    // allowlist (or started without the development-channels flag) connects
-    // normally, resolves `notification()` normally, and has its events dropped
-    // with no error. Report it as an explicitly-unverifiable caveat rather than
-    // either asserting health we cannot prove or crying wolf about a problem
-    // that is usually absent.
+  const expectedCli = input.expectedCli;
+  const recordedCli = heartbeat.cliRealPath ?? heartbeat.cliPath;
+  if (
+    expectedCli &&
+    recordedCli &&
+    (heartbeat.cliRealPath
+      ? recordedCli !== expectedCli.path
+      : !expectedCli.matches(recordedCli))
+  ) {
+    const recipient = heartbeat.hostSessionId
+      ? `[session ${heartbeat.hostSessionId}] `
+      : '';
     problems.push({
-      code: 'channel-registration-unverified',
-      detail:
-        `${session}The channel server is connected, but whether the host actually ` +
-        'registered it as a channel cannot be observed from this side: Claude ' +
-        'Code drops channel events silently, with no error to the server, when ' +
-        'the plugin is loaded as a plain MCP server. Confirm delivery end to ' +
-        'end rather than trusting "connected".',
-      remediation: `Prove it with \`agentmonitors verify <monitor>\`. If channel events never arrive, start the session with \`claude ${CHANNEL_DEV_FLAG}\` (or add the plugin to the approved channel allowlist); the hook transport keeps delivering meanwhile.`,
+      code: 'cli-path-mismatch',
+      blocksDoctor: true,
+      detail: `${recipient}The ${transport} used ${JSON.stringify(recordedCli)}; Doctor is running ${JSON.stringify(expectedCli.path)}.`,
+      remediation:
+        transport === 'channel'
+          ? 'Configure the channel command or its PATH to use the intended installation. Restart the channel server, then run doctor again.'
+          : 'Configure the hook command or its PATH to use the intended installation. Submit a prompt in the affected session to refresh its heartbeat, then run doctor again.',
     });
+  }
+
+  if (transport === 'channel' && !stale) {
+    // Evidence, not "connected" (006 §4.5.2): only a push the host confirmed
+    // proves this channel reaches the session. Hook reach is evaluated
+    // separately for each recipient.
+    const route = channelRouteOf(heartbeat);
+    if (route.state !== 'confirmed') {
+      // Evidence loss after confirmation stops this process even if the
+      // transcript subsequently becomes readable again.
+      const lostTranscript =
+        route.evidence === 'no-transcript' &&
+        route.lastConfirmedAt !== undefined;
+      const stuck =
+        lostTranscript ||
+        route.evidence === 'unconfirmed-push' ||
+        route.evidence === 'push-failed';
+      problems.push({
+        code: 'channel-route-unproven',
+        detail:
+          `${session}The channel server is running, but its route is unproven: ` +
+          `${unprovenReason(route.evidence)}.` +
+          (stuck
+            ? ' This route will stay unproven for the rest of this channel process.'
+            : ''),
+        remediation: lostTranscript
+          ? 'Start a new Claude Code session in this workspace to restart the channel server after the transcript becomes readable.'
+          : stuck
+            ? `Start Claude Code with \`claude ${CHANNEL_DEV_FLAG}\` (or add the plugin to the approved channel allowlist) so the host registers the channel.`
+            : route.evidence === 'unreported'
+              ? 'Start a new Claude Code session so the channel server respawns on the current build.'
+              : 'No action needed: the first delivery the host confirms proves the route. If it stays unproven, start Claude Code with `claude ' +
+                CHANNEL_DEV_FLAG +
+                '`.',
+      });
+    }
   }
 
   return problems;
@@ -1082,6 +1175,7 @@ function buildTransport(
     },
     version: heartbeat.version,
     lastDelivery: heartbeat.lastDeliveryAt ?? null,
+    ...(transport === 'channel' ? { route: channelRouteOf(heartbeat) } : {}),
     problems,
   };
 }
@@ -1513,6 +1607,18 @@ function buildVerdict(
   }
   if (diagnosisUnavailable) {
     return `${base}, but NOT deliverable: whether reminders are suppressed could not be determined (the daemon's delivery-diagnosis request failed) — see the problems above.`;
+  }
+  if (deliverable) {
+    const mismatch = transports
+      .flatMap((transport) => transport.problems)
+      .find((problem) => problem.blocksDoctor);
+    if (mismatch) {
+      const reason =
+        mismatch.code === 'cli-path-mismatch'
+          ? 'an installation mismatch'
+          : 'a data root mismatch';
+      return `${base} (deliverable with ${reason}).`;
+    }
   }
   return deliverable
     ? codexRoutes.some((route) => route.degraded)

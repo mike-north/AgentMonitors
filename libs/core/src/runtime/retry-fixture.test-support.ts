@@ -5,7 +5,7 @@ import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import { afterEach, onTestFinished, vi, type TestContext } from 'vitest';
 import { getCurrentTest } from 'vitest/suite';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationContext,
@@ -86,7 +86,7 @@ export function createRetryDatabase(
     monitorsDir,
     openDb() {
       const db = createDb(dbPath);
-      // The branded InboxDb hides the driver. Tests inspect durable rows directly.
+      // The branded RuntimeDb hides the driver. Tests inspect durable rows directly.
       const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
       clients.push(client);
       return { client, store: new RuntimeStore(db) };

@@ -10,20 +10,28 @@ import {
   type ExecFileSyncOptions,
 } from 'node:child_process';
 import {
+  appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { once } from 'node:events';
+import { createServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 import Database from 'better-sqlite3';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -36,8 +44,14 @@ import {
 } from '../daemon-ipc.js';
 import { decodeToon } from '../toon-format.js';
 import { runChannelDeliveryCycle } from './channel.js';
+import {
+  createTranscriptConfirmer,
+  type ChannelPushConfirmer,
+} from '../channel-push-confirmation.js';
+import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import { claimDeliveryClient } from '../runtime-client.js';
-import { epoch, fixture } from './ingress-harness.test-support.js';
+import type { TransportHeartbeat } from '../transport-heartbeat.js';
+import { epoch, fixture, stop } from './ingress-harness.test-support.js';
 import {
   buildChannelTruncatedMarker,
   CHANNEL_DEFERRED_MARKER,
@@ -102,11 +116,15 @@ interface DaemonHandle {
 function run(args: string[], cwd?: string): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: { ...process.env, AGENTMONITORS_DB: ':memory:' },
+    env: doctorTestEnv({ ...process.env, AGENTMONITORS_DB: ':memory:' }, args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -125,11 +143,15 @@ function runWithEnv(
 ): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: { ...process.env, ...env },
+    env: doctorTestEnv({ ...process.env, ...env }, args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -177,11 +199,15 @@ function runWithCleanEnv(
 ): RunResult {
   const opts: ExecFileSyncOptions = {
     encoding: 'utf-8',
-    env: cleanEnv(env),
+    env: doctorTestEnv(cleanEnv(env), args),
     cwd,
   };
   try {
-    const stdout = execFileSync('node', [CLI_PATH, ...args], opts) as string;
+    const stdout = execFileSync(
+      process.execPath,
+      [CLI_PATH, ...args],
+      opts,
+    ) as string;
     return { stdout, stderr: '', exitCode: 0 };
   } catch (err) {
     const e = err as { stdout: string; stderr: string; status: number };
@@ -579,11 +605,12 @@ describe('CLI --help', () => {
   it('shows help text', () => {
     const result = run(['--help']);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('Durable observation and inbox delivery');
+    expect(result.stdout).toContain('Durable observation and event delivery');
     expect(result.stdout).toContain('init');
     expect(result.stdout).toContain('validate');
     expect(result.stdout).toContain('scan');
-    expect(result.stdout).toContain('inbox');
+    expect(result.stdout).toContain('events');
+    expect(result.stdout).not.toContain('inbox');
   });
 });
 
@@ -2917,9 +2944,8 @@ describe('source list', () => {
     const result = run(['source', 'list', '--format', 'text']);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('Config fields:');
-    expect(result.stdout).toContain('interval');
+    expect(result.stdout).not.toContain('Default observe interval is 30s');
     expect(result.stdout).toContain('ignore');
-    expect(result.stdout).toContain('Default observe interval is 30s');
     expect(result.stdout).not.toContain('Scope fields:');
     expect(result.stdout).toContain('file-fingerprint');
     expect(result.stdout).toContain('api-poll');
@@ -2946,7 +2972,7 @@ describe('source list', () => {
       configFields: string[];
       fieldDescriptions: Record<string, string>;
     };
-    expect(fileFingerprint.configFields).toContain('interval');
+    expect(fileFingerprint.configFields).not.toContain('interval');
     expect(fileFingerprint.configFields).toContain('ignore');
     expect(fileFingerprint.fieldDescriptions['ignore']).toContain(
       'exclude glob',
@@ -2958,9 +2984,7 @@ describe('source list', () => {
       'project directory containing .claude',
     );
     expect(fileFingerprint.fieldDescriptions['cwd']).toContain('process cwd');
-    expect(fileFingerprint.fieldDescriptions['interval']).toContain(
-      'Default observe interval is 30s',
-    );
+    expect(fileFingerprint.fieldDescriptions['interval']).toBeUndefined();
     const commandPoll = parsed.find(
       (source: { name: string }) => source.name === 'command-poll',
     ) as { fieldDescriptions: Record<string, string> };
@@ -3633,6 +3657,372 @@ This monitor has a typo'd timezone.
   });
 });
 
+describe('schedule adapter cadence', () => {
+  it('accepts default, interval, and legacy cron with an explicit interval', () => {
+    const workspace = mkdtempSync(
+      path.join(shortOwnedTempParent(), 'am-schedule-'),
+    );
+    try {
+      const definitions = [
+        ['default', ''],
+        ['interval', 'cadence:\n  interval: 1m\n'],
+        ['legacy', "  cron: '* * * * *'\n  timezone: UTC\n  interval: 5m\n"],
+      ] as const;
+      for (const [id, settings] of definitions) {
+        writeFileSync(
+          path.join(workspace, `${id}.md`),
+          `---\nwatch:\n  type: schedule\n${settings}---\nReport a tick.\n`,
+        );
+      }
+      expect(run(['validate', workspace], workspace).exitCode).toBe(0);
+      const tick = run(
+        [
+          'daemon',
+          'once',
+          workspace,
+          '--workspace',
+          workspace,
+          '--format',
+          'json',
+        ],
+        workspace,
+      );
+      expect(tick.exitCode, tick.stderr).toBe(0);
+      expect(JSON.parse(tick.stdout)).toMatchObject({
+        evaluatedMonitors: ['default', 'interval', 'legacy'],
+        emittedEventIds: [
+          expect.any(String),
+          expect.any(String),
+          expect.any(String),
+        ],
+      });
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('daemon once acquisition across processes', () => {
+  it.each([
+    'removed',
+    'edited',
+    'superseded',
+    'dispatching',
+    'invalid interval',
+  ] as const)(
+    'fences source starts for %s',
+    async (scenario) => {
+      const workspace = mkdtempSync(
+        path.join(shortOwnedTempParent(), 'am-cadence-'),
+      );
+      const monitors = path.join(workspace, 'monitors');
+      const file = path.join(monitors, 'api.md');
+      const dbPath = path.join(workspace, 'runtime.db');
+      const gate = path.join(workspace, 'acquisition');
+      const preload = path.join(
+        CLI_PACKAGE_DIR,
+        'test-fixtures',
+        'cadence-fence-preload.mjs',
+      );
+      const requests: string[] = [];
+      const children: ReturnType<typeof runTick>[] = [];
+      const server = createServer((request, response) => {
+        requests.push(request.url ?? '');
+        response.setHeader('Content-Type', 'application/json');
+        response.end('{"ok": true}');
+      });
+      function runTick(
+        seconds: string,
+        pause?: 'before' | 'after' | 'dispatching',
+      ) {
+        const child = spawn(
+          process.execPath,
+          [
+            '--import',
+            preload,
+            CLI_PATH,
+            'daemon',
+            'once',
+            monitors,
+            '--workspace',
+            workspace,
+            '--format',
+            'json',
+          ],
+          {
+            cwd: workspace,
+            env: {
+              ...process.env,
+              AGENTMONITORS_DB: dbPath,
+              AM_CADENCE_CLOCK: `2026-12-10T12:00:${seconds}Z`,
+              AM_CADENCE_GATE: gate,
+              AM_CADENCE_PAUSE: pause ?? '',
+            },
+          },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+          stdout += chunk;
+        });
+        child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+          stderr += chunk;
+        });
+        const closed = once(child, 'close');
+        return {
+          child,
+          closed,
+          async result() {
+            const [code] = await closed;
+            expect(code, stderr).toBe(0);
+            return JSON.parse(stdout) as {
+              evaluatedMonitors: string[];
+              skippedMonitors: { monitorId: string; validationError: string }[];
+            };
+          },
+        };
+      }
+      mkdirSync(monitors);
+      server.listen(0, '127.0.0.1');
+      try {
+        await once(server, 'listening');
+        const address = server.address();
+        if (!address || typeof address === 'string')
+          throw new Error('Expected TCP listener');
+        const define = (target: string) => {
+          writeFileSync(
+            file,
+            `---\nwatch:\n  type: api-poll\n  url: http://127.0.0.1:${String(address.port)}/${target}\n${scenario === 'invalid interval' ? '  interval: 5' : 'cadence:\n  interval: 1s'}\n---\nObserve target.\n`,
+          );
+        };
+        define('old');
+
+        if (scenario === 'invalid interval') {
+          const invalid = runTick('00');
+          children.push(invalid);
+          expect(await invalid.result()).toMatchObject({
+            evaluatedMonitors: [],
+            skippedMonitors: [
+              {
+                monitorId: 'api',
+                validationError: expect.stringContaining('interval'),
+              },
+            ],
+          });
+          expect(requests).toEqual([]);
+          return;
+        }
+
+        const pausedStart =
+          scenario === 'superseded' || scenario === 'dispatching';
+        const first = runTick(
+          '00',
+          scenario === 'dispatching'
+            ? scenario
+            : pausedStart
+              ? 'after'
+              : 'before',
+        );
+        children.push(first);
+        await expect
+          .poll(() => existsSync(gate + '.ready'), { timeout: 5000 })
+          .toBe(true);
+        if (pausedStart) {
+          const reserved = scenario === 'dispatching';
+          const second = runTick('01');
+          children.push(second);
+          expect((await second.result()).evaluatedMonitors).toEqual(
+            reserved ? [] : ['api'],
+          );
+          expect(requests).toEqual(reserved ? [] : ['/old']);
+          writeFileSync(gate + '.resume', '');
+          expect((await first.result()).evaluatedMonitors).toEqual(
+            reserved ? ['api'] : [],
+          );
+          expect(requests).toEqual(['/old']);
+        } else {
+          const writer = new Database(dbPath);
+          try {
+            writer.exec('BEGIN IMMEDIATE');
+            writeFileSync(gate + '.resume', '');
+            if (scenario === 'edited') define('new');
+            else rmSync(file);
+            writer.exec('COMMIT');
+          } finally {
+            writer.close();
+          }
+          expect((await first.result()).evaluatedMonitors).toEqual([]);
+          expect(requests).toEqual([]);
+          if (scenario === 'edited') {
+            const second = runTick('00');
+            children.push(second);
+            expect((await second.result()).evaluatedMonitors).toEqual(['api']);
+            expect(requests).toEqual(['/new']);
+          }
+        }
+      } finally {
+        for (const { child } of children) child.kill();
+        server.closeAllConnections();
+        await Promise.allSettled([
+          ...children.map(({ closed }) => closed),
+          new Promise<void>((resolve) => server.close(() => resolve())),
+        ]);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.each(['concurrent tick', 'crash after acquisition', 'failed cron fetch'])(
+    'paces a shared target after a %s',
+    async (scenario) => {
+      const workspace = mkdtempSync(
+        path.join(shortOwnedTempParent(), 'am-cadence-'),
+      );
+      const dbPath = path.join(workspace, 'runtime.db');
+      const monitors = path.join(workspace, 'monitors');
+      mkdirSync(monitors);
+      const request = Promise.withResolvers<ServerResponse>();
+      const cron = scenario === 'failed cron fetch';
+      const clockFile = path.join(workspace, 'clock.cjs');
+      if (cron) {
+        writeFileSync(
+          clockFile,
+          `
+const timestamp = Date.parse('2026-06-01T12:00:15Z');
+globalThis.Date = new Proxy(Date, {
+  construct(target, args) {
+    return Reflect.construct(target, args.length ? args : [timestamp]);
+  },
+  get(target, key, receiver) {
+    return key === 'now' ? () => timestamp : Reflect.get(target, key, receiver);
+  },
+});
+`,
+        );
+      }
+      let calls = 0;
+      const server = createServer((_req, response) => {
+        calls += 1;
+        if (cron) {
+          response.statusCode = 503;
+          response.end('temporarily unavailable');
+        }
+        if (calls === 1) request.resolve(response);
+        else if (!cron) response.end('{"ok": true}');
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Expected TCP listener');
+      writeFileSync(
+        path.join(monitors, 'api.md'),
+        `---\nwatch:\n  type: api-poll\n  url: http://127.0.0.1:${String(address.port)}/target\n${cron ? "cadence:\n  cron: '* * * * *'" : '  interval: 5m'}\n---\nObserve target.\n`,
+      );
+      function tick() {
+        const child = spawn(
+          process.execPath,
+          [
+            ...(cron ? ['--require', clockFile] : []),
+            CLI_PATH,
+            'daemon',
+            'once',
+            monitors,
+            '--workspace',
+            workspace,
+            '--format',
+            'json',
+          ],
+          {
+            cwd: workspace,
+            env: { ...process.env, AGENTMONITORS_DB: dbPath },
+          },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString();
+        });
+        const closed = new Promise<{
+          code: number | null;
+          signal: NodeJS.Signals | null;
+        }>((resolve, reject) => {
+          child.once('error', reject);
+          child.once('close', (code, signal) => resolve({ code, signal }));
+        });
+        return {
+          child,
+          closed,
+          async result() {
+            expect((await closed).code, stderr).toBe(0);
+            return JSON.parse(stdout) as {
+              evaluatedMonitors: string[];
+              erroredObservations: { monitorId: string; message: string }[];
+              skippedMonitors: unknown[];
+            };
+          },
+        };
+      }
+      const first = tick();
+      let second: ReturnType<typeof tick> | undefined;
+      let deadline: NodeJS.Timeout | undefined;
+      try {
+        const firstResponse = await Promise.race([
+          request.promise,
+          first.closed.then(() => {
+            throw new Error('The first tick exited before issuing its request');
+          }),
+          new Promise<never>((_, reject) => {
+            deadline = setTimeout(
+              () => reject(new Error('Timed out waiting for the HTTP request')),
+              5_000,
+            );
+          }),
+        ]);
+        if (scenario === 'crash after acquisition') {
+          first.child.kill('SIGKILL');
+          expect((await first.closed).signal).toBe('SIGKILL');
+        }
+        if (cron) {
+          expect((await first.result()).erroredObservations).toEqual([
+            { monitorId: 'api', message: expect.stringContaining('503') },
+          ]);
+        }
+        second = tick();
+        const result = await second.result();
+        expect(result.evaluatedMonitors).toEqual([]);
+        expect(result.skippedMonitors).toEqual([
+          cron
+            ? { monitorId: 'api', waitingForCron: true }
+            : { monitorId: 'api', nextDueAt: expect.any(String) },
+        ]);
+        expect(calls).toBe(1);
+        if (scenario === 'concurrent tick') {
+          firstResponse.setHeader('Content-Type', 'application/json');
+          firstResponse.end('{"ok": true}');
+          expect((await first.result()).evaluatedMonitors).toEqual(['api']);
+        }
+      } finally {
+        clearTimeout(deadline);
+        first.child.kill();
+        second?.child.kill();
+        server.closeAllConnections();
+        await Promise.allSettled([
+          first.closed,
+          second?.closed,
+          new Promise<void>((resolve) => server.close(() => resolve())),
+        ]);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+});
+
 /**
  * Regression for issue #152: `daemon once` printed `Evaluated 0 monitor(s),
  * emitted 0 event(s).` both when (a) no monitors were found AND (b) monitors
@@ -4169,7 +4559,7 @@ describe('schema generate', () => {
   });
 });
 
-describe('session list and close', () => {
+describe('session lifecycle', () => {
   it('lists an open session and marks it dormant on close', async () => {
     const dir = path.join(tempDir, 'session-lifecycle');
     const monitorsDir = path.join(dir, '.claude', 'monitors');
@@ -4241,6 +4631,74 @@ describe('session list and close', () => {
       await daemon.waitForExit();
     }
   }, 30_000);
+
+  it('catches up on events emitted while dormant after a daemon restart', async () => {
+    const scenario = await fixture('poll', 'immediate');
+    try {
+      const daemon = await scenario.start();
+      const hostSessionId = 'returning-lead';
+      const session = await scenario.open(hostSessionId);
+      const closed = await scenario.rpc('session.close', {
+        sessionId: session.id,
+      });
+      expect(closed.status).toBe('dormant');
+
+      const first = await scenario.change(
+        daemon,
+        'first change',
+        epoch + 2_000,
+      );
+      const second = await scenario.change(
+        daemon,
+        'second change',
+        epoch + 4_000,
+      );
+      expect(first.emittedEventIds).toHaveLength(1);
+      expect(second.emittedEventIds).toHaveLength(1);
+
+      await stop(daemon);
+      await scenario.start(epoch + 5_000);
+      const env = { AGENTMONITORS_SOCKET: scenario.socket };
+      const cli = (args: string[]) => {
+        const result = runWithEnv(args, env, scenario.root);
+        expect(result.exitCode, result.stderr).toBe(0);
+        return result.stdout;
+      };
+      expect(
+        cli([
+          'session',
+          'open',
+          '--host-session-id',
+          hostSessionId,
+          '--format',
+          'id',
+        ]).trim(),
+      ).toBe(session.id);
+
+      const unread = () =>
+        JSON.parse(
+          cli([
+            'events',
+            'list',
+            '--session',
+            session.id,
+            '--unread',
+            '--format',
+            'json',
+          ]),
+        ) as { id: string }[];
+      expect(
+        unread()
+          .map(({ id }) => id)
+          .sort(),
+      ).toEqual([...first.emittedEventIds, ...second.emittedEventIds].sort());
+
+      cli(['events', 'ack', '--session', session.id]);
+      expect(unread()).toEqual([]);
+    } finally {
+      await scenario.cleanup();
+    }
+  });
 });
 
 // Issue #338 item 4: `session open --format id` prints just the bare session
@@ -5729,7 +6187,11 @@ Handle it.
         execFile(
           process.execPath,
           [CLI_PATH, 'doctor', '--workspace', dir],
-          { cwd: dir, env: { ...process.env, ...env }, encoding: 'utf8' },
+          {
+            cwd: dir,
+            env: doctorTestEnv({ ...process.env, ...env }, ['doctor']),
+            encoding: 'utf8',
+          },
           (error, stdout, stderr) =>
             resolve({ exitCode: error?.code ?? 0, stdout, stderr }),
         );
@@ -5739,7 +6201,7 @@ Handle it.
         exitCode: 1,
         stdout: '',
         stderr: expect.stringMatching(
-          /too old for workspace-scoped diagnostics.*restart/i,
+          /Environment:[\s\S]*too old for workspace-scoped diagnostics.*restart/i,
         ),
       });
     } finally {
@@ -6185,7 +6647,7 @@ Handle it.
     expect(monitor?.valid).toBe(true);
     expect(monitor?.neverObserved).toBe(false);
     expect(monitor?.lastObservedAt).not.toBeNull();
-    expect(monitor?.cadence).toBe("cron '* * * * *'");
+    expect(monitor?.cadence).toBe("cron '* * * * *' (UTC)");
     expect(monitor?.delivery).toEqual({
       unread: 0,
       claimed: 0,
@@ -6193,6 +6655,83 @@ Handle it.
       netSuppressed: 0,
     });
     expect(report.summary.passed + report.summary.failed).toBeGreaterThan(0);
+  });
+
+  it('reports the loaded entry in the built CLI and daemon despite startup path environment overrides', async () => {
+    const dir = path.join(tempDir, 'doctor-startup-entry');
+    const monitorsDir = path.join(dir, '.claude', 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    const socket = doctorSocket('startup-entry');
+    const db = path.join(dir, 'state.db');
+    const fakeEntry = path.join(dir, 'other.cjs');
+    writeFileSync(fakeEntry, '');
+    writeLocalState(dir, { enabled: true, socket, db });
+    const env = {
+      XDG_DATA_HOME: dir,
+      AGENTMONITORS_DB: db,
+      AGENTMONITORS_STARTUP_CLI_PATH_FOR_TEST: fakeEntry,
+      AGENTMONITORS_DAEMON_BINARY: fakeEntry,
+    };
+    const daemon = await startDaemon(monitorsDir, dir, env, socket);
+    try {
+      const result = runWithEnv(
+        ['doctor', '--workspace', dir, '--json'],
+        env,
+        dir,
+      );
+      expect(result.exitCode).toBe(0);
+      const realEntry = realpathSync(CLI_PATH);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        ok: true,
+        daemon: { running: true },
+        environment: {
+          binary: { resolved: realEntry },
+          daemon: { binary: realEntry },
+        },
+      });
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
+  });
+
+  it('reports the database opened at daemon startup after the workspace pin changes', async () => {
+    const dir = path.join(tempDir, 'doctor-live-database-pin');
+    const monitorsDir = path.join(dir, '.claude', 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    const socket = doctorSocket('live-db');
+    const oldDb = path.join(dir, 'old.db');
+    const newDb = path.join(dir, 'new.db');
+    const env = { XDG_DATA_HOME: dir, AGENTMONITORS_DB: '' };
+    writeLocalState(dir, { enabled: true, socket, db: oldDb });
+    const daemon = await startDaemon(monitorsDir, dir, env, socket);
+    try {
+      writeLocalState(dir, { enabled: true, socket, db: newDb });
+      const result = runWithEnv(
+        ['doctor', '--workspace', dir, '--json'],
+        env,
+        dir,
+      );
+      expect(result.exitCode).toBe(1);
+      const { environment, ok } = JSON.parse(result.stdout);
+      expect(ok).toBe(false);
+      expect(environment.selectedPaths.db).toBe(newDb);
+      expect(environment.daemon.db).toBe(realpathSync(oldDb));
+      expect(environment.findings).toContainEqual(
+        expect.objectContaining({
+          code: 'daemon-db-mismatch',
+          remediation: expect.stringContaining('Restart the daemon'),
+        }),
+      );
+      const text = runWithEnv(['doctor', '--workspace', dir], env, dir);
+      expect(text.exitCode).toBe(1);
+      expect(text.stdout).toContain('✗ daemon-db-mismatch:');
+      expect(text.stdout).toContain('Restart the daemon');
+      expect(existsSync(newDb)).toBe(false);
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
   });
 
   // --- Issue #373 criterion 1/3: rollup matches ground truth against a LIVE
@@ -7285,36 +7824,11 @@ This monitor has a typo'd timezone.
   });
 });
 
-describe('inbox list', () => {
-  it('returns empty list', () => {
-    const result = run(['inbox', 'list', '--format', 'json']);
-    expect(result.exitCode).toBe(0);
-    const parsed = JSON.parse(result.stdout);
-    expect(parsed).toEqual([]);
-  });
-
-  it('rejects invalid --state value', () => {
-    const result = run(['inbox', 'list', '--state', 'banana']);
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr).toContain("'banana'");
-  });
-
-  it('rejects invalid --urgency value', () => {
-    const result = run(['inbox', 'list', '--urgency', 'extreme']);
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr).toContain("'extreme'");
-  });
-
-  it('rejects invalid --format value', () => {
-    const result = run(['inbox', 'list', '--format', 'xml']);
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr).toContain("'xml'");
-  });
-
-  it('rejects invalid --since date', () => {
-    const result = run(['inbox', 'list', '--since', 'not-a-date']);
+describe('removed inbox command', () => {
+  it('reports inbox as an unknown command', () => {
+    const result = run(['inbox', 'list']);
     expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain('valid ISO 8601 date');
+    expect(result.stderr).toContain("unknown command 'inbox'");
   });
 });
 
@@ -8667,13 +9181,24 @@ describe('channel serve workspace-socket resolution (issue #358)', () => {
     // hooks.json invocation), not an explicit-flag control.
     const hookEnv = { CLAUDE_PROJECT_DIR: ws };
 
+    // The session transcript the hook reports (`transcript_path`): the
+    // channel's host-evidence source (006 §4.5.2). Without one the channel has
+    // nothing to confirm a push against and does not push at all.
+    const transcriptPath = path.join(ws, `${hostSessionId}.jsonl`);
+    writeFileSync(transcriptPath, '');
+
     let client: Client | undefined;
     try {
       // 1. Lazy-boot exactly like the SessionStart hook does.
       const start = runWithStdin(
         ['session', 'start'],
         hookEnv,
-        sessionStartPayload(hostSessionId, ws),
+        JSON.stringify({
+          session_id: hostSessionId,
+          hook_event_name: 'SessionStart',
+          cwd: ws,
+          transcript_path: transcriptPath,
+        }),
         ws,
       );
       expect(start.exitCode).toBe(0);
@@ -8706,7 +9231,15 @@ describe('channel serve workspace-socket resolution (issue #358)', () => {
       };
       const transport = new StdioClientTransport({
         command: 'node',
-        args: [CLI_PATH, 'channel', 'serve', '--poll-ms', '300'],
+        args: [
+          CLI_PATH,
+          'channel',
+          'serve',
+          '--poll-ms',
+          '300',
+          '--host-server-name',
+          'plugin:agentmonitors:agentmonitors',
+        ],
         cwd: ws,
         env: {
           ...Object.fromEntries(
@@ -8760,6 +9293,388 @@ describe('channel serve workspace-socket resolution (issue #358)', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// `channel serve` commits only on host confirmation (006 §4.5.2, issue #535)
+//
+// Drives the real `channel serve` subprocess over MCP, with a real daemon and
+// the real SessionStart hook recording the session transcript path. The test
+// plays the host: when a `<channel>` push arrives it either appends the
+// channel-origin user entry Claude Code writes when its channel
+// listener accepts an event (a registered listener), or writes nothing (a
+// host that loaded the server without a listener, 006 §12.6).
+// ---------------------------------------------------------------------------
+describe('channel serve host confirmation (issue #535)', () => {
+  interface ServeFixture {
+    ws: string;
+    socket: string;
+    hostSessionId: string;
+    transcriptPath: string;
+    dataHome: string;
+    env: Record<string, string>;
+    watchedFile: string;
+  }
+
+  function serveFixture(label: string): ServeFixture {
+    const ws = mkdtempSync(path.join(tmpdir(), `agentmon-chconf-${label}-`));
+    const monitorsDir = path.join(ws, '.claude', 'monitors', 'watch-file');
+    mkdirSync(monitorsDir, { recursive: true });
+    const watchedFile = path.join(ws, 'watched.txt');
+    writeFileSync(watchedFile, 'hello', 'utf-8');
+    writeFileSync(
+      path.join(monitorsDir, 'MONITOR.md'),
+      [
+        '---',
+        'name: Watch file',
+        'watch:',
+        '  type: file-fingerprint',
+        '  globs:',
+        '    - "watched.txt"',
+        `  cwd: ${JSON.stringify(ws)}`,
+        '  interval: "1s"',
+        'urgency: normal',
+        '---',
+        'watched.txt changed.',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    const socket = path.join(
+      tmpdir(),
+      `agentmon-chconf-${Date.now()}-${Math.random().toString(16).slice(2)}.sock`,
+    );
+    writeLocalState(ws, {
+      enabled: true,
+      socket,
+      db: path.join(ws, 'chconf.db'),
+      reapAfterMs: 60_000,
+    });
+    const hostSessionId = `chconf-${label}-${String(Date.now())}`;
+    const transcriptPath = path.join(ws, `${hostSessionId}.jsonl`);
+    writeFileSync(transcriptPath, '');
+    const dataHome = path.join(ws, 'data-home');
+    mkdirSync(dataHome, { recursive: true });
+    return {
+      ws,
+      socket,
+      hostSessionId,
+      transcriptPath,
+      dataHome,
+      env: { CLAUDE_PROJECT_DIR: ws, XDG_DATA_HOME: dataHome },
+      watchedFile,
+    };
+  }
+
+  async function startServe(
+    f: ServeFixture,
+    onPush: (meta: Record<string, string>) => void,
+    cliPath = CLI_PATH,
+  ): Promise<Client> {
+    const start = runWithStdin(
+      ['session', 'start'],
+      f.env,
+      JSON.stringify({
+        session_id: f.hostSessionId,
+        hook_event_name: 'SessionStart',
+        cwd: f.ws,
+        transcript_path: f.transcriptPath,
+      }),
+      f.ws,
+    );
+    expect(start.exitCode).toBe(0);
+    expect(await daemonAvailable(f.socket)).toBe(true);
+
+    const client = new Client(
+      { name: 'channel-confirmation-uat', version: '0.0.0' },
+      { capabilities: {} },
+    );
+    client.fallbackNotificationHandler = (notification) => {
+      if (notification.method === 'notifications/claude/channel') {
+        const params = notification.params as { meta?: Record<string, string> };
+        onPush(params.meta ?? {});
+      }
+      return Promise.resolve();
+    };
+    await client.connect(
+      new StdioClientTransport({
+        command: 'node',
+        // Launch the server the way the shipped plugin does (.mcp.json), so the
+        // host-recorded origin it must match is the plugin-qualified name.
+        args: [
+          cliPath,
+          'channel',
+          'serve',
+          '--host-server-name',
+          'plugin:agentmonitors:agentmonitors',
+          '--poll-ms',
+          '300',
+        ],
+        cwd: f.ws,
+        env: {
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(
+              ([key, value]) =>
+                value !== undefined &&
+                key !== 'AGENTMONITORS_SOCKET' &&
+                key !== 'AGENTMONITORS_DB',
+            ) as [string, string][],
+          ),
+          ...f.env,
+          CLAUDE_CODE_SESSION_ID: f.hostSessionId,
+        },
+        stderr: 'ignore',
+      }),
+    );
+    // Let it bind its session and take a baseline poll first.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    writeFileSync(f.watchedFile, 'hello world', 'utf-8');
+    return client;
+  }
+
+  function sessionEvents(
+    f: ServeFixture,
+  ): { id: string; deliveryState?: string }[] {
+    const sessions = JSON.parse(
+      runWithEnv(
+        ['session', 'list', '--socket', f.socket, '--format', 'json'],
+        f.env,
+        f.ws,
+      ).stdout,
+    ) as { id: string; hostSessionId: string }[];
+    const sessionId =
+      sessions.find((s) => s.hostSessionId === f.hostSessionId)?.id ?? '';
+    return JSON.parse(
+      runWithEnv(
+        [
+          'events',
+          'list',
+          '--session',
+          sessionId,
+          '--format',
+          'json',
+          '--socket',
+          f.socket,
+        ],
+        f.env,
+        f.ws,
+      ).stdout,
+    ) as { id: string; deliveryState?: string }[];
+  }
+
+  function channelHeartbeat(f: ServeFixture) {
+    const registry = path.join(f.dataHome, 'agentmonitors', 'transports');
+    for (const name of readdirSync(registry)) {
+      if (!name.startsWith('channel-')) continue;
+      const record = JSON.parse(
+        readFileSync(path.join(registry, name), 'utf-8'),
+      ) as TransportHeartbeat;
+      if (record.hostSessionId === f.hostSessionId) return record;
+    }
+    return undefined;
+  }
+
+  function channelRoute(f: ServeFixture) {
+    return channelHeartbeat(f)?.channelRoute;
+  }
+
+  async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (check()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return check();
+  }
+
+  async function cleanup(f: ServeFixture, client: Client | undefined) {
+    if (client) {
+      try {
+        await client.close();
+      } catch {
+        // already closed
+      }
+    }
+    try {
+      await callDaemon('stop', {}, { socketPath: f.socket });
+    } catch {
+      // already stopped
+    }
+    rmSync(f.ws, { recursive: true, force: true });
+  }
+
+  it('a push the host records as a channel message is committed and the route reads confirmed', async () => {
+    const f = serveFixture('ok');
+    let client: Client | undefined;
+    const ids: string[] = [];
+    try {
+      client = await startServe(f, (meta) => {
+        const id = meta['delivery_id'] ?? '';
+        ids.push(id);
+        appendFileSync(
+          f.transcriptPath,
+          channelTranscriptLine(
+            f.hostSessionId,
+            id,
+            'plugin:agentmonitors:agentmonitors',
+          ),
+        );
+      });
+
+      expect(
+        await waitFor(
+          () => sessionEvents(f).some((e) => e.deliveryState === 'claimed'),
+          15_000,
+        ),
+      ).toBe(true);
+      // Every push carries a fresh delivery id (006 §4.5.2).
+      expect(ids[0]).toMatch(/^[0-9a-f]{32}$/);
+      expect(
+        await waitFor(
+          () =>
+            (channelRoute(f) as { state?: string } | undefined)?.state ===
+            'confirmed',
+          5_000,
+        ),
+      ).toBe(true);
+    } finally {
+      await cleanup(f, client);
+    }
+  }, 40_000);
+
+  it('rejects a confirmed channel from the earlier installation after retargeting its bin symlink', async () => {
+    const f = serveFixture('retargeted');
+    let client: Client | undefined;
+    try {
+      const cliRoot = path.resolve(path.dirname(CLI_PATH), '..');
+      const installation = path.join(f.ws, 'other-installation');
+      const originalCli = path.join(installation, 'dist', 'index.cjs');
+      mkdirSync(path.dirname(originalCli), { recursive: true });
+      copyFileSync(CLI_PATH, originalCli);
+      copyFileSync(
+        path.join(cliRoot, 'package.json'),
+        path.join(installation, 'package.json'),
+      );
+      symlinkSync(
+        path.join(cliRoot, 'node_modules'),
+        path.join(installation, 'node_modules'),
+        'dir',
+      );
+      const bin = path.join(f.ws, 'cli.cjs');
+      symlinkSync(originalCli, bin, 'file');
+      client = await startServe(
+        f,
+        (meta) => {
+          appendFileSync(
+            f.transcriptPath,
+            channelTranscriptLine(
+              f.hostSessionId,
+              meta['delivery_id'] ?? '',
+              'plugin:agentmonitors:agentmonitors',
+            ),
+          );
+        },
+        bin,
+      );
+
+      expect(
+        await waitFor(() => channelRoute(f)?.state === 'confirmed', 15_000),
+      ).toBe(true);
+      const initialHeartbeat = channelHeartbeat(f);
+      expect(initialHeartbeat).toMatchObject({
+        cliPath: bin,
+        cliRealPath: realpathSync(originalCli),
+        version: run(['--version']).stdout.trim(),
+      });
+      rmSync(bin);
+      symlinkSync(CLI_PATH, bin, 'file');
+      expect(
+        await waitFor(() => {
+          const heartbeat = channelHeartbeat(f);
+          return (
+            heartbeat !== undefined &&
+            heartbeat.updatedAt !== initialHeartbeat?.updatedAt
+          );
+        }, 15_000),
+      ).toBe(true);
+
+      const doctor = runWithEnv(
+        ['doctor', '--workspace', f.ws, '--json'],
+        f.env,
+        f.ws,
+      );
+      expect(doctor.exitCode).toBe(1);
+      expect(JSON.parse(doctor.stdout)).toMatchObject({
+        ok: false,
+        deliverable: false,
+        deliveryWillReachThisSession: 'none',
+        transports: expect.arrayContaining([
+          expect.objectContaining({
+            name: 'channel',
+            route: expect.objectContaining({ state: 'confirmed' }),
+            problems: expect.arrayContaining([
+              expect.objectContaining({
+                code: 'cli-path-mismatch',
+                detail: expect.stringContaining(realpathSync(originalCli)),
+              }),
+            ]),
+          }),
+        ]),
+      });
+      const text = runWithEnv(['doctor', '--workspace', f.ws], f.env, f.ws);
+      expect(text.exitCode).toBe(1);
+      expect(text.stdout).toContain('✗ transport:channel:');
+      expect(text.stdout).toContain('[cli-path-mismatch]');
+    } finally {
+      await cleanup(f, client);
+    }
+  }, 45_000);
+
+  it('a push the host never records is released to the hook path, and the channel stops pushing for the rest of its process', async () => {
+    const f = serveFixture('nolistener');
+    let client: Client | undefined;
+    let pushes = 0;
+    try {
+      client = await startServe(f, () => {
+        pushes += 1;
+      });
+
+      expect(await waitFor(() => pushes > 0, 15_000)).toBe(true);
+      // After the confirmation bound, the reservation is released and the
+      // route goes unproven for the rest of this process.
+      expect(
+        await waitFor(
+          () =>
+            (channelRoute(f) as { evidence?: string } | undefined)?.evidence ===
+            'unconfirmed-push',
+          10_000,
+        ),
+      ).toBe(true);
+      expect(channelRoute(f)).toMatchObject({ state: 'unproven' });
+      const events = sessionEvents(f);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.deliveryState).toBe('unread');
+      // No re-push every poll.
+      const pushesAfterRelease = pushes;
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      expect(pushes).toBe(pushesAfterRelease);
+      // The hook path delivers it.
+      const deliver = runWithStdin(
+        ['hook', 'deliver'],
+        f.env,
+        JSON.stringify({
+          session_id: f.hostSessionId,
+          hook_event_name: 'UserPromptSubmit',
+          cwd: f.ws,
+        }),
+        f.ws,
+      );
+      expect(deliver.exitCode).toBe(0);
+      expect(deliver.stdout).toContain('additionalContext');
+    } finally {
+      await cleanup(f, client);
+    }
+  }, 45_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -11756,6 +12671,50 @@ describe('hooks-only delivery parity (issue #270)', () => {
 // pre-fix claim-before-push ordering (the row would already be claimed) and
 // passes with the fix.
 // ---------------------------------------------------------------------------
+/**
+ * A stand-in for a Claude Code session's transcript, the channel's host
+ * evidence (006 §4.5.2). `accepting(push)` wraps a push so that, after it
+ * resolves, the "host" appends the channel-origin user entry Claude
+ * Code writes when its channel listener accepts an event — the shape recorded
+ * in real channel sessions. A push NOT wrapped models a host with no listener:
+ * the call resolves and nothing is written (006 §12.6). The confirmer is the
+ * real transcript reader, so these tests exercise the actual file path.
+ */
+type ChannelPush = Parameters<typeof runChannelDeliveryCycle>[2];
+
+function hostTranscript(dir: string): {
+  confirmer: ChannelPushConfirmer;
+  transcriptPath: string;
+  appendChannelEntry: (deliveryId: string) => void;
+  accepting: (push: ChannelPush) => ChannelPush;
+} {
+  const hostSessionId = `transcript-${Math.random().toString(16).slice(2)}`;
+  const transcriptPath = path.join(dir, `${hostSessionId}.jsonl`);
+  writeFileSync(
+    transcriptPath,
+    `${JSON.stringify({ type: 'user', message: { content: 'hello' } })}\n`,
+  );
+  const appendChannelEntry = (deliveryId: string): void => {
+    appendFileSync(
+      transcriptPath,
+      channelTranscriptLine(hostSessionId, deliveryId),
+    );
+  };
+  return {
+    confirmer: createTranscriptConfirmer(hostSessionId, 'agentmonitors', {
+      resolveTranscriptPath: () => transcriptPath,
+      boundMs: 1_500,
+      pollMs: 50,
+    }),
+    transcriptPath,
+    appendChannelEntry,
+    accepting: (push) => async (claim, moreDeferred, deliveryId) => {
+      await push(claim, moreDeferred, deliveryId);
+      appendChannelEntry(deliveryId);
+    },
+  };
+}
+
 describe('channel reserve → commit/release delivery cycle (issue #300)', () => {
   interface ChannelCycleFixture {
     ws: string;
@@ -11920,17 +12879,19 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
     rmSync(f.ws, { recursive: true, force: true });
   }
 
-  it('successful push commits the claim: rows become claimed (surfaced), deduped from the hook path, still unacknowledged', async () => {
+  it('a push the host confirms commits the claim: rows become claimed (surfaced), deduped from the hook path, still unacknowledged (006 §4.5.2)', async () => {
     const f = await setupChannelCycle('ok');
     try {
+      const host = hostTranscript(f.ws);
       let pushed: unknown;
       const outcome = await runChannelDeliveryCycle(
         f.sessionId,
         f.socket,
-        (claim) => {
+        host.accepting((claim) => {
           pushed = claim;
           return Promise.resolve();
-        },
+        }),
+        host.confirmer,
       );
 
       expect(outcome).toBe('surfaced');
@@ -11948,11 +12909,99 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
     }
   }, 30_000);
 
+  // Issue #535: a host that loads the channel server as a plain MCP server
+  // (no channel listener) resolves `notification()` normally and drops the
+  // event (006 §12.6), writing no channel-origin entry. The push resolves, so the
+  // channel must not let that success hide the event from the hook path:
+  // duplicates are acceptable, silent loss is not.
+  it('a push the host silently drops leaves the event claimable by the hook path (issue #535)', async () => {
+    const f = await setupChannelCycle('nolistener');
+    try {
+      const host = hostTranscript(f.ws);
+      // The push resolves, exactly as `mcp.notification()` does when the host
+      // never registered a channel listener — and the transcript gets nothing.
+      const outcome = await runChannelDeliveryCycle(
+        f.sessionId,
+        f.socket,
+        () => Promise.resolve(),
+        host.confirmer,
+      );
+
+      expect(outcome).toBe('unconfirmed');
+      expect(deliveryStateOf(f)).toBe('unread');
+      const hookClaim = await claimDeliveryClient(
+        f.sessionId,
+        'turn-interruptible',
+        f.socket,
+      );
+      expect(hookClaim).not.toBeNull();
+      expect(unreadCount(f)).toBe(1);
+    } finally {
+      await teardown(f);
+    }
+  }, 30_000);
+
+  it('with no host evidence source, the channel reserves and pushes nothing and the hook path delivers (issue #535)', async () => {
+    const f = await setupChannelCycle('nosource');
+    try {
+      let pushes = 0;
+      const outcome = await runChannelDeliveryCycle(
+        f.sessionId,
+        f.socket,
+        () => {
+          pushes += 1;
+          return Promise.resolve();
+        },
+        createTranscriptConfirmer('nosource-session', 'agentmonitors', {
+          resolveTranscriptPath: () => undefined,
+        }),
+      );
+
+      expect(outcome).toBe('no-confirmation-source');
+      expect(pushes).toBe(0);
+      expect(
+        await claimDeliveryClient(f.sessionId, 'turn-interruptible', f.socket),
+      ).not.toBeNull();
+    } finally {
+      await teardown(f);
+    }
+  }, 30_000);
+
+  it('a confirmation that arrives after the bound is a duplicate, never a loss: the event was released to the hook path (issue #535, PP1)', async () => {
+    const f = await setupChannelCycle('late');
+    try {
+      const host = hostTranscript(f.ws);
+      let lateId = '';
+      const outcome = await runChannelDeliveryCycle(
+        f.sessionId,
+        f.socket,
+        (_claim, _more, deliveryId) => {
+          lateId = deliveryId;
+          return Promise.resolve();
+        },
+        host.confirmer,
+      );
+      expect(outcome).toBe('unconfirmed');
+      // The host records the channel entry after the shared deadline.
+      host.appendChannelEntry(lateId);
+
+      expect(deliveryStateOf(f)).toBe('unread');
+      expect(
+        await claimDeliveryClient(f.sessionId, 'turn-interruptible', f.socket),
+      ).not.toBeNull();
+    } finally {
+      await teardown(f);
+    }
+  }, 30_000);
+
   it('rejected push releases the reservation: the event stays unclaimed and the hook path still surfaces it (regression: pre-fix this was permanently consumed)', async () => {
     const f = await setupChannelCycle('reject');
     try {
-      const outcome = await runChannelDeliveryCycle(f.sessionId, f.socket, () =>
-        Promise.reject(new Error('MCP transport disconnected')),
+      const outcome = await runChannelDeliveryCycle(
+        f.sessionId,
+        f.socket,
+        () => Promise.reject(new Error('MCP transport disconnected')),
+        hostTranscript(f.ws).confirmer,
       );
 
       expect(outcome).toBe('push-failed');
@@ -11976,17 +13025,24 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
     }
   }, 30_000);
 
-  it('retry after a rejected push: the next cycle re-reserves and commits the same delivery', async () => {
+  it('retry after a rejected push: the next cycle re-reserves and commits the same delivery once the host confirms it', async () => {
     const f = await setupChannelCycle('retry');
     try {
-      const failed = await runChannelDeliveryCycle(f.sessionId, f.socket, () =>
-        Promise.reject(new Error('MCP transport disconnected')),
+      const host = hostTranscript(f.ws);
+      const failed = await runChannelDeliveryCycle(
+        f.sessionId,
+        f.socket,
+        () => Promise.reject(new Error('MCP transport disconnected')),
+        host.confirmer,
       );
       expect(failed).toBe('push-failed');
       expect(deliveryStateOf(f)).toBe('unread');
 
-      const retried = await runChannelDeliveryCycle(f.sessionId, f.socket, () =>
-        Promise.resolve(),
+      const retried = await runChannelDeliveryCycle(
+        f.sessionId,
+        f.socket,
+        host.accepting(() => Promise.resolve()),
+        host.confirmer,
       );
       expect(retried).toBe('surfaced');
       expect(deliveryStateOf(f)).toBe('claimed');
@@ -12002,16 +13058,18 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
       // push, before commit). It must find nothing — the row is leased, so the
       // two transports cannot both surface it (006 §4.5).
       let concurrentClaim: unknown = 'unset';
+      const host = hostTranscript(f.ws);
       const outcome = await runChannelDeliveryCycle(
         f.sessionId,
         f.socket,
-        async () => {
+        host.accepting(async () => {
           concurrentClaim = await claimDeliveryClient(
             f.sessionId,
             'turn-interruptible',
             f.socket,
           );
-        },
+        }),
+        host.confirmer,
       );
 
       expect(outcome).toBe('surfaced');
@@ -12058,10 +13116,11 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
           };
         }[];
       } | null = null;
+      const host = hostTranscript(f.ws);
       const outcome = await runChannelDeliveryCycle(
         f.sessionId,
         f.socket,
-        async () => {
+        host.accepting(async () => {
           // The channel's reservation is held here (before commit) — the row
           // is leased, not claimed. `explainMonitor` must now distinguish it
           // from a truly claimed row: `reserved-in-flight`, claimedCount 0,
@@ -12096,7 +13155,8 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
             f.ws,
           );
           expect(ackAll.exitCode).toBe(0);
-        },
+        }),
+        host.confirmer,
       );
 
       expect(outcome).toBe('surfaced');
@@ -12261,16 +13321,18 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
 
       settleHighEvents(db, [{ id: eventId }]);
       let renderedContent = '';
+      const host = hostTranscript(ws);
       const outcome = await runChannelDeliveryCycle(
         sessionId,
         socket,
-        (claim) => {
+        host.accepting((claim) => {
           renderedContent = renderChannelEvent(claim, {
             moreDeferred: false,
             socketPath: socket,
           }).content;
           return Promise.resolve();
-        },
+        }),
+        host.confirmer,
       );
       expect(outcome).toBe('surfaced');
 
@@ -12295,10 +13357,15 @@ describe('channel reserve → commit/release delivery cycle (issue #300)', () =>
       // tail: the cycle goes idle, proving commit really did stick (not just
       // that a mock said so).
       let pushAfterCommitCallCount = 0;
-      const second = await runChannelDeliveryCycle(sessionId, socket, () => {
-        pushAfterCommitCallCount += 1;
-        return Promise.resolve();
-      });
+      const second = await runChannelDeliveryCycle(
+        sessionId,
+        socket,
+        () => {
+          pushAfterCommitCallCount += 1;
+          return Promise.resolve();
+        },
+        host.confirmer,
+      );
       expect(second).toBe('idle');
       expect(pushAfterCommitCallCount).toBe(0);
 
@@ -12557,7 +13624,7 @@ describe('hook deliver: oversized single-event marker socket scoping (issue #358
 // (single in-process tick, no socket, no long-running process) so there is no
 // orphan-daemon risk. `-wal`/`-shm` are checkpointed away when the one-shot
 // process exits, so their owner-only modes are asserted in-process against the
-// live connection in `libs/core/src/inbox/db-permissions.test.ts` instead.
+// live connection in `libs/core/src/storage/db-permissions.test.ts` instead.
 // ---------------------------------------------------------------------------
 describe.skipIf(process.platform === 'win32')(
   'owner-only local data via the real binary (issue #292)',
@@ -12597,38 +13664,6 @@ describe.skipIf(process.platform === 'win32')(
     });
   },
 );
-
-// ---------------------------------------------------------------------------
-// Inbox commands fail cleanly (not with a raw stack trace) when the database
-// cannot be opened (issue #292 review). The six subcommands construct the db
-// via a bare `createDb`; a failure there must reach the CLI's error handling
-// and exit non-zero with a clean message, not crash with an unhandled throw.
-// ---------------------------------------------------------------------------
-describe('inbox commands fail cleanly on an unopenable database (issue #292)', () => {
-  it('inbox list exits 1 with a clean error and no raw stack trace', () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-inbox-err-'));
-    try {
-      // A regular file sits where the db's parent directory should be, so the
-      // db's directory setup fails. Previously this surfaced as an uncaught
-      // throw with a raw stack; it must now be a clean `Error: …` + exit 1.
-      const blocker = path.join(root, 'blocker');
-      writeFileSync(blocker, 'x');
-      const dbPath = path.join(blocker, 'inbox.db');
-
-      const result = spawnSync('node', [CLI_PATH, 'inbox', 'list'], {
-        encoding: 'utf-8',
-        env: { ...process.env, AGENTMONITORS_DB: dbPath },
-      });
-
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain('Error:');
-      // A clean reported error, not an unhandled exception stack trace.
-      expect(result.stderr).not.toMatch(/\n\s+at /);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
 
 // ---------------------------------------------------------------------------
 // Ephemeral monitors — `watch` verbs (007 §4 / 005 §14.4), issue #312.
@@ -12846,13 +13881,13 @@ describe('ephemeral monitors: watch declare/list/cancel (007 §4 / 005 §14.4)',
     const dir = path.join(tempDir, 'watch-scope-parity');
     const monitorsDir = path.join(dir, '.claude', 'monitors', 'bad-schedule');
     mkdirSync(monitorsDir, { recursive: true });
-    // A schedule monitor missing the required `cron` — invalid scope.
     writeFileSync(
       path.join(monitorsDir, 'MONITOR.md'),
       `---
 watch:
   type: schedule
-  timezone: UTC
+  cron: '* * * * *'
+  timezone: Not/AZone
 urgency: normal
 ---
 Bad schedule scope.
@@ -12871,7 +13906,7 @@ Bad schedule scope.
     };
     const scopeError = validateOutput.errors[0]?.error;
     expect(scopeError).toBeTruthy();
-    expect(scopeError).toContain('cron');
+    expect(scopeError).toContain('Not/AZone');
 
     // Path 2: `watch declare` rejects the SAME bad scope through the SAME
     // validateScope path — the error message contains the identical scope
@@ -12917,7 +13952,9 @@ Bad schedule scope.
           '--session',
           session.id,
           '--scope',
-          'timezone=UTC',
+          'cron=* * * * *',
+          '--scope',
+          'timezone=Not/AZone',
           '--format',
           'text',
         ],

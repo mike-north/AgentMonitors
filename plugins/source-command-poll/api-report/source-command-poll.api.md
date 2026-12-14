@@ -61,11 +61,13 @@ export interface ObservationResult {
 
 // @public
 export interface ObservationSource {
+    readonly defaultPollMs?: number;
     readonly name: string;
     observe(config: Record<string, unknown>, context: ObservationContext): Promise<ObservationResult>;
     readonly scopeSchema: JsonSchema;
     readonly stateful?: boolean;
     watch?(config: Record<string, unknown>, context: ObservationContext): AsyncIterable<ObservationResult>;
+    readonly watchMode?: 'pull' | 'push';
 }
 
 // @public (undocumented)

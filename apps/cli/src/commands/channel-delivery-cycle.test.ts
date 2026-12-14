@@ -2,7 +2,7 @@
  * Unit tests for `runChannelDeliveryCycle`'s reserve → push → commit/release
  * branching (006 §4.5.1, issue #300) — in particular the null-commit path.
  *
- * The daemon round-trip (real `hook.reserve`/`hook.commit`/`hook.release` IPC
+ * The daemon round-trip (real `hook.reserveSelected`/`hook.commit`/`hook.release` IPC
  * against a live daemon) is covered end to end by the integration suite
  * ("channel reserve → commit/release delivery cycle" in `cli.integration.test.ts`).
  * These tests instead pin how the cycle REACTS to each documented client return
@@ -13,7 +13,17 @@
  * branch: it tests the CLI's handling of `DeliveryClaim | null`, not an
  * approximation of the daemon.
  */
+import {
+  chmodSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { POST_MONITOR_ID } from '@agentmonitors/core';
 import type {
   DeliveryClaim,
   DeliveryEventSummary,
@@ -22,7 +32,10 @@ import type {
 
 vi.mock('../runtime-client.js', () => ({
   reserveDeliveryClient: vi.fn(),
+  reserveSelectedDeliveryClient: vi.fn(),
+  previewSelectedDeliveryClient: vi.fn(),
   commitDeliveryClient: vi.fn(),
+  preparePostDeliveryClient: vi.fn(),
   releaseDeliveryClient: vi.fn(),
   previewCoalescedReminderClient: vi.fn(),
   previewSettledHighDeliveryClient: vi.fn(),
@@ -33,6 +46,17 @@ import {
   runChannelDeliveryCycle,
 } from './channel.js';
 import {
+  CHANNEL_CONFIRM_BOUND_MS,
+  createTranscriptConfirmer,
+  type ChannelPushConfirmer,
+} from '../channel-push-confirmation.js';
+import {
+  confirmation,
+  confirmingHost as confirming,
+  unconfirmingHost as neverConfirming,
+} from '../channel-push-confirmation.test-support.js';
+import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
+import {
   buildChannelTruncatedMarker,
   CHANNEL_DEFERRED_MARKER,
   MAX_CHANNEL_CONTENT,
@@ -41,14 +65,20 @@ import {
 } from '../channel-render.js';
 import {
   reserveDeliveryClient,
+  reserveSelectedDeliveryClient,
+  previewSelectedDeliveryClient,
   commitDeliveryClient,
+  preparePostDeliveryClient,
   releaseDeliveryClient,
   previewCoalescedReminderClient,
   previewSettledHighDeliveryClient,
 } from '../runtime-client.js';
 
 const reserveMock = vi.mocked(reserveDeliveryClient);
+const reserveSelectedMock = vi.mocked(reserveSelectedDeliveryClient);
+const previewSelectedMock = vi.mocked(previewSelectedDeliveryClient);
 const commitMock = vi.mocked(commitDeliveryClient);
+const prepareMock = vi.mocked(preparePostDeliveryClient);
 const releaseMock = vi.mocked(releaseDeliveryClient);
 const previewMock = vi.mocked(previewSettledHighDeliveryClient);
 const previewReminderMock = vi.mocked(previewCoalescedReminderClient);
@@ -66,6 +96,12 @@ const RESERVATION: DeliveryReservation = {
   reservationId: 'r-1',
   claim: CLAIM,
 };
+
+const SELECTION = {
+  sessionId: 'session-1',
+  lifecycle: 'turn-interruptible',
+  includeDirectPosts: true,
+} as const;
 
 const okPush = () => Promise.resolve();
 
@@ -86,7 +122,11 @@ function makeEvent(
 
 beforeEach(() => {
   reserveMock.mockReset();
+  reserveSelectedMock.mockReset();
+  previewSelectedMock.mockReset();
+  previewSelectedMock.mockResolvedValue(CLAIM);
   commitMock.mockReset();
+  prepareMock.mockReset();
   releaseMock.mockReset();
   // Most branching tests below are not about the settled-high preview/packing
   // path (issue #442) — default to "nothing settled" so `maxEvents` is
@@ -98,11 +138,198 @@ beforeEach(() => {
 });
 
 describe('runChannelDeliveryCycle branching (issue #300)', () => {
+  it.each(['blocked send', 'slow send'] as const)(
+    'releases at the shared deadline and ignores late host evidence after a %s',
+    async (scenario) => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'channel-cycle-'));
+      const transcript = path.join(dir, 'host.jsonl');
+      writeFileSync(transcript, '');
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      });
+      try {
+        reserveSelectedMock.mockResolvedValue(RESERVATION);
+        commitMock.mockResolvedValue(CLAIM);
+        releaseMock.mockResolvedValue(undefined);
+        const recorded = vi.fn();
+        const outcome = vi.fn();
+        let finishSend: (() => void) | undefined;
+        const send = new Promise<void>((resolve) => {
+          finishSend = resolve;
+        });
+        let id: string | undefined;
+        const confirmer = createTranscriptConfirmer('host', 'agentmonitors', {
+          resolveTranscriptPath: () => transcript,
+        });
+        const cycle = runChannelDeliveryCycle(
+          'session-1',
+          '/sock',
+          (_claim, _more, deliveryId) => {
+            id = deliveryId;
+            return send;
+          },
+          confirmer,
+          recorded,
+        ).then(outcome);
+
+        await vi.advanceTimersByTimeAsync(CHANNEL_CONFIRM_BOUND_MS - 100);
+        if (!id) throw new Error('the push did not start');
+        if (scenario === 'slow send') finishSend?.();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(outcome).toHaveBeenCalledWith('unconfirmed');
+        expect(releaseMock).toHaveBeenCalledExactlyOnceWith('r-1', '/sock');
+
+        writeFileSync(transcript, channelTranscriptLine('host', id));
+        finishSend?.();
+        await cycle;
+        await vi.runAllTimersAsync();
+        expect(recorded).not.toHaveBeenCalled();
+        expect(commitMock).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'leaves a direct-post offer available to hooks when the transcript cannot be opened',
+    async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'channel-cycle-'));
+      const transcript = path.join(dir, 'host.jsonl');
+      writeFileSync(transcript, '');
+      chmodSync(transcript, 0o200);
+      try {
+        reserveSelectedMock.mockResolvedValue({
+          reservationId: 'r-1',
+          claim: {
+            ...CLAIM,
+            events: [makeEvent({ monitorId: POST_MONITOR_ID })],
+          },
+        });
+        prepareMock.mockResolvedValue(true);
+        releaseMock.mockResolvedValue(undefined);
+        const push = vi.fn(okPush);
+        const confirmer = createTranscriptConfirmer('host', 'agentmonitors', {
+          resolveTranscriptPath: () => transcript,
+        });
+        await expect(
+          runChannelDeliveryCycle('session-1', '/sock', push, confirmer),
+        ).resolves.toBe('no-confirmation-source');
+        expect(reserveSelectedMock).not.toHaveBeenCalled();
+        expect(prepareMock).not.toHaveBeenCalled();
+        expect(push).not.toHaveBeenCalled();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'prepares a direct-post offer before pushing and commits only with confirmation (%s)',
+    async (confirmed) => {
+      const claim: DeliveryClaim = {
+        ...CLAIM,
+        events: [
+          makeEvent({ monitorId: POST_MONITOR_ID, eventId: 'post' }),
+          makeEvent({ eventId: 'monitor' }),
+        ],
+      };
+      previewSelectedMock.mockResolvedValueOnce(claim).mockResolvedValue(null);
+      reserveSelectedMock.mockResolvedValue({ reservationId: 'r-1', claim });
+      prepareMock.mockResolvedValue(true);
+      commitMock.mockResolvedValue(claim);
+      releaseMock.mockResolvedValue(undefined);
+      const push = vi.fn(okPush);
+      const confirm = vi.fn(() => Promise.resolve(confirmed));
+
+      const outcome = await runChannelDeliveryCycle(
+        'session-1',
+        '/sock',
+        push,
+        {
+          begin: () => confirmation(confirm),
+        },
+      );
+
+      expect(outcome).toBe(confirmed ? 'surfaced' : 'unconfirmed');
+      expect(prepareMock).toHaveBeenCalledWith(
+        'r-1',
+        '/sock',
+        ['post'],
+        undefined,
+      );
+      expect(prepareMock).toHaveBeenCalledBefore(push);
+      expect(push).toHaveBeenCalledBefore(confirm);
+      if (confirmed) {
+        expect(confirm).toHaveBeenCalledBefore(commitMock);
+      }
+      expect(commitMock).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+      expect(releaseMock).toHaveBeenCalledTimes(confirmed ? 0 : 1);
+    },
+  );
+
+  it('attempts to send a prepared post after the transcript rotates and releases the unconfirmed reservation', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'channel-cycle-'));
+    const transcript = path.join(dir, 'host.jsonl');
+    writeFileSync(transcript, '');
+    try {
+      const claim: DeliveryClaim = {
+        ...CLAIM,
+        events: [
+          makeEvent({ monitorId: POST_MONITOR_ID, eventId: 'post' }),
+          makeEvent({ eventId: 'monitor' }),
+        ],
+      };
+      previewSelectedMock.mockResolvedValueOnce(claim).mockResolvedValue(null);
+      reserveSelectedMock.mockResolvedValue({ reservationId: 'r-1', claim });
+      prepareMock.mockImplementation(() => {
+        renameSync(transcript, path.join(dir, 'rotated.jsonl'));
+        writeFileSync(transcript, '');
+        return Promise.resolve(true);
+      });
+      releaseMock.mockResolvedValue(undefined);
+      const push = vi.fn(
+        (_claim: DeliveryClaim, _deferred: boolean, deliveryId: string) => {
+          writeFileSync(transcript, channelTranscriptLine('host', deliveryId));
+          return Promise.resolve();
+        },
+      );
+      const confirmer = createTranscriptConfirmer('host', 'agentmonitors', {
+        resolveTranscriptPath: () => transcript,
+      });
+
+      await expect(
+        runChannelDeliveryCycle('session-1', '/sock', push, confirmer),
+      ).resolves.toBe('unconfirmed');
+      expect(prepareMock).toHaveBeenCalledExactlyOnceWith(
+        'r-1',
+        '/sock',
+        ['post'],
+        undefined,
+      );
+      expect(push).toHaveBeenCalledExactlyOnceWith(
+        claim,
+        false,
+        expect.stringMatching(/^[0-9a-f]{32}$/),
+      );
+      expect(prepareMock).toHaveBeenCalledBefore(push);
+      expect(releaseMock).toHaveBeenCalledExactlyOnceWith('r-1', '/sock');
+      expect(commitMock).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('reports "idle" and never pushes when nothing is reserved', async () => {
-    reserveMock.mockResolvedValue(null);
+    reserveSelectedMock.mockResolvedValue(null);
     const push = vi.fn(okPush);
 
-    const outcome = await runChannelDeliveryCycle('session-1', '/sock', push);
+    const outcome = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      push,
+      confirming,
+    );
 
     expect(outcome).toBe('idle');
     expect(push).not.toHaveBeenCalled();
@@ -110,23 +337,33 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
     expect(releaseMock).not.toHaveBeenCalled();
   });
 
-  it('commits after a successful push and reports "surfaced"', async () => {
-    reserveMock.mockResolvedValue(RESERVATION);
+  it('commits after a host-confirmed push and reports "surfaced"', async () => {
+    reserveSelectedMock.mockResolvedValue(RESERVATION);
     commitMock.mockResolvedValue(CLAIM);
 
-    const outcome = await runChannelDeliveryCycle('session-1', '/sock', okPush);
+    const outcome = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      okPush,
+      confirming,
+    );
 
     expect(outcome).toBe('surfaced');
     expect(commitMock).toHaveBeenCalledWith('r-1', '/sock');
     expect(releaseMock).not.toHaveBeenCalled();
   });
 
-  it('reports "surfaced-uncommitted" when the push succeeded but commit returned null (does NOT claim success)', async () => {
-    reserveMock.mockResolvedValue(RESERVATION);
+  it('reports "surfaced-uncommitted" when the push was confirmed but commit returned null (does NOT claim success)', async () => {
+    reserveSelectedMock.mockResolvedValue(RESERVATION);
     // Reservation lapsed/daemon restarted → commit finds nothing to commit.
     commitMock.mockResolvedValue(null);
 
-    const outcome = await runChannelDeliveryCycle('session-1', '/sock', okPush);
+    const outcome = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      okPush,
+      confirming,
+    );
 
     expect(outcome).toBe('surfaced-uncommitted');
     expect(commitMock).toHaveBeenCalledWith('r-1', '/sock');
@@ -136,11 +373,16 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
   });
 
   it('releases the reservation and reports "push-failed" when the push rejects', async () => {
-    reserveMock.mockResolvedValue(RESERVATION);
+    reserveSelectedMock.mockResolvedValue(RESERVATION);
     releaseMock.mockResolvedValue(undefined);
     const push = vi.fn(() => Promise.reject(new Error('MCP disconnected')));
 
-    const outcome = await runChannelDeliveryCycle('session-1', '/sock', push);
+    const outcome = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      push,
+      confirming,
+    );
 
     expect(outcome).toBe('push-failed');
     expect(releaseMock).toHaveBeenCalledWith('r-1', '/sock');
@@ -149,23 +391,110 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
   });
 
   it('swallows a release failure on the push-reject path (still reports "push-failed")', async () => {
-    reserveMock.mockResolvedValue(RESERVATION);
+    reserveSelectedMock.mockResolvedValue(RESERVATION);
     releaseMock.mockRejectedValue(new Error('daemon unreachable'));
     const push = () => Promise.reject(new Error('MCP disconnected'));
 
     // The reservation self-expires if release can't reach the daemon; the cycle
     // must not throw out of the poll on this path.
     await expect(
-      runChannelDeliveryCycle('session-1', '/sock', push),
+      runChannelDeliveryCycle('session-1', '/sock', push, confirming),
     ).resolves.toBe('push-failed');
   });
 
-  it('propagates a reserve IPC failure (poll loop maps it to a dropped session)', async () => {
-    reserveMock.mockRejectedValue(new Error('daemon unreachable'));
+  // Issue #535: a resolved push is not evidence (006 §12.6). Without host
+  // confirmation the reservation is released, never committed.
+  it('releases and reports "unconfirmed" when the push resolves but the host never confirms it (issue #535)', async () => {
+    reserveSelectedMock.mockResolvedValue(RESERVATION);
+    releaseMock.mockResolvedValue(undefined);
+
+    const outcome = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      okPush,
+      neverConfirming,
+    );
+
+    expect(outcome).toBe('unconfirmed');
+    expect(releaseMock).toHaveBeenCalledWith('r-1', '/sock');
+    expect(commitMock).not.toHaveBeenCalled();
+  });
+
+  it('treats a confirmation that throws as unconfirmed (issue #535)', async () => {
+    reserveSelectedMock.mockResolvedValue(RESERVATION);
+    releaseMock.mockResolvedValue(undefined);
+    const throwing: ChannelPushConfirmer = {
+      begin: () => confirmation(() => Promise.reject(new Error('EIO'))),
+    };
 
     await expect(
-      runChannelDeliveryCycle('session-1', '/sock', okPush),
+      runChannelDeliveryCycle('session-1', '/sock', okPush, throwing),
+    ).resolves.toBe('unconfirmed');
+    expect(commitMock).not.toHaveBeenCalled();
+  });
+
+  it('reserves and pushes nothing without a usable evidence source (issue #535)', async () => {
+    const push = vi.fn(okPush);
+    const noSource: ChannelPushConfirmer = { begin: () => undefined };
+
+    expect(
+      await runChannelDeliveryCycle('session-1', '/sock', push, noSource),
+    ).toBe('no-confirmation-source');
+    expect(await runChannelDeliveryCycle('session-1', '/sock', push)).toBe(
+      'no-confirmation-source',
+    );
+    expect(reserveSelectedMock).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it('pushes a fresh lowercase-hex delivery id each cycle, the same one the confirmation waits for (006 §4.5.2)', async () => {
+    reserveSelectedMock.mockResolvedValue(RESERVATION);
+    commitMock.mockResolvedValue(CLAIM);
+    const begun: string[] = [];
+    const pushed: string[] = [];
+    const recording: ChannelPushConfirmer = {
+      begin: (id) => {
+        begun.push(id);
+        return confirmation(() => Promise.resolve(true));
+      },
+    };
+    const push = (_claim: DeliveryClaim, _more: boolean, id: string) => {
+      pushed.push(id);
+      return Promise.resolve();
+    };
+
+    await runChannelDeliveryCycle('session-1', '/sock', push, recording);
+    await runChannelDeliveryCycle('session-1', '/sock', push, recording);
+
+    expect(pushed).toEqual(begun);
+    expect(pushed[0]).toMatch(/^[0-9a-f]{32}$/);
+    expect(pushed[0]).not.toBe(pushed[1]);
+  });
+
+  it('propagates a reserve IPC failure (poll loop maps it to a dropped session)', async () => {
+    reserveSelectedMock.mockRejectedValue(new Error('daemon unreachable'));
+
+    await expect(
+      runChannelDeliveryCycle('session-1', '/sock', okPush, confirming),
     ).rejects.toThrow('daemon unreachable');
+  });
+
+  it('records host confirmation before a commit whose outcome is unknown', async () => {
+    reserveSelectedMock.mockResolvedValue(RESERVATION);
+    commitMock.mockRejectedValue(new Error('commit reply lost'));
+    const recordConfirmation = vi.fn();
+
+    await expect(
+      runChannelDeliveryCycle(
+        'session-1',
+        '/sock',
+        okPush,
+        confirming,
+        recordConfirmation,
+      ),
+    ).rejects.toThrow('commit reply lost');
+    expect(recordConfirmation).toHaveBeenCalledBefore(commitMock);
+    expect(releaseMock).not.toHaveBeenCalled();
   });
 });
 
@@ -173,7 +502,7 @@ describe('runChannelDeliveryCycle branching (issue #300)', () => {
 // Bounded reservation (006 §5.5, issue #442): previews the settled-high
 // delivery, sizes how many WHOLE event blocks fit under the channel's content
 // ceiling via the REAL `packChannelEventsUnderCap`, and passes that count as
-// `reserveDelivery`'s `maxEvents` — so a large coalesced delivery re-delivers
+// `hook.reserveSelected`'s `maxEvents` — so a large coalesced delivery re-delivers
 // its deferred remainder on a LATER poll rather than being reserved/rendered
 // unbounded in one push.
 // ---------------------------------------------------------------------------
@@ -206,13 +535,13 @@ describe('runChannelDeliveryCycle bounded reservation (006 §5.5, issue #442)', 
 
   it('reserves only as many whole blocks as fit under the ceiling, and defers the rest to a later poll', async () => {
     // --- Poll 1: all three events are still settled/pending. ---
-    previewMock.mockResolvedValueOnce(events);
+    previewSelectedMock.mockResolvedValueOnce(claimWith(events));
     const firstClaim = claimWith(events.slice(0, 2));
-    reserveMock.mockResolvedValueOnce({
+    reserveSelectedMock.mockResolvedValueOnce({
       reservationId: 'r-1',
       claim: firstClaim,
     });
-    previewMock.mockResolvedValueOnce(events.slice(2));
+    previewSelectedMock.mockResolvedValueOnce(claimWith(events.slice(2)));
     commitMock.mockResolvedValueOnce(firstClaim);
     const pushed: { events: DeliveryEventSummary[]; moreDeferred: boolean }[] =
       [];
@@ -221,17 +550,20 @@ describe('runChannelDeliveryCycle bounded reservation (006 §5.5, issue #442)', 
       return Promise.resolve();
     };
 
-    const first = await runChannelDeliveryCycle('session-1', '/sock', push);
+    const first = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      push,
+      confirming,
+    );
 
     expect(first).toBe('surfaced');
     // Sized to 2, not 3: the third block did not fit under the ceiling.
-    expect(reserveMock).toHaveBeenNthCalledWith(
-      1,
-      'session-1',
-      'turn-interruptible',
-      '/sock',
-      2,
-    );
+    expect(reserveSelectedMock).toHaveBeenNthCalledWith(1, '/sock', {
+      ...SELECTION,
+      maxEvents: 2,
+      expectedReminder: null,
+    });
     expect(pushed[0]?.events.map((e) => e.eventId)).toEqual(['e1', 'e2']);
     // The push is told more was deferred, so the rendered content can
     // signpost it (`CHANNEL_DEFERRED_MARKER`).
@@ -241,44 +573,52 @@ describe('runChannelDeliveryCycle bounded reservation (006 §5.5, issue #442)', 
     // the daemon's own preview reflects that e1/e2 are now claimed. ---
     const remaining = [events[2]];
     if (!remaining[0]) throw new Error('expected a third event');
-    previewMock.mockResolvedValueOnce(remaining as DeliveryEventSummary[]);
     const secondClaim = claimWith(remaining as DeliveryEventSummary[]);
-    reserveMock.mockResolvedValueOnce({
+    previewSelectedMock
+      .mockResolvedValueOnce(secondClaim)
+      .mockResolvedValue(null);
+    reserveSelectedMock.mockResolvedValueOnce({
       reservationId: 'r-2',
       claim: secondClaim,
     });
     commitMock.mockResolvedValueOnce(secondClaim);
 
-    const second = await runChannelDeliveryCycle('session-1', '/sock', push);
+    const second = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      push,
+      confirming,
+    );
 
     expect(second).toBe('surfaced');
     // The single remaining event fits alone → reserved in full, nothing left
     // to defer.
-    expect(reserveMock).toHaveBeenNthCalledWith(
-      2,
-      'session-1',
-      'turn-interruptible',
-      '/sock',
-      1,
-    );
+    expect(reserveSelectedMock).toHaveBeenNthCalledWith(2, '/sock', {
+      ...SELECTION,
+      maxEvents: 1,
+      expectedReminder: null,
+    });
     expect(pushed[1]?.events.map((e) => e.eventId)).toEqual(['e3']);
     expect(pushed[1]?.moreDeferred).toBe(false);
   });
 
-  it('omits maxEvents (reserves the full claim) when nothing is settled-high yet — a reminder claim needs no sizing', async () => {
-    previewMock.mockResolvedValueOnce([]);
-    reserveMock.mockResolvedValueOnce(RESERVATION);
+  it('requests the measured standalone reminder when nothing is settled high', async () => {
+    reserveSelectedMock.mockResolvedValueOnce(RESERVATION);
     commitMock.mockResolvedValueOnce(CLAIM);
 
-    const outcome = await runChannelDeliveryCycle('session-1', '/sock', okPush);
+    const outcome = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      okPush,
+      confirming,
+    );
 
     expect(outcome).toBe('surfaced');
-    expect(reserveMock).toHaveBeenCalledWith(
-      'session-1',
-      'turn-interruptible',
-      '/sock',
-      undefined,
-    );
+    expect(reserveSelectedMock).toHaveBeenCalledExactlyOnceWith('/sock', {
+      ...SELECTION,
+      maxEvents: undefined,
+      expectedReminder: CLAIM,
+    });
   });
 });
 
@@ -831,8 +1171,8 @@ describe('reserveSizedChannelDelivery mismatch-release failure propagation (issu
       makeEvent({ eventId: 'o2', monitorId: 'om2', body: BIG_BODY }),
       makeEvent({ eventId: 'o3', monitorId: 'om3', body: BIG_BODY }),
     ];
-    previewMock.mockResolvedValueOnce(oversizedEvents);
-    reserveMock.mockResolvedValueOnce({
+    previewSelectedMock.mockResolvedValueOnce(claimWith(oversizedEvents));
+    reserveSelectedMock.mockResolvedValueOnce({
       reservationId: 'r-oversized',
       claim: claimWith(oversizedEvents),
     });
@@ -840,7 +1180,7 @@ describe('reserveSizedChannelDelivery mismatch-release failure propagation (issu
     const push = vi.fn(okPush);
 
     await expect(
-      runChannelDeliveryCycle('session-1', '/sock', push),
+      runChannelDeliveryCycle('session-1', '/sock', push, confirming),
     ).rejects.toThrow('daemon unreachable');
 
     expect(push).not.toHaveBeenCalled();
@@ -878,8 +1218,11 @@ describe('runChannelDeliveryCycle oversized single-event commit (issue #442, rou
 
     // --- Poll 1: the oversized event is reserved, mid-truncated by the
     // renderer inside `push`, and committed (the push resolved). ---
-    previewMock.mockResolvedValueOnce([hugeEvent]);
-    reserveMock.mockResolvedValueOnce({ reservationId: 'r-huge', claim });
+    previewSelectedMock.mockResolvedValueOnce(claim).mockResolvedValue(null);
+    reserveSelectedMock.mockResolvedValueOnce({
+      reservationId: 'r-huge',
+      claim,
+    });
     commitMock.mockResolvedValueOnce(claim);
 
     let renderedContent = '';
@@ -890,7 +1233,12 @@ describe('runChannelDeliveryCycle oversized single-event commit (issue #442, rou
       return Promise.resolve();
     };
 
-    const first = await runChannelDeliveryCycle('session-1', '/sock', push);
+    const first = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      push,
+      confirming,
+    );
 
     expect(first).toBe('surfaced');
     expect(commitMock).toHaveBeenCalledWith('r-huge', '/sock');
@@ -908,13 +1256,15 @@ describe('runChannelDeliveryCycle oversized single-event commit (issue #442, rou
 
     // --- Poll 2: the row is now committed (`first_notified_at` set), so a
     // real daemon's `pendingEventsForSession()` would no longer return it —
-    // nothing else is pending, so both the settled-high preview and the
-    // reservation come back empty/null. ---
-    previewMock.mockResolvedValueOnce([]);
-    reserveMock.mockResolvedValueOnce(null);
+    // nothing else is pending, so the delivery preview returns null. ---
     const push2 = vi.fn(okPush);
 
-    const second = await runChannelDeliveryCycle('session-1', '/sock', push2);
+    const second = await runChannelDeliveryCycle(
+      'session-1',
+      '/sock',
+      push2,
+      confirming,
+    );
 
     // The omitted tail does NOT surface on this later poll: the cycle is
     // idle, not "surfaced" again.
@@ -1101,15 +1451,16 @@ describe('reserveSizedChannelDelivery post-reservation preview failure (issue #4
 
   it('propagates through runChannelDeliveryCycle too (never leaves the reservation leased)', async () => {
     const onlyEvent = makeEvent({ eventId: 'e1', monitorId: 'm1' });
-    previewMock.mockResolvedValueOnce([onlyEvent]);
     const claim = claimWith([onlyEvent]);
-    reserveMock.mockResolvedValueOnce({ reservationId: 'r-1', claim });
-    previewMock.mockRejectedValueOnce(new Error('daemon unreachable'));
+    reserveSelectedMock.mockResolvedValueOnce({ reservationId: 'r-1', claim });
+    previewSelectedMock
+      .mockResolvedValueOnce(claim)
+      .mockRejectedValueOnce(new Error('daemon unreachable'));
     releaseMock.mockResolvedValueOnce(undefined);
     const push = vi.fn(okPush);
 
     await expect(
-      runChannelDeliveryCycle('session-1', '/sock', push),
+      runChannelDeliveryCycle('session-1', '/sock', push, confirming),
     ).rejects.toThrow('daemon unreachable');
 
     expect(push).not.toHaveBeenCalled();
@@ -1118,28 +1469,28 @@ describe('reserveSizedChannelDelivery post-reservation preview failure (issue #4
   });
 
   it('propagates the recheck failure when releasing the reservation also fails', async () => {
-    const onlyEvent = makeEvent();
+    const claim = claimWith([makeEvent()]);
     const recheckError = new Error('settled-event recheck timed out');
     const releaseError = new Error('release connection refused');
-    previewMock
-      .mockResolvedValueOnce([onlyEvent])
+    previewSelectedMock
+      .mockResolvedValueOnce(claim)
       .mockRejectedValueOnce(recheckError);
-    reserveMock.mockResolvedValueOnce({
+    reserveSelectedMock.mockResolvedValueOnce({
       reservationId: 'r-1',
-      claim: claimWith([onlyEvent]),
+      claim,
     });
     releaseMock.mockRejectedValueOnce(releaseError);
     const push = vi.fn(okPush);
 
     await expect(
-      runChannelDeliveryCycle('session-1', '/sock', push),
+      runChannelDeliveryCycle('session-1', '/sock', push, confirming),
     ).rejects.toMatchObject({
       message: recheckError.message,
       cause: recheckError,
       errors: [recheckError, releaseError],
     });
     expect(releaseMock.mock.calls).toEqual([['r-1', '/sock']]);
-    expect(reserveMock).toHaveBeenCalledTimes(1);
+    expect(reserveSelectedMock).toHaveBeenCalledTimes(1);
     expect(push).not.toHaveBeenCalled();
     expect(commitMock).not.toHaveBeenCalled();
   });

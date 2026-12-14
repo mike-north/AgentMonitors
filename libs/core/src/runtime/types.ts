@@ -4,8 +4,9 @@ import type {
   NotifyConfig,
   Urgency,
 } from '../schema/types.js';
-import type { ephemeralMonitorStatus } from '../inbox/schema.js';
+import type { ephemeralMonitorStatus } from '../storage/schema.js';
 import type { Observation } from '../observation/types.js';
+import type { ExternalEventEnvelope } from '../external-ingress/contract.js';
 import type { DuplicateMonitorId } from '../parser/scan-monitors.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 
@@ -385,11 +386,10 @@ export interface EventQuery {
   sinceBaseline?: boolean;
   since?: Date;
   /**
-   * Restrict results to events materialized for this workspace, plus
-   * workspace-agnostic (`workspacePath === null`) events. The inbox DB is global
-   * and the same `monitorId` may exist in multiple workspaces, so callers that
-   * reason about a single workspace (e.g. `monitor explain`) MUST scope by this
-   * to avoid leaking other workspaces' events (issue #94 review).
+   * Restrict results to events from this workspace and workspace-agnostic
+   * (`workspacePath === null`) events. Callers such as `monitor explain` scope
+   * by workspace because the shared fallback can hold events from several
+   * workspaces with the same monitor ID.
    */
   workspacePath?: string;
 }
@@ -536,7 +536,11 @@ export interface MonitorExplainReport {
  * acknowledges it), so they are counted independently rather than collapsed.
  */
 export interface DoctorDeliveryCounts {
-  /** Unsuppressed, unacknowledged projections without a current claim. */
+  /**
+   * Unsuppressed, unacknowledged projections without a current claim. This
+   * includes previously surfaced monitor projections whose claim TTL has
+   * expired: they return to unread and keep their first-surfaced history.
+   */
   unread: number;
   /** Unsuppressed projections with a current claim awaiting acknowledgement. */
   claimed: number;
@@ -875,6 +879,189 @@ export interface StoredObservationEnvelope {
   effectiveUrgency: Urgency;
 }
 
+/**
+ * One validated external event and the local workspace it belongs to, as the
+ * receipt operation accepts it. The workspace identity is the canonical
+ * daemon-owned identity that scopes the receipt key; it is never returned.
+ * @public
+ */
+export interface ExternalEventReceiptInput {
+  /** Nonempty, well-formed Unicode workspace identity; matched exactly. */
+  workspaceIdentity: string;
+  /** The external event, validated again by the operation before any write. */
+  envelope: ExternalEventEnvelope;
+}
+
+/**
+ * Durable state of an external-event receipt.
+ *
+ * - `materialized`: normal Agent Monitors events were committed.
+ * - `held`: a supported notify delay captured the event durably.
+ * - `suppressed`: local shaping policy deliberately produced no event.
+ * - `stale`: a newer or equal object sequence had already been accepted, so
+ *   no work ran.
+ * - `failed`: deferred materialization exhausted its automatic retries. Only a
+ *   later retry transition records it; acceptance never does.
+ * @public
+ */
+export type ExternalEventReceiptOutcome =
+  | 'materialized'
+  | 'held'
+  | 'suppressed'
+  | 'stale'
+  | 'failed';
+
+/**
+ * Safe receipt metadata; deliberately excludes workspace identity, semantic
+ * hash, scope, state, payload, and resume cursor.
+ * @public
+ */
+export interface ExternalEventReceiptRecord {
+  /** Stable Agent Monitors receipt identifier. */
+  receiptId: string;
+  /** Local monitor identity from the validated envelope. */
+  monitorId: string;
+  /** Stable external producer name. */
+  source: string;
+  /** Producer-assigned idempotency identifier. */
+  upstreamEventId: string;
+  /** Producer object whose current state was observed. */
+  objectId: string;
+  /** Producer sequence accepted for the object. */
+  objectSequence: number;
+  /** Source-defined semantic event label. */
+  eventKind: string;
+  /** Agent Monitors change classification. */
+  changeKind: ExternalEventEnvelope['changeKind'];
+  /** Original RFC 3339 producer timestamp. */
+  occurredAt: string;
+  /** Current durable receipt outcome. */
+  outcome: ExternalEventReceiptOutcome;
+  /** Correlated Agent Monitors event IDs, empty before materialization. */
+  eventIds: string[];
+  /** Deferred materialization failures recorded so far. */
+  attemptCount: number;
+  /** Safe bounded failure detail, or `null`. */
+  lastError: string | null;
+  /** Next deferred attempt, or `null` when none is scheduled. */
+  nextAttemptAt: Date | null;
+  /** Local durable acceptance time. */
+  acceptedAt: Date;
+  /** Local materialization time, or `null` before materialization. */
+  materializedAt: Date | null;
+  /** Time of the latest durable receipt transition. */
+  updatedAt: Date;
+}
+
+/** Highest accepted sequence for one exact external object route. @public */
+export interface ExternalObjectSequenceRecord {
+  /** Canonical local workspace identity. */
+  workspaceIdentity: string;
+  /** Local monitor identity from the accepted envelope. */
+  monitorId: string;
+  /** Stable external producer name. */
+  source: string;
+  /** Producer object whose sequence is tracked. */
+  objectId: string;
+  /** Highest sequence accepted for the exact route. */
+  highestSequence: number;
+  /** Receipt that most recently advanced the sequence. */
+  receiptId: string;
+  /** Producer idempotency identifier that advanced the sequence. */
+  upstreamEventId: string;
+  /** Time the sequence was last advanced. */
+  updatedAt: Date;
+}
+
+/** Context passed to new-event durable work inside the receipt transaction. @public */
+export interface ExternalEventReceiptContext {
+  /** Receipt identifier reserved for the accepted event. */
+  receiptId: string;
+  /** Stable local acceptance time for every write in the transaction. */
+  acceptedAt: Date;
+}
+
+/**
+ * Durable consequence produced inside a new receipt's acceptance transaction.
+ * Materialized work requires at least one event ID; `held` and `suppressed`
+ * cannot carry event correlation or a materialization timestamp. `failed` and
+ * `stale` are not initial outcomes: the operation records `stale` itself, and
+ * only an exhausted deferred retry records `failed`.
+ * @public
+ */
+export type ExternalEventReceiptCompletion =
+  | {
+      /** The callback durably materialized normal Agent Monitors events. */
+      outcome: 'materialized';
+      /** Unique, nonempty event IDs in well-formed Unicode committed by the callback. */
+      eventIds: [string, ...string[]];
+      /** Materialization time; defaults to the receipt acceptance time. */
+      materializedAt?: Date;
+      /** Writer completions are plain synchronous data. */
+      then?: never;
+    }
+  | {
+      /** A supported delay held the work, or local policy suppressed it. */
+      outcome: 'held' | 'suppressed';
+      /** Non-materialized outcomes cannot claim event correlation. */
+      eventIds?: never;
+      /** Non-materialized outcomes cannot claim a materialization time. */
+      materializedAt?: never;
+      /** Writer completions are plain synchronous data. */
+      then?: never;
+    };
+
+/**
+ * Synchronous durable work for a genuinely new, non-stale receipt.
+ *
+ * Boundary rules:
+ *
+ * - It runs inside the same immediate transaction as the receipt and the object's
+ *   high-water sequence, after that sequence is reserved. Duplicate, conflict,
+ *   and stale decisions skip the callback.
+ * - It MUST be synchronous and write through the same database connection.
+ *   An async function is refused before invocation. A returned promise or
+ *   thenable rolls back the transaction. The guard refuses later calls through
+ *   the receipt's connection in the callback's own async context. A pre-existing
+ *   async scope runs outside that guard. The caller must keep all durable work synchronous
+ *   on the receipt's connection and ensure work handed to a pre-existing scope makes no
+ *   deferred writes. The caller must propagate a database error that aborts its transaction.
+ * - Throwing rolls back the callback's writes together with the receipt and
+ *   sequence.
+ * - It may accept other external events re-entrantly. A nested call runs in the
+ *   outer transaction and commits or rolls back with it. Because the outer
+ *   sequence is reserved first, a nested event for the same object at or below
+ *   it is `stale`, and a higher one advances the high-water mark, which the outer
+ *   call never lowers afterwards. A nested call for the exact identity being
+ *   accepted (workspace, monitor, source, upstream event) is refused with an
+ *   error.
+ * @public
+ */
+export type ExternalEventReceiptOperation = (
+  context: ExternalEventReceiptContext,
+) => ExternalEventReceiptCompletion;
+
+/** Idempotency and ordering decision returned by receipt persistence. @public */
+export type ExternalEventReceiptDecision =
+  | {
+      /** A new receipt and its durable consequence committed. */
+      decision: 'accepted';
+      /** Newly committed safe receipt status. */
+      receipt: ExternalEventReceiptRecord;
+    }
+  | {
+      /** The same key and semantic hash were already committed. */
+      decision: 'duplicate';
+      /** Existing safe receipt status; the operation was not invoked. */
+      receipt: ExternalEventReceiptRecord;
+    }
+  | {
+      /** The same idempotency key was reused with different semantic content. */
+      decision: 'conflict';
+      /** Existing receipt that owns the conflicting key. */
+      existingReceiptId: string;
+    };
+
 /** Maximum durable retry rows per workspace and monitor. @public */
 export const MATERIALIZATION_RETRY_MAX_RECORDS = 256;
 /** Maximum serialized envelope bytes per workspace and monitor. @public */
@@ -1149,20 +1336,8 @@ export interface ProcessObservationInput {
 
 export interface PollingDecision {
   due: boolean;
-  nextPollMs: number;
-  /**
-   * Present when the scheduling decision itself could not be computed — e.g. an
-   * invalid IANA `timezone` on a `schedule` monitor makes `Intl.DateTimeFormat`
-   * throw inside cron matching (issue #297). `due` is `false` and `nextPollMs`
-   * falls back to the source's default poll interval so callers still have a
-   * usable decision; every caller MUST treat a present `error` as "this monitor
-   * cannot be scheduled right now" and isolate the failure to that monitor
-   * rather than let it abort a whole tick or diagnostic report. Authoring-time
-   * validation (the `schedule` source's `scopeSchema` and the `rollup` notify
-   * schema) should reject an invalid timezone before it ever reaches here — this
-   * is the defensive last line for a bypassed/legacy value.
-   */
-  error?: string;
+  nextPollMs?: number;
+  nextDueAt?: Date;
 }
 
 /**
@@ -1188,12 +1363,21 @@ export type SkippedMonitor =
       /** The earliest time at which this valid monitor is due again. */
       nextDueAt: Date;
       validationError?: never;
+      waitingForCron?: never;
+    }
+  | {
+      monitorId: string;
+      /** The monitor next runs on a matching cron minute. */
+      waitingForCron: true;
+      validationError?: never;
+      nextDueAt?: never;
     }
   | {
       monitorId: string;
       /** The same joined source-config diagnostics reported by `validate`. */
       validationError: string;
       nextDueAt?: never;
+      waitingForCron?: never;
     };
 
 /**

@@ -9,7 +9,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentMonitorRuntime,
   RuntimeStore,
@@ -253,17 +253,14 @@ describe('incoming-changes unavailable diagnosis', () => {
   it('retains the last real SHA across outage/reopen, isolates errors and recovers the missed change', async () => {
     const f = fixture();
     let owned = open(f.root);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-06-01T12:00:00Z'));
     try {
       await owned.runtime.tick(f.monitorsDir, f.root);
       const baseline = owned.store.getMonitorState('incoming', f.root);
       expect(baseline.sourceState).toEqual({
         ref: git(f.repo, ['rev-parse', 'HEAD']),
       });
-      owned.store.setMonitorState('incoming', f.root, {
-        ...baseline,
-        lastObservationAt: new Date(0),
-      });
-      const due = owned.store.getMonitorState('incoming', f.root);
       git(f.repo, ['branch', '-D', 'watched']);
       const sibling = path.join(f.monitorsDir, 'zzz-healthy');
       mkdirSync(sibling);
@@ -271,15 +268,23 @@ describe('incoming-changes unavailable diagnosis', () => {
         path.join(sibling, 'MONITOR.md'),
         '---\nwatch:\n  type: healthy\nurgency: normal\n---\nHandle change.\n',
       );
+      vi.setSystemTime(new Date('2026-06-01T12:00:01Z'));
       const failed = await owned.runtime.tick(f.monitorsDir, f.root);
       expect(failed.erroredObservations).toEqual([
         { monitorId: 'incoming', message: DIAGNOSTIC },
       ]);
       expect(failed.emittedEventIds).toHaveLength(1);
-      expect(owned.store.getMonitorState('incoming', f.root)).toEqual(due);
+      expect(owned.store.getMonitorState('incoming', f.root)).toEqual(baseline);
       owned.close();
       owned = open(f.root);
-      expect(owned.store.getMonitorState('incoming', f.root)).toEqual(due);
+      expect(owned.store.getMonitorState('incoming', f.root)).toEqual(baseline);
+      expect(
+        (await owned.runtime.tick(f.monitorsDir, f.root)).skippedMonitors,
+      ).toContainEqual({
+        monitorId: 'incoming',
+        nextDueAt: new Date('2026-06-01T12:00:02Z'),
+      });
+      vi.setSystemTime(new Date('2026-06-01T12:00:02Z'));
       const repeated = await owned.runtime.tick(f.monitorsDir, f.root);
       expect(repeated.erroredObservations).toEqual([
         { monitorId: 'incoming', message: DIAGNOSTIC },
@@ -300,6 +305,7 @@ describe('incoming-changes unavailable diagnosis', () => {
       git(f.repo, ['add', '.']);
       git(f.repo, ['commit', '-m', 'Recovery fixture']);
       git(f.repo, ['branch', 'watched']);
+      vi.setSystemTime(new Date('2026-06-01T12:00:03Z'));
       expect(
         (await owned.runtime.tick(f.monitorsDir, f.root)).erroredObservations,
       ).toEqual([]);
@@ -326,6 +332,7 @@ describe('incoming-changes unavailable diagnosis', () => {
       ).toBe('ok');
     } finally {
       owned.close();
+      vi.useRealTimers();
     }
   });
 

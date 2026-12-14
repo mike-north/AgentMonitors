@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { JsonSchema, ObservationSource } from '../observation/types.js';
 import { validateWatchScope } from '../schema/validate-scope.js';
@@ -93,6 +93,7 @@ function fixture() {
         nextState: value,
       };
     },
+    watchMode: 'pull',
     async *watch(config, context) {
       appendFileSync(marker(name, 'watch'), 'started\n');
       const value = String(config['value']);
@@ -121,7 +122,7 @@ function fixture() {
       schema,
       store,
       runtime: new AgentMonitorRuntime(store, registry, [claudeCodeAdapter]),
-      // InboxDb hides its driver; only this owned restart harness closes it.
+      // RuntimeDb hides its driver; only this owned restart harness closes it.
       close: () =>
         (db as unknown as { $client: { close(): void } }).$client.close(),
     };
@@ -420,10 +421,16 @@ describe('source validator exception isolation', () => {
             f.monitorsDir,
             f.root,
           );
-          await handle.stop();
-          expect(handle.monitorIds).toContain('aaa-source');
-          expect(existsSync(f.marker('aaa-source', 'watch'))).toBe(true);
+          try {
+            expect(handle.monitorIds).toContain('aaa-source');
+            await vi.waitFor(() =>
+              expect(existsSync(f.marker('aaa-source', 'watch'))).toBe(true),
+            );
+          } finally {
+            await handle.stop();
+          }
         }
+        vi.setSystemTime(new Date(Date.now() + 1_000));
         const recovered = await current.runtime.tick(f.monitorsDir, f.root);
         expect(
           recovered.skippedMonitors.filter(

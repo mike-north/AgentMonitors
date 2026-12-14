@@ -7,7 +7,8 @@
 /** A local control request may carry bulk IDs, but is not an artifact transport. @internal */
 export const MAX_DAEMON_REQUEST_BYTES = 1024 * 1024;
 /** Per-array elements and per-record own keys, including unknown fields. */
-const MAX_COLLECTION_ENTRIES = 1000;
+/** Maximum length of a request collection (002 §10.4). @internal */
+export const MAX_COLLECTION_ENTRIES = 1000;
 /** Total root, container, and scalar values in one request, counted once each. */
 const MAX_REQUEST_VALUES = 10000;
 /** Root has depth zero; every array element or record value adds one level. */

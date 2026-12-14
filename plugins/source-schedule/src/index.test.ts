@@ -69,7 +69,17 @@ describe('source-schedule', () => {
     expect(snap.timezone).toBe('UTC');
   });
 
-  it('throws on missing cron config', () => {
-    expect(() => source.observe({}, { now: FIXED_TIME })).toThrow('cron');
+  it('emits a tick without cadence metadata', async () => {
+    const result = await source.observe({}, { now: FIXED_TIME });
+    expect(result.observations).toEqual([
+      {
+        title: 'Scheduled trigger',
+        summary: 'Scheduled trigger',
+        objectKey: 'tick',
+        payload: {},
+        queryScope: {},
+        snapshot: { triggeredAt: FIXED_TIME.toISOString() },
+      },
+    ]);
   });
 });

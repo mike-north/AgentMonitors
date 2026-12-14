@@ -278,14 +278,6 @@ const scopeSchema: JsonSchema = {
         'bare string. Files matched by globs and by ignore ' +
         'are omitted from baseline and change detection. Resolved against the same base as globs.',
     },
-    interval: {
-      type: 'string',
-      default: '30s',
-      pattern: '^\\d+[smhd]$',
-      description:
-        'Default observe interval is 30s. Set watch.interval to tune how often ' +
-        'this monitor re-checks matching files; this is separate from the daemon loop wake interval.',
-    },
   },
   required: ['globs'],
 };
@@ -358,6 +350,7 @@ function expandGlob(pattern: string, cwd: string | undefined): string[] {
 
 const source: ObservationSource = {
   name: 'file-fingerprint',
+  defaultPollMs: 30_000,
   stateful: true,
   scopeSchema,
 

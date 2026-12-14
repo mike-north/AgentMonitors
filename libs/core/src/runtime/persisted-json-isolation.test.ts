@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { JsonSchema } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
@@ -32,6 +32,7 @@ function fixture() {
     async observe() {
       return { observations: [{ title: 'Fixture observation' }] };
     },
+    watchMode: 'pull',
     async *watch() {
       yield { observations: [] };
     },
@@ -365,6 +366,7 @@ it.each(['tick', 'watch startup'] as const)(
       async observe() {
         throw new Error('Invalid scope cannot observe');
       },
+      watchMode: 'pull',
       async *watch() {
         yield { observations: [] };
       },

@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { RuntimeStore } from './store.js';
 import type { MonitorEventRecord } from './types.js';
 

@@ -405,6 +405,7 @@ describe('the watcher drain drops retained work for a retired verify artifact', 
       name: 'artifact-watch',
       scopeSchema: { type: 'object' },
       observe: () => Promise.resolve({ observations: [] }),
+      watchMode: 'pull',
       async *watch(_config, context) {
         for (const item of [
           { summary: 'S', objectKey: key },

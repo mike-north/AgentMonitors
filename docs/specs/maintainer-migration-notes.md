@@ -40,18 +40,25 @@ Approximate mapping from the prior single-page draft:
 | Validation implications                 | [004-validation-testing.md](./004-validation-testing.md) |
 | CLI commands                            | [005-cli-reference.md](./005-cli-reference.md)           |
 
-## 3. Runtime vs Inbox Clarification
+## 3. Runtime delivery storage
 
-The biggest structural clarification this spec set introduces is the split between:
+`monitor_events` and `session_event_state` hold event history and per-session delivery state.
+The replacement CLI commands `events list` and `events ack` require a running daemon.
 
-- the runtime/session event pipeline, and
-- the legacy inbox item lifecycle.
+Migration 2 renames the retired `inbox_items` table to `legacy_inbox_items` in either database
+location, even when empty. Rows written through the removed `InboxService` API stay in that table,
+including their acknowledgement timestamps. Open the upgraded database in SQLite to read them.
 
-Avoid prose that collapses those into one system unless the code is later changed to make
-that statement true. Current source-of-truth wording:
+```sql
+SELECT * FROM legacy_inbox_items;
+```
 
-- `monitor_events` + `session_event_state` are the primary runtime delivery path.
-- `inbox_items` is still implemented and public, but separate.
+The name `legacy_inbox_items` is reserved for the archive. If the upgrade reports a conflict,
+rename or recreate the named object in the reported database, preserving any dependents, then
+reopen the database.
+
+See the schema migration and mixed-version behavior in
+[002 §3.2](./002-runtime-delivery.md#32-workspace-database-schema-versions-current).
 
 ## 4. Current Implementation Gaps That Must Stay Explicit
 

@@ -1,3 +1,4 @@
+import { monitorFrontmatterSchema } from './monitor-schema.js';
 import { describe, expect, it } from 'vitest';
 import {
   invalidTimezoneError,
@@ -212,6 +213,24 @@ describe('validateWatchScope — schedule timezone (issue #297)', () => {
     expect(errors.join(' ')).toContain('Not/AZone');
   });
 
+  it('validates a named non-schedule source whose schema declares timezone', () => {
+    const sourceScope = {
+      type: 'object',
+      properties: { timezone: { type: 'string' } },
+      required: ['timezone'],
+    };
+    expect(
+      validateWatchScope({ timezone: 'Not/AZone' }, sourceScope, 'calendar'),
+    ).toEqual([expect.stringContaining('Not/AZone')]);
+    expect(
+      validateWatchScope(
+        { timezone: 'Europe/London' },
+        sourceScope,
+        'calendar',
+      ),
+    ).toEqual([]);
+  });
+
   // Regression test for PR #433 review (discussion_r3608549682): the
   // supplemental timezone check must be gated on the SOURCE'S OWN scopeSchema
   // declaring a `timezone` property — not applied unconditionally to every
@@ -226,6 +245,54 @@ describe('validateWatchScope — schedule timezone (issue #297)', () => {
       validateWatchScope(
         { globs: ['*.ts'], timezone: 'not even a real value' },
         fileFingerprintScope,
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe('monitor cadence validation', () => {
+  const watch = { type: 'strict-source' };
+
+  it.each(['nope', '60 * * * *', '* * * * */0', '* * *', '5/2 * * * *'])(
+    'rejects invalid cron %s',
+    (cron) => {
+      expect(
+        monitorFrontmatterSchema.safeParse({ watch, cadence: { cron } })
+          .success,
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    { cron: '* * * * *', timezone: 'Not/AZone' },
+    { cron: '* * * * *', interval: '5m' },
+    { timezone: 'UTC' },
+  ])('rejects invalid cadence %j', (cadence) => {
+    expect(monitorFrontmatterSchema.safeParse({ watch, cadence }).success).toBe(
+      false,
+    );
+  });
+
+  it('rejects dormant legacy steps while preserving working stepped schedules', () => {
+    expect(
+      validateWatchScope({ cron: '5/2 * * * *' }, scheduleScope, 'schedule'),
+    ).toContain(
+      'scope.cron: must be a five-field cron expression with a matching value in each field.',
+    );
+    expect(
+      validateWatchScope(
+        { cron: '4/2 * * * *', interval: '5m' },
+        scheduleScope,
+        'schedule',
+      ),
+    ).toEqual([]);
+  });
+
+  it('allows legacy intervals alongside strict source scopes', () => {
+    expect(
+      validateWatchScope(
+        { interval: '5m' },
+        { type: 'object', additionalProperties: false },
       ),
     ).toEqual([]);
   });

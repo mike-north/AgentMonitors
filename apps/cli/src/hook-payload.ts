@@ -15,6 +15,11 @@ export interface HookPayload {
   hook_event_name?: string;
   /** Workspace path for this invocation. */
   cwd?: string;
+  /**
+   * Claude-only absolute transcript path. The channel uses the path to find
+   * host confirmation (006 §4.5.2).
+   */
+  transcript_path?: string;
 }
 
 /**
@@ -27,6 +32,7 @@ export interface HookPayload {
  */
 export async function readHookPayload(
   timeoutMs?: number,
+  host?: 'claude' | 'codex',
 ): Promise<HookPayload> {
   const stdin = process.stdin;
   // No piped input (interactive TTY) → don't wait on the stream at all.
@@ -70,11 +76,17 @@ export async function readHookPayload(
     stdin.on('close', onFailure);
   });
 
-  return parseHookPayload(raw);
+  return parseHookPayload(raw, host);
 }
 
-/** Extract only host identity, workspace, and event strings from untrusted JSON. */
-export function parseHookPayload(raw: string): HookPayload {
+/**
+ * Extract the shared hook fields. Only a caller reading Claude channel
+ * evidence opts into the additional transcript path.
+ */
+export function parseHookPayload(
+  raw: string,
+  host?: 'claude' | 'codex',
+): HookPayload {
   const trimmed = raw.trim();
   if (trimmed === '') return {};
   try {
@@ -97,6 +109,11 @@ export function parseHookPayload(raw: string): HookPayload {
     if (eventName !== undefined) payload.hook_event_name = eventName;
     const cwd = pickString('cwd');
     if (cwd !== undefined) payload.cwd = cwd;
+    if (host === 'claude') {
+      const transcriptPath = pickString('transcript_path');
+      if (transcriptPath !== undefined)
+        payload.transcript_path = transcriptPath;
+    }
     return payload;
   } catch {
     return {};

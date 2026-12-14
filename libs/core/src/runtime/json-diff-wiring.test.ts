@@ -21,7 +21,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { buildDiff, changeDetectionStrategyOf } from './diff.js';
 import { RuntimeStore } from './store.js';
 import type { MonitorEventRecord } from './types.js';

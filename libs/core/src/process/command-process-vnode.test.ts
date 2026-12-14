@@ -50,7 +50,7 @@ async function fixture() {
   journals.push(first);
   const env = await first.environment();
   first.spawned(4242);
-  const sql = new Database(`${db}.commands.sqlite`);
+  const sql = new Database(db);
   sql
     .prepare('UPDATE command_lives SET owner=?')
     .run(JSON.stringify({ pid: 99, pgid: 99, startTime: 'dead' }));
@@ -152,7 +152,7 @@ itPosix(
       marks: new Map(),
     });
     await f.journal.sweep();
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     try {
       expect(
         sql.prepare('SELECT COUNT(*) AS n FROM command_lives').get(),

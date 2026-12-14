@@ -50,7 +50,14 @@ const snapshotUlid = monotonicFactory();
  */
 const observationUlid = monotonicFactory();
 const materializationRetryUlid = monotonicFactory();
-import type { InboxDb } from '../inbox/db.js';
+import type { RuntimeDb } from '../storage/db.js';
+import {
+  assertLiveReceiptTransaction,
+  prepareExternalReceipt,
+  readExternalEventReceiptStatus,
+  readExternalObjectSequence,
+  writeExternalReceipt,
+} from '../external-ingress/receipt.js';
 import {
   agentSessions,
   ephemeralMonitors,
@@ -64,7 +71,7 @@ import {
   sessionEventState,
   sessionObjectCursor,
   verifyArtifacts,
-} from '../inbox/schema.js';
+} from '../storage/schema.js';
 import { EPHEMERAL_MONITOR_ID_PREFIX } from './types.js';
 import {
   registerRuntimeTransaction,
@@ -75,6 +82,11 @@ import type {
   EnqueueMaterializationRetryInput,
   EphemeralMonitorRecord,
   EventQuery,
+  ExternalEventReceiptDecision,
+  ExternalEventReceiptInput,
+  ExternalEventReceiptOperation,
+  ExternalEventReceiptRecord,
+  ExternalObjectSequenceRecord,
   MonitorEventRecord,
   MonitorDeliveryProjection,
   MonitorDeliveryState,
@@ -115,13 +127,21 @@ import { isVerifyScratchObjectKey } from './verify-scratch-key.js';
 import { readNotifyState } from './notify-state-reader.js';
 import { eventTagsError, readEventTags } from './event-tags.js';
 
-type InternalInboxDb = BetterSQLite3Database<
-  typeof import('../inbox/schema.js')
+type InternalRuntimeDb = BetterSQLite3Database<
+  typeof import('../storage/schema.js')
 > & { $client: BetterSQLiteClient };
 
-function asInternalDb(db: InboxDb): InternalInboxDb {
-  return db as unknown as InternalInboxDb;
+function asInternalDb(db: RuntimeDb): InternalRuntimeDb {
+  const internal = db as unknown as InternalRuntimeDb;
+  assertLiveReceiptTransaction(internal.$client);
+  return internal;
 }
+
+/** Each active writer span can restore the projection caches it touched on this connection. */
+const projectionRollbackFrames = new WeakMap<
+  BetterSQLiteClient,
+  Map<RuntimeStore, string[]>[]
+>();
 
 function parseJson<T>(value: string, fallback: T): T {
   try {
@@ -561,7 +581,7 @@ export class RuntimeStore {
    * and register the runtime-owned admission span runner.
    */
   constructor(
-    private readonly db: InboxDb,
+    private readonly db: RuntimeDb,
     options: {
       /** Lifetime of an unacknowledged claim cycle; defaults to 30 minutes. */
       claimTtlMs?: number;
@@ -572,26 +592,106 @@ export class RuntimeStore {
       throw new Error('claimTtlMs must be a positive finite duration');
     }
     registerStoreWriter(this, db);
-    // Runtime-owned spans compose store operations without adding executable
-    // callbacks to the published store API. Cache visibility follows the outer
-    // commit, including when nested event savepoints succeeded before rollback.
+    // Cache visibility follows the outer commit, including when nested event
+    // savepoints on this connection succeeded before rollback.
     // The liveness predicate reads this same owned native connection: SQLite
     // may end the outer transaction without returning through its runner first.
     registerRuntimeTransaction(
       this,
       (operation) => {
-        const previousProjectedSessionIds = this.lastProjectedSessionIds;
+        const client = asInternalDb(this.db).$client;
+        const frames = projectionRollbackFrames.get(client) ?? [];
+        const previous = new Map<RuntimeStore, string[]>();
+        frames.push(previous);
+        projectionRollbackFrames.set(client, frames);
         try {
-          return asInternalDb(this.db)
-            .$client.transaction(operation)
-            .immediate();
+          return client.transaction(operation).immediate();
         } catch (error) {
-          this.lastProjectedSessionIds = previousProjectedSessionIds;
+          for (const [store, ids] of previous)
+            store.lastProjectedSessionIds = ids;
           throw error;
+        } finally {
+          frames.pop();
+          if (frames.length === 0) projectionRollbackFrames.delete(client);
         }
       },
       () => asInternalDb(this.db).$client.inTransaction,
     );
+  }
+
+  /**
+   * Decide one external event and commit its receipt, sequence mark, and durable
+   * consequence together. A replay with the same semantic hash is a duplicate.
+   * Reusing the key with different content returns a conflict. A sequence at
+   * or below the object's mark records a stale receipt. These paths skip work.
+   *
+   * New work runs synchronously in the writer transaction after reserving the
+   * sequence. Re-entrant calls for other identities on the same connection join
+   * the transaction through savepoints. An active receipt identity cannot enter
+   * again, and a higher nested sequence survives a successful outer call.
+   * Any error rolls back the receipt, sequence, and writes made in the transaction.
+   *
+   * @param input - Exact canonical workspace identity and envelope to validate.
+   * @param operation - Synchronous durable work. See {@link ExternalEventReceiptOperation}.
+   * @param acceptedAt - Local receipt clock, independent of producer occurrence time.
+   */
+  withExternalEventReceipt(
+    input: ExternalEventReceiptInput,
+    operation: ExternalEventReceiptOperation,
+    acceptedAt = new Date(),
+  ): ExternalEventReceiptDecision {
+    const db = asInternalDb(this.db);
+    const prepared = prepareExternalReceipt(input, acceptedAt);
+    return runRuntimeTransaction(this, () =>
+      writeExternalReceipt(db, prepared, operation),
+    );
+  }
+
+  /**
+   * Read compact receipt metadata for one exact workspace and receipt ID.
+   * A missing receipt or a receipt in another workspace returns `null`.
+   * @throws Error for a malformed lookup identifier or a corrupt matching row.
+   */
+  externalEventReceiptStatus(
+    workspaceIdentity: string,
+    receiptId: string,
+  ): ExternalEventReceiptRecord | null {
+    return readExternalEventReceiptStatus(
+      asInternalDb(this.db).$client,
+      workspaceIdentity,
+      receiptId,
+    );
+  }
+
+  /**
+   * Read the high-water mark for one exact workspace, monitor, source, and object.
+   * The result is `null` when that route has no mark. A callback on the same
+   * connection can read its enclosing operation's matching reservation.
+   * @throws Error for a malformed lookup identifier or an invalid mark or receipt.
+   */
+  externalObjectSequence(
+    workspaceIdentity: string,
+    monitorId: string,
+    source: string,
+    objectId: string,
+  ): ExternalObjectSequenceRecord | null {
+    const client = asInternalDb(this.db).$client;
+    const route = { workspaceIdentity, monitorId, source, objectId };
+    // The two rows must be read from the same SQLite snapshot (002 §2.6.2).
+    return client
+      .transaction(() => {
+        const mark = readExternalObjectSequence(client, route);
+        if (!mark) return null;
+        const { highestSequence, receiptId, upstreamEventId, updatedAt } = mark;
+        return {
+          ...route,
+          highestSequence,
+          receiptId,
+          upstreamEventId,
+          updatedAt,
+        };
+      })
+      .deferred();
   }
 
   openSession(input: OpenSessionInput): AgentSessionRecord {
@@ -2079,6 +2179,9 @@ export class RuntimeStore {
       })
       .immediate();
 
+    for (const previous of projectionRollbackFrames.get(db.$client) ?? []) {
+      if (!previous.has(this)) previous.set(this, this.lastProjectedSessionIds);
+    }
     this.lastProjectedSessionIds = materialized.projectedSessionIds;
     return materialized.event;
   }
@@ -2254,10 +2357,8 @@ export class RuntimeStore {
     if (query.objectKey)
       conditions.push(eq(monitorEvents.objectKey, query.objectKey));
     if (query.since) conditions.push(gt(monitorEvents.createdAt, query.since));
-    // Scope to the requested workspace plus workspace-agnostic events. The inbox
-    // DB is global; the same monitorId can exist in multiple workspaces, so a
-    // workspace-scoped caller (e.g. `monitor explain`) must not see another
-    // workspace's events (issue #94 review, comment 3408123729).
+    // The shared fallback can hold events from several workspaces with the
+    // same monitor ID. Include only the requested workspace and global events.
     const workspaceCondition = eventWorkspaceCondition(query.workspacePath);
     if (workspaceCondition) conditions.push(workspaceCondition);
 

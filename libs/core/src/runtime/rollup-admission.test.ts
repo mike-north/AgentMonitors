@@ -33,7 +33,7 @@ import type {
   InterpretInput,
   InterpretResult,
 } from '../adapter/interpret.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { ObservationSource } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
@@ -197,7 +197,7 @@ Inspect the changes.
   const dbPath = path.join(root, 'runtime.db');
   const connect = () => {
     const db = createDb(dbPath);
-    // InboxDb is deliberately opaque outside storage; the fixture owns every handle.
+    // RuntimeDb is deliberately opaque outside storage; the fixture owns every handle.
     const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
     resource.clients.push(client);
     return { db, client };

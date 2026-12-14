@@ -174,7 +174,7 @@ computes a textual diff of one observed object **between two stored points in ti
 > this document (§2, §3, §5) remains _target_.
 >
 > Verified:
-> `libs/core/src/inbox/schema.ts` (`ephemeral_monitors` table) ·
+> `libs/core/src/storage/schema.ts` (`ephemeral_monitors` table) ·
 > `libs/core/src/runtime/service.ts` (`declareEphemeralMonitor`, `listEphemeralMonitors`,
 > `cancelEphemeralMonitor`, `ephemeralRecordToMonitor`, `reapDormantSessions`, the ephemeral pass of
 > `tick()` via `evaluateMonitorOnTick`, and reap-on-`closeSession`) ·

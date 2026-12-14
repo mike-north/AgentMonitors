@@ -1,9 +1,61 @@
 import { describe, it, expect } from 'vitest';
 import { shouldReap, BOOT_GRACE_MS } from './reap-decision.js';
+import {
+  CHANNEL_HEARTBEAT_REFRESH_MS,
+  CHANNEL_HEARTBEAT_TTL_MS,
+} from './transport-heartbeat.js';
 
 const BASE_NOW = 1_000_000; // arbitrary stable epoch for deterministic tests
 
 describe('shouldReap', () => {
+  it('does not reap when a matching heartbeat is one refresh late', () => {
+    const updatedAt =
+      BASE_NOW - CHANNEL_HEARTBEAT_TTL_MS - CHANNEL_HEARTBEAT_REFRESH_MS;
+    const input = {
+      openCount: 0,
+      channelAttached: false,
+      hasSeenSession: true,
+      idleSince: BASE_NOW - 10_000,
+      now: BASE_NOW,
+      reapAfterMs: 1,
+      bootGraceMs: BOOT_GRACE_MS,
+      channelProtectedUntil:
+        updatedAt + 2 * CHANNEL_HEARTBEAT_TTL_MS + CHANNEL_HEARTBEAT_REFRESH_MS,
+    };
+    expect(shouldReap(input).reap).toBe(false);
+  });
+
+  it('reaps after the stale heartbeat protection and idle interval both expire', () => {
+    const input = {
+      openCount: 0,
+      channelAttached: false,
+      hasSeenSession: true,
+      idleSince: BASE_NOW - 10_000,
+      now: BASE_NOW,
+      reapAfterMs: 1,
+      bootGraceMs: BOOT_GRACE_MS,
+      channelProtectedUntil: BASE_NOW - 1,
+    };
+    expect(shouldReap(input).reap).toBe(true);
+    expect(shouldReap({ ...input, channelProtectedUntil: BASE_NOW }).reap).toBe(
+      true,
+    );
+    expect(shouldReap({ ...input, idleSince: BASE_NOW }).reap).toBe(false);
+  });
+
+  it('reaps at the idle interval when no channel heartbeat exists', () => {
+    expect(
+      shouldReap({
+        openCount: 0,
+        channelAttached: false,
+        hasSeenSession: true,
+        idleSince: BASE_NOW - 1,
+        now: BASE_NOW,
+        reapAfterMs: 1,
+        bootGraceMs: BOOT_GRACE_MS,
+      }).reap,
+    ).toBe(true);
+  });
   // -------------------------------------------------------------------------
   // reapAfterMs === 0 → always disabled
   // -------------------------------------------------------------------------

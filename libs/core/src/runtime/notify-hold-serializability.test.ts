@@ -13,7 +13,7 @@ import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   Observation,
@@ -89,7 +89,7 @@ function fixture(
   const edit = (nextPolicy: string) =>
     writeFileSync(
       file,
-      `---\nname: Held\nwatch:\n  type: cursor-source\n  interval: 1s\nurgency: ${urgency}\nbaseline-strategy: incremental\n${nextPolicy}---\nInstructions\n`,
+      `---\nname: Held\nwatch:\n  type: cursor-source\n  interval: ${watched ? '0s' : '1s'}\nurgency: ${urgency}\nbaseline-strategy: incremental\n${nextPolicy}---\nInstructions\n`,
     );
   edit(policy);
 
@@ -116,6 +116,7 @@ function fixture(
     },
     ...(watched
       ? {
+          watchMode: 'pull',
           async *watch(_config, context) {
             yield* watched();
             drained();

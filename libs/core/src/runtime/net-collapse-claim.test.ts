@@ -9,7 +9,7 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { ObservationSource } from '../observation/types.js';
 import type { Urgency } from '../schema/types.js';
@@ -62,7 +62,7 @@ function setup() {
   registry.register(source);
   const open = () => {
     const db = createDb(dbPath);
-    // InboxDb hides the native connection; tests own it to model a full close
+    // RuntimeDb hides the native connection; tests own it to model a full close
     // and reopen rather than merely replacing the runtime around a live store.
     const client = (db as unknown as { $client: Database.Database }).$client;
     connections.push(client);

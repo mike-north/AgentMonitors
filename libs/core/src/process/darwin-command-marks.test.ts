@@ -155,6 +155,27 @@ it('bounds a silent helper and retains unavailability rather than relaunching it
   expect(child.kill).toHaveBeenCalledWith('SIGKILL');
 });
 
+it('allows a scoped reader to wait for evidence without a deadline', async () => {
+  vi.useFakeTimers();
+  const { child } = helper();
+  Object.defineProperty(child, 'stdin', {
+    value: new Writable({
+      write(_chunk, _encoding, done) {
+        done();
+      },
+    }),
+  });
+  const operation = withDarwinCommandMarkReader(
+    () => readDarwinCommandMarks([4242]),
+    [],
+    { timeoutMs: null },
+  );
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(child.kill).not.toHaveBeenCalled();
+  child.stdout?.emit('data', '[[4242,null,false]]\n');
+  expect((await operation).supported).toBe(true);
+});
+
 it('serializes concurrent requests without losing a reply or launching extra helpers', async () => {
   const { requests } = helper();
   await withDarwinCommandMarkReader(async () => {

@@ -43,6 +43,7 @@ import {
   type DeliveryLease,
 } from '../reserve-sized-delivery.js';
 import { readHookPayload } from '../hook-payload.js';
+import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import { writeTransportHeartbeat } from '../transport-heartbeat.js';
 import {
   reportManualDaemonError,
@@ -722,7 +723,10 @@ Diagnosis:
         try {
           // Both hosts deliver hook input as JSON on stdin.
           const payload = await deadlineWait(
-            readHookPayload(options.host === 'codex' ? 500 : undefined),
+            readHookPayload(
+              options.host === 'codex' ? 500 : undefined,
+              options.host,
+            ),
           );
           debug(describePayload(payload));
 
@@ -787,6 +791,12 @@ Diagnosis:
           if (!state.enabled) {
             debug(describeWorkspaceDisabled(workspacePath));
             return;
+          }
+
+          // Refresh the Claude channel's evidence source when a hook reports
+          // a new transcript for the session (006 §4.5.2).
+          if (options.host === 'claude') {
+            recordHostTranscriptPath(hostSessionId, payload.transcript_path);
           }
 
           // Require an EXPLICIT per-workspace socket (flag or `.local.md`). If

@@ -8,7 +8,7 @@
 
 ## §1 Overview
 
-The binary is named **`agentmonitors`** and is described as _"Durable observation and inbox delivery for AI agents"_. `--version` is never a hardcoded literal — `apps/cli/src/index.ts`'s `getVersion()` reads it from the CLI package's own `package.json` at runtime, so it always tracks the published release. Do not record a specific version value here; it will drift.
+The binary is named **`agentmonitors`** and is described as _"Durable observation and event delivery for AI agents"_. `--version` is never a hardcoded literal — `apps/cli/src/index.ts`'s `getVersion()` reads it from the CLI package's own `package.json` at runtime, so it always tracks the published release. Do not record a specific version value here; it will drift.
 
 Per AP6, all public CLI behaviour must be derivable from core contracts. The CLI wraps `@agentmonitors/core` and five bundled source packages (`@agentmonitors/source-file-fingerprint`, `@agentmonitors/source-api-poll`, `@agentmonitors/source-command-poll`, `@agentmonitors/source-schedule`, `@agentmonitors/source-incoming-changes`).
 
@@ -40,7 +40,7 @@ Commands divide into two transport modes:
 
 | Mode                                   | Commands                                                                                                                                                       | Mechanism                                                                                                                                                                       |
 | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **In-process** (no socket)             | `init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`, `inbox *`, `daemon once`                                                         | Operates directly on the filesystem and/or SQLite database. No daemon socket required.                                                                                          |
+| **In-process** (no socket)             | `init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`, `daemon once`                                                                    | Operates directly on the filesystem and/or SQLite database. No daemon socket required.                                                                                          |
 | **Daemon socket** (Unix domain socket) | `daemon run`, `daemon status`, `daemon stop`, `session open/close/list`, `events list/ack`, `hook claim`, `hook deliver`, `monitor history`, `monitor explain` | Sends JSON-RPC-style messages over a Unix domain socket via `callDaemon()` in `daemon-ipc.ts`.                                                                                  |
 | **Daemon (agent-facing, _target_)**    | `snapshot`, `diff`, `summary`, `watch`, `inspect` (§14)                                                                                                        | Round-trip the daemon; transport (loopback HTTP vs the Unix socket) is an implementation detail ([007 §2.3](./007-agent-facing-interaction.md)). Read-only or declaration-only. |
 
@@ -101,7 +101,7 @@ JSON error shape.
 
 ### Database path resolution
 
-The SQLite inbox database is resolved in this priority order (implemented in `db-path.ts` for the
+The runtime SQLite database is resolved in this priority order (implemented in `db-path.ts` for the
 bare global default, and `workspace-db-path.ts`'s `resolveWorkspaceDbPath()` for every
 workspace-aware command — `doctor`, `daemon run`, `daemon once`, `daemon status`'s in-process
 fallback, and `session start`'s lazy boot):
@@ -109,7 +109,8 @@ fallback, and `session start`'s lazy boot):
 1. `AGENTMONITORS_DB` environment variable — wins outright (tests/overrides)
 2. An enabled workspace (`.claude/agentmonitors.local.md` has `enabled: true`): the persisted `db:`
    value if one has been written, else the derived per-workspace db (`workspacePaths()` — SHA-256 hash
-   of `resolve(workspacePath)` under `XDG_DATA_HOME ?? ~/.local/share/agentmonitors/workspaces/<hash>/`)
+   of `resolve(workspacePath)`, at `agentmonitors/workspaces/<hash>/inbox.db` under
+   `XDG_DATA_HOME` or `~/.local/share`)
 3. A not-enabled workspace (no project-scoped daemon to isolate to): the shared global default,
    `~/.local/share/agentmonitors/inbox.db`
 
@@ -447,84 +448,14 @@ printed informatively (not just as an exit code) so the specific offending file 
 
 ---
 
-## §5 `inbox` — Manage inbox items
+## §5 Upgrading from the inbox command
 
-**Source:** `apps/cli/src/commands/inbox.ts`
-**Status:** Fully implemented
+The legacy `inbox` command has been removed. With the daemon running, use `agentmonitors session list`
+to find the session ID, then use the event commands to inspect and acknowledge its monitor events.
+[§11](#11-events--query-or-acknowledge-runtime-events)
 
-### Purpose
-
-Query and transition inbox items in the local SQLite database. All subcommands operate in-process (no daemon socket required).
-
-### §5.1 `inbox list`
-
-```
-agentmonitors inbox list [options]
-```
-
-| Flag                  | Type     | Default | Description                                                                 |
-| --------------------- | -------- | ------- | --------------------------------------------------------------------------- |
-| `--state <state>`     | choices  | —       | Filter: `queued`, `acked`, `in-progress`, `completed`, `failed`, `archived` |
-| `--urgency <urgency>` | choices  | —       | Filter: `low`, `normal`, `high`                                             |
-| `--tags <tags>`       | string   | —       | Comma-separated tag filter                                                  |
-| `--monitor <id>`      | string   | —       | Filter by monitor ID                                                        |
-| `--since <date>`      | ISO 8601 | —       | Items created after this date                                               |
-| `--until <date>`      | ISO 8601 | —       | Items created before this date                                              |
-| `--format <format>`   | choices  | `text`  | `text`, `json`                                                              |
-
-**Text output:** one line per item: `[<state>] <id>  <title>  (<urgency>)`
-
-**JSON output:** raw `InboxItem[]` array serialised via `JSON.stringify`.
-
-**Validation:** `--since` and `--until` are validated with `new Date()`; invalid dates call `reportError` and return without querying.
-
-### §5.2 `inbox ack`
-
-```
-agentmonitors inbox ack <id>
-```
-
-Transitions item from `queued` → `acked`. Prints `Acknowledged: <id>` on success. On error prints to stderr and exits 1.
-
-### §5.3 `inbox start`
-
-```
-agentmonitors inbox start <id>
-```
-
-Transitions item to `in-progress`. Prints `Started: <id>` on success.
-
-### §5.4 `inbox complete`
-
-```
-agentmonitors inbox complete <id>
-```
-
-Transitions item to `completed`. Prints `Completed: <id>` on success.
-
-### §5.5 `inbox fail`
-
-```
-agentmonitors inbox fail <id> [--error <message>]
-```
-
-| Flag                | Type   | Default | Description                               |
-| ------------------- | ------ | ------- | ----------------------------------------- |
-| `--error <message>` | string | —       | Optional error message stored on the item |
-
-Transitions item to `failed`. Prints `Failed: <id>` on success.
-
-### §5.6 `inbox archive`
-
-```
-agentmonitors inbox archive <id>
-```
-
-Transitions a `completed` or `failed` item to `archived`. Prints `Archived: <id>` on success.
-
-### Exit codes for inbox transitions
-
-All transition subcommands (`ack`, `start`, `complete`, `fail`, `archive`) print to stderr and set exit code 1 when the transition fails (e.g., invalid state machine transition or item not found).
+Rows written through the removed `InboxService` API are available in SQLite after the database upgrade.
+[002 §3.2](./002-runtime-delivery.md#32-workspace-database-schema-versions-current)
 
 ---
 
@@ -1352,10 +1283,10 @@ whose cron window has not yet opened. This makes a second `daemon once` run with
 next-due window distinguishable from "no monitors found" — the two situations previously produced
 identical output (issue #152).
 
-The default per-monitor observe interval for `file-fingerprint` and `command-poll` is 30 seconds;
-for `api-poll` it is 5 minutes. Authors may override with `watch.interval: <duration>` in the
-`MONITOR.md` frontmatter. This observe interval is distinct from daemon `--poll-ms`: `--poll-ms`
-is only how often the daemon wakes up to ask the runtime whether any monitor is due.
+Authors may configure a top-level `cadence.interval` or `cadence.cron` with an optional
+`cadence.timezone` in the `MONITOR.md` frontmatter. Legacy cadence remains accepted (001 §3.1).
+For monitors without an authored cadence, the runtime uses the source's default interval
+(002 §2.1). The daemon's `--poll-ms` controls how often it wakes up to check which monitors are due.
 
 **JSON output (`--format json`):** the raw `RuntimeTickResult` object:
 
@@ -1380,11 +1311,11 @@ agentmonitors daemon run [monitorsDir] [options]
 | `--workspace <path>`   | string                | `process.cwd()`                   | Workspace path for session projection and per-workspace db/socket resolution (resolved to an absolute path)                                                                                                                      |
 | `--poll-ms <ms>`       | number (string)       | `30000`                           | Polling interval in milliseconds; whole number from `1` to `2147483647` inclusive                                                                                                                                                |
 | `--socket <path>`      | string                | resolved default                  | Unix domain socket path for the daemon                                                                                                                                                                                           |
-| `--reap-after-ms <ms>` | number (string)       | `300000`                          | Whole number from `0` to `2147483647` inclusive, in ms with no active sessions; `0` disables idle reaping                                                                                                                        |
+| `--reap-after-ms <ms>` | number (string)       | `300000`                          | Idle interval in milliseconds. Whole number from `0` to `2147483647` inclusive. `0` disables idle reaping.                                                                                                                       |
 | `--detach`             | boolean               | `false`                           | Run the daemon in the background and return (issue #389 P1); see **Background mode** below                                                                                                                                       |
 | `--log <path>`         | string                | `<workspace data dir>/daemon.log` | With `--detach`, append the backgrounded daemon's stdout+stderr here (created if missing). **Requires `--detach`** — given without it, the command errors rather than silently discarding the flag (issue #389 review finding 3) |
 
-Starts the daemon loop: creates a Unix domain socket server, listens for IPC commands, then polls `runtime.tick()` at `--poll-ms` intervals. `--poll-ms` is the loop-wake cadence; per-monitor observation is still gated by each monitor's schedule or `watch.interval`.
+Starts the daemon loop: creates a Unix domain socket server, listens for IPC commands, then polls `runtime.tick()` at `--poll-ms` intervals. The runtime gates each monitor's observation by its effective cadence (002 §2.1).
 
 **Db/socket resolution (issue #335):** with no `--socket`/`AGENTMONITORS_DB`/`AGENTMONITORS_SOCKET`
 override, an enabled workspace binds to its persisted-or-derived per-workspace socket and db (the
@@ -1444,7 +1375,13 @@ and `unref`'d, so it outlives the shell that started it; `daemon stop` reaches i
 
 **Signal handling:** `SIGINT` and `SIGTERM` trigger a graceful stop (closes the socket, exits the loop).
 
-**Idle reaping:** after each tick, counts active sessions for the workspace. If none have been active continuously for `--reap-after-ms` ms, the daemon stops itself. Disabled when `--reap-after-ms 0`.
+**Idle reaping** runs after each tick. `--reap-after-ms` accepts whole milliseconds from `0` to
+`2,147,483,647` inclusive. Zero disables idle reaping. An active session or an attached channel
+resets the idle interval. The daemon stops on the first successful reap check after both the
+required idle interval and any observed channel protection deadline have elapsed. Until a session
+has registered, the required idle interval is at least 10 seconds. A channel deadline includes
+40 seconds of grace after its capped lease, and still applies if the heartbeat is removed.
+See [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a).
 
 **Stdout per tick (when events emitted _or_ one or more monitors errored):**
 `Emitted <n> event(s) from <n> monitor(s).` — when one or more monitors' `observe()` errored, the
@@ -1649,6 +1586,13 @@ daemon at <socket>` (issue #420 P3). Silent success was a dead end that forced a
 - The **CLI command** exits **0** on a quick-exit (no `session_id`, or monitoring not enabled) and on success (with or without recap output). A genuine failure — the daemon not starting within the boot timeout, or a `session.open`/reserve/commit/write error — is reported to **stderr** and exits **non-zero** (`reportError(…, false)` sets `process.exitCode = 1`).
 - The **plugin hook wrapper** (`agent-plugins/agentmonitors/hooks/hooks.json`) runs the command as `agentmonitors session start || true`, so the **hook invocation** is best-effort from Claude Code's perspective — a CLI failure never disrupts the session. The best-effort property is the wrapper's, not the command's.
 
+**Transcript location (issue #535).** When the hook payload carries `transcript_path`, `session start` records
+that path, and only the path, as the evidence source the channel confirms its pushes against
+([006 §4.5.2](./006-agent-integration.md)). The record is
+`<dataRoot>/agentmonitors/host-evidence/claude-transcript-<sanitized host session id>.json`. A path
+that is not absolute or does not name `<session_id>.jsonl` is ignored, and recording never fails
+the command. Transcript content is never read here.
+
 **Designed for use as a `SessionStart` hook** (see 006 §5.6). Claude Code does not need the daemon to be pre-started.
 
 ### §10.5 `session end` — Deregister session
@@ -1672,7 +1616,10 @@ one-line ack `AgentMon: session <id> ended` is written to **stderr** (issue #420
 `session start`'s registration ack. The quiet-return paths above (no `session_id`, not enabled, no
 socket, unreachable daemon, or no matching session) stay fully silent.
 
-After all sessions for a workspace are closed, the daemon's idle reaper will stop it within `reap-after-ms`.
+After all sessions for a workspace are closed, a channel that keeps refreshing its heartbeat can
+keep the daemon running. If its heartbeat is removed, the next idle check can start the idle
+interval, and any previously observed channel protection deadline still applies. With idle reaping
+enabled, the daemon stops at a tick once both deadlines have elapsed. See [§9.2](#92-daemon-run--continuous-loop).
 
 **Designed for use as a `Stop` hook** in Claude Code.
 
@@ -2128,6 +2075,13 @@ are not acknowledged, so the event stays unread and re-discoverable via `events 
 Over-cap context is truncated at a code-point boundary with an explicit `[truncated …]` marker; the
 truncated-away events stay unread (claiming ≠ acking) and are likewise re-discoverable.
 
+**Transcript location (issue #535).** When the hook payload carries `transcript_path`, `hook deliver` (when monitoring is enabled) records
+that path, and only the path, as the evidence source the channel confirms its pushes against
+([006 §4.5.2](./006-agent-integration.md)). The record is
+`<dataRoot>/agentmonitors/host-evidence/claude-transcript-<sanitized host session id>.json`. A path
+that is not absolute or does not name `<session_id>.jsonl` is ignored, and recording never fails
+the command. Transcript content is never read here.
+
 See [006 §5](./006-agent-integration.md) for the full transport spec and hook registration examples.
 
 ---
@@ -2145,10 +2099,10 @@ turn-interruptible deliveries (settled high-urgency events, and coalesced normal
 session as `<channel source="agentmonitors" …>` events. Intended to be spawned by Claude Code via a
 channel plugin, not run by hand.
 
-**Usage:** `agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-id <id>] [--workspace <path>]`
+**Usage:** `agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-id <id>] [--host-server-name <name>] [--workspace <path>]`
 
 - `--socket` — daemon Unix socket path. `channel serve` is spawned **automatically** by the
-  plugin's `.mcp.json` (no flags at all — like a hook), so its precedence is _not_ the same as
+  plugin's `.mcp.json` (without a socket flag), so its precedence is _not_ the same as
   `resolveManualDaemonSocketPath` (issue #335), which the manually-typed `session`/`events`/`hook`/
   `daemon` commands use. Instead: an explicit `--socket` wins outright; otherwise an **enabled**
   `--workspace` (see below) uses its persisted-or-derived per-workspace socket — the same socket
@@ -2171,17 +2125,30 @@ channel plugin, not run by hand.
   `Error: --poll-ms must be a whole number from 100 to 2147483647 (got "<value>").`, to stderr and
   exits `1`. An explicit `0` is an error, never the default.
 - `--host-session-id` — host session id (default: `$CLAUDE_CODE_SESSION_ID`).
+- `--host-server-name` — exact host-assigned server identity used for transcript confirmation
+  (default: `agentmonitors`). The shipped plugin sets `plugin:agentmonitors:agentmonitors`.
 - `--workspace` — workspace path (default: `$CLAUDE_PROJECT_DIR`).
 
 **Behavior:** declares the `claude/channel` capability **and `tools`**, and connects over stdio. If a
-host session id is available, it resolves the AgentMon session via `session.open` (idempotent) and
-polls for turn-interruptible deliveries. It reserves and pushes each delivery as a `<channel>` event
-before committing it (006 §4.2). It also exposes the **`agentmon_ack`** tool: the agent
+host session id is available, it resolves the AgentMon session via `session.open` (idempotent) and,
+every `--poll-ms`, attempts a `turn-interruptible` delivery; each reserved `DeliveryClaim` is
+rendered into a `<channel>` event (006 §4.2). It also exposes the **`agentmon_ack`** tool: the agent
 calls it with `event_ids` (or none, to ack all unread except any rows leased by in-flight delivery
 reservations — see §11.2's exception) and it routes through `events.ack` for the
-bound session (006 §4.3). A poll that loses the daemon attempts recovery for an enabled workspace.
-If readiness cannot be established it sends one channel advisory per observed outage
-(002 §10.2, 006 §5.2.1). The server shuts down when stdin closes (MCP disconnect). With no host
+bound session (006 §4.3). It reuses the claim path, so claimed-state and cross-transport dedup with
+the hook-state surface are automatic.
+
+**Host confirmation (issue #535).** Before reserving a claim or preparing offers, the channel opens
+the session transcript. If it cannot open the transcript, it skips the push. Each push has a fresh
+`delivery_id` in its meta. The send and the match against the host's channel-origin transcript
+entry share a 5-second deadline (006 §4.5.2). An unconfirmed push, including a send that does not
+settle by that deadline, releases the monitor reservation to the hook path. Direct-post offers
+already prepared stay consumed (§18). The channel stops pushing for the rest of its process with
+one stderr note on an unconfirmed push. The heartbeat reports the resulting route (`confirmed` or
+`unproven`), which `doctor` (§15) and `verify` (§16) show. A poll that loses the daemon attempts recovery for an enabled workspace. If readiness cannot be
+established, it sends one channel advisory per observed outage (002 §10.2, 006 §5.2.1).
+The server shuts down when stdin closes (MCP disconnect). With no host
+
 session id it stays connected (the ack tool reports an error if called) but does not poll.
 
 **Output:** stdout carries MCP messages only. An invalid `--poll-ms` is reported on stderr before
@@ -2321,7 +2288,7 @@ installed is the host's side). It never folds in or changes `monitor explain`.
 ### Usage
 
 ```
-agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--format <text|json>]
+agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--format <text|json>] [--json]
 ```
 
 | Flag                 | Default                        | Description                                                                                         |
@@ -2330,8 +2297,54 @@ agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--fo
 | `--workspace <path>` | current working dir            | Workspace to diagnose (session projection + event scoping); resolved to an absolute path            |
 | `--socket <path>`    | resolved default               | Unix domain socket path for the `doctor.report` RPC (also doubles as the daemon-reachability check) |
 | `--format <format>`  | `text`                         | Output format: `text`, `json`                                                                       |
+| `--json`             | off                            | Select JSON output                                                                                  |
+
+### Environment
+
+Text output includes an Environment section, and JSON includes an `environment` object, including
+when a report fails. `binary` identifies the invoked script, the loaded entry's real path, the launcher and the
+first executable file found on `PATH`, following symlinks and skipping directories. `dataRoot`
+has `path` and `source` (`env` for `XDG_DATA_HOME`,
+`default` for the home-based default). The root resolver records that source. Workspace `local.md`
+does not set the root: it can pin `socket` and `db` independently, exposed in `localPins` alongside
+the paths selected by the current invocation in `selectedPaths`. With a live report, the database
+actually read is `environment.daemon.db`, captured at daemon startup. Offline reports read
+`selectedPaths.db`. The `environment.daemon` object also records the serving process's binary and
+data root when known. The daemon captures these as real absolute paths at startup. A relative data
+root is resolved in the serving process's working directory. Doctor compares these identities
+directly with its own startup paths. `versions` contains `cli`, `daemon` and `channel`. The channel version comes
+from its transport heartbeat. Serving-process fields are optional in the report reply. Missing fields
+are shown as `unknown` in text and `null` in JSON.
+
+For example, after changing a workspace pin from `old.db` to `new.db` while its daemon is running,
+`selectedPaths.db` shows `new.db`, `environment.daemon.db` shows `old.db`, and
+`daemon-db-mismatch` directs the operator to check the configuration and restart the daemon.
+
+`findings` is an array of `{ code, detail, remediation }` diagnostics. `binary-wrapper` identifies a
+different Node entry point on `PATH` or a shell launcher whose literal configuration points to a
+different CLI or overrides relevant environment variables. Doctor inspects launchers without
+executing them. Forwarding to the same installation with the same environment produces no warning.
+A launcher whose behavior depends on shell expansion or control flow can remain unverified.
+
+`data-root-temporary` and `database-temporary` independently flag the root and selected database
+under a known temporary directory. Containment follows symlinks through the deepest existing
+ancestor, including on first use. The database check applies to on-disk paths.
+`local-path-mismatch` flags a pinned socket or database outside the root and allows the workspace's
+derived short-socket fallback. `daemon-binary-mismatch`, `daemon-root-mismatch` and
+`daemon-db-mismatch` compare known serving-process evidence with the current invocation. Each
+produces a failed check of the same name and exits 1. Other findings, including
+`daemon-version-mismatch`, are advisory.
 
 ### Transport and data source
+
+Doctor compares each relevant hook and channel heartbeat's `cliRealPath` with the loaded CLI entry.
+Each writer captures the real path at startup and retains it across heartbeat refreshes. Older
+records without `cliRealPath` remain readable and use their symlink-resolved `cliPath`. A different
+installation produces `cli-path-mismatch` with a repair in text and JSON, even when versions agree.
+Doctor excludes that route from delivery coverage. A known difference in the transport's data root
+also excludes the route and is reported as `environment-mismatch`. Each mismatch fails the affected
+transport check, including when there is no active lead. Another working route can keep
+`deliverable` true, and without an active lead the delivery verdict can remain idle.
 
 For active Codex leads, text output reports each session's current delivery route and its reason.
 It also states that idle delivery goes through hooks and `wake-on-delivery` has no effect on
@@ -2360,10 +2373,8 @@ for the case there genuinely is no live daemon to ask (its own report is then re
 committed state, same as before). The database and socket are resolved for the workspace the same way
 the daemon resolves them: `AGENTMONITORS_DB` / `AGENTMONITORS_SOCKET` win, then an enabled workspace's
 persisted `.claude/agentmonitors.local.md` `db:` / `socket:` (or the derived per-workspace paths), then
-the global defaults. As of issue #335, this is enforced symmetrically: `daemon run`/`daemon once` —
-including a directly-invoked one with no flags beyond `[monitorsDir]`, exactly as the Getting Started
-guide instructs — apply the identical resolution when binding, so `doctor`'s guess is never a _guess_
-against a workspace-enabled project; it is guaranteed to be the daemon's actual db/socket. The
+the global defaults. `daemon run`/`daemon once` apply the same resolution rules when binding; a
+different environment or stale workspace pin can nevertheless select different paths. The
 `daemon-reachable` check uses `doctor.report` rather than a separate ping, but a later diagnosis connection failure
 or a failed refresh connection revokes the earlier reachability result.
 
@@ -2379,7 +2390,7 @@ or a failed refresh connection revokes the earlier reachability result.
 | `monitors-valid`     | every discovered monitor validates (no scope/parse/dup errors)                                        | Run `agentmonitors validate <dir>` and fix the reported errors (`skip` when there are no monitors)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `daemon-reachable`   | the daemon answered the report and subsequent required requests                                       | Start it with `agentmonitors daemon run`, or let a Claude Code session start it automatically — `idle` when it doesn't and no lead session is registered (nothing is actually broken); **`fail`** when it doesn't but a lead session IS registered (issue #382 — an agent session is open with no daemon serving it, almost certainly a mid-session crash), see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `lead-session`       | a lead session is registered for this workspace                                                       | Open a Claude Code session (the `SessionStart` hook runs `agentmonitors session start`, which lazy-boots the daemon and registers a lead session automatically); to do it by hand with no plugin, pipe a hook payload to that same command — `echo '{"session_id":"manual-cli-session","cwd":"<path>"}' \| agentmonitors session start`. It recommends `session start`, **not** `session open`, because `session open`'s `--host-session-id` is a required option with no meaningful value for a manual CLI user — a copy-pasted `session open` fails with `error: required option '--host-session-id' not specified` (issue #387). The failure `detail` and remediation both **name the exact workspace path searched** (issue #335), so a future db/socket-derivation mismatch is self-diagnosing: compare it directly against `agentmonitors session list`'s workspace column; `idle` (not `fail`) when no lead session is registered, see below |
-| `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12): re-resolve the workspace / respawn the transport; `idle` when it has never reported in with a lead session open, `skip` when it has never reported in and no lead session is open, and `idle` even when it HAS reported in (possibly with problems) if no lead session is currently open — nothing needs delivery right now, so a stale/misbound record from a past session is not a live failure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12). A known installation or data root mismatch always fails. Other route defects are evaluated for active leads. A transport that has never reported in is usually `idle` with an active lead and `skip` otherwise.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `delivery-verdict`   | every active lead has a usable route and delivery is not currently blocked                            | Names the blocker and affected host. Suppression remediation names exact claimed event IDs and the resolved socket, never an ack-all command. The verdict is `idle` under the conditions below. An active Codex lead with no usable route fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
@@ -2415,6 +2426,11 @@ currently open for the workspace (e.g. right after the `setup-monitors` skill's 
 tears down its throwaway daemon and session, §"Verify It Fires"); its `detail` text names this
 explicitly — "expected when no agent session is currently open" — and its remediation is still shown,
 since opening a session is still a useful next step for a user who wants one.
+
+Any known serving daemon binary, database, or data root mismatch makes `doctor` exit **1** with
+`ok: false` in JSON. A relevant hook or channel heartbeat with `cli-path-mismatch` or a known data
+root mismatch also produces that result. These rules apply when the delivery verdict is idle and
+when another route covers delivery.
 
 `daemon-reachable` is more nuanced (issue #382 item 2): a down daemon is `idle` **only when no lead
 session is registered for the workspace** — the same "nothing is actually open yet" state as above.
@@ -2468,24 +2484,25 @@ When inspection fails, unobserved transport `configured`, `running`, and `health
 Codex `hook deliver --debug` distinguishes a commit not sent from one sent without a reply; the latter
 may already have claimed work. These diagnostics remain on stderr and do not change stdout or exit.
 
-| Problem code                      | Means                                                                                                             |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `daemon-unreachable`              | No daemon for this workspace: nothing can deliver, however healthy the transports                                 |
-| `workspace-mismatch`              | This session's transport is bound to a **different workspace** than the monitors                                  |
-| `socket-mismatch`                 | Same workspace, but bound to a different (usually dead) daemon socket                                             |
-| `environment-mismatch`            | The transport resolved a different `HOME` / data root, so it reads a different db                                 |
-| `reminders-suppressed`            | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                            |
-| `heartbeat-newer-schema`          | A newer heartbeat record is present, with unknown transport and workspace binding (advisory, 006 §12.9)           |
-| `heartbeat-stale`                 | A transport registered but its lease lapsed — presumed killed without cleanup                                     |
-| `hook-workspace-disabled`         | A hook heartbeat exists, but disabled workspace monitoring prevents hook delivery                                 |
-| `hook-socket-unavailable`         | The current standard hook socket is missing or differs from the daemon doctor queried                             |
-| `registry-unverified`             | The registry could not be inspected; hook and channel evidence is unknown, not absent                             |
-| `channel-session-unmatched`       | A channel server is running for this workspace but serves no ACTIVE lead session here — somebody else's listener  |
-| `channel-lead-uncovered`          | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does        |
-| `hook-lead-uncovered`             | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does    |
-| `version-skew`                    | Advisory: a long-lived transport is still serving an older CLI build than this one                                |
-| `channel-registration-unverified` | Advisory: the host never confirms channel registration; prove delivery end to end                                 |
-| `delivery-diagnosis-unavailable`  | A suppression check failed, a lead became active after diagnosis, or the final recipient snapshot was unavailable |
+| Problem code                     | Means                                                                                                                       |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `daemon-unreachable`             | No daemon for this workspace: nothing can deliver, however healthy the transports                                           |
+| `workspace-mismatch`             | This session's transport is bound to a **different workspace** than the monitors                                            |
+| `socket-mismatch`                | Same workspace, but bound to a different (usually dead) daemon socket                                                       |
+| `environment-mismatch`           | The transport resolved a different `HOME` / data root, so it reads a different db                                           |
+| `cli-path-mismatch`              | The transport heartbeat reports a different CLI installation, even after resolving symlinks                                 |
+| `reminders-suppressed`           | Transports are up but reminders are **muted** by `coalesced-until-ack` (002 §9.2/§9.3)                                      |
+| `heartbeat-newer-schema`         | A newer heartbeat record is present, with unknown transport and workspace binding (advisory, 006 §12.9)                     |
+| `heartbeat-stale`                | A transport registered but its lease lapsed — presumed killed without cleanup                                               |
+| `hook-workspace-disabled`        | A hook heartbeat exists, but disabled workspace monitoring prevents hook delivery                                           |
+| `hook-socket-unavailable`        | The current standard hook socket is missing or differs from the daemon doctor queried                                       |
+| `registry-unverified`            | The registry could not be inspected; hook and channel evidence is unknown, not absent                                       |
+| `channel-session-unmatched`      | A channel server is running for this workspace but serves no ACTIVE lead session here — somebody else's listener            |
+| `channel-lead-uncovered`         | At least one OTHER active lead session has no matching channel heartbeat at all, even though this one does                  |
+| `hook-lead-uncovered`            | At least one active lead session has no matching hook heartbeat at all, even though another active lead's does              |
+| `version-skew`                   | Advisory: a long-lived transport is still serving an older CLI build than this one                                          |
+| `channel-route-unproven`         | The channel server is running with an unproven route and is excluded from listening coverage for that session (006 §4.5.2). |
+| `delivery-diagnosis-unavailable` | A suppression check failed, a lead became active after diagnosis, or the final recipient snapshot was unavailable           |
 
 **`pipelineProblems[]` (issue #425 review, round 4).** Pipeline-wide problems appear in **two**
 places in `--json`, deliberately: once in the top-level `pipelineProblems[]`, and again inside
@@ -2522,7 +2539,7 @@ avoid. An empty array is untrustworthy here too (round 8): an `already-claimed`/
 hold necessarily claims at least one event, so `[]` can only come from a malformed or hand-built
 value, not from a real suppression. See 006 §12.7.
 
-`version-skew`, `channel-registration-unverified`, `channel-session-unmatched`, and
+`version-skew`, `channel-session-unmatched`, and
 `heartbeat-newer-schema` are **advisory, non-blocking** codes. They are reported when present
 and do not count against a transport's `healthy` field, its check status, or the overall
 `deliverable` verdict. Text output shows the newer-format advisory once below the transport rows.
@@ -2539,17 +2556,33 @@ blocking made `doctor` exit non-zero for up to a day after every single upgrade,
 outcome issue #373 exists to prevent, and it directly contradicted the hook remediation's own "No
 action needed" wording.
 
+**Channel route (issue #535).** A running channel's row ends with a route token:
+`route=confirmed(<ISO time of the last confirmed push>)` or `route=unproven(<evidence>)`, where the
+evidence is `no-push-yet`, `no-transcript`, `unconfirmed-push`, `push-failed`, or `unreported` (a
+channel server from a build that predates host confirmation). The channel counts as a listening
+method only while its route is confirmed; otherwise the row carries `channel-route-unproven` and
+the transport is not `healthy`. That code does **not** fail the `transport:channel` check, which
+passes with the note `(route unproven, so not counted as listening)`: an
+unproven route is the ordinary state of a session started without the development-channels flag.
+If no other transport listens, the verdict is `via none` and `delivery-verdict` fails instead.
+The delivery verdict reports hook reach from the hook route evidence for the active sessions.
+The remediation for an unconfirmed or failed push names
+`claude --dangerously-load-development-channels plugin:agentmonitors@agentmonitors`.
+If a previously confirmed channel loses its transcript, the channel stops pushing and the
+remediation calls for starting a new Claude Code session once the transcript is readable.
+
 **Current: channel advisories preserve the delivery verdict.** A channel record whose session is no
 longer active remains visible until its heartbeat expires. `channel-session-unmatched` changes neither
 `healthy` nor the transport check status. It does not establish a listening route for another session.
 Both channel codes remain in
 `transports[].problems[]` and the text Delivery transports block, without additional JSON fields.
 
-When `deliverable` is true, every delivery-transport check and `delivery-verdict` is non-failing.
-Defects in an unused route remain visible in its health and problem fields. A channel serving another
-session with no matching hook route still leaves delivery unavailable and exits 1. Checks unrelated
-to delivery can independently cause exit 1; no active session remains idle and exits 0 when no other
-check fails.
+When `deliverable` is true, `delivery-verdict` passes. A known installation or data root mismatch
+still fails the affected transport check. Other defects in an unused route remain visible in its
+health and problem fields.
+A channel serving another session with no matching hook route leaves delivery unavailable and exits 1.
+Checks unrelated to delivery can independently cause exit 1. A workspace without an active session
+has an idle delivery verdict and exits 0 when all other checks pass, skip, or stay idle.
 
 Verified: `apps/cli/src/transport-health.ts` (`computeTransportHealth`, `buildTransport`),
 `apps/cli/src/commands/doctor.ts` (`transportChecks`), `apps/cli/src/transport-health.test.ts`, and
@@ -2565,26 +2598,21 @@ reminders are currently suppressed is still the listening _method_, but nothing 
 arrive — reporting only the method is what let a real CI failure go undelivered while every surface
 looked green.
 
-**Exit code.** A `transport:<name>` check is `fail` only for a transport that DID report in, is
-genuinely broken (misbound, stale — advisory codes never count), delivery is unavailable through
-other routes, **and a lead session is currently registered for this workspace**.
-"A lead session exists but no transport has reported in yet" is
-`idle`, not `fail` — it is the ordinary state of a script-registered session or a freshly-opened one
-that has not yet had its first prompt, and failing there would cry wolf on a setup that is about to
-be fine. With no lead session at all, both transport checks are `idle`/`skip` and the verdict is
-`idle` — this now holds even for a transport that DID report in during some past session: a heartbeat
-left behind by an uncleanly-killed process (SIGKILL, host crash) is stale or misbound evidence about a
-session that is no longer open, not a live failure of anything happening now. Every `idle` transport
-check — configured or not — still carries a non-null `remediation` naming a concrete next step, never
-a bare status glyph.
+**Exit code.** A known installation or data root mismatch always fails `transport:<name>` and
+makes `doctor` exit 1. An active lead can also fail a transport check when registry inspection fails
+or when a reported route defect leaves delivery unavailable through other routes. A workspace
+without an active lead normally has `idle` or `skip` transport checks and an `idle` delivery verdict.
+An active lead waiting for a first heartbeat has an `idle` transport check when evidence is
+readable. Every `idle` transport check includes a concrete next step in `remediation`.
 
 **Registry garbage collection.** The transport heartbeat registry (006 §12) is reaped opportunistically
 on the **write path only** — never on read. `doctor` (and every other reader) only ever reads the
 registry; a record found to be expired past its own declared TTL is reported accurately in that run's
 verdict (`[heartbeat-stale]`) but is never removed as a side effect of being read. Reaping instead
-happens the next time a transport actually WRITES a heartbeat (`writeTransportHeartbeat`, e.g. the
+happens on a subsequent transport heartbeat write (`writeTransportHeartbeat`, e.g. the
 next `channel serve` poll or `hook deliver` invocation anywhere on the machine) — a live process
-re-registering is the genuine reconciliation event; a bystander's read is not. Without this, a
+re-registering is the genuine reconciliation event; a bystander's read is not. Stale channel
+records remain until their reaping grace expires (006 §12.8). Without cleanup, a
 transport that dies without cleanup (SIGKILL, host crash — the exact case the TTL exists for) would
 leave its record on disk forever, and every future `doctor` run in that workspace would report
 `[heartbeat-stale]` permanently, including with no lead session ever open again — directly
@@ -2658,7 +2686,7 @@ unchanged. Core real-tick cases in `held-notify-report.test.ts` and CLI daemon
 cases in `held-notify.integration.test.ts` verify matching reasons and JSON.
 
 For each monitor, `doctor` reports: **id**, **source type**, **urgency**, **cadence** (the cron
-expression for `schedule` sources, else the observe interval), **last-observed** time (or `never`),
+expression and timezone for cron-driven monitors, else the observe interval), **last-observed** time (or `never`),
 **next-due** time, **last-event** time (or `none`), and the **unread / claimed / acknowledged /
 net-suppressed** delivery counts for the monitor's projections in lead sessions. It also reports
 materialization retry rows as `retry-outbox=<pending>/<terminal>`; either count makes that monitor's check fail so a paused or
@@ -2809,6 +2837,11 @@ remediation on failures), and a closing `Summary: <n> passed, <n> failed, <n> sk
       },
       "version": "<string | null>",
       "lastDelivery": "<iso8601 | null>",
+      "route": {
+        "state": "confirmed | unproven",
+        "evidence": "no-push-yet | no-transcript | unconfirmed-push | push-failed | confirmed-push | unreported",
+        "lastConfirmedAt": "<iso8601 | absent>"
+      },
       "problems": [
         {
           "code": "<problem code>",
@@ -2902,12 +2935,13 @@ and can never count toward `deliveryWillReachThisSession`.
 
 `checks[]` always appears in the fixed order above (`project-enabled`, `monitors-directory`,
 `monitors-valid`, `daemon-reachable`, `lead-session`, one `monitor:<id>` per discovered monitor,
-then `transport:hook`, `transport:channel`, `delivery-verdict`). `transports[]` is always exactly
+then `transport:hook`, `transport:channel`, `delivery-verdict`, followed by any failed daemon
+provenance checks). `transports[]` is always exactly
 two entries, `hook` then `channel`, present even when neither has reported in (`configured: false`)
 — an absent key would be indistinguishable from a transport nobody checked. Each monitor's
 `delivery` counts are all `0` when no lead-session projection is present and the daemon supplies
-classified counts. Errors (e.g. an unreadable store) use the standard `reportError()` shape
-(`{ "error": "..." }` to stdout in JSON mode, `Error: …` to stderr otherwise) and exit 1.
+classified counts. Errors such as an unreadable store exit 1. JSON writes `{ "error": "...", "environment": { ... } }`
+to stdout. Text writes the Environment section and `Error: …` to stderr.
 
 ---
 
@@ -3125,41 +3159,45 @@ daemon's captured output — never an ambiguous empty result.
 
 ### Budget (interval-aware)
 
-The poll budget is derived from the monitor's **own** declared timing (issue #399 criterion 2), not
-a fixed 40s: `interval` (an explicit `watch.interval`, else the source default — file-fingerprint
-30s, api-poll 300s, schedule's 60s tick) plus the notify **settle** (`debounce`'s `settle-for`; 0
+The interval monitor's poll budget uses its authored interval or the source's default interval,
+plus the notify **settle** (`debounce`'s `settle-for`; 0
 for `throttle`; and, for `high` urgency with **no** explicit `notify` block, the runtime's default
 15s debounce settle — 002 §9, issue #406) plus, for `high` urgency, the **15s claim-settle** window
 (002 §9.1), plus a margin of `max(5s, 25% of interval)`. Two phases are budgeted separately —
 **baseline** (`interval + margin`) and **detect** (`interval + settle + high-claim-settle +
 margin`). Elapsed/ETA progress is printed to **stderr** so the operator is never left staring at
-empty output; `--timeout-ms` overrides the detect-phase budget.
+empty output. For interval monitors, `--timeout-ms` overrides the detect-phase budget.
 
-A third derived figure, `noChangeConfirmMs` (`2 × interval + margin` — no settle term, since a
-genuine `no-change` tick never enters a notify settle window), is the wall-clock budget the observe
-stage's two-distinct-row `no-change` discriminator needs (issue #442 round 19, step 6 above). When
-using the **default** derived budget, `verify` extends the observe stage's own deadline to at least
+With `--use-workspace-daemon`, `verify` requests timing from the attached daemon over `verify.timing`.
+The reply resolves the monitor against the daemon's own sources and monitor directory, and includes
+the daemon's configured `--poll-ms`. Each acquisition in the budget includes one wake interval, and
+the materialization budget allows another wake to release a settled notification. For example, a
+30-second monitor with a 120-second wake interval budgets up to 150 seconds per acquisition before
+margin. For each phase, the earlier budget based on authored timing and a five-minute default
+sets a minimum. The baseline, trigger, observe, materialization, delivery, and scratch cleanup
+each use the larger of their daemon-derived and earlier allowances. If timing is unavailable,
+the earlier budget applies. Isolated runs use the CLI's bundled source defaults.
+
+Cron monitors require `--timeout-ms`. This value budgets each phase independently. Allow time
+for a matching window in both baseline and detection, including notify and claim settling.
+
+`noChangeConfirmMs` covers two observation intervals and their known wake delays, plus margin.
+The observe stage uses this budget to confirm `no-change` with two distinct rows
+(issue #442 round 19, step 6 above). With the **default** derived budget, `verify` extends the
+observe stage's own deadline to at least
 `noChangeConfirmMs` — past the single-interval `detect` deadline the rest of the phase (materialize,
 deliver) was originally sized against — so a genuine no-change verdict has time to gather its second
 confirming row instead of racing the shorter deadline into a spurious `budget-exceeded`. An explicit
 `--timeout-ms` is **never** extended this way: it is the operator's stated cap, so a value shorter
-than one interval still fails fast with `budget-exceeded` rather than being silently stretched. (These
-interval/settle defaults are sourced from the runtime's canonical `schedulingDefaults` export in
-`@agentmonitors/core` — the same values the daemon schedules against, not a hand-mirrored copy — and
-the settle resolution itself calls the same `defaultNotifyConfigForUrgency` function the runtime tick
-uses, so the budget estimate cannot drift from real scheduling or notify defaults.)
+than one interval still fails fast with `budget-exceeded`. The budget uses the same source cadence
+and notify defaults as the runtime tick, through `resolveMonitorCadenceForSource`,
+`defaultNotifyConfigForUrgency`, and `schedulingDefaults` in `@agentmonitors/core`.
 
-A fourth derived figure, `postObserveBudgetMs` (`settleMs + highClaimSettleMs + marginMs`, i.e.
-`detectMs - intervalMs` — the portion of `detectMs` NOT already spent on the observe stage's own
-interval term), is the budget materialize and deliver are re-granted, measured from whenever observe
-actually resolves rather than from the original trigger time (issue #442 round 20, step 6 above). This
-closes a gap the round-19 observe extension opened: a real `triggered` row landing in the extended
-observe window (after the single-interval `detect` deadline but before `noChangeConfirmMs`) would
-otherwise hand materialize/deliver an already-expired deadline and zero remaining time, failing
-`budget-exceeded` even though the event is durable. `totalMs` — the worst-case default maximum a fully
-successful run can take — folds all of this in: `baselineMs + max(detectMs, noChangeConfirmMs) +
-postObserveBudgetMs`. As with the observe extension, this re-grant applies only to the default derived
-budget; an explicit `--timeout-ms` keeps its own value as the hard total cap throughout.
+`postObserveBudgetMs` adds notify settle, high-urgency claim settle, the known wake interval, and
+margin. This budget starts when observe succeeds, which gives materialization and delivery time
+to finish even when the observation arrives after the `detect` deadline (issue #442 round 20,
+step 6 above). The derived polling budget sums `baselineMs`, the effective observe window, and
+`postObserveBudgetMs`. An explicit `--timeout-ms` remains the cap throughout the post-trigger phases.
 
 ### Output
 
@@ -3167,6 +3205,13 @@ budget; an explicit `--timeout-ms` keeps its own value as the hard total cap thr
 `materialize`, `deliver`), then a `PASS` line echoing the delivered `additionalContext`, or a `FAIL`
 line naming the failing stage (and, for `daemon-died`, the daemon's own output). Progress lines go to
 stderr; the report goes to stdout.
+
+The report ends with the workspace's channel route (issue #535, 006 §4.5.2), read from live
+channel heartbeats. It reports `not running`, `unproven`, or `confirmed`. An unreadable registry,
+an unreadable channel file, or a newer heartbeat format (§15) yields `unavailable` unless a readable
+heartbeat proves confirmation. This line makes no claim about hook installation or delivery. On a **PASS**
+it adds ` This pass does not by itself prove the channel route.` The verification exercises its
+own delivery session.
 
 **JSON (`--format json`):** a stable machine shape.
 
@@ -3187,12 +3232,14 @@ stderr; the report goes to stdout.
   },
   "additionalContext": "<string | null>",
   "daemonStderr": "<string | null>",
-  "elapsedMs": 3200
+  "elapsedMs": 3200,
+  "channelRoute": "unavailable|not-running|unproven|confirmed|null"
 }
 ```
 
 `failure` is `null` on success; `additionalContext` is the delivered proof on success and `null` on
-failure.
+failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
+code.
 
 ### Exit codes
 
@@ -3272,7 +3319,7 @@ Errors set `process.exitCode` (1 for failures, 3 for the unknown outcomes above)
 
 ### Commands with no error handling on `--format json`
 
-`inbox ack/start/complete/fail/archive` and `events ack` do not accept `--format json`; their errors always go to stderr.
+`events ack` reports errors as text on stderr.
 
 ---
 
@@ -3323,12 +3370,6 @@ delivery and acknowledgement lifecycle.
 | `init`     | —          | in-process                                                    | Fully implemented (bootstrap + scaffold)                          |
 | `validate` | —          | in-process                                                    | Fully implemented (full schema)                                   |
 | `scan`     | —          | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `list`     | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `ack`      | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `start`    | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `complete` | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `fail`     | in-process                                                    | Fully implemented                                                 |
-| `inbox`    | `archive`  | in-process                                                    | Fully implemented                                                 |
 | `monitor`  | `test`     | in-process                                                    | Fully implemented                                                 |
 | `monitor`  | `history`  | socket (with in-process fallback)                             | Fully implemented                                                 |
 | `monitor`  | `explain`  | socket (with in-process fallback)                             | Fully implemented                                                 |

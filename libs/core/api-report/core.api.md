@@ -47,6 +47,9 @@ export class AgentMonitorRuntime {
     };
     preparePostDelivery(reservationId: string, presentedEventIds: readonly string[], truncatedEventId?: string): boolean;
     previewCoalescedReminder(sessionId: string): string | undefined;
+    previewDelivery(sessionId: string, lifecycle: DeliveryLifecycle, includeDirectPosts?: boolean, options?: {
+        touchSessionWhenIdle?: boolean;
+    }): DeliveryClaim | null;
     previewSettledHighDelivery(sessionId: string): DeliveryEventSummary[];
     rearmMaterializationRetry(input: MaterializationRetryRepairInput): MaterializationRetryRepairResult;
     // (undocumented)
@@ -59,6 +62,9 @@ export class AgentMonitorRuntime {
     }): VerifyArtifactCleanupResult;
     reserveDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number, options?: {
         passive?: boolean;
+        eventIds?: readonly string[];
+        includeDirectPosts?: boolean;
+        expectedReminder?: DeliveryClaim | null;
     }): DeliveryReservation | null;
     retractObjectEvents(input: {
         workspacePath?: string | null;
@@ -173,6 +179,22 @@ export type ChangeDetectionStrategy = 'json-diff' | 'text-diff' | 'exit-code' | 
 export type ChangeKind = 'created' | 'modified' | 'deleted' | 'descoped';
 
 // @public
+export const CHANNEL_DELIVERY_ID_META_KEY = "delivery_id";
+
+// @public
+export interface ChannelPushConfirmationQuery {
+    deliveryId: string;
+    hostSessionId: string;
+    serverName: string;
+}
+
+// @public
+export interface ChannelPushScanResult {
+    confirmed: boolean;
+    consumedBytes: number;
+}
+
+// @public
 export interface ChildProcessHandle {
     readonly exitCode: number | null;
     // (undocumented)
@@ -234,16 +256,10 @@ export interface CommandProcessOwner {
 export function computeDerivedFacts(snapshot: unknown, now: number, rules: readonly DerivedFactRule[]): DerivedFact[];
 
 // @public
-export function computeHookState(inbox: InboxService): HookState;
-
-// @public
-export function createBridgeCallback(inbox: InboxService, statePath: string): () => void;
-
-// @public
 export function createClaudeInterpretAdapter(options?: ClaudeInterpretAdapterOptions): InterpretAdapter;
 
 // @public
-export function createDb(dbPath: string): InboxDb;
+export function createDb(dbPath: string): RuntimeDb;
 
 // @public
 export function createDebounceNotifier(callback: NotifyCallback, settleMs: number): Notifier;
@@ -413,22 +429,6 @@ export interface EnqueueMaterializationRetryInput {
     workspacePath: string | null;
 }
 
-// @public (undocumented)
-export interface EnqueuePayload {
-    // (undocumented)
-    body?: string;
-    // (undocumented)
-    monitorId: string;
-    // (undocumented)
-    snapshot?: unknown;
-    // (undocumented)
-    tags?: string[];
-    // (undocumented)
-    title: string;
-    // (undocumented)
-    urgency: 'low' | 'normal' | 'high';
-}
-
 // @public
 export function ensurePrivateDir(dirPath: string): void;
 
@@ -560,6 +560,70 @@ export const externalEventLimits: Readonly<{
 export function externalEventObjectKey(source: string, objectId: string): string;
 
 // @public
+export type ExternalEventReceiptCompletion = {
+    outcome: 'materialized';
+    eventIds: [string, ...string[]];
+    materializedAt?: Date;
+    then?: never;
+} | {
+    outcome: 'held' | 'suppressed';
+    eventIds?: never;
+    materializedAt?: never;
+    then?: never;
+};
+
+// @public
+export interface ExternalEventReceiptContext {
+    acceptedAt: Date;
+    receiptId: string;
+}
+
+// @public
+export type ExternalEventReceiptDecision = {
+    decision: 'accepted';
+    receipt: ExternalEventReceiptRecord;
+} | {
+    decision: 'duplicate';
+    receipt: ExternalEventReceiptRecord;
+} | {
+    decision: 'conflict';
+    existingReceiptId: string;
+};
+
+// @public
+export interface ExternalEventReceiptInput {
+    envelope: ExternalEventEnvelope;
+    workspaceIdentity: string;
+}
+
+// @public
+export type ExternalEventReceiptOperation = (context: ExternalEventReceiptContext) => ExternalEventReceiptCompletion;
+
+// @public
+export type ExternalEventReceiptOutcome = 'materialized' | 'held' | 'suppressed' | 'stale' | 'failed';
+
+// @public
+export interface ExternalEventReceiptRecord {
+    acceptedAt: Date;
+    attemptCount: number;
+    changeKind: ExternalEventEnvelope['changeKind'];
+    eventIds: string[];
+    eventKind: string;
+    lastError: string | null;
+    materializedAt: Date | null;
+    monitorId: string;
+    nextAttemptAt: Date | null;
+    objectId: string;
+    objectSequence: number;
+    occurredAt: string;
+    outcome: ExternalEventReceiptOutcome;
+    receiptId: string;
+    source: string;
+    updatedAt: Date;
+    upstreamEventId: string;
+}
+
+// @public
 export const externalEventReservedScopeKeys: readonly ["ingressSource", "eventKind", "changeKind", "upstreamEventId", "objectSequence", "occurredAt"];
 
 // @public
@@ -575,6 +639,18 @@ export type ExternalJsonObject = Record<string, ExternalJsonValue>;
 export type ExternalJsonValue = null | boolean | number | string | ExternalJsonValue[] | {
     [key: string]: ExternalJsonValue;
 };
+
+// @public
+export interface ExternalObjectSequenceRecord {
+    highestSequence: number;
+    monitorId: string;
+    objectId: string;
+    receiptId: string;
+    source: string;
+    updatedAt: Date;
+    upstreamEventId: string;
+    workspaceIdentity: string;
+}
 
 // @public (undocumented)
 export function fingerprintText(content: string): string;
@@ -642,105 +718,8 @@ export interface HookDeliveryHold {
 // @public
 export type HookDeliveryHoldReason = 'settle-window' | 'no-new-work' | 'already-claimed' | 'coalesced-until-ack' | 'reserved-in-flight';
 
-// @public (undocumented)
-export interface HookState {
-    counts?: {
-        queued: number;
-        acked: number;
-        'in-progress': number;
-        failed: number;
-    };
-    // (undocumented)
-    hasPendingHigh?: boolean;
-    // (undocumented)
-    hasPendingLow?: boolean;
-    // (undocumented)
-    hasPendingNormal?: boolean;
-    // (undocumented)
-    latestHighTitles?: string[];
-    sessionId?: string;
-    // (undocumented)
-    unread?: {
-        high: number;
-        normal: number;
-        low: number;
-        total: number;
-    };
-    updatedAt: string;
-    urgent?: UrgentItem[];
-}
-
 // @public
 export type IdentityEvidence = 'live-child-handle' | 'recorded-identity';
-
-// @public (undocumented)
-export interface InboxDb {
-    // (undocumented)
-    readonly [inboxDbBrand]: true;
-}
-
-// @public (undocumented)
-export interface InboxFilter {
-    // (undocumented)
-    monitorId?: string;
-    // (undocumented)
-    since?: Date;
-    // (undocumented)
-    state?: InboxItemState | InboxItemState[];
-    // (undocumented)
-    tags?: string[];
-    // (undocumented)
-    until?: Date;
-    // (undocumented)
-    urgency?: 'low' | 'normal' | 'high';
-}
-
-// @public (undocumented)
-export interface InboxItem {
-    // (undocumented)
-    ackedAt: Date | null;
-    // (undocumented)
-    body: string;
-    // (undocumented)
-    completedAt: Date | null;
-    // (undocumented)
-    createdAt: Date;
-    // (undocumented)
-    id: string;
-    // (undocumented)
-    monitorId: string;
-    // (undocumented)
-    snapshot: unknown;
-    // (undocumented)
-    state: InboxItemState;
-    // (undocumented)
-    tags: string[];
-    // (undocumented)
-    title: string;
-    // (undocumented)
-    updatedAt: Date;
-    // (undocumented)
-    urgency: 'low' | 'normal' | 'high';
-}
-
-// @public (undocumented)
-export type InboxItemState = (typeof inboxItemState)[number];
-
-// @public (undocumented)
-export const inboxItemState: readonly ["queued", "acked", "in-progress", "completed", "failed", "archived"];
-
-// @public
-export class InboxService {
-    constructor(db: InboxDb, onMutation?: () => void);
-    ack(id: string): void;
-    archive(id: string): void;
-    complete(id: string): void;
-    enqueue(payload: EnqueuePayload): string;
-    fail(id: string, error?: string): void;
-    getById(id: string): InboxItem | null;
-    list(filter?: InboxFilter): InboxItem[];
-    start(id: string): void;
-}
 
 // @public
 export interface InterpretAdapter {
@@ -771,7 +750,13 @@ export type InterpretResult = {
 export function invalidTimezoneError(watchConfig: Record<string, unknown>, scopeSchema: JsonSchema): string | undefined;
 
 // @public
+export function isChannelDeliveryId(value: string): boolean;
+
+// @public
 export function isChildUnreaped(handle: ChildProcessHandle): boolean;
+
+// @public
+export function isClaudeTranscriptPathForSession(transcriptPath: string, hostSessionId: string): boolean;
 
 // @public
 export function isErrnoException(error: unknown): error is NodeJS.ErrnoException;
@@ -917,6 +902,18 @@ export const MAX_OPERATION_TIMEOUT_MS = 2147483647;
 
 // @public
 export type MessageState = 'pending' | 'delivered' | 'resurfaced' | 'needs-attention' | 'acked';
+
+// @public
+export type MonitorCadence = {
+    kind: 'interval';
+    intervalMs: number;
+    description: string;
+} | {
+    kind: 'cron';
+    cron: string;
+    timezone: string;
+    legacy: boolean;
+};
 
 // @internal
 export function _monitorCommandLine(command: readonly string[], flags: readonly string[], ids: readonly string[]): string;
@@ -1115,6 +1112,12 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
     watch: z.ZodObject<{
         type: z.ZodString;
     }, z.core.$catchall<z.ZodUnknown>>;
+    cadence: z.ZodOptional<z.ZodUnion<readonly [z.ZodObject<{
+        interval: z.ZodString;
+    }, z.core.$strict>, z.ZodObject<{
+        cron: z.ZodString;
+        timezone: z.ZodOptional<z.ZodString>;
+    }, z.core.$strict>]>>;
     urgency: z.ZodOptional<z.ZodPipe<z.ZodString, z.ZodTransform<{
         lo: "low" | "normal" | "high";
         hi: "low" | "normal" | "high";
@@ -1177,6 +1180,12 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         type: string;
     };
     name?: string | undefined;
+    cadence?: {
+        interval: string;
+    } | {
+        cron: string;
+        timezone?: string | undefined;
+    } | undefined;
     notify?: {
         strategy: "debounce";
         'settle-for': string;
@@ -1212,6 +1221,12 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
     'baseline-strategy': "incremental" | "net";
     'wake-on-delivery': boolean;
     name?: string | undefined;
+    cadence?: {
+        interval: string;
+    } | {
+        cron: string;
+        timezone?: string | undefined;
+    } | undefined;
     urgency?: {
         lo: "low" | "normal" | "high";
         hi: "low" | "normal" | "high";
@@ -1356,11 +1371,13 @@ export interface ObservationResult {
 
 // @public
 export interface ObservationSource {
+    readonly defaultPollMs?: number;
     readonly name: string;
     observe(config: Record<string, unknown>, context: ObservationContext): Promise<ObservationResult>;
     readonly scopeSchema: JsonSchema;
     readonly stateful?: boolean;
     watch?(config: Record<string, unknown>, context: ObservationContext): AsyncIterable<ObservationResult>;
+    readonly watchMode?: 'pull' | 'push';
 }
 
 // @public (undocumented)
@@ -1538,9 +1555,6 @@ export type ProcessTableReading = {
 };
 
 // @public
-export function readBridgeState(statePath: string): HookState | null;
-
-// @public
 export function readMonitorFileSync(filePath: string): string | undefined;
 
 // @public
@@ -1577,6 +1591,12 @@ export function reportSignalAbstention(abstention: SignalAbstention): void;
 export function resolveDottedPath(root: unknown, path: string): unknown;
 
 // @public
+export function resolveMonitorCadence(frontmatter: MonitorFrontmatter): MonitorCadence;
+
+// @public
+export function resolveMonitorCadenceForSource(frontmatter: MonitorFrontmatter, source: Pick<ObservationSource, 'defaultPollMs'> | undefined): MonitorCadence;
+
+// @public
 export interface RestartSweepOutcome {
     readonly evidence?: ProcessIdentityRecord & {
         readonly boot: string;
@@ -1604,6 +1624,12 @@ export function restrictExistingPathMode(targetPath: string, mode: number): void
 export function restrictSocketMode(socketPath: string): void;
 
 // @public (undocumented)
+export interface RuntimeDb {
+    // (undocumented)
+    readonly [runtimeDbBrand]: true;
+}
+
+// @public (undocumented)
 export interface RuntimeStatus {
     // (undocumented)
     activeSessions: number;
@@ -1617,7 +1643,7 @@ export interface RuntimeStatus {
 
 // @public (undocumented)
 export class RuntimeStore {
-    constructor(db: InboxDb, options?: {
+    constructor(db: RuntimeDb, options?: {
         claimTtlMs?: number;
     });
     // (undocumented)
@@ -1651,6 +1677,8 @@ export class RuntimeStore {
     // @internal
     endPostResurfacing(sessionId: string, eventId: string): void;
     enqueueMaterializationRetries(inputs: EnqueueMaterializationRetryInput[], now?: Date): MaterializationRetryRecord[];
+    externalEventReceiptStatus(workspaceIdentity: string, receiptId: string): ExternalEventReceiptRecord | null;
+    externalObjectSequence(workspaceIdentity: string, monitorId: string, source: string, objectId: string): ExternalObjectSequenceRecord | null;
     findEphemeralMonitorById(id: string): EphemeralMonitorRecord | null;
     findSessionById(id: string): AgentSessionRecord | null;
     // (undocumented)
@@ -1854,6 +1882,7 @@ export class RuntimeStore {
     }): void;
     verifyArtifactsAwaitingCleanup(workspacePath: string): VerifyArtifactRecord[];
     verifyArtifactsAwaitingCleanupForOwner(ownerSessionId: string): VerifyArtifactRecord[];
+    withExternalEventReceipt(input: ExternalEventReceiptInput, operation: ExternalEventReceiptOperation, acceptedAt?: Date): ExternalEventReceiptDecision;
 }
 
 // @public
@@ -1867,6 +1896,9 @@ export interface RuntimeTickResult {
     // (undocumented)
     skippedMonitors: SkippedMonitor[];
 }
+
+// @public
+export function scanClaudeTranscriptForChannelPush(appended: Uint8Array, query: ChannelPushConfirmationQuery): ChannelPushScanResult;
 
 // @public
 export function scanMonitors(baseDir: string): Promise<ScanResult>;
@@ -1883,6 +1915,7 @@ export interface ScanResult {
 // @public
 export const schedulingDefaults: {
     readonly fileFingerprintPollMs: 30000;
+    readonly defaultPollMs: 300000;
     readonly apiPollMs: 300000;
     readonly scheduleTickMs: 60000;
     readonly highUrgencyClaimSettleMs: 15000;
@@ -2032,10 +2065,17 @@ export type SkippedMonitor = {
     monitorId: string;
     nextDueAt: Date;
     validationError?: never;
+    waitingForCron?: never;
+} | {
+    monitorId: string;
+    waitingForCron: true;
+    validationError?: never;
+    nextDueAt?: never;
 } | {
     monitorId: string;
     validationError: string;
     nextDueAt?: never;
+    waitingForCron?: never;
 };
 
 // @public
@@ -2124,18 +2164,6 @@ export type Urgency = 'low' | 'normal' | 'high';
 // @public (undocumented)
 export type UrgencyCounts = Record<Urgency, number>;
 
-// @public (undocumented)
-export interface UrgentItem {
-    // (undocumented)
-    createdAt: string;
-    // (undocumented)
-    id: string;
-    // (undocumented)
-    monitorId: string;
-    // (undocumented)
-    title: string;
-}
-
 // @public
 export function validateCelPredicate(expression: string): string | undefined;
 
@@ -2149,7 +2177,7 @@ export function validatePayloadTransform(transform: PayloadTransform): string | 
 export function validateScope(scope: Record<string, unknown>, scopeSchema: JsonSchema): string[];
 
 // @public
-export function validateWatchScope(scope: Record<string, unknown>, scopeSchema: JsonSchema): string[];
+export function validateWatchScope(scope: Record<string, unknown>, scopeSchema: JsonSchema, sourceName?: string): string[];
 
 // @public
 export interface VerifiedSignalOptions {
@@ -2189,9 +2217,6 @@ export interface WatchHandle {
 
 // @public
 export function withRestrictedUmask<T>(fn: () => T): T;
-
-// @public
-export function writeBridgeState(statePath: string, state: HookState): void;
 
 // @public
 export function writePrivateFileAtomic(filePath: string, contents: string, options?: WritePrivateFileAtomicOptions): void;

@@ -180,7 +180,7 @@ export async function fixture(
         : "notify:\n  strategy: rollup\n  window: '* * * * *'\n";
   writeFileSync(
     path.join(monitors, source, 'MONITOR.md'),
-    `---\nname: Ingress\nwatch:\n${watchConfig}  interval: 1s\nurgency: ${monitor.urgency ?? 'normal'}\n${notify}---\n${monitor.instructions ?? 'Handle the change.'}\n`,
+    `---\nname: Ingress\nwatch:\n${watchConfig}  interval: ${source === 'watch' ? '0s' : '1s'}\nurgency: ${monitor.urgency ?? 'normal'}\n${notify}---\n${monitor.instructions ?? 'Handle the change.'}\n`,
   );
   const children: Owned[] = [];
   const rpc = <M extends DaemonMethod>(

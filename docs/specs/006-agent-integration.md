@@ -59,12 +59,10 @@ A **delivery transport** is the generalization. Every transport **MUST**:
 - respect projection — only **lead** sessions receive deliveries
   ([002 §6](./002-runtime-delivery.md)).
 
-> **Design note (realization).** The seam does **not** require an in-process `DeliveryTransport`
-> abstraction. The hook-state behavior stays in the runtime + adapter, and the channel transport is
-> realized **out-of-process**: an MCP server that consumes the daemon's existing IPC
-> (`session.open`, `hook.claim`/`claimDelivery`, `events.ack`). So the transport boundary is the
-> **daemon IPC surface** ([002 §10](./002-runtime-delivery.md)), not a new core type — a transport is
-> anything that drives that IPC to surface `DeliveryClaim`s while honoring the rules above.
+The channel runs out of process as an MCP server backed by the daemon's existing IPC
+([002 §10](./002-runtime-delivery.md)). Its CLI delivery driver (§2.2) takes that IPC client as
+an input. The runtime remains responsible for which session rows are eligible and how they are
+claimed.
 
 ### 2.1 The Interpret adapter is upstream of transports, not a transport
 
@@ -95,6 +93,56 @@ the same trust principle stated in [002 §1.1.8](./002-runtime-delivery.md#118-i
 Verified: `libs/core/src/adapter/interpret.ts` — the `InterpretAdapter` interface and the concrete
 `createClaudeInterpretAdapter` shell-out; `libs/core/src/runtime/service.ts` — `runInterpret` invokes
 the adapter upstream of any transport (after Diff, before Deliver), never re-derived at Deliver.
+
+### 2.2 Delivery driver (_current for channel_)
+
+The CLI delivery driver (`apps/cli/src/delivery-core.ts`) owns reservation sizing, rendering and
+sanitization through a shared render policy, direct-post preparation, and settlement. The adapter
+declares its supported lifecycles, content limit and measurement unit, and whether it accepts
+direct posts. Its `surface` operation receives the rendered payload and reports `confirmed`,
+`unconfirmed`, or `failed`.
+
+For an unsupported lifecycle the driver returns `idle` without previewing or reserving. The
+reservation client MUST apply the same direct-post eligibility to preview and reservation so a
+post that the adapter cannot surface stays available to a route that accepts it. The runtime
+applies this eligibility to the previewed unread counts and before deciding whether high work
+is pending and whether a normal reminder is due. For example, a route without direct-post support can lease a fitting high
+monitor update or a standalone normal reminder while a post is pending. The channel uses the
+established 20,000 UTF-16-code-unit content limit and accepts direct posts.
+
+For a strict-cap `turn-interruptible` renderer, the driver MUST size whole events before
+reserving and request only the selected event IDs ([002 §10.5](./002-runtime-delivery.md#105-exposed-socket-commands)).
+For example, with a 20-byte cap, an 80-byte update ahead of a 2-byte update remains available
+to other routes while the 2-byte update is leased and delivered. If no previewed event fits,
+the driver returns `idle`. Renderers that support single-event truncation use the existing
+ordered count limit and unread recovery marker (§5.5).
+
+The driver MUST render and measure a standalone reminder before requesting its lease, including
+on routes that support truncating a single event. For example, a 30-byte normal reminder stays
+available to other routes when the driver polls with a 20-byte cap. The reservation request
+identifies the approved reminder claim, including its unread counts. A changed reminder, a
+delivery that replaces the approved reminder, or a newly due unmeasured reminder stays unleased.
+If more high-priority work settles after the lease, the driver includes the pending-work marker
+when the rendered reminder still fits. Otherwise it uses the measured reminder.
+
+The channel's sizing preview records session activity when no claim is available
+([002 §6.2](./002-runtime-delivery.md#62-per-session-dormancy-current)). When a running daemon
+rejects the selected-preview request as unsupported, the channel writes a compatibility
+diagnostic to stderr and uses the legacy preview and bounded reservation calls for that binding.
+
+The driver uses the §5.5 sizing and recheck loop, then renders the accepted reservation.
+It checks coverage and the content limit before preparing any offers. It prepares rendered
+direct posts before calling `surface`, as required by §4.5.1. Only `confirmed` authorizes commit.
+A failed or unconfirmed surface releases the reservation and leaves monitor work eligible for
+another route. A failed release leaves the lease to expire. Prepared posts follow the existing
+offer and unread-history rules in §4.5.1. A confirmed surface yields `surfaced` after commit or
+`surfaced-uncommitted` if the lease has already lapsed. Commit errors propagate with an uncertain
+result. For the channel, a missing confirmation source yields
+`no-confirmation-source` before the driver starts (§4.5.2).
+
+Verified by `apps/cli/src/delivery-core.test.ts`, `apps/cli/src/delivery-core.integration.test.ts`,
+and the channel cycle and daemon integration tests
+referenced in §4.5.2.
 
 ## 3. Hook-State Transport (Current)
 
@@ -175,6 +223,7 @@ multi-values flattened):
   | `event_id`    | the durable event ID                                  | passed back by the ack tool (§4.3); single-event claims only, and only when `coalescedReminder` is absent (below)                                                                                                                                                                                                                   |
   | `event_count` | number of pending events, stringified                 | coalesced events for a body-injection claim; the session's **unread total** for a reminder claim (§4.2.1) — never `0`; for a cross-monitor-coalesced claim (`coalescedReminder` set, issue #441), `events.length + coalescedNormalCount` — the surfaced high events PLUS the folded-in normal rows, since both are claimed together |
   | `lifecycle`   | `turn-interruptible` \| `turn-idle` \| `post-compact` |                                                                                                                                                                                                                                                                                                                                     |
+  | `delivery_id` | a fresh random identifier per push (32 lowercase hex) | every push, including generic reminders that name no events; the host confirms a push by this identifier ([§4.5.2](#452-commit-only-on-host-confirmed-surfacing)) — it is not an event identifier and is never passed to the ack tool                                                                                               |
 
   **Cross-monitor-coalesced claims** (`DeliveryClaim.coalescedReminder` set, issue #441 §4.2.1 below):
   `monitor_id`/`event_id` are **never** emitted, even when `events.length === 1` — a coalesced claim
@@ -408,9 +457,10 @@ Both transports key off the same `session_event_state`. When the channel transpo
 delivery it marks the underlying rows **claimed** (BP2), so the hook-state transport sees them
 already claimed and suppresses the duplicate reminder. No new dedup mechanism is required — the
 existing claimed state ([002 §7](./002-runtime-delivery.md)) is the dedup boundary across transports.
+The channel marks monitor rows claimed only once the host confirms it surfaced the push
+([§4.5.2](#452-commit-only-on-host-confirmed-surfacing), issue #535); a push the host did not confirm
+leaves monitor work to the hook transport.
 Direct posts use a durable offer claim before output, as described in §4.5.1.
-Target: a channel commit requires host confirmation that the push surfaced
-([§4.5.2](#452-commit-only-on-host-confirmed-surfacing-target), Refs #535).
 
 While a channel push is **in flight** — reserved but not yet committed (§4.5.1) — its rows are
 **leased**: hidden from the hook transport's claim decision exactly as a claimed row would be, so the
@@ -422,9 +472,10 @@ monitor claims after output.
 
 > **Status: implemented** (issue #300). Verified: the core `reserveDelivery` / `commitDelivery` /
 > `releaseDelivery` methods (`libs/core/src/runtime/service.ts`, backed by the in-memory
-> `DeliveryReservationRegistry`), their `hook.reserve` / `hook.commit` / `hook.release` daemon IPC
-> methods, the channel's `runChannelDeliveryCycle` (`apps/cli/src/commands/channel.ts`), and the tests
-> in `libs/core/src/runtime/delivery-reservations.test.ts` and `apps/cli/src/commands/cli.integration.test.ts`
+> `DeliveryReservationRegistry`), the channel's `hook.previewSelected` / `hook.reserveSelected` /
+> `hook.commit` / `hook.release` daemon IPC methods, `runChannelDeliveryCycle`
+> (`apps/cli/src/commands/channel.ts`), and the tests in
+> `libs/core/src/runtime/delivery-reservations.test.ts` and `apps/cli/src/commands/cli.integration.test.ts`
 > ("channel reserve → commit/release delivery cycle").
 
 For **monitor events**, a transport that surfaces claims over a **fallible** channel (the channel MCP push can reject or the
@@ -436,22 +487,23 @@ claim expires (§4.5) even though nothing surfaced them
 
 The channel therefore surfaces monitor claims in three steps, per poll:
 
-1. **Reserve** (`reserveDelivery` → `hook.reserve`): compute and render the same `DeliveryClaim` a
-   direct claim would, and **lease** its rows (§4.5) — but perform **no** durable state change. The
-   rows stay `unread` and **unclaimed**.
+1. **Reserve** (`hook.previewSelected` → `hook.reserveSelected`): size the claim and **lease** the
+   selected rows (§2.2, §4.5). The rows stay `unread` and **unclaimed**.
 2. **Push** the claim as the `notifications/claude/channel` event.
-3. On a **successful** push, **commit** (`commitDelivery` → `hook.commit`): now mark the reserved rows
-   claimed ("was surfaced", BP2 — still **not** acknowledged, SP4). On a **failed / disconnected**
-   push, **release** (`releaseDelivery` → `hook.release`): drop the lease so the rows return to
-   `pending`, where the hook transport (or the next poll) re-delivers them.
+3. Once the **host confirms** the push reached the session (§4.5.2), **commit** (`commitDelivery` →
+   `hook.commit`): now mark the reserved rows claimed ("was surfaced", BP2 — still **not**
+   acknowledged, SP4). A push call that merely resolves is not confirmation. On a **failed /
+   disconnected** or **unconfirmed** push, **release** (`releaseDelivery` → `hook.release`): drop the
+   lease so the rows return to `pending`, where the hook transport re-delivers them. The channel
+   itself does not retry: after such a push it stops pushing for the rest of its process (§4.5.2).
 
-Guarantees this establishes (issue #300):
+Monitor delivery guarantees (issue #300):
 
 - **No claim before surfacing.** `first_notified_at` is written only at commit, so a claim timestamp
   is always truthful ("was surfaced").
 - **Failed pushes fall back.** A released (or self-expired) reservation leaves the rows `pending`, so
-  a transient MCP disconnect costs at most one poll — the hook transport delivers durably regardless
-  (§6/§6.1), and the next channel poll retries.
+  the hook transport delivers them durably (§6/§6.1). The channel does not retry them: a failed or
+  unconfirmed push ends its pushing for the rest of its process (§4.5.2).
 - **Successful sends stay deduplicated only once the commit resolves non-null.** The lease (during
   the push) hides the rows from the hook transport for the in-flight window, but that hiding becomes
   a durable claim only after `commitDelivery` resolves **non-null**; a **null** resolution means the
@@ -462,13 +514,14 @@ Guarantees this establishes (issue #300):
   successful push, `commitDelivery`'s outcome is one of three, and they are **not**
   interchangeable:
   1. **Resolves non-null** — the commit landed; the rows are now claimed ("was surfaced").
-  2. **Resolves null** — the reservation's lease had already lapsed (a slow/hung push, or a daemon
-     restart that dropped the in-memory lease) before the commit could apply; the rows are
+  2. **Resolves null** — the reservation's lease had already lapsed (for example, a daemon
+     restart dropped the in-memory lease) before the commit could apply; the rows are
      **definitely** still `pending` and re-deliver via the hook path or the next poll.
   3. **Rejects** — an IPC/transport error on the commit call itself. Whether the daemon applied the
      commit before the response was lost is **genuinely uncertain**: the rows may be claimed, or may
      still be `pending`. The transport MUST treat this case as distinct from (2), never assuming
-     "uncommitted" — it reports the uncertainty rather than asserting either state.
+     "uncommitted" — it reports the uncertainty rather than asserting either state. The channel
+     writes the uncertainty to stderr and retains the host confirmation in its heartbeat.
      Cases (2) and (3) both mean the transport **MUST NOT** treat the push as a successful claim, but
      only case (2) is a **known** re-deliverable-pending state; case (3) is a possible **duplicate**
      surface in that rare window, never a **lost** delivery (the safe direction, PP1).
@@ -499,56 +552,93 @@ post with remaining scheduled offers becomes eligible only at its next deadline.
 final offer has no next deadline. Session-scoped unread history retains the full post.
 
 A crash or lost permission reply between consuming the offer and writing output can skip that
-presentation, since the host provides no durable acceptance or deduplication receipt. Later
-scheduled offers and unread history remain available. The direct-post integration tests exercise
+presentation. If the transcript is lost after the channel opens it and obtains a delivery,
+the channel still attempts the push. A failed or unconfirmed push leaves prepared offers consumed.
+Later scheduled offers and unread history remain available. The direct-post integration tests exercise
 a lost hook commit, a failed hook write with a reopened database, and a successfully presented
 truncated post.
 
-### 4.5.2 Commit only on host-confirmed surfacing (_target_)
+### 4.5.2 Commit only on host-confirmed surfacing
 
-> **Status: target** (Refs #535). Today a channel commits as soon as the push call resolves (§4.5.1
-> step 3), which is not evidence that anything surfaced (§12.6).
+> **Status: implemented** (issue #535). Verified: `scanClaudeTranscriptForChannelPush` in
+> `libs/core/src/adapter/claude-transcript.ts`, the transcript confirmer
+> (`apps/cli/src/channel-push-confirmation.ts`), the hook-recorded transcript location
+> (`apps/cli/src/host-evidence-record.ts`), the per-process route state
+> (`apps/cli/src/channel-route.ts`), `runChannelDeliveryCycle` in `apps/cli/src/commands/channel.ts`,
+> and the channel tests in `apps/cli/src/commands/cli.integration.test.ts`,
+> `apps/cli/src/commands/channel-delivery-cycle.test.ts` and
+> `apps/cli/src/commands/transport-health.integration.test.ts`.
+> [`docs/uat/channel-transport.md`](../uat/channel-transport.md) Part C records the standalone
+> flagged and unflagged probe on Claude Code 2.1.335.
 
 A resolved push call proves nothing: a host that loaded the channel server without a channel
-listener drops the event and still reports success. A channel commit **MUST** therefore rest on
-**host evidence** that the push reached the session, and the evidence **MUST NOT** cost a model
+listener drops the event and still reports success (§12.6). A channel commit **MUST** therefore rest
+on **host evidence** that the push reached the session, and the evidence **MUST NOT** cost a model
 turn. A model-facing probe, such as a check event the agent must answer through a tool, is out of
 contract: it spends input tokens, and after the host's prompt-cache window it resends the whole
 conversation.
 
-- **The confirmation step.** Step 3 of §4.5.1 becomes: push, then wait for the host adapter to
-  confirm that the session received this push. Commit only on confirmation. If no confirmation
-  arrives within a short bound, inside the reservation's own ceiling, **release**, so the hook path
-  delivers the rows (§6.1). A confirmation that arrives after the release can at most duplicate a
-  delivery, never lose one (PP1).
-- **Matching a push.** Each push carries a unique delivery identifier in its notification
-  metadata (§4.2), including generic reminders that name no events. Confirmation matches on that
-  identifier, never on content alone.
-- **Claude Code evidence.** The Claude adapter confirms from the session transcript, whose path the
-  host passes to every hook (`transcript_path`). When Claude Code accepts a channel event into a
-  session, it appends a `queue-operation` entry with operation `enqueue` whose content is the
-  rendered event, followed later by the model receiving it (a channel-origin user turn after
-  `dequeue`, or a queued-command attachment after `remove`). The `enqueue` entry carrying the push's
-  delivery identifier is the confirmation. A host with no listener writes no such entry. The
-  transcript format is undocumented host behaviour, so reading it belongs to the Claude adapter
-  (`libs/core/src/adapter/claude.ts` and its CLI wiring), never to the runtime core.
-- **Read-only and narrow.** The adapter only reads the transcript, reads only bytes appended since
-  the push, inspects only `queue-operation` entries, and never stores, logs or forwards transcript
-  content beyond the match.
-- **No evidence means unproven, never loss.** If the transcript path is unknown, the file cannot be
-  read, or its entries are not in a recognised shape, the push is unconfirmed and released. After an
-  unconfirmed push the channel marks its route **unproven** for the rest of its process and stops
-  pushing real deliveries, so a session without a listener is not re-pushed every poll and a session
-  whose evidence cannot be read does not see each event twice. The hook path delivers everything
-  while the route is unproven, exactly as hooks-only mode does. A new channel process starts
-  unproven again and proves the route on its first confirmed push.
+- **The confirmation step.** Sending the notification and observing host confirmation share one
+  **5-second** deadline, within the reservation's 30-second ceiling. The channel polls for
+  evidence every 200 ms after the send resolves. A rejected send, a send still pending at the
+  deadline, or missing confirmation by the deadline **releases** the reservation so the hook path
+  delivers pending monitor work (§6.1). Evidence first observed at or after the deadline never
+  authorizes a commit. The host may still surface the late push, causing a duplicate (PP1).
+- **Matching a push.** Each push carries a fresh random `delivery_id` in its notification metadata
+  (§4.2), including generic reminders that name no events. Confirmation matches on that identifier,
+  never on content alone.
+- **Claude Code evidence.** In Claude Code 2.1.335, the session transcript records the accepted
+  push in a channel-origin user entry. The separate `enqueue` and `dequeue` queue operations
+  carry no message content. In the unflagged probe the host wrote no transcript. Confirmation
+  uses a complete line appended **after** the push began whose JSON entry has:
+  - `type: "user"`, `message.role: "user"`, `isMeta: true`, and `sessionId` equal to the channel's
+    bound host session.
+  - `origin.kind: "channel"` and `origin.server` exactly equal to the host-assigned identity
+    configured with `--host-server-name` (default `agentmonitors`). The standalone probe uses
+    `amprobe`. The shipped plugin explicitly configures `plugin:agentmonitors:agentmonitors`.
+  - String `message.content` wrapped in `<channel …>…</channel>`. The opening tag must carry
+    one `source` attribute equal to `origin.server` and one exact `delivery_id="<id>"` attribute
+    for this push's identifier.
+
+  The transcript format is undocumented host behaviour, so parsing it belongs to the Claude adapter
+  (`libs/core/src/adapter/`), never to the runtime core.
+
+- **Where the transcript is.** Claude Code passes `transcript_path` to its hooks. The Claude
+  `session start` and `hook deliver` handlers record that path alone in
+  `<dataRoot>/agentmonitors/host-evidence/claude-transcript-<sanitized host session id>.json`
+  (`{schemaVersion, hostSessionId, transcriptPath, observedAt}`), accepting it only when it is
+  absolute and names `<hostSessionId>.jsonl`. A later hook replaces the record (for example after
+  the host moves the transcript). An unchanged report refreshes `observedAt` once it is an hour old,
+  and a record is pruned 14 days after its `observedAt`, so only sessions that stopped reporting are
+  pruned. The channel reads the record for its bound session when it pushes.
+- **Read-only and bounded.** Before reserving or preparing any work, the channel opens the
+  transcript read-only and without blocking, refusing symlinks and non-regular files. It reads
+  through the same descriptor, starting at the size immediately before the send. Only complete
+  lines containing the delivery id are parsed, regardless of JSON key order. The scan reads at
+  most 8 MiB of appended transcript in total. It buffers an incomplete final line across polls,
+  resumes at the next unread byte, and discards transcript contents after confirmation ends. A changed file identity,
+  truncation below the read offset, missing path, or read error leaves the push unconfirmed.
+- **No evidence means unproven, never loss.** If no transcript location is recorded or the file
+  cannot be opened when the push would start, the channel does not push: it leaves the rows to the
+  hook path and tries again on the next poll. After an unconfirmed or failed push the channel marks
+  its route **unproven** for the rest of its process and stops pushing, so a session without a
+  listener is not re-pushed every poll and a session whose evidence cannot be read does not see each
+  event twice. Losing the evidence source after a confirmed push also stops pushing. The hook path
+  can deliver pending monitor work while the channel route is unproven if a hook route is available. A new channel
+  process starts unproven again and proves the route on its first confirmed push, even when the
+  daemon's commit reply is lost.
 - **Other hosts.** A host adapter with no confirmation source never confirms, so its channel route
   stays unproven and the hook path delivers. Adding channel delivery for a new host means adding that
   host's confirmation source.
-- **Reporting.** `doctor` and `verify` report the channel route from this evidence: _confirmed_ (a
-  push in this process was confirmed), _unproven_ (no push yet, or the last one unconfirmed), or
-  _not running_. The `channel-registration-unverified` advisory (§12.6) is replaced by this
-  evidence-based state. `verify` states that its pass does not by itself prove the channel route.
+- **Reporting.** The channel heartbeat carries the route (§12.4): `state` `confirmed` or `unproven`,
+  `evidence` (`no-push-yet`, `no-transcript`, `unconfirmed-push`, `push-failed`, `confirmed-push`),
+  and `lastConfirmedAt`. `doctor` reports a running channel as listening only while its route is
+  confirmed. It raises `channel-route-unproven` otherwise and calls for a restart if a formerly
+  confirmed process loses its evidence source ([005 §15](./005-cli-reference.md)). `verify`
+  reports _confirmed_, _unproven_, _not running_, or _unavailable_. An unreadable registry,
+  an unreadable channel file, or a newer heartbeat format (§12.9) yields _unavailable_ unless
+  a readable heartbeat proves confirmation.
+  Its pass is evidence from the verification session alone.
 
 ### 4.6 Content safety
 
@@ -1108,17 +1198,18 @@ which event blocks it presented when committing so that omitted post offers stay
 own, much larger content ceiling.** It is not exempt from boundedness — a coalesced high-urgency push previewed,
 sized, and rendered without limit would make a single `notifications/claude/channel` payload
 unbounded — but unlike the hook path it is not sizing to a single turn's context budget, so its
-ceiling is deliberately generous. `channel serve` previews the settled-high delivery
-(`previewSettledHighDeliveryClient`), sizes whole blocks via `packChannelEventsUnderCap`
-(`apps/cli/src/channel-render.ts`), and passes the result as `reserveDelivery`'s `maxEvents` before
-reserving — the identical pattern §5.5 describes above for the hook path, differing only in the block
-joiner (`\n\n`, no fixed header) and the deferral marker (bracket-free, since the channel sanitizes
-`<>[]` out of `content`, §4.6). A reminder claim (no settled-high events) needs no sizing and omits
-`maxEvents`, claiming the full claim exactly as before.
+ceiling is deliberately generous. `channel serve` previews the claim via `hook.previewSelected`,
+sizes whole high-priority blocks via `packChannelEventsUnderCap`
+(`apps/cli/src/channel-render.ts`), and passes the result as `hook.reserveSelected`'s `maxEvents`.
+For a standalone reminder it sends the measured claim (§2.2). With an older daemon that rejects
+`hook.previewSelected`, it uses `hook.preview`, `hook.previewReminder`, and `hook.reserve`.
+The channel's block joiner is `\n\n` with no fixed header. Its marker is bracket-free because the
+channel sanitizes `<>[]` out of `content` (§4.6).
 
-The channel uses the same post-reservation deferral rule as the hook. Both transports cover the
-over-cap race, a newly settled remainder, and a competing lease released during a reminder-only
-reservation in `channel-delivery-cycle.test.ts` and `hook-deliver-reserve.test.ts`.
+The channel rechecks for deferred work after leasing, including after a standalone reminder.
+The bounded sizing, recheck, and reminder deferral cases are covered by
+`channel-delivery-cycle.test.ts` and `delivery-core.integration.test.ts`. Hook cases are covered by
+`hook-deliver-reserve.test.ts`.
 
 **The single-event pathological case's marker differs from the deferred-remainder marker, because
 rendering — and therefore this mid-truncation — happens BEFORE the reservation is committed (issue
@@ -1474,12 +1565,9 @@ Transport and integration tests should be able to prove:
   cheaper, non-destructive half of the fix (telling the recipient how to acknowledge, §5.1.1) is what
   ships instead; whether to additionally auto-ack is a deliberate model change that needs an explicit
   decision alongside issue #435, not an implementation detail of the delivery renderer.
-- **Follow-ups from issue #438, deliberately out of scope of the wording fix:** a channel-native
-  `agentmon_inbox` tool (list unread + claim, so a channel-connected agent completes the loop without
-  shelling out) and an agent-invocable `/agentmonitors:inbox` slash command or skill. Both are
-  genuinely useful and are **enabled** by the per-transport seam §5.1.1 establishes — each surface can
-  now name its own best verb — but both add host-specific surface area well beyond the delivered-text
-  contract, so they are tracked separately rather than bundled into it.
+- **Follow-ups from issue #438.** A channel-native tool and an agent-invocable skill for listing
+  unread events and claiming deliveries remain separate proposals. Any such surface would use the
+  runtime's session-scoped event pipeline ([002 §12](./002-runtime-delivery.md#12-durable-pending-work-current)).
 - **Multi-host (§11):** the concrete per-host lifecycle-hook names, session-identity signals, and
   workspace-binding mechanisms for Codex and Cursor (CLI + desktop) are **not yet pinned** — they
   **MUST** be confirmed with a per-host probe diagnostic (the `experiments/channel-probe` pattern
@@ -1878,7 +1966,12 @@ read-modify-write on the delivery timestamp specifically: a write that has nothi
 (an empty prompt, a poll cycle with no delivery) preserves whatever `lastDeliveryAt` the prior write
 already recorded, rather than resetting it — a per-invocation whole-record overwrite that dropped this
 would make `lastDelivery` read `never` on almost every hook invocation, inverting its diagnostic
-purpose.
+purpose. The channel records relative socket paths as absolute using the writer's working directory.
+It preserves path components for filesystem resolution.
+
+`cliPath` records the invocation path. `cliRealPath` records the real path of the loaded entry at
+process startup. Each refresh preserves that identity if the invocation symlink later changes.
+Older heartbeats without `cliRealPath` remain readable.
 
 Every write is also atomic and symlink-safe (issue #425 review, round 4), mirroring
 `writePrivateFileAtomic` (000, local-permissions.ts): the record is written to a deterministic sibling
@@ -1914,28 +2007,27 @@ Every record carries an explicit `ttlMs` alongside `updatedAt`. A server killed 
 **without trusting the writer to have removed it**. Expressing the bound as an owner-declared TTL
 rather than a reader-side constant keeps that judgement correct if a future writer heartbeats on a
 different cadence, and gives a lease primitive a later daemon-lifetime policy can consume directly.
-The two TTLs differ by design: the channel's is short (tens of seconds, well above its poll cadence),
-while the hook's spans a day — there is no hook process between prompts, so a short lease would
-report a perfectly healthy setup as dead during any human pause.
+The channel uses a 30-second TTL by default, well above its refresh cadence. Readers cap a declared
+channel TTL at 90 seconds. The hook TTL spans a day to cover pauses between prompts.
 
 **A lapsed record is reaped, not left forever — but only via a write.** The registry is scanned
 opportunistically on the WRITE path only (never on read, per the paragraph above); a record found
 expired-past-its-own-TTL is still returned to whichever reader observed it in the meantime (so the ONE
 report that catches it still reports `heartbeat-stale` accurately, potentially across many `doctor`
-runs), but its backing file is removed the next time ANY transport on the machine writes a heartbeat.
+runs), but its backing file is removed on a subsequent transport write. A readable channel record
+with a valid timestamp is eligible for cleanup when its wall-clock lease and 40 seconds of grace
+have expired and its writer's PID is gone. This keeps a clock step from causing another write to
+erase a live channel's evidence. A leftover record whose PID has been reused still expires for
+daemon reaping if its file stops changing.
 Without this, an uncleanly-killed transport's file would sit on disk forever — every subsequent
 `doctor` run in that workspace would fail `[heartbeat-stale]` permanently, even long after no lead
 session was ever open again, which is precisely the "cry wolf on nothing actually open" outcome the
 health surface exists to avoid (005 §15).
 
-**A future `updatedAt` is stale, not "fresh forever" (issue #425 review, round 4).** Staleness is
-computed as `now - updatedAt > ttlMs`; a record whose `updatedAt` is somehow ahead of `now` (clock
-skew between writer and reader, or a corrupt/forged record) makes that difference negative, which is
-never `> ttlMs` no matter how far in the future the timestamp claims to be — such a record would never
-age out. Beyond a small clock-skew tolerance (a few seconds), a future `updatedAt` is therefore treated
-as stale, the same conservative direction already used for an unparseable timestamp: it both restores
-GC (an un-aging record was invisible to the reaper above) and stops `doctor` from reporting a dead or
-bogus transport as `running` indefinitely.
+For diagnostics and registry cleanup, an unparseable `updatedAt` is stale. For a channel timestamp up to 90 seconds ahead, the reader
+uses its observation time as the lease start. This allows for backward clock corrections without
+adding the future offset to the lease. Further-ahead channel timestamps are stale. The existing
+5-second future tolerance applies to hook and push records.
 
 ### 12.3 Registry layout is load-bearing
 
@@ -2044,6 +2136,10 @@ hook remediation. Channel coverage applies to Claude leads, not Codex leads.
    socket is missing or resolves differently from doctor's daemon socket. Doctor resolves these
    separately and reports the mismatch; a separately supplied hook `--socket` override is not
    established by workspace state.
+10. Count a channel as listening only on host evidence. A channel heartbeat carries its route
+    (`channelRoute`: `state`, `evidence`, `lastConfirmedAt`, §4.5.2); a running channel whose route
+    is not `confirmed` is reported as `channel-route-unproven` and is not a listening method (issue
+    #535).
 
 ### 12.5 Every active lead, not just one — and never a corrupt record (issue #425 review, round 5)
 
@@ -2095,15 +2191,12 @@ normally, but the host **never registers a channel listener and drops the events
 returned to the server**. "Channel transport: connected" is therefore not sufficient for healthy, and
 the server cannot detect the difference from its side.
 
-The surface reports this as an explicitly-unverifiable **advisory** rather than either asserting
-health it cannot prove or crying wolf about a condition that is usually absent: it does not mark the
-channel unhealthy, and it points at `agentmonitors verify` (an end-to-end proof) plus the dev-flag
-remediation. A future active probe — emit a synthetic channel event, confirm the claim/ack lands back
-in the store within a bound — would upgrade this from advisory to detection.
-
-> **Target (Refs #535):** the server's own view still cannot tell, but the host's session transcript
-> can. [§4.5.2](#452-commit-only-on-host-confirmed-surfacing-target) replaces the advisory with
-> per-push confirmation from host evidence, and rules out a model-facing probe.
+A heartbeat therefore never proves the route. The route is proven per push from host evidence
+([§4.5.2](#452-commit-only-on-host-confirmed-surfacing), issue #535): the channel commits only a push
+the host confirmed, and the heartbeat reports the route's state. Until a push is confirmed, the
+health surface treats the channel as **not listening** and raises `channel-route-unproven` with the
+dev-flag remediation. Delivery can continue through an installed hook route. A model-facing probe
+is ruled out (§4.5.2).
 
 ### 12.7 A hold's `claimedEventIds` is optional, and neither its absence nor emptiness is ever an ack-all fallback (issue #425 review, rounds 7–8)
 
@@ -2152,23 +2245,27 @@ workspace counts as reaper activity**, so the daemon stays alive and ticking whi
 is attached, even after the session it serves has gone dormant. The reaping contract itself lives in
 [002 §10.2](./002-runtime-delivery.md); the properties that matter to the channel transport are:
 
-- **It is the TTL lease, not a registration flag.** Staleness is re-evaluated against `now` on every
-  reap check, so a channel server that dies uncleanly stops counting within its (short, tens-of-
-  seconds) TTL and reaping resumes. An orphaned channel server (issue #426) can therefore never pin
-  the daemon alive forever — the whole reason the channel's TTL is short (§12.2) rather than the
-  hook's day-long one.
+- **The grace is bounded.** The daemon measures observed leases and the idle interval on its
+  elapsed-time clock. A first observation from a potentially live writer and each observed
+  refresh grant the capped TTL plus 40 seconds of grace from observation. A matching leftover
+  heartbeat from a writer already known to have exited gets only the time remaining on its
+  wall-clock lease and grace. Repeated scans of an unchanged heartbeat preserve its deadline
+  through wall-clock changes. A shorter replacement or removal leaves previously granted
+  protection in force. Once no matching record remains, the next check can start the idle interval.
+  Reaping waits for both the outstanding protection and the required idle interval, including any
+  boot grace. A channel that leaves no observed record adds no delay.
 - **Only the `channel` transport qualifies.** A `hook` heartbeat's 24h TTL would keep the daemon
   alive for a day after a session ended; the hook path is self-healing and needs no persistent
   daemon between prompts, so it never exempts.
-- **The channel writer must keep the lease fresh.** `channel serve` already rewrites its heartbeat on
-  every poll (default 3s) — an order of magnitude inside the 30s TTL — and removes it on clean
-  shutdown, so an attached, healthy channel continuously renews the lease while a cleanly-closed one
-  releases it immediately (§12.2.1).
-- **The heartbeat must name THIS daemon's own socket, not merely this workspace.** Two daemon
-  instances can independently resolve the same `workspacePath` (e.g. a stale/orphaned daemon left
-  from a prior boot). The reaper therefore compares `heartbeat.socketPath` against its own socket
-  path, not only `heartbeat.workspacePath` against its own — otherwise a channel keeping a _different_
-  daemon alive would wrongly suppress reaping on _this_ one.
+- **The channel writer must keep the lease fresh.** `channel serve` refreshes its heartbeat every
+  10 seconds on a dedicated timer and after each poll, and removes it on clean shutdown (§12.2.1).
+  Previously observed evidence remains subject to the same bounded grace after clean shutdown.
+- **Binding uses workspace and socket identity.** An absolute heartbeat socket must match the
+  daemon's own socket, including when multiple daemons share a workspace. For a record written by
+  an older channel with a relative socket and no writer working directory, the reaper accepts a
+  matching workspace because the socket binding cannot be determined from the record.
+  Restart channels after upgrading to prevent older processes from deleting a live heartbeat
+  after a wall-clock change.
 - **A channel-only exemption never sets `hasSeenSession`.** That flag specifically means an actual
   session has been open, and gates the boot-grace window ([002 §10.2](./002-runtime-delivery.md)). A
   channel can attach before any session registers; if it then detaches cleanly before a session ever
@@ -2180,10 +2277,18 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   to "absent" would let the idle clock advance toward reaping a possibly-live channel, which is
   exactly the failure this lease exists to prevent; the next tick re-scans from scratch, so a
   genuinely absent channel resumes normal reaping as soon as reads succeed again.
-- **The workspace/socket binding comparison is one shared predicate** (`heartbeatMatchesBinding`,
-  `apps/cli/src/transport-heartbeat.ts`), used both here and by `transport-health`'s binding checks,
-  so "does this heartbeat belong to this daemon/workspace" cannot silently diverge between the two
-  call sites.
+- **Binding comparisons preserve filesystem identity.** Native path
+  resolution follows symlinks before interpreting parent components. If a socket is absent, the
+  comparison resolves its parent directory and appends the socket name. If neither identity can be
+  resolved for a path because a lookup fails, that path uses its normalized absolute spelling.
+  The reaper compares identical spellings directly, resolves other spellings asynchronously,
+  and verifies the workspace before looking up the socket. Each scan shares one 50 ms path
+  lookup budget and reuses lookups for shared paths within that budget. An unfinished lookup
+  keeps the heartbeat eligible to protect its session until the lookup completes or the session
+  ends. After binding resolution, the reaper rereads candidate heartbeats before applying
+  their leases and checks for newly published heartbeats before stopping. Shutdown interrupts
+  the wait. `doctor` reports a socket mismatch when the workspace identities match and the
+  socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 

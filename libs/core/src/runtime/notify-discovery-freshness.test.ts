@@ -1,10 +1,11 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /** 002 §4.6: discovered files must still authorize policy mutation after earlier scopes await. */
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { ObservationSource } from '../observation/types.js';
@@ -81,6 +82,7 @@ function fixture(older: 'tick' | 'startup', initialHeld = false) {
         nextState: { cursor: bCalls },
       };
     },
+    watchMode: 'pull',
     async *watch(config, context) {
       if (config.label === 'b' && bCalls === 1 && !initialHeld) {
         bCalls++;
@@ -171,10 +173,12 @@ function fixture(older: 'tick' | 'startup', initialHeld = false) {
     async suspend() {
       await tick();
       for (const id of ['a', 'b'])
-        store.setMonitorState(id, root, {
-          ...store.getMonitorState(id, root),
-          lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-        });
+        recordMonitorAcquisition(
+          store,
+          root,
+          id,
+          new Date('2000-01-01T00:00:00Z'),
+        );
       blocking = true;
       if (older === 'startup') edit('a', '');
       const task = older === 'tick' ? tick() : watch();
@@ -261,7 +265,8 @@ for (const replacement of [
         ({ scope }) =>
           scope.workspacePath === f.root && scope.monitorId === 'b',
       );
-    expect(state?.policy).toBeNull();
+    if (replacement === 'removed-file') expect(state).toBeUndefined();
+    else expect(state?.policy).toBeNull();
     expect(f.reopen()).toEqual(held);
   });
 }

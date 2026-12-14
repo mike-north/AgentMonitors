@@ -191,7 +191,7 @@ it.skipIf(process.platform !== 'darwin')(
       expect(token).toBeDefined();
       if (!token) throw new Error('Missing pre-spawn life token');
       expect(existsSync(token.path)).toBe(true);
-      expect(existsSync(`${db}.commands.sqlite`)).toBe(true);
+      expect(existsSync(db)).toBe(true);
     } finally {
       journal.close();
     }

@@ -10,6 +10,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { expect, it } from 'vitest';
 import { writeLocalState } from '../local-state.js';
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 import type { HeldNotifyWork, MonitorExplainReport } from '@agentmonitors/core';
 import {
   AgentMonitorRuntime,
@@ -92,7 +93,12 @@ Inspect the changed file.
         '--format',
         format,
       ],
-      { cwd: workspace, env, encoding: 'utf8', timeout: 10_000 },
+      {
+        cwd: workspace,
+        env: doctorTestEnv(env, command),
+        encoding: 'utf8',
+        timeout: 10_000,
+      },
     );
     if (result.error) {
       throw result.error;

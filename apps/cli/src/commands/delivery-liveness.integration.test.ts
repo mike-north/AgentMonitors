@@ -1,6 +1,7 @@
 /** Exercise recovery through the built hooks and MCP channel against real daemon processes. */
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,6 +17,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { callDaemon } from '../daemon-ipc.js';
+import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import { cliEntry } from '../detached-spawn.js';
 import { writeLocalState } from '../local-state.js';
 
@@ -29,6 +31,8 @@ function makeWorkspace() {
   const workspace = mkdtempSync(path.join(tmpdir(), 'w-'));
   const socket = path.join(workspace, 's');
   const db = path.join(workspace, 'inbox.db');
+  const transcriptPath = path.join(workspace, `${hostSessionId}.jsonl`);
+  writeFileSync(transcriptPath, '');
   const env = {
     ...process.env,
     AGENTMONITORS_DB: db,
@@ -75,6 +79,7 @@ function makeWorkspace() {
       child.stdin.end(
         JSON.stringify({
           session_id: hostSessionId,
+          transcript_path: transcriptPath,
           cwd: workspace,
           hook_event_name: hookEvent,
         }),
@@ -235,7 +240,10 @@ it('restarts on the next hook, delivers the unread event, and catches up the fil
 /** Channel content is consumed through the real MCP notification wire. */
 const channelNotification = z.object({
   method: z.literal('notifications/claude/channel'),
-  params: z.object({ content: z.string() }),
+  params: z.object({
+    content: z.string(),
+    meta: z.record(z.string(), z.unknown()).optional(),
+  }),
 });
 
 /** Record the messages a host receives from a real channel subprocess. */
@@ -248,6 +256,13 @@ async function connectChannel(
   const client = new Client({ name: 'delivery-liveness', version: '1' });
   client.setNotificationHandler(channelNotification, ({ params }) => {
     notifications.push(params.content);
+    const deliveryId = params.meta?.['delivery_id'];
+    if (typeof deliveryId === 'string') {
+      appendFileSync(
+        path.join(workspace, `${hostSessionId}.jsonl`),
+        channelTranscriptLine(hostSessionId, deliveryId),
+      );
+    }
   });
   cleanups.push(() => client.close());
   await client.connect(
@@ -294,6 +309,32 @@ it('restarts on a channel poll and surfaces the pre-crash unread event', async (
           }),
         ]),
       );
+    },
+    { timeout: 9_000 },
+  );
+});
+
+it('restarts after a bound channel loses its confirmation source', async () => {
+  const session = await startSession();
+  rmSync(path.join(session.workspace, `${hostSessionId}.jsonl`));
+  await connectChannel(session.workspace, session.env);
+  const registry = path.join(
+    session.env.XDG_DATA_HOME,
+    'agentmonitors',
+    'transports',
+  );
+  await vi.waitFor(() => {
+    const record = readdirSync(registry).find((name) =>
+      name.startsWith('channel-'),
+    );
+    expect(record).toBeDefined();
+    const heartbeat = readFileSync(path.join(registry, record!), 'utf8');
+    expect(JSON.parse(heartbeat)).toHaveProperty('sessionId');
+  });
+  await session.crash();
+  await vi.waitFor(
+    async () => {
+      expect((await session.status()).pid).not.toBe(session.originalPid);
     },
     { timeout: 9_000 },
   );

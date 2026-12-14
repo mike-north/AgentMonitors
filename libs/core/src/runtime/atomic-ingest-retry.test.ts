@@ -13,7 +13,7 @@ import type {
   InterpretInput,
   InterpretResult,
 } from '../adapter/interpret.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationContext,

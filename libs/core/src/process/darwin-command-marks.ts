@@ -129,12 +129,17 @@ while (true) {
 }
 `;
 
-/** Own one helper for the whole reconciliation, including exceptional exits. @internal */
+/**
+ * Own one helper for the whole reconciliation, including exceptional exits.
+ * A null deadline permits callers to wait for evidence without a time bound;
+ * normal reconciliation retains the bounded default. @internal
+ */
 export async function withDarwinCommandMarkReader<T>(
   operation: () => Promise<T>,
   tokens: readonly CommandLifeToken[] = [],
+  options: { timeoutMs: number | null } = { timeoutMs: 5_000 },
 ): Promise<T> {
-  const reader = new DarwinCommandMarkReader(tokens);
+  const reader = new DarwinCommandMarkReader(tokens, options.timeoutMs);
   try {
     return await readers.run(reader, operation);
   } finally {
@@ -154,7 +159,10 @@ export async function readDarwinCommandMarks(
 /** A failed helper stays failed for its scope; uncertainty never becomes an empty mark map. */
 class DarwinCommandMarkReader {
   /** Only committed journal tuples are supplied; files are revalidated per read. */
-  constructor(private readonly tokens: readonly CommandLifeToken[]) {}
+  constructor(
+    private readonly tokens: readonly CommandLifeToken[],
+    private readonly timeoutMs: number | null,
+  ) {}
   private child: ChildProcess | undefined;
   private failure: string | undefined;
   private output = '';
@@ -257,9 +265,10 @@ class DarwinCommandMarkReader {
       const output = await new Promise<string>((resolve, reject) => {
         this.answer = resolve;
         this.reject = reject;
-        timer = setTimeout(() => {
-          this.fail('timed out');
-        }, 5_000);
+        if (this.timeoutMs !== null)
+          timer = setTimeout(() => {
+            this.fail('timed out');
+          }, this.timeoutMs);
         const request = tokens.length === 0 ? pids : { pids, tokens };
         // ASCII JSON preserves Unicode paths through byte-oriented framing,
         // including pipe chunks split inside a UTF-8 character or surrogate pair.

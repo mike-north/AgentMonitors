@@ -1,6 +1,10 @@
 import { tmpdir } from 'node:os';
-import { ensurePrivateDir, type AgentSessionRecord } from '@agentmonitors/core';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  ensurePrivateDir,
+  type AgentMonitorRuntime,
+  type AgentSessionRecord,
+} from '@agentmonitors/core';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   diagnoseHookDeliveryClient,
   doctorReportClient,
@@ -14,6 +18,7 @@ import {
   DaemonUnsupportedRequestError,
 } from '../daemon-ipc.js';
 import { doctorReply } from '../daemon-replies.js';
+import { daemonMethods } from '../daemon-methods.js';
 import * as heartbeatRegistry from '../transport-heartbeat.js';
 import os from 'node:os';
 import { resolveDataRoot } from '../workspace-paths.js';
@@ -21,12 +26,481 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import { writeLocalState } from '../local-state.js';
+import * as environmentModule from '../doctor-environment.js';
+import { getCliVersion } from '../cli-version.js';
+
+vi.mock('../doctor-environment.js', async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import('../doctor-environment.js')>();
+  return {
+    ...original,
+    environmentSystem: {
+      ...original.environmentSystem,
+      lookup: () => undefined,
+      readFile: () => '#!/usr/bin/env node\n',
+    },
+  };
+});
+
+it.each([
+  [
+    'binary-wrapper',
+    {
+      lookup: () => '/opt/bin/agentmonitors',
+      readFile: () => '#!/bin/sh\nexec node "/other/cli" "$@"\n',
+    },
+  ],
+  [
+    'data-root-temporary',
+    { dataRoot: { path: '/tmp/data', source: 'env' as const } },
+  ],
+  [
+    'local-path-mismatch',
+    { localState: { enabled: true, db: '/elsewhere/db' } },
+  ],
+  ['daemon-version-mismatch', { daemonVersion: '0.9.0' }],
+  ['clean', {}],
+])(
+  'renders %s environment evidence in both formats without affecting exit status',
+  async (code, change) => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-env-'));
+    const report = {
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [],
+      hasLeadSession: false,
+    };
+    writeLocalState(workspace, { enabled: true });
+    vi.mocked(doctorReportClient).mockResolvedValue(report);
+    const input = {
+      argv: ['/usr/bin/node', '/opt/cli'],
+      env: { PATH: '/opt' },
+      dataRoot: { path: '/home/user/data', source: 'default' as const },
+      localState: { enabled: true, db: '/home/user/data/db' },
+      cliVersion: '1.0.0',
+      daemonVersion: '1.0.0',
+      channelVersion: undefined,
+      tempRoots: ['/tmp'],
+      readFile: () => '#!/usr/bin/env node\n',
+      realpath: (p: string) => p,
+      lookup: () => '/opt/cli',
+      ...change,
+    };
+    const environment = environmentModule.collectEnvironment(input);
+    const collect = vi
+      .spyOn(environmentModule, 'collectEnvironment')
+      .mockReturnValue(environment);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const previous = process.exitCode;
+    try {
+      process.exitCode = 0;
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'text'],
+        { from: 'user' },
+      );
+      const text = String(log.mock.lastCall?.[0]);
+      const textExit = process.exitCode;
+      process.exitCode = 0;
+      await doctorCommand.parseAsync(
+        ['--workspace', workspace, '--socket', SOCKET, '--format', 'json'],
+        { from: 'user' },
+      );
+      const json = JSON.parse(String(log.mock.lastCall?.[0]));
+      expect(process.exitCode).toBe(textExit);
+      expect(text).toContain('Environment:');
+      expect(json.environment.findings).toEqual(environment.findings);
+      if (code === 'clean') {
+        expect(environment.findings).toEqual([]);
+      } else {
+        const finding = environment.findings.find((item) => item.code === code);
+        expect(finding?.remediation).toBeTruthy();
+        expect(text).toContain(code);
+        expect(text).toContain(finding?.remediation);
+      }
+      expect(textExit).toBe(0);
+    } finally {
+      process.exitCode = previous;
+      collect.mockRestore();
+      log.mockRestore();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([
+  {
+    name: 'database',
+    code: 'daemon-db-mismatch',
+    field: 'db',
+    reply: 'daemonDbPath',
+  },
+  {
+    name: 'binary',
+    code: 'daemon-binary-mismatch',
+    field: 'binary',
+    reply: 'daemonBinary',
+  },
+  {
+    name: 'retargeted-binary',
+    code: 'daemon-binary-mismatch',
+    field: 'binary',
+    reply: 'daemonBinary',
+  },
+  {
+    name: 'root',
+    code: 'daemon-root-mismatch',
+    field: 'dataRoot',
+    reply: 'daemonDataRoot',
+  },
+  { name: 'legacy', code: null, field: 'db', reply: null },
+] as const)(
+  'checks serving daemon $name provenance in text and JSON',
+  async ({ name, code, field, reply }) => {
+    const workspace = realpathSync(
+      mkdtempSync(path.join(tmpdir(), 'doctor-db-')),
+    );
+    const selected = path.join(workspace, 'new.db');
+    const serving = path.join(workspace, `old-${name}`);
+    if (name === 'retargeted-binary') {
+      writeFileSync(serving, '');
+      expect(realpathSync(serving)).toBe(serving);
+      rmSync(serving);
+      symlinkSync(realpathSync(process.argv[1] ?? ''), serving, 'file');
+      expect(realpathSync(serving)).not.toBe(serving);
+    }
+    vi.stubEnv('XDG_DATA_HOME', workspace);
+    vi.stubEnv('AGENTMONITORS_DB', undefined);
+    writeLocalState(workspace, { enabled: true, db: selected, socket: SOCKET });
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [],
+      hasLeadSession: false,
+      ...(reply ? { [reply]: serving } : {}),
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    onTestFinished(() => {
+      process.exitCode = prior;
+      log.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(workspace, { recursive: true, force: true });
+    });
+    const exitCode = reply ? 1 : 0;
+    process.exitCode = 0;
+    await doctorCommand.parseAsync(['--workspace', workspace], {
+      from: 'user',
+    });
+    expect(process.exitCode).toBe(exitCode);
+    const text = String(log.mock.lastCall?.[0]);
+    expect(text).toContain(`db: ${selected}`);
+    expect(text).toContain(reply ? serving : 'database unknown');
+    process.exitCode = 0;
+    await doctorCommand.parseAsync(['--workspace', workspace, '--json'], {
+      from: 'user',
+    });
+    expect(process.exitCode).toBe(exitCode);
+    const { environment, checks, ok } = JSON.parse(
+      String(log.mock.lastCall?.[0]),
+    );
+    expect(ok).toBe(exitCode === 0);
+    expect(environment.selectedPaths.db).toBe(selected);
+    expect(environment.daemon[field]).toBe(reply ? serving : null);
+    const mismatch = environment.findings.find(
+      (finding: { code: string }) => finding.code === code,
+    );
+    if (code) {
+      expect(mismatch?.remediation).toMatch(/restart/i);
+      expect(text).toContain(`Error [${code}]`);
+      expect(text).toContain(`✗ ${code}:`);
+      expect(text).toContain(mismatch.remediation);
+      expect(checks).toContainEqual(
+        expect.objectContaining({
+          name: code,
+          status: 'fail',
+          remediation: mismatch.remediation,
+        }),
+      );
+    } else {
+      expect(
+        environment.findings.map(({ code }: { code: string }) => code),
+      ).not.toContain('daemon-db-mismatch');
+    }
+  },
+);
+
+it('accepts the same data root when the daemon used a relative path from another directory', async () => {
+  const workspace = realpathSync(
+    mkdtempSync(path.join(tmpdir(), 'doctor-relative-root-')),
+  );
+  const daemonCwd = path.join(workspace, 'daemon');
+  const dataRoot = path.join(daemonCwd, 'state');
+  mkdirSync(dataRoot, { recursive: true });
+  writeLocalState(workspace, { enabled: true, socket: SOCKET });
+  const previousExit = process.exitCode;
+  const cwd = process.cwd();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  onTestFinished(() => {
+    process.exitCode = previousExit;
+    log.mockRestore();
+    vi.unstubAllEnvs();
+    rmSync(workspace, { recursive: true, force: true });
+  });
+  const runtime = {
+    doctorReport: async () => ({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [],
+      hasLeadSession: false,
+    }),
+  } as unknown as AgentMonitorRuntime;
+  try {
+    process.chdir(daemonCwd);
+    vi.stubEnv('XDG_DATA_HOME', 'state');
+    vi.mocked(doctorReportClient).mockResolvedValue(
+      await daemonMethods['doctor.report'].dispatch(
+        { monitorsDir: workspace, workspacePath: workspace },
+        {
+          runtime,
+          dbPath: ':memory:',
+          stop: vi.fn(),
+          reapAfterMs: 0,
+          codexDeliveryStatus: undefined,
+        },
+      ),
+    );
+  } finally {
+    process.chdir(cwd);
+  }
+
+  vi.stubEnv('XDG_DATA_HOME', dataRoot);
+  vi.stubEnv('AGENTMONITORS_DB', ':memory:');
+  process.exitCode = 0;
+  await doctorCommand.parseAsync(['--workspace', workspace], { from: 'user' });
+  expect(process.exitCode).toBe(0);
+  expect(String(log.mock.lastCall?.[0])).not.toContain('daemon-root-mismatch');
+  await doctorCommand.parseAsync(['--workspace', workspace, '--json'], {
+    from: 'user',
+  });
+  expect(process.exitCode).toBe(0);
+  const report = JSON.parse(String(log.mock.lastCall?.[0]));
+  expect(report.ok).toBe(true);
+  expect(report.environment.daemon.dataRoot).toBe(dataRoot);
+  expect(report.environment.findings).not.toContainEqual(
+    expect.objectContaining({ code: 'daemon-root-mismatch' }),
+  );
+});
+
+it.each([
+  { mismatched: ['hook', 'channel'], reach: 'none', activeLead: true },
+  { mismatched: ['channel'], reach: 'hook', activeLead: true },
+  { mismatched: ['hook'], reach: 'channel', activeLead: true },
+  { mismatched: [], reach: 'both', activeLead: true },
+  { mismatched: ['hook'], reach: 'none', activeLead: false },
+  { mismatched: ['channel'], reach: 'none', activeLead: false },
+  { mismatched: [], reach: 'none', activeLead: false },
+  {
+    mismatched: ['hook'],
+    reach: 'channel',
+    activeLead: true,
+    rootMismatch: true,
+  },
+  {
+    mismatched: ['channel'],
+    reach: 'none',
+    activeLead: false,
+    rootMismatch: true,
+  },
+])(
+  'checks transport provenance for $mismatched with reach $reach and active lead $activeLead (data root: $rootMismatch)',
+  async ({ mismatched, reach, activeLead, rootMismatch }) => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-transport-cli-'));
+    const otherRoot = path.join(workspace, 'other-data-root');
+    const problemCode = rootMismatch
+      ? 'environment-mismatch'
+      : 'cli-path-mismatch';
+    vi.stubEnv('XDG_DATA_HOME', workspace);
+    const session = {
+      ...leadSession('transport-cli'),
+      workspacePath: workspace,
+    };
+    writeLocalState(workspace, { enabled: true, socket: SOCKET });
+    const paths = {
+      hook: path.join(workspace, 'hook.cjs'),
+      channel: path.join(workspace, 'channel.cjs'),
+    };
+    for (const [transport, cliPath] of Object.entries(paths)) {
+      if (!rootMismatch && mismatched.includes(transport)) {
+        writeFileSync(cliPath, '');
+      } else {
+        expect(process.argv[1]).toBeTruthy();
+        symlinkSync(path.resolve(process.argv[1] ?? ''), cliPath, 'file');
+      }
+    }
+    const records = (['hook', 'channel'] as const).map((transport) => ({
+      schemaVersion: heartbeatRegistry.TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
+      transport,
+      cliPath: paths[transport],
+      execPath: process.execPath,
+      pid: process.pid,
+      version: getCliVersion(),
+      home: os.homedir(),
+      dataRoot:
+        rootMismatch && mismatched.includes(transport) ? otherRoot : workspace,
+      workspacePath: workspace,
+      socketPath: SOCKET,
+      hostSessionId: session.hostSessionId,
+      sessionId: session.id,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      ttlMs: 60_000,
+      ...(transport === 'channel'
+        ? {
+            channelRoute: {
+              state: 'confirmed' as const,
+              evidence: 'confirmed-push' as const,
+              lastConfirmedAt: new Date().toISOString(),
+            },
+          }
+        : {}),
+    }));
+    const registry = vi
+      .spyOn(heartbeatRegistry, 'readTransportHeartbeatsResult')
+      .mockReturnValue({
+        records,
+        newerSchemaPresent: false,
+        readFailed: false,
+      });
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: activeLead ? [session] : [],
+      hasLeadSession: activeLead,
+    });
+    mockedDiagnose.mockResolvedValue({
+      sessionId: session.id,
+      lifecycle: 'turn-idle',
+      unreadCounts: { low: 0, normal: 0, high: 0, total: 0 },
+      holds: [],
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    onTestFinished(() => {
+      process.exitCode = prior;
+      log.mockRestore();
+      registry.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(workspace, { recursive: true, force: true });
+    });
+    process.exitCode = 0;
+    await doctorCommand.parseAsync(['--workspace', workspace], {
+      from: 'user',
+    });
+    const text = String(log.mock.lastCall?.[0]);
+    const expectedExit = mismatched.length > 0 ? 1 : 0;
+    expect(process.exitCode).toBe(expectedExit);
+    process.exitCode = 0;
+    await doctorCommand.parseAsync(['--workspace', workspace, '--json'], {
+      from: 'user',
+    });
+    const report = JSON.parse(String(log.mock.lastCall?.[0]));
+    expect(process.exitCode).toBe(expectedExit);
+    expect(report).toMatchObject({
+      ok: expectedExit === 0,
+      leadSession: activeLead,
+      deliverable: reach !== 'none',
+      deliveryWillReachThisSession: reach,
+    });
+    if (!activeLead) {
+      const idleDetail = expect.stringContaining(
+        'no lead session is currently open',
+      );
+      expect(text).toContain('◇ delivery-verdict:');
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          name: 'delivery-verdict',
+          status: 'idle',
+          detail: idleDetail,
+        }),
+      );
+      expect(report.verdict).toEqual(idleDetail);
+    }
+    if (mismatched.length > 0) {
+      expect(text).not.toContain('(healthy)');
+      if (reach !== 'none') {
+        expect(text).toContain(
+          rootMismatch
+            ? '(deliverable with a data root mismatch)'
+            : '(deliverable with an installation mismatch)',
+        );
+      }
+    } else if (activeLead) {
+      expect(text).toContain('(healthy)');
+    }
+    expect(report.transports).toHaveLength(2);
+    for (const record of records) {
+      const status = report.transports.find(
+        (transport: { name: string }) => transport.name === record.transport,
+      );
+      const problem = status.problems.find(
+        (entry: { code: string }) => entry.code === problemCode,
+      );
+      const differs = mismatched.includes(record.transport);
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          name: `transport:${record.transport}`,
+          status: differs ? 'fail' : activeLead ? 'pass' : 'idle',
+        }),
+      );
+      if (differs) {
+        expect(text).toContain(`✗ transport:${record.transport}:`);
+        expect(status.healthy).toBe(false);
+        expect(problem?.detail).toContain(
+          rootMismatch ? otherRoot : record.cliPath,
+        );
+        expect(problem?.remediation).toContain(
+          rootMismatch ? 'XDG_DATA_HOME' : 'intended installation',
+        );
+        expect(text).toContain(`[${problemCode}] ${problem.detail}`);
+        expect(text).toContain(problem.remediation);
+      } else {
+        expect(problem).toBeUndefined();
+        expect(status.healthy).toBe(true);
+      }
+    }
+  },
+);
 
 it.each([
   ['text', 'legacy'],
@@ -168,6 +642,7 @@ it.each(['report', 'delivery diagnosis', 'final report'] as const)(
         error: expect.stringMatching(
           /too old for workspace-scoped diagnostics.*restart/i,
         ),
+        environment: expect.objectContaining({ findings: expect.any(Array) }),
       });
     } finally {
       log.mockRestore();
@@ -656,6 +1131,7 @@ it('requests a restart when the daemon rejects the final report method', async (
       error: expect.stringMatching(
         /too old for workspace-scoped diagnostics.*restart/i,
       ),
+      environment: expect.objectContaining({ findings: expect.any(Array) }),
     });
     expect(process.exitCode).toBe(1);
   } finally {

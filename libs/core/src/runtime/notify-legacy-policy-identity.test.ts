@@ -1,10 +1,11 @@
+import { recordMonitorAcquisition } from './store-writer.js';
 /** 002 §4.6: successful unchanged reconciliation learns missing identity without retiring its clocks. */
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { JsonSchema } from '../observation/types.js';
@@ -145,10 +146,12 @@ function fixture(policy: string) {
       current = open();
     },
     due() {
-      current.store.setMonitorState('held', root, {
-        ...state(),
-        lastObservationAt: new Date('2000-01-01T00:00:00Z'),
-      });
+      recordMonitorAcquisition(
+        current.store,
+        root,
+        'held',
+        new Date('2000-01-01T00:00:00Z'),
+      );
     },
   };
 }

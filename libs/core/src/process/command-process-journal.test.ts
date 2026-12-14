@@ -69,7 +69,7 @@ async function fixture() {
   journals.push(journal);
   const token = (await journal.environment()).AGENTMONITORS_COMMAND_LIFE;
   journal.spawned(firstPid);
-  const sql = new Database(`${db}.commands.sqlite`);
+  const sql = new Database(db);
   sql.prepare('UPDATE command_lives SET owner = ?').run(
     JSON.stringify({
       pid: deadOwnerPid,
@@ -211,7 +211,7 @@ for (const obstacle of [
         }),
       );
     }
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     try {
       expect(
         JSON.parse(
@@ -327,7 +327,7 @@ it('keeps a sole marked watchdog when a reaped member PID is reused', async () =
 
 it('sweeps 12,001 gone hints within the detached readiness budget', async () => {
   const f = await fixture();
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     // A long daemon life must not turn empty restart accounting into one
     // FULL-sync rewrite of an ever-growing receipt for every completed command.
@@ -378,7 +378,7 @@ it('retires empty group hints during repeated admissions while preserving possib
     supported: true,
     processes: [survivor],
   });
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     // The current life remains admitted throughout; completed empty groups
     // must not accumulate until a daemon restart, while this group stays suspect.
@@ -427,7 +427,7 @@ it('retains PID-only occupancy during admission and abstains after restart', asy
       { pid: firstPid, pgid: fixturePid(7000), startTime: 'unmarked-reuse' },
     ],
   });
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     await f.admission.environment();
     expect(sql.prepare('SELECT pid FROM command_pids').all()).toEqual([
@@ -474,7 +474,7 @@ it.each(['verified', 'boot', 'mark', 'start-time'] as const)(
     const child = { pid: secondPid, pgid: firstPid, startTime: 'late-child' };
     let reads = 0;
     let present = true;
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     // The parent survives anchor confirmation but exits naturally before the
     // signal-time table. Its child was absent from the discovery snapshot.
     vi.mocked(readProcessTable).mockImplementation(async () => ({
@@ -600,7 +600,7 @@ it.each(['discovery', 'anchor', 'signal'] as const)(
           : new Map(),
     }));
     const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     try {
       const result = await f.journal.sweep();
       expect(result.outcomes).toEqual([
@@ -661,7 +661,7 @@ it.each(['discovery', 'anchor'] as const)(
       marks: new Map(pids.map((pid) => [pid, f.token])),
     }));
     const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     try {
       const result = await f.journal.sweep();
       expect(result.outcomes).toContainEqual(
@@ -716,7 +716,7 @@ it.each(['group-member', 'delivery-ESRCH'] as const)(
       pgid: fixturePid(9000),
       startTime: 'unrelated',
     };
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     if (phase === 'group-member') {
       // Visit the unmarked group member before its marked anchor. Both exit
       // without a signal, so no independent reap or abstention masks retention.
@@ -795,7 +795,7 @@ it('preserves an unrecorded anchor group when the anchor vanishes during confirm
   const f = await fixture();
   const anchor = { pid: firstPid, pgid: firstPid, startTime: 'anchor' };
   const survivor = { pid: secondPid, pgid: firstPid, startTime: 'unmarked' };
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   sql.prepare('DELETE FROM command_pids').run();
   let reads = 0;
   vi.mocked(readProcessTable).mockImplementation(async () => ({
@@ -873,7 +873,7 @@ it('retains the ninth marked group across restart after eight disappearing gener
     marks: new Map(pids.map((pid) => [pid, f.token])),
   }));
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     const first = await f.journal.sweep();
     expect(reads).toBe(17);
@@ -921,7 +921,7 @@ it.each(['child', 'empty', 'unavailable', 'unreadable'] as const)(
   'confirms nonce-only absence beyond a missed fork snapshot (%s)',
   async (next) => {
     const f = await fixture();
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     sql.prepare('DELETE FROM command_pids').run();
     const child = {
       pid: otherGroupPid,
@@ -1008,7 +1008,7 @@ it('keeps disappearance hints when fresh ownership is unreadable', async () => {
     unreadable: [...pids],
   }));
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     await f.journal.sweep();
     expect(reads).toBe(2);
@@ -1034,7 +1034,7 @@ it('keeps disappearance hints while a marked child vanishes at confirmation', as
     pgid: otherGroupPid,
     startTime: 'unmarked',
   };
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   let reads = 0;
   vi.mocked(readProcessTable).mockImplementation(async () => {
     reads++;
@@ -1073,7 +1073,7 @@ it('keeps disappearance hints while a marked child vanishes at confirmation', as
 it('commits anchor disappearance before awaiting rediscovery', async () => {
   const f = await fixture();
   const anchor = { pid: firstPid, pgid: firstPid, startTime: 'anchor' };
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   let reads = 0;
   vi.mocked(readProcessTable).mockImplementation(async () => {
     reads++;
@@ -1117,7 +1117,7 @@ it('keeps a reaped group hint without pending disappearance', async () => {
     supported: true,
     marks: new Map(pids.map((pid) => [pid, f.token])),
   }));
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     await f.journal.sweep();
     expect(kill).toHaveBeenCalledExactlyOnceWith(anchor.pid, 'SIGKILL');
@@ -1132,7 +1132,7 @@ it('keeps a reaped group hint without pending disappearance', async () => {
 it('keeps a hint refreshed while admission reads an earlier empty process snapshot', async () => {
   const f = await fixture();
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     // Spawn/exit bookkeeping can run while the async table read is in flight.
     // Even the same numeric hint may now describe work newer than that snapshot.
@@ -1159,7 +1159,7 @@ it('keeps a hint refreshed while admission reads an earlier empty process snapsh
 it('bounds empty hints even when unrelated bookkeeping arrives during every admission read', async () => {
   const f = await fixture();
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     // Continuous unrelated work cannot invalidate emptiness evidence for every
     // older hint. Only a refreshed hint must outlive the earlier snapshot.
@@ -1198,7 +1198,7 @@ it('persists a newly discovered marked group before signalling and accounts for 
     pgid: fixturePid(7000),
     startTime: 'unmarked-child',
   };
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     // Interrupted spawn recording leaves only the nonce. A discovered detached
     // group needs its own suspicion before cleanup removes its last marked anchor.
@@ -1317,7 +1317,7 @@ it.each(['pid', 'reason'] as const)(
             [unknown.pid, 'uncertainty B'],
           ],
     );
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     try {
       expect(
         JSON.parse(
@@ -1363,7 +1363,7 @@ it('retains group suspicion after a direct exit without authorizing an unmarked 
       reason: expect.stringMatching(/group continuity is unconfirmed/),
     }),
   );
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     expect(sql.prepare('SELECT life FROM command_lives').all()).toContainEqual({
       life: f.token,
@@ -1412,7 +1412,7 @@ it('reaps a positively marked late fork despite unrelated unreadable ownership',
       expect.objectContaining({ pid: unreadable.pid, status: 'abstained' }),
     ]),
   );
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     expect(sql.prepare('SELECT life FROM command_lives').all()).toContainEqual({
       life: f.token,
@@ -1485,7 +1485,7 @@ it('retains a reaped parent group across 100 journal reopens until its unmarked 
   );
   f.journal.close();
   journals.splice(journals.indexOf(f.journal), 1);
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   try {
     for (let cycle = 0; cycle < 100; cycle++) {
       const reopened = CommandProcessJournal.open(f.db, path.dirname(f.db));
@@ -1681,7 +1681,7 @@ it('discovers a final marked fork made while the first snapshot was being reaped
 
 it('records malformed durable owner identity as an abstention instead of throwing out of startup', async () => {
   const f = await fixture();
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   sql
     .prepare('UPDATE command_lives SET owner = ? WHERE life = ?')
     .run('not-json', f.token);
@@ -1816,7 +1816,7 @@ it('does not transfer a recycled marked PID onto an unrelated group from an olde
 
 it('reaps old marked work even when the old owner PID was reused by the current daemon', async () => {
   const f = await fixture();
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   sql.prepare('UPDATE command_lives SET owner = ? WHERE life = ?').run(
     JSON.stringify({
       pid: process.pid,
@@ -1915,7 +1915,7 @@ it('identifies unrelated unreadable marks without attributing a readable detache
   let checkedPendingReceipt = false;
   vi.mocked(readCommandMarks).mockImplementation(async (pids) => {
     if (pids.length === 1 && pids[0] === parent.pid) {
-      const sql = new Database(`${f.db}.commands.sqlite`);
+      const sql = new Database(f.db);
       try {
         const row = sql
           .prepare('SELECT result FROM restart_sweeps ORDER BY id DESC LIMIT 1')
@@ -2495,7 +2495,7 @@ it('commits final-gate preservation before awaiting another group terminal query
   vi.mocked(readCommandTerminal).mockImplementation(async (record) => {
     expect(record.pid).toBe(otherGroupPid);
     expect(kill.mock.calls).toEqual([[otherGroupPid, 'SIGKILL']]);
-    const sql = new Database(`${f.db}.commands.sqlite`);
+    const sql = new Database(f.db);
     const row = sql
       .prepare('SELECT result FROM restart_sweeps ORDER BY id DESC LIMIT 1')
       .get() as { result: string };
@@ -2519,7 +2519,7 @@ it('commits final-gate preservation before awaiting another group terminal query
 /** Invalid stored identifiers are decided diagnostics before any anchor can be queried. */
 it('commits invalid PID diagnostics before awaiting anchor confirmation', async () => {
   const f = await fixture();
-  const sql = new Database(`${f.db}.commands.sqlite`);
+  const sql = new Database(f.db);
   sql.prepare('UPDATE command_pids SET pid = -1').run();
   sql.close();
   const record = { pid: firstPid, pgid: firstPid, startTime: 'command' };
@@ -2531,7 +2531,7 @@ it('commits invalid PID diagnostics before awaiting anchor confirmation', async 
   });
   vi.mocked(readProcessTable).mockImplementation(async () => {
     if (++reads === 2) {
-      const reader = new Database(`${f.db}.commands.sqlite`);
+      const reader = new Database(f.db);
       try {
         const row = reader
           .prepare('SELECT result FROM restart_sweeps ORDER BY id DESC LIMIT 1')

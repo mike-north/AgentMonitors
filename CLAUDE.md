@@ -168,15 +168,12 @@ Key invariants this enforces (from `docs/specs/`, and the copilot rules):
 - **Urgency is first-class for all three** of `low` / `normal` / `high`, and is separate from recap
   and delivery format. `high` defaults to a 15s debounce settle, so it is _not_ instant.
 
-### Two durable work models (do not conflate)
+### Runtime delivery storage
 
-The repo persists **two** separate models in SQLite (better-sqlite3 + drizzle-orm):
-
-1. **Runtime/session pipeline** — `monitor_events` + `session_event_state` (the authoritative
-   monitor-delivery path).
-2. **Legacy inbox** — `inbox_items` state machine (`queued → acked → in-progress →
-completed|failed → archived`), exposed via `agentmonitors inbox …`. Still implemented and public,
-   but **not** the authoritative path. See [`docs/specs/002-runtime-delivery.md`](docs/specs/002-runtime-delivery.md) §12.
+The runtime uses SQLite (better-sqlite3 + drizzle-orm) to store `monitor_events` and
+`session_event_state` projections. Connection setup and schema migrations live in
+`libs/core/src/storage/`. See [002 §12](docs/specs/002-runtime-delivery.md#12-durable-pending-work-current)
+for how a resumed session catches up.
 
 ### Daemon vs in-process (a common gotcha)
 

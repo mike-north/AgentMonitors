@@ -5,6 +5,7 @@
  */
 import { Validator, type Schema } from '@cfworker/json-schema';
 import type { JsonSchema } from '../observation/types.js';
+import { isValidLegacyCron } from '../runtime/cron.js';
 
 /**
  * Validate a monitor's `scope` object against a source's `scopeSchema` fragment
@@ -134,6 +135,12 @@ export function invalidTimezoneError(
   scopeSchema: JsonSchema,
 ): string | undefined {
   if (!scopeSchemaDeclaresTimezone(scopeSchema)) return undefined;
+  return legacyScheduleTimezoneError(watchConfig);
+}
+
+function legacyScheduleTimezoneError(
+  watchConfig: Record<string, unknown>,
+): string | undefined {
   const timezone = watchConfig['timezone'];
   if (timezone === undefined) return undefined;
   // A wrong-typed `timezone` is already reported by the JSON Schema `type:
@@ -141,6 +148,47 @@ export function invalidTimezoneError(
   if (typeof timezone !== 'string') return undefined;
   if (isValidIanaTimeZone(timezone)) return undefined;
   return `scope.timezone: "${timezone}" is not a valid IANA time zone name (e.g. "America/New_York", "UTC").`;
+}
+
+/** Detect source ownership of the legacy interval spelling (001 §3.1). @internal */
+export function sourceDeclaresInterval(schema: JsonSchema): boolean {
+  const properties = schema['properties'];
+  if (
+    properties &&
+    typeof properties === 'object' &&
+    Object.hasOwn(properties, 'interval')
+  )
+    return true;
+  const required = schema['required'];
+  if (Array.isArray(required) && required.includes('interval')) return true;
+  const patterns = schema['patternProperties'];
+  if (
+    patterns &&
+    typeof patterns === 'object' &&
+    Object.keys(patterns).some((pattern) => {
+      try {
+        return new RegExp(pattern).test('interval');
+      } catch {
+        return false;
+      }
+    })
+  )
+    return true;
+  const branches = [
+    'allOf',
+    'anyOf',
+    'oneOf',
+    'if',
+    'then',
+    'else',
+    'not',
+  ].flatMap((key) => schema[key] ?? []);
+  return branches.some(
+    (branch: unknown) =>
+      branch !== null &&
+      typeof branch === 'object' &&
+      sourceDeclaresInterval(branch as JsonSchema),
+  );
 }
 
 /**
@@ -154,14 +202,46 @@ export function invalidTimezoneError(
  *
  * @param scope - The monitor's source-specific `scope` object (no `type` key).
  * @param scopeSchema - The source's `scopeSchema` JSON Schema fragment.
+ * @param sourceName - Source identity, used for legacy schedule metadata.
  */
 export function validateWatchScope(
   scope: Record<string, unknown>,
   scopeSchema: JsonSchema,
+  sourceName?: string,
 ): string[] {
-  const errors = validateScope(scope, scopeSchema);
+  const ownsInterval = sourceDeclaresInterval(scopeSchema);
+  const sourceScope = { ...scope };
+  if (!ownsInterval) delete sourceScope['interval'];
+  const errors = validateScope(sourceScope, scopeSchema);
+  const interval = scope['interval'];
+  if (
+    !ownsInterval &&
+    !(sourceName === 'schedule' && typeof scope['cron'] === 'string') &&
+    interval !== undefined &&
+    (typeof interval !== 'string' || !/^\d+[smhd]$/.test(interval))
+  )
+    errors.push('scope/interval: must be a duration string (e.g., 5m).');
+
   const collectionError = changeDetectionCollectionError(scope);
-  const timezoneError = invalidTimezoneError(scope, scopeSchema);
+  const timezoneError =
+    sourceName === 'schedule'
+      ? legacyScheduleTimezoneError(scope)
+      : invalidTimezoneError(scope, scopeSchema);
+  if (sourceName === 'schedule') {
+    const cron = scope['cron'];
+    if (
+      cron !== undefined &&
+      (typeof cron !== 'string' || !isValidLegacyCron(cron))
+    )
+      errors.push(
+        'scope.cron: must be a five-field cron expression with a matching value in each field.',
+      );
+    if (
+      scope['timezone'] !== undefined &&
+      typeof scope['timezone'] !== 'string'
+    )
+      errors.push('scope.timezone: must be a string.');
+  }
   const supplementalErrors = [collectionError, timezoneError].filter(
     (message): message is string => message !== undefined,
   );

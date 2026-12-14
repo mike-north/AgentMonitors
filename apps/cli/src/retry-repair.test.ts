@@ -40,6 +40,7 @@ import type { Database } from 'better-sqlite3';
 import { RETRY_REPAIR_TIMEOUT_MS } from './runtime-client.js';
 import fileFingerprintSource from '@agentmonitors/source-file-fingerprint';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { doctorTestEnv } from './doctor-environment.test-support.js';
 
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
@@ -284,7 +285,7 @@ async function run(
       cwd,
       // Longer than the repairs' own 15-second wait for a daemon's reply.
       timeout: 30_000,
-      env,
+      env: doctorTestEnv(env, args),
     });
     return { stdout: result.stdout, stderr: result.stderr, code: 0 };
   } catch (error) {

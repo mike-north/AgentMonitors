@@ -15,7 +15,6 @@ import {
   describeUnretainedObservation,
   retryRecordLines,
 } from '../retry-diagnostics.js';
-import { reportError } from '../output.js';
 import { readLocalState } from '../local-state.js';
 import { resolveHookSocket } from '../hook-socket.js';
 import {
@@ -40,9 +39,21 @@ import {
   workspaceFlags,
   workspaceMonitorsDir,
 } from '../suggested-commands.js';
-import { resolveDataRoot } from '../workspace-paths.js';
+import {
+  resolveDataRoot,
+  resolveDataRootInfo,
+  resolvePathIdentity,
+  workspacePaths,
+} from '../workspace-paths.js';
+import {
+  collectEnvironment,
+  environmentSystem,
+  isDaemonProvenanceMismatch,
+  renderEnvironment,
+  type EnvironmentReport,
+} from '../doctor-environment.js';
 import { registryFailureAdvice } from '../registry-remediation.js';
-import { getCliVersion } from '../cli-version.js';
+import { getCliVersion, loadedCliPath } from '../cli-version.js';
 import {
   readTransportHeartbeatsResult,
   transportRegistryDir,
@@ -50,11 +61,12 @@ import {
 } from '../transport-heartbeat.js';
 import {
   computeTransportHealth,
-  disqualifiesFromListening,
+  failsTransportCheck,
   isAdvisoryProblem,
   isSharedProblem,
   type DeliveryTransportHealth,
   type TransportStatus,
+  channelRouteLabel,
 } from '../transport-health.js';
 
 /**
@@ -724,36 +736,10 @@ function notConfiguredRemediation(transport: TransportName): string {
  * Append the delivery-transport checks (issue #425) — "what is the listening
  * method for this session, and is it healthy?".
  *
- * Exit-code discipline mirrors the existing `daemon-reachable`/`lead-session`
- * treatment: a `fail` here must mean something is genuinely broken, never
- * merely "not in use right now". Two states are therefore deliberately NOT
- * failures:
- *
- * - **No lead session.** Nothing is listening because no agent session is open.
- *   That is the expected idle state, not a degradation — including for a
- *   transport that DID report in during some past session: a heartbeat left
- *   behind by an uncleanly-killed process (SIGKILL, host crash) is stale or
- *   misbound evidence about a session that is no longer open, not a live
- *   failure of anything happening now (005 §15). Gating on `hasLeadSession`
- *   here, the same way the `!configured` branch already does, is what keeps a
- *   single dead heartbeat from failing every future `doctor` run in this
- *   workspace forever. `readTransportHeartbeats` itself never reaps — GC is a
- *   write-path-only responsibility (issue #425 review, round 6) — so a lapsed
- *   record is durable across every `doctor` run until some transport
- *   actually writes again; this gate is what keeps every one of those reads
- *   honest in the meantime.
- * - **A lead session, but no transport has ever reported in.** Reached by every
- *   flow that registers a session without running a delivery transport (a
- *   `session start` in a script, a freshly-opened session that has not yet had
- *   its first `UserPromptSubmit`). Failing here would cry wolf on a setup that
- *   is about to be fine on the very next prompt.
- *
- * Everything else — a transport bound to another workspace, a lapsed
- * heartbeat, muted reminders — involves a transport that DID report in AND a
- * lead session that IS currently open, so it is reported as a genuine `fail`
- * with its own remediation. The pre-existing `daemon-reachable` check already
- * fails the "daemon died under a live session" case, so this section never
- * needs to double-report it to be loud.
+ * Provenance mismatches fail whenever reported. Other route defects fail
+ * their checks only when an active lead lacks delivery. Workspaces with no
+ * active lead and sessions waiting for their first heartbeat can remain idle
+ * (005 §15).
  */
 function transportChecks(
   health: DeliveryTransportHealth,
@@ -804,8 +790,15 @@ function transportChecks(
     }
 
     const summary = transportSummary(transport);
+    const blocking = transport.problems.filter(
+      (problem) =>
+        problem.blocksDoctor ??
+        (hasLeadSession &&
+          !health.deliverable &&
+          failsTransportCheck(problem.code)),
+    );
 
-    if (!hasLeadSession) {
+    if (!hasLeadSession && blocking.length === 0) {
       checks.push({
         name,
         status: 'idle',
@@ -816,16 +809,17 @@ function transportChecks(
       continue;
     }
 
-    // Route defects stay visible in the transport block and JSON health fields.
-    // A usable alternative route makes delivery successful, so an optional
-    // transport must not independently turn that delivery result into a failure.
-    // Pipeline failures belong to the delivery verdict rather than each row.
-    const blocking = transport.problems.filter((problem) =>
-      disqualifiesFromListening(problem.code),
-    );
-
-    if (health.deliverable || blocking.length === 0) {
-      checks.push({ name, status: 'pass', detail: summary });
+    if (blocking.length === 0) {
+      const unproven = transport.problems.some(
+        (problem) => problem.code === 'channel-route-unproven',
+      );
+      checks.push({
+        name,
+        status: 'pass',
+        detail: unproven
+          ? `${summary}  (route unproven, so not counted as listening)`
+          : summary,
+      });
       continue;
     }
     checks.push({
@@ -950,7 +944,10 @@ function transportLine(
   )
     return 'hook: disabled (workspace monitoring is disabled)';
   const state = transport.running ? 'running' : 'stale';
-  return `${transport.name}: ${state}  ${transportSummary(transport)}`;
+  const route = transport.route
+    ? `  ${channelRouteLabel(transport.route)}`
+    : '';
+  return `${transport.name}: ${state}  ${transportSummary(transport)}${route}`;
 }
 
 /** Idle delivery on the pinned Codex host uses hooks regardless of active push availability. */
@@ -980,6 +977,7 @@ function renderText(
   daemonRunning: boolean,
   socketPath: string,
   health: DeliveryTransportHealth,
+  environment: EnvironmentReport,
 ): string {
   const lines: string[] = [];
   // The banner names the real invocation ("agentmonitors doctor"), not the
@@ -992,6 +990,8 @@ function renderText(
   lines.push(
     `Daemon:    ${daemonRunning ? 'running' : 'not running'} (${socketPath})`,
   );
+  lines.push('');
+  lines.push(renderEnvironment(environment));
   lines.push('');
   lines.push(...renderTransportSection(health));
   for (const session of codexSessions(health, report)) {
@@ -1072,6 +1072,7 @@ function toJson(
   daemonRunning: boolean,
   socketPath: string,
   health: DeliveryTransportHealth,
+  environment: EnvironmentReport,
 ): string {
   const passed = checks.filter((check) => check.status === 'pass').length;
   const failed = checks.filter((check) => check.status === 'fail').length;
@@ -1082,6 +1083,7 @@ function toJson(
     ok: failed === 0,
     generatedAt: report.generatedAt.toISOString(),
     workspace,
+    environment,
     monitorsDir: report.monitorsDir,
     daemon: { running: daemonRunning, socketPath },
     // ACTIVE lead sessions only (issue #425 review, round 5): `report.leadSessions`
@@ -1111,6 +1113,7 @@ function toJson(
       boundTo: transport.boundTo ?? null,
       version: transport.version ?? null,
       lastDelivery: transport.lastDelivery,
+      ...(transport.route ? { route: transport.route } : {}),
       problems: transport.problems.map((problem) => ({
         code: problem.code,
         detail: problem.detail,
@@ -1271,6 +1274,7 @@ export const doctorCommand = new Command('doctor')
     process.cwd(),
   )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
+  .option('--json', 'Output JSON')
   .addOption(
     new Option('--format <format>', 'Output format')
       .choices(['text', 'json'])
@@ -1282,15 +1286,39 @@ export const doctorCommand = new Command('doctor')
       workspace: string;
       socket?: string;
       format: string;
+      json?: boolean;
     }) => {
-      const json = options.format === 'json';
+      const json = options.json === true || options.format === 'json';
       const workspace = path.resolve(options.workspace);
       const monitorsDir = options.dir
         ? path.resolve(options.dir)
         : workspaceMonitorsDir(workspace);
 
+      const state = readLocalState(workspace);
+      const dataRoot = resolveDataRootInfo();
+      const dataRootRealPath = resolvePathIdentity(
+        dataRoot.path,
+        environmentSystem.realpath,
+      );
+      let environment = collectEnvironment({
+        argv: process.argv,
+        cliRealPath: loadedCliPath,
+        env: process.env,
+        dataRoot,
+        dataRootRealPath,
+        localState: state,
+        cliVersion: getCliVersion(),
+        daemonVersion: undefined,
+        channelVersion: undefined,
+        ...environmentSystem,
+      });
+      const reportDoctorError = (message: string): void => {
+        if (json) console.log(JSON.stringify({ error: message, environment }));
+        else
+          console.error(`${renderEnvironment(environment)}\nError: ${message}`);
+        process.exitCode = 1;
+      };
       try {
-        const state = readLocalState(workspace);
         const dbPath = resolveWorkspaceDbPath(workspace, state);
         // Resolve the socket the same way manual daemon commands do — an enabled
         // workspace's persisted socket reaches the same daemon the plugin uses —
@@ -1299,6 +1327,24 @@ export const doctorCommand = new Command('doctor')
           resolveManualDaemonSocketPath(options.socket, workspace) ??
             options.socket,
         );
+        const derivedSocket = resolveSocketPath(
+          workspacePaths(workspace).socket,
+        );
+        environment = collectEnvironment({
+          argv: process.argv,
+          cliRealPath: loadedCliPath,
+          env: process.env,
+          dataRoot,
+          dataRootRealPath,
+          localState: state,
+          cliVersion: getCliVersion(),
+          daemonVersion: undefined,
+          channelVersion: undefined,
+          socketPath,
+          dbPath,
+          derivedSocket,
+          ...environmentSystem,
+        });
 
         // Prefer the LIVE daemon's own connection when one is reachable
         // (issue #373): a separate reader connection opened fresh against the
@@ -1322,9 +1368,8 @@ export const doctorCommand = new Command('doctor')
         } catch (error) {
           if (!(error instanceof DaemonConnectionError)) throw error;
           if (error.requestSent) {
-            reportError(
+            reportDoctorError(
               `The selected daemon did not reply after the request was sent. ${error.message}`,
-              json,
             );
             return;
           }
@@ -1440,6 +1485,7 @@ export const doctorCommand = new Command('doctor')
           ),
         );
 
+        const diagnosedCli = environment.binary.resolved;
         const health = computeTransportHealth({
           workspacePath: workspace,
           workspaceEnabled: state.enabled,
@@ -1475,6 +1521,18 @@ export const doctorCommand = new Command('doctor')
           diagnoses,
           diagnosisUnavailableSessionIds: unavailableSessionIds,
           cliVersion: getCliVersion(),
+          ...(diagnosedCli
+            ? {
+                expectedCli: {
+                  path: diagnosedCli,
+                  matches: (recordedPath: string) =>
+                    resolvePathIdentity(
+                      recordedPath,
+                      environmentSystem.realpath,
+                    ) === diagnosedCli,
+                },
+              }
+            : {}),
           // Supplied by the caller, not read inside `computeTransportHealth`
           // (issue #425 review): the function's own doc claims purity ("every
           // value is passed in"), but reading `os.homedir()`/`resolveDataRoot()`
@@ -1483,6 +1541,8 @@ export const doctorCommand = new Command('doctor')
           // `socketPath` above.
           expectedHome: os.homedir(),
           expectedDataRoot: resolveDataRoot(),
+          resolveDataRootIdentity: (root) =>
+            resolvePathIdentity(root, environmentSystem.realpath),
           now: new Date(),
         });
         const hasActiveLeadSession = activeLeadSessions.length > 0;
@@ -1495,6 +1555,33 @@ export const doctorCommand = new Command('doctor')
           ),
         );
 
+        environment = collectEnvironment({
+          argv: process.argv,
+          cliRealPath: loadedCliPath,
+          env: process.env,
+          dataRoot,
+          dataRootRealPath,
+          localState: state,
+          cliVersion: getCliVersion(),
+          daemonVersion: daemonRunning ? report.daemonVersion : undefined,
+          daemonBinary: daemonRunning ? report.daemonBinary : undefined,
+          daemonDataRoot: daemonRunning ? report.daemonDataRoot : undefined,
+          daemonDbPath: daemonRunning ? report.daemonDbPath : undefined,
+          socketPath,
+          dbPath,
+          derivedSocket,
+          channelVersion: health.transports.find(
+            (transport) => transport.name === 'channel',
+          )?.version,
+          ...environmentSystem,
+        });
+
+        for (const { code, detail, remediation } of environment.findings) {
+          if (isDaemonProvenanceMismatch(code)) {
+            checks.push({ name: code, status: 'fail', detail, remediation });
+          }
+        }
+
         console.log(
           json
             ? toJson(
@@ -1505,6 +1592,7 @@ export const doctorCommand = new Command('doctor')
                 daemonRunning,
                 socketPath,
                 health,
+                environment,
               )
             : renderText(
                 report,
@@ -1513,6 +1601,7 @@ export const doctorCommand = new Command('doctor')
                 daemonRunning,
                 socketPath,
                 health,
+                environment,
               ),
         );
 
@@ -1526,7 +1615,7 @@ export const doctorCommand = new Command('doctor')
             : error instanceof Error
               ? error.message
               : String(error);
-        reportError(message, json);
+        reportDoctorError(message);
       }
     },
   );

@@ -55,7 +55,7 @@ it.skipIf(process.platform !== 'darwin')(
       expect(stat.mode & 0o777n).toBe(0o600n);
       expect(String(stat.dev)).toBe(token.device);
       expect(String(stat.ino)).toBe(token.inode);
-      const sql = new Database(`${db}.commands.sqlite`);
+      const sql = new Database(db);
       try {
         // A second connection observes the complete row even if capture refuses
         // next, without spawned() ever recording a numeric hint.
@@ -88,7 +88,7 @@ it.skipIf(process.platform !== 'darwin')(
     const root = mkdtempSync(path.join(tmpdir(), 'am-gap-'));
     const db = path.join(root, 'db');
     const journal = CommandProcessJournal.open(db, root);
-    const sql = new Database(`${db}.commands.sqlite`);
+    const sql = new Database(db);
     sql.exec(
       "CREATE TRIGGER refuse_life BEFORE INSERT ON command_lives BEGIN SELECT RAISE(ABORT, 'injected admission crash'); END",
     );
@@ -152,7 +152,7 @@ it
     const db = path.join(root, 'db');
     const directory = `${db}.commands.sqlite.tokens`;
     const journal = CommandProcessJournal.open(db, root);
-    const sql = new Database(`${db}.commands.sqlite`);
+    const sql = new Database(db);
     let reserved = '';
     const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
     vi.mocked(fsyncSync).mockImplementation((fd) => {
@@ -224,7 +224,7 @@ it.skipIf(process.platform !== 'darwin')(
     const db = path.join(root, 'db');
     const directory = `${db}.commands.sqlite.tokens`;
     const journal = CommandProcessJournal.open(db, root);
-    const sql = new Database(`${db}.commands.sqlite`);
+    const sql = new Database(db);
     sql.exec(
       "CREATE TRIGGER fail_after_life AFTER INSERT ON command_lives BEGIN SELECT RAISE(FAIL, 'injected retained INSERT'); END",
     );

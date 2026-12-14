@@ -140,10 +140,3 @@ is authoritative; this page is a quick index, not the contract.
   desktop) must satisfy under the `AgentRuntimeAdapter` contract, and the classification of which
   parts of [006](./006-agent-integration.md) are host-generic vs Claude-specific.
   [006 §11](./006-agent-integration.md). (AP3, AP6)
-
-## Legacy
-
-- **Inbox item** — A record in the _separate_ legacy inbox state machine
-  (`queued → acked → in-progress → completed|failed → archived`), exposed via
-  `agentmonitors inbox …`. **Not** the authoritative runtime delivery path.
-  [002 §12](./002-runtime-delivery.md). (AP2)

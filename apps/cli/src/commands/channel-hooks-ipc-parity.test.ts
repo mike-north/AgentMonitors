@@ -12,13 +12,9 @@
  * tool handler and the channel's outbound push share daemon IPC with the
  * hooks-only `events ack` and `hook deliver` CLI commands.
  *
- * That shared plumbing is what makes the hooks-only lifecycle proven in
- * `cli.integration.test.ts` a genuine substitute for the MCP tool's
- * capability — not just a superficially similar command: both transports
- * drive the identical daemon IPC methods (`events.ack`, `hook.reserve`,
- * `hook.commit`, and `hook.release`),
- * exactly as 006 §2's "realization" note describes ("the transport boundary
- * is the daemon IPC surface, not a new core type").
+ * Both transports use `events.ack`, `hook.reserve`, `hook.commit`, and
+ * `hook.release`. Channel delivery drives these methods through the CLI
+ * delivery driver (006 §2.2).
  *
  * @see docs/specs/006-agent-integration.md §2 and §4.3 (the agentmon_ack tool)
  */
@@ -39,6 +35,10 @@ const EVENTS_SOURCE = readFileSync(
   'utf-8',
 );
 const HOOK_SOURCE = readFileSync(path.resolve(__dirname, 'hook.ts'), 'utf-8');
+const DRIVER_SOURCE = readFileSync(
+  path.resolve(__dirname, '../delivery-core.ts'),
+  'utf-8',
+);
 
 /** True if `source` imports `name` from the shared runtime-client module. */
 function importsFromRuntimeClient(source: string, name: string): boolean {
@@ -49,21 +49,17 @@ function importsFromRuntimeClient(source: string, name: string): boolean {
 
 describe('agentmon_ack MCP tool vs. hooks-only CLI: shared daemon-IPC plumbing (static, issue #270)', () => {
   it('both transports delegate sized reservations to the same function', () => {
-    for (const [file, source] of [
-      ['hook.ts', HOOK_SOURCE],
-      ['channel.ts', CHANNEL_SOURCE],
-    ]) {
-      expect(source, file).toMatch(
-        /import\s*\{[^}]*\breserveSizedDelivery\b[^}]*\}\s*from\s*'\.\.\/reserve-sized-delivery\.js'/,
-      );
-      expect(source, file).toMatch(/\breturn\s+reserveSizedDelivery\s*\(/);
-      expect(source, file).not.toMatch(
-        /preview(?:SettledHighDelivery|CoalescedReminder)Client/,
-      );
-    }
+    expect(HOOK_SOURCE).toMatch(/\breturn\s+reserveSizedDelivery\s*\(/);
+    expect(CHANNEL_SOURCE).toMatch(/\brunDeliveryCycle\s*\(/);
+    expect(CHANNEL_SOURCE).toMatch(/\bsocketDeliveryReservationSource\s*\(/);
+    expect(DRIVER_SOURCE).toMatch(/\breserveSizedDeliveryForSelection\s*\(/);
+
     const reservationSource = readFileSync(
       path.resolve(__dirname, '../reserve-sized-delivery.ts'),
       'utf-8',
+    );
+    expect(reservationSource).toMatch(
+      /\breturn\s+reserveSizedDeliveryForSelection\s*\(/,
     );
     for (const name of [
       'previewSettledHighDeliveryClient',
@@ -91,34 +87,13 @@ describe('agentmon_ack MCP tool vs. hooks-only CLI: shared daemon-IPC plumbing (
     expect(EVENTS_SOURCE).toMatch(/await\s+acknowledgeEventsClient\s*\(/);
   });
 
-  it('the channel push loop and `hook deliver` (both channel.ts and hook.ts) reserve/validate/commit — both reduce to the same core delivery decision (issue #300, issue #442 rounds 8-9)', () => {
-    // The channel no longer claims BEFORE it pushes (that was the delivery-loss
-    // bug, issue #300): it RESERVES, pushes, then COMMITS on success (or
-    // RELEASES on a failed push). reserve/commit are the deferred form of the
-    // hook's `hook.claim` — both reduce to the one core decide/apply — so
-    // capability parity (006 §6.1) still holds: same daemon, same delivery
-    // decision, different surface.
+  it('channel and hook output share the daemon reservation protocol', () => {
+    // Reservation and commit share the runtime delivery decision (006 §4.5.1).
     expect(
       importsFromRuntimeClient(CHANNEL_SOURCE, 'commitDeliveryClient'),
     ).toBe(true);
-    expect(
-      importsFromRuntimeClient(CHANNEL_SOURCE, 'releaseDeliveryClient'),
-    ).toBe(true);
-    expect(CHANNEL_SOURCE).not.toMatch(/reserveDeliveryClient/);
-    expect(CHANNEL_SOURCE).toMatch(/await\s+commitDeliveryClient\s*\(/);
-    expect(CHANNEL_SOURCE).toMatch(/releaseDeliveryClient\s*\(/);
-
-    // The channel MUST NOT claim before surfacing — the removed bug.
+    expect(CHANNEL_SOURCE).toMatch(/commitDeliveryClient\s*\(/);
     expect(CHANNEL_SOURCE).not.toMatch(/claimDeliveryClient/);
-
-    // `hook deliver` (the CLI command a Claude Code hook actually invokes) no
-    // longer claims directly either (issue #442, PR #442 round-8/round-9
-    // review): it reserves, re-validates fit AND the candidate-growth race,
-    // renders, WRITES, and only then commits — mirroring the channel's
-    // reserve → push → commit ordering so a render/write failure can still be
-    // recovered by releasing (nothing durably claimed) instead of losing a
-    // delivery behind an already-applied commit.
-    // The unsized branch shares reservation cleanup while keeping its lifecycle.
     expect(HOOK_SOURCE).toMatch(/await\s+reserveDeliveryWithCleanup\s*\(/);
     expect(importsFromRuntimeClient(HOOK_SOURCE, 'commitDeliveryClient')).toBe(
       true,
@@ -126,10 +101,7 @@ describe('agentmon_ack MCP tool vs. hooks-only CLI: shared daemon-IPC plumbing (
     expect(HOOK_SOURCE).toMatch(/commitDeliveryClient\s*\(/);
     expect(HOOK_SOURCE).toMatch(/releaseWithinHookDeadline\(sized\.release\)/);
 
-    // Only the manual, single-shot `hook claim` subcommand (a human-invoked
-    // debugging aid, not the hook-wired `deliver` path) still calls
-    // `claimDeliveryClient` directly — it has no fallible surface (no push,
-    // no render-then-write step) to defer a commit behind.
+    // The manual `hook claim` command applies the claim directly (005 §12).
     expect(importsFromRuntimeClient(HOOK_SOURCE, 'claimDeliveryClient')).toBe(
       true,
     );

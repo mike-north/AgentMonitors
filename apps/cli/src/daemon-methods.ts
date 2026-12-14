@@ -9,6 +9,8 @@ import {
 } from '@agentmonitors/core';
 import { z } from 'zod';
 import type { CodexSessionDeliveryStatus } from './codex-delivery.js';
+import { getCliVersion, loadedCliPath } from './cli-version.js';
+import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
 import {
   deliveryClaimReply,
   deliveryEventReply,
@@ -125,6 +127,18 @@ const hookClaimParamsSchema = z.object({
 const hookPreviewParamsSchema = z.object({
   sessionId: z.string(),
 });
+const hookDeliverySelectionParamsSchema = hookClaimParamsSchema
+  .pick({ sessionId: true, lifecycle: true })
+  .extend({ includeDirectPosts: z.boolean() });
+const hookReserveSelectedParamsSchema =
+  hookDeliverySelectionParamsSchema.extend({
+    maxEvents: hookClaimParamsSchema.shape.maxEvents,
+    eventIds: z.array(z.string()).optional(),
+    expectedReminder: deliveryClaimReply
+      .refine((claim) => claim.mode === 'delivery' && claim.events.length === 0)
+      .nullable()
+      .optional(),
+  });
 // Reserve → commit/release: the atomic surfacing protocol (006 §4, issue #300).
 // `hook.reserve` shares `hook.claim`'s params (it renders the same claim but
 // defers marking it claimed); `hook.commit`/`hook.release` carry the opaque
@@ -160,6 +174,16 @@ const monitorExplainParamsSchema = z.object({
   historyLimit: z.number().int().positive().optional(),
   eventLimit: z.number().int().positive().optional(),
 });
+const verifyTimingParamsSchema = z.object({
+  monitorId: z.string().min(1),
+  workspacePath: z.string().min(1),
+});
+const verifyTimingReply = z
+  .object({
+    intervalMs: z.number().nonnegative().nullable(),
+    pollMs: z.number().int().positive(),
+  })
+  .nullable();
 // Operator repair of one terminal materialization retry (005 `monitor retry`).
 // The route is required: a retry is only repaired through the exact
 // workspace/monitor it was admitted in, never by id alone.
@@ -207,10 +231,23 @@ const doctorReportParamsSchema = z.object({
   historyLimit: z.number().int().positive().optional(),
 });
 
+/** Startup configuration of the loop that acquires observations. @internal */
+export interface DaemonObservationLoop {
+  monitorsDir: string;
+  workspacePath: string;
+  pollMs: number;
+}
+
 interface DispatchContext {
   runtime: AgentMonitorRuntime;
+  /** Database identity captured when composing the serving runtime. */
+  dbPath?: string | undefined;
+  /** Data root identity captured when the serving process starts. */
+  dataRoot?: string;
+  startupCliPathForTest?: string | undefined;
   stop: () => void;
   reapAfterMs: number;
+  observationLoop: DaemonObservationLoop | undefined;
   codexDeliveryStatus:
     | ((
         session: ReturnType<AgentMonitorRuntime['openSession']>,
@@ -439,6 +476,44 @@ export const daemonMethods = {
         params.maxEvents,
       ),
   ),
+  'hook.reserveSelected': method(
+    hookReserveSelectedParamsSchema,
+    deliveryReservationReply.nullable(),
+    (
+      {
+        sessionId,
+        lifecycle,
+        maxEvents,
+        includeDirectPosts,
+        eventIds,
+        expectedReminder,
+      },
+      { runtime },
+    ) =>
+      runtime.reserveDelivery(sessionId, lifecycle, maxEvents, {
+        includeDirectPosts,
+        ...(eventIds === undefined ? {} : { eventIds }),
+        ...(expectedReminder === undefined ? {} : { expectedReminder }),
+      }),
+  ),
+  'hook.previewSelected': method(
+    hookDeliverySelectionParamsSchema.extend({
+      touchSessionWhenIdle: z.boolean().optional(),
+    }),
+    deliveryClaimReply.nullable(),
+    (
+      {
+        sessionId,
+        lifecycle,
+        includeDirectPosts,
+        touchSessionWhenIdle = false,
+      },
+      { runtime },
+    ) =>
+      runtime.previewDelivery(sessionId, lifecycle, includeDirectPosts, {
+        touchSessionWhenIdle,
+      }),
+  ),
   'hook.preparePosts': method(
     hookPreparePostsParamsSchema,
     z.boolean(),
@@ -520,6 +595,31 @@ export const daemonMethods = {
         : { workspacePath: params.workspacePath }),
     }),
   ),
+  'verify.timing': method(
+    verifyTimingParamsSchema,
+    verifyTimingReply,
+    async ({ monitorId, workspacePath }, { runtime, observationLoop }) => {
+      if (observationLoop?.workspacePath !== workspacePath) return null;
+      const { monitorsDir, pollMs } = observationLoop;
+      const report = await runtime.explainMonitor({
+        monitorId,
+        monitorsDir,
+        workspacePath,
+        historyLimit: 1,
+        eventLimit: 1,
+      });
+      const scheduling = report.stages.find(
+        (stage) => stage.id === 'scheduling',
+      );
+      if (scheduling?.status !== 'ok' || !scheduling.details) return null;
+      const timing = verifyTimingReply.safeParse({
+        // A successful cron scheduling stage has no fixed interval.
+        intervalMs: scheduling.details['nextPollMs'] ?? null,
+        pollMs,
+      });
+      return timing.success ? timing.data : null;
+    },
+  ),
   'retry.rearm': method(
     retryRearmParamsSchema,
     retryRepairReply,
@@ -569,15 +669,37 @@ export const daemonMethods = {
   'doctor.report': method(
     doctorReportParamsSchema,
     doctorReply,
-    async (params, { runtime, codexDeliveryStatus }) => {
+    async (
+      params,
+      {
+        runtime,
+        codexDeliveryStatus,
+        dbPath,
+        dataRoot = resolvePathIdentity(resolveDataRoot()),
+        startupCliPathForTest,
+      },
+    ) => {
       const report = await runtime.doctorReport({
         monitorsDir: params.monitorsDir,
         workspacePath: params.workspacePath,
         ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
       });
-      if (!codexDeliveryStatus) return report;
+      const invoked = process.argv[1];
+      // The built CLI always reports its own loaded entry.
+      const daemonBinary =
+        loadedCliPath ??
+        startupCliPathForTest ??
+        (invoked ? resolvePathIdentity(invoked) : undefined);
+      const daemonEnvironment = {
+        daemonVersion: getCliVersion(),
+        daemonDataRoot: dataRoot,
+        ...(daemonBinary ? { daemonBinary } : {}),
+        ...(dbPath ? { daemonDbPath: dbPath } : {}),
+      };
+      if (!codexDeliveryStatus) return { ...report, ...daemonEnvironment };
       return {
         ...report,
+        ...daemonEnvironment,
         codexDelivery: report.leadSessions
           .filter(
             (session) =>

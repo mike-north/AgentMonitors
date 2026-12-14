@@ -20,7 +20,14 @@ Section §13 (the cursor protocol) remains a normative **target** rule that is n
 
 ## 2. Source Contract
 
-Every source plugin **MUST** implement the `ObservationSource` interface. The required members are: `name`, `scopeSchema`, and `observe(config, context)`. A source **MAY** also declare `stateful` and `watch(config, context)`. The runtime drives `observe()` on the tick loop for every source, and additionally drives `watch()` continuously for sources that implement it (NP4); a watched monitor is driven only by its watcher (the tick loop skips its `observe()`). No bundled source opts into `watch()` today, but the execution path exists and is exercised end-to-end.
+Every source plugin **MUST** implement the `ObservationSource` interface. The required members
+are `name`, `scopeSchema`, and `observe(config, context)`. A source **MAY** also declare
+`defaultPollMs`, `stateful`, and `watch(config, context)`. A plugin with a pull-driven watcher opts in by
+declaring `watchMode: 'pull'` and **MUST** limit target acquisition to iterator pulls.
+A source that omits `watchMode` or declares `watchMode: 'push'` can manage its own subscription
+and yield batches as they arrive.
+Both modes **MUST** stop promptly on abort. The runtime drives `observe()` on the tick loop for
+sources without `watch()` (NP4, 002 §2.3). No bundled source implements `watch()` today.
 
 ### 2.1 TypeScript types
 
@@ -38,13 +45,15 @@ import type {
 
 The interface definition (verified: `libs/core/src/observation/types.ts`):
 
-| Member                     | Kind                               | Required | Description                                                                                                                 |
-| -------------------------- | ---------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `name`                     | `readonly string`                  | Yes      | Unique kebab-case plugin name. Matches `watch.type` in `MONITOR.md`.                                                        |
-| `scopeSchema`              | `readonly JsonSchema`              | Yes      | JSON Schema fragment describing this source's per-source config (the `watch:` block minus `type`).                          |
-| `stateful`                 | `readonly boolean?`                | No       | If `true`, the first successful call establishes a baseline (PP6). Defaults to `false` when absent.                         |
-| `observe(config, context)` | `Promise<ObservationResult>`       | Yes      | One-shot observation: check for changes and return any observations.                                                        |
-| `watch?(config, context)`  | `AsyncIterable<ObservationResult>` | No       | Optional continuous watch mode, driven by the runtime for sources that implement it (NP4). Stops on `context.signal` abort. |
+| Member                     | Kind                               | Required | Description                                                                                                            |
+| -------------------------- | ---------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `name`                     | `readonly string`                  | Yes      | Unique kebab-case plugin name. Matches `watch.type` in `MONITOR.md`.                                                   |
+| `scopeSchema`              | `readonly JsonSchema`              | Yes      | JSON Schema fragment describing this source's per-source config (the `watch:` block minus `type`).                     |
+| `defaultPollMs`            | `readonly number?`                 | No       | Finite, positive interval rounded up to whole milliseconds. Five-minute fallback (002 §2.1).                           |
+| `stateful`                 | `readonly boolean?`                | No       | If `true`, the first successful call establishes a baseline (PP6). Defaults to `false` when absent.                    |
+| `observe(config, context)` | `Promise<ObservationResult>`       | Yes      | One-shot observation: check for changes and return any observations.                                                   |
+| `watchMode`                | `readonly ('pull' \| 'push')?`     | No       | Chooses pull-driven watching or a push subscription. Defaults to push.                                                 |
+| `watch?(config, context)`  | `AsyncIterable<ObservationResult>` | No       | Supplies finite batches through runtime-paced pulls or a source-managed subscription. Stops on `context.signal` abort. |
 
 `JsonSchema` is typed as `Record<string, unknown>`, making it a plain object describing a JSON Schema fragment.
 
@@ -425,10 +434,9 @@ action writes files that would otherwise match the watched glob; for example,
 `plugins/source-file-fingerprint/src/schema-parity.test.ts` ("valid bare-string ignore exclude glob
 (shorthand)").
 
-`interval` is the per-monitor observe interval: the runtime calls `file-fingerprint` only when this
-monitor is due. If omitted, the effective default is approximately `30s`. Authors tune it with
-`watch.interval`; this is distinct from the daemon `--poll-ms` loop-wake interval, which controls
-how often the daemon checks whether any monitor is due.
+Set `cadence.interval` to control how often the runtime calls `file-fingerprint`. The default
+is 30 seconds, and the runtime accepts the legacy `watch.interval` alias. The daemon's
+`--poll-ms` controls how often it checks which monitors are due.
 
 ### 3.2 Behavior
 
@@ -745,10 +753,9 @@ The following test scenarios cover the sigil-based glob scope feature:
 > `observe()` only (§3.2). These rules MUST be moved to _current_ status with `verified:`
 > references when the feature ships (process: [004 §5–6](./004-validation-testing.md)).
 
-`file-fingerprint` **MUST** implement `watch()` and opt into the existing continuous-watch contract
-(§2, G5/NP4). Watch mode is the **default change-detection mechanism for long-lived
-`file-fingerprint` monitors**; the `interval` field becomes a fallback-only knob used when the
-watcher cannot be initialized (see §3.9).
+`file-fingerprint` **MUST** implement `watch()` and declare `watchMode: 'pull'` (§2, G5/NP4).
+Watch mode is the **default change-detection mechanism for long-lived `file-fingerprint`
+monitors**. Monitor cadence governs target reads in both watch and poll mode (see §3.9).
 
 The watcher MUST be implemented via **`@parcel/watcher`** (auto mode by default). `@parcel/watcher`
 is an in-process N-API native addon that transparently uses the most capable backend available
@@ -840,8 +847,7 @@ Two distinct failure policies apply depending on whether `backend` is `auto` or 
 If watcher initialization fails under `auto` (e.g., the filesystem is a network mount that does
 not deliver events, or `@parcel/watcher` cannot load its native addon), the source MUST:
 
-1. Fall back to the `observe()`-based poll path (using the `interval` field as the poll cadence, or
-   the default 30s if omitted).
+1. Fall back to `observe()` on the configured monitor cadence (default 30 seconds).
 2. Surface a **loud warning** on the monitor — visible in `agentmonitors monitor explain` output —
    describing that watch mode is unavailable and the monitor is polling instead.
 
@@ -929,7 +935,8 @@ watch:
 Required field: `url` (string). Important optional fields: `method`, `headers`, `interval`, `auth`, `timeout`
 (request/body deadline, default `30s` — see §4.9), `change-detection`.
 
-`interval` is declared in the scope schema with pattern `^\d+[smhd]$` but is used by the scheduling engine, not by the plugin directly (verified: scope schema comment at `plugins/source-api-poll/src/index.ts` line 131).
+The top-level `cadence` configures the observation interval or cron. The runtime also accepts
+legacy `watch.interval`. `api-poll` defaults to five minutes (001 §3.1).
 
 `method` defaults to `GET` in the schema and in the `fetch` call if absent from config.
 
@@ -1274,7 +1281,10 @@ watch:
   label: Daily review
 ```
 
-Required field: `cron` (string). Optional fields: `timezone` (string), `label` (string).
+Optional source field: `label` (string). The source emits a tick when called. Its monitor
+can set an interval or cron through `cadence`, and defaults to a five-minute interval. Legacy
+`watch.cron` and `watch.timezone` remain supported by the runtime and carry through to
+the historical observation metadata.
 
 ### 5.2 Behavior
 
@@ -1282,11 +1292,17 @@ The `schedule` source does **not** declare `stateful`, so it defaults to statele
 
 The source does not decide when it is due — that is the runtime's responsibility. Whenever `observe()` is called, it emits **exactly one observation** (verified: `plugins/source-schedule/src/index.ts` lines 59–77):
 
+With legacy `watch.cron`:
+
 - `title` and `summary`: `label` if provided, otherwise `"Scheduled trigger: <cron>"`
 - `payload`: `{ cron, timezone: timezone ?? 'UTC' }`
 - `objectKey`: `<cron>`
 - `queryScope`: `{ cron: <cron>, timezone: <resolved-timezone> }`
 - `snapshot`: `{ cron, timezone: <resolved-timezone>, triggeredAt: context.now.toISOString() }`
+
+Without legacy cron metadata, the title and summary use `label` or `"Scheduled trigger"`.
+The object key is `tick`, payload and query scope are empty objects, and the snapshot
+contains `triggeredAt`.
 
 `timezone` resolves to `'UTC'` when not provided in config. There is no IANA timezone validation in the plugin itself — the scheduling engine owns timezone interpretation.
 
@@ -1320,6 +1336,8 @@ watch:
 ```
 
 Required field: `paths` (array of strings — path prefixes or globs passed to `git diff -- <paths>`). Optional fields: `branch` (string, git ref to resolve; defaults to `HEAD`), `cwd` (string, repository working directory for all git calls).
+
+`incoming-changes` defaults to a 30-second observation interval (001 §3.1).
 
 ### 6.2 Behavior
 
@@ -1529,16 +1547,16 @@ watch:
     strategy: json-diff
 ```
 
-| Field                           | Type             | Required | Default         | Description                                                                                                                                                            |
-| ------------------------------- | ---------------- | -------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `command`                       | `string[]`       | Yes      | —               | Argv array; `command[0]` is the executable (resolved via `PATH`). `minItems: 1`.                                                                                       |
-| `interval`                      | duration string  | No       | runtime default | Poll cadence hint; owned by the scheduling engine, same as `api-poll`.                                                                                                 |
-| `cwd`                           | `string`         | No       | see below       | Working directory for the child process.                                                                                                                               |
-| `env`                           | `object<string>` | No       | `{}`            | Literal env vars merged over the inherited daemon environment.                                                                                                         |
-| `timeout`                       | duration string  | No       | `30s`           | Wall-clock limit; expiry is an **execution failure** (§11.5). Parsed via core's shared `parseOperationTimeoutMs` (§4.9) — a zero-length value (`"0s"`, …) is rejected. |
-| `key`                           | `string`         | No       | joined argv     | Overrides the observation `objectKey` (§11.4).                                                                                                                         |
-| `change-detection.strategy`     | enum             | No       | `text-diff`     | `text-diff` \| `json-diff` \| `exit-code` (§11.3).                                                                                                                     |
-| `change-detection.ignore-paths` | `string[]`       | No       | `[]`            | Plain `json-diff` paths removed before comparison (§11.3).                                                                                                             |
+| Field                           | Type             | Required | Default     | Description                                                                                                                                                            |
+| ------------------------------- | ---------------- | -------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command`                       | `string[]`       | Yes      | —           | Argv array; `command[0]` is the executable (resolved via `PATH`). `minItems: 1`.                                                                                       |
+| `interval`                      | duration string  | No       | `30s`       | Legacy poll interval. Set top-level `cadence` to control how often the monitor observes.                                                                               |
+| `cwd`                           | `string`         | No       | see below   | Working directory for the child process.                                                                                                                               |
+| `env`                           | `object<string>` | No       | `{}`        | Literal env vars merged over the inherited daemon environment.                                                                                                         |
+| `timeout`                       | duration string  | No       | `30s`       | Wall-clock limit; expiry is an **execution failure** (§11.5). Parsed via core's shared `parseOperationTimeoutMs` (§4.9) — a zero-length value (`"0s"`, …) is rejected. |
+| `key`                           | `string`         | No       | joined argv | Overrides the observation `objectKey` (§11.4).                                                                                                                         |
+| `change-detection.strategy`     | enum             | No       | `text-diff` | `text-diff` \| `json-diff` \| `exit-code` (§11.3).                                                                                                                     |
+| `change-detection.ignore-paths` | `string[]`       | No       | `[]`        | Plain `json-diff` paths removed before comparison (§11.3).                                                                                                             |
 
 **`cwd` resolution** (issue #444 review, finding 826): an **absolute** `cwd` is used as-is, unchanged.
 A **relative** `cwd` resolves against the runtime workspace/config root for a project monitor — the

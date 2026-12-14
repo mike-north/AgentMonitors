@@ -7,7 +7,7 @@ import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { parseMonitor } from '../parser/parse-monitor.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
@@ -158,6 +158,7 @@ Inspect.
       async observe() {
         return { observations: [] };
       },
+      watchMode: 'pull',
       async *watch(_config, { signal }) {
         yield { observations: [{ title: 'Accepted' }] };
         if (!signal.aborted) {
@@ -239,6 +240,7 @@ for (const method of ['doctorReport', 'explainMonitor'] as const) {
 name: Held
 watch:
   type: test-held
+  interval: 0s
 urgency: normal
 notify:
   strategy: debounce
@@ -260,6 +262,7 @@ Inspect.
       async observe() {
         return { observations: [] };
       },
+      watchMode: 'pull',
       async *watch(_config, { signal }) {
         const aborted = new Promise<void>((resolve) =>
           signal.addEventListener('abort', () => resolve(), { once: true }),
@@ -1194,7 +1197,7 @@ it('reports invalid captured pacing before the next tick refuses reconciliation'
   }
 });
 
-it('recognizes that a valid pacing edit drains held work before a scheduling error', async () => {
+it('retains held work when a pacing edit has invalid cadence', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(now);
   const workspace = path.join(process.env.HOME ?? '', 'workspace');
@@ -1248,17 +1251,16 @@ Inspect.
     const hold = doctor.heldNotifyWork?.[0];
     expect(hold).toMatchObject({
       observations: 1,
-      blockedByDefinition: false,
-      releaseBarrier: 'none',
+      blockedByDefinition: true,
+      releaseBarrier: 'definition-rejected',
     });
     expect(
       explain.stages.find((stage) => stage.id === 'notify')?.details,
     ).toEqual(hold);
-    // Notify reconciliation commits the old batch before schedule evaluation.
     const tick = await runtime.tick(dir, workspace);
-    expect(tick.emittedEventIds).toHaveLength(1);
-    expect(tick.erroredObservations).toHaveLength(1);
-    expect((await runtime.doctorReport(input)).heldNotifyWork).toEqual([]);
+    expect(tick.emittedEventIds).toEqual([]);
+    expect(tick.skippedMonitors).toHaveLength(1);
+    expect((await runtime.doctorReport(input)).heldNotifyWork).toEqual([hold]);
   } finally {
     db.$client.close();
     vi.useRealTimers();

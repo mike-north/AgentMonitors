@@ -14,7 +14,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   ObservationResult,
@@ -54,7 +54,7 @@ function writeMonitor(
   mkdirSync(dir, { recursive: true });
   writeFileSync(
     path.join(dir, 'MONITOR.md'),
-    `---\nname: Shape monitor\nwatch:\n  type: ${sourceName}\nurgency: normal\n${frontmatter}---\nHandle it.\n`,
+    `---\nname: Shape monitor\nwatch:\n  type: ${sourceName}\n  interval: 30s\nurgency: normal\n${frontmatter}---\nHandle it.\n`,
     'utf-8',
   );
   return monitorsDir;

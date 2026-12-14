@@ -35,6 +35,7 @@ import {
   workspaceDaemonBinding,
 } from '../workspace-daemon-boot.js';
 import { readHookPayload } from '../hook-payload.js';
+import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
   renderMonitoringDisabledAdvisory,
   type HookDeliveryOutput,
@@ -277,11 +278,11 @@ export async function runSessionStartAction(
       : undefined;
   // Both hosts supply identity and workspace through the hook JSON on stdin.
   const payload = await deadlineWait(
-    readHookPayload(host === 'codex' ? 500 : undefined),
+    readHookPayload(host === 'codex' ? 500 : undefined, host),
   );
   if (host === 'codex' && payload.hook_event_name !== 'SessionStart') return;
   const hostSessionId = payload.session_id;
-  if (!hostSessionId) return; // not a Claude session; nothing to do
+  if (!hostSessionId) return; // Session lifecycle work requires a host identity.
 
   const workspacePath =
     payload.cwd ??
@@ -321,6 +322,11 @@ export async function runSessionStartAction(
       }
     }
     return;
+  }
+
+  if (host === 'claude') {
+    // The channel uses this path to locate host confirmation (006 §4.5.2).
+    recordHostTranscriptPath(hostSessionId, payload.transcript_path);
   }
 
   if (host === 'codex' && !background && startedAt !== undefined) {

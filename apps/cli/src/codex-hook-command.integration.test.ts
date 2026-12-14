@@ -1,4 +1,5 @@
 /** Exercise the built CLI's persisted commands under the host's shell and PATH. */
+import { doctorTestEnv } from './doctor-environment.test-support.js';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -61,7 +62,11 @@ describe('built Codex hook commands', () => {
         spawnSync(
           process.execPath,
           [cli, 'doctor', '--workspace', workspace, '--format', format],
-          { cwd: workspace, env, encoding: 'utf8' },
+          {
+            cwd: workspace,
+            env: doctorTestEnv(env, ['doctor']),
+            encoding: 'utf8',
+          },
         );
       const json = run('json');
       expect(json.stdout).not.toContain(fragment);
@@ -144,7 +149,11 @@ describe('built Codex hook commands', () => {
       const doctor = spawnSync(
         process.execPath,
         [cli, 'doctor', '--workspace', workspace, '--format', 'json'],
-        { cwd: workspace, env, encoding: 'utf8' },
+        {
+          cwd: workspace,
+          env: doctorTestEnv(env, ['doctor']),
+          encoding: 'utf8',
+        },
       );
       const report = JSON.parse(doctor.stdout) as {
         checks: { name: string; status: string; detail: string }[];
@@ -228,7 +237,11 @@ describe('built Codex hook commands', () => {
       const doctor = spawnSync(
         process.execPath,
         [cli, 'doctor', '--workspace', workspace, '--format', 'json'],
-        { cwd: workspace, env, encoding: 'utf8' },
+        {
+          cwd: workspace,
+          env: doctorTestEnv(env, ['doctor']),
+          encoding: 'utf8',
+        },
       );
       const report = JSON.parse(doctor.stdout) as {
         checks: { name: string; status: string; detail: string }[];

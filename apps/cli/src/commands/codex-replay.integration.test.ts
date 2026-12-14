@@ -1,4 +1,5 @@
 /** Replay captured Codex stdin against an isolated workspace and daemon. */
+import { doctorTestEnv } from '../doctor-environment.test-support.js';
 import { spawnSync } from 'node:child_process';
 import {
   mkdtempSync,
@@ -337,7 +338,7 @@ describe('Codex captured hook input', () => {
               cwd: caller,
               encoding: 'utf8',
               timeout: 10_000,
-              env: process.env,
+              env: doctorTestEnv(process.env, ['doctor']),
             },
           );
           if (result.error) throw result.error;

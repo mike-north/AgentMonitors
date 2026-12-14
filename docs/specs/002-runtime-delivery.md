@@ -2,11 +2,11 @@
 
 > **Status:** Draft
 > **Depends on:** [000-principles.md](./000-principles.md), [001-monitor-definition.md](./001-monitor-definition.md)
-> **Covers:** polling, source state, notify dispatch, event materialization, session projection, hook state, delivery lifecycle, daemon IPC, agent adapter contract, legacy inbox relationship, persistence schema
+> **Covers:** polling, source state, notify dispatch, event materialization, session projection, hook state, delivery lifecycle, daemon IPC, agent adapter contract, persistence schema
 
 ## 1. Overview
 
-This document specifies how authored monitors become delivered work signals. It defines the runtime tick loop, monitor scheduling, event persistence, session-aware projection, hook state materialization, delivery claims, the daemon and IPC layer, the agent adapter contract, and the relationship between the runtime event model and the older inbox item model.
+This document specifies how authored monitors become delivered work signals. It defines the runtime tick loop, monitor scheduling, event persistence, session-aware projection, hook state materialization, delivery claims, the daemon and IPC layer, the agent adapter contract, and the database schema.
 
 ### Why a dedicated runtime spec?
 
@@ -22,7 +22,7 @@ The repository's most important behavior lives here: not merely detecting change
 | Session projection and hook state | PP4, AP1, BP2           |
 | Daemon and IPC                    | PP4, AP3                |
 | Agent integration (adapters)      | AP1, AP3                |
-| Legacy inbox split                | AP2                     |
+| Pending work storage              | AP2                     |
 
 ## 1.1 Post-Processing Pipeline Model
 
@@ -71,7 +71,7 @@ Observe → [Compose] → Shape → Pace → ⟦per-recipient seam⟧ → Diff �
 > co-registered recipients still share the single computation.
 >
 > Verified: the per-recipient baseline cursor `session_object_cursor`
-> (`libs/core/src/inbox/schema.ts`, denormalized `baseline_content` for prune-immunity) and the
+> (`libs/core/src/storage/schema.ts`, denormalized `baseline_content` for prune-immunity) and the
 > per-recipient delta `session_event_state.diff_text`. `RuntimeStore.insertEvent`
 > (`libs/core/src/runtime/store.ts`) materializes ONE shared event, then for each projected lead
 > session diffs the shaped artifact against that session's own cursor (seeding a first-time recipient
@@ -115,7 +115,7 @@ recipient's first projected event has no position, and its first claim advances 
 > `libs/core/src/runtime/monotonic-cursor.test.ts` (high before normal, low and recap after newer
 > claims, repeated claims, restart between claims, equal-second tie-break in both claim orders, later-committed event with
 > an earlier observation time, a cursor moved without its position) and
-> `libs/core/src/inbox/db.released-shapes.test.ts` (upgrade of a
+> `libs/core/src/storage/db.released-shapes.test.ts` (upgrade of a
 > released cursor table).
 
 This seam is what makes fan-out cheap: the expensive shared work (acquire, reduce, render, settle)
@@ -651,7 +651,7 @@ adapter boundary); `libs/core/src/runtime/service.ts` — `interpretMaterialized
 for `payload.form: prose` and only when an adapter is injected, `runInterpret` records each
 per-recipient verdict and falls back on failure; `libs/core/src/runtime/store.ts` —
 `recordInterpretDecision` plus the `notInterpretSuppressed` delivery exclusion;
-`libs/core/src/inbox/schema.ts` / `db.ts` — the `session_event_state.interpret_decision /
+`libs/core/src/storage/schema.ts` / `db.ts` — the `session_event_state.interpret_decision /
 interpret_reason / interpret_digest` columns (additive migration). Proven by
 `libs/core/src/runtime/interpret-stage.test.ts` (proof criteria a–e: prose-only invocation,
 substantive→deliver-with-digest, not-substantive→no-delivery-with-explainable-reason,
@@ -946,9 +946,9 @@ observation, leaving baseline and legitimate notify work intact.
 Continuous `watchMonitors()` startup **MUST** apply the same preflight before
 calling `watch()` or reserving a watcher slot. Invalid monitors are excluded from
 the returned handle and reported through `onError` (or stderr when no callback is
-provided), with the same joined diagnostic. Watchers already running keep their
-startup config; live watcher reload is outside this contract. When the rejected scope
-has held work, its admission closes until valid recovery (§4.6).
+provided), with the same joined diagnostic. A rejected edit prevents further source
+acquisition. An already requested batch may finish under its admitted policy. When the
+rejected scope has held work, its admission closes until valid recovery (§4.6).
 
 `monitor explain` **MUST** report a definition failure and `doctor` **MUST** report
 an invalid monitor with the same diagnostic as `validate`. A rejected monitor's outstanding
@@ -967,65 +967,82 @@ boundaries with source side effects, sibling progress, and restart recovery.
 
 ### 2.1 Due scheduling
 
-Default due intervals are:
+An interval monitor is due when its effective interval has elapsed since its last acquisition
+attempt. The runtime **MUST** use the monitor's configured cadence when present, including legacy
+settings (001 §3.1). Otherwise it uses the source's `defaultPollMs` when the value is finite and
+positive, rounded up to whole milliseconds. For example, a plugin default of `1500.5` becomes
+`1501` milliseconds for both the next acquisition and its reported deadline. The bundled source
+defaults are:
 
-| Source class  | Default                                  |
-| ------------- | ---------------------------------------- |
-| `schedule`    | evaluated once per minute                |
-| `api-poll`    | 5 minutes if `scope.interval` is absent  |
-| other sources | 30 seconds if `scope.interval` is absent |
+| Source             | Default interval |
+| ------------------ | ---------------- |
+| `file-fingerprint` | 30 seconds       |
+| `api-poll`         | 5 minutes        |
+| `command-poll`     | 30 seconds       |
+| `incoming-changes` | 30 seconds       |
+| `schedule`         | 5 minutes        |
 
-Verified: `libs/core/src/runtime/service.ts` — constants `DEFAULT_FILE_FINGERPRINT_POLL_MS = 30_000`, `DEFAULT_API_POLL_MS = 300_000` (lines 30–31); `scheduleForMonitor()` (lines 449–488).
+The runtime uses five minutes for any source that omits `defaultPollMs` or declares an invalid
+value. The public `resolveMonitorCadence(frontmatter)` helper resolves authored settings and the
+five-minute fallback. The runtime and `verify` use `resolveMonitorCadenceForSource` to also resolve
+the plugin's default.
 
-If a non-schedule monitor provides a string `scope.interval`, the runtime **MUST** parse it as a duration using `parseDuration` and use the result as the due interval. Verified: `libs/core/src/runtime/service.ts` lines 478–483 (generic interval path).
+Monitors are scheduled independently by workspace, monitor id, and source scope. A target edit
+can start on its own cadence immediately. Returning to a previous target preserves that target's
+acquisition clock. `apps/cli/src/source-cadence.test.ts` checks default and authored intervals for
+each bundled source, HTTP requests from an older API source registered under different names, and
+emissions from a bare schedule. `libs/core/src/runtime/monitor-cadence.test.ts` covers invalid and
+fractional defaults in acquisition and explain output. `apps/cli/src/source-cadence.type-test.ts`
+checks that consumers can pass `resolveMonitorCadence` directly to `Array.map`.
 
-### 2.2 Schedule matching
+### 2.2 Cron scheduling
 
-For schedule monitors: `scope.cron` is interpreted as a five-field cron expression; `scope.timezone` defaults to `UTC` if omitted; malformed cron fields are treated as non-matching (the entire `cronMatchesDate` call returns `false`); a schedule monitor cannot fire more than once in the same minute because the elapsed guard `elapsed >= 60_000` is required in addition to cron-field matching; missed cron windows are not backfilled (BP1). The schedule source itself does not decide whether it is due. The runtime does.
+On each scheduling check a cron monitor can acquire in the current matching minute. The runtime
+allows at most one acquisition per absolute minute, including through clock changes and restarts.
+Adjacent matching minutes are eligible even when less than 60 seconds apart. A check after a
+window closes does not backfill it.
 
-Verified: `libs/core/src/runtime/service.ts` — `cronMatchesDate()`, `scheduleForMonitor()` schedule branch.
+SQLite serializes acquisition reservations. The runtime rereads the definition under the writer
+and verifies that its source scope and cadence still match. Only the current reservation can arm a
+source start, and a cron reservation can arm only in its original matching minute. An unarmed
+reservation can be superseded at the next eligible check. An armed reservation excludes competing
+starts while its process can resume. The runtime checks the definition again before calling the source
+outside the transaction, then records the start at millisecond precision. If a process dies before
+finalizing an armed reservation, the next eligible check starts a fresh cooldown without calling
+the source.
 
-**An invalid `scope.timezone` MUST NOT abort the tick (issue #297).** `scope.timezone` is
-authoring-time validated (003 §5.2), but the tick loop itself does not call that validator (§2, step
-1–4 above only reject an unknown `source` name, not an invalid scope value) — so a hand-edited
-`MONITOR.md` that skipped `validate` can still reach `scheduleForMonitor()` with a timezone
-`Intl.DateTimeFormat` rejects. `scheduleForMonitor()` **MUST** catch that failure internally and
-return a `PollingDecision` with `due: false` and an `error` message rather than throw — this is a
-defensive backstop, not the primary defense (authoring-time validation is). Every caller **MUST**
-treat a present `PollingDecision.error` as "this monitor cannot be scheduled right now" and isolate
-the failure to that monitor:
+A failed request or rejected result consumes its attempt. The successful observation timestamp,
+source checkpoint, and notify state advance through their usual admission path. An older store can
+use its last successful observation as the initial route clock until the first target acquisition
+is recorded. For a legacy timestamp stored at second precision, the runtime uses the last
+millisecond of that second for the first cooldown. A zero interval remains immediately eligible.
+An interval deadline can be shown as `nextDueAt`. A cron monitor outside its window
+is reported as waiting for a matching minute.
 
-- The tick loop (`evaluateMonitorOnTick()`) records it exactly like an `observe()` failure (§2.5, AP
-  per-monitor isolation): pushed onto the tick result's `erroredObservations` and written as an
-  `errored` `observation_history` row, then that monitor is skipped for the tick — every other
-  monitor still runs. Same isolation applies to a `rollup` monitor's `notify.timezone` on the
-  not-due window-flush path (§4.4), which evaluates `notify.window`/`notify.timezone` independently
-  of `scope.timezone`.
-- `monitor.explain` (§10.7) — which **MUST NOT** mutate runtime state — renders the failure as an
-  `observation`-stage `failure` (the same shape a real `observe()` error produces), computed purely
-  in-memory, WITHOUT writing an `observation_history` row.
-- `doctor` (005 §14) folds it into the monitor's `valid`/`validationError` reporting, alongside any
-  scope-schema error.
+### 2.3 Continuous watchers
 
-Verified: `libs/core/src/runtime/service.ts` — `PollingDecision.error` (`runtime/types.ts`),
-`scheduleForMonitor()`'s try/catch around `cronMatchesDate()`, the `schedule.error` branch in
-`evaluateMonitorOnTick()`, the `dispatchRollup()` try/catch in the not-due rollup-flush path,
-`explainMonitor()`'s `schedule.error` branch, `doctorReport()`'s `schedule.error` fold into
-`validationErrors`. Proven by the two-monitor regression tests in `service.test.ts` ("isolates an
-invalid schedule timezone so a sibling monitor still emits", "explains an invalid schedule timezone
-as an observation-stage failure, not a crash") and `doctor-report.test.ts`.
+`AgentMonitorRuntime.watchMonitors(monitorsDir, workspacePath)` scans and validates the tree.
+For each monitor whose source implements `watch()`, it reserves a watcher and consumes finite
+batches. A source that declares `watchMode: 'pull'` gets runtime-paced iterator pulls. Factory
+creation and the first pull share one acquisition, and each later pull needs its own acquisition.
+Pull-driven sources perform target reads in response to pulls. Sources that omit `watchMode` or
+declare `watchMode: 'push'` manage their own subscriptions. The runtime consumes push batches as
+they arrive. Both watcher modes must honor
+cancellation, and each batch goes through the same notify, event, and session projection
+pipeline as `observe()`. Sources without `watch()` use paced `observe()`.
 
-### 2.3 Watch-mode execution
+An active watcher owns source execution for its monitor. The tick loop still reconciles held
+work and flushes settled debounce and eligible rollup holds when their delivery deadlines arrive.
+Removing a definition or admitting a new source scope aborts its old watcher and fences off late
+batches. A watcher checks its live definition before pulling again. A tick reports a malformed
+cadence as a validation skip and aborts the affected watcher. The edited target can use
+`observe()` after retirement. Daemon startup creates watchers and shutdown aborts and awaits
+them through the handle returned by `watchMonitors()`.
 
-In addition to the one-shot `observe()` tick loop, the runtime drives continuous `watch()` for sources that implement it (NP4). `AgentMonitorRuntime.watchMonitors(monitorsDir, workspacePath)` scans the tree and, for each monitor whose source exposes `watch()`, consumes its `AsyncIterable<ObservationResult>`, funnelling each finite batch through the **same** notify dispatch → event materialization → session projection pipeline as `observe()` (the shared `ingest()` path). It returns a `WatchHandle` whose `stop()` aborts (via `context.signal`) and awaits every watcher. `daemon run` starts watchers at startup and stops them on shutdown.
-
-While a monitor has an active watcher, the tick loop **MUST** skip its `observe()`, so it is never driven twice. A watcher **MUST** be released from the active-watcher set whenever it exits for **any** reason — the `watch()` iterable completing normally, an error (other than the runtime's own abort; that case is also reported via the `onError` callback), or `stop()`/abort — after its admitted batch settles, after which the tick loop resumes driving that monitor via `observe()` and a later `watchMonitors()` can re-establish it. A watcher that ends normally must therefore not remain pinned in the active-watcher set (which would permanently starve `observe()`). Each active-watcher slot carries a per-watcher identity token so a superseded watcher only ever releases its **own** slot, never a newer watcher's. A `watch()` source yields its associated restart baseline in each batch's `nextState`; the runtime commits it with the batch ([§2.4](#24-watch-mode-source-state-checkpointing)). A restarted watcher receives that persisted baseline in `context.previousState`.
-
-> **Example:** a source that opens an OS file-system watcher yields a batch containing a `modified` observation and its next fingerprint state when a file changes, rather than waiting for the next poll interval; `stop()` closes the OS watcher via the aborted signal.
->
-> **Test implication:** a `watch()`-based source whose iterator yields a one-observation batch then idles until aborted produces exactly one materialized, session-projected event, and `stop()` resolves with the source's abort handler having fired (`libs/core/src/runtime/service.test.ts`).
-
-Verified: `libs/core/src/runtime/service.ts` — `watchMonitors()`, `consumeWatch()`, the `activeWatchers` skip in `tick()`, and the shared `ingest()` helper; `apps/cli/src/commands/daemon.ts` — watcher start/stop in `runLoop()`.
+A watcher releases its slot after admitted work settles on completion, failure, or abort.
+A per-watcher identity prevents teardown from releasing a successor's slot. Once the watcher
+exits, `observe()` can resume on the next eligible tick, and a later `watchMonitors()` can start
+a new watcher from its last durable checkpoint.
 
 ### 2.4 Watch-mode source-state checkpointing
 
@@ -1142,7 +1159,10 @@ and replacement exclusion, workspace/monitor isolation and independent SQLite re
 - `evaluatedMonitors` — the ids of every monitor whose `observe()` or retained-work drain (§2.7) was attempted this tick (including monitors whose outcome was `errored`). A monitor that drains and then observes appears once.
 - `emittedEventIds` — the ids of the durable events materialized this tick.
 - `erroredObservations` — one `{ monitorId, message }` entry per monitor whose observation failed this tick (its `observe()` threw/rejected, or its `ingest()` failed), one when a held-work flush rolled back or left failed materializations (§2.6, §4.4), one per observation a debounce/rollup hold refused because it cannot be serialized (§4.7), and one per monitor whose retained work failed a drain attempt or is paused behind a terminal retry (§2.7). Each entry is pushed from the **same** code path that writes the `errored` row to `observation_history` (§15 `observation_history`), so the result is the single source of truth for tick-time failures — it is never recomputed by re-scanning history. A monitor that genuinely observed no change does **not** appear here.
-- `skippedMonitors` — either `{ monitorId, validationError }` for invalid source config (§2.0), or `{ monitorId, nextDueAt }` for a valid monitor skipped because it was not yet due (interval not elapsed or cron window not open), or because its oldest retained retry is backing off, in which case `nextDueAt` is that retry's next attempt time (§2.7). The due time comes from the same scheduling decision that gates evaluation. An active continuous watcher does not appear as a cadence skip; validation of a newly scanned invalid definition still reports its config problem. Consumers must check which field is present before reading a due time.
+- `skippedMonitors` — `{ monitorId, validationError }` for invalid source config (§2.0),
+  `{ monitorId, nextDueAt }` for an interval monitor or a retained retry waiting for its due time
+  (§2.7), or `{ monitorId, waitingForCron: true }` while waiting for an eligible cron minute.
+  An active watcher owns its cadence and can still have its definition rejected by a scan.
 
 The runtime **MUST** surface `erroredObservations` so a caller (e.g. the CLI tick output, §10.1/§10.2) can report a failed observation rather than print a clean `emitted 0` that an author cannot distinguish from a genuine no-change.
 
@@ -1162,19 +1182,18 @@ matches. The flush needs no new observation and no successful source recovery.
 - **Same admission path.** The flush reads the held batch, window marker, source checkpoint and
   `lastObservationAt` under its admission write lock, and commits the flushed span (events,
   retained retries or `errored` rows, §2) together with the notify state that clears the hold,
-  in one transaction. It is the same flush as the not-due rollup window check
+  in one transaction. It is the same flush as a not-due tick's delivery deadline check
   (`flushHeldNotifyWork()`), and it is admitted while the failed poll still owns admission.
-- **Nothing advances but the hold.** The source baseline and `lastObservationAt` are committed
-  exactly as read, so the monitor stays due and the next tick asks the source again (the
-  existing retry cadence). Flushed events keep their captured content, effective urgency and
-  observation time. The error is never turned into an event, and earlier events are untouched.
+- **The acquisition remains recorded.** The flush preserves the source baseline and
+  `lastObservationAt`. The next acquisition still waits for cadence (§2.1–2.2).
+  Flushed events keep their captured content, effective urgency and observation time.
 - **The failure stays visible.** The tick result lists the source failure in
   `erroredObservations` beside the flushed ids in `emittedEventIds`. The flush writes its
   `triggered` row (`observed: 0`) and the source failure's `errored` row is written after it, so
   the newest history row, and `monitor explain`'s observation stage (§10.7), still report the
   failing source. A process that dies after the flush commits but before that `errored` row is
-  written leaves the flush durable; because the scheduling timestamp did not advance, the next
-  tick observes again and records the failure.
+  written leaves the flush and its acquisition durable. A later eligible acquisition can record
+  a new outcome.
 - **A failed flush keeps the work.** If the flush transaction rolls back (for example, its state
   write fails), the whole batch stays held. The failure is reported on the tick result and as a
   best-effort `errored` row, and the next tick tries again. Other monitors, and the same monitor
@@ -1185,8 +1204,8 @@ matches. The flush needs no new observation and no successful source recovery.
   (§4.6); in each case held work stays held.
 - **Retained work comes first.** Held work, including this flush, **MUST** wait behind a
   pending, backing-off, failing or terminal retry: ordering takes precedence over the flush's
-  timeliness. This flush runs only on a tick that reached `observe()`, and a monitor reaches
-  `observe()` only after its retained materialization work has drained (§2.7). While a retry
+  timeliness. Both the delivery deadline check and `observe()` run after retained
+  materialization work has drained (§2.7). While a retry
   remains, the monitor does nothing else that tick: its source is not called, so no source
   failure occurs and held work stays held behind the retry, which the tick reports instead
   (§2.7). A hold beside retained work is always newer than it, so flushing the hold first would
@@ -1276,8 +1295,7 @@ records a `no-change` span row beside separate rows for the drained retries. `tr
 over the source's own diagnostic, because events were emitted; when the source returned nothing
 and reported `no-files-matched` or `rebaselined`, the row keeps it as `sourceOutcome`, so `monitor
 explain` still diagnoses the source on that tick. When the tick also records an `errored` row for
-the monitor (a failed attempt or discard after completed ones, a terminal retry, a schedule that
-cannot be evaluated, a failed source call, a failed held flush, a blocked notify edit, or an
+the monitor (a failed attempt or discard after completed ones, a terminal retry, a failed source call, a failed held flush, a blocked notify edit, or an
 ingest that throws), the drained count is recorded first, so the `errored` row stays the newest,
 as it does for a span whose later sibling fails. A failed attempt with nothing completed before it
 records only its `errored` row. `agentmonitors monitor history` therefore shows that a retried event was
@@ -1377,7 +1395,7 @@ blocked notify edit. `verify-artifact-ownership-retry-drain.test.ts` records it 
 discard.
 `libs/core/src/runtime/atomic-ingest-retry.test.ts` (`retry Interpret after restart`) checks the
 same single row after a restart, for each fault in the admission matrix.
-`libs/core/src/inbox/db.released-shapes.test.ts` opens every released `agent_sessions` shape.
+`libs/core/src/storage/db.released-shapes.test.ts` opens every released `agent_sessions` shape.
 
 ### 2.8 Verify-artifact ownership (_current_)
 
@@ -1494,12 +1512,15 @@ dropped artifact keeps its place among the kept envelopes, with an unfiltered co
 retired-artifact row remove it with no loss, the monitor resumes and a paused watcher wakes, with
 unregistered, foreign-workspace and proof-phase controls that still record the loss or re-arm) and
 `libs/core/src/runtime/verify-artifact-rejected-config.test.ts`; schema in
-`libs/core/src/inbox/schema.ts` (`verify_artifacts`).
+`libs/core/src/storage/schema.ts` (`verify_artifacts`).
 
 ### 2.6 Source-neutral external event contract
 
-> **Status: target.** Core publishes envelope admission and identity helpers as building
-> blocks for this capability, including structured validation errors and immutable limits. No runtime, CLI, or daemon method accepts the envelope yet.
+> **Status: current envelope contract, store receipt operation and queries, target ingestion.**
+> Core publishes admission and identity helpers, structured validation errors, and immutable
+> limits. `RuntimeStore.withExternalEventReceipt()` accepts an envelope for receipt persistence
+> (§2.6.1). The store also exposes receipt and sequence reads (§2.6.2). Runtime routing,
+> CLI ingestion, and daemon ingestion remain target behavior.
 
 `agentmonitors.external-event.v1` represents one producer-reconstructed current-state snapshot. Its
 required top-level fields are `schema`, `monitorId`, `source`, `upstreamEventId`, `objectId`,
@@ -1533,16 +1554,111 @@ Own `__proto__` keys anywhere in scope/state, including nested objects in arrays
 at envelope admission so downstream copying cannot invoke the legacy prototype setter.
 `constructor` and `prototype` remain ordinary data keys.
 
+The `monitorId`, `source`, `upstreamEventId`, `objectId`, and `eventKind` strings MUST be
+well-formed Unicode so SQLite text binding preserves their exact values. Admission refuses
+lone UTF-16 surrogates in these fields with permanent `invalid_envelope` and a diagnostic that
+omits producer content. An astral character such as U+1F680 and a literal U+FFFD are valid.
+Within `scope` and `state`, lone surrogates retain their canonical JSON escapes (§16) and
+distinct values retain distinct semantic hash inputs.
+
 Canonical JSON recursively sorts object keys and preserves array order. The semantic SHA-256 hash
 selects exactly `schema`, `monitorId`, `source`, `upstreamEventId`, `objectId`,
 `objectSequence`, `eventKind`, `changeKind`, `occurredAt`, `scope`, and `state`, excluding
 `resumeToken` and unknown properties, allowing one upstream event to replay from another relay cursor. The
 snapshot object key is `external:` plus canonical JSON for `[source, objectId]`, avoiding delimiter
-collisions. Receipt persistence, ordering decisions, observation mapping, and ingestion remain
-target behavior in §16.1.
+collisions. The receipt and object-sequence storage schema (§15), store receipt operation (§2.6.1),
+and store reads (§2.6.2) are current. Observation mapping and ingestion remain target behavior in §16.1.
 
 Verified: `libs/core/src/external-ingress/json.test.ts`, `contract.test.ts`, and
 `contract-boundaries.test.ts`.
+
+#### 2.6.1 Receipt operation (_current store operation, target ingestion_)
+
+`RuntimeStore.withExternalEventReceipt(input, operation, acceptedAt?)` decides one event under an
+immediate SQLite writer transaction. The store revalidates the envelope and captures the supplied
+canonical workspace identity once before any lookup or write. Workspace and completion event IDs
+MUST be nonempty, well-formed Unicode strings. SQLite stores the exact identity without Unicode
+normalization. For example, `é` and `e` followed by U+0301 remain distinct workspace keys.
+
+The store makes these decisions in order:
+
+1. **Duplicate or conflict.** An existing receipt with the same `(workspace_identity, monitor_id,
+source, upstream_event_id)` key and semantic hash returns `duplicate` and the stored receipt
+   only when every retained envelope field matches the validated input. A mismatch is corrupt storage.
+   A different hash returns `conflict` with the existing receipt ID. Both paths skip the callback
+   and leave storage unchanged. Changing a relay cursor alone therefore replays the first receipt.
+2. **Stale.** A new receipt with `objectSequence` at or below the object's mark returns `accepted`
+   with outcome `stale`. The store records it for idempotency and leaves the mark and durable work
+   unchanged.
+3. **Accepted.** A new event above the mark, or the first event for an object, reserves the mark at
+   its sequence before invoking `operation`. The callback produces the durable consequence and
+   then the store writes the receipt. The mark, receipt, and callback writes commit together.
+
+Before using a sequence mark, the store MUST verify that its referenced receipt belongs to the
+same workspace, monitor, source, and object, and has the same upstream event ID and sequence. A
+stale receipt cannot support a mark. The only mark that can lack a stored receipt is a matching
+reservation made by an enclosing operation that is still in flight on the same connection. A mark
+that fails these checks aborts acceptance before the callback or any write.
+
+The callback MUST finish synchronously and perform its durable work through the same database
+connection. It returns a `materialized` completion with unique event IDs and an optional
+materialization time (defaulting to the acceptance time), or `held` or `suppressed` without event IDs
+or a materialization time. `failed` remains reserved for exhausted deferred work. The store refuses
+an async function before invocation and rolls back a returned promise or thenable. The guard refuses
+later calls through the receipt's connection in the callback's own async context. A pre-existing
+async scope runs outside that guard. The caller MUST keep all durable work synchronous on the
+receipt's connection and ensure work handed to a pre-existing scope makes no deferred writes. The
+caller MUST propagate a database error that aborts its SQLite transaction.
+
+Re-entrant calls on the same connection use savepoints. The store refuses the exact receipt
+identity while it is being accepted. Because the outer call reserves its sequence first, an outer
+sequence of 2 makes a nested sequence of 1 or 2 stale. A nested sequence of 3 can commit and raises
+the mark to 3, even after the outer call writes its receipt at sequence 2. An outer rollback also
+rolls back the nested work. Any failed write or thrown callback rolls back the affected span,
+including its projection cache changes. If SQLite aborts the whole transaction, further store
+writes in the callback are refused. Independent writers serialize before checking keys and marks.
+
+Receipts returned from this operation contain only durable identifiers, ordering, outcome, retry
+metadata, timestamps, and event correlation. Producer state, scope, cursor, semantic hash, and
+workspace identity are absent. A returned stored receipt MUST pass the envelope field and outcome
+checks. Numeric values MUST use SQLite INTEGER storage and fit their declared ranges. Timestamp
+validation occurs on raw epoch seconds before conversion to `Date`. A materialized receipt requires
+event IDs and a materialization time with no scheduled retry. Other outcomes carry neither event
+correlation nor materialization time. A stale receipt has no retry state, a suppressed receipt has
+no scheduled retry, and a failed receipt requires an attempt and an error with no scheduled retry.
+
+Verified by `libs/core/src/external-ingress/persistence.test.ts` and `public-contract.test.ts`
+(004 §2.15).
+
+#### 2.6.2 Receipt and sequence reads (_current store queries, target ingestion_)
+
+Both queries are read-only and require nonempty, well-formed Unicode lookup strings. They match
+the caller's exact scope without normalizing or substituting characters. For example, a workspace
+key containing literal U+FFFD is a valid scope, and a key containing a lone surrogate is refused
+before binding to SQLite.
+
+- `RuntimeStore.externalEventReceiptStatus(workspaceIdentity, receiptId)` returns compact receipt
+  metadata (§2.6.1) or `null` when the ID is absent from that exact workspace. The workspace is
+  matched before the receipt is decoded, including when a receipt in another workspace is corrupt.
+- `RuntimeStore.externalObjectSequence(workspaceIdentity, monitorId, source, objectId)` returns
+  `workspaceIdentity`, `monitorId`, `source`, `objectId`, `highestSequence`, `receiptId`,
+  `upstreamEventId`, and `updatedAt` for exactly that route. A missing route returns `null`.
+
+Receipt decoding is shared with acceptance and replay. It validates stored envelope fields and
+outcomes, checks raw SQLite integer types and ranges before conversion, and refuses unsafe retry
+diagnostics. Receipt storage requires UTF-8 SQLite encoding. The shared decoder reads SQLite TEXT
+as bytes and refuses malformed UTF-8 before field validation. Valid U+FFFD and U+FEFF are preserved.
+Stored receipt and sequence primary IDs and the receipt ID in a mark MUST be ULIDs (§15).
+Lookup arguments still follow the nonempty, well-formed Unicode rule above.
+
+The sequence query uses the same mark validation as the writer (§2.6.1) and reads
+the mark and its receipt in one SQLite snapshot. Inside the accepting connection's receipt
+callback, a correctly matched reservation is visible while its receipt ID is still absent from
+storage. Other connections see committed data. A corrupt matching row or an incoherent mark
+throws an error without including stored values.
+
+Verified by `libs/core/src/external-ingress/persistence-queries.test.ts` and
+`public-contract.test.ts` (004 §2.15).
 
 ## 3. Persisted Monitor State
 
@@ -1578,7 +1694,7 @@ to treat plugin-owned `sourceState` as opaque JSON.
 Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and
 `libs/core/src/runtime/persisted-json-isolation.test.ts`.
 
-Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/inbox/schema.ts` — `monitorState` table (lines 98–105).
+Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/storage/schema.ts` — `monitorState` table (lines 98–105).
 
 ### 3.1 Local data permission model — the local trust boundary (_current_)
 
@@ -1679,7 +1795,7 @@ artifacts on startup** (BP4, [000 §5](./000-principles.md)).
 
 Verified: `libs/core/src/security/local-permissions.ts` — `ensurePrivateDir`,
 `restrictExistingPathMode`, `withRestrictedUmask`, `writePrivateFileAtomic`, `restrictSocketMode`;
-`libs/core/src/inbox/db.ts` — `createDb`; `libs/core/src/hook-bridge/bridge.ts` +
+`libs/core/src/storage/db.ts` — `createDb`;
 `libs/core/src/runtime/service.ts` — hook-state writes; `apps/cli/src/daemon-ipc.ts` — socket,
 startup lock, and the long-socket-path fallback ([§10.3](#103-socket-path-resolution));
 `apps/cli/src/local-state.ts` — coordination file; `apps/cli/src/detached-spawn.ts` — `openLogFd`
@@ -1690,9 +1806,64 @@ the default location, and the log file itself created `0600`/tightened via
 an earlier run, nor a symlink planted at the log path leaves it world-readable or writes through to
 an unintended target; a descriptor `fchmod` failure closes the descriptor and fails the spawn rather
 than warning and continuing); tests:
-`local-permissions.test.ts`, `inbox/db-permissions.test.ts`, `hook-bridge/bridge.test.ts`,
+`local-permissions.test.ts`, `storage/db-permissions.test.ts`,
 `daemon-ipc.test.ts`, `detached-spawn.test.ts`, `open-log-fd-fail-closed.test.ts`, and the
 real-binary UAT in `apps/cli/src/commands/cli.integration.test.ts`.
+
+### 3.2 Workspace database schema versions (_current_)
+
+The `agentmonitors_migrations` table records one row per committed migration. Its single column is
+`version INTEGER PRIMARY KEY CHECK (version > 0)`. Openers look up the name case-insensitively and
+MUST refuse an incompatible schema at that name before applying any migration. A database without
+the ledger name starts at version 0 regardless of its SQLite `user_version` header. Migration 1
+preserves that header and applies the existing schema probes and rebuilds to establish the runtime
+baseline. Subsequent schema changes MUST append a numbered migration.
+
+Migration 2 MUST rename `inbox_items` to `legacy_inbox_items` in both the workspace and shared
+fallback databases, including when the table is empty. Row contents and indexes survive the rename.
+If migration 2 is pending, the opener MUST check for tables, indexes, and views named
+`legacy_inbox_items` case-insensitively before changing the journal mode and again under the
+writer lock. Triggers occupy a separate namespace and survive the archive rename. If the archive
+name is already in use when opening a pre-upgrade database, the opener MUST preserve the database
+and report the database path, each conflicting object's name and type, and how to proceed.
+
+The archive reserves the name `legacy_inbox_items`. Rename or recreate each conflicting object
+under a different name, preserving any dependents, then reopen the database.
+
+Rows written through the removed `InboxService` API stay in the archive with their original
+lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
+
+```sql
+SELECT * FROM legacy_inbox_items;
+```
+
+The archive is outside the runtime delivery pipeline. The replacement session and event commands
+require a running daemon and work with runtime deliveries (§12).
+
+**Mixed-version limitation.** A pre-ledger release can open a migrated database and recreate
+an empty `inbox_items` table. That release's `InboxService` API can write rows to the recreated
+table. Current code ignores it on subsequent opens. SQLite assigns the recreated table its own
+primary-key index. Named indexes carried by the archive keep their names, so repeating
+`CREATE INDEX IF NOT EXISTS` with one of those names leaves it attached to the archive.
+
+Migration 3 adds the workspace command journal tables and preserves compatible tables and rows
+already created through a sidecar alias
+([008 §4.2](./008-reliability-process-hygiene.md#42-the-restart-sweep-current-linux-and-macos-cleanup-for-command-poll-adjacent-hygiene-remains-target--426)).
+
+Migration 4 adds the external receipt and object-sequence tables and their unique indexes (§15).
+
+After setting up the connection, every opener MUST check the ledger under an immediate writer
+transaction, including when the initial check found the current version. Each pending migration
+commits its changes with its ledger entry. A failed migration leaves its starting version intact.
+Concurrent openers resume at the last committed version. Opening a current database applies no
+migrations. Opening a newer database MUST report the path and both version numbers.
+
+For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
+fails. A later successful open commits both rebuilds with version 1 before applying migrations 2,
+3, and 4. `storage/db.migration.test.ts` checks rollback, fresh and current opens, concurrent opens
+from versions 0 and 3, future-version refusal, archival of queued and acknowledged rows, journal
+creation, receipt schema creation, and pre-ledger startup DDL after archival.
+`storage/db.released-shapes.test.ts` exercises released schemas and their retained rows.
 
 ## 4. Notify Dispatch
 
@@ -2004,15 +2175,14 @@ gate (a waiting batch or a retained poll result) has not been admitted, so it re
 drop, including a hold refusal (§4.7), is a history outcome, never held work, so it neither keeps
 the gate closed nor is drained by an edit. An outstanding drop stays outstanding across an edit unless the drain materializes an event
 that supersedes it under the §2 rule.
-Reconciliation can resume it without reloading the live source. Its reconciled pacing and
-urgency band govern future yields; its established execution/handling snapshot remains until an
-explicit restart.
+Reconciliation can resume the batch when the target is unchanged. Its reconciled pacing and
+urgency band govern future yields, with the execution and handling snapshot established at
+factory creation. Admitting a different source scope retires the old watcher (§2.3).
 Watcher startup **MUST** reconcile existing scoped watcher/evaluating-poll/deferred-result ownership
-even when the current registered source has no watch factory. Factory capability controls creation,
-not admission for live work. A failed drain, or an invalid scope while held work exists, blocks
-watch batch admission and baseline writes; valid recovery commits old work before they resume.
-No new watcher, source reload or polling is introduced. An observe-only scope without its own live ownership remains untouched
-by watcher startup, even if other scopes have owners.
+even when the current registered source has no watch factory. A failed drain, or an invalid scope
+while held work exists, blocks watch batch admission and baseline writes. Valid recovery commits
+previously accepted work before intake resumes. Startup leaves an observe-only scope without its own
+live ownership untouched, even if other scopes have owners.
 Successful startup drains **MUST** refresh the affected workspace's session
 hook state after commit, even if the source never yields and no tick follows; failed transactions
 must not publish an unread prefix. This rule does not introduce unrelated live-definition reload behavior.
@@ -2050,11 +2220,10 @@ the blocking reason. Current source-scope validation at this boundary protects e
 it does not introduce general observe-time preflight for monitors without held work. When a tick
 or watcher startup rejects a scope (§2.0) that has durable holds or a retained poll result,
 admission closes and a running watcher's next batch waits for valid reconciliation. Without
-such held work, the rejection never closes admission by itself: a watcher whose admission is open
-keeps its startup config, while one already blocked (an unresolved source, a failed drain) stays
-blocked until a valid definition is reconciled, and nothing it yielded is lost.
-There is no implicit cancellation on removal, rename or invalid metadata. Draining retained retries
-(§2) and flushing unchanged policies after source errors are separate contracts, not added by this rule.
+such held work, the rejection leaves an open gate available to a batch already requested, while an
+existing block stays in force until valid reconciliation. Further source calls require a matching
+live definition (§2.3). Retirement fences unaccepted batches; previously accepted holds retain their
+ordinary recovery rules.
 
 **Example.** At 08:00, debounce holds A at normal urgency with instructions X. At 08:00:02 the author
 selects daily rollup and instructions Y. Reconciliation commits A immediately with normal/X and
@@ -2396,13 +2565,13 @@ whitespace in the file do not matter (array order does).
 | `shape`, `payload`                        | derive facts, render the snapshot and transform the payload before diffing, so they change the stored snapshot, diff and payload |
 | `baseline-strategy`                       | stored on the event; decides how each recipient's catch-up span is collapsed                                                     |
 
-| Excluded         | Why                                                                    |
-| ---------------- | ---------------------------------------------------------------------- |
-| `notify`         | decides when events materialize, not what they contain                 |
-| `tags`           | a label used only to filter `events list`                              |
-| `watch.interval` | read by the scheduling engine, not by any source; changes cadence only |
+| Excluded         | Why                                                                  |
+| ---------------- | -------------------------------------------------------------------- |
+| `notify`         | decides when events materialize, not what they contain               |
+| `tags`           | a label used only to filter `events list`                            |
+| `watch.interval` | legacy duration used for scheduling when top-level cadence is absent |
 
-The schedule source's `cron` and `timezone` stay included: the scheduler reads them, but that source
+The top-level `cadence` stays out of the fingerprint. The schedule source's legacy `watch.cron` and `watch.timezone` stay included: the scheduler reads them, but that source
 also writes them into its payload and `objectKey`.
 
 `monitor explain`'s delivery stage compares the stored fingerprint with the current definition and
@@ -2492,7 +2661,8 @@ dormancy trigger by inactivity**:
 - Opening a session or receiving a foreground delivery claim or reservation attempt records activity.
   The attempt sets the existing session to `active`, clears `dormantAt`, and advances
   `lastActiveAt` even if no delivery is due. Passive daemon-side reservations do not record host
-  activity.
+  activity. The channel also requests activity updates on idle sizing previews
+  ([§10.5](#105-exposed-socket-commands)).
 - On each tick, **before** evaluating monitors, the runtime transitions every `active` session in the
   ticked workspace whose `lastActiveAt` is at or before `now − DEFAULT_SESSION_DORMANCY_MS`
   (default **30 minutes**) to `status = 'dormant'` (setting `dormantAt`), via the same path as an
@@ -2629,11 +2799,18 @@ For each projected event, the runtime tracks session-specific delivery state via
 
 This distinction matters because a claimed event may still need user or agent attention later.
 
+These timestamps record when the runtime applies the first and most recent claims. The runtime
+writes them when committing a reservation or applying a direct claim. For reserved channel
+monitor work, the channel requests a commit only after the send completes and the host confirms
+the push within one shared deadline. Otherwise it releases the reservation without changing the
+monitor claim fields ([006 §4.5.2](./006-agent-integration.md)). Direct-post offers have their own
+claim transition during durable preparation ([006 §4.5.1](./006-agent-integration.md)).
+
 Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
 It therefore acknowledges projections for malformed tags as well as readable siblings, while
 preserving the existing exclusions for active reservations and suppressed projections.
 
-Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/inbox/schema.ts` — `sessionEventState` columns (lines 86–96).
+Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/storage/schema.ts` — `sessionEventState` columns (lines 86–96).
 
 ### 7.1 Claim expiry (_current_)
 
@@ -2667,10 +2844,10 @@ its urgency's next delivery point (§9), and cycles repeat until acknowledged.
   and the original per-recipient deltas survive expiry and re-claim.
 
 Verified: `libs/core/src/runtime/store.ts` — `pendingEventsForSession()`,
-`deliveryStateForRow()`, `markClaimed()`; `libs/core/src/inbox/db.ts` additive migration;
+`deliveryStateForRow()`, `markClaimed()`; `libs/core/src/storage/db.ts` additive migration;
 `libs/core/src/runtime/claim-ttl.test.ts` (all urgency boundaries, downtime and restart, repeated
 cycles, acknowledgment, recap, lease independence and cursor ordering);
-`libs/core/src/inbox/db.released-shapes.test.ts` (released claim state and reopen preservation). Workspace configuration and daemon/offline agreement are verified by
+`libs/core/src/storage/db.released-shapes.test.ts` (released claim state and reopen preservation). Workspace configuration and daemon/offline agreement are verified by
 `apps/cli/src/claim-ttl.integration.test.ts`, `apps/cli/src/claim-ttl-coordination.integration.test.ts`
 and `apps/cli/src/local-state.test.ts`.
 
@@ -2728,7 +2905,7 @@ Interval and budget defaults and bounds are in [005 §18](./005-cli-reference.md
 
 Verified: `apps/cli/src/commands/post.integration.test.ts` exercises posting, claiming, listing
 and acknowledgement over the local socket with a controlled clock and a reopened database. It also
-checks ID recovery after a committed reply times out. `libs/core/src/inbox/db.migration.test.ts`
+checks ID recovery after a committed reply times out. `libs/core/src/storage/db.migration.test.ts`
 covers legacy projections and keyed replay across database connections.
 
 ## 8. Hook State
@@ -2893,7 +3070,7 @@ Monitored changes are pending.
 Two properties are **normative**:
 
 1. **No product-name attribution.** The runtime **MUST NOT** embed a product name (e.g. `AgentMon`) in the reminder body. Attribution is a property of the delivery **surface**, and is owned by each transport ([006 §5](006-agent-integration.md)): the hook transport prepends its own label because its `additionalContext` arrives in the agent's context window unlabeled; the channel transport prepends **nothing**, because its `<channel source="agentmonitors">` tag already names the source. A product name in the body double-attributed the channel. This also keeps the core host-agnostic — per-surface phrasing lives in the adapter/transport, never in the runtime.
-2. **No reference to the legacy `inbox` model.** `inbox_items` is explicitly non-authoritative ([§12](#12-legacy-inbox-model)); the authoritative path is events/session projection. The former wording (`'AgentMon messages are available. Read the inbox.'`) steered recipients toward a deprecated concept with no runnable referent, and **MUST NOT** reappear in any authoritative delivery string. (The legacy `inbox` CLI surface itself is unchanged.)
+2. **Use runtime delivery terms.** The reminder **MUST** refer to pending events in the current session (§12).
 
 **Self-sufficiency and the acknowledge step are transport-owned (revised by PR #445 review, finding 2).** An earlier revision of this function also embedded the concrete `agentmonitors events list`/`events ack` CLI commands directly in the shared message — but the channel transport pushes this string verbatim into its `<channel>` tag body, and a channel-connected agent acknowledges through the `agentmon_ack` MCP tool ([006 §4.3](006-agent-integration.md)), not the CLI. Baking one transport's verb into the transport-neutral message put conflicting instructions on the channel surface. Each transport now appends its **own** concrete, runnable next step — including the acknowledge step, with the recipient's real session id interpolated (the transport has it on the `DeliveryClaim`/its own render options) — on top of this shared sentence: the hook transport names `agentmonitors events list`/`events ack` directly, with an explicit `--socket <path>` ([006 §5.1.1](006-agent-integration.md#511-attribution-is-transport-owned-delivered-text-is-self-sufficient-issues-438-434)); the channel transport points at its `agentmon_ack` tool instead. Including the ack step somewhere in the delivered payload lets the recipient explicitly complete handling of the observations (issue #434) — this is a property of the **overall rendered payload**, not this shared message alone.
 
@@ -3003,15 +3180,27 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 
 **Tick logging:** after each tick the loop logs a line when the tick emitted events **or** had one or more errored observations (§2.5); a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
 
-**Idle reaping:** the daemon monitors active sessions for the workspace. After each tick it counts sessions with `status === 'active'` and `workspacePath === workspacePath`. If this count stays zero continuously for `--reap-after-ms` milliseconds (default `300000`; `0` disables), the daemon stops itself cleanly. This is the primary self-termination mechanism for daemons booted by `session start`.
+**Idle reaping:** after each tick the daemon counts sessions with `status === 'active'` in its
+workspace. The first check with zero active sessions and no attached channel starts the idle
+interval. The daemon stops cleanly once the idle interval and any channel protection deadline
+have elapsed. `--reap-after-ms` configures the idle interval (default `300000`; `0` disables idle
+reaping). This is the primary self-termination mechanism for daemons booted by `session start`.
 
 **A live channel-transport heartbeat counts as activity (issue #435 Option A).** A channel server (`agentmonitors channel serve`, [006 §12](./006-agent-integration.md)) is the push surface for an **idle** agent — it delivers monitor events into a session that is no longer prompting, and so fires no hooks. Without this exemption those two contracts compose to "push works only while the session is active enough not to need it": the idle session goes dormant, the active-session count reaches zero, the daemon reaps ~`reap-after-ms` later, monitors stop ticking, and the channel is permanently silent exactly when it is needed (issue #435). So the reaper additionally treats a workspace as active — resetting the idle clock, exactly as an open session does — whenever a **non-stale** `channel` heartbeat exists for it. Precisely:
 
-- The exemption is keyed on the heartbeat's owner-declared **TTL lease** ([006 §12.2](./006-agent-integration.md), `isHeartbeatStale`), evaluated fresh against `now` on every reap check — **not** a static "a channel is registered" flag. When the channel process dies without cleanup, its lease expires within the TTL and it stops counting, so normal reaping resumes. This is the guard that prevents an orphaned channel server ([issue #426](https://github.com/mike-north/AgentMonitors/issues/426)) from pinning the daemon alive forever; the exemption is an **active expiring lease**, never a permanent pin.
+- A matching channel heartbeat counts as activity for its declared TTL, capped at 90 seconds.
+  First observation of a potentially live writer and each observed refresh grant the capped TTL
+  and 40 seconds of grace on the daemon's elapsed-time clock. For a first observation from a
+  writer known to have exited, only the wall-clock lease time and grace still remaining apply.
+  An unchanged record keeps its deadline across scans. A shorter replacement or a removed
+  record leaves any outstanding protection in force, and an absent record no longer resets the
+  idle interval. See [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a).
 - Only the **`channel`** transport qualifies. The `hook` transport is short-lived and self-healing (a fresh process per prompt) and carries a 24h "wired-up" TTL; letting it suppress reaping would keep the daemon alive for a day after a session ended. A `hook` heartbeat therefore never exempts.
-- The heartbeat must match **both** the reaper's `workspacePath` **and its own daemon's `socketPath`**. Two daemon instances can independently resolve the same `workspacePath` (e.g. an orphaned daemon left over from a prior boot, bound to a stale socket) — without the socket comparison, a live channel keeping a _different_ daemon alive would wrongly suppress reaping on _this_ one, which the channel is not actually pinning.
+- The heartbeat must match the daemon's `workspacePath` and, when the record contains an absolute
+  socket path, its `socketPath`. A channel still running an older build can report a relative
+  socket without its working directory. In that case the reaper accepts the workspace match.
 - A channel-only exemption **never sets** the reaper's `hasSeenSession` flag — only an actually-open session does. `hasSeenSession` specifically gates the boot-grace window (`max(reapAfterMs, bootGraceMs)`); a channel can attach before any session has registered, and if it detaches cleanly before one ever does, the boot-grace window must still apply on the next reap check rather than falling through to the shorter post-session `reapAfterMs`.
-- The reaper does the registry I/O (reading and staleness-checking heartbeats) and is skipped entirely when reaping is disabled (`--reap-after-ms 0`) — `shouldReap` short-circuits on that case regardless of `channelAttached`, so there is no reason to scan the machine-wide transport registry on every tick of a daemon that will never reap. The pure `shouldReap` decision ([`apps/cli/src/reap-decision.ts`](../../apps/cli/src/reap-decision.ts)) takes a single `channelAttached` boolean, so the policy stays deterministically testable. Verified end to end by `apps/cli/src/commands/daemon-reaper-lease.integration.test.ts` (a live channel keeps a dormant-session daemon alive and still ticking; a stale lease lets reaping resume; a live hook heartbeat does not exempt; a heartbeat naming a different daemon's socket does not exempt).
+- The reaper reads the registry whenever reaping is enabled, including while sessions are active, to retain observed channel evidence for the subsequent idle period. It skips the scan when reaping is disabled (`--reap-after-ms 0`). The pure `shouldReap` decision ([`apps/cli/src/reap-decision.ts`](../../apps/cli/src/reap-decision.ts)) receives both attachment and the protection deadline. `apps/cli/src/commands/daemon-reaper-lease.integration.test.ts` covers the daemon lifetime behavior.
 
 **Per-workspace isolation:** socket and db paths are derived from the workspace path via `workspacePaths()` in `apps/cli/src/workspace-paths.ts`, which hashes `resolve(workspacePath)` (SHA-256, first 16 hex chars) under `XDG_DATA_HOME ?? ~/.local/share/agentmonitors/workspaces/<hash>/`. Two sessions in the same repo share one daemon; two distinct repos get isolated daemons. This applies **regardless of how the daemon was started**: both `session start`'s lazy boot and a _directly_-invoked `agentmonitors daemon run`/`daemon once` — with no `--socket`/`AGENTMONITORS_DB`/`AGENTMONITORS_SOCKET` overrides — resolve to the same per-workspace paths for an enabled workspace (`resolveWorkspaceDbPath()` in `apps/cli/src/workspace-db-path.ts`, and the equivalent socket fallback in `resolveManualDaemonSocketPath()`). Prior to issue #335, only the lazy-boot path applied this convention; a directly-invoked `daemon run` (the Getting Started guide's own documented usage) silently bound to the bare global default instead, so `doctor` — which always assumed the per-workspace convention — read an empty, unrelated database and disagreed with `session list`/`daemon status` about whether a lead session existed, despite all three describing the exact same live daemon.
 
@@ -3161,6 +3350,7 @@ The daemon socket exposes the following commands from the method table:
 | `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`                      |
 | `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                           |
 | `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                      |
+| `verify.timing`                  | Returns the serving daemon's effective monitor interval and configured wake interval for workspace verification    |
 | `daemon.tick`                    | Runs one tick on the specified monitors directory                                                                  |
 | `verifyArtifacts.register`       | Registers exact ownership of a verify scratch artifact before it is created (§2.8); returns `VerifyArtifactRecord` |
 | `verifyArtifacts.requestCleanup` | The owner's cleanup request after its proof (§2.8); returns `VerifyArtifactCleanupResult`                          |
@@ -3174,6 +3364,26 @@ A returns the A row and the global row. The same query without a workspace
 returns all three.
 
 The complete dispatch table is in `apps/cli/src/daemon-methods.ts`.
+
+**Selected delivery reservations (_current_).** `hook.previewSelected` and
+`hook.reserveSelected` take the same session, lifecycle, and direct-post eligibility.
+The preview returns the current claim without leasing rows. It records session activity on an
+empty result when the caller supplies `touchSessionWhenIdle: true`. Both methods MUST apply the
+eligibility before making the lifecycle decision. For example, an excluded direct post
+does not hold a normal reminder.
+
+An optional event ID array on `hook.reserveSelected` restricts the eligible settled-high
+representatives for `turn-interruptible`, preserving runtime order and leasing only the
+corresponding event groups. A stale or ineligible ID never selects a substitute high event.
+For example, the requested second update may be leased while the first remains available
+for a different route.
+
+A supplied `expectedReminder` claim MUST match the recomputed claim before any lease is
+taken, including when newly settled high-priority events take precedence over the reminder.
+A null expectation declines all eventless claims. Omitting the field permits an ordinary
+reminder when the runtime would offer one.
+The real socket regressions are in `apps/cli/src/delivery-core.integration.test.ts`.
+
 The workspace rule is implemented in `libs/core/src/runtime/store.ts` (`listEvents`)
 and covered over a real socket in `apps/cli/src/daemon-ipc.test.ts`.
 
@@ -3187,6 +3397,12 @@ same monitor, a request scoped to A removes the A and global rows, returns
 
 Verified: `libs/core/src/runtime/store.ts` (`retractObjectEvents`) and the socket
 regression test in `apps/cli/src/daemon-ipc.test.ts`.
+
+**Workspace verification timing (_current_).** `verify.timing` accepts `monitorId` and
+`workspacePath`. The serving daemon looks up the monitor in its own startup monitor directory
+and returns its effective `intervalMs` from scheduling and its configured `pollMs`.
+`intervalMs` is `null` for cron. A `null` reply means timing is unavailable for the requested
+route, so `verify` uses the compatibility budget described in [005 §16](./005-cli-reference.md#budget-interval-aware).
 
 ### 10.6 CLI commands that round-trip through the socket
 
@@ -3316,9 +3532,9 @@ surfaces, read-only persistence, stale-owner and recent-declaration clocks,
 interrupted-close database reopen, source restoration, and real release/retention
 outcomes (Refs #574).
 
-The method MUST NOT mutate runtime state. **It MUST scope to the requested workspace.** The inbox DB
-is global (not per-workspace), so the same `monitorId` can exist in multiple workspaces; the
-materialization stage filters `monitor_events` to `workspacePath` (plus workspace-agnostic events).
+The method MUST NOT mutate runtime state. **It MUST scope to the requested workspace.** The fallback
+database can contain multiple workspaces with the same `monitorId`. The materialization stage
+filters `monitor_events` to `workspacePath` (plus workspace-agnostic events).
 The explain delivery stage and the doctor delivery rollup MUST scope projections to both sides:
 the event must belong to the requested workspace or have no workspace, and the recipient must
 belong to the requested workspace or be global. For example, a global lead's projection of a
@@ -3469,19 +3685,16 @@ push mid-turn. Standalone normal and low may push on Codex only when the host en
 acceptance. Claude can surface standalone normal mid-turn. The hosts share urgency, settling,
 coalescing and claim-state semantics, while this push timing differs. Idle injection does not wake.
 
-## 12. Relationship to the Legacy Inbox Model
+## 12. Durable pending work (_current_)
 
-The repository still implements an inbox item state machine:
+Each database MUST use `monitor_events` and its `session_event_state` projections as the sole
+record of pending deliveries (AP2). Hook state is derived from these records (§8). A matching lead
+session continues to receive projections for persistent monitors while dormant. For example, if
+two changes are recorded after a session closes, reopening the same host session after a daemon
+restart makes both events available through `events list --unread`. Acknowledging them updates the
+session's projections.
 
-```text
-queued → acked → in-progress → completed|failed → archived
-```
-
-That model remains useful and publicly exposed through `agentmonitors inbox ...` commands, but it is **not** the authoritative runtime delivery path (AP2). The important split is: runtime/session delivery uses `monitor_events` and `session_event_state`; inbox lifecycle commands operate on `inbox_items`. The system therefore has two durable work models in the repo today. This spec is explicit that the runtime/session pipeline is primary for monitor-triggered delivery.
-
-Verified: `libs/core/src/inbox/inbox-service.ts` — `VALID_TRANSITIONS` (lines 37–44); `libs/core/src/inbox/schema.ts` — `inboxItems` table (lines 16–31).
-
-Note: the `inbox_items` table does not share rows with `monitor_events`. They are independent storage paths. The `inbox_items` table has its own `state` column driving the lifecycle machine, whereas `monitor_events` rows are immutable once written; delivery state lives in `session_event_state`.
+Verified by `cli.integration.test.ts` — "catches up on events emitted while dormant after a daemon restart".
 
 ## 13. Example Flows
 
@@ -3530,9 +3743,9 @@ Runtime and persistence tests should be able to prove:
 
 ## 15. Persistence Schema (Appendix)
 
-This section is normative. Column names use the SQLite snake_case form as defined in `libs/core/src/inbox/schema.ts`. All IDs are ULIDs. All timestamps are SQLite `INTEGER` columns stored as Unix epoch seconds (via Drizzle's `{ mode: 'timestamp' }`).
+This section is normative. Column names use the SQLite snake_case form as defined in `libs/core/src/storage/schema.ts`. All IDs are ULIDs. All timestamps are SQLite `INTEGER` columns stored as Unix epoch seconds (via Drizzle's `{ mode: 'timestamp' }`).
 
-Verified: `libs/core/src/inbox/schema.ts` (entire file); `libs/core/src/inbox/db.ts` (DDL, lines 50–156).
+Verified: `libs/core/src/storage/schema.ts` (entire file); `libs/core/src/storage/db.ts` (DDL, lines 50–156).
 
 ### `monitor_events`
 
@@ -3599,7 +3812,7 @@ Stores the full text content of each snapshot for diff computation. Keyed by `(w
 `RuntimeStore.saveSnapshot()` allocates the sequence through SQLite;
 `latestSnapshot()` selects the greatest retained sequence for the scoped object. See
 §5.2 for rollback, deletion, reopen and legacy migration semantics. The public result
-remains `{ content }`. Verified: `runtime/store.ts`, `inbox/schema.ts`, `inbox/db.ts`, and
+remains `{ content }`. Verified: `runtime/store.ts`, `storage/schema.ts`, `storage/db.ts`, and
 `runtime/snapshot-materialization-order.test.ts`.
 
 ### `materialization_retry_outbox`
@@ -3822,7 +4035,7 @@ event. The columns are additive: opening a database whose cursor table lacks the
 the position of each cursor whose `baseline_snapshot_id` names a retained event; any other cursor
 keeps `NULL` and its next claim advances it.
 
-Verified: `libs/core/src/inbox/schema.ts` (`sessionObjectCursor`), `libs/core/src/inbox/db.ts` (DDL + unique index + additive `diff_text` migration), `libs/core/src/runtime/store.ts` (`getSessionObjectCursor` / `seedSessionObjectCursor` / `advanceSessionObjectCursor`).
+Verified: `libs/core/src/storage/schema.ts` (`sessionObjectCursor`), `libs/core/src/storage/db.ts` (DDL + unique index + additive `diff_text` migration), `libs/core/src/runtime/store.ts` (`getSessionObjectCursor` / `seedSessionObjectCursor` / `advanceSessionObjectCursor`).
 
 ### `agent_sessions`
 
@@ -3992,7 +4205,7 @@ re-baseline above).
 | `result`           | TEXT NOT NULL    | `triggered \| suppressed \| no-change \| no-files-matched \| errored \| rebaselined` |
 | `created_at`       | INTEGER NOT NULL |                                                                                      |
 
-Verified: `libs/core/src/inbox/schema.ts` lines 104–113; `libs/core/src/inbox/db.ts` lines 98–107; `libs/core/src/runtime/service.ts` `tick()` catch blocks (including the not-due rollup flush catch), `admitSpan()` unretained-failure rows, `finishMaterializationSpan()` failure rows and result classification, and `consumeWatch()`'s outer catch block.
+Verified: `libs/core/src/storage/schema.ts` lines 104–113; `libs/core/src/storage/db.ts` lines 98–107; `libs/core/src/runtime/service.ts` `tick()` catch blocks (including the not-due rollup flush catch), `admitSpan()` unretained-failure rows, `finishMaterializationSpan()` failure rows and result classification, and `consumeWatch()`'s outer catch block.
 
 ### `verify_artifacts`
 
@@ -4016,25 +4229,78 @@ lookup, and refusal of a key owned by another run); partial
 `idx_verify_artifacts_awaiting_cleanup (workspace_path, owner_session_id) WHERE cleanup_requested_at IS NULL`
 (per-tick reconciliation reads only records still awaiting cleanup).
 
-### `inbox_items`
+### External ingress receipts
 
-Legacy inbox table. Driven by `InboxService`, not by the runtime tick loop (§12).
+> **Status: current schema and store operations.** The store writes receipts and sequence marks via
+> §2.6.1 and reads them via §2.6.2. Observation mapping and ingestion are target behavior.
 
-| Column         | Type             | Notes                                                               |
-| -------------- | ---------------- | ------------------------------------------------------------------- |
-| `id`           | TEXT PK          | ULID                                                                |
-| `session_id`   | TEXT nullable    |                                                                     |
-| `monitor_id`   | TEXT NOT NULL    |                                                                     |
-| `state`        | TEXT NOT NULL    | `queued \| acked \| in-progress \| completed \| failed \| archived` |
-| `urgency`      | TEXT NOT NULL    | `low \| normal \| high`                                             |
-| `title`        | TEXT NOT NULL    |                                                                     |
-| `body`         | TEXT NOT NULL    |                                                                     |
-| `snapshot`     | TEXT NOT NULL    | JSON                                                                |
-| `tags`         | TEXT NOT NULL    | JSON array                                                          |
-| `created_at`   | INTEGER NOT NULL |                                                                     |
-| `updated_at`   | INTEGER NOT NULL |                                                                     |
-| `acked_at`     | INTEGER nullable |                                                                     |
-| `completed_at` | INTEGER nullable |                                                                     |
+Migration 4 MUST create both tables and their unique indexes in the transaction that records
+version 4 (§3.2). New databases run it after migrations 1, 2, and 3. Version-3 databases gain empty
+tables and retain their existing rows and schema objects, including the inbox archive and command
+journal. If creating either table or index fails, the entire migration rolls back. For example, a
+name collision with the sequence-key index leaves the ledger at version 3 without either receipt
+table.
+
+The tables hold external-event idempotency and ordering state independently of source checkpoints.
+They add no columns to `monitor_state` and have no foreign keys or triggers linking to it.
+
+#### `external_event_receipts`
+
+One compact receipt per decided upstream event, including new events recorded as stale. The
+receipt retains identity, ordering, and outcome for replays. Producer `scope`, `state`, and
+`resumeToken` are absent. Compact receipt lookup matches both `workspace_identity` and `id`
+(§2.6.2).
+
+| Column               | Type             | Notes                                                   |
+| -------------------- | ---------------- | ------------------------------------------------------- |
+| `id`                 | TEXT PK NOT NULL | ULID                                                    |
+| `workspace_identity` | TEXT NOT NULL    | Canonical workspace identity                            |
+| `monitor_id`         | TEXT NOT NULL    | Envelope `monitorId`                                    |
+| `source`             | TEXT NOT NULL    | Envelope `source`                                       |
+| `upstream_event_id`  | TEXT NOT NULL    | Envelope `upstreamEventId`                              |
+| `semantic_hash`      | TEXT NOT NULL    | Semantic SHA-256 (§2.6)                                 |
+| `object_id`          | TEXT NOT NULL    | Envelope `objectId`                                     |
+| `object_sequence`    | INTEGER NOT NULL | Envelope `objectSequence`                               |
+| `event_kind`         | TEXT NOT NULL    | Envelope `eventKind`                                    |
+| `change_kind`        | TEXT NOT NULL    | `created \| modified \| deleted \| descoped`            |
+| `occurred_at`        | TEXT NOT NULL    | The envelope's RFC 3339 text, unchanged                 |
+| `outcome`            | TEXT NOT NULL    | `materialized \| held \| suppressed \| stale \| failed` |
+| `event_ids`          | TEXT NOT NULL    | JSON array of materialized event IDs, defaults to `[]`  |
+| `attempt_count`      | INTEGER NOT NULL | Defaults to `0`                                         |
+| `last_error`         | TEXT nullable    |                                                         |
+| `next_attempt_at`    | INTEGER nullable | Epoch seconds                                           |
+| `accepted_at`        | INTEGER NOT NULL | Epoch seconds                                           |
+| `materialized_at`    | INTEGER nullable | Epoch seconds                                           |
+| `updated_at`         | INTEGER NOT NULL | Epoch seconds                                           |
+
+The unique index `idx_external_event_receipt_key` covers
+`(workspace_identity, monitor_id, source, upstream_event_id)`. Two workspaces can each hold
+a receipt for the same monitor, source, and upstream event ID.
+
+#### `external_object_sequences`
+
+One high-water mark for the highest accepted producer sequence for an external object. The receipt
+operation reserves it before durable work and only raises it (§2.6.1). Each exact workspace,
+monitor, source, and object scope advances independently. The sequence query matches all four
+dimensions and checks the referenced receipt (§2.6.2).
+
+| Column               | Type             | Notes                                  |
+| -------------------- | ---------------- | -------------------------------------- |
+| `id`                 | TEXT PK NOT NULL | ULID                                   |
+| `workspace_identity` | TEXT NOT NULL    | Canonical workspace identity           |
+| `monitor_id`         | TEXT NOT NULL    | Envelope `monitorId`                   |
+| `source`             | TEXT NOT NULL    | Envelope `source`                      |
+| `object_id`          | TEXT NOT NULL    | Envelope `objectId`                    |
+| `highest_sequence`   | INTEGER NOT NULL |                                        |
+| `receipt_id`         | TEXT NOT NULL    | ULID of the receipt that set this mark |
+| `upstream_event_id`  | TEXT NOT NULL    | That receipt's upstream event ID       |
+| `updated_at`         | INTEGER NOT NULL | Epoch seconds                          |
+
+The unique index `idx_external_object_sequence_key` covers
+`(workspace_identity, monitor_id, source, object_id)`.
+
+Verified by `libs/core/src/storage/db.migration.test.ts` and
+`libs/core/src/external-ingress/schema.test.ts` (004 §2.15).
 
 ## 16. External JSON foundation
 
@@ -4190,7 +4456,8 @@ to validate their existing independent contracts.
 `validateExternalEventEnvelope` admits only the complete
 `agentmonitors.external-event.v1` field set. Unknown fields, including instructions,
 urgency, notify policy and local filesystem paths, MUST be refused. The package-root
-validator exposes admission only; ingestion, persistence and routing remain target behavior.
+validator exposes admission. Migration 4 installs the receipt schema (§15), and the store receipt
+operation (§2.6.1) and queries (§2.6.2) are current. Ingestion and routing remain target behavior.
 
 The validator MUST preflight encoded size before canonical JSON validation,
 normalization or fingerprinting. Its descriptor walk counts exact escaped UTF-8

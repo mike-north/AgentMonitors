@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { Command } from 'commander';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -6,15 +7,23 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { DeliveryClaim } from '@agentmonitors/core';
-import { POST_MONITOR_ID, claudeCodeAdapter } from '@agentmonitors/core';
+import {
+  CHANNEL_DELIVERY_ID_META_KEY,
+  claudeCodeAdapter,
+} from '@agentmonitors/core';
 import {
   acknowledgeEventsClient,
   commitDeliveryClient,
   openSessionClient,
   preparePostDeliveryClient,
-  releaseDeliveryClient,
+  previewSelectedDeliveryClient,
 } from '../runtime-client.js';
-import { resolveSocketPath } from '../daemon-ipc.js';
+import {
+  daemonAvailable,
+  DaemonConnectionError,
+  DaemonUnsupportedRequestError,
+  resolveSocketPath,
+} from '../daemon-ipc.js';
 import { readLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import {
@@ -25,13 +34,13 @@ import { recoverWorkspaceDaemon } from '../workspace-daemon-boot.js';
 import {
   MAX_CHANNEL_CONTENT,
   packChannelEventsUnderCap,
-  renderChannelEvent,
   renderChannelEventWithCoverage,
   renderChannelReminderFooter,
   resolveChannelClaimFit,
 } from '../channel-render.js';
 import {
   reserveSizedDelivery,
+  socketDeliveryReservationSource,
   type SizedDelivery,
 } from '../reserve-sized-delivery.js';
 import {
@@ -48,10 +57,25 @@ import {
 } from '../integer-option.js';
 import { reportError } from '../output.js';
 import {
-  CHANNEL_HEARTBEAT_TTL_MS,
+  CHANNEL_HEARTBEAT_REFRESH_MS,
   removeTransportHeartbeat,
   writeTransportHeartbeat,
 } from '../transport-heartbeat.js';
+import {
+  createTranscriptConfirmer,
+  type ChannelPushConfirmer,
+} from '../channel-push-confirmation.js';
+import { ChannelRoute } from '../channel-route.js';
+import {
+  DeliveryCommitUncertainError,
+  runDeliveryCycle,
+  type DeliveryCapabilities,
+  type DeliveryOutcome,
+  type DeliveryReservationClient,
+} from '../delivery-core.js';
+
+/** The configured MCP server name identifies this channel in host evidence. */
+const CHANNEL_SERVER_NAME = 'agentmonitors';
 
 /** Poll interval used when `--poll-ms` is omitted. */
 const DEFAULT_POLL_MS = 3000;
@@ -71,6 +95,7 @@ export const CHANNEL_POLL_MS_RANGE: IntegerOptionRange = {
 interface ChannelServeOptions {
   socket?: string;
   pollMs: string;
+  hostServerName: string;
   hostSessionId?: string;
   workspace?: string;
 }
@@ -96,6 +121,11 @@ channelCommand
   .option(
     '--host-session-id <id>',
     'Host session id (default: $CLAUDE_CODE_SESSION_ID)',
+  )
+  .option(
+    '--host-server-name <name>',
+    'Host-assigned channel server identity',
+    CHANNEL_SERVER_NAME,
   )
   .option('--workspace <path>', 'Workspace path (default: $CLAUDE_PROJECT_DIR)')
   .action(async (options: ChannelServeOptions) => {
@@ -156,119 +186,142 @@ export function resolveChannelSocketPath(
   return resolveSocketPath(undefined);
 }
 
-/** The outcome of one {@link runChannelDeliveryCycle}. */
-export type ChannelDeliveryOutcome =
-  /** Nothing pending to surface this poll. */
-  | 'idle'
-  /** A claim was pushed and committed (surfaced, deduped from the hook path). */
-  | 'surfaced'
-  /** A claim was reserved but the push rejected; the reservation was released. */
-  | 'push-failed'
-  /**
-   * The push was delivered, but the commit did not land: the reservation was
-   * already gone (its lease expired during a slow/hung push, or the daemon
-   * restarted and dropped its in-memory lease). The rows were never marked
-   * claimed, so they stay eligible for re-delivery via the hook path or the next
-   * poll. This makes channel delivery **at-least-once** in this rare window (a
-   * possible duplicate surface) — never at-most-once (a lost delivery), which is
-   * the safe direction. Distinct from `surfaced` so a caller never mistakes it
-   * for a committed claim.
-   */
-  | 'surfaced-uncommitted';
+/**
+ * Mint the identifier one push carries in its `delivery_id` meta (006
+ * §4.5.2). 128 random bits as lowercase hex: unique per push, and made only of
+ * characters no tag escaping can alter, so the host's rendered copy matches
+ * byte for byte.
+ */
+export function mintChannelDeliveryId(): string {
+  return randomBytes(16).toString('hex');
+}
 
+const channelCapabilities = {
+  contentLimit: { max: MAX_CHANNEL_CONTENT, unit: 'utf16-code-units' },
+  acceptsDirectPosts: true,
+  lifecycles: ['turn-interruptible'],
+} as const satisfies DeliveryCapabilities;
+
+const channelSizing = {
+  cap: channelCapabilities.contentLimit.max,
+  renderReminderFooter: renderChannelReminderFooter,
+  pack: packChannelEventsUnderCap,
+  fit: resolveChannelClaimFit,
+};
+
+/** Reserve only the work that fits the channel's rendered payload (006 §5.5). @internal */
 export function reserveSizedChannelDelivery(
   boundSession: string,
   socketPath: string,
 ): Promise<SizedDelivery | null> {
-  return reserveSizedDelivery(boundSession, socketPath, {
-    cap: MAX_CHANNEL_CONTENT,
-    renderReminderFooter: renderChannelReminderFooter,
-    pack: packChannelEventsUnderCap,
-    fit: resolveChannelClaimFit,
-  });
+  return reserveSizedDelivery(boundSession, socketPath, channelSizing);
 }
 
-/**
- * One reserve → push → commit/release delivery cycle for a bound session (006
- * §4, issue #300).
- *
- * Reserves the pending `turn-interruptible` delivery — which leases the rows so
- * the hook transport will not double-surface them (006 §4.5) — pushes the claim
- * via `push`, and COMMITS the claim only after the push resolves. If `push`
- * rejects (an MCP disconnect/rejection), the reservation is RELEASED so the rows
- * stay unclaimed and re-deliver via the hook transport or the next poll — a
- * transient failure never consumes the delivery. The rows are never
- * acknowledged by this path (BP2); a committed claim only means "was surfaced".
- *
- * **Bounded reservation (006 §5.5, issue #442).** {@link
- * reserveSizedChannelDelivery} sizes (and, if the preview↔reserve race leaves
- * an oversized or mismatched claim, re-sizes) the reservation so the
- * reserved/claimed set is sized to what `push` will actually render — the
- * claimed set still equals the rendered set (006 §5.5) — and any settled-high
- * events that do not fit stay pending, re-delivering on a later poll. `push`
- * receives a second `moreDeferred` flag so the renderer can signpost that more
- * is pending.
- *
- * Reserve/commit/release IPC errors propagate to the caller (the poll loop maps
- * them to "daemon unreachable → drop the cached session"); a `push` rejection is
- * handled here (release + `'push-failed'`), not thrown. The `push` seam is what
- * the integration test injects to exercise the success and disconnect paths
- * without a live Claude Code MCP host (channels are research-preview, §4/§6).
- */
-export async function runChannelDeliveryCycle(
+interface ChannelCyclePayload {
+  content: string;
+  meta: Record<string, string>;
+  claim: DeliveryClaim;
+  moreDeferred: boolean;
+}
+
+function channelReservationClient(
+  socketPath: string,
+): DeliveryReservationClient {
+  let legacyDaemon = false;
+  return {
+    ...socketDeliveryReservationSource(socketPath),
+    async previewForSizing(selection) {
+      if (legacyDaemon) return undefined;
+      try {
+        return await previewSelectedDeliveryClient(socketPath, {
+          ...selection,
+          touchSessionWhenIdle: true,
+        });
+      } catch (error) {
+        if (!(error instanceof DaemonUnsupportedRequestError)) throw error;
+        legacyDaemon = true;
+        process.stderr.write(
+          'agentmonitors channel: the daemon does not support selected delivery previews; using legacy delivery requests.\n',
+        );
+        return undefined;
+      }
+    },
+    preparePosts: (id, postIds, truncatedEventId) =>
+      preparePostDeliveryClient(id, socketPath, postIds, truncatedEventId),
+    commit: (id) => commitDeliveryClient(id, socketPath),
+  };
+}
+
+/** Run the channel cycle with a claim-level push callback (006 §4.5.2). @internal */
+export function runChannelDeliveryCycle(
   boundSession: string,
   socketPath: string,
-  push: (claim: DeliveryClaim, moreDeferred: boolean) => Promise<void>,
-): Promise<ChannelDeliveryOutcome> {
-  const sized = await reserveSizedChannelDelivery(boundSession, socketPath);
-  if (!sized) return 'idle';
-  const { reservation, moreDeferred } = sized;
-  if (
-    reservation.claim.events.some(
-      (event) => event.monitorId === POST_MONITOR_ID,
-    )
-  ) {
-    const rendered = renderChannelEventWithCoverage(reservation.claim, {
-      moreDeferred,
-      socketPath,
-    });
-    const postIds = reservation.claim.events
-      .slice(0, rendered.presentedCount)
-      .filter((event) => event.monitorId === POST_MONITOR_ID)
-      .map((event) => event.eventId);
-    const prepared = await preparePostDeliveryClient(
-      reservation.reservationId,
-      socketPath,
-      postIds,
-      rendered.truncatedEventId,
-    ).catch(async (error: unknown) => {
-      await releaseDeliveryClient(reservation.reservationId, socketPath).catch(
-        () => undefined,
-      );
-      throw error;
-    });
-    if (!prepared) {
-      await releaseDeliveryClient(reservation.reservationId, socketPath);
-      return 'idle';
-    }
-  }
-  try {
-    await push(reservation.claim, moreDeferred);
-  } catch {
-    // Release monitor claims after a failed push. Direct-post offers have
-    // already been consumed, and their full text stays available in history.
-    await releaseDeliveryClient(reservation.reservationId, socketPath).catch(
-      () => undefined,
-    );
-    return 'push-failed';
-  }
-  // Commit monitor claims after a successful push. If the reservation
-  // lapsed, those claims can be retried while prepared posts stay consumed.
-  const committed = await commitDeliveryClient(
-    reservation.reservationId,
+  push: (
+    claim: DeliveryClaim,
+    moreDeferred: boolean,
+    deliveryId: string,
+  ) => Promise<void>,
+  confirmer?: ChannelPushConfirmer,
+  recordConfirmation?: () => void,
+): Promise<DeliveryOutcome> {
+  return runChannelPayloadCycle(
+    boundSession,
     socketPath,
+    ({ claim, moreDeferred }, deliveryId) =>
+      push(claim, moreDeferred, deliveryId),
+    confirmer,
+    recordConfirmation,
   );
-  return committed === null ? 'surfaced-uncommitted' : 'surfaced';
+}
+
+async function runChannelPayloadCycle(
+  boundSession: string,
+  socketPath: string,
+  push: (payload: ChannelCyclePayload, deliveryId: string) => Promise<void>,
+  confirmer?: ChannelPushConfirmer,
+  recordConfirmation?: () => void,
+  client = channelReservationClient(socketPath),
+): Promise<DeliveryOutcome> {
+  const deliveryId = mintChannelDeliveryId();
+  // Establish an evidence source before the driver can reserve work (006 §4.5.2).
+  const pending = confirmer?.begin(deliveryId);
+  if (!pending) return 'no-confirmation-source';
+
+  try {
+    return await runDeliveryCycle(
+      boundSession,
+      'turn-interruptible',
+      client,
+      {
+        ...channelSizing,
+        canTruncateSingleEvent: true,
+        renderReminderFooter: (reminder, sessionId) =>
+          renderChannelReminderFooter(reminder, sessionId, socketPath),
+        render: (claim, moreDeferred, cap) => {
+          const { content, meta, ...coverage } = renderChannelEventWithCoverage(
+            claim,
+            { cap, moreDeferred, socketPath },
+          );
+          return {
+            payload: { content, meta, claim, moreDeferred },
+            ...coverage,
+          };
+        },
+      },
+      {
+        capabilities: channelCapabilities,
+        async surface(payload) {
+          const result = await pending
+            .wait(() => push(payload, deliveryId))
+            .catch(() => 'unconfirmed' as const);
+          return result === 'push-failed' ? 'failed' : result;
+        },
+      },
+      recordConfirmation,
+    );
+  } finally {
+    pending.close();
+  }
 }
 
 /**
@@ -385,7 +438,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
     // host (and anyone reading an MCP handshake log) uses to identify which
     // build is serving the session, and a frozen `0.0.0` makes every release
     // indistinguishable from every other.
-    { name: 'agentmonitors', version: getCliVersion() },
+    { name: CHANNEL_SERVER_NAME, version: getCliVersion() },
     {
       capabilities: { experimental: { 'claude/channel': {} }, tools: {} },
       instructions: CHANNEL_SERVER_INSTRUCTIONS,
@@ -450,8 +503,14 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // Track the last delivery across refreshes: each write is a whole record, so
   // omitting this would erase a previously-reported delivery on the next poll.
   let lastDeliveryAt: Date | undefined;
-  /** Suppress repeated advisories until a delivery cycle answers again. */
+  // Suppress repeated advisories until the daemon answers again.
   let outageReported = false;
+  // Track host confirmation independently of daemon availability.
+  const route = new ChannelRoute();
+  const confirmer = createTranscriptConfirmer(
+    hostSessionId,
+    options.hostServerName,
+  );
   // Set the instant EOF/shutdown begins (before the heartbeat record is
   // removed) and checked by every heartbeat write below. Without this, a poll
   // already in flight when EOF arrives settles AFTER the EOF handler removes
@@ -470,6 +529,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
       startedAt,
       ...(sessionId ? { sessionId } : {}),
       ...(lastDeliveryAt ? { lastDeliveryAt } : {}),
+      channelRoute: route.snapshot(),
     });
   };
   // Write immediately on startup, before the first poll: a channel server that
@@ -487,49 +547,89 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // (below) already avoids for the reserve/commit/release IPC itself. A third
   // of the TTL comfortably re-arms the lease well before it could expire, and
   // is independent of how long any single poll's round trip takes.
-  const heartbeatTimer = setInterval(
-    heartbeat,
-    Math.floor(CHANNEL_HEARTBEAT_TTL_MS / 3),
-  );
+  const heartbeatTimer = setInterval(heartbeat, CHANNEL_HEARTBEAT_REFRESH_MS);
   heartbeatTimer.unref();
 
+  const recordOutcome = (outcome: DeliveryOutcome): void => {
+    switch (outcome) {
+      case 'idle':
+        return;
+      case 'no-confirmation-source':
+        route.noEvidenceSource();
+        return;
+      case 'push-failed':
+        route.unconfirmed('push-failed');
+        return;
+      case 'unconfirmed':
+        route.unconfirmed('unconfirmed-push');
+        process.stderr.write(
+          'agentmonitors channel: the host did not confirm a push; this channel process will stop pushing. An installed hook route can still deliver pending monitor work.\n',
+        );
+        return;
+      case 'surfaced':
+        return;
+      case 'surfaced-uncommitted':
+        // A lapsed reservation leaves monitor work eligible for redelivery.
+        process.stderr.write(
+          'agentmonitors channel: push confirmed but commit did not land; monitor claims may be retried.\n',
+        );
+        return;
+    }
+  };
+
+  let reservations = channelReservationClient(socketPath);
   const poll = async (): Promise<void> => {
     try {
       const boundSession = await resolveSession();
-      const outcome = await runChannelDeliveryCycle(
-        boundSession,
-        socketPath,
-        (claim, moreDeferred) => {
-          const { content, meta } = renderChannelEvent(claim, {
-            moreDeferred,
-            socketPath,
-          });
-          return mcp.notification({
-            method: 'notifications/claude/channel',
-            params: { content, meta },
-          });
-        },
-      );
-      outageReported = false;
-      if (outcome === 'surfaced' || outcome === 'surfaced-uncommitted') {
-        // Both outcomes mean the push actually reached the host; only the
-        // durable claim differs. `lastDelivery` answers "is this transport
-        // delivering", not "did the bookkeeping land", so both count.
-        lastDeliveryAt = new Date();
+
+      // An unconfirmed push stops further reservations by this process.
+      // Installed hooks can still claim pending monitor work (006 §4.5.2).
+      if (route.canPush) {
+        const outcome = await runChannelPayloadCycle(
+          boundSession,
+          socketPath,
+          ({ content, meta }, deliveryId) =>
+            mcp.notification({
+              method: 'notifications/claude/channel',
+              params: {
+                content,
+                meta: { ...meta, [CHANNEL_DELIVERY_ID_META_KEY]: deliveryId },
+              },
+            }),
+          confirmer,
+          () => {
+            lastDeliveryAt = new Date();
+            route.confirmed(lastDeliveryAt);
+          },
+          reservations,
+        );
+        recordOutcome(outcome);
+        if (
+          outcome === 'no-confirmation-source' &&
+          !(await daemonAvailable(socketPath))
+        ) {
+          throw new DaemonConnectionError('Workspace daemon unavailable');
+        }
+      } else if (!(await daemonAvailable(socketPath))) {
+        throw new DaemonConnectionError('Workspace daemon unavailable');
       }
-      if (outcome === 'surfaced-uncommitted') {
-        // Rare: the push landed but the reservation lapsed before commit, so the
-        // rows stay eligible for re-delivery (at-least-once). Note it on stderr;
-        // stdout is the JSON-RPC channel and must not be written to.
+      outageReported = false;
+    } catch (error) {
+      if (error instanceof DeliveryCommitUncertainError) {
         process.stderr.write(
-          'agentmonitors channel: push delivered but commit did not land; monitor claims may be retried.\n',
+          'agentmonitors channel: push confirmed but the commit outcome is uncertain; monitor claims may be retried.\n',
         );
       }
-    } catch (error) {
-      // Rebind after a failure. The replacement reads the durable workspace DB;
-      // any lease owned by the dead daemon is gone and unread events can surface.
       sessionId = undefined;
-      if (isDeliveryConnectionFailure(error) && isConnected()) {
+      reservations = channelReservationClient(socketPath);
+      // Rebind after a failure. The replacement reads the durable workspace DB;
+      // reservations that could not be released remain eligible after expiry.
+      if (
+        isDeliveryConnectionFailure(
+          error instanceof DeliveryCommitUncertainError ? error.cause : error,
+        ) &&
+        isConnected()
+      ) {
         const workspacePath = heartbeatInput.workspacePath;
         const ready = await recoverWorkspaceDaemon(
           workspacePath,

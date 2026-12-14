@@ -158,7 +158,7 @@ it.skipIf(process.platform !== 'darwin')(
       expect(known.has(group)).toBe(true);
       expect(known.has(shell)).toBe(true);
       admission.spawned(group);
-      const sql = new Database(`${db}.commands.sqlite`);
+      const sql = new Database(db);
       sql.prepare('UPDATE command_lives SET owner = ?').run(
         JSON.stringify({
           pid: 2147483647,

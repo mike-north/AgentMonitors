@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -22,6 +23,21 @@ import {
 import type { Urgency } from '@agentmonitors/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { doctorTestEnv } from './doctor-environment.test-support.js';
+
+vi.mock('./doctor-environment.js', async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import('./doctor-environment.js')>();
+  return {
+    ...original,
+    environmentSystem: {
+      ...original.environmentSystem,
+      lookup: () => undefined,
+      readFile: () => '#!/usr/bin/env node\n',
+      realpath: (file: string) => file,
+    },
+  };
+});
 
 import { CodexControl } from './codex-control.js';
 import { CodexDelivery } from './codex-delivery.js';
@@ -256,7 +272,10 @@ function fixtureEmitter(store: RuntimeStore, root: string) {
 }
 
 /** Reopen the same SQLite state while replacing the daemon-local lease registry. */
-async function fixture(leaseMs = 30_000) {
+async function fixture({
+  leaseMs = 30_000,
+  startupCliPathForTest,
+}: { leaseMs?: number; startupCliPathForTest?: string } = {}) {
   // The isolation fixture already supplies a unique root for the test. Keep
   // the paths short enough for macOS sockaddr_un even in a nested checkout.
   const root = tmpdir();
@@ -286,6 +305,9 @@ async function fixture(leaseMs = 30_000) {
     createDaemonServer({
       runtime: servingRuntime,
       socketPath,
+      ...(startupCliPathForTest
+        ? { startupCliPathForTest, dbPath: realpathSync(dbPath) }
+        : {}),
       codexDeliveryStatus: (session) => {
         if (!delivery) throw new Error('Delivery fixture is not running');
         return delivery.status(session);
@@ -363,6 +385,7 @@ async function fixture(leaseMs = 30_000) {
     doctorReportClient({ workspacePath: root, monitorsDir: root }, socketPath);
   return {
     controlSocketPath,
+    dbPath,
     fake,
     root,
     open,
@@ -703,9 +726,15 @@ describe('Codex delivery on the shared control socket', () => {
     );
   });
   it('reports push, all fallback reasons, and absence through the built doctor CLI', async () => {
-    const f = await fixture();
+    const cliPath = join(import.meta.dirname, '../dist/index.cjs');
+    const realEntry = realpathSync(cliPath);
+    const f = await fixture({ startupCliPathForTest: cliPath });
     const id = f.open();
-    writeLocalState(f.root, { enabled: true, socket: f.socketPath });
+    writeLocalState(f.root, {
+      enabled: true,
+      socket: f.socketPath,
+      db: f.dbPath,
+    });
     // An isolated Codex home keeps HOME shared with the hook transport, so doctor
     // and the transport resolve the same data root (005 environment-mismatch).
     const codexHome = join(f.root, 'codex-home');
@@ -717,23 +746,12 @@ describe('Codex delivery on the shared control socket', () => {
     installTrustedFixtureHooks(f.root, codexHome);
     const childEnv = { ...process.env, CODEX_HOME: codexHome };
     const delivery = f.transport({ timeoutMs: 100 });
-    const doctor = async (format: 'text' | 'json') => {
-      const child = spawn(
-        process.execPath,
-        [
-          join(import.meta.dirname, '../dist/index.cjs'),
-          'doctor',
-          '--workspace',
-          f.root,
-          '--dir',
-          f.root,
-          '--socket',
-          f.socketPath,
-          '--format',
-          format,
-        ],
-        { cwd: f.root, env: childEnv },
-      );
+    const runCli = async (args: string[], input?: string) => {
+      const child = spawn(process.execPath, [cliPath, ...args], {
+        cwd: f.root,
+        env: doctorTestEnv(childEnv, args),
+      });
+      child.stdin.end(input);
       let stdout = '';
       child.stdout.on('data', (chunk: Buffer) => {
         stdout += chunk.toString();
@@ -744,12 +762,30 @@ describe('Codex delivery on the shared control socket', () => {
       });
       return { stdout, code };
     };
+    const doctor = (format: 'text' | 'json') =>
+      runCli([
+        'doctor',
+        '--workspace',
+        f.root,
+        '--dir',
+        f.root,
+        '--socket',
+        f.socketPath,
+        '--format',
+        format,
+      ]);
     await delivery.poll();
     expect((await doctor('text')).stdout).toContain(
       'Codex "shared": app-server push.',
     );
     const push = await doctor('json');
     expect(JSON.parse(push.stdout)).toMatchObject({
+      ok: true,
+      environment: {
+        binary: { resolved: realEntry },
+        daemon: { binary: realEntry, db: realpathSync(f.dbPath) },
+        selectedPaths: { db: f.dbPath },
+      },
       deliverable: true,
       codexDelivery: [{ route: 'app-server push', degraded: false }],
       checks: expect.arrayContaining([
@@ -773,14 +809,18 @@ describe('Codex delivery on the shared control socket', () => {
       ],
     });
     expect(none.code).toBe(1);
-    writeTransportHeartbeat({
-      transport: 'hook',
-      adapter: 'codex',
-      workspacePath: f.root,
-      socketPath: f.socketPath,
-      hostSessionId: 'shared',
-      sessionId: id,
-    });
+    const hook = await runCli(
+      ['hook', 'deliver', '--host', 'codex'],
+      JSON.stringify({
+        cwd: f.root,
+        session_id: 'shared',
+        hook_event_name: 'UserPromptSubmit',
+      }),
+    );
+    expect(hook.code).toBe(0);
+    expect(readTransportHeartbeats()).toContainEqual(
+      expect.objectContaining({ transport: 'hook', sessionId: id, cliPath }),
+    );
     const fallback = await doctor('text');
     expect(fallback.stdout).toContain('hook fallback (degraded)');
     expect(fallback.stdout).toContain('thread not loaded');
@@ -1452,7 +1492,7 @@ describe('Codex delivery on the shared control socket', () => {
   });
 
   it('rejects a response after lease expiry even before the ordinary RPC timeout', async () => {
-    const f = await fixture(2500);
+    const f = await fixture({ leaseMs: 2500 });
     const id = f.open();
     f.emit('high', 'expired-lease');
     f.fake.failure = 'timeout';

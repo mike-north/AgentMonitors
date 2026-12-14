@@ -24,7 +24,7 @@ import path from 'node:path';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { createDb } from '../inbox/db.js';
+import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type { Observation, ObservationSource } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
@@ -133,7 +133,7 @@ Handle it.
     },
   };
   const db = createDb(path.join(root, 'runtime.db'));
-  // The branded InboxDb hides the driver; tests install faults with native SQL.
+  // The branded RuntimeDb hides the driver; tests install faults with native SQL.
   const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
   clients.push(client);
   const store = new RuntimeStore(db);

@@ -21,6 +21,16 @@ export interface ParseError {
 
 export type ParseOutcome = ParseResult | ParseError;
 
+/** Derive the identity of an authored definition, including one that failed to parse. @internal */
+export function monitorIdFromPath(filePath: string): string {
+  // Folder monitor: `<id>/MONITOR.md` (id = parent dir). Flat monitor: `<id>.md`
+  // (id = path.parse stem). Guard empty/dot-prefixed ids (e.g. `.md`, `.foo.md`).
+  const base = path.basename(filePath);
+  return base === 'MONITOR.md'
+    ? path.basename(path.dirname(filePath))
+    : path.parse(filePath).name;
+}
+
 /**
  * Parse a MONITOR.md file from its raw content.
  *
@@ -31,14 +41,7 @@ export function parseMonitor(content: string, filePath: string): ParseOutcome {
   if (Buffer.byteLength(content, 'utf8') > MAX_MONITOR_BYTES) {
     return monitorByteLimitError(filePath);
   }
-  // Folder monitor: `<id>/MONITOR.md` (id = parent dir). Flat monitor: `<id>.md`
-  // (id = path.parse stem). Guard empty/dot-prefixed ids (e.g. `.md`, `.foo.md`).
-  const base = path.basename(filePath);
-  const id =
-    base === 'MONITOR.md'
-      ? path.basename(path.dirname(filePath))
-      : path.parse(filePath).name;
-
+  const id = monitorIdFromPath(filePath);
   if (!id || id.startsWith('.')) {
     return {
       ok: false,
