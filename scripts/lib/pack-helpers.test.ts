@@ -119,4 +119,51 @@ describe('packPackage shell-free invocation (#520)', () => {
       expect.not.objectContaining({ shell: expect.anything() }),
     );
   });
+
+  it('surfaces stdout-only failures and identifies the entrypoint', () => {
+    const { root, entry } = fixture('.cjs');
+    vi.stubEnv('npm_execpath', entry);
+    vi.mocked(spawnSync).mockReturnValueOnce({
+      pid: 1,
+      output: [],
+      stdout: 'pnpm failure on stdout\n',
+      stderr: '',
+      status: 1,
+      signal: null,
+    });
+    const write = vi
+      .spyOn(process.stderr, 'write')
+      .mockImplementation(() => true);
+    try {
+      expect(() => packPackage(root, root)).toThrow(
+        `${process.execPath} ${entry} pack --pack-destination ${root}`,
+      );
+      expect(write).toHaveBeenCalledWith('pnpm failure on stdout\n');
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('surfaces stderr on failure', () => {
+    const { root, entry } = fixture('.cjs');
+    vi.stubEnv('npm_execpath', entry);
+    vi.mocked(spawnSync).mockReturnValueOnce({
+      pid: 1,
+      output: [],
+      stdout: 'standard output\n',
+      stderr: 'standard error\n',
+      status: 1,
+      signal: null,
+    });
+    const write = vi
+      .spyOn(process.stderr, 'write')
+      .mockImplementation(() => true);
+    try {
+      expect(() => packPackage(root, root)).toThrow('Command failed (1)');
+      expect(write).toHaveBeenCalledWith('standard output\n');
+      expect(write).toHaveBeenCalledWith('standard error\n');
+    } finally {
+      write.mockRestore();
+    }
+  });
 });
