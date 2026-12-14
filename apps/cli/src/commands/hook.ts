@@ -26,7 +26,17 @@ import {
   hookDeliveryOutage,
   isDeliveryConnectionFailure,
 } from '../delivery-outage.js';
-import { recoverWorkspaceDaemon } from '../workspace-daemon-boot.js';
+import {
+  bootWorkspaceDaemon,
+  workspaceSessionEnded,
+  type WorkspaceBootResult,
+} from '../workspace-daemon-boot.js';
+import {
+  readWorkspaceDaemon,
+  readWorkspaceSession,
+  recordWorkspaceSession,
+  socketIdentity,
+} from '../workspace-daemon-record.js';
 import { resolveHookSocket } from '../hook-socket.js';
 import { readLocalState } from '../local-state.js';
 import {
@@ -717,7 +727,7 @@ Diagnosis:
 
         // A host hook emits at most one context envelope and always exits zero.
         // A confirmed outage can occupy that envelope when no delivery was written.
-        let recover: (() => Promise<boolean>) | undefined;
+        let recover: (() => Promise<WorkspaceBootResult>) | undefined;
         let reportOutage: (() => Promise<void>) | undefined;
         const deliveryProgress = { stdoutWritten: false };
         try {
@@ -829,6 +839,8 @@ Diagnosis:
             debug(describeNoSocket());
             return;
           }
+          const request = { host: options.host, hostSessionId };
+          if (workspaceSessionEnded(workspacePath, request)) return;
           const outage = hookDeliveryOutage(
             workspacePath,
             socketPath,
@@ -836,11 +848,21 @@ Diagnosis:
             hostSessionId,
           );
           recover = () =>
-            recoverWorkspaceDaemon(workspacePath, socketPath, (message) => {
-              diagnostic(`${message}\n`);
-            });
-          reportOutage = () =>
-            outage.report(() => {
+            bootWorkspaceDaemon(
+              workspacePath,
+              socketPath,
+              request,
+              (message) => {
+                diagnostic(`${message}\n`);
+              },
+            );
+          reportOutage = async () => {
+            if (
+              !readLocalState(workspacePath).enabled ||
+              workspaceSessionEnded(workspacePath, request)
+            )
+              return;
+            await outage.report(async () => {
               const additionalContext = `AgentMon: ${DELIVERY_OUTAGE_MESSAGE}`;
               const output: HookDeliveryOutput = {
                 continue: true,
@@ -849,17 +871,20 @@ Diagnosis:
                   additionalContext,
                 },
               };
-              return writeStreamChunk(
+              await writeStreamChunk(
                 process.stdout,
                 options.format === 'text' && options.host === 'claude'
                   ? additionalContext
                   : serializeHookOutput(output, options.host),
               );
+              return true;
             });
+          };
           if (!(await deadlineWait(daemonAvailable(socketPath)))) {
             debug(describeDaemonUnreachable(socketPath));
-            if (!(await recover())) {
-              await reportOutage();
+            const boot = await recover();
+            if (boot !== 'ready') {
+              if (boot === 'unavailable') await reportOutage();
               return;
             }
           }
@@ -881,6 +906,19 @@ Diagnosis:
             debug(describeNoSessionMatch(hostSessionId, sessions));
             return;
           }
+          if (workspaceSessionEnded(workspacePath, request)) return;
+          const binding = readWorkspaceDaemon(workspacePath, socketPath);
+          if (
+            binding?.socket === socketIdentity(socketPath) &&
+            match.workspacePath === workspacePath &&
+            !readWorkspaceSession(workspacePath, request)
+          )
+            recordWorkspaceSession(
+              workspacePath,
+              socketPath,
+              request,
+              match.createdAt.getTime(),
+            );
           debug(describeSessionMatch(match));
 
           // Record that the hook transport reached this point for this workspace
@@ -1059,7 +1097,7 @@ Diagnosis:
             !hookDeadlineSignal()?.aborted
           ) {
             if (
-              !(await recover()) &&
+              (await recover()) === 'unavailable' &&
               !deliveryProgress.stdoutWritten &&
               reportOutage
             ) {

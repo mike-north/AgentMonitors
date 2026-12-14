@@ -28,9 +28,19 @@ import { readLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import {
   DELIVERY_OUTAGE_MESSAGE,
+  hookDeliveryOutage,
   isDeliveryConnectionFailure,
 } from '../delivery-outage.js';
-import { recoverWorkspaceDaemon } from '../workspace-daemon-boot.js';
+import {
+  bootWorkspaceDaemon,
+  workspaceSessionEnded,
+} from '../workspace-daemon-boot.js';
+import {
+  readWorkspaceDaemon,
+  readWorkspaceSession,
+  recordWorkspaceSession,
+  socketIdentity,
+} from '../workspace-daemon-record.js';
 import {
   MAX_CHANNEL_CONTENT,
   packChannelEventsUnderCap,
@@ -427,6 +437,11 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
     options.hostSessionId ?? process.env['CLAUDE_CODE_SESSION_ID'];
   const workspace = options.workspace ?? process.env['CLAUDE_PROJECT_DIR'];
   const socketPath = resolveChannelSocketPath(options.socket, workspace);
+  const workspacePath = workspace ?? process.cwd();
+  const request = hostSessionId
+    ? { host: 'claude' as const, hostSessionId }
+    : undefined;
+  let attached = false;
 
   // The low-level Server is the correct API for a channel: it exposes the custom
   // `notification()` and the `experimental['claude/channel']` capability that the
@@ -450,18 +465,30 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // opened for this (adapter, hostSessionId), or opens a new one. Shared by the
   // poll loop and the ack tool.
   const resolveSession = async (): Promise<string> => {
-    if (!hostSessionId) {
-      throw new Error('no host session id available');
+    if (!request || workspaceSessionEnded(workspacePath, request))
+      throw new Error('no live host session available');
+    if (sessionId) return sessionId;
+    const session = await openSessionClient(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: request.hostSessionId,
+        ...(workspace ? { workspacePath: workspace } : {}),
+      }),
+      socketPath,
+    );
+    if (workspaceSessionEnded(workspacePath, request))
+      throw new Error('host session has ended');
+    const binding = readWorkspaceDaemon(workspacePath, socketPath);
+    if (binding?.socket === socketIdentity(socketPath)) {
+      if (!readWorkspaceSession(workspacePath, request))
+        recordWorkspaceSession(
+          workspacePath,
+          socketPath,
+          request,
+          session.createdAt.getTime(),
+        );
+      attached = true;
     }
-    sessionId ??= (
-      await openSessionClient(
-        claudeCodeAdapter.createSessionInput({
-          hostSessionId,
-          ...(workspace ? { workspacePath: workspace } : {}),
-        }),
-        socketPath,
-      )
-    ).id;
+    sessionId = session.id;
     return sessionId;
   };
 
@@ -477,7 +504,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
 
   // Without a host session id we cannot bind to a session. Stay connected (the
   // ack tool reports an error if called), but do not poll.
-  if (!hostSessionId) {
+  if (!hostSessionId || !request) {
     process.stderr.write(
       'agentmonitors channel: no CLAUDE_CODE_SESSION_ID available; not binding to a session.\n',
     );
@@ -503,8 +530,6 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // Track the last delivery across refreshes: each write is a whole record, so
   // omitting this would erase a previously-reported delivery on the next poll.
   let lastDeliveryAt: Date | undefined;
-  // Suppress repeated advisories until the daemon answers again.
-  let outageReported = false;
   // Track host confirmation independently of daemon availability.
   const route = new ChannelRoute();
   const confirmer = createTranscriptConfirmer(
@@ -521,7 +546,9 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   let shuttingDown = false;
   const isConnected = (): boolean => !shuttingDown;
   const heartbeat = (): void => {
-    if (shuttingDown) {
+    if (shuttingDown) return;
+    if (workspaceSessionEnded(workspacePath, request)) {
+      removeTransportHeartbeat('channel', heartbeatInput);
       return;
     }
     writeTransportHeartbeat({
@@ -579,6 +606,13 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
 
   let reservations = channelReservationClient(socketPath);
   const poll = async (): Promise<void> => {
+    if (workspaceSessionEnded(workspacePath, request)) return;
+    const outage = hookDeliveryOutage(
+      workspacePath,
+      socketPath,
+      request.host,
+      request.hostSessionId,
+    );
     try {
       const boundSession = await resolveSession();
 
@@ -613,7 +647,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
       } else if (!(await daemonAvailable(socketPath))) {
         throw new DaemonConnectionError('Workspace daemon unavailable');
       }
-      outageReported = false;
+      outage.clear();
     } catch (error) {
       if (error instanceof DeliveryCommitUncertainError) {
         process.stderr.write(
@@ -628,33 +662,49 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
         isDeliveryConnectionFailure(
           error instanceof DeliveryCommitUncertainError ? error.cause : error,
         ) &&
-        isConnected()
+        isConnected() &&
+        attached
       ) {
-        const workspacePath = heartbeatInput.workspacePath;
-        const ready = await recoverWorkspaceDaemon(
+        const boot = await bootWorkspaceDaemon(
           workspacePath,
           socketPath,
+          request,
           (message) => {
             process.stderr.write(`${message}\n`);
           },
           isConnected,
         );
         if (
-          !ready &&
+          boot === 'unavailable' &&
           initialized &&
           isConnected() &&
-          !outageReported &&
-          readLocalState(workspacePath).enabled
+          readLocalState(workspacePath).enabled &&
+          route.snapshot().state === 'confirmed'
         ) {
-          try {
-            await mcp.notification({
-              method: 'notifications/claude/channel',
-              params: { content: DELIVERY_OUTAGE_MESSAGE },
-            });
-            outageReported = true;
-          } catch {
-            // A disconnected host cannot consume the advisory.
-          }
+          const deliveryId = mintChannelDeliveryId();
+          const evidence = confirmer.begin(deliveryId);
+          if (evidence) {
+            try {
+              await outage.report(async () => {
+                const result = await evidence.wait(() =>
+                  mcp.notification({
+                    method: 'notifications/claude/channel',
+                    params: {
+                      content: DELIVERY_OUTAGE_MESSAGE,
+                      meta: { [CHANNEL_DELIVERY_ID_META_KEY]: deliveryId },
+                    },
+                  }),
+                );
+                if (result === 'confirmed') return true;
+                route.unconfirmed(
+                  result === 'push-failed' ? 'push-failed' : 'unconfirmed-push',
+                );
+                return false;
+              });
+            } finally {
+              evidence.close();
+            }
+          } else route.noEvidenceSource();
         }
       }
     }

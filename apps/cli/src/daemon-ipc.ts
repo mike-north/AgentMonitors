@@ -1,10 +1,14 @@
 /** Local daemon transport: bounded request admission, dispatch, and connection lifecycle. */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
+  linkSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
   rmdirSync,
   rmSync,
   type Stats,
@@ -82,6 +86,8 @@ export interface DaemonServerOptions {
   startupCliPathForTest?: string;
   socketPath: string;
   onStop?: () => void;
+  /** The daemon loop already holds admission from before opening the database. */
+  admitted?: boolean;
   /** Startup configuration of the loop that acquires observations. */
   observationLoop?: DaemonObservationLoop;
   /** Read daemon-local Codex verification state for the report's active lead sessions. */
@@ -368,7 +374,10 @@ function cleanupSocket(socketPath: string): void {
  * Used by listen() to distinguish a live EADDRINUSE from a stale one so we
  * only unlink when nothing is actually listening (no-clobber invariant).
  */
-function probeSocket(socketPath: string, timeoutMs = 500): Promise<boolean> {
+export function probeSocket(
+  socketPath: string,
+  timeoutMs = 500,
+): Promise<boolean> {
   return new Promise((resolve) => {
     const sock = new net.Socket();
     const signal = hookDeadlineSignal();
@@ -395,135 +404,121 @@ function probeSocket(socketPath: string, timeoutMs = 500): Promise<boolean> {
     }
     signal?.addEventListener('abort', abort, { once: true });
     sock.setTimeout(timeoutMs, () => {
-      done(false);
+      done(true);
     });
     sock.on('connect', () => {
       done(true);
     });
-    sock.on('error', () => {
-      done(false);
+    sock.on('error', (error: NodeJS.ErrnoException) => {
+      done(error.code !== 'ENOENT' && error.code !== 'ECONNREFUSED');
     });
     sock.connect(socketPath);
   });
 }
 
 // ---------------------------------------------------------------------------
-// Startup lock — serialises the probe→unlink→bind critical section
+// Owner-only admission locks for startup and short coordination writes.
 // ---------------------------------------------------------------------------
 
-/**
- * Path of the startup lock directory for a given socket path.
- *
- * We use a directory (not a file) because mkdir is atomic on all POSIX
- * filesystems: exactly one process gets EEXIST, all others succeed.  A file
- * created with O_EXCL would work too, but the dir approach lets us recover
- * the holder PID without a separate read step.
- */
+/** Directory beside the endpoint containing the current owner's claim. @internal */
 export function lockPath(socketPath: string): string {
   return `${socketPath}.lock.d`;
 }
 
-/**
- * Attempt to acquire the startup lock for `socketPath`.
- *
- * The lock is a directory `<socketPath>.lock.d` that contains a `pid` file.
- * mkdir is atomic: the first caller succeeds, all others receive EEXIST.
- *
- * Stale-lock recovery: if the lock directory exists but the PID written inside
- * is dead (`process.kill(pid, 0)` throws ESRCH), the lock is stale — remove it
- * and try once more.  If the pid is alive, another daemon is starting right now
- * → return false so the caller can treat this as "already running".
- *
- * Returns true when the lock is held, false if a live peer holds it.
- */
+const ownedLocks = new Map<string, string>();
+
+/** Atomically publish a nonempty lock so a stale reaper cannot remove a new owner. @internal */
 export function acquireStartupLock(socketPath: string): boolean {
   const lock = lockPath(socketPath);
-  const pidFile = path.join(lock, 'pid');
-
-  const tryMkdir = (): boolean => {
+  const owner = `owner-${String(process.pid)}-${randomUUID()}`;
+  const staging = mkdtempSync(`${lock}.new-`);
+  try {
+    writeFileSync(path.join(staging, owner), '', { mode: PRIVATE_FILE_MODE });
+    const publish = (): boolean => {
+      try {
+        renameSync(staging, lock);
+        ownedLocks.set(lock, owner);
+        return true;
+      } catch (error) {
+        if (
+          isErrnoException(error) &&
+          ['EEXIST', 'ENOTEMPTY'].includes(error.code ?? '')
+        )
+          return false;
+        throw error;
+      }
+    };
+    if (publish()) return true;
+    let entries: string[];
     try {
-      // Owner-only lock directory + pid file (issue #292): the lock lives beside
-      // the socket, so leaking it would expose the daemon's liveness/pid to
-      // other local users. mkdir is atomic and non-recursive here.
-      mkdirSync(lock, { mode: PRIVATE_DIR_MODE });
-      // We own it — write our pid so a future caller can detect us as dead.
-      writeFileSync(pidFile, String(process.pid), {
-        encoding: 'utf-8',
-        mode: PRIVATE_FILE_MODE,
-      });
-      return true;
-    } catch (err) {
-      if (!isErrnoException(err) || err.code !== 'EEXIST') throw err;
+      entries = readdirSync(lock);
+    } catch {
       return false;
     }
-  };
-
-  if (tryMkdir()) return true;
-
-  // Lock exists. Read the holder pid and decide whether it's stale.
-  let holderPid: number | undefined;
-  try {
-    holderPid = parseInt(readFileSync(pidFile, 'utf-8'), 10);
-  } catch {
-    // The pid file was removed between our mkdir and now — concurrent startup;
-    // treat as live to be safe.
-    return false;
-  }
-
-  if (!Number.isFinite(holderPid) || holderPid <= 0) {
-    // Unreadable/corrupt pid — treat as stale.
-    holderPid = undefined;
-  }
-
-  const holderIsAlive = (() => {
-    if (holderPid === undefined) return false;
-    try {
-      process.kill(holderPid, 0);
-      return true;
-    } catch (err) {
-      // ESRCH → process is dead; EPERM → alive but no permission (treated live)
-      if (isErrnoException(err) && err.code === 'ESRCH') return false;
-      return true;
+    if (entries.length !== 1) return false;
+    const entry = entries[0];
+    if (!entry) return false;
+    const match = /^owner-(\d+)-[a-f0-9-]+$/.exec(entry);
+    let pid = Number(match?.[1]);
+    if (entry === 'pid') {
+      try {
+        pid = Number(readFileSync(path.join(lock, entry), 'utf8'));
+      } catch {
+        return false;
+      }
     }
-  })();
-
-  if (holderIsAlive) {
-    // Another process is actively starting up (or running) — yield.
-    return false;
+    if (Number.isSafeInteger(pid) && pid > 0) {
+      if (daemonProcessAlive(pid)) return false;
+    } else if (entry !== 'pid') return false;
+    const ownerFile = path.join(lock, entry);
+    try {
+      const [name, dev, ino] = readFileSync(ownerFile, 'utf8').split(':');
+      if (match && name && /^\.[a-f0-9]{2,19}$/.test(name)) {
+        const privatePath = path.join(path.dirname(socketPath), name);
+        const inode = lstatSync(privatePath, { bigint: true });
+        if (
+          inode.isSocket() &&
+          String(inode.dev) === dev &&
+          String(inode.ino) === ino
+        )
+          unlinkSync(privatePath);
+      }
+    } catch {
+      // No private socket was bound, or the runtime already removed it.
+    }
+    try {
+      unlinkSync(ownerFile);
+    } catch {
+      return false;
+    }
+    // The directory is now empty. rename refuses any new nonempty directory.
+    return publish();
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
-
-  // Stale lock — remove it and try to acquire once.
-  try {
-    unlinkSync(pidFile);
-  } catch {
-    /* already gone — that's fine */
-  }
-  try {
-    rmdirSync(lock);
-  } catch {
-    /* lost the removal race — another peer cleaned it up; just try mkdir */
-  }
-
-  return tryMkdir();
 }
 
-/**
- * Release the startup lock acquired by {@link acquireStartupLock}.
- * Called immediately after `server.listen()` resolves (or rejects); from that
- * point on the bound socket itself is the liveness signal.
- */
+/** Check that the recorded owner still has a process. @internal */
+export function daemonProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !(isErrnoException(error) && error.code === 'ESRCH');
+  }
+}
+
+/** Release only this process's claim. @internal */
 export function releaseStartupLock(socketPath: string): void {
   const lock = lockPath(socketPath);
-  const pidFile = path.join(lock, 'pid');
+  const owner = ownedLocks.get(lock);
+  if (!owner) return;
+  ownedLocks.delete(lock);
   try {
-    unlinkSync(pidFile);
-  } catch {
-    /* ignore */
-  }
-  try {
+    unlinkSync(path.join(lock, owner));
     rmdirSync(lock);
   } catch {
-    /* ignore */
+    // Another caller can already have atomically replaced the empty directory.
   }
 }
 
@@ -554,7 +549,7 @@ export function releaseStartupLock(socketPath: string): void {
  * one, because silently tightening (or, as root, `chmod`-ing) someone else's or
  * a system directory would be wrong.
  */
-function ensureSocketDir(socketPath: string): void {
+export function ensureSocketDir(socketPath: string): void {
   const dir = path.dirname(socketPath);
   if (dir === socketFallbackDir()) {
     ensureOwnerPrivateTmpDir(dir);
@@ -620,6 +615,7 @@ export function createDaemonServer({
   reapAfterMs,
   observationLoop,
   codexDeliveryStatus,
+  admitted = false,
 }: DaemonServerOptions): {
   listen(): Promise<void>;
   close(): Promise<void>;
@@ -630,7 +626,43 @@ export function createDaemonServer({
     ? resolvePathIdentity(startupCliPathForTest)
     : undefined;
 
-  let serverClosed = false;
+  let closing: Promise<void> | undefined;
+  let bound: { dev: bigint; ino: bigint } | undefined;
+  let locked = false;
+  const removeBoundSocket = () => {
+    try {
+      const current = lstatSync(socketPath, { bigint: true });
+      if (current.dev === bound?.dev && current.ino === bound.ino)
+        cleanupSocket(socketPath);
+    } catch (error) {
+      if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
+    }
+  };
+  const close = (): Promise<void> => {
+    closing ??= new Promise<void>((resolve, reject) => {
+      let cleanupError: Error | undefined;
+      try {
+        removeBoundSocket();
+      } catch (error) {
+        cleanupError =
+          error instanceof Error ? error : new Error(String(error));
+      }
+      server.close((error) => {
+        if (locked) {
+          releaseStartupLock(socketPath);
+          locked = false;
+        }
+        if (cleanupError) reject(cleanupError);
+        else if (
+          error &&
+          (error as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING'
+        )
+          reject(error);
+        else resolve();
+      });
+    });
+    return closing;
+  };
   const server = net.createServer((socket) => {
     let buffer = Buffer.alloc(0);
     let byteLength = 0;
@@ -714,13 +746,8 @@ export function createDaemonServer({
 
       const stop = () => {
         onStop?.();
-        if (!serverClosed) {
-          serverClosed = true;
-          setImmediate(() => {
-            server.close();
-            cleanupSocket(socketPath);
-          });
-        }
+        // Let the stop reply flush before draining existing clients.
+        setImmediate(() => void close().catch(() => undefined));
       };
 
       // Dispatch validates params synchronously (Zod `.parse()` can
@@ -754,98 +781,94 @@ export function createDaemonServer({
     });
   });
 
-  server.on('close', () => {
-    serverClosed = true;
-    cleanupSocket(socketPath);
-  });
-
   return {
     async listen() {
-      // Acquire the per-workspace startup lock before entering the
-      // probe→unlink→bind critical section.  This prevents the TOCTOU race
-      // where two daemons both see "stale socket", both unlink, and the second
-      // removes the first's just-bound socket — leaving two daemons running on
-      // the same workspace (issue #68).
-      //
-      // The lock is a directory (<socketPath>.lock.d); mkdir is atomic on POSIX.
-      // We write our pid inside so a future caller can detect us as dead (stale-
-      // lock recovery).  We release the lock immediately after bind() completes —
-      // from that point the bound socket itself is the liveness signal.
-      const locked = acquireStartupLock(socketPath);
-      if (!locked) {
-        // A live peer is in the middle of (or just completed) its own startup.
-        // Behave as if we hit EADDRINUSE so the caller's "already running" guard
-        // takes over.
+      if (!admitted) locked = acquireStartupLock(socketPath);
+      if (!admitted && !locked)
         throw Object.assign(
           new Error('EADDRINUSE: startup lock held by peer'),
           {
             code: 'EADDRINUSE',
           },
         );
-      }
-
+      // Node removes the pathname supplied to listen() on close. Bind under a
+      // private sibling name and publish the inode at the advertised path so
+      // native cleanup cannot unlink a replacement's public endpoint.
+      let privatePath: string | undefined;
       try {
-        // Probe the socket: a live daemon answers → keep it (no-clobber).
-        // A stale file (no listener) → safe to unlink so our bind succeeds.
-        const live = await probeSocket(socketPath);
-        if (!live) {
+        const inspectSocket = () => {
           try {
-            unlinkSync(socketPath);
-          } catch (unlinkErr) {
-            const code = isErrnoException(unlinkErr)
-              ? String(unlinkErr.code)
-              : '';
-            if (code !== 'ENOENT') throw unlinkErr;
+            return lstatSync(socketPath, { bigint: true });
+          } catch (error) {
+            if (!(isErrnoException(error) && error.code === 'ENOENT'))
+              throw error;
+            return undefined;
           }
+        };
+        const inspected = inspectSocket();
+        if (await probeSocket(socketPath))
+          throw Object.assign(new Error(`EADDRINUSE: ${socketPath}`), {
+            code: 'EADDRINUSE',
+          });
+        const stale = inspectSocket();
+        if (stale) {
+          if (
+            stale.dev !== inspected?.dev ||
+            stale.ino !== inspected.ino ||
+            !stale.isSocket()
+          )
+            throw new Error(
+              `Socket path changed or is not a socket: ${socketPath}`,
+            );
+          unlinkSync(socketPath);
         }
-        // Attempt the actual bind.  If `live` is true we leave the socket alone
-        // and let bind fail with EADDRINUSE so the caller detects "already running".
+        const dir = path.dirname(socketPath);
+        // The advertised name is already bounded. Reserve room for a sibling
+        // even when the caller used most of the Unix address for the directory.
+        const nameLength = Math.max(
+          3,
+          Math.min(20, 103 - Buffer.byteLength(dir) - 1),
+        );
+        do {
+          privatePath = path.join(
+            dir,
+            `.${randomUUID()
+              .replaceAll('-', '')
+              .slice(0, nameLength - 1)}`,
+          );
+        } while (existsSync(privatePath) || privatePath === socketPath);
+        const relative = path.relative(process.cwd(), privatePath);
+        const listeningAt =
+          relative.startsWith('..') || relative.length + 2 >= privatePath.length
+            ? privatePath
+            : `.${path.sep}${relative}`;
         await new Promise<void>((resolve, reject) => {
           server.once('error', reject);
-          // Bind under a restrictive (`0o077`) umask so the socket file is born
-          // `0600` instead of at the umask-default mode — closing the
-          // bind→chmod window in which the socket briefly sat world-connectable
-          // (issue #292 review). Node binds a Unix domain socket synchronously
-          // inside `listen()`, so the umask is still restricted when the socket
-          // file is created and is restored before the async 'listening'
-          // callback runs. The owner-only parent directory (§3.1) remains the
-          // load-bearing guard; `chmodSync` follows symlinks, so the umask +
-          // private directory — not the post-bind chmod — is what actually
-          // closes the race.
           withRestrictedUmask(() => {
-            server.listen(socketPath, () => {
+            server.listen(listeningAt, () => {
               server.off('error', reject);
               resolve();
             });
           });
         });
-        // Re-assert owner-only on the just-bound socket (defense-in-depth on top
-        // of the restricted-umask bind above), so other local users cannot
-        // connect to the unauthenticated daemon even where the platform enforces
-        // socket permission bits (issue #292).
-        restrictSocketMode(socketPath);
-      } finally {
-        // Release immediately — the bound socket is the liveness signal now.
-        releaseStartupLock(socketPath);
+        restrictSocketMode(privatePath);
+        bound = lstatSync(privatePath, { bigint: true });
+        const owner = ownedLocks.get(lockPath(socketPath));
+        if (owner) {
+          const { dev, ino } = bound;
+          writeFileSync(
+            path.join(lockPath(socketPath), owner),
+            [path.basename(privatePath), String(dev), String(ino)].join(':'),
+          );
+        }
+        // link() refuses to replace a pathname created since the probe.
+        linkSync(privatePath, socketPath);
+      } catch (error) {
+        await close().catch(() => undefined);
+        throw error;
       }
     },
-    close() {
-      return new Promise((resolve, reject) => {
-        if (serverClosed) {
-          cleanupSocket(socketPath);
-          resolve();
-          return;
-        }
-        server.close((error) => {
-          cleanupSocket(socketPath);
-          if (error) {
-            reject(error);
-            return;
-          }
-          resolve();
-        });
-      });
-    },
+    close,
   };
 }
 

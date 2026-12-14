@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   lstatSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -1075,7 +1076,7 @@ describe('createDaemonServer listen() — startup lock', () => {
     rmSync(lockDir, { recursive: true, force: true });
   });
 
-  it('releases the startup lock after a successful bind', async () => {
+  it('holds the startup lock from bind through close', async () => {
     const socketPath = tempSocketPath('lock-released');
     const lockDir = startupLockDir(socketPath);
 
@@ -1086,23 +1087,22 @@ describe('createDaemonServer listen() — startup lock', () => {
 
     try {
       await server.listen();
-      // After listen() completes the lock directory must be gone.
-      expect(existsSync(lockDir)).toBe(false);
+      expect(existsSync(lockDir)).toBe(true);
     } finally {
       await server.close().catch(() => undefined);
     }
+    expect(existsSync(lockDir)).toBe(false);
   });
 
   it('releases the startup lock even when bind fails', async () => {
     const socketPath = tempSocketPath('lock-released-on-fail');
     const lockDir = startupLockDir(socketPath);
 
-    // Stand up a live daemon to force EADDRINUSE.
-    const liveServer = createDaemonServer({
-      runtime: createRuntime(':memory:'),
-      socketPath,
+    const liveServer = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      liveServer.once('error', reject);
+      liveServer.listen(socketPath, resolve);
     });
-    await liveServer.listen();
 
     const challenger = createDaemonServer({
       runtime: createRuntime(':memory:'),
@@ -1111,10 +1111,9 @@ describe('createDaemonServer listen() — startup lock', () => {
 
     try {
       await expect(challenger.listen()).rejects.toThrow();
-      // Lock must be gone even though listen() failed.
       expect(existsSync(lockDir)).toBe(false);
     } finally {
-      await liveServer.close().catch(() => undefined);
+      await new Promise<void>((resolve) => liveServer.close(() => resolve()));
     }
   });
 });
@@ -1125,8 +1124,15 @@ describe('createDaemonServer listen() — startup lock', () => {
 describe('createDaemonServer listen() — stale socket recovery', () => {
   it('succeeds when a stale socket file is present but nothing is listening', async () => {
     const socketPath = tempSocketPath('stale-recovery');
-    // Plant a stale socket file (no listener).
-    writeFileSync(socketPath, '');
+    // Retain an alias for a real socket after its listener closes.
+    const original = `${socketPath}.old`;
+    const listener = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      listener.once('error', reject);
+      listener.listen(original, resolve);
+    });
+    linkSync(original, socketPath);
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
 
     const server = createDaemonServer({
       runtime: createRuntime(':memory:'),

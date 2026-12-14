@@ -634,13 +634,15 @@ survival of physical storage corruption or defeat hardware failure (§11).
 
 ### 4.4 An open session can recover delivery after daemon death (current — #536)
 
-For enabled workspaces, the next context-producing delivery hook or channel poll recovers the
-workspace daemon or reports delivery unavailability through that transport. Recovery shares the
-SessionStart single-daemon admission and readiness bounds in
-[002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server).
-Unread events and stateful source baselines survive in the workspace database. Foreground hook
-activity resumes a dormant session and resets its inactivity clock
-([002 §6.2](./002-runtime-delivery.md#62-per-session-dormancy-current)).
+The daemon records the workspace, public socket and database file it opened. A context hook or
+attached channel can use that binding to recover an enabled workspace's original database and
+keep unread events and source checkpoints available. The daemon acquires the socket lifetime lock
+before command journal reconciliation and SQLite open. Shutdown releases the lock after closing
+the journal and removes only the published socket inode that this daemon created. A failed child
+ends the readiness wait and callers share a retry delay. SessionEnd makes that session ineligible
+for recovery. See [002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)
+for admission and [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329)
+for outage status.
 
 ## 5. Identity-Verified Cleanup — "we only ever kill what is ours" (current for live signal paths and the POSIX restart sweep — #479, #478; `gc` remains target — #426)
 

@@ -3208,26 +3208,30 @@ reaping). This is the primary self-termination mechanism for daemons booted by `
 
 If the persisted `reap-after-ms` is outside the CLI's accepted integer range, lazy boot omits it and uses the daemon default. The session-start diagnostic names the omitted setting and value; the persisted setting is left unchanged.
 
-**Mid-session delivery liveness (#536):** At the next context-producing `hook deliver` with a
-configured socket or the next `channel serve` poll for an open session in an enabled workspace, a
-connection failure triggers the same detached startup and single-daemon socket admission as
-SessionStart. The replacement uses the workspace's existing database, retaining unread events and
-resuming stateful sources from their persisted state. A hook can deliver during the same invocation
-once the daemon answers. The channel rebinds on its next scheduled poll, which is armed after the
-current poll settles (default delay 3 seconds).
+**Mid-session delivery liveness (#536).** A context hook or a channel that has already attached
+can recover the daemon for a live session in an enabled workspace. The serving daemon records its
+workspace, socket and opened database path and file identity. Recovery requires the session's
+recorded socket and database to match that binding and the original database file to exist. It
+refuses a missing, replaced, in-memory or unverified database. A socket override can connect to
+another endpoint, but automatic startup requires the configured socket and its recorded workspace
+owner. A channel that has never attached waits for SessionStart or a manually started daemon.
+SessionEnd makes the ended session ineligible for recovery. Foreground activity can still resume a
+session that became dormant by inactivity. A successful replacement restores access to unread
+events and stateful source checkpoints.
 
-Claude hooks and channel polls allow an 8-second readiness window, with up to one final
-150 ms polling delay and 500 ms probe. Recovery checks for a responding daemon before spawning
-(500 ms probe). A foreground Codex hook starts recovery in the background and reports
-unavailability on the detecting hook within its existing two-second deadline if readiness is
-unconfirmed. An explicitly selected alternate socket remains a connection override and is never
-used to start a daemon. Disabled workspaces are ineligible for automatic startup.
+SessionStart and recovery serialize detached launches and read the current enablement and binding
+inside that admission boundary. The child validates again under a socket lifetime lock before
+journal reconciliation and opening SQLite. The lock remains held through shutdown and journal
+close. The published socket is removed only when its filesystem identity matches the serving
+socket. A new contender cannot remove a live listener.
 
-If recovery cannot establish readiness, the transport surfaces an in-band status advisory once per
-observed outage ([006 §§4–5](./006-agent-integration.md)). A hook that has already written context
-leaves any further advisory to the next invocation. A later IPC failure does not replay an
-uncertain claim or commit. The real-process delivery-liveness suite kills the daemon with SIGKILL
-and exercises both delivery entry points and competing hooks.
+Claude hooks and channel polls wait up to eight seconds for readiness, plus a final bounded
+probe. A child that exits before readiness ends the wait, and failed launches back off for 30
+seconds. A foreground Codex hook starts recovery within its existing deadline and returns quietly
+while the replacement is still starting. A later invocation can deliver when ready or report a
+confirmed failure. The channel rebinds on its next scheduled poll. A failure after a context write
+never produces a second envelope or replays an uncertain claim or commit. See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329)
+for advisory routing and deduplication.
 
 **Quick-exit when not enabled:** if `.claude/agentmonitors.local.md` is absent or has `enabled` unset/`false`, `session start` returns without opening a session or spawning a daemon — except it is not silent when the project already has monitor definitions sitting unwatched: see the "Monitors-found-but-disabled advisory" bullet in [006 §5.6](./006-agent-integration.md) for the one-line `additionalContext` advisory that case emits (issue #269). A project with no monitor definitions at all stays fully silent, unchanged.
 

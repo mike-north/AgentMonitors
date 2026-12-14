@@ -1,20 +1,26 @@
-/** Agent-facing delivery status and deduplication across one-shot hook processes. */
-import { createHash } from 'node:crypto';
-import { mkdirSync, rmdirSync } from 'node:fs';
+/** Delivery status and deduplication across processes and transports. */
+import { createHash, randomUUID } from 'node:crypto';
+import { rmSync } from 'node:fs';
 import path from 'node:path';
+import { ensurePrivateDir } from '@agentmonitors/core';
+import { z } from 'zod';
 import {
-  ensurePrivateDir,
-  isErrnoException,
-  PRIVATE_DIR_MODE,
-} from '@agentmonitors/core';
-import { DaemonConnectionError } from './daemon-ipc.js';
-import { workspacePaths } from './workspace-paths.js';
+  acquireStartupLock,
+  DaemonConnectionError,
+  releaseStartupLock,
+} from './daemon-ipc.js';
+import {
+  readWorkspaceRecord,
+  socketIdentity,
+  workspaceRecordPath,
+  writeWorkspaceRecord,
+} from './workspace-daemon-record.js';
 
-/** Shared in-band status; this advisory carries no event or acknowledgment. @internal */
+/** Shared status content for the hook and channel. @internal */
 export const DELIVERY_OUTAGE_MESSAGE =
   'Monitor delivery is unavailable. Run `agentmonitors doctor` in this workspace to check the daemon.';
 
-/** Reservation cleanup can attach a second failure to the original IPC error. @internal */
+/** Include errors wrapped by reservation cleanup. @internal */
 export function isDeliveryConnectionFailure(error: unknown): boolean {
   return (
     error instanceof DaemonConnectionError ||
@@ -23,41 +29,64 @@ export function isDeliveryConnectionFailure(error: unknown): boolean {
   );
 }
 
-/** Each host session and resolved socket observes its own run of failed attempts. @internal */
+/** Start an attempt before probing the daemon, so its success can clear only older evidence. @internal */
 export function hookDeliveryOutage(
   workspacePath: string,
   socketPath: string,
   host: string,
   hostSessionId: string,
 ) {
-  const dir = path.join(workspacePaths(workspacePath).dir, 'delivery-outages');
   const key = createHash('sha256')
-    .update(JSON.stringify([path.resolve(socketPath), host, hostSessionId]))
+    .update(JSON.stringify([socketIdentity(socketPath), host, hostSessionId]))
     .digest('hex');
-  const marker = path.join(dir, key);
-  const clear = (): void => {
+  const file = workspaceRecordPath(
+    workspacePath,
+    `delivery-outages/${key}.json`,
+  );
+  const read = () =>
+    readWorkspaceRecord(file, z.object({ nonce: z.string() }))?.nonce;
+  const observed = read();
+  const locked = <T>(action: () => T): T | undefined => {
+    ensurePrivateDir(path.dirname(file));
+    if (!acquireStartupLock(file)) return undefined;
     try {
-      rmdirSync(marker);
+      return action();
+    } finally {
+      releaseStartupLock(file);
+    }
+  };
+  const clear = (nonce: string | undefined): void => {
+    if (!nonce) return;
+    try {
+      locked(() => {
+        if (read() === nonce) rmSync(file, { force: true });
+      });
     } catch {
-      // An absent or inaccessible advisory marker does not block delivery.
+      // A marker storage failure cannot block delivery.
     }
   };
   return {
-    clear,
-    /** Claim the advisory atomically even when two hooks fail concurrently. */
-    async report(write: () => Promise<void>): Promise<void> {
+    clear: () => {
+      clear(observed);
+    },
+    async report(write: () => Promise<boolean>): Promise<void> {
+      const nonce = randomUUID();
       try {
-        ensurePrivateDir(dir);
-        mkdirSync(marker, { mode: PRIVATE_DIR_MODE });
-      } catch (error) {
-        if (isErrnoException(error) && error.code === 'EEXIST') return;
-        // If local deduplication storage is unavailable, try to surface the
-        // advisory anyway so a write failure cannot hide the daemon outage.
+        if (
+          !locked(() => {
+            if (read()) return false;
+            writeWorkspaceRecord(file, { nonce });
+            return true;
+          })
+        )
+          return;
+      } catch {
+        // Keep the advisory available if local storage fails.
       }
       try {
-        await write();
+        if (!(await write())) clear(nonce);
       } catch (error) {
-        clear();
+        clear(nonce);
         throw error;
       }
     },

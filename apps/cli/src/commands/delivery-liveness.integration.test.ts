@@ -2,6 +2,8 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
+  existsSync,
+  renameSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -10,6 +12,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { once } from 'node:events';
+import net from 'node:net';
+import Database from 'better-sqlite3';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -27,7 +32,7 @@ const hostSessionId = 'delivery-liveness';
 const cleanups: (() => Promise<void>)[] = [];
 
 /** Isolate the CLI's runtime files and optional detached children. */
-function makeWorkspace() {
+function makeWorkspace(configureDb = true) {
   const workspace = mkdtempSync(path.join(tmpdir(), 'w-'));
   const socket = path.join(workspace, 's');
   const db = path.join(workspace, 'inbox.db');
@@ -45,6 +50,8 @@ function makeWorkspace() {
       env,
       timeout: 15_000,
     });
+  const hookEnv = { ...env };
+  if (!configureDb) delete (hookEnv as NodeJS.ProcessEnv)['AGENTMONITORS_DB'];
   const hook = (command: string, hookEvent: string, args: string[] = []) =>
     new Promise<string>((resolve, reject) => {
       const child = spawn(
@@ -52,7 +59,7 @@ function makeWorkspace() {
         [cli, ...command.split(' '), ...args],
         {
           cwd: workspace,
-          env,
+          env: hookEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
           timeout: 15_000,
         },
@@ -85,7 +92,12 @@ function makeWorkspace() {
         }),
       );
     });
-  writeLocalState(workspace, { enabled: true, socket, db, reapAfterMs: 0 });
+  writeLocalState(workspace, {
+    enabled: true,
+    socket,
+    ...(configureDb ? { db } : {}),
+    reapAfterMs: 0,
+  });
   cleanups.push(() => {
     rmSync(workspace, { recursive: true, force: true });
     return Promise.resolve();
@@ -94,8 +106,8 @@ function makeWorkspace() {
 }
 
 /** Start through the CLI and admit an unread observation before killing the daemon. */
-async function startSession() {
-  const { workspace, socket, env, run, hook } = makeWorkspace();
+async function startSession(configureDb = true) {
+  const { workspace, socket, env, run, hook } = makeWorkspace(configureDb);
   const monitors = path.join(workspace, '.claude', 'monitors');
   const monitor = path.join(monitors, 'file-change');
   const watched = path.join(workspace, 'watched.txt');
@@ -195,6 +207,7 @@ async function startSession() {
     unread,
     before,
     originalPid: original.pid,
+    exit,
     deliver: (args?: string[]) =>
       hook('hook deliver', 'UserPromptSubmit', args),
     async crash() {
@@ -291,10 +304,48 @@ async function connectChannel(
   return notifications;
 }
 
+it('keeps the database of a manually started daemon whose DB override is absent from the hook environment', async () => {
+  const session = await startSession(false);
+  await session.crash();
+  expect(await session.deliver()).toContain('events list');
+  expect(await session.unread()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: session.before.id }),
+    ]),
+  );
+});
+
+async function channelHeartbeat(
+  session: Awaited<ReturnType<typeof startSession>>,
+  check: (value: unknown) => void,
+) {
+  const registry = path.join(
+    session.env.XDG_DATA_HOME,
+    'agentmonitors',
+    'transports',
+  );
+  await vi.waitFor(
+    () => {
+      const record = readdirSync(registry).find((name) =>
+        name.startsWith('channel-'),
+      );
+      if (!record) throw new Error('No channel heartbeat');
+      check(JSON.parse(readFileSync(path.join(registry, record), 'utf8')));
+    },
+    { timeout: 5_000 },
+  );
+}
+
 it('restarts on a channel poll and surfaces the pre-crash unread event', async () => {
   const session = await startSession();
-  await session.crash();
+  const transcript = path.join(session.workspace, `${hostSessionId}.jsonl`);
+  rmSync(transcript);
   const notifications = await connectChannel(session.workspace, session.env);
+  await channelHeartbeat(session, (heartbeat) =>
+    expect(heartbeat).toHaveProperty('sessionId'),
+  );
+  await session.crash();
+  writeFileSync(transcript, '');
   await vi.waitFor(
     async () => {
       expect(
@@ -314,23 +365,13 @@ it('restarts on a channel poll and surfaces the pre-crash unread event', async (
   );
 });
 
-it('restarts after a bound channel loses its confirmation source', async () => {
+it('restarts when a bound channel has no confirmation source', async () => {
   const session = await startSession();
   rmSync(path.join(session.workspace, `${hostSessionId}.jsonl`));
   await connectChannel(session.workspace, session.env);
-  const registry = path.join(
-    session.env.XDG_DATA_HOME,
-    'agentmonitors',
-    'transports',
+  await channelHeartbeat(session, (heartbeat) =>
+    expect(heartbeat).toHaveProperty('sessionId'),
   );
-  await vi.waitFor(() => {
-    const record = readdirSync(registry).find((name) =>
-      name.startsWith('channel-'),
-    );
-    if (record === undefined) throw new Error('no channel heartbeat yet');
-    const heartbeat = readFileSync(path.join(registry, record), 'utf8');
-    expect(JSON.parse(heartbeat)).toHaveProperty('sessionId');
-  });
   await session.crash();
   await vi.waitFor(
     async () => {
@@ -343,7 +384,20 @@ it('restarts after a bound channel loses its confirmation source', async () => {
 it('admits exactly one replacement when two hook processes encounter the crash together', async () => {
   const session = await startSession();
   await session.crash();
+  const countSweeps = () => {
+    const db = new Database(session.env.AGENTMONITORS_DB, {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      return db.prepare('SELECT COUNT(*) FROM restart_sweeps').pluck().get();
+    } finally {
+      db.close();
+    }
+  };
+  const before = countSweeps();
   await Promise.all([session.deliver(), session.deliver()]);
+  expect(countSweeps()).toBe(Number(before) + 1);
   const replacement = await session.status();
   expect(replacement.pid).not.toBe(session.originalPid);
   await vi.waitFor(() => {
@@ -379,29 +433,94 @@ it('puts one outage notice in hook context when an explicit socket cannot be res
   expect(await deliver()).toBe('');
 });
 
-it('sends one channel advisory across multiple failed polls against an alternate socket', async () => {
-  const { workspace, env } = makeWorkspace();
-  const notifications = await connectChannel(
-    workspace,
-    env,
-    path.join(workspace, 'a'),
+it('leaves a replaced socket inode intact when the old daemon stops', async () => {
+  const session = await startSession();
+  const oldSocket = path.join(session.workspace, 'old');
+  renameSync(session.socket, oldSocket);
+  const successor = net.createServer((connection) => connection.end());
+  successor.listen(session.socket);
+  await once(successor, 'listening');
+  try {
+    await callDaemon('stop', {}, { socketPath: oldSocket });
+    expect(await session.exit).toBeNull();
+    expect(existsSync(session.socket)).toBe(true);
+    const connection = net.connect(session.socket);
+    await once(connection, 'connect');
+    connection.destroy();
+  } finally {
+    successor.close();
+    await once(successor, 'close');
+  }
+});
+
+it('keeps an unattached channel from restarting the daemon or emitting an advisory', async () => {
+  const session = await startSession();
+  await session.crash();
+  const notifications = await connectChannel(session.workspace, session.env);
+  const registry = path.join(
+    session.env.XDG_DATA_HOME,
+    'agentmonitors',
+    'transports',
   );
-  await vi.waitFor(() => {
-    expect(notifications).toEqual([
-      expect.stringContaining('Monitor delivery is unavailable.'),
-    ]);
-  });
-  const registry = path.join(env.XDG_DATA_HOME, 'agentmonitors', 'transports');
-  const record = readdirSync(registry).find((name) =>
-    name.startsWith('channel-'),
+  const heartbeat = () => {
+    const record = readdirSync(registry).find((name) =>
+      name.startsWith('channel-'),
+    );
+    if (!record) throw new Error('No channel heartbeat');
+    return readFileSync(path.join(registry, record), 'utf8');
+  };
+  await channelHeartbeat(session, (record) =>
+    expect(record).not.toHaveProperty('sessionId'),
   );
-  if (!record) throw new Error('Channel did not record its polling heartbeat');
-  const heartbeat = () => readFileSync(path.join(registry, record), 'utf8');
   const first = heartbeat();
-  await vi.waitFor(() => expect(heartbeat()).not.toBe(first));
-  const second = heartbeat();
-  await vi.waitFor(() => expect(heartbeat()).not.toBe(second));
-  expect(notifications).toEqual([
-    expect.stringContaining('Monitor delivery is unavailable.'),
-  ]);
+  await vi.waitFor(() => expect(heartbeat()).not.toBe(first), {
+    timeout: 3_000,
+  });
+  await expect(session.status()).rejects.toThrow();
+  expect(notifications).toEqual([]);
+});
+
+function preventDaemonStart(
+  session: Awaited<ReturnType<typeof startSession>>,
+): void {
+  writeLocalState(session.workspace, {
+    enabled: true,
+    socket: session.socket,
+    db: session.env.AGENTMONITORS_DB,
+    reapAfterMs: 0,
+    claimTtlMs: 'claim-ttl-ms: invalid',
+  });
+}
+
+it('uses hook context when an attached channel has never proven the route', async () => {
+  const session = await startSession();
+  rmSync(path.join(session.workspace, `${hostSessionId}.jsonl`));
+  const notifications = await connectChannel(session.workspace, session.env);
+  await channelHeartbeat(session, (record) =>
+    expect(record).toHaveProperty('sessionId'),
+  );
+  preventDaemonStart(session);
+  await session.crash();
+  expect(await session.deliver()).toContain('Monitor delivery is unavailable.');
+  expect(await session.deliver()).toBe('');
+  expect(notifications).toEqual([]);
+});
+
+it('confirms an advisory on the channel and suppresses it on the subsequent hook', async () => {
+  const session = await startSession();
+  const notifications = await connectChannel(session.workspace, session.env);
+  await channelHeartbeat(session, (record) =>
+    expect(record).toHaveProperty('channelRoute.state', 'confirmed'),
+  );
+  preventDaemonStart(session);
+  await session.crash();
+  const advisories = () =>
+    notifications.filter((notice) =>
+      notice.includes('Monitor delivery is unavailable.'),
+    );
+  await vi.waitFor(() => expect(advisories()).toHaveLength(1), {
+    timeout: 9_000,
+  });
+  expect(await session.deliver()).toBe('');
+  expect(advisories()).toHaveLength(1);
 });

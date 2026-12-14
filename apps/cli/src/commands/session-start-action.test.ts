@@ -21,6 +21,7 @@
  * @see docs/specs/006-agent-integration.md §5.6
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { EventEmitter } from 'node:events';
 import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
 
 vi.mock('../hook-payload.js', () => ({
@@ -32,6 +33,10 @@ vi.mock('../local-state.js', () => ({
 }));
 vi.mock('../daemon-ipc.js', () => ({
   daemonAvailable: vi.fn(),
+  acquireStartupLock: vi.fn(() => true),
+  releaseStartupLock: vi.fn(),
+  ensureSocketDir: vi.fn(),
+  daemonProcessAlive: vi.fn(() => false),
   resolveSocketPath: vi.fn((socket: string) => socket),
   // Not exercised directly by any case here (every case mocks `daemonAvailable`
   // to resolve `true`, so `session.ts`'s boot-wait branch is never entered),
@@ -39,7 +44,7 @@ vi.mock('../daemon-ipc.js', () => ({
   waitForDaemonAvailable: vi.fn(),
 }));
 vi.mock('../detached-spawn.js', () => ({
-  spawnDetachedDaemon: vi.fn(),
+  spawnDetachedDaemon: vi.fn(() => ({ pid: 4242, child: new EventEmitter() })),
 }));
 vi.mock('../runtime-client.js', () => ({
   claimDeliveryClient: vi.fn(),
@@ -57,7 +62,7 @@ vi.mock('../runtime-client.js', () => ({
 import { runSessionStartAction } from './session.js';
 import { readHookPayload } from '../hook-payload.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
-import { daemonAvailable, waitForDaemonAvailable } from '../daemon-ipc.js';
+import { daemonAvailable } from '../daemon-ipc.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
 import {
   claimDeliveryClient,
@@ -71,7 +76,6 @@ const readHookPayloadMock = vi.mocked(readHookPayload);
 const readLocalStateMock = vi.mocked(readLocalState);
 const writeLocalStateMock = vi.mocked(writeLocalState);
 const daemonAvailableMock = vi.mocked(daemonAvailable);
-const waitForDaemonAvailableMock = vi.mocked(waitForDaemonAvailable);
 const openSessionClientMock = vi.mocked(openSessionClient);
 const reserveMock = vi.mocked(reserveDeliveryClient);
 const commitMock = vi.mocked(commitDeliveryClient);
@@ -79,7 +83,7 @@ const releaseMock = vi.mocked(releaseDeliveryClient);
 const claimMock = vi.mocked(claimDeliveryClient);
 
 const WORKSPACE = '/workspace/project';
-const SOCKET = '/tmp/agentmonitors.sock';
+const SOCKET = '/workspace/project/agentmonitors.sock';
 
 function makeEvent(
   overrides: Partial<DeliveryEventSummary> = {},
@@ -122,7 +126,7 @@ beforeEach(() => {
   readLocalStateMock.mockReturnValue({
     enabled: true,
     socket: SOCKET,
-    db: '/tmp/agentmonitors.db',
+    db: '/workspace/project/agentmonitors.db',
   });
   daemonAvailableMock.mockResolvedValue(true);
   openSessionClientMock.mockResolvedValue({
@@ -145,8 +149,9 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
     'boots with the default for persisted reap-after-ms %s',
     async (value) => {
       readLocalStateMock.mockReturnValue({ enabled: true, reapAfterMs: value });
-      daemonAvailableMock.mockResolvedValue(false);
-      waitForDaemonAvailableMock.mockResolvedValue(true);
+      daemonAvailableMock
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(false);
       reserveMock.mockResolvedValue(null);
       const diagnostic = vi
         .spyOn(console, 'error')
@@ -170,8 +175,9 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
     'forwards persisted reap-after-ms %s',
     async (value) => {
       readLocalStateMock.mockReturnValue({ enabled: true, reapAfterMs: value });
-      daemonAvailableMock.mockResolvedValue(false);
-      waitForDaemonAvailableMock.mockResolvedValue(true);
+      daemonAvailableMock
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(false);
       reserveMock.mockResolvedValue(null);
       await runSessionStartAction();
       expect(spawnDetachedDaemon).toHaveBeenCalledWith(
@@ -179,6 +185,16 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
       );
     },
   );
+  it('keeps an intervening disable when the daemon answers the readiness probe', async () => {
+    daemonAvailableMock.mockImplementationOnce(async () => {
+      readLocalStateMock.mockReturnValue({ enabled: false });
+      return true;
+    });
+    await runSessionStartAction();
+    expect(openSessionClientMock).not.toHaveBeenCalled();
+    expect(writeLocalStateMock).not.toHaveBeenCalled();
+  });
+
   it('reserves (never direct-claims), awaits the write, and commits only after the write settles', async () => {
     const event = makeEvent();
     reserveMock.mockResolvedValueOnce({
@@ -312,7 +328,7 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
   it('records lastBootFailureAt (without socket/db) when the lazy boot times out', async () => {
     readLocalStateMock.mockReturnValue({ enabled: true });
     daemonAvailableMock.mockResolvedValue(false);
-    waitForDaemonAvailableMock.mockResolvedValue(false);
+
     const exitCodeBefore = process.exitCode;
 
     try {

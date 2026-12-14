@@ -30,10 +30,16 @@ import {
 import { readLocalState, writeLocalState } from '../local-state.js';
 import { cliEntry } from '../detached-spawn.js';
 import {
-  startWorkspaceDaemon,
+  bootWorkspaceDaemon,
   WORKSPACE_BOOT_TIMEOUT_MS,
   workspaceDaemonBinding,
+  workspaceSessionEnded,
 } from '../workspace-daemon-boot.js';
+import {
+  readSocketDaemon,
+  recordWorkspaceSession,
+} from '../workspace-daemon-record.js';
+import { resolvePathIdentity } from '../workspace-paths.js';
 import { readHookPayload } from '../hook-payload.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
@@ -356,15 +362,27 @@ export async function runSessionStartAction(
     }
   }
   const binding = workspaceDaemonBinding(workspacePath, state);
-  const { socket, db } = binding;
+  const { socket } = binding;
+  const bootRequest = {
+    host,
+    hostSessionId,
+    startedAt: startedAt ?? entryTime,
+  };
+  if (workspaceSessionEnded(workspacePath, bootRequest)) return;
   if (!(await deadlineWait(daemonAvailable(socket)))) {
-    if (!background) {
-      startWorkspaceDaemon(binding, state, (message) => {
-        if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
-        else console.error(message);
-      });
-    }
-    if (host === 'codex' && !background) {
+    const boot = background
+      ? 'starting'
+      : await bootWorkspaceDaemon(
+          workspacePath,
+          socket,
+          bootRequest,
+          (message) => {
+            if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
+            else console.error(message);
+          },
+        );
+    if (boot === 'ineligible') return;
+    if (host === 'codex' && !background && boot === 'starting') {
       // Registration may outlive the hook, but cannot surface or claim a recap.
       const child = spawn(
         process.execPath,
@@ -393,10 +411,10 @@ export async function runSessionStartAction(
     // `verify --use-workspace-daemon` — issue #389 review finding 7).
     // Guard: if the daemon never came up, report and bail — don't fall through
     // to writeLocalState/openSessionClient pointing at a non-existent socket.
-    const ready = await waitForDaemonAvailable(
-      socket,
-      WORKSPACE_BOOT_TIMEOUT_MS,
-    );
+    const ready =
+      boot === 'ready' ||
+      (background &&
+        (await waitForDaemonAvailable(socket, WORKSPACE_BOOT_TIMEOUT_MS)));
     if (!ready) {
       if (host === 'codex') return;
       // Record that THIS lazy boot failed (issue #389 review finding 6) —
@@ -407,10 +425,16 @@ export async function runSessionStartAction(
       // `socket`/`db` are NOT persisted here — only a successful boot earns
       // that (see the success path below) — so `hook deliver` still sees the
       // same "enabled, no socket" shape it always has, plus this marker.
-      writeLocalState(workspacePath, {
-        ...state,
-        lastBootFailureAt: new Date().toISOString(),
-      });
+      const current = readLocalState(workspacePath);
+      if (
+        current.enabled &&
+        current.socket === state.socket &&
+        current.db === state.db
+      )
+        writeLocalState(workspacePath, {
+          ...current,
+          lastBootFailureAt: new Date().toISOString(),
+        });
       reportError(
         `Daemon failed to start within ${String(WORKSPACE_BOOT_TIMEOUT_MS / 1000)}s`,
         false,
@@ -418,13 +442,28 @@ export async function runSessionStartAction(
       return;
     }
   }
-  // persist the resolved paths for sibling hooks (deliver/end). A successful
-  // boot supersedes any earlier failure marker — drop it (rather than
-  // spreading a stale `state.lastBootFailureAt` forward) so the NEXT `hook
-  // deliver` sees a clean, fully-booted workspace, not a leftover "the last
-  // boot failed" note from a prior session (issue #389 review finding 6).
-  const { lastBootFailureAt: _staleBootFailure, ...clearedState } = state;
-  writeLocalState(workspacePath, { ...clearedState, socket, db });
+  const current = readLocalState(workspacePath);
+  if (!current.enabled || workspaceSessionEnded(workspacePath, bootRequest))
+    return;
+  const currentBinding = workspaceDaemonBinding(workspacePath, current);
+  if (currentBinding.socket !== socket) return;
+  const serving = readSocketDaemon(socket);
+  if (
+    serving &&
+    (serving.socket !== socket ||
+      serving.workspacePath !== resolvePathIdentity(workspacePath))
+  )
+    return;
+  if (current.db !== state.db && current.db !== serving?.db) return;
+  // Preserve operator edits that happened while readiness was pending.
+  if (current.socket === state.socket && current.db === state.db) {
+    const { lastBootFailureAt: _staleBootFailure, ...clearedState } = current;
+    writeLocalState(workspacePath, {
+      ...clearedState,
+      socket,
+      db: serving?.db ?? binding.db,
+    });
+  }
 
   try {
     const open = async () => {
@@ -433,14 +472,8 @@ export async function runSessionStartAction(
           ? await acquireLifecycleLock(workspacePath, hostSessionId)
           : undefined;
       try {
-        if (host === 'codex' && startedAt !== undefined) {
-          const endedAt = readCodexSessionEndMarker(
-            workspacePath,
-            hostSessionId,
-          );
-          if (endedAt !== undefined && endedAt >= startedAt) return undefined;
-        }
-        return await deadlineWait(
+        if (workspaceSessionEnded(workspacePath, bootRequest)) return undefined;
+        const session = await deadlineWait(
           openSessionClient(
             (host === 'codex'
               ? codexAdapter
@@ -452,6 +485,14 @@ export async function runSessionStartAction(
             socket,
           ),
         );
+        if (!workspaceSessionEnded(workspacePath, bootRequest))
+          recordWorkspaceSession(
+            workspacePath,
+            socket,
+            bootRequest,
+            bootRequest.startedAt,
+          );
+        return session;
       } finally {
         release?.();
       }
@@ -543,8 +584,7 @@ export async function runSessionEndAction(
       ? await acquireLifecycleLock(workspacePath, hostSessionId)
       : undefined;
   try {
-    if (host === 'codex')
-      writeCodexSessionEndMarker(workspacePath, hostSessionId, endedAt);
+    writeCodexSessionEndMarker(workspacePath, hostSessionId, endedAt, host);
     const state = readLocalState(workspacePath);
     if (!state.enabled || !state.socket) return;
     const socket = resolveSocketPath(state.socket);

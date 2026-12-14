@@ -974,17 +974,19 @@ always exits 0 regardless of IPC failures, missing state, or unexpected errors.
 
 ### 5.2.1 `--debug` diagnosis (issue #334) and the always-on unknown-session warning (issue #329)
 
-**Delivery outage advisory (#536).** An enabled workspace's delivery hook reports an unresolved
-daemon connection failure in `additionalContext` (or plain text with Claude's `--format text`).
-The channel sends the same advisory via `notifications/claude/channel` after MCP initialization.
-Hook context carries the `AgentMon: ` prefix. The channel tag supplies channel attribution.
-The advisory directs the agent to run `agentmonitors doctor` in the workspace. It represents
-transport status and has no event metadata, claim, or acknowledgment.
+**Delivery outage advisory (#536).** A failed recovery can surface status in
+`additionalContext` (or plain text with Claude's `--format text`). A channel with a previously
+confirmed route can send the advisory after MCP initialization and records it as delivered when the
+transcript confirms it. If the route is unproven, hook context can surface the advisory and
+`agentmonitors doctor` shows the daemon outage. The status directs the reader to run
+`agentmonitors doctor` in the workspace. Hook context carries the `AgentMon: ` prefix. Channel
+metadata identifies the notification for confirmation. The status carries no event or
+acknowledgment.
 
-Each route reports once per observed outage. Hooks deduplicate by workspace, socket, host, and
-session across invocations, with a healthy delivery attempt clearing the marker. When the marker
-cannot be stored, the hook still attempts to report the outage. The channel rearms the advisory
-after a successful delivery cycle, including an idle cycle.
+The hook and channel share a workspace, socket, host and session marker across invocations. A
+healthy attempt clears only the marker generation it observed before checking the daemon. A
+failed output releases its own generation so another invocation can report the outage. If marker
+storage is unavailable, output is best effort.
 
 **Unresolved `session_id` (issue #329).** Step 6 writes one line to stderr regardless of `--debug`:
 

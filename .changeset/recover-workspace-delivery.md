@@ -3,6 +3,7 @@
 '@agentmonitors/core': patch
 ---
 
-Recover the workspace daemon from delivery hooks and channel polls after a mid-session crash.
-If delivery remains unavailable, surface an advisory through the affected transport. A foreground
-delivery hook also resumes a dormant session, including when no updates are ready.
+Recover workspace delivery using the original socket and database. Serialize startup before
+opening SQLite, protect replacement sockets during shutdown, and back off quickly after failed
+starts. Deduplicate outage notices across hooks and confirmed channels. Foreground delivery can
+resume sessions that became dormant by inactivity.
