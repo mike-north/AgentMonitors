@@ -164,6 +164,9 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
     get calls() {
       return calls;
     },
+    get pullPending() {
+      return releaseBatch !== undefined;
+    },
     tick: () => current.runtime.tick(monitors, root),
     startEditTick() {
       const started = Promise.withResolvers<undefined>();
@@ -389,6 +392,34 @@ for (const edit of ['rollup', 'failed drain'] as const) {
   });
 }
 
+it('waits for a rollup edit to reconcile before pulling a new batch', async () => {
+  const f = fixture('');
+  await f.watch();
+  const nextPull = f.send({ observations: [] });
+  f.edit(ROLLUP);
+  await turns();
+
+  // A premature pull would deliver C under the previously published policy.
+  if (f.pullPending) {
+    void f.sendC();
+    await turns();
+  }
+  expect(f.rows()).toEqual([]);
+  expect(f.pullPending).toBe(false);
+
+  expect((await f.tick()).erroredObservations).toEqual([]);
+  await nextPull;
+  await f.sendC();
+  expect(f.rows()).toEqual([]);
+  expect(
+    f
+      .state()
+      .notifyState.pendingRollup?.observations.map(
+        ({ observation }) => observation.title,
+      ),
+  ).toEqual(['C']);
+});
+
 it('mutating an admission snapshot cannot extend the next watch batch’s debounce', async () => {
   const f = fixture();
   await f.tick();
@@ -535,7 +566,7 @@ it('an admitted watcher span finishes its synchronous writes before Interpret ca
   await f.tick();
   expect(f.state().notifyState.pendingDebounce?.observations).toHaveLength(2);
   const interpreted: unknown[][] = [];
-  let blocked: Promise<unknown> | undefined;
+  let blocked: ReturnType<typeof f.tick> | undefined;
   const registry = new SourceRegistry();
   registry.register(f.source);
   f.current.runtime = new AgentMonitorRuntime(
@@ -561,10 +592,15 @@ it('an admitted watcher span finishes its synchronous writes before Interpret ca
   );
   await f.watch();
   vi.setSystemTime(new Date(START.getTime() + 11_000));
-  const admitted = f.sendC();
+  const nextPull = f.sendC();
   await turns();
-  await blocked;
-  await admitted;
+  expect((await blocked)?.erroredObservations).toEqual([
+    {
+      monitorId: 'held',
+      message:
+        'Notify edit blocked; accepted holds retained: reentrant edit fault',
+    },
+  ]);
   await turns();
   expect(interpreted).toEqual([
     ['A', 'B'],
@@ -579,6 +615,14 @@ it('an admitted watcher span finishes its synchronous writes before Interpret ca
       ),
   ).toEqual(['C']);
   expect(f.state().sourceState).toEqual({ cursor: 1 });
+  expect(f.pullPending).toBe(false);
+
+  // The committed span is visible while the next pull waits for recovery.
+  f.current.client.exec('DROP TRIGGER reject_c');
+  expect((await f.tick()).erroredObservations).toEqual([]);
+  await nextPull;
+  expect(f.pullPending).toBe(true);
+  expect(f.rows()).toEqual(['A', 'B', 'C']);
 });
 
 it('a queued batch adopts the latest successful pacing edit while keeping its execution/handling snapshot', async () => {

@@ -7152,12 +7152,16 @@ export class AgentMonitorRuntime {
         settle();
         return undefined;
       }
-      // An established iterator keeps its execution snapshot. Its next batch
-      // still goes through the live notify gate before it can write anything.
+      // For a pull, canDispatch confirms that monitor is still the published
+      // definition. An established iterator keeps its execution snapshot while
+      // reconciliation publishes any pacing or urgency edit before another pull.
       if (
         live &&
         !(continuingWatch
-          ? isDeepStrictEqual(this.cadenceForMonitor(live), cadence)
+          ? isDeepStrictEqual(this.cadenceForMonitor(live), cadence) &&
+            live.frontmatter.urgency === monitor.frontmatter.urgency &&
+            live.frontmatter.urgencyMax === monitor.frontmatter.urgencyMax &&
+            notifyPolicyKey(live) === notifyPolicyKey(monitor)
           : isDeepStrictEqual(live, monitor))
       ) {
         settle();
