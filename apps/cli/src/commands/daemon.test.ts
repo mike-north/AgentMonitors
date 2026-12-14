@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentMonitorRuntime } from '@agentmonitors/core';
 import { CodexDelivery } from '../codex-delivery.js';
+import { DaemonFilesystem } from '../daemon-filesystem.js';
 import {
   describeDetachIdentityIssue,
   describeSpawnedCleanupOutcome,
@@ -25,6 +26,7 @@ import {
   CHANNEL_REAP_STALE_GRACE_MS,
   readTransportHeartbeatsResult,
   removeTransportHeartbeat,
+  resolveChannelBindingAliases,
   transportRegistryDir,
   writeTransportHeartbeat,
 } from '../transport-heartbeat.js';
@@ -330,6 +332,18 @@ describe('runLoop — channel lease deadlines', () => {
       toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'],
     });
     vi.setSystemTime(start);
+    vi.spyOn(DaemonFilesystem.prototype, 'scan').mockResolvedValue({
+      monitors: [],
+      errors: [],
+      duplicateIds: [],
+    });
+    vi.spyOn(
+      DaemonFilesystem.prototype,
+      'matchChannelAliases',
+    ).mockImplementation(
+      async (records, binding) =>
+        (await resolveChannelBindingAliases(records, binding)).matches,
+    );
     const workspacePath = tempDir();
     const socketPath = path.join(workspacePath, 'run', 'daemon.sock');
     mkdirSync(path.dirname(socketPath));
@@ -470,28 +484,12 @@ describe('runLoop — channel lease deadlines', () => {
             } else {
               await vi.advanceTimersByTimeAsync(pollMs + 50);
               expect(ticksStarted()).toBe(2);
-              expect(stoppedAt()).toBeUndefined();
-              const refreshes = 8;
-              const elapsedMs = refreshes * CHANNEL_HEARTBEAT_REFRESH_MS;
-              for (
-                let refreshIndex = 0;
-                refreshIndex < refreshes;
-                refreshIndex += 1
-              ) {
-                refresh();
-                await vi.advanceTimersByTimeAsync(CHANNEL_HEARTBEAT_REFRESH_MS);
-              }
-              expect(ticksStarted()).toBe(2 + elapsedMs / pollMs);
-              expect(stoppedAt()).toBeUndefined();
+              expect(stoppedAt()).toBe(pollMs + 50);
               expect(
                 realpath.mock.calls.filter(
                   ([value]) => value === stalledWorkspace,
                 ),
-              ).toHaveLength(1);
-              const stopTime = performance.now();
-              requestStop();
-              await vi.advanceTimersByTimeAsync(0);
-              expect(stoppedAt()).toBe(stopTime);
+              ).toHaveLength(2);
             }
           } finally {
             // Unblock teardown if an assertion fails while the lookup is pending.
@@ -502,7 +500,7 @@ describe('runLoop — channel lease deadlines', () => {
     },
   );
 
-  it('protects a fresh channel whose workspace and socket aliases exceed the shared lookup budget', async () => {
+  it('reaps an idle daemon when a fresh channel exceeds the shared alias budget', async () => {
     await withDormantSession(
       async ({ stoppedAt, workspacePath, socketPath }) => {
         const workspaceAlias = path.join(workspacePath, 'workspace-alias');
@@ -543,7 +541,7 @@ describe('runLoop — channel lease deadlines', () => {
         await vi.advanceTimersByTimeAsync(pollMs);
         expect(realpath).toHaveBeenCalledWith(workspaceAlias);
         expect(realpath).toHaveBeenCalledWith(socketAlias);
-        expect(stoppedAt()).toBeUndefined();
+        expect(stoppedAt()).toBe(pollMs + 50);
       },
     );
   });
@@ -592,6 +590,7 @@ describe('runLoop — channel lease deadlines', () => {
             expect(refresh()?.updatedAt).toBe(
               new Date(start + refreshAt).toISOString(),
             );
+            resolve(fs.realpathSync.native(delayedPath));
             await vi.advanceTimersByTimeAsync(scanEndsAt - refreshAt);
             expect(stoppedAt()).toBeUndefined();
             await vi.advanceTimersByTimeAsync(pollIntervalMs);

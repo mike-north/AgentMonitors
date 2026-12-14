@@ -1002,12 +1002,16 @@ allows at most one acquisition per absolute minute, including through clock chan
 Adjacent matching minutes are eligible even when less than 60 seconds apart. A check after a
 window closes does not backfill it.
 
-SQLite serializes acquisition reservations. The runtime rereads the definition under the writer
-and verifies that its source scope and cadence still match. Only the current reservation can arm a
-source start, and a cron reservation can arm only in its original matching minute. An unarmed
-reservation can be superseded at the next eligible check. An armed reservation excludes competing
-starts while its process can resume. The runtime checks the definition again before calling the source
-outside the transaction, then records the start at millisecond precision. If a process dies before
+SQLite serializes acquisition reservations. The runtime rereads the definition and verifies its
+source scope and cadence. An offline runtime reads the file under the writer. The daemon obtains
+its definition snapshot through the isolated reader before taking the writer and rechecks the
+cadence clock and admission gate under that writer ([008 §3.4](./008-reliability-process-hygiene.md)).
+Only the current reservation can arm a source start, and a cron reservation can arm only in its
+original matching minute. An unarmed reservation can be superseded at the next eligible check.
+An armed reservation excludes competing starts while its process can resume. Before invoking the
+source outside the transaction, the runtime rereads the definition. The daemon also checks the
+armed reservation, ownership and cadence after that read, then records the start at millisecond
+precision. If a process dies before
 finalizing an armed reservation, the next eligible check starts a fresh cooldown without calling
 the source.
 
@@ -2110,11 +2114,12 @@ source columns. This extends the source ownership rule in §3 and 003 §2 to eff
 next real source input across restart.
 
 **Discovery freshness (current).** A directory scan supplies candidate file paths, not authority
-for a later policy mutation. Tick and watcher startup **MUST** synchronously reread each authored
-definition immediately before its reconciliation transaction, without an intervening await. That
-read is the admission linearization point: a file edit after it belongs to a subsequent discovery.
-An older scan delayed on another monitor cannot restore obsolete pacing, drain newer held work,
-or reopen a gate blocked by a newer edit. Missing/invalid scan diagnostics likewise recheck the
+for a later policy mutation. Tick and watcher startup **MUST** reread each authored definition
+before its reconciliation transaction. Offline callers read synchronously. The daemon reads in an
+isolated child ([008 §3.4](./008-reliability-process-hygiene.md)) and discards results whose
+in-process definition authority changed during the reread. This read provides the definition
+snapshot for reconciliation. An older scan delayed on another monitor cannot restore obsolete
+pacing, drain newer held work, or reopen a gate blocked by a newer edit. Missing/invalid scan diagnostics likewise recheck the
 captured file before closing its gate. File location is not identity (001 §2): if a live owner's latest
 admitted definition for the **same monitor ID and workspace** has a different path, both locations
 are reread. A valid current replacement protects admission from an obsolete path's disappearance;

@@ -2,6 +2,7 @@
 import {
   AgentMonitorRuntime,
   type CommandProcessOwner,
+  type MonitorFileAccess,
   RuntimeStore,
   claudeCodeAdapter,
   codexAdapter,
@@ -36,6 +37,7 @@ export function createRuntime(
   commandOwner?: CommandProcessOwner,
   shutdownSignal?: AbortSignal,
   workspacePath = process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+  monitorFiles?: MonitorFileAccess,
 ): AgentMonitorRuntime {
   const claimTtlMs = parseClaimTtlMs(readLocalState(workspacePath).claimTtlMs);
   const db = createDb(dbPath);
@@ -45,6 +47,8 @@ export function createRuntime(
     new RuntimeStore(db, claimTtlMs === undefined ? {} : { claimTtlMs }),
     registry,
     [claudeCodeAdapter, codexAdapter],
+    undefined,
+    monitorFiles && { monitorFiles },
   );
 }
 

@@ -2,7 +2,7 @@
  * Bounded monitor-file intake shared by synchronous callers and asynchronous
  * discovery. One read budget governs both paths before any UTF-8 decoding.
  */
-import { closeSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { MAX_MONITOR_BYTES } from '../schema/input-limits.js';
 
@@ -46,8 +46,10 @@ function* monitorReadBudget(): Generator<Buffer, string | undefined, number> {
  * @public
  */
 export function readMonitorFileSync(filePath: string): string | undefined {
-  const fd = openSync(filePath, 'r');
+  const fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
+    if (!fstatSync(fd).isFile())
+      throw new Error('Monitor is not a regular file');
     const budget = monitorReadBudget();
     let step = budget.next();
     while (!step.done) {
@@ -67,8 +69,13 @@ export function readMonitorFileSync(filePath: string): string | undefined {
 export async function readMonitorFile(
   filePath: string,
 ): Promise<string | undefined> {
-  const file = await open(filePath, 'r');
+  // O_NONBLOCK prevents a FIFO from waiting for a writer before fstat can
+  // reject it. This does not bound operations on a stalled filesystem.
+  const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
+    if (!(await file.stat()).isFile()) {
+      throw new Error('Monitor is not a regular file');
+    }
     const budget = monitorReadBudget();
     let step = budget.next();
     while (!step.done) {

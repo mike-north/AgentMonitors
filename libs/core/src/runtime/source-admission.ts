@@ -33,6 +33,7 @@ interface AdmissionSlot {
   readonly waiters: Set<() => void>;
   policy: MonitorDefinition | null;
   currentPath?: string;
+  definitionRevision?: symbol;
   watch?: AdmissionIdentity;
   poll?: Poll;
 }
@@ -225,12 +226,17 @@ export class SourceAdmission {
     return this.slot(scope)?.currentPath;
   }
 
+  definitionRevision(scope: AdmissionScope): symbol | undefined {
+    return this.slot(scope)?.definitionRevision;
+  }
+
   /** Closing without a new path preserves the latest selected location. */
   block(scope: AdmissionScope, path?: string): void {
     const slot = this.slot(scope);
     if (!slot) return;
     if (path !== undefined) slot.currentPath = path;
     slot.policy = null;
+    slot.definitionRevision = Symbol();
     this.wake(slot);
   }
 
@@ -239,11 +245,23 @@ export class SourceAdmission {
     if (!slot) return;
     slot.currentPath = definition.filePath;
     slot.policy = definition;
+    slot.definitionRevision = Symbol();
     this.wake(slot);
   }
 
   ownsWatch(scope: AdmissionScope, identity: AdmissionIdentity): boolean {
     return this.slot(scope)?.watch === identity;
+  }
+
+  watchPolicy(
+    scope: AdmissionScope,
+    identity: AdmissionIdentity,
+    signal: AbortSignal,
+  ) {
+    const slot = this.slot(scope);
+    if (!signal.aborted && slot?.watch === identity && !slot.poll)
+      return slot.policy;
+    return undefined;
   }
 
   async waitForWatchDefinition(

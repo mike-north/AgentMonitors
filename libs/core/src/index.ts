@@ -160,6 +160,7 @@ export {
   AgentMonitorRuntime,
   isVerifyScratchObjectKey,
 } from './runtime/service.js';
+export type { MonitorFileAccess } from './runtime/service.js';
 export {
   POST_MONITOR_ID,
   postMessageInputSchema,

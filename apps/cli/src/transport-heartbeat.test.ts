@@ -32,6 +32,7 @@ import {
   isHeartbeatStale,
   isTransportHeartbeat,
   matchingChannelHeartbeats,
+  resolveChannelBindingAliases,
   readTransportHeartbeats,
   readTransportHeartbeatsResult,
   reapExpiredHeartbeats,
@@ -1771,6 +1772,11 @@ describe('heartbeat binding', () => {
     expect(realpathSync.native(stored)).toBe(realpathSync.native(socket));
   });
 
+  const matchAliases: Parameters<typeof matchingChannelHeartbeats>[2] = async (
+    records,
+    binding,
+  ) => (await resolveChannelBindingAliases(records, binding)).matches;
+
   it.skipIf(process.platform === 'win32').each([true, false])(
     'follows a symlink before resolving a socket parent component (exists: %s)',
     async (exists) => {
@@ -1787,7 +1793,7 @@ describe('heartbeat binding', () => {
       const binding = { workspacePath: WORKSPACE, socketPath: socket };
       expect(heartbeatMatchesBinding(record, binding)).toBe(true);
       await expect(
-        matchingChannelHeartbeats([record], binding),
+        matchingChannelHeartbeats([record], binding, matchAliases),
       ).resolves.toEqual([record]);
       expect(
         writeTransportHeartbeat({
@@ -1860,6 +1866,7 @@ describe('heartbeat binding', () => {
         matchingChannelHeartbeats(
           [same, same, aliased, aliased, wrongSocket, ...others],
           { workspacePath, socketPath },
+          matchAliases,
         );
       await expect(scans()).resolves.toEqual([same, same, aliased, aliased]);
       expect(native).not.toHaveBeenCalled();
@@ -1882,7 +1889,7 @@ describe('heartbeat binding', () => {
   );
 
   it.each(['workspacePath', 'socketPath'] as const)(
-    'keeps a timed-out %s alias eligible until it can rule out a match',
+    'excludes a timed-out %s alias and reports the outstanding lookup',
     async (field) => {
       const workspacePath = path.join(dataHome, 'workspace');
       const socketPath = path.join(workspacePath, 'daemon.sock');
@@ -1897,19 +1904,25 @@ describe('heartbeat binding', () => {
       );
       vi.useFakeTimers();
       let matched: TransportHeartbeat[] | undefined;
-      const matches = matchingChannelHeartbeats([exact, alias], binding).then(
-        (records) => {
-          matched = records;
+      const matches = matchingChannelHeartbeats(
+        [exact, alias],
+        binding,
+        async (records, target) => {
+          const result = await resolveChannelBindingAliases(records, target);
+          expect(result).toEqual({ matches: [], abandon: true });
+          return result.matches;
         },
-      );
+      ).then((records) => {
+        matched = records;
+      });
       try {
         await vi.advanceTimersByTimeAsync(50);
-        expect(matched).toEqual([exact, alias]);
+        expect(matched).toEqual([exact]);
 
         resolve(path.join(dataHome, 'different-identity'));
         await vi.advanceTimersByTimeAsync(0);
         await expect(
-          matchingChannelHeartbeats([exact, alias], binding),
+          matchingChannelHeartbeats([exact, alias], binding, matchAliases),
         ).resolves.toEqual([exact]);
       } finally {
         resolve(binding[field]);

@@ -2280,11 +2280,11 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   resolution follows symlinks before interpreting parent components. If a socket is absent, the
   comparison resolves its parent directory and appends the socket name. If neither identity can be
   resolved for a path because a lookup fails, that path uses its normalized absolute spelling.
-  The reaper compares identical spellings directly, resolves other spellings asynchronously,
-  and verifies the workspace before looking up the socket. Each scan shares one 50 ms path
-  lookup budget and reuses lookups for shared paths within that budget. An unfinished lookup
-  keeps the heartbeat eligible to protect its session until the lookup completes or the session
-  ends. After binding resolution, the reaper rereads candidate heartbeats before applying
+  The reaper compares identical spellings directly, resolves other spellings in an isolated child,
+  and verifies the workspace before looking up the socket. Each scan reuses shared path lookups
+  within the batch limits and deadlines in [008 §3.4](./008-reliability-process-hygiene.md).
+  An unfinished lookup yields no binding match for its record. The lookup runs alongside scheduled
+  observations. After binding resolution, the reaper rereads candidate heartbeats before applying
   their leases and checks for newly published heartbeats before stopping. Shutdown interrupts
   the wait. `doctor` reports a socket mismatch when the workspace identities match and the
   socket identities differ.
