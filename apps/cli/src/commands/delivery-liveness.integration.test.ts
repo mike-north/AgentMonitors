@@ -327,8 +327,8 @@ it('restarts after a bound channel loses its confirmation source', async () => {
     const record = readdirSync(registry).find((name) =>
       name.startsWith('channel-'),
     );
-    expect(record).toBeDefined();
-    const heartbeat = readFileSync(path.join(registry, record!), 'utf8');
+    if (record === undefined) throw new Error('no channel heartbeat yet');
+    const heartbeat = readFileSync(path.join(registry, record), 'utf8');
     expect(JSON.parse(heartbeat)).toHaveProperty('sessionId');
   });
   await session.crash();
