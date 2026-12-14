@@ -1482,7 +1482,8 @@ agentmonitors session open --host-session-id <id> [options]
 | `--format <format>`        | choices           | `text`                    | `text`, `json`, `id`                                                                                                                                                                                                                                             |
 
 Calls `claudeCodeAdapter.createSessionInput()` before sending to the daemon (`session.open` IPC method).
-A session that was explicitly closed requires a fresh `session start`.
+An explicit `session open` can register a closed session again and retain its ID and history.
+A SessionEnd at or after the registration began takes precedence.
 
 **Text output:**
 

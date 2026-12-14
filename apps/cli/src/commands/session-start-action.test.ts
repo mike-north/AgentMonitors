@@ -22,7 +22,18 @@
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
-import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  AgentMonitorRuntime,
+  claudeCodeAdapter,
+  createDb,
+  RuntimeStore,
+  SourceRegistry,
+  type DeliveryClaim,
+  type DeliveryEventSummary,
+} from '@agentmonitors/core';
 
 vi.mock('@agentmonitors/core', async (original) => ({
   ...(await original<typeof import('@agentmonitors/core')>()),
@@ -64,11 +75,14 @@ vi.mock('../runtime-client.js', () => ({
   reserveDeliveryClient: vi.fn(),
 }));
 
-import { runSessionStartAction } from './session.js';
+import { runSessionStartAction, sessionCommand } from './session.js';
 import { readHookPayload } from '../hook-payload.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
 import { daemonAvailable } from '../daemon-ipc.js';
+import { daemonMethods } from '../daemon-methods.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
+import { writeCodexSessionEndMarker } from '../codex-session-end-marker.js';
+import { workspaceSessionEnded } from '../workspace-daemon-boot.js';
 import {
   claimDeliveryClient,
   commitDeliveryClient,
@@ -147,6 +161,74 @@ beforeEach(() => {
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
     updatedAt: new Date('2026-01-01T00:00:00.000Z'),
   });
+});
+
+it('registers a fresh lifecycle when session open resumes an explicitly closed row', async ({
+  onTestFinished,
+}) => {
+  const workspacePath = mkdtempSync(path.join(tmpdir(), 'session-open-'));
+  const dbPath = path.join(workspacePath, 'runtime.db');
+  let db = createDb(dbPath);
+  const exitCode = process.exitCode;
+  onTestFinished(() => {
+    process.exitCode = exitCode;
+    db.$client.close();
+    rmSync(workspacePath, { recursive: true, force: true });
+  });
+  const createRuntime = () =>
+    new AgentMonitorRuntime(new RuntimeStore(db), new SourceRegistry(), [
+      claudeCodeAdapter,
+    ]);
+  const runtime = createRuntime();
+  const hostSessionId = 'returning-lead';
+  const input = claudeCodeAdapter.createSessionInput({
+    workspacePath,
+    hostSessionId,
+  });
+  const session = runtime.openSession(input);
+  writeCodexSessionEndMarker(workspacePath, hostSessionId, 2, 'claude');
+  runtime.closeSession(session.id);
+  db.$client.close();
+  db = createDb(dbPath);
+  const context = {
+    runtime: createRuntime(),
+    endpoint: { workspacePath, db: dbPath, monitorsDir: workspacePath },
+    stop: vi.fn(),
+    reapAfterMs: 0,
+    observationLoop: undefined,
+    codexDeliveryStatus: undefined,
+  };
+  const open = daemonMethods['session.open'].dispatch;
+  expect(() => open(input, context)).toThrow('explicitly ended');
+  openSessionClientMock.mockImplementationOnce(
+    async (input, _socket, options) => open({ ...input, ...options }, context),
+  );
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  try {
+    await sessionCommand.parseAsync(
+      [
+        'open',
+        '--host-session-id',
+        hostSessionId,
+        '--workspace',
+        workspacePath,
+        '--socket',
+        SOCKET,
+        '--format',
+        'json',
+      ],
+      { from: 'user' },
+    );
+    expect(log).toHaveBeenCalledOnce();
+    const output = JSON.parse(String(log.mock.calls[0]?.[0])) as unknown;
+    expect(output).toMatchObject({ id: session.id, status: 'active' });
+    expect(output).not.toHaveProperty('endpoint');
+    expect(
+      workspaceSessionEnded(workspacePath, { host: 'claude', hostSessionId }),
+    ).toBe(false);
+  } finally {
+    log.mockRestore();
+  }
 });
 
 describe("session start's actual Commander action (issue #442, round-18 review)", () => {

@@ -1153,6 +1153,60 @@ describe('createDaemonServer listen() — startup lock', () => {
 // createDaemonServer: stale socket recovery (#63)
 // ---------------------------------------------------------------------------
 describe('createDaemonServer listen() — stale socket recovery', () => {
+  it.each([false, true])(
+    'replaces an empty socket placeholder only when it stays empty (written before publication: %s)',
+    async (changed) => {
+      const socketPath = tempSocketPath('placeholder');
+      writeFileSync(socketPath, '');
+      const connect = vi
+        .spyOn(net.Socket.prototype, 'connect')
+        .mockImplementationOnce(function (this: net.Socket) {
+          this.emit(
+            'error',
+            Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }),
+          );
+          return this;
+        });
+      const listen = vi
+        .spyOn(net.Server.prototype, 'listen')
+        .mockImplementationOnce(function (
+          this: net.Server,
+          ...args: unknown[]
+        ) {
+          const [privatePath, ready] = args as [string, () => void];
+          writeFileSync(privatePath, '');
+          ready();
+          return this;
+        });
+      const server = createDaemonServer({
+        runtime: createRuntime(':memory:'),
+        socketPath,
+        beforePublish() {
+          if (changed) writeFileSync(socketPath, 'other data');
+        },
+      });
+      try {
+        if (changed) {
+          await expect(server.listen()).rejects.toThrow(
+            'Socket path changed before publication',
+          );
+          expect(statSync(socketPath).size).toBe('other data'.length);
+          expect(existsSync(lockPath(socketPath))).toBe(false);
+        } else {
+          await server.listen();
+          expect(statSync(socketPath).nlink).toBe(2);
+          expect(acquireStartupLock(socketPath)).toBe(false);
+          await server.close();
+          expect(existsSync(socketPath)).toBe(false);
+        }
+      } finally {
+        connect.mockRestore();
+        listen.mockRestore();
+        await server.close();
+      }
+    },
+  );
+
   it('succeeds when a stale socket file is present but nothing is listening', async () => {
     const socketPath = tempSocketPath('stale-recovery');
     // Retain an alias for a real socket after its listener closes.

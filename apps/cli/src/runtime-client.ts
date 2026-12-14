@@ -30,6 +30,7 @@ import {
 import type {
   CliDoctorReport,
   DaemonDeliveryReservation,
+  DaemonSessionReply,
 } from './daemon-replies.js';
 import type { DaemonParams } from './daemon-methods.js';
 import { createRuntime } from './runtime.js';
@@ -65,7 +66,7 @@ export async function openSessionClient(
   input: OpenSessionInput,
   socketPath?: string,
   options?: { includeEndpoint?: boolean; startedAt?: number },
-): Promise<AgentSessionRecord> {
+): Promise<DaemonSessionReply> {
   return await callDaemon(
     'session.open',
     { ...input, ...options },

@@ -20,7 +20,7 @@ import {
 import { spawnDetachedDaemon } from './detached-spawn.js';
 import { MAX_TIMER_DELAY_MS, parseIntegerOption } from './integer-option.js';
 import { readLocalState, type LocalState } from './local-state.js';
-import { resolvePathIdentity, workspacePaths } from './workspace-paths.js';
+import { workspacePaths } from './workspace-paths.js';
 import {
   databaseIdentity,
   readWorkspaceRecord,
@@ -88,20 +88,6 @@ export function workspaceSessionEnded(
   return openedAt === undefined || ended >= openedAt;
 }
 
-function managedDb(workspace: string, db: string): boolean {
-  const absolute = resolvePathIdentity(db);
-  return [workspace, workspacePaths(workspace).dir].some((name) => {
-    const dir = resolvePathIdentity(name);
-    const relative = path.relative(dir, absolute);
-    return (
-      relative !== '' &&
-      !relative.startsWith('..' + path.sep) &&
-      relative !== '..' &&
-      !path.isAbsolute(relative)
-    );
-  });
-}
-
 /** Only the derived spelling or its normal long-path fallback is eligible. */
 export function isDefaultWorkspaceBinding(
   binding: WorkspaceDaemonBinding,
@@ -125,36 +111,25 @@ export function authorizedWorkspaceBoot(
     return undefined;
   const binding = workspaceDaemonBinding(workspace, state);
   if (socket !== binding.socket) return undefined;
-  if (request.startedAt === undefined) {
-    if (request.overridden || !isDefaultWorkspaceBinding(binding))
-      return undefined;
-    const session = readWorkspaceSession(workspace, request);
-    if (
-      session?.overridden ||
-      session?.socket !== socket ||
-      session.endpoint?.workspacePath !== binding.workspacePath ||
-      session.endpoint.db !== binding.db ||
-      !session.endpoint.defaultDatabase ||
-      session.endpoint.defaultDatabase !== databaseIdentity(binding.db) ||
-      !session.endpoint.defaultSocket ||
-      (!published &&
-        session.endpoint.defaultSocket !== socketFileIdentity(socket))
-    )
-      return undefined;
-    return binding;
-  }
-  // SessionStart may establish a new local binding. Configuration copied from
-  // another workspace cannot authorize starting on its database.
+  // SessionStart uses the workspace's configured endpoint.
+  if (request.startedAt !== undefined) return binding;
+
+  if (request.overridden || !isDefaultWorkspaceBinding(binding))
+    return undefined;
+  const session = readWorkspaceSession(workspace, request);
   if (
-    (state.socket === undefined ||
-      socket ===
-        resolveSocketPath(workspacePaths(binding.workspacePath).socket) ||
-      managedDb(binding.workspacePath, socket) ||
-      (state.db !== undefined && path.isAbsolute(state.db))) &&
-    managedDb(binding.workspacePath, binding.db)
+    session?.overridden ||
+    session?.socket !== socket ||
+    session.endpoint?.workspacePath !== binding.workspacePath ||
+    session.endpoint.db !== binding.db ||
+    !session.endpoint.defaultDatabase ||
+    session.endpoint.defaultDatabase !== databaseIdentity(binding.db) ||
+    !session.endpoint.defaultSocket ||
+    (!published &&
+      session.endpoint.defaultSocket !== socketFileIdentity(socket))
   )
-    return binding;
-  return undefined;
+    return undefined;
+  return binding;
 }
 
 const attemptSchema = z.object({

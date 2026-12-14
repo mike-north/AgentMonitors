@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   symlinkSync,
@@ -26,6 +27,7 @@ import {
 import { spawnDetachedDaemon } from './detached-spawn.js';
 import { readLocalState, writeLocalState } from './local-state.js';
 import {
+  authorizedWorkspaceBoot,
   bootWorkspaceDaemon,
   workspaceDaemonBinding,
   type WorkspaceBootRequest,
@@ -39,6 +41,8 @@ import {
 import { writeCodexSessionEndMarker } from './codex-session-end-marker.js';
 import { runCodexHook } from './codex-hook-deadline.js';
 import { daemonCommand, runLoop } from './commands/daemon.js';
+import { hookCommand } from './commands/hook.js';
+import * as hookPayload from './hook-payload.js';
 import { workspacePaths } from './workspace-paths.js';
 import { deliveryOutageMessage } from './delivery-outage.js';
 
@@ -215,6 +219,85 @@ it('refuses a copied coordination file in another workspace', async () => {
     bootWorkspaceDaemon(copy, socket, request, () => undefined),
   ).resolves.toBe('unavailable');
   expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+});
+
+it('starts with a database in an unrelated directory and gives its restart command during an outage', async ({
+  onTestFinished,
+}) => {
+  const databaseDir = mkdtempSync(path.join(tmpdir(), 'custom-database-'));
+  onTestFinished(() => rmSync(databaseDir, { recursive: true, force: true }));
+  chmodSync(databaseDir, 0o755);
+  const customDb = path.join(databaseDir, 'runtime.db');
+  const monitorsDir = path.join(root, '.claude', 'monitors');
+  const start = { ...request, startedAt: 10 };
+  writeLocalState(root, { enabled: true, socket, db: customDb });
+
+  await expect(
+    runCodexHook(() =>
+      bootWorkspaceDaemon(root, socket, start, () => undefined),
+    ),
+  ).resolves.toBe('starting');
+  expect(spawnDetachedDaemon).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ workspacePath: root, socket, db: customDb }),
+  );
+  writeFileSync(customDb, '');
+  expect(authorizedWorkspaceBoot(root, socket, start)?.db).toBe(customDb);
+  recordWorkspaceSession(root, socket, request, start.startedAt, false, {
+    id: 'runtime-session',
+    adapter: 'codex',
+    hostSessionId: request.hostSessionId,
+    workspacePath: root,
+    endpoint: { workspacePath: root, db: customDb, monitorsDir },
+  });
+
+  const payload = vi.spyOn(hookPayload, 'readHookPayload').mockResolvedValue({
+    session_id: request.hostSessionId,
+    cwd: root,
+    hook_event_name: 'UserPromptSubmit',
+  });
+  let stdout = '';
+  const write = vi
+    .spyOn(process.stdout, 'write')
+    .mockImplementation((chunk, callback) => {
+      stdout += String(chunk);
+      if (typeof callback === 'function') callback();
+      return true;
+    });
+  try {
+    await hookCommand.parseAsync(['deliver', '--host', 'codex'], {
+      from: 'user',
+    });
+  } finally {
+    payload.mockRestore();
+    write.mockRestore();
+  }
+  expect(spawnDetachedDaemon).toHaveBeenCalledTimes(1);
+  const notice = JSON.parse(stdout) as {
+    hookSpecificOutput: { additionalContext: string };
+  };
+  expect(notice.hookSpecificOutput.additionalContext).toContain(
+    `AGENTMONITORS_DB='${customDb}' agentmonitors doctor --workspace '${root}' --socket '${socket}' --dir '${monitorsDir}'`,
+  );
+  expect(notice.hookSpecificOutput.additionalContext).toContain(
+    `AGENTMONITORS_DB='${customDb}' agentmonitors daemon run --detach --workspace '${root}' --socket '${socket}' '${monitorsDir}'`,
+  );
+});
+
+it('starts with a configured socket and the derived database on SessionStart', async () => {
+  const customSocket = resolveSocketPath(
+    path.join(tmpdir(), 'configured.sock'),
+  );
+  writeLocalState(root, { enabled: true, socket: customSocket });
+  const start = { ...request, startedAt: 10 };
+
+  await expect(
+    runCodexHook(() =>
+      bootWorkspaceDaemon(root, customSocket, start, () => undefined),
+    ),
+  ).resolves.toBe('starting');
+  expect(spawnDetachedDaemon).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ workspacePath: root, socket: customSocket, db }),
+  );
 });
 
 it('keeps a foreign serving workspace in the notice without admitting recovery', async () => {

@@ -146,6 +146,7 @@ sessionCommand
       role: 'lead' | 'subagent';
       format: string;
     }) => {
+      const startedAt = Date.now();
       try {
         // Resolve to an absolute, normalized path the SAME way `doctor` and
         // `daemon once`/`daemon run` do (issue #335) — an unresolved relative
@@ -154,8 +155,10 @@ sessionCommand
         // workspace match `doctor`'s lead-session check performs, even though
         // it is the same directory.
         const workspace = path.resolve(options.workspace);
-        const socket = resolveManualDaemonSocketPath(options.socket, workspace);
-        const session = await openSessionClient(
+        const socket = resolveSocketPath(
+          resolveManualDaemonSocketPath(options.socket, workspace),
+        );
+        const reply = await openSessionClient(
           claudeCodeAdapter.createSessionInput({
             hostSessionId: options.hostSessionId,
             workspacePath: workspace,
@@ -168,18 +171,28 @@ sessionCommand
               : {}),
           }),
           socket,
+          { includeEndpoint: true, startedAt },
+        );
+        recordWorkspaceSession(
+          workspace,
+          socket,
+          { host: 'claude', hostSessionId: options.hostSessionId },
+          startedAt,
+          hasWorkspaceEndpointOverride(options.socket),
+          reply,
         );
         if (options.format === 'json') {
+          const { endpoint: _endpoint, ...session } = reply;
           console.log(JSON.stringify(session, null, 2));
           return;
         }
         if (options.format === 'id') {
-          console.log(session.id);
+          console.log(reply.id);
           return;
         }
-        console.log(`Opened session: ${session.id}`);
-        console.log(`Agent identity: ${session.agentIdentity}`);
-        console.log(`Hook state: ${session.hookStatePath}`);
+        console.log(`Opened session: ${reply.id}`);
+        console.log(`Agent identity: ${reply.agentIdentity}`);
+        console.log(`Hook state: ${reply.hookStatePath}`);
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Session open',

@@ -11,6 +11,7 @@ import {
   renameSync,
   rmdirSync,
   rmSync,
+  type BigIntStats,
   type Stats,
   unlinkSync,
   writeFileSync,
@@ -370,6 +371,19 @@ function cleanupSocket(socketPath: string): void {
     const code = isErrnoException(error) ? String(error.code) : '';
     if (code !== 'ENOENT') throw error;
   }
+}
+
+function isReplaceableSocketEntry(entry: BigIntStats): boolean {
+  // A caller may leave an empty placeholder at its configured socket path.
+  const uid = process.getuid?.();
+  return (
+    entry.isSocket() ||
+    (uid !== undefined &&
+      entry.uid === BigInt(uid) &&
+      entry.isFile() &&
+      entry.size === 0n &&
+      entry.nlink === 1n)
+  );
 }
 
 /** Identity of the published socket, including a stale file after abrupt exit. */
@@ -849,10 +863,11 @@ export function createDaemonServer({
           if (
             stale.dev !== inspected?.dev ||
             stale.ino !== inspected.ino ||
-            !stale.isSocket()
+            stale.birthtimeNs !== inspected.birthtimeNs ||
+            !isReplaceableSocketEntry(stale)
           )
             throw new Error(
-              `Socket path changed or is not a socket: ${socketPath}`,
+              `Socket path changed or is occupied: ${socketPath}`,
             );
         }
         const dir = path.dirname(socketPath);
@@ -899,9 +914,10 @@ export function createDaemonServer({
         const current = inspectSocket();
         if (current) {
           if (
-            !current.isSocket() ||
+            !isReplaceableSocketEntry(current) ||
             current.dev !== stale?.dev ||
-            current.ino !== stale.ino
+            current.ino !== stale.ino ||
+            current.birthtimeNs !== stale.birthtimeNs
           )
             throw new Error(
               `Socket path changed before publication: ${socketPath}`,

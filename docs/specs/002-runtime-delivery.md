@@ -2641,12 +2641,16 @@ Verified: `libs/core/src/runtime/store.ts` — `insertEvent()` filters `sessions
 ### 6.1 Session identity
 
 Opening a session with the same `(adapter, hostSessionId)` pair resumes the existing AgentMon session record instead of creating a duplicate. Closing a session marks it dormant (`status = 'dormant'`, `dormantAt` set) and preserves all history.
-An explicit close stays in force until a newer SessionStart registers the session again.
+An explicit close stays in force until a newer SessionStart or an explicit `session open`
+registers the session again. Both registrations respect a SessionEnd that occurred at or
+after they began and record the new registration time after the daemon accepts the open.
 Attachment checks the close in the same write that would resume the row. A foreground
 reservation checks the close and records activity in the same transaction. Attachment and
 foreground activity can resume a session that became dormant by inactivity.
 
-Verified: `libs/core/src/runtime/store.ts` — `openSession()` (lines 102–152): checks for an existing row by `(adapter, hostSessionId)`; if found, sets `status = 'active'` and clears `dormantAt`. `closeSession()` (lines 175–188) sets `status = 'dormant'`.
+Verified by `host-binding.test.ts` and `session-start-action.test.ts`. The store finds the
+existing row by `(adapter, hostSessionId)`, sets `status = 'active'`, and clears `dormantAt`
+when registration succeeds. Closing the row sets `status = 'dormant'`.
 
 ### 6.2 Per-session dormancy (_current_)
 
@@ -3213,6 +3217,9 @@ reaping). This is the primary self-termination mechanism for daemons booted by `
 
 If the persisted `reap-after-ms` is outside the CLI's accepted integer range, lazy boot omits it and uses the daemon default. The session-start diagnostic names the omitted setting and value; the persisted setting is left unchanged.
 
+SessionStart uses the configured socket and database, with workspace-derived defaults for
+omitted paths. The socket follows the path resolution rules in §10.3.
+
 **Mid-session delivery liveness (#536).** An enabled workspace can recover delivery for a live
 session using its derived socket and database. Recovery evidence comes from a serving reply that
 contains the matching host session row. The stale socket left by the failed listener
@@ -3235,8 +3242,10 @@ child checks current enablement, binding, and session lifetime before journal re
 before publishing the socket, and before starting watchers. The lock stays held through shutdown
 and journal close. It identifies its owner by PID and process start identity. A recycled PID or
 zombie does not hold admission. The public socket remains at its resolved spelling, including the
-owner-private long-path fallback. Shutdown removes the published inode only if it still belongs
-to the closing listener.
+owner-private long-path fallback. Under admission, listener startup can replace an unserved
+socket or an empty, single-link regular-file placeholder owned by the current user. The
+entry's identity and eligibility are checked again immediately before replacement. Shutdown
+removes the published inode only if it still belongs to the closing listener.
 
 Claude hooks and channel polls wait up to eight seconds for readiness, plus a final bounded
 probe. A child that exits before readiness ends the wait. Failed launches back off for 30
