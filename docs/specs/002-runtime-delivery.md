@@ -1002,14 +1002,32 @@ allows at most one acquisition per absolute minute, including through clock chan
 Adjacent matching minutes are eligible even when less than 60 seconds apart. A check after a
 window closes does not backfill it.
 
-SQLite serializes acquisition reservations. The runtime rereads the definition under the writer
-and verifies that its source scope and cadence still match. Only the current reservation can arm a
-source start, and a cron reservation can arm only in its original matching minute. An unarmed
-reservation can be superseded at the next eligible check. An armed reservation excludes competing
-starts while its process can resume. The runtime checks the definition again before calling the source
-outside the transaction, then records the start at millisecond precision. If a process dies before
-finalizing an armed reservation, the next eligible check starts a fresh cooldown without calling
-the source.
+SQLite serializes source starts. Under the writer the runtime checks the current owner, gate, and
+durable cadence clock, then arms the reservation. After committing the reservation the runtime
+reads the definition again. The daemon uses the isolated reader ([008 §3.4](./008-reliability-process-hygiene.md)).
+An unchanged rescan preserves an in-flight owner. A definition edit during arming refuses a new
+poll or watcher factory, even if the earlier scan still owns the gate. An established pull watcher
+keeps its execution snapshot. The reread **MUST** match the published source scope, effective
+cadence, effective notify policy, and urgency band before the runtime requests another pull. The
+first pull requires the full definition to match. If the runtime refuses either pull because of an
+edit within the same source scope, the watcher **MUST** release the reservation and wait for
+publication, cancellation, or an elapsed-time recheck. The delay starts at 250 ms, doubles after
+each refusal up to 30 seconds, and resets when a pull resumes. Each recheck follows the same
+cadence and admission rules. Reverting an edit lets the watcher resume without another tick.
+For example, an edit from immediate delivery to yearly rollup holds the next pull until the policy
+is published or the edit is reverted.
+`runtime/notify-boundaries.test.ts` verifies bounded rereads and writes during an unreconciled
+rollup edit, admission under the published rollup policy, and recovery from a reverted cadence
+edit. `runtime/monitor-cadence.test.ts` verifies startup after a reverted body edit.
+Each yielded batch still checks the current admission gate before making durable writes (§2.4).
+
+After the final read, the runtime checks the reservation, gate, definition contents, and cron
+minute before calling the source. A refusal releases the reservation and restores the previous
+clock. If arming or revalidation crosses the cron minute, a valid pull watcher stays active and
+waits for its next eligible pull. Adjacent matching minutes can retry immediately.
+An armed reservation excludes competing starts while its process can resume. A started attempt
+records its clock at millisecond precision. If a process dies while a reservation is armed, the
+next eligible check starts a fresh cooldown because the previous process may have called the source.
 
 A failed request or rejected result consumes its attempt. The successful observation timestamp,
 source checkpoint, and notify state advance through their usual admission path. An older store can
@@ -2110,11 +2128,12 @@ source columns. This extends the source ownership rule in §3 and 003 §2 to eff
 next real source input across restart.
 
 **Discovery freshness (current).** A directory scan supplies candidate file paths, not authority
-for a later policy mutation. Tick and watcher startup **MUST** synchronously reread each authored
-definition immediately before its reconciliation transaction, without an intervening await. That
-read is the admission linearization point: a file edit after it belongs to a subsequent discovery.
-An older scan delayed on another monitor cannot restore obsolete pacing, drain newer held work,
-or reopen a gate blocked by a newer edit. Missing/invalid scan diagnostics likewise recheck the
+for a later policy mutation. Tick and watcher startup **MUST** reread each authored definition
+before its reconciliation transaction. Offline callers read synchronously. The daemon reads in an
+isolated child ([008 §3.4](./008-reliability-process-hygiene.md)) and discards results whose
+in-process definition authority changed during the reread. This read provides the definition
+snapshot for reconciliation. An older scan delayed on another monitor cannot restore obsolete
+pacing, drain newer held work, or reopen a gate blocked by a newer edit. Missing/invalid scan diagnostics likewise recheck the
 captured file before closing its gate. File location is not identity (001 §2): if a live owner's latest
 admitted definition for the **same monitor ID and workspace** has a different path, both locations
 are reread. A valid current replacement protects admission from an obsolete path's disappearance;

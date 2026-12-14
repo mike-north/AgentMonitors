@@ -18,6 +18,11 @@ import { ensurePrivateDir, writePrivateFileAtomic } from '@agentmonitors/core';
 import type { ChannelRouteSnapshot } from './channel-route.js';
 import { getCliVersion, loadedCliPath } from './cli-version.js';
 import { resolveDataRoot, workspaceHash } from './workspace-paths.js';
+import {
+  MAX_CHANNEL_ALIAS_RECORDS,
+  type ChannelAliasResult,
+  type ChannelBinding,
+} from './daemon-filesystem-protocol.js';
 
 /**
  * Durable liveness records for hooks, Claude channels, and Codex push (006 §12).
@@ -1029,45 +1034,105 @@ export function heartbeatBindingMismatch(
 }
 
 const CHANNEL_BINDING_LOOKUP_TIMEOUT_MS = 50;
-// Native realpath cannot be cancelled. Do not queue another request for a
-// timed-out path while the original request is still pending.
-const pendingChannelRealpaths = new Set<string>();
+const MAX_CHANNEL_REALPATHS = 256;
+
+/** Exact workspaces with legacy relative sockets require no filesystem lookup. */
+function exactChannelBinding(
+  record: ChannelBinding,
+  binding: ChannelBinding,
+): boolean {
+  return (
+    record.workspacePath === binding.workspacePath &&
+    (!path.isAbsolute(record.socketPath) ||
+      record.socketPath === binding.socketPath)
+  );
+}
+
+/** Resolve one bounded batch and reuse its decisions when rereading heartbeat records. @internal */
+export async function resolveChannelHeartbeatBindings(
+  records: ReadTransportHeartbeatsResult['records'],
+  binding: ChannelBinding,
+  matchAliases: (
+    records: ChannelBinding[],
+    binding: ChannelBinding,
+  ) => Promise<ChannelAliasResult | undefined>,
+) {
+  const hinted: ChannelBinding[] = [];
+  const other: ChannelBinding[] = [];
+  // Resolve a spelling once even if several channel sessions share it.
+  const aliases = new Set<string>();
+  const key = ({ workspacePath, socketPath }: ChannelBinding) =>
+    JSON.stringify([workspacePath, socketPath]);
+  for (const record of records) {
+    if (record.transport !== 'channel' || exactChannelBinding(record, binding))
+      continue;
+    const id = key(record);
+    if (aliases.has(id)) continue;
+    const alias = {
+      workspacePath: record.workspacePath,
+      socketPath: record.socketPath,
+    };
+    aliases.add(id);
+    const likely =
+      alias.workspacePath === binding.workspacePath ||
+      alias.socketPath === binding.socketPath;
+    (likely ? hinted : other).push(alias);
+  }
+
+  const batch = [...hinted, ...other].slice(0, MAX_CHANNEL_ALIAS_RECORDS);
+  const result = batch.length ? await matchAliases(batch, binding) : undefined;
+  const decisions = new Map<string, boolean>();
+  for (const index of result?.matches ?? []) {
+    const alias = batch[index];
+    if (alias) decisions.set(key(alias), true);
+  }
+  for (const index of result?.mismatches ?? []) {
+    const alias = batch[index];
+    if (alias) decisions.set(key(alias), false);
+  }
+  return (record: TransportHeartbeat, now: Date): boolean =>
+    record.transport === 'channel' &&
+    (exactChannelBinding(record, binding) ||
+      (decisions.get(key(record)) ?? !isHeartbeatStale(record, now)));
+}
 
 /**
- * Find channel records that may be bound to the daemon within the lookup budget.
- * @internal
+ * Resolve aliases inside the filesystem subprocess. Omitted indexes are unresolved.
+ * The caller terminates this child if it has outstanding native calls. @internal
  */
-export async function matchingChannelHeartbeats(
-  records: ReadTransportHeartbeatsResult['records'],
-  binding: { workspacePath: string; socketPath: string },
-  stopSignal?: AbortSignal,
-): Promise<ReadTransportHeartbeatsResult['records']> {
-  if (stopSignal?.aborted) return [];
-  const unavailable = Symbol('path lookup unavailable');
+export async function resolveChannelBindingAliases(
+  records: ChannelBinding[],
+  binding: ChannelBinding,
+): Promise<ChannelAliasResult & { abandon: boolean }> {
+  const unresolved = Symbol('path lookup unresolved');
   const realpaths = new Map<
     string,
-    Promise<string | null | typeof unavailable>
+    Promise<string | null | typeof unresolved>
   >();
-  let expired = false;
-  let timer: NodeJS.Timeout | undefined;
+  let outstanding = 0;
+  const deadlineAt = performance.now() + CHANNEL_BINDING_LOOKUP_TIMEOUT_MS;
   let expire!: () => void;
-  const deadline = new Promise<typeof unavailable>((resolve) => {
+  const deadline = new Promise<typeof unresolved>((resolve) => {
     expire = () => {
-      expired = true;
-      resolve(unavailable);
+      resolve(unresolved);
     };
   });
+  const timer = setTimeout(expire, CHANNEL_BINDING_LOOKUP_TIMEOUT_MS);
   const resolveNative = (absolute: string) => {
     const cached = realpaths.get(absolute);
     if (cached) return cached;
-    if (expired || pendingChannelRealpaths.has(absolute)) {
-      return Promise.resolve<typeof unavailable>(unavailable);
-    }
-    timer ??= setTimeout(expire, CHANNEL_BINDING_LOOKUP_TIMEOUT_MS);
-    pendingChannelRealpaths.add(absolute);
+    if (
+      performance.now() >= deadlineAt ||
+      realpaths.size >= MAX_CHANNEL_REALPATHS
+    )
+      return unresolved;
+    outstanding++;
     const lookup = realpath(absolute)
-      .catch(() => null)
-      .finally(() => pendingChannelRealpaths.delete(absolute));
+      .catch((error: unknown) => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        return code === 'ENOENT' || code === 'ENOTDIR' ? null : unresolved;
+      })
+      .finally(() => outstanding--);
     const result = Promise.race([lookup, deadline]);
     realpaths.set(absolute, result);
     return result;
@@ -1077,7 +1142,7 @@ export async function matchingChannelHeartbeats(
     const resolved = await resolveNative(absolute);
     if (resolved !== null) return resolved;
     const parent = await resolveNative(path.dirname(absolute));
-    return parent === unavailable
+    return typeof parent === 'symbol'
       ? parent
       : socketPathWithParent(absolute, parent);
   };
@@ -1085,49 +1150,46 @@ export async function matchingChannelHeartbeats(
     const absolute = absoluteBindingPath(value);
     return (await resolveNative(absolute)) ?? path.resolve(absolute);
   };
-
-  stopSignal?.addEventListener('abort', expire, { once: true });
-  try {
-    const matches = await Promise.all(
-      records.map(async (record) => {
-        if (record.transport !== 'channel') return false;
-        if (record.workspacePath !== binding.workspacePath) {
-          const [channelWorkspace, daemonWorkspace] = await Promise.all([
-            resolveWorkspace(record.workspacePath),
-            resolveWorkspace(binding.workspacePath),
-          ]);
-          if (
-            channelWorkspace === unavailable ||
-            daemonWorkspace === unavailable
-          ) {
-            // An unfinished lookup cannot rule out a live channel.
-            return true;
-          }
-          if (channelWorkspace !== daemonWorkspace) return false;
-        }
-        // Schema 1 writers used to store relative sockets without their cwd.
-        // Only the workspace can be verified for those records.
-        if (
-          !path.isAbsolute(record.socketPath) ||
-          record.socketPath === binding.socketPath
-        ) {
-          return true;
-        }
-        const [channelSocket, daemonSocket] = await Promise.all([
-          resolveSocket(record.socketPath),
-          resolveSocket(binding.socketPath),
-        ]);
-        return (
-          channelSocket === unavailable ||
-          daemonSocket === unavailable ||
-          channelSocket === daemonSocket
-        );
-      }),
+  const samePath = (
+    left: Awaited<ReturnType<typeof resolveWorkspace>>,
+    right: Awaited<ReturnType<typeof resolveWorkspace>>,
+  ) =>
+    left === unresolved || right === unresolved ? undefined : left === right;
+  const match = async (record: ChannelBinding) => {
+    if (record.workspacePath !== binding.workspacePath) {
+      const sameWorkspace = samePath(
+        ...(await Promise.all([
+          resolveWorkspace(record.workspacePath),
+          resolveWorkspace(binding.workspacePath),
+        ])),
+      );
+      if (sameWorkspace !== true) return sameWorkspace;
+    }
+    if (
+      !path.isAbsolute(record.socketPath) ||
+      record.socketPath === binding.socketPath
+    )
+      return true;
+    return samePath(
+      ...(await Promise.all([
+        resolveSocket(record.socketPath),
+        resolveSocket(binding.socketPath),
+      ])),
     );
-    return records.filter((_, index) => matches[index]);
+  };
+
+  const matches: number[] = [];
+  const mismatches: number[] = [];
+  try {
+    for (const [index, record] of records.entries()) {
+      if (performance.now() >= deadlineAt) break;
+      const result = await match(record);
+      if (result === true) matches.push(index);
+      if (result === false) mismatches.push(index);
+    }
+    return { matches, mismatches, abandon: outstanding > 0 };
   } finally {
     clearTimeout(timer);
-    stopSignal?.removeEventListener('abort', expire);
   }
 }
 

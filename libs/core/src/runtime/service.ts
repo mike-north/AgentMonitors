@@ -7,13 +7,13 @@
  */
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { ulid } from 'ulid';
 import { _monitorCommandLine } from '../commands/shell-arguments.js';
 import { writePrivateFileAtomic } from '../security/local-permissions.js';
-import { scanMonitors } from '../parser/scan-monitors.js';
+import { scanMonitors, type ScanResult } from '../parser/scan-monitors.js';
 import {
   sourceAdmissionFor,
   type AdmissionIdentity,
@@ -69,6 +69,7 @@ import {
   withStoreWriter,
   learnNotifyPolicyIdentity,
   commitNotifyPolicyEdit,
+  deleteMonitorAcquisition,
   monitorAcquisition,
   writeMonitorAcquisition,
   storeWriter,
@@ -1352,6 +1353,8 @@ function summarizeMaterializationFailures(
  * that it was re-armed (or otherwise cleared) from another connection.
  */
 const TERMINAL_RETRY_RECHECK_MS = 60_000;
+const WATCH_DEFINITION_RECHECK_INITIAL_MS = 250;
+const WATCH_DEFINITION_RECHECK_MAX_MS = 30_000;
 
 /**
  * Why retained work still blocks newer source input after a drain attempt
@@ -1498,8 +1501,43 @@ interface DeliveryDecision {
   claim: DeliveryClaim;
 }
 
+/**
+ * Host-provided access to authored paths. A daemon can isolate filesystem work
+ * without moving the host-neutral runtime or its durable state into a child.
+ * @public
+ */
+export interface MonitorFileAccess {
+  scan(monitorsDir: string, workspacePath: string): Promise<ScanResult>;
+  parse(filePath: string, workspacePath: string): Promise<ParseOutcome>;
+  stat(
+    filePath: string,
+    workspacePath: string,
+  ): Promise<'directory' | 'absent' | 'other'>;
+}
+
+type SourceAttempt<T> =
+  | { now: Date; schedule: PollingDecision }
+  | { now: Date; result: Promise<T> }
+  | { retryAfterRevision: symbol | undefined }
+  | undefined;
+
+type DefinitionRead = ParseOutcome | undefined | typeof SUPERSEDED_DEFINITION;
+const SUPERSEDED_DEFINITION = Symbol(
+  'definition authority changed during read',
+);
+
+function localMonitorStat(filePath: string): 'directory' | 'absent' | 'other' {
+  try {
+    return statSync(filePath).isDirectory() ? 'directory' : 'other';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'absent' : 'other';
+  }
+}
+
 export class AgentMonitorRuntime {
   private readonly admission = sourceAdmissionFor(this);
+  private readonly monitorFiles: MonitorFileAccess | undefined;
   private readonly watchControllers = new Map<
     AbortController,
     AdmissionScope & {
@@ -1552,8 +1590,11 @@ export class AgentMonitorRuntime {
       deliveryReservationTtlMs?: number;
       /** Supplies delivery eligibility time for previews, diagnosis and claims. */
       deliveryDecisionNow?: () => Date;
+      /** Provides isolated filesystem access for hosted runtime operations. */
+      monitorFiles?: MonitorFileAccess;
     } = {},
   ) {
+    this.monitorFiles = options.monitorFiles;
     this.sessionDormancyMs =
       options.sessionDormancyMs ?? DEFAULT_SESSION_DORMANCY_MS;
     this.reservations = new DeliveryReservationRegistry(
@@ -2196,13 +2237,13 @@ export class AgentMonitorRuntime {
    * prerequisites; they share those operations' reads instead. A later tick
    * can still encounter concurrent edits or execution/storage failures.
    */
-  private heldReleaseBarrier(
+  private async heldReleaseBarrier(
     monitorId: string,
     workspacePath: string,
     scan: Awaited<ReturnType<typeof scanMonitors>>,
     now: Date,
     notify: NotifyRuntimeState,
-  ): HeldNotifyBarrier {
+  ): Promise<HeldNotifyBarrier> {
     // Duplicate ids abort the entire tick before lifecycle or source processing.
     if (scan.duplicateIds.length > 0) {
       return 'definition-rejected';
@@ -2245,9 +2286,9 @@ export class AgentMonitorRuntime {
       const persistent = scan.monitors.find(
         ({ monitor }) => monitor.id === monitorId,
       )?.monitor;
-      let current: ParseOutcome | undefined;
+      let current: DefinitionRead;
       try {
-        ({ current } = this.readHeldNotifyDefinition(
+        ({ current } = await this.readHeldNotifyDefinition(
           monitorId,
           workspacePath,
           notify,
@@ -2261,7 +2302,7 @@ export class AgentMonitorRuntime {
         }
         throw error;
       }
-      if (!current?.ok) {
+      if (current === SUPERSEDED_DEFINITION || !current?.ok) {
         return 'definition-rejected';
       }
       monitor = current.monitor;
@@ -2308,7 +2349,7 @@ export class AgentMonitorRuntime {
     // the same default scope as tick before any definition-error return.
     const workspacePath = input.workspacePath ?? input.monitorsDir;
     const stages: MonitorExplainStage[] = [];
-    const scan = await scanMonitors(input.monitorsDir);
+    const scan = await this.scanDefinitions(input.monitorsDir, workspacePath);
     // Read retry metadata after asynchronous discovery so work admitted while
     // it waits is not omitted beside the later event and history reads. Keep
     // this before definition refusals, which still need retained-work metadata.
@@ -2378,7 +2419,7 @@ export class AgentMonitorRuntime {
         ? describeHeldNotifyWork(
             input.monitorId,
             notifyState,
-            this.heldReleaseBarrier(
+            await this.heldReleaseBarrier(
               input.monitorId,
               workspacePath,
               scan,
@@ -2959,15 +3000,10 @@ export class AgentMonitorRuntime {
     // Doctor is a diagnostic surface: a stat failure (permissions, transient
     // FS race after existsSync) is reported as "no monitors directory", never
     // thrown — a crashing doctor cannot diagnose anything.
-    const monitorsDirExists = (() => {
-      try {
-        return existsSync(monitorsDir) && statSync(monitorsDir).isDirectory();
-      } catch {
-        return false;
-      }
-    })();
+    const monitorsDirExists =
+      (await this.statDefinition(monitorsDir, workspacePath)) === 'directory';
 
-    const scan = await scanMonitors(monitorsDir);
+    const scan = await this.scanDefinitions(monitorsDir, workspacePath);
     const parseErrors: DoctorParseError[] = scan.errors.map((error) => ({
       id: monitorIdFromFilePath(error.filePath) || error.filePath,
       error: error.error,
@@ -3001,7 +3037,13 @@ export class AgentMonitorRuntime {
           ...describeHeldNotifyWork(
             monitorId,
             state,
-            this.heldReleaseBarrier(monitorId, workspacePath, scan, now, state),
+            await this.heldReleaseBarrier(
+              monitorId,
+              workspacePath,
+              scan,
+              now,
+              state,
+            ),
             now,
           ),
         );
@@ -4265,7 +4307,7 @@ export class AgentMonitorRuntime {
     monitorsDir: string,
     workspacePath = monitorsDir,
   ): Promise<RuntimeTickResult> {
-    const result = await scanMonitors(monitorsDir);
+    const result = await this.scanDefinitions(monitorsDir, workspacePath);
     const now = new Date();
     const acc: TickAccumulator = {
       evaluated: [],
@@ -4289,10 +4331,12 @@ export class AgentMonitorRuntime {
       const currentPath = this.admission.currentPath(scope) ?? scope.filePath;
       if (
         invalidCadencePaths.has(currentPath) ||
-        (this.isNotifyDefinitionPathAbsent(currentPath) &&
-          !result.monitors.some(
-            ({ monitor }) => monitor.id === scope.monitorId,
-          ))
+        (!result.monitors.some(
+          ({ monitor }) => monitor.id === scope.monitorId,
+        ) &&
+          (await this.statDefinition(currentPath, workspacePath)) ===
+            'absent' &&
+          (this.admission.currentPath(scope) ?? scope.filePath) === currentPath)
       ) {
         controller.abort();
         this.admission.retire(scope, scope.identity);
@@ -4309,7 +4353,7 @@ export class AgentMonitorRuntime {
     // before any observation or held work is admitted (002 §2.8, issue #562).
     this.reconcileVerifyArtifacts(now, workspacePath);
 
-    this.reportBlockedNotifyStates(result, workspacePath, acc);
+    await this.reportBlockedNotifyStates(result, workspacePath, acc);
     // The workspace scan already reports local corruption. A global owner can
     // also have a damaged row in another scope, which blocked its retirement here.
     for (const error of blockedOwners.values()) {
@@ -4320,10 +4364,16 @@ export class AgentMonitorRuntime {
     // failure — the author can fix the file.
     for (const parsed of result.monitors) {
       try {
+        const read = this.readCurrentNotifyDefinition(
+          parsed.monitor.id,
+          workspacePath,
+          parsed.monitor.filePath,
+        );
         const monitor = this.revalidateDiscoveredMonitor(
           parsed.monitor,
           workspacePath,
           acc,
+          read instanceof Promise ? await read : read,
         );
         if (!monitor) continue;
         const sourceName = monitor.frontmatter.watch.type;
@@ -4444,93 +4494,111 @@ export class AgentMonitorRuntime {
     );
   }
 
-  /**
-   * Fallback is authorized only by positive evidence that the admitted location
-   * is absent. A boolean existence probe also hides permission and I/O failures;
-   * those cannot retire an unreadable current definition in favor of another.
-   * Preserve the original read diagnostic when metadata cannot prove absence.
-   */
-  private isNotifyDefinitionPathAbsent(filePath: string): boolean {
-    try {
-      statSync(filePath);
-      return false;
-    } catch (error) {
-      return (
-        error instanceof Error &&
-        'code' in error &&
-        (error.code === 'ENOENT' || error.code === 'ENOTDIR')
-      );
-    }
+  private scanDefinitions(
+    monitorsDir: string,
+    workspacePath: string,
+  ): Promise<ScanResult> {
+    return this.monitorFiles
+      ? this.monitorFiles.scan(monitorsDir, workspacePath)
+      : scanMonitors(monitorsDir);
+  }
+
+  private statDefinition(filePath: string, workspacePath: string) {
+    return this.monitorFiles
+      ? this.monitorFiles.stat(filePath, workspacePath)
+      : localMonitorStat(filePath);
   }
 
   /**
-   * A path is a location, not monitor identity. A live scoped owner's latest
-   * admitted path may supersede a discovered/captured path after relocation.
-   * Reread both files: cached contents never authorize admission, and two valid
-   * same-id definitions remain a duplicate error rather than a preference rule.
-   * Only the existing owner's one path is consulted; no path history survives it.
+   * Reread both candidate and admitted locations when they differ. Fallback
+   * requires positive ENOENT or ENOTDIR evidence. Permission, I/O and lookup
+   * failures leave the latest admitted location authoritative.
    */
   private readCurrentNotifyDefinition(
     id: string,
     workspacePath: string,
     candidatePath?: string,
-  ): ParseOutcome | undefined {
-    const candidate = candidatePath
-      ? parseMonitorFile(candidatePath)
-      : undefined;
-    if (candidate?.ok && candidate.monitor.id !== id) {
-      return {
-        ok: false,
-        filePath: candidate.monitor.filePath,
-        error: `Candidate definition does not identify monitor "${id}".`,
-      };
+  ): DefinitionRead | Promise<DefinitionRead> {
+    const scope = { workspacePath, monitorId: id };
+    const candidateError = (candidate: ParseOutcome | undefined) =>
+      candidate?.ok && candidate.monitor.id !== id
+        ? {
+            ok: false as const,
+            filePath: candidate.monitor.filePath,
+            error: `Candidate definition does not identify monitor "${id}".`,
+          }
+        : undefined;
+    const select = (
+      candidate: ParseOutcome | undefined,
+      current: ParseOutcome,
+      admittedPath: string,
+    ) => {
+      if (current.ok && current.monitor.id !== id) {
+        return {
+          ok: false as const,
+          filePath: admittedPath,
+          error: `Current definition does not identify monitor "${id}".`,
+        };
+      }
+      if (candidate?.ok && current.ok) {
+        throw new AmbiguousNotifyDefinitionError(
+          `Duplicate monitor ids: "${id}" (${candidate.monitor.filePath}, ${current.monitor.filePath}).`,
+        );
+      }
+      return current;
+    };
+    const files = this.monitorFiles;
+    if (!files) {
+      const candidate = candidatePath
+        ? parseMonitorFile(candidatePath)
+        : undefined;
+      const wrongId = candidateError(candidate);
+      if (wrongId) return wrongId;
+      const admittedPath = this.admission.currentPath(scope);
+      if (!admittedPath || admittedPath === candidatePath) return candidate;
+      const parsed = parseMonitorFile(admittedPath);
+      const current = select(candidate, parsed, admittedPath);
+      return candidate?.ok &&
+        !parsed.ok &&
+        localMonitorStat(admittedPath) === 'absent'
+        ? candidate
+        : current;
     }
-    const admittedPath = this.admission.currentPath({
-      workspacePath,
-      monitorId: id,
-    });
-    if (!admittedPath || admittedPath === candidatePath) return candidate;
-    const current = parseMonitorFile(admittedPath);
-    if (current.ok && current.monitor.id !== id) {
-      return {
-        ok: false,
-        filePath: admittedPath,
-        error: `Current definition does not identify monitor "${id}".`,
-      };
-    }
-    if (candidate?.ok && current.ok) {
-      throw new AmbiguousNotifyDefinitionError(
-        `Duplicate monitor ids: "${id}" (${candidate.monitor.filePath}, ${current.monitor.filePath}).`,
-      );
-    }
-    if (current.ok) return current;
-    // Moving back is legitimate only when the admitted location is proven
-    // absent. An unreadable location remains authoritative until validated;
-    // permission/query failures must not turn another file into its replacement.
-    if (candidate?.ok && this.isNotifyDefinitionPathAbsent(admittedPath)) {
-      return candidate;
-    }
-    return current;
+    return (async () => {
+      const revision = this.admission.definitionRevision(scope);
+      const candidate = candidatePath
+        ? await files.parse(candidatePath, workspacePath)
+        : undefined;
+      if (revision !== this.admission.definitionRevision(scope))
+        return SUPERSEDED_DEFINITION;
+      const wrongId = candidateError(candidate);
+      if (wrongId) return wrongId;
+      const admittedPath = this.admission.currentPath(scope);
+      if (!admittedPath || admittedPath === candidatePath) return candidate;
+      const parsed = await files.parse(admittedPath, workspacePath);
+      if (revision !== this.admission.definitionRevision(scope))
+        return SUPERSEDED_DEFINITION;
+      const current = select(candidate, parsed, admittedPath);
+      const selected =
+        candidate?.ok &&
+        !parsed.ok &&
+        (await files.stat(admittedPath, workspacePath)) === 'absent'
+          ? candidate
+          : current;
+      return revision === this.admission.definitionRevision(scope)
+        ? selected
+        : SUPERSEDED_DEFINITION;
+    })();
   }
 
-  /**
-   * Discovery supplies candidate paths, not continuing authority to edit policy.
-   * Reread one authored definition immediately before its synchronous preparation:
-   * an earlier scope may have awaited source/Interpret work since the directory
-   * scan. This read linearizes admission with the following writer transaction
-   * in the same JS turn; later file edits require subsequent discovery. It adds
-   * no revision history and never reloads an established source/handling snapshot.
-   */
+  /** Reject a stale or unreadable definition before reconciling policy. */
   private revalidateDiscoveredMonitor(
     discovered: MonitorDefinition,
     workspacePath: string,
     acc: TickAccumulator,
+    current: DefinitionRead,
   ): MonitorDefinition | undefined {
-    const current = this.readCurrentNotifyDefinition(
-      discovered.id,
-      workspacePath,
-      discovered.filePath,
-    );
+    if (current === SUPERSEDED_DEFINITION) return undefined;
     if (current?.ok) return current.monitor;
     this.admission.block(
       { workspacePath, monitorId: discovered.id },
@@ -4554,20 +4622,20 @@ export class AgentMonitorRuntime {
    * This read cannot open or close admission or record a diagnostic; callers
    * decide how to handle rejection after resolving the same authority.
    */
-  private readHeldNotifyDefinition(
+  private async readHeldNotifyDefinition(
     id: string,
     workspacePath: string,
     held: NotifyRuntimeState,
     candidatePath?: string,
-  ): {
+  ): Promise<{
     captured: ReturnType<typeof capturedNotifyRoute>;
-    current: ParseOutcome | undefined;
-  } {
+    current: DefinitionRead;
+  }> {
     const captured = capturedNotifyRoute(
       held.pendingDebounce?.observations.at(0) ??
         held.pendingRollup?.observations.at(0),
     );
-    const current = this.readCurrentNotifyDefinition(
+    const current = await this.readCurrentNotifyDefinition(
       id,
       workspacePath,
       candidatePath ?? captured.filePath,
@@ -4591,11 +4659,11 @@ export class AgentMonitorRuntime {
   }
 
   /** Diagnose unreadable state and accepted holds whose definition cannot be admitted. */
-  private reportBlockedNotifyStates(
+  private async reportBlockedNotifyStates(
     result: Awaited<ReturnType<typeof scanMonitors>>,
     workspacePath: string,
     acc: TickAccumulator,
-  ): Set<string> {
+  ): Promise<Set<string>> {
     const knownIds = new Set(
       result.monitors.map((parsed) => parsed.monitor.id),
     );
@@ -4621,11 +4689,12 @@ export class AgentMonitorRuntime {
     for (const [id, notify] of missingHeldStates) {
       // The scan itself can finish out of order with a newer discovery. A stale
       // missing/invalid result must not close that newer definition's live gate.
-      const { captured, current } = this.readHeldNotifyDefinition(
+      const { captured, current } = await this.readHeldNotifyDefinition(
         id,
         workspacePath,
         notify,
       );
+      if (current === SUPERSEDED_DEFINITION) continue;
       let reason = current?.ok ? undefined : current?.error;
       if (current?.ok) {
         const sourceName = current.monitor.frontmatter.watch.type;
@@ -5163,25 +5232,47 @@ export class AgentMonitorRuntime {
     const identity = this.admission.acquirePoll(scope);
     if (!identity) return;
     let attempt;
+    let expectedSourceState = '';
     try {
-      attempt = this.acquireSourceAttempt(
+      const acquisition = this.acquireSourceAttempt(
         current,
         scope,
         targetKey,
         ephemeralSessionId,
+        () =>
+          isDeepStrictEqual(
+            this.admission.pollPolicy(scope, identity),
+            current,
+          ),
+        () => {
+          const { sourceState } = this.store.getMonitorState(
+            monitor.id,
+            workspacePath,
+          );
+          expectedSourceState = sourceStateToken(sourceState);
+          return (now) =>
+            source.observe(watchConfig(current.frontmatter.watch), {
+              previousState: sourceState,
+              now,
+              workspacePath,
+            });
+        },
       );
+      attempt =
+        acquisition instanceof Promise ? await acquisition : acquisition;
     } catch (error) {
       this.admission.release(scope, identity);
       throw error;
     }
-    if (!attempt?.reservation) {
+    if (!attempt || !('result' in attempt)) {
       this.admission.release(scope, identity);
-      if (attempt) {
-        acc.skippedMonitors.push(
-          attempt.schedule.nextDueAt
-            ? { monitorId: monitor.id, nextDueAt: attempt.schedule.nextDueAt }
-            : { monitorId: monitor.id, waitingForCron: true },
-        );
+      if (attempt && 'schedule' in attempt) {
+        if (!attempt.schedule.due)
+          acc.skippedMonitors.push(
+            attempt.schedule.nextDueAt
+              ? { monitorId: monitor.id, nextDueAt: attempt.schedule.nextDueAt }
+              : { monitorId: monitor.id, waitingForCron: true },
+          );
         await this.flushMonitorDeadline(
           monitor,
           scope,
@@ -5195,34 +5286,11 @@ export class AgentMonitorRuntime {
     }
 
     let observationResult;
-    let expectedSourceState: string;
     let acquiredAtMs: number;
     try {
-      const { sourceState } = this.store.getMonitorState(
-        monitor.id,
-        workspacePath,
-      );
-      expectedSourceState = sourceStateToken(sourceState);
-      const started = this.startSourceAttempt(
-        current,
-        scope,
-        targetKey,
-        attempt.reservation,
-        (now) =>
-          source.observe(watchConfig(current.frontmatter.watch), {
-            previousState: sourceState,
-            now,
-            workspacePath,
-          }),
-        ephemeralSessionId,
-      );
-      if (!started) {
-        this.admission.release(scope, identity);
-        return;
-      }
-      now = started.now;
+      now = attempt.now;
       if (!acc.evaluated.includes(monitor.id)) acc.evaluated.push(monitor.id);
-      observationResult = await started.result;
+      observationResult = await attempt.result;
       acquiredAtMs = Date.now();
     } catch (observeError) {
       // observe() failed: ingest() is NOT called, which preserves sourceState
@@ -6446,7 +6514,7 @@ export class AgentMonitorRuntime {
     workspacePath = monitorsDir,
     options: { onError?: (monitorId: string, error: Error) => void } = {},
   ): Promise<WatchHandle> {
-    const result = await scanMonitors(monitorsDir);
+    const result = await this.scanDefinitions(monitorsDir, workspacePath);
     this.assertNoDuplicateIds(result, monitorsDir);
 
     const startup: TickAccumulator = {
@@ -6455,7 +6523,7 @@ export class AgentMonitorRuntime {
       erroredObservations: [],
       skippedMonitors: [],
     };
-    const invalidNotifyIds = this.reportBlockedNotifyStates(
+    const invalidNotifyIds = await this.reportBlockedNotifyStates(
       result,
       workspacePath,
       startup,
@@ -6477,10 +6545,16 @@ export class AgentMonitorRuntime {
     for (const parsed of result.monitors) {
       try {
         const errorStart = startup.erroredObservations.length;
+        const read = this.readCurrentNotifyDefinition(
+          parsed.monitor.id,
+          workspacePath,
+          parsed.monitor.filePath,
+        );
         const monitor = this.revalidateDiscoveredMonitor(
           parsed.monitor,
           workspacePath,
           startup,
+          read instanceof Promise ? await read : read,
         );
         if (!monitor) {
           for (const error of startup.erroredObservations.slice(errorStart)) {
@@ -6661,6 +6735,7 @@ export class AgentMonitorRuntime {
     let iterator: AsyncIterator<ObservationResult> | undefined;
     let completed = false;
     let expectedSourceState = '';
+    let definitionRecheckMs = WATCH_DEFINITION_RECHECK_INITIAL_MS;
     try {
       // Startup keeps the gate closed until retained work and policy reconcile.
       await this.admission.waitForWatchDefinition(scope, identity, signal);
@@ -6681,8 +6756,13 @@ export class AgentMonitorRuntime {
           scope,
           identity,
           signal,
-          (current) => {
+          async (current) => {
             const targetKey = this.targetAcquisitionKey(current);
+            const canPull = () =>
+              isDeepStrictEqual(
+                this.admission.watchPolicy(scope, identity, signal),
+                current,
+              );
             if (iterator && targetKey !== this.targetAcquisitionKey(monitor)) {
               controller.abort();
               return undefined;
@@ -6715,23 +6795,36 @@ export class AgentMonitorRuntime {
 
             // Push sources own their subscription and yield batches as they arrive (002 §2.3).
             if (source.watchMode !== 'pull') {
-              if (!this.readMatchingSourceDefinition(current, targetKey)) {
+              const live = this.monitorFiles
+                ? await this.monitorFiles.parse(current.filePath, workspacePath)
+                : parseMonitorFile(current.filePath);
+              if (!canPull()) return { delayMs: 1 };
+              if (!this.matchingSourceDefinition(current, targetKey, live)) {
                 controller.abort();
                 return undefined;
               }
               return { result: next(new Date()) };
             }
 
-            const attempt = this.acquireSourceAttempt(
+            const acquisition = this.acquireSourceAttempt(
               current,
               scope,
               targetKey,
+              undefined,
+              canPull,
+              () => next,
+              iterator !== undefined,
             );
+            const attempt =
+              acquisition instanceof Promise ? await acquisition : acquisition;
             if (!attempt) {
+              if (!canPull()) return { delayMs: 1 };
               controller.abort();
               return undefined;
             }
-            if (!attempt.reservation) {
+            if ('retryAfterRevision' in attempt) return attempt;
+            if ('schedule' in attempt) {
+              if (attempt.schedule.due) return { delayMs: 1 };
               const nowMs = attempt.now.getTime();
               const minute = schedulingDefaults.scheduleTickMs;
               const retryMs =
@@ -6739,18 +6832,21 @@ export class AgentMonitorRuntime {
                 (Math.floor(nowMs / minute) + 1) * minute;
               return { delayMs: Math.min(retryMs - nowMs, 2_147_483_647) };
             }
-
-            const started = this.startSourceAttempt(
-              current,
-              scope,
-              targetKey,
-              attempt.reservation,
-              next,
-            );
-            return started ?? { delayMs: 1 };
+            return { result: attempt.result };
           },
         );
         if (!pull) break;
+        if ('retryAfterRevision' in pull) {
+          await this.admission.waitForWatchDefinition(scope, identity, signal, {
+            afterRevision: pull.retryAfterRevision,
+            delayMs: definitionRecheckMs,
+          });
+          definitionRecheckMs = Math.min(
+            definitionRecheckMs * 2,
+            WATCH_DEFINITION_RECHECK_MAX_MS,
+          );
+          continue;
+        }
         if ('delayMs' in pull) {
           await this.admission.waitForWatchCadence(
             scope,
@@ -6760,6 +6856,7 @@ export class AgentMonitorRuntime {
           );
           continue;
         }
+        definitionRecheckMs = WATCH_DEFINITION_RECHECK_INITIAL_MS;
         const result = await pull.result;
         if (result.done) {
           completed = true;
@@ -6929,11 +7026,11 @@ export class AgentMonitorRuntime {
     };
   }
 
-  private readMatchingSourceDefinition(
+  private matchingSourceDefinition(
     monitor: MonitorDefinition,
     targetKey: string,
+    live: ParseOutcome,
   ): MonitorDefinition | undefined {
-    const live = parseMonitorFile(monitor.filePath);
     if (
       live.ok &&
       live.monitor.id === monitor.id &&
@@ -6943,58 +7040,45 @@ export class AgentMonitorRuntime {
     return undefined;
   }
 
-  /** Recheck the selected definition once SQLite grants the acquisition writer (002 §2.1). */
-  private sourceDefinitionMatches(
-    monitor: MonitorDefinition,
-    targetKey: string,
-    ephemeralSessionId?: string,
-  ): boolean {
-    if (ephemeralSessionId !== undefined)
-      return this.canAdmitEphemeralWork(monitor.id, ephemeralSessionId);
-    const live = this.readMatchingSourceDefinition(monitor, targetKey);
-    return (
-      live !== undefined &&
-      JSON.stringify(this.cadenceForMonitor(live)) ===
-        JSON.stringify(this.cadenceForMonitor(monitor))
-    );
-  }
-
-  private acquireSourceAttempt(
+  /** Arm under the writer, then revalidate and invoke without holding it. */
+  private acquireSourceAttempt<T>(
     monitor: MonitorDefinition,
     scope: AdmissionScope,
     targetKey: string,
-    ephemeralSessionId?: string,
-  ):
-    | { now: Date; schedule: PollingDecision; reservation?: string }
-    | undefined {
+    ephemeralSessionId: string | undefined,
+    canDispatch: () => boolean,
+    prepare: () => (now: Date) => T | Promise<T>,
+    continuingWatch = false,
+  ): SourceAttempt<T> | Promise<SourceAttempt<T>> {
     const { workspacePath, monitorId } = scope;
+    const db = storeWriter(this.store);
+    const read = () =>
+      monitorAcquisition(this.store, workspacePath, monitorId, targetKey);
     const decide = () => {
-      const row = monitorAcquisition(
-        this.store,
-        workspacePath,
-        monitorId,
-        targetKey,
-      );
+      const row = read();
       const now = new Date();
       return {
         now,
-        schedule: this.scheduleForMonitor(monitor, now, row?.attempted_at_ms),
         row,
+        schedule: this.scheduleForMonitor(monitor, now, row?.attempted_at_ms),
       };
     };
     const snapshot = decide();
     if (!snapshot.schedule.due) return snapshot;
-    return storeWriter(this.store)
+
+    const armed = db
       .transaction(() => {
         if (
-          !this.sourceDefinitionMatches(monitor, targetKey, ephemeralSessionId)
+          !canDispatch() ||
+          (ephemeralSessionId !== undefined &&
+            !this.canAdmitEphemeralWork(monitorId, ephemeralSessionId))
         )
           return undefined;
+
         const { now, schedule, row } = decide();
         if (!schedule.due) return { now, schedule };
         if (row?.dispatching) {
           // A stopped dispatcher may have entered the source before it stopped.
-          // Re-anchor the cooldown once its process can no longer resume.
           if (!sourceDispatcherIsAlive(row.dispatching, row.reservation)) {
             writeMonitorAcquisition(
               this.store,
@@ -7012,6 +7096,8 @@ export class AgentMonitorRuntime {
             schedule: this.scheduleForMonitor(monitor, now, now.getTime()),
           };
         }
+
+        const start = prepare();
         const reservation = ulid();
         writeMonitorAcquisition(
           this.store,
@@ -7020,96 +7106,137 @@ export class AgentMonitorRuntime {
           targetKey,
           now,
           reservation,
+          process.pid,
         );
-        return { now, schedule, reservation };
+        return { now, reservation, start, previous: row };
       })
       .immediate();
-  }
+    if (!armed) return undefined;
+    if (!armed.start) return { now: armed.now, schedule: armed.schedule };
 
-  /** Fence a reserved source start and persist uncertainty before any external effect (002 §2.1). */
-  private startSourceAttempt<T>(
-    monitor: MonitorDefinition,
-    scope: AdmissionScope,
-    targetKey: string,
-    reservation: string,
-    start: (now: Date) => T | Promise<T>,
-    ephemeralSessionId?: string,
-  ): { now: Date; result: Promise<T> } | undefined {
-    const { workspacePath, monitorId } = scope;
-    const db = storeWriter(this.store);
-    const readReservation = () => {
-      const row = monitorAcquisition(
-        this.store,
-        workspacePath,
-        monitorId,
-        targetKey,
-      );
-      return row?.reservation === reservation ? row : undefined;
-    };
     const cadence = this.cadenceForMonitor(monitor);
-    const canStart = (now: Date, reservedAtMs: number) =>
-      this.sourceDefinitionMatches(monitor, targetKey, ephemeralSessionId) &&
-      (cadence.kind !== 'cron' ||
-        (Math.floor(now.getTime() / schedulingDefaults.scheduleTickMs) ===
-          Math.floor(reservedAtMs / schedulingDefaults.scheduleTickMs) &&
-          this.scheduleForMonitor(monitor, now, undefined).due));
-    const arm = db.transaction(() => {
-      const row = readReservation();
-      const now = new Date();
-      if (!row || row.dispatching || !canStart(now, row.attempted_at_ms))
-        return undefined;
-      writeMonitorAcquisition(
-        this.store,
-        workspacePath,
-        monitorId,
-        targetKey,
-        now,
-        reservation,
-        process.pid,
-      );
-      return now;
-    });
-    const finish = db.transaction((at: Date) => {
-      if (readReservation())
+    const cron = cadence.kind === 'cron';
+    const ownsReservation = () => read()?.reservation === armed.reservation;
+    const finish = db.transaction((attemptedAt?: Date) => {
+      if (!ownsReservation()) return;
+      const previous = armed.previous;
+      if (attemptedAt) {
         writeMonitorAcquisition(
           this.store,
           workspacePath,
           monitorId,
           targetKey,
-          at,
+          attemptedAt,
           null,
         );
+      } else if (previous?.target_key === targetKey) {
+        writeMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+          new Date(previous.attempted_at_ms),
+          previous.reservation,
+          previous.dispatching,
+        );
+      } else {
+        deleteMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+        );
+      }
     });
-    let armedAt: Date | undefined;
-    let result: Promise<T> | undefined;
-    try {
-      armedAt = arm.immediate();
-      if (!armedAt) return undefined;
-      const now = new Date();
-      if (!canStart(now, armedAt.getTime())) {
-        finish.immediate(armedAt);
+    const settle = (attemptedAt?: Date) => {
+      try {
+        finish.immediate(attemptedAt);
+      } catch (error) {
+        interruptedSourceStarts.add(armed.reservation);
+        throw error;
+      }
+    };
+    const dispatch = (parsed?: ParseOutcome): SourceAttempt<T> => {
+      const live =
+        parsed && this.matchingSourceDefinition(monitor, targetKey, parsed);
+      if (
+        !canDispatch() ||
+        !ownsReservation() ||
+        (ephemeralSessionId === undefined && !live)
+      ) {
+        settle();
         return undefined;
       }
+      // For a pull, canDispatch confirms that monitor is still the published
+      // definition. An established iterator keeps its execution snapshot while
+      // reconciliation publishes any pacing or urgency edit before another pull.
+      if (
+        live &&
+        !(continuingWatch
+          ? isDeepStrictEqual(this.cadenceForMonitor(live), cadence) &&
+            live.frontmatter.urgency === monitor.frontmatter.urgency &&
+            live.frontmatter.urgencyMax === monitor.frontmatter.urgencyMax &&
+            notifyPolicyKey(live) === notifyPolicyKey(monitor)
+          : isDeepStrictEqual(live, monitor))
+      ) {
+        const retryAfterRevision = this.admission.definitionRevision(scope);
+        settle();
+        return { retryAfterRevision };
+      }
+      const now = new Date();
+      const minute = schedulingDefaults.scheduleTickMs;
+      if (
+        cron &&
+        Math.floor(now.getTime() / minute) !==
+          Math.floor(armed.now.getTime() / minute)
+      ) {
+        settle();
+        return {
+          now,
+          schedule: this.scheduleForMonitor(
+            monitor,
+            now,
+            armed.previous?.attempted_at_ms,
+          ),
+        };
+      }
+
       // The durable owner excludes competing starts without running plugin code under a writer.
+      let result: Promise<T>;
       try {
-        result = Promise.resolve(start(now));
+        result = Promise.resolve(armed.start(now));
       } catch (error) {
         result = Promise.reject(
           error instanceof Error ? error : new Error(errorMessage(error)),
         );
       }
-      finish.immediate(
-        cadence.kind === 'cron'
-          ? now
-          : new Date(Math.max(now.getTime(), Date.now())),
-      );
+      try {
+        settle(cron ? now : new Date(Math.max(now.getTime(), Date.now())));
+      } catch (error) {
+        void result.catch(() => undefined);
+        return {
+          now,
+          result: Promise.reject(
+            error instanceof Error ? error : new Error(errorMessage(error)),
+          ),
+        };
+      }
       return { now, result };
-    } catch (error) {
-      // The caller cannot await a source result if its writer failed.
-      void result?.catch(() => undefined);
-      if (armedAt) interruptedSourceStarts.add(reservation);
-      throw error;
-    }
+    };
+
+    if (ephemeralSessionId !== undefined) return dispatch();
+    if (!this.monitorFiles) return dispatch(parseMonitorFile(monitor.filePath));
+    const files = this.monitorFiles;
+    return (async () => {
+      let parsed: ParseOutcome;
+      try {
+        parsed = await files.parse(monitor.filePath, workspacePath);
+      } catch (error) {
+        settle();
+        throw error;
+      }
+      return dispatch(parsed);
+    })();
   }
 
   private dispatchNotify(

@@ -315,6 +315,49 @@ the whole original group terminates without another daemon.
 Re-sessioned descendants remain §3.2/§4.2 reconciliation work. Windows daemon-death bounds
 remain unimplemented; this guarantee is specifically for macOS/Linux.
 
+### 3.4 Daemon filesystem lookup isolation (current — #775)
+
+The daemon MUST run monitor discovery, file reads and revalidation, and native
+workspace and socket lookups for channel heartbeat matching in child processes.
+A stalled lookup for one workspace leaves other workspace ticks runnable and
+cannot keep the daemon process open on shutdown. Source observation and watch
+filesystem work lies outside this rule.
+
+Monitor work uses up to four reusable children. Admission groups jobs by the requested scan
+directory or the parent directory of a file or metadata lookup. It accepts at most 32 pending
+jobs per directory and 128 across the pool. Directory keys use the requested absolute spelling.
+For example, a scan stalled through a symlink leaves scans of sibling directories eligible.
+
+An admitted job starts its one-second inactivity deadline when assigned to a child. The deadline
+uses elapsed time independently of monitor cadence, debounce, and the daemon wake interval. Monitor
+discovery reports progress as directory entries, file reads, and parses complete, and streams
+parsed results with backpressure. A scan is accepted in full when its child completes, including
+duplicate-ID detection. A progressing scan can exceed one second of total elapsed time.
+A failed scan publishes no partial results. An unavailable definition cannot authorize new work,
+and failed metadata lookup cannot prove absence. Monitor intake opens nonblocking and accepts
+regular descriptors ([001 monitor input admission](./001-monitor-definition.md#monitor-input-admission-current)).
+
+Heartbeat alias resolution has a separate child and an independent idle check. A batch admits
+at most 256 records and 256 distinct native lookups, with a 50 ms time budget inside the child
+and a one-second parent inactivity deadline. Each check submits one batch. Exact bindings
+require no filesystem lookup. A fresh heartbeat with an unresolved binding remains eligible,
+including when the pool refuses the batch. A registry-directory read failure retains its
+existing lease treatment ([006 §12.8](./006-agent-integration.md)).
+
+At expiry or shutdown, the daemon disconnects the child and sends SIGKILL through its verified
+live handle. A heartbeat batch also retires its child when native calls remain outstanding.
+Retirement releases the live slot immediately. An uninterruptible kernel wait can keep a retired
+child unreaped. New monitor jobs for its directory are refused until it exits.
+The monitor pool reserves space for up to 16 unreaped jobs and the heartbeat pool for up to
+eight. Each running job reserves room to retire, and admission fails when the pool has used its
+full unreaped allowance. Shutdown releases IPC and gives the signal without waiting for child exit.
+
+**Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory scopes, replacement,
+incremental discovery, and elapsed-time deadlines), `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
+(FIFO isolation and SIGTERM), `apps/cli/src/transport-heartbeat.test.ts` (binding budgets),
+`apps/cli/src/commands/daemon.test.ts` (fresh unresolved leases), and
+`libs/core/src/runtime/monitor-cadence.test.ts` (overlap, post-arm edits, and cron rollover).
+
 ## 4. Crash Survival — "it survives its own death without leaving a mess"
 
 ### 4.1 In-flight work stays bounded across daemon death (current on macOS/Linux — #470)
@@ -739,6 +782,7 @@ Keep this table current when a signal site is added.
 | `command-poll` grace follow-up, POSIX (same)                                                                                                                                                                                             | `SIGKILL` to the process group, 5s later (after the `SIGTERM` step's read)                      | the leader is unreaped, or a member confirmed earlier (at the `SIGTERM` step, the leader's exit or a grace-period reading) is still in the group                                                                                                                    | verified; an empty group needs no signal; abstains (§6.1) only when continuity is lost (a reused id, or the hand-off residual of §5.1) or the table is unreadable |
 | `command-poll` timeout and follow-up, Windows (same)                                                                                                                                                                                     | `taskkill /PID <pid> /T /F`                                                                     | live child handle                                                                                                                                                                                                                                                   | verified; the follow-up is skipped once the direct child has been reaped                                                                                          |
 | `daemon run --detach` failure cleanup (`apps/cli/src/commands/daemon.ts`, `terminateSpawnedDetachedDaemon`)                                                                                                                              | `SIGTERM`, then `SIGKILL`, to the daemon child it spawned                                       | live child handle                                                                                                                                                                                                                                                   | verified; a child that has already exited is never signalled by pid                                                                                               |
+| Daemon filesystem lookup timeout and shutdown (`apps/cli/src/daemon-filesystem.ts`)                                                                                                                                                      | `SIGKILL` to the lookup child                                                                   | live child handle                                                                                                                                                                                                                                                   | verified through the shared gate                                                                                                                                  |
 | `verify` isolated-daemon teardown (`apps/cli/src/commands/verify.ts`)                                                                                                                                                                    | `SIGTERM`, then `SIGKILL`, to its daemon child                                                  | live child handle                                                                                                                                                                                                                                                   | verified                                                                                                                                                          |
 | Node-internal timeouts: `verify --trigger-cmd` (`execSync` `timeout`), the interpret adapter (`execFile` `timeout`, `libs/core/src/adapter/interpret.ts`), the legacy-socket probe (`spawnSync` `timeout`, `apps/cli/src/daemon-ipc.ts`) | `SIGKILL`/`SIGTERM` to the child Node is running                                                | Node signals through its own child before reaping it                                                                                                                                                                                                                | identity-safe by construction; not routed through the gate                                                                                                        |
 | Restart command sweep (`libs/core/src/process/command-process-journal.ts`, `CommandProcessJournal.sweep`)                                                                                                                                | `SIGKILL` to each confirmed process PID                                                         | committed daemon-life nonce (or group membership observed beside a marked anchor), matching boot, dead owner and fresh start-time identity; required nonce and boot checked again inside the gate                                                                   | verified; uncertainty is a durable abstention, never a group signal                                                                                               |

@@ -107,11 +107,13 @@ export default tseslint.config(
       },
     },
   },
-  // Owned CommonJS child-process fixtures (spawned or preloaded by the Codex hook
-  // tests). Outside every tsconfig project, so lint them without type info and
-  // with the Node CommonJS globals they use.
+  // Owned CommonJS child-process fixtures use Node globals and sit outside
+  // every tsconfig project.
   {
-    files: ['apps/cli/src/fixtures/codex-*.cjs'],
+    files: [
+      'apps/cli/src/fixtures/codex-*.cjs',
+      'apps/cli/src/commands/fixtures/daemon-filesystem-stall.cjs',
+    ],
     ...tseslint.configs.disableTypeChecked,
     rules: {
       ...tseslint.configs.disableTypeChecked.rules,
@@ -119,7 +121,10 @@ export default tseslint.config(
     },
   },
   {
-    files: ['apps/cli/src/fixtures/codex-*.cjs'],
+    files: [
+      'apps/cli/src/fixtures/codex-*.cjs',
+      'apps/cli/src/commands/fixtures/daemon-filesystem-stall.cjs',
+    ],
     languageOptions: {
       parserOptions: {
         projectService: false,

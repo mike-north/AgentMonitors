@@ -60,6 +60,11 @@ The parser **MUST**:
 
 ### Monitor input admission (current)
 
+Monitor-file intake opens paths in nonblocking mode and accepts only regular
+files, as verified on the opened descriptor. A FIFO without a writer is rejected
+without waiting for a writer. This does not bound filesystem operations on a
+stalled mount. Verified: `libs/core/src/parser/scan-monitors.test.ts`.
+
 Before YAML parsing, monitor content (frontmatter and body together) MUST be at
 most **1,048,576 UTF-8 bytes**. File reads are bounded to that limit plus one byte,
 so file growth cannot bypass admission. Direct `parseMonitorFile` calls and asynchronous
