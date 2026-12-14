@@ -24,7 +24,8 @@
  *
  * This module only reads; it never signals anything.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { open, readdir } from 'node:fs/promises';
 
 /**
@@ -126,6 +127,71 @@ export function parseProcStat(
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
   if (!Number.isInteger(pgid) || !/^\d+$/.test(startTime)) return undefined;
   return { pid, pgid, startTime };
+}
+
+/**
+ * Return the start identity of a single live process. Null means absent or
+ * exited, including zombies. Undefined means the platform could not tell.
+ * @public
+ */
+export function readProcessStartIdentity(
+  pid: number,
+  platform = process.platform,
+): string | null | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (platform === 'linux') {
+    try {
+      const self = readFileSync('/proc/self/stat', 'utf8');
+      // A procfs mount can expose a different PID namespace. Its own process
+      // entry is reliable, but a numeric PID in that mount may name a peer.
+      if (pid !== process.pid && parseProcStat(self)?.pid !== process.pid)
+        return undefined;
+      const stat =
+        pid === process.pid
+          ? self
+          : readFileSync(`/proc/${String(pid)}/stat`, 'utf8');
+      const record = parseProcStat(stat);
+      if (!record || (pid !== process.pid && record.pid !== pid))
+        return undefined;
+      const state = stat.slice(
+        stat.lastIndexOf(')') + 2,
+        stat.lastIndexOf(')') + 3,
+      );
+      if (state === 'Z' || state === 'X' || state === 'x') return null;
+      const boot = readFileSync(
+        '/proc/sys/kernel/random/boot_id',
+        'utf8',
+      ).trim();
+      return boot ? `${boot}:${record.startTime}` : undefined;
+    } catch (error) {
+      if (isExitedError(error)) {
+        // A system without a mounted /proc cannot prove the target is absent.
+        try {
+          readFileSync('/proc/self/stat', 'utf8');
+          return null;
+        } catch {
+          return undefined;
+        }
+      }
+      return undefined;
+    }
+  }
+  if (platform !== 'darwin') return undefined;
+  const result = spawnSync(
+    '/bin/ps',
+    ['-p', String(pid), '-o', 'state=,pid=,pgid=,lstart='],
+    { env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 250 },
+  );
+  if (result.error || result.signal) return undefined;
+  const line = result.stdout.trim();
+  if (result.status === 1 && !line && !result.stderr) return null;
+  if (result.status !== 0 || !line) return undefined;
+  const separator = line.search(/\s/);
+  if (separator === -1) return undefined;
+  if (line.startsWith('Z')) return null;
+  return parsePsIdentityOutput(line.slice(separator)).find(
+    (record) => record.pid === pid,
+  )?.startTime;
 }
 
 /**

@@ -8,13 +8,21 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { codexAdapter } from '@agentmonitors/core';
+import { codexAdapter, claudeCodeAdapter } from '@agentmonitors/core';
+import type { DeliveryHost } from './workspace-daemon-record.js';
 
 /** Keep identity encoding identical to the Codex hook-state namespace. */
-function markerPath(workspacePath: string, hostSessionId: string): string {
+function markerPath(
+  workspacePath: string,
+  hostSessionId: string,
+  host: DeliveryHost,
+): string {
   return path.join(
     path.dirname(
-      codexAdapter.defaultHookStatePath({ workspacePath, hostSessionId }),
+      (host === 'codex'
+        ? codexAdapter
+        : claudeCodeAdapter
+      ).defaultHookStatePath({ workspacePath, hostSessionId }),
     ),
     'session-end.json',
   );
@@ -25,13 +33,18 @@ export function writeCodexSessionEndMarker(
   workspacePath: string,
   hostSessionId: string,
   endedAt: number,
+  host: DeliveryHost = 'codex',
 ): void {
   let temporary: string | undefined;
   try {
-    const target = markerPath(workspacePath, hostSessionId);
+    const target = markerPath(workspacePath, hostSessionId, host);
     temporary = `${target}.${randomUUID()}.tmp`;
     mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-    const previous = readCodexSessionEndMarker(workspacePath, hostSessionId);
+    const previous = readCodexSessionEndMarker(
+      workspacePath,
+      hostSessionId,
+      host,
+    );
     writeFileSync(
       temporary,
       JSON.stringify({ endedAt: Math.max(previous ?? endedAt, endedAt) }),
@@ -58,10 +71,11 @@ export function writeCodexSessionEndMarker(
 export function readCodexSessionEndMarker(
   workspacePath: string,
   hostSessionId: string,
+  host: DeliveryHost = 'codex',
 ): number | undefined {
   try {
     const value: unknown = JSON.parse(
-      readFileSync(markerPath(workspacePath, hostSessionId), 'utf8'),
+      readFileSync(markerPath(workspacePath, hostSessionId, host), 'utf8'),
     );
     if (typeof value !== 'object' || value === null || !('endedAt' in value))
       return undefined;

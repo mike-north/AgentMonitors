@@ -21,7 +21,24 @@
  * @see docs/specs/006-agent-integration.md §5.6
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  AgentMonitorRuntime,
+  claudeCodeAdapter,
+  createDb,
+  RuntimeStore,
+  SourceRegistry,
+  type DeliveryClaim,
+  type DeliveryEventSummary,
+} from '@agentmonitors/core';
+
+vi.mock('@agentmonitors/core', async (original) => ({
+  ...(await original<typeof import('@agentmonitors/core')>()),
+  readProcessStartIdentity: vi.fn(() => 'child-start'),
+}));
 
 vi.mock('../hook-payload.js', () => ({
   readHookPayload: vi.fn(),
@@ -32,6 +49,10 @@ vi.mock('../local-state.js', () => ({
 }));
 vi.mock('../daemon-ipc.js', () => ({
   daemonAvailable: vi.fn(),
+  acquireStartupLock: vi.fn(() => true),
+  releaseStartupLock: vi.fn(),
+  ensureSocketDir: vi.fn(),
+  daemonProcessAlive: vi.fn(() => false),
   resolveSocketPath: vi.fn((socket: string) => socket),
   // Not exercised directly by any case here (every case mocks `daemonAvailable`
   // to resolve `true`, so `session.ts`'s boot-wait branch is never entered),
@@ -39,7 +60,7 @@ vi.mock('../daemon-ipc.js', () => ({
   waitForDaemonAvailable: vi.fn(),
 }));
 vi.mock('../detached-spawn.js', () => ({
-  spawnDetachedDaemon: vi.fn(),
+  spawnDetachedDaemon: vi.fn(() => ({ pid: 4242, child: new EventEmitter() })),
 }));
 vi.mock('../runtime-client.js', () => ({
   claimDeliveryClient: vi.fn(),
@@ -54,11 +75,14 @@ vi.mock('../runtime-client.js', () => ({
   reserveDeliveryClient: vi.fn(),
 }));
 
-import { runSessionStartAction } from './session.js';
+import { runSessionStartAction, sessionCommand } from './session.js';
 import { readHookPayload } from '../hook-payload.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
-import { daemonAvailable, waitForDaemonAvailable } from '../daemon-ipc.js';
+import { daemonAvailable } from '../daemon-ipc.js';
+import { daemonMethods } from '../daemon-methods.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
+import { writeCodexSessionEndMarker } from '../codex-session-end-marker.js';
+import { workspaceSessionEnded } from '../workspace-daemon-boot.js';
 import {
   claimDeliveryClient,
   commitDeliveryClient,
@@ -71,7 +95,6 @@ const readHookPayloadMock = vi.mocked(readHookPayload);
 const readLocalStateMock = vi.mocked(readLocalState);
 const writeLocalStateMock = vi.mocked(writeLocalState);
 const daemonAvailableMock = vi.mocked(daemonAvailable);
-const waitForDaemonAvailableMock = vi.mocked(waitForDaemonAvailable);
 const openSessionClientMock = vi.mocked(openSessionClient);
 const reserveMock = vi.mocked(reserveDeliveryClient);
 const commitMock = vi.mocked(commitDeliveryClient);
@@ -79,7 +102,7 @@ const releaseMock = vi.mocked(releaseDeliveryClient);
 const claimMock = vi.mocked(claimDeliveryClient);
 
 const WORKSPACE = '/workspace/project';
-const SOCKET = '/tmp/agentmonitors.sock';
+const SOCKET = '/workspace/project/agentmonitors.sock';
 
 function makeEvent(
   overrides: Partial<DeliveryEventSummary> = {},
@@ -122,7 +145,7 @@ beforeEach(() => {
   readLocalStateMock.mockReturnValue({
     enabled: true,
     socket: SOCKET,
-    db: '/tmp/agentmonitors.db',
+    db: '/workspace/project/agentmonitors.db',
   });
   daemonAvailableMock.mockResolvedValue(true);
   openSessionClientMock.mockResolvedValue({
@@ -140,13 +163,82 @@ beforeEach(() => {
   });
 });
 
+it('registers a fresh lifecycle when session open resumes an explicitly closed row', async ({
+  onTestFinished,
+}) => {
+  const workspacePath = mkdtempSync(path.join(tmpdir(), 'session-open-'));
+  const dbPath = path.join(workspacePath, 'runtime.db');
+  let db = createDb(dbPath);
+  const exitCode = process.exitCode;
+  onTestFinished(() => {
+    process.exitCode = exitCode;
+    db.$client.close();
+    rmSync(workspacePath, { recursive: true, force: true });
+  });
+  const createRuntime = () =>
+    new AgentMonitorRuntime(new RuntimeStore(db), new SourceRegistry(), [
+      claudeCodeAdapter,
+    ]);
+  const runtime = createRuntime();
+  const hostSessionId = 'returning-lead';
+  const input = claudeCodeAdapter.createSessionInput({
+    workspacePath,
+    hostSessionId,
+  });
+  const session = runtime.openSession(input);
+  writeCodexSessionEndMarker(workspacePath, hostSessionId, 2, 'claude');
+  runtime.closeSession(session.id);
+  db.$client.close();
+  db = createDb(dbPath);
+  const context = {
+    runtime: createRuntime(),
+    endpoint: { workspacePath, db: dbPath, monitorsDir: workspacePath },
+    stop: vi.fn(),
+    reapAfterMs: 0,
+    observationLoop: undefined,
+    codexDeliveryStatus: undefined,
+  };
+  const open = daemonMethods['session.open'].dispatch;
+  expect(() => open(input, context)).toThrow('explicitly ended');
+  openSessionClientMock.mockImplementationOnce(
+    async (input, _socket, options) => open({ ...input, ...options }, context),
+  );
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  try {
+    await sessionCommand.parseAsync(
+      [
+        'open',
+        '--host-session-id',
+        hostSessionId,
+        '--workspace',
+        workspacePath,
+        '--socket',
+        SOCKET,
+        '--format',
+        'json',
+      ],
+      { from: 'user' },
+    );
+    expect(log).toHaveBeenCalledOnce();
+    const output = JSON.parse(String(log.mock.calls[0]?.[0])) as unknown;
+    expect(output).toMatchObject({ id: session.id, status: 'active' });
+    expect(output).not.toHaveProperty('endpoint');
+    expect(
+      workspaceSessionEnded(workspacePath, { host: 'claude', hostSessionId }),
+    ).toBe(false);
+  } finally {
+    log.mockRestore();
+  }
+});
+
 describe("session start's actual Commander action (issue #442, round-18 review)", () => {
   it.each([2147483648, -1, 1.5])(
     'boots with the default for persisted reap-after-ms %s',
     async (value) => {
       readLocalStateMock.mockReturnValue({ enabled: true, reapAfterMs: value });
-      daemonAvailableMock.mockResolvedValue(false);
-      waitForDaemonAvailableMock.mockResolvedValue(true);
+      daemonAvailableMock
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(false);
       reserveMock.mockResolvedValue(null);
       const diagnostic = vi
         .spyOn(console, 'error')
@@ -170,8 +262,9 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
     'forwards persisted reap-after-ms %s',
     async (value) => {
       readLocalStateMock.mockReturnValue({ enabled: true, reapAfterMs: value });
-      daemonAvailableMock.mockResolvedValue(false);
-      waitForDaemonAvailableMock.mockResolvedValue(true);
+      daemonAvailableMock
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(false);
       reserveMock.mockResolvedValue(null);
       await runSessionStartAction();
       expect(spawnDetachedDaemon).toHaveBeenCalledWith(
@@ -179,6 +272,16 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
       );
     },
   );
+  it('keeps an intervening disable when the daemon answers the readiness probe', async () => {
+    daemonAvailableMock.mockImplementationOnce(async () => {
+      readLocalStateMock.mockReturnValue({ enabled: false });
+      return true;
+    });
+    await runSessionStartAction();
+    expect(openSessionClientMock).not.toHaveBeenCalled();
+    expect(writeLocalStateMock).not.toHaveBeenCalled();
+  });
+
   it('reserves (never direct-claims), awaits the write, and commits only after the write settles', async () => {
     const event = makeEvent();
     reserveMock.mockResolvedValueOnce({
@@ -312,7 +415,7 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
   it('records lastBootFailureAt (without socket/db) when the lazy boot times out', async () => {
     readLocalStateMock.mockReturnValue({ enabled: true });
     daemonAvailableMock.mockResolvedValue(false);
-    waitForDaemonAvailableMock.mockResolvedValue(false);
+
     const exitCodeBefore = process.exitCode;
 
     try {

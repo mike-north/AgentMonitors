@@ -53,9 +53,24 @@ export const statusReply: z.ZodType<DaemonStatusResult> = z.looseObject({
   reapAfterMs: z.number().exactOptional(),
 });
 
+/** Serving-path evidence requested by delivery clients. @internal */
+export const daemonEndpointSchema = z.object({
+  workspacePath: z.string(),
+  db: z.string(),
+  monitorsDir: z.string(),
+  defaultDatabase: z.string().exactOptional(),
+  defaultSocket: z.string().exactOptional(),
+});
+
 /** @internal */
-export const sessionReply: z.ZodType<AgentSessionRecord> = z.looseObject({
+export type DaemonSessionReply = AgentSessionRecord & {
+  endpoint?: z.infer<typeof daemonEndpointSchema>;
+};
+
+/** @internal */
+export const sessionReply: z.ZodType<DaemonSessionReply> = z.looseObject({
   id: z.string(),
+  endpoint: daemonEndpointSchema.exactOptional(),
   transportBinding: z
     .looseObject({
       controlSocketPath: z.string(),

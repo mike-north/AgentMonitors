@@ -3,6 +3,8 @@ import type { Database } from 'better-sqlite3';
 /** Undo receipt storage while retaining the command journal (004 §2.15). @internal */
 export function restoreVersionThreeDatabase(client: Database): void {
   client.exec(`
+    ALTER TABLE agent_sessions DROP COLUMN explicitly_closed;
+    DELETE FROM agentmonitors_migrations WHERE version = 5;
     DROP TABLE external_event_receipts;
     DROP TABLE external_object_sequences;
     DELETE FROM agentmonitors_migrations WHERE version = 4;

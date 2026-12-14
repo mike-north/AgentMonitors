@@ -21,6 +21,21 @@ import {
   preparePostDeliveryClient,
 } from '../runtime-client.js';
 import { daemonAvailable } from '../daemon-ipc.js';
+import {
+  deliveryOutageMessage,
+  hookDeliveryOutage,
+  isDeliveryConnectionFailure,
+} from '../delivery-outage.js';
+import {
+  bootWorkspaceDaemon,
+  hasWorkspaceEndpointOverride,
+  workspaceSessionEnded,
+  type WorkspaceBootResult,
+} from '../workspace-daemon-boot.js';
+import {
+  readWorkspaceSession,
+  recordWorkspaceSession,
+} from '../workspace-daemon-record.js';
 import { resolveHookSocket } from '../hook-socket.js';
 import { readLocalState } from '../local-state.js';
 import {
@@ -709,11 +724,11 @@ Diagnosis:
           if (debugEnabled) debugLines.push(msg);
         };
 
-        // Hook failures must be
-        // silent on STDOUT (print nothing, exit 0) — surfacing an error there
-        // would disrupt the user's session.  All IPC / resolution work is
-        // wrapped in try/catch so no unhandled rejection can propagate. Debug
-        // diagnosis writes ONLY to stderr and never alters this contract.
+        // A host hook emits at most one context envelope and always exits zero.
+        // A confirmed outage can occupy that envelope when no delivery was written.
+        let recover: (() => Promise<WorkspaceBootResult>) | undefined;
+        let reportOutage: (() => Promise<void>) | undefined;
+        const deliveryProgress = { stdoutWritten: false };
         try {
           // Both hosts deliver hook input as JSON on stdin.
           const payload = await deadlineWait(
@@ -823,9 +838,58 @@ Diagnosis:
             debug(describeNoSocket());
             return;
           }
+          const request = {
+            host: options.host,
+            hostSessionId,
+            overridden: hasWorkspaceEndpointOverride(options.socket),
+          };
+          if (workspaceSessionEnded(workspacePath, request)) return;
+          const outage = hookDeliveryOutage(
+            workspacePath,
+            socketPath,
+            options.host,
+            hostSessionId,
+          );
+          recover = () =>
+            bootWorkspaceDaemon(
+              workspacePath,
+              socketPath,
+              request,
+              (message) => {
+                diagnostic(`${message}\n`);
+              },
+            );
+          reportOutage = async () => {
+            if (
+              !readLocalState(workspacePath).enabled ||
+              workspaceSessionEnded(workspacePath, request)
+            )
+              return;
+            await outage.report(async () => {
+              const additionalContext = `AgentMon: ${deliveryOutageMessage(workspacePath, socketPath, request)}`;
+              const output: HookDeliveryOutput = {
+                continue: true,
+                hookSpecificOutput: {
+                  hookEventName: hookEventName ?? '',
+                  additionalContext,
+                },
+              };
+              await writeStreamChunk(
+                process.stdout,
+                options.format === 'text' && options.host === 'claude'
+                  ? additionalContext
+                  : serializeHookOutput(output, options.host),
+              );
+              return true;
+            });
+          };
           if (!(await deadlineWait(daemonAvailable(socketPath)))) {
             debug(describeDaemonUnreachable(socketPath));
-            return;
+            const boot = await recover();
+            if (boot !== 'ready') {
+              if (boot === 'unavailable') await reportOutage();
+              return;
+            }
           }
 
           // Resolve the host session id to an AgentMon session record. Unlike
@@ -835,15 +899,29 @@ Diagnosis:
           // 002 §9.1) — so this ONE branch always writes a one-line stderr
           // diagnostic, regardless of --debug (issue #329). STDOUT is
           // untouched either way.
-          const sessions = await deadlineWait(listSessionsClient(socketPath));
+          const binding = readWorkspaceSession(workspacePath, request);
+          const sessions = await deadlineWait(
+            listSessionsClient(socketPath, true),
+          );
           const match = sessions.find((s) =>
             matchesHookSession(s, hostSessionId, options.host),
           );
           if (!match) {
+            outage.clear();
             diagnostic(`${describeUnknownHostSessionWarning(hostSessionId)}\n`);
             debug(describeNoSessionMatch(hostSessionId, sessions));
             return;
           }
+          if (workspaceSessionEnded(workspacePath, request)) return;
+          if (match.workspacePath === workspacePath)
+            recordWorkspaceSession(
+              workspacePath,
+              socketPath,
+              request,
+              binding?.openedAt ?? match.createdAt.getTime(),
+              request.overridden,
+              match,
+            );
           debug(describeSessionMatch(match));
 
           // Record that the hook transport reached this point for this workspace
@@ -895,6 +973,7 @@ Diagnosis:
           );
 
           if (!flow) {
+            outage.clear();
             if (debugEnabled) {
               await debugDiagnosis();
               debug(describeClaim(null, 0));
@@ -919,7 +998,6 @@ Diagnosis:
             // Only a flag is set between the write and the commit handoff, so
             // --debug adds no work inside the Codex commit window. The cap
             // diagnostic follows what stdout showed, whatever the commit does.
-            const progress = { stdoutWritten: false };
             let claim: Awaited<ReturnType<typeof writeAndCommitHookDelivery>>;
             try {
               claim = await writeAndCommitHookDelivery(
@@ -931,11 +1009,15 @@ Diagnosis:
                       ? toWrite.hookSpecificOutput.additionalContext
                       : serializeHookOutput(toWrite, options.host),
                   );
-                  progress.stdoutWritten = true;
+                  deliveryProgress.stdoutWritten = true;
                 },
               );
             } finally {
-              if (debugEnabled && moreDeferred && progress.stdoutWritten) {
+              if (
+                debugEnabled &&
+                moreDeferred &&
+                deliveryProgress.stdoutWritten
+              ) {
                 const inScope = (eventWorkspace: string | null | undefined) =>
                   eventWorkspace === workspacePath || eventWorkspace === null;
                 const reserved = reservedClaim.events.filter((event) =>
@@ -958,6 +1040,7 @@ Diagnosis:
               // and can re-deliver. Prepared direct-post offers stay consumed.
               debug(describeCommitLapsed());
             }
+            outage.clear();
             // Refresh the heartbeat, recording a delivery timestamp ONLY when
             // `output` was non-null (issue #425 review). `lastDelivery` is what
             // separates "the transport runs" from "the transport delivers": a
@@ -1009,9 +1092,23 @@ Diagnosis:
             throw error;
           }
         } catch (error) {
-          // Any internal error is swallowed: a hook that throws would interrupt
-          // the user's session (BP2 / always-exit-0 contract). Debug mode still
-          // names it on stderr — stdout stays untouched either way.
+          // A daemon can die after the probe. Recover without replaying a
+          // delivery transaction whose write or commit may already have landed.
+          if (
+            isDeliveryConnectionFailure(error) &&
+            recover &&
+            !hookDeadlineSignal()?.aborted
+          ) {
+            if (
+              (await recover()) === 'unavailable' &&
+              !deliveryProgress.stdoutWritten &&
+              reportOutage
+            ) {
+              await reportOutage().catch((writeError: unknown) => {
+                debug(describeInternalError(writeError));
+              });
+            }
+          }
           debug(describeInternalError(error));
         } finally {
           for (const line of debugLines) diagnostic(`${line}\n`);

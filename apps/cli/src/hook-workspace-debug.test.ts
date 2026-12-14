@@ -27,7 +27,8 @@ vi.mock('./local-state.js', () => ({
 vi.mock('./transport-heartbeat.js', () => ({
   writeTransportHeartbeat: vi.fn(),
 }));
-vi.mock('./daemon-ipc.js', () => ({
+vi.mock('./daemon-ipc.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./daemon-ipc.js')>()),
   daemonAvailable: async () => {
     daemon.requests.push('ping');
     return true;

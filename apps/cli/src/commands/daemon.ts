@@ -26,9 +26,13 @@ import {
   parseIntegerOptions,
 } from '../integer-option.js';
 import {
+  acquireStartupLock,
   callDaemon,
   createDaemonServer,
   daemonAvailable,
+  ensureSocketDir,
+  probeSocket,
+  releaseStartupLock,
   resolveSocketPath,
   waitForDaemonAvailable,
   type DaemonStatusResult,
@@ -47,6 +51,14 @@ import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
 import { resolvePathIdentity, workspacePaths } from '../workspace-paths.js';
 import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
+import {
+  authorizedWorkspaceBoot,
+  detachedWorkspaceBootSchema,
+  isDefaultWorkspaceBinding,
+  recordWorkspaceBootResult,
+  type WorkspaceBootRequest,
+} from '../workspace-daemon-boot.js';
+import { databaseIdentity } from '../workspace-daemon-record.js';
 
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
 /** Push readiness and host lifecycle polling are independent of source observation cadence. */
@@ -386,21 +398,52 @@ export async function runLoop(
   socketPath: string,
   reapAfterMs: number,
   dbPath: string,
+  request?: WorkspaceBootRequest,
+  defaultEndpoint = false,
+  onReady?: () => void,
 ): Promise<void> {
-  const journal = CommandProcessJournal.open(dbPath, workspacePath);
-  try {
-    await journal.sweep();
-    await runOwnedLoop(
-      monitorsDir,
-      workspacePath,
-      pollMs,
-      socketPath,
-      reapAfterMs,
-      dbPath,
-      journal,
+  ensureSocketDir(socketPath);
+  if (!acquireStartupLock(socketPath))
+    throw new Error(
+      `AgentMon daemon is already running or starting at ${socketPath}.`,
     );
+  try {
+    if (await probeSocket(socketPath))
+      throw new Error(`AgentMon daemon is already running at ${socketPath}.`);
+    const assertAuthorized = (published = false) => {
+      if (!request) return;
+      const binding = authorizedWorkspaceBoot(
+        workspacePath,
+        socketPath,
+        request,
+        undefined,
+        published,
+      );
+      if (binding?.db !== dbPath)
+        throw new Error('Workspace daemon startup is no longer authorized.');
+    };
+    assertAuthorized();
+    const journal = CommandProcessJournal.open(dbPath, workspacePath);
+    try {
+      await journal.sweep();
+      assertAuthorized();
+      await runOwnedLoop(
+        monitorsDir,
+        workspacePath,
+        pollMs,
+        socketPath,
+        reapAfterMs,
+        dbPath,
+        journal,
+        assertAuthorized,
+        defaultEndpoint,
+        onReady,
+      );
+    } finally {
+      journal.close();
+    }
   } finally {
-    journal.close();
+    releaseStartupLock(socketPath);
   }
 }
 
@@ -413,6 +456,9 @@ async function runOwnedLoop(
   reapAfterMs: number,
   dbPath: string,
   journal: CommandProcessJournal,
+  assertAuthorized: (published?: boolean) => void,
+  defaultEndpoint: boolean,
+  onReady: (() => void) | undefined,
 ): Promise<void> {
   // The daemon reads the registry for idle leases, so it initializes owned legacy directories before scanning.
   initializeTransportRegistry();
@@ -429,6 +475,23 @@ async function runOwnedLoop(
   // describe this connection even if workspace state or a path alias changes.
   const openedDbPath =
     dbPath === ':memory:' ? dbPath : resolvePathIdentity(dbPath);
+  const defaultDatabase =
+    defaultEndpoint &&
+    path.resolve(monitorsDir) ===
+      path.join(workspacePath, '.claude', 'monitors') &&
+    isDefaultWorkspaceBinding({
+      workspacePath,
+      socket: socketPath,
+      db: dbPath,
+    })
+      ? databaseIdentity(dbPath)
+      : undefined;
+  const endpoint = {
+    workspacePath,
+    db: defaultDatabase ? dbPath : openedDbPath,
+    monitorsDir: path.resolve(monitorsDir),
+    ...(defaultDatabase ? { defaultDatabase } : {}),
+  };
   let stopping = false;
   let wakeLoop: (() => void) | undefined;
   const codex = new CodexDelivery(runtime, {
@@ -447,8 +510,11 @@ async function runOwnedLoop(
   const server = createDaemonServer({
     runtime,
     dbPath: openedDbPath,
+    endpoint,
     socketPath,
     reapAfterMs,
+    admitted: true,
+    beforePublish: assertAuthorized,
     observationLoop: { monitorsDir, workspacePath, pollMs },
     codexDeliveryStatus: (session) => codex.status(session),
     onStop: stop,
@@ -459,43 +525,46 @@ async function runOwnedLoop(
   let hasSeenSession = false;
   const channelLease = new ChannelReapLease();
 
+  await server.listen();
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
-  await server.listen();
-  console.log(`AgentMon daemon listening on ${socketPath}`);
   const pollCodex = () => {
     if (!stopping)
       void codex.poll().catch(() => {
         console.error('AgentMon could not poll Codex delivery.');
       });
   };
-  const codexTimer = setInterval(pollCodex, CODEX_POLL_MS);
-  codexTimer.unref();
-  pollCodex();
 
   // Start continuous watchers for any watch-capable sources (G5). Watched
   // monitors are driven by their watcher; the tick loop below skips them. New
   // monitors added after startup are picked up on the next daemon restart.
   let watchHandle: WatchHandle | undefined;
+  let codexTimer: NodeJS.Timeout | undefined;
   try {
-    watchHandle = await runtime.watchMonitors(monitorsDir, workspacePath, {
-      onError: (monitorId, error) => {
-        console.error(
-          `AgentMon watcher for "${monitorId}" failed: ${error.message}`,
+    assertAuthorized(true);
+    onReady?.();
+    codexTimer = setInterval(pollCodex, CODEX_POLL_MS);
+    codexTimer.unref();
+    pollCodex();
+    console.log(`AgentMon daemon listening on ${socketPath}`);
+    try {
+      watchHandle = await runtime.watchMonitors(monitorsDir, workspacePath, {
+        onError: (monitorId, error) => {
+          console.error(
+            `AgentMon watcher for "${monitorId}" failed: ${error.message}`,
+          );
+        },
+      });
+      if (watchHandle.monitorIds.length > 0) {
+        console.log(
+          `Watching ${String(watchHandle.monitorIds.length)} monitor(s) continuously: ${watchHandle.monitorIds.join(', ')}.`,
         );
-      },
-    });
-    if (watchHandle.monitorIds.length > 0) {
-      console.log(
-        `Watching ${String(watchHandle.monitorIds.length)} monitor(s) continuously: ${watchHandle.monitorIds.join(', ')}.`,
-      );
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`AgentMon watch setup failed: ${message}`);
     }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`AgentMon watch setup failed: ${message}`);
-  }
 
-  try {
     while (!isStoppingRequested()) {
       try {
         const result = await runtime.tick(monitorsDir, workspacePath);
@@ -854,6 +923,13 @@ Foreground vs background:
           options.socket,
       );
       const dbPath = resolveWorkspaceDbPath(workspace);
+      // A detached child receives resolved paths as internal overrides.
+      const defaultEndpoint =
+        process.env['AGENTMONITORS_DEFAULT_ENDPOINT'] === '1' ||
+        (!options.socket &&
+          !process.env['AGENTMONITORS_SOCKET'] &&
+          !process.env['AGENTMONITORS_DB']);
+
       if (await daemonAvailable(socketPath)) {
         reportError(
           `AgentMon daemon is already running at ${socketPath}.`,
@@ -892,6 +968,7 @@ Foreground vs background:
         let spawned: SpawnedDaemon;
         try {
           spawned = spawnDetachedDaemon({
+            defaultEndpoint,
             monitorsDir,
             workspacePath: workspace,
             socket: socketPath,
@@ -1026,7 +1103,13 @@ Foreground vs background:
       // (bind error, watch setup, tick crash that escapes) must print a clean
       // error and set a non-zero exit code, not surface as an unhandled
       // rejection now that the CLI drives actions with `parseAsync`.
+      let attemptId: string | undefined;
       try {
+        const automatic = process.env['AGENTMONITORS_WORKSPACE_BOOT'];
+        const boot = automatic
+          ? detachedWorkspaceBootSchema.parse(JSON.parse(automatic))
+          : undefined;
+        attemptId = boot?.attemptId;
         await runLoop(
           monitorsDir,
           workspace,
@@ -1034,8 +1117,16 @@ Foreground vs background:
           socketPath,
           reapAfterMs,
           dbPath,
+          boot?.request,
+          boot ? !boot.request.overridden : defaultEndpoint,
+          boot
+            ? () => {
+                recordWorkspaceBootResult(workspace, boot.attemptId, true);
+              }
+            : undefined,
         );
       } catch (error) {
+        if (attemptId) recordWorkspaceBootResult(workspace, attemptId, false);
         const message = error instanceof Error ? error.message : String(error);
         reportError(message, false);
       }

@@ -1851,6 +1851,7 @@ already created through a sidecar alias
 ([008 §4.2](./008-reliability-process-hygiene.md#42-the-restart-sweep-current-linux-and-macos-cleanup-for-command-poll-adjacent-hygiene-remains-target--426)).
 
 Migration 4 adds the external receipt and object-sequence tables and their unique indexes (§15).
+Migration 5 adds the explicit session-close flag. Existing rows retain their prior dormancy behavior.
 
 After setting up the connection, every opener MUST check the ledger under an immediate writer
 transaction, including when the initial check found the current version. Each pending migration
@@ -2639,9 +2640,17 @@ Verified: `libs/core/src/runtime/store.ts` — `insertEvent()` filters `sessions
 
 ### 6.1 Session identity
 
-Opening a session with the same `(adapter, hostSessionId)` pair resumes the existing AgentMon session record instead of creating a duplicate. Closing a session marks it dormant (`status = 'dormant'`, `dormantAt` set) but preserves all history.
+Opening a session with the same `(adapter, hostSessionId)` pair resumes the existing AgentMon session record instead of creating a duplicate. Closing a session marks it dormant (`status = 'dormant'`, `dormantAt` set) and preserves all history.
+An explicit close stays in force until a newer SessionStart or an explicit `session open`
+registers the session again. Both registrations respect a SessionEnd that occurred at or
+after they began and record the new registration time after the daemon accepts the open.
+Attachment checks the close in the same write that would resume the row. A foreground
+reservation checks the close and records activity in the same transaction. Attachment and
+foreground activity can resume a session that became dormant by inactivity.
 
-Verified: `libs/core/src/runtime/store.ts` — `openSession()` (lines 102–152): checks for an existing row by `(adapter, hostSessionId)`; if found, sets `status = 'active'` and clears `dormantAt`. `closeSession()` (lines 175–188) sets `status = 'dormant'`.
+Verified by `host-binding.test.ts` and `session-start-action.test.ts`. The store finds the
+existing row by `(adapter, hostSessionId)`, sets `status = 'active'`, and clears `dormantAt`
+when registration succeeds. Closing the row sets `status = 'dormant'`.
 
 ### 6.2 Per-session dormancy (_current_)
 
@@ -2658,9 +2667,11 @@ session-end hook). A session can also go away **without** an explicit close — 
 tab is killed, or the end hook never fires. For those cases the runtime defines a **per-session
 dormancy trigger by inactivity**:
 
-- A session's `lastActiveAt` advances whenever it is opened/resumed ([§6.1](#61-session-identity)) or
-  touched by a delivery claim or reservation. The channel also requests activity updates on idle
-  sizing previews ([§10.5](#105-exposed-socket-commands)).
+- Opening a session or receiving a foreground delivery claim or reservation attempt records activity.
+  The attempt sets the existing session to `active`, clears `dormantAt`, and advances
+  `lastActiveAt` even if no delivery is due. Passive daemon-side reservations do not record host
+  activity. The channel also requests activity updates on idle sizing previews
+  ([§10.5](#105-exposed-socket-commands)).
 - On each tick, **before** evaluating monitors, the runtime transitions every `active` session in the
   ticked workspace whose `lastActiveAt` is at or before `now − DEFAULT_SESSION_DORMANCY_MS`
   (default **30 minutes**) to `status = 'dormant'` (setting `dormantAt`), via the same path as an
@@ -3206,6 +3217,52 @@ reaping). This is the primary self-termination mechanism for daemons booted by `
 
 If the persisted `reap-after-ms` is outside the CLI's accepted integer range, lazy boot omits it and uses the daemon default. The session-start diagnostic names the omitted setting and value; the persisted setting is left unchanged.
 
+SessionStart uses the configured socket and database, with workspace-derived defaults for
+omitted paths. The socket follows the path resolution rules in §10.3.
+
+**Mid-session delivery liveness (#536).** An enabled workspace can recover delivery for a live
+session using its derived socket and database. Recovery evidence comes from a serving reply that
+contains the matching host session row. The stale socket left by the failed listener
+and the database must still match their recorded file identities. A missing or replaced file,
+including a socket removed during clean shutdown, requires a manual restart. A session using a
+custom socket or database, an explicit socket override, or an `AGENTMONITORS_DB` override needs
+a manual restart. If automatic recovery is refused or fails, the outage notice gives the
+`agentmonitors doctor` and `agentmonitors daemon run --detach` commands when the endpoint is
+known, including for the derived defaults. Both commands use the recorded workspace and monitor
+directory when available, even after configuration changes. For derived defaults, the restart
+command uses the notice's data root and clears inherited socket and database overrides for that
+invocation. A terminal configured for another workspace therefore still restarts the original
+workspace and the daemon publishes default identities. Custom endpoints use their recorded paths.
+See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329).
+An unattached channel waits for SessionStart or a manual start. SessionEnd prevents recovery
+for that session. A successful replacement restores access to unread events and source checkpoints.
+
+SessionStart and recovery serialize detached launches. Under the socket lifetime lock, the
+child checks current enablement, binding, and session lifetime before journal reconciliation,
+before publishing the socket, and before starting watchers. The lock stays held through shutdown
+and journal close. It identifies its owner by PID and process start identity. A recycled PID or
+zombie does not hold admission. The public socket remains at its resolved spelling, including the
+owner-private long-path fallback. Under admission, listener startup can replace an unserved
+socket or an empty, single-link regular-file placeholder owned by the current user. The
+entry's identity and eligibility are checked again immediately before replacement. Shutdown
+removes the published inode only if it still belongs to the closing listener.
+
+Claude hooks and channel polls wait up to eight seconds for readiness, plus a final bounded
+probe. A child that exits before readiness ends the wait. Failed launches back off for 30
+seconds. A launch without a recorded owner can retry after the same backoff once the readiness
+window has passed. An attempt with a live owner that has exceeded the readiness window reports
+unavailable immediately if the socket lifetime lock is held. If the lock is free, recovery can
+retry. For example, a child stalled before acquiring the lock cannot block recovery after a later
+daemon fails. `workspace-daemon-boot.test.ts` covers the restart command and both lock outcomes.
+A foreground Codex hook starts recovery within its existing deadline and returns quietly while
+the replacement is still starting. A later invocation can deliver when ready or report a
+confirmed failure. The channel rebinds on its next scheduled poll. A failure after writing monitor
+delivery context ends that attempt without another envelope or a replay of an uncertain claim or
+commit. Outage advisories use at-least-once delivery. A reporter that exits after the host receives
+the advisory and before local confirmation can leave it eligible to be shown again.
+See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329)
+for advisory routing and deduplication.
+
 **Quick-exit when not enabled:** if `.claude/agentmonitors.local.md` is absent or has `enabled` unset/`false`, `session start` returns without opening a session or spawning a daemon — except it is not silent when the project already has monitor definitions sitting unwatched: see the "Monitors-found-but-disabled advisory" bullet in [006 §5.6](./006-agent-integration.md) for the one-line `additionalContext` advisory that case emits (issue #269). A project with no monitor definitions at all stays fully silent, unchanged.
 
 Verified: `apps/cli/src/commands/daemon.ts` — `runLoop()`; `run`/`once` subcommands (both now resolve db/socket via the shared per-workspace helpers, issue #335); `apps/cli/src/detached-spawn.ts` — `spawnDetachedDaemon()`; `apps/cli/src/workspace-paths.ts` — `workspacePaths()`; `apps/cli/src/workspace-db-path.ts` — `resolveWorkspaceDbPath()`; `apps/cli/src/manual-daemon.ts` — `resolveManualDaemonSocketPath()`; `apps/cli/src/local-state.ts` — `readLocalState()`/`writeLocalState()`.
@@ -3320,7 +3377,7 @@ The daemon socket exposes the following commands from the method table:
 | `stop`                           | Requests graceful daemon shutdown                                                                                  |
 | `session.open`                   | Opens or resumes a session; returns `AgentSessionRecord`                                                           |
 | `session.close`                  | Marks a session dormant; returns `AgentSessionRecord`                                                              |
-| `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                 |
+| `session.list`                   | Returns `AgentSessionRecord[]`, optionally filtered by adapter and host session ID                                 |
 | `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                |
 | `events.ack`                     | Acknowledges events for a session                                                                                  |
 | `events.retractObject`           | Retracts explicit event IDs for a monitor and returns the number of rows removed                                   |

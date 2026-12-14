@@ -28,9 +28,15 @@ import {
   waitForDaemonAvailable,
 } from '../daemon-ipc.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
-import { workspacePaths } from '../workspace-paths.js';
-import { cliEntry, spawnDetachedDaemon } from '../detached-spawn.js';
-import { MAX_TIMER_DELAY_MS, parseIntegerOption } from '../integer-option.js';
+import { cliEntry } from '../detached-spawn.js';
+import {
+  bootWorkspaceDaemon,
+  hasWorkspaceEndpointOverride,
+  WORKSPACE_BOOT_TIMEOUT_MS,
+  workspaceDaemonBinding,
+  workspaceSessionEnded,
+} from '../workspace-daemon-boot.js';
+import { recordWorkspaceSession } from '../workspace-daemon-record.js';
 import { readHookPayload } from '../hook-payload.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
@@ -140,6 +146,7 @@ sessionCommand
       role: 'lead' | 'subagent';
       format: string;
     }) => {
+      const startedAt = Date.now();
       try {
         // Resolve to an absolute, normalized path the SAME way `doctor` and
         // `daemon once`/`daemon run` do (issue #335) — an unresolved relative
@@ -148,8 +155,10 @@ sessionCommand
         // workspace match `doctor`'s lead-session check performs, even though
         // it is the same directory.
         const workspace = path.resolve(options.workspace);
-        const socket = resolveManualDaemonSocketPath(options.socket, workspace);
-        const session = await openSessionClient(
+        const socket = resolveSocketPath(
+          resolveManualDaemonSocketPath(options.socket, workspace),
+        );
+        const reply = await openSessionClient(
           claudeCodeAdapter.createSessionInput({
             hostSessionId: options.hostSessionId,
             workspacePath: workspace,
@@ -162,18 +171,28 @@ sessionCommand
               : {}),
           }),
           socket,
+          { includeEndpoint: true, startedAt },
+        );
+        recordWorkspaceSession(
+          workspace,
+          socket,
+          { host: 'claude', hostSessionId: options.hostSessionId },
+          startedAt,
+          hasWorkspaceEndpointOverride(options.socket),
+          reply,
         );
         if (options.format === 'json') {
+          const { endpoint: _endpoint, ...session } = reply;
           console.log(JSON.stringify(session, null, 2));
           return;
         }
         if (options.format === 'id') {
-          console.log(session.id);
+          console.log(reply.id);
           return;
         }
-        console.log(`Opened session: ${session.id}`);
-        console.log(`Agent identity: ${session.agentIdentity}`);
-        console.log(`Hook state: ${session.hookStatePath}`);
+        console.log(`Opened session: ${reply.id}`);
+        console.log(`Agent identity: ${reply.agentIdentity}`);
+        console.log(`Hook state: ${reply.hookStatePath}`);
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Session open',
@@ -326,7 +345,6 @@ export async function runSessionStartAction(
     recordHostTranscriptPath(hostSessionId, payload.transcript_path);
   }
 
-  const paths = workspacePaths(workspacePath);
   if (host === 'codex' && !background && startedAt !== undefined) {
     try {
       const observation = await deadlineWait(observeCodexHost(process.ppid));
@@ -353,44 +371,29 @@ export async function runSessionStartAction(
       // Host diagnosis is advisory and cannot block session registration.
     }
   }
-  // Resolve the socket up-front through the SAME transform `daemon run` applies
-  // when it binds (resolveSocketPath falls back to a short /tmp socket when the
-  // derived path exceeds the ~100-char Unix limit). Resolving here keeps the
-  // spawner, the daemonAvailable poll, openSessionClient, and the persisted
-  // `.local.md` socket all pointing at the actual bound socket — and stores the
-  // REAL path so sibling hooks (end, deliver) read a socket that exists.
-  const socket = resolveSocketPath(state.socket ?? paths.socket);
-  const db = state.db ?? paths.db;
-  const monitorsDir = path.join(workspacePath, '.claude', 'monitors');
-
-  const BOOT_TIMEOUT_MS = 8_000;
+  const binding = workspaceDaemonBinding(workspacePath, state);
+  const { socket } = binding;
+  const bootRequest = {
+    host,
+    hostSessionId,
+    startedAt: startedAt ?? entryTime,
+    overridden: hasWorkspaceEndpointOverride(),
+  };
+  if (workspaceSessionEnded(workspacePath, bootRequest)) return;
   if (!(await deadlineWait(daemonAvailable(socket)))) {
-    // Persisted values predate CLI bounds; omit unsupported values so the
-    // daemon can boot with its default while leaving the saved setting intact.
-    const reap = state.reapAfterMs;
-    const validReap =
-      reap !== undefined &&
-      parseIntegerOption('--reap-after-ms', String(reap), {
-        min: 0,
-        max: MAX_TIMER_DELAY_MS,
-      }).ok;
-    if (reap !== undefined && !validReap && !background) {
-      const message = `AgentMon: ignoring persisted reap-after-ms ${String(reap)}; daemon will use its default.`;
-      if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
-      else console.error(message);
-    }
-    if (host === 'codex' && !background) {
-      spawnDetachedDaemon({
-        monitorsDir,
-        workspacePath,
-        socket,
-        db,
-        pollMs: 1000,
-        onSpawnError: (error) => {
-          writeCodexDiagnostic(`Failed to spawn daemon: ${error.message}\n`);
-        },
-        ...(validReap ? { reapAfterMs: reap } : {}),
-      });
+    const boot = background
+      ? 'starting'
+      : await bootWorkspaceDaemon(
+          workspacePath,
+          socket,
+          bootRequest,
+          (message) => {
+            if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
+            else console.error(message);
+          },
+        );
+    if (boot === 'ineligible') return;
+    if (host === 'codex' && !background && boot === 'starting') {
       // Registration may outlive the hook, but cannot surface or claim a recap.
       const child = spawn(
         process.execPath,
@@ -415,20 +418,14 @@ export async function runSessionStartAction(
       child.unref();
       return;
     }
-    if (!background)
-      spawnDetachedDaemon({
-        monitorsDir,
-        workspacePath,
-        socket,
-        db,
-        pollMs: 1000,
-        ...(validReap ? { reapAfterMs: reap } : {}),
-      });
     // wait for the socket to come up (shared with `daemon run --detach` and
     // `verify --use-workspace-daemon` — issue #389 review finding 7).
     // Guard: if the daemon never came up, report and bail — don't fall through
     // to writeLocalState/openSessionClient pointing at a non-existent socket.
-    const ready = await waitForDaemonAvailable(socket, BOOT_TIMEOUT_MS);
+    const ready =
+      boot === 'ready' ||
+      (background &&
+        (await waitForDaemonAvailable(socket, WORKSPACE_BOOT_TIMEOUT_MS)));
     if (!ready) {
       if (host === 'codex') return;
       // Record that THIS lazy boot failed (issue #389 review finding 6) —
@@ -439,24 +436,38 @@ export async function runSessionStartAction(
       // `socket`/`db` are NOT persisted here — only a successful boot earns
       // that (see the success path below) — so `hook deliver` still sees the
       // same "enabled, no socket" shape it always has, plus this marker.
-      writeLocalState(workspacePath, {
-        ...state,
-        lastBootFailureAt: new Date().toISOString(),
-      });
+      const current = readLocalState(workspacePath);
+      if (
+        current.enabled &&
+        current.socket === state.socket &&
+        current.db === state.db
+      )
+        writeLocalState(workspacePath, {
+          ...current,
+          lastBootFailureAt: new Date().toISOString(),
+        });
       reportError(
-        `Daemon failed to start within ${String(BOOT_TIMEOUT_MS / 1000)}s`,
+        `Daemon failed to start within ${String(WORKSPACE_BOOT_TIMEOUT_MS / 1000)}s`,
         false,
       );
       return;
     }
   }
-  // persist the resolved paths for sibling hooks (deliver/end). A successful
-  // boot supersedes any earlier failure marker — drop it (rather than
-  // spreading a stale `state.lastBootFailureAt` forward) so the NEXT `hook
-  // deliver` sees a clean, fully-booted workspace, not a leftover "the last
-  // boot failed" note from a prior session (issue #389 review finding 6).
-  const { lastBootFailureAt: _staleBootFailure, ...clearedState } = state;
-  writeLocalState(workspacePath, { ...clearedState, socket, db });
+  const current = readLocalState(workspacePath);
+  if (!current.enabled || workspaceSessionEnded(workspacePath, bootRequest))
+    return;
+  const currentBinding = workspaceDaemonBinding(workspacePath, current);
+  if (currentBinding.socket !== socket) return;
+  if (current.db !== state.db) return;
+  // Persist the configured paths after readiness without adopting a manual override.
+  if (current.socket === state.socket) {
+    const { lastBootFailureAt: _staleBootFailure, ...clearedState } = current;
+    writeLocalState(workspacePath, {
+      ...clearedState,
+      socket,
+      db: binding.db,
+    });
+  }
 
   try {
     const open = async () => {
@@ -465,14 +476,8 @@ export async function runSessionStartAction(
           ? await acquireLifecycleLock(workspacePath, hostSessionId)
           : undefined;
       try {
-        if (host === 'codex' && startedAt !== undefined) {
-          const endedAt = readCodexSessionEndMarker(
-            workspacePath,
-            hostSessionId,
-          );
-          if (endedAt !== undefined && endedAt >= startedAt) return undefined;
-        }
-        return await deadlineWait(
+        if (workspaceSessionEnded(workspacePath, bootRequest)) return undefined;
+        const session = await deadlineWait(
           openSessionClient(
             (host === 'codex'
               ? codexAdapter
@@ -482,8 +487,19 @@ export async function runSessionStartAction(
               workspacePath,
             }),
             socket,
+            { includeEndpoint: true, startedAt: bootRequest.startedAt },
           ),
         );
+        if (!workspaceSessionEnded(workspacePath, bootRequest))
+          recordWorkspaceSession(
+            workspacePath,
+            socket,
+            bootRequest,
+            bootRequest.startedAt,
+            bootRequest.overridden,
+            session,
+          );
+        return session;
       } finally {
         release?.();
       }
@@ -575,8 +591,7 @@ export async function runSessionEndAction(
       ? await acquireLifecycleLock(workspacePath, hostSessionId)
       : undefined;
   try {
-    if (host === 'codex')
-      writeCodexSessionEndMarker(workspacePath, hostSessionId, endedAt);
+    writeCodexSessionEndMarker(workspacePath, hostSessionId, endedAt, host);
     const state = readLocalState(workspacePath);
     if (!state.enabled || !state.socket) return;
     const socket = resolveSocketPath(state.socket);
