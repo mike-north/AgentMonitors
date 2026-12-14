@@ -438,7 +438,9 @@ export async function attachChannelSession(
           (row) =>
             row.adapter === input.adapter &&
             row.hostSessionId === input.hostSessionId &&
-            (!workspace || row.workspacePath === workspacePath),
+            (!workspace ||
+              (row.workspacePath != null &&
+                path.resolve(row.workspacePath) === workspacePath)),
         )
       : await openSessionClient(input, socketPath, { includeEndpoint: true });
   if (!session) throw new Error('Host session is missing from the daemon.');

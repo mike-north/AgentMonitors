@@ -265,6 +265,12 @@ export async function bootWorkspaceDaemon(
           (!old.owner || daemonProcessAlive(old.owner.pid, old.owner.start))
         )
           return 'starting';
+        if (
+          old.failedAt === undefined &&
+          old.owner &&
+          daemonProcessAlive(old.owner.pid, old.owner.start)
+        )
+          return 'unavailable';
         if (Date.now() - (old.failedAt ?? old.startedAt) < BOOT_RETRY_MS)
           return 'unavailable';
       }

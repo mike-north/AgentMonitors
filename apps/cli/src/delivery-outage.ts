@@ -66,7 +66,16 @@ export function deliveryOutageMessage(
   if (db === undefined) {
     return `Monitor delivery is unavailable. Run \`${doctor}\`, then restart the session with the original daemon launch settings.`;
   }
-  const restart = `${inCwd}${database}agentmonitors daemon run --detach --workspace ${quote(workspacePath)} --socket ${quote(socket)} ${quote(monitors)}`;
+  const defaultRestart =
+    state.enabled &&
+    binding.socket === socket &&
+    binding.db === db &&
+    !request.overridden &&
+    !session?.overridden &&
+    isDefaultWorkspaceBinding({ workspacePath, socket, db });
+  const restart = defaultRestart
+    ? `agentmonitors daemon run --detach --workspace ${quote(workspacePath)} ${quote(monitors)}`
+    : `${inCwd}${database}agentmonitors daemon run --detach --workspace ${quote(workspacePath)} --socket ${quote(socket)} ${quote(monitors)}`;
   return `Monitor delivery is unavailable. Run \`${doctor}\`, then run \`${restart}\` and restart the session.`;
 }
 

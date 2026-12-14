@@ -36,7 +36,7 @@ import {
 } from './workspace-daemon-record.js';
 import { writeCodexSessionEndMarker } from './codex-session-end-marker.js';
 import { runCodexHook } from './codex-hook-deadline.js';
-import { runLoop } from './commands/daemon.js';
+import { daemonCommand, runLoop } from './commands/daemon.js';
 import { workspacePaths } from './workspace-paths.js';
 import { deliveryOutageMessage } from './delivery-outage.js';
 
@@ -134,8 +134,40 @@ it('refuses an unverified replacement on the default socket and gives a restart 
     `AGENTMONITORS_DB='${db}' agentmonitors doctor --workspace '${root}' --socket '${socket}' --dir '${monitors}'`,
   );
   expect(message).toContain(
-    `AGENTMONITORS_DB='${db}' agentmonitors daemon run --detach --workspace '${root}' --socket '${socket}' '${monitors}'`,
+    `agentmonitors daemon run --detach --workspace '${root}' '${monitors}'`,
   );
+});
+
+it('parses the default restart command with default endpoint identities enabled', async () => {
+  vi.stubEnv('AGENTMONITORS_DB', '');
+  vi.stubEnv('AGENTMONITORS_SOCKET', '');
+  vi.stubEnv('AGENTMONITORS_DEFAULT_ENDPOINT', '');
+  const notice = deliveryOutageMessage(root, socket, request);
+  const restart = notice.match(/`(agentmonitors daemon run[^`]*)`/)?.[1];
+  expect(restart).toBeDefined();
+  const args = Array.from(
+    restart!.matchAll(/'([^']*)'|(\S+)/g),
+    (match) => match[1] ?? match[2]!,
+  );
+  vi.mocked(spawnDetachedDaemon).mockImplementationOnce(() => {
+    throw new Error('test stop');
+  });
+  const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const exitCode = process.exitCode;
+  try {
+    await daemonCommand.parseAsync(args.slice(2), { from: 'user' });
+    expect(spawnDetachedDaemon).toHaveBeenCalledWith(
+      expect.objectContaining({
+        defaultEndpoint: true,
+        workspacePath: root,
+        socket,
+        db,
+      }),
+    );
+  } finally {
+    error.mockRestore();
+    process.exitCode = exitCode;
+  }
 });
 
 it.each(['disabled', 'socket', 'db'])(
@@ -319,6 +351,24 @@ it('honors backoff for a recycled launch PID and retries once it expires', async
   writeWorkspaceRecord(file, { ...stale, startedAt: Date.now() - 31_000 });
   expect(await runCodexHook(boot)).toBe('starting');
   expect(spawnDetachedDaemon).toHaveBeenCalledOnce();
+});
+
+it('reports a stalled live launch without waiting or spawning', async () => {
+  writeWorkspaceRecord(workspaceRecordPath(root, 'daemon-boot.json'), {
+    id: 'stalled',
+    socket,
+    db,
+    startedAt: Date.now() - 60_000,
+    owner: { pid: 4242, start: 'child-start' },
+  });
+  expect(acquireStartupLock(socket)).toBe(true);
+  try {
+    await expect(boot()).resolves.toBe('unavailable');
+    expect(daemonAvailable).toHaveBeenCalledTimes(1);
+    expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+  } finally {
+    releaseStartupLock(socket);
+  }
 });
 
 it('retries an ownerless launch after the readiness window and backoff expire', async () => {

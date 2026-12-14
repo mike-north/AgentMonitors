@@ -139,3 +139,62 @@ it('keeps the original evidence when the replacement default daemon lacks the se
   }
   expect(replacement.context.runtime.listSessions()).toEqual([unrelated]);
 });
+
+it('resolves normalized workspace spellings for repeated poll and acknowledgement lookups', async ({
+  onTestFinished,
+}) => {
+  const workspace = mkdtempSync(path.join(tmpdir(), 'channel-spelling-'));
+  vi.stubEnv('XDG_DATA_HOME', path.join(workspace, 'data'));
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+    rmSync(workspace, { recursive: true, force: true });
+  });
+  const { db, dir, socket } = workspacePaths(workspace);
+  mkdirSync(dir, { recursive: true });
+  const client = createDb(db);
+  onTestFinished(() => client.$client.close());
+  const runtime = new AgentMonitorRuntime(
+    new RuntimeStore(client),
+    new SourceRegistry(),
+    [claudeCodeAdapter],
+  );
+  const request = {
+    host: 'claude' as const,
+    hostSessionId: 'spelling',
+    overridden: false,
+  };
+  const input = claudeCodeAdapter.createSessionInput({
+    hostSessionId: request.hostSessionId,
+    workspacePath: workspace + '/',
+  });
+  const session = runtime.openSession(input);
+  const context = {
+    runtime,
+    stop: vi.fn(),
+    reapAfterMs: 0,
+    observationLoop: undefined,
+    codexDeliveryStatus: undefined,
+  };
+  const rows = await daemonMethods['session.list'].dispatch(
+    {
+      includeEndpoint: true,
+      session: { adapter: input.adapter, hostSessionId: input.hostSessionId },
+    },
+    context,
+  );
+  expect(rows[0]?.workspacePath).toBe(workspace + '/');
+  recordWorkspaceSession(
+    workspace,
+    socket,
+    request,
+    session.createdAt.getTime(),
+    false,
+    session,
+  );
+  for (const spelling of [workspace, workspace + '/nested/..']) {
+    vi.mocked(callDaemon).mockResolvedValueOnce(rows);
+    await expect(
+      attachChannelSession(spelling, socket, request, true),
+    ).resolves.toBe(session.id);
+  }
+});

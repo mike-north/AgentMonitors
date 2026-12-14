@@ -201,6 +201,8 @@ The AgentMon channel server:
   not-enabled workspace falls back to `AGENTMONITORS_SOCKET`, then the global default. This mirrors
   the isolation guarantee `hook deliver` already enforces (§5.0/[005 §12](./005-cli-reference.md))
   by refusing to fall back past an enabled workspace's own socket;
+- compares session workspace paths using absolute lexical normalization, matching socket derivation,
+  for both polling and acknowledgement;
 - pushes each settled `DeliveryClaim` for its bound session as a `notifications/claude/channel`
   event.
 
