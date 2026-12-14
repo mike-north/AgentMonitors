@@ -37,26 +37,18 @@ function pause() {
   }
 }
 
-const stage = process.env.AM_CADENCE_PAUSE;
-if (stage === 'before' || stage === 'snapshot') {
+const stage = process.env.AM_CADENCE_STAGE;
+if (stage === 'before') {
   const prepare = Database.prototype.prepare;
   Database.prototype.prepare = function (query) {
-    if (!query.includes('FROM monitor_acquisition'))
-      return prepare.call(this, query);
-    if (stage === 'before' && query.includes('attempted_at_ms, reservation'))
+    if (
+      query.includes('FROM monitor_acquisition') &&
+      query.includes('attempted_at_ms, reservation')
+    )
       pause();
-    const statement = prepare.call(this, query);
-    if (stage === 'snapshot' && query.includes('SELECT COALESCE')) {
-      const get = statement.get;
-      statement.get = function (...args) {
-        const row = get.apply(this, args);
-        pause();
-        return row;
-      };
-    }
-    return statement;
+    return prepare.call(this, query);
   };
-} else if (gate && stage === 'dispatching') {
+} else if (gate && stage === 'armed') {
   const transaction = Database.prototype.transaction;
   Database.prototype.transaction = function (callback) {
     const wrapped = transaction.call(this, callback);
@@ -68,4 +60,20 @@ if (stage === 'before' || stage === 'snapshot') {
     }
     return Object.assign(withGate, wrapped, { immediate: withGate });
   };
+} else if (stage === 'supersede') {
+  // Allow this tick to replace the committed token while its owner is paused.
+  const writer = new Database(process.env.AGENTMONITORS_DB, {
+    fileMustExist: true,
+  });
+  try {
+    const { changes } = writer
+      .prepare(
+        `UPDATE monitor_acquisition SET dispatching = 0
+         WHERE monitor_id = 'api' AND reservation IS NOT NULL AND dispatching > 0`,
+      )
+      .run();
+    if (changes !== 1) throw new Error('Expected one armed source reservation');
+  } finally {
+    writer.close();
+  }
 }

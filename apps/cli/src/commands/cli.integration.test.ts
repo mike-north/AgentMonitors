@@ -3732,7 +3732,7 @@ describe('daemon once acquisition across processes', () => {
       const children: ReturnType<typeof runTick>[] = [];
       function runTick(
         seconds: string,
-        pause?: 'before' | 'snapshot' | 'dispatching',
+        stage?: 'before' | 'armed' | 'supersede',
       ) {
         const stdout = path.join(workspace, `tick-${children.length}.json`);
         const stderr = path.join(workspace, `tick-${children.length}.err`);
@@ -3763,7 +3763,7 @@ describe('daemon once acquisition across processes', () => {
                 AM_CADENCE_CLOCK: `2026-12-10T12:00:${seconds}Z`,
                 AM_CADENCE_GATE: gate,
                 AM_CADENCE_REQUESTS: requestLog,
-                AM_CADENCE_PAUSE: pause ?? '',
+                AM_CADENCE_STAGE: stage ?? '',
               },
             },
           );
@@ -3816,31 +3816,45 @@ describe('daemon once acquisition across processes', () => {
 
         const pausedStart =
           scenario === 'superseded' || scenario === 'dispatching';
-        const first = runTick(
-          '00',
-          scenario === 'dispatching'
-            ? scenario
-            : pausedStart
-              ? 'snapshot'
-              : 'before',
-        );
+        const first = runTick('00', pausedStart ? 'armed' : 'before');
         children.push(first);
         await expect
           .poll(() => existsSync(gate + '.ready'), { timeout: 5000 })
           .toBe(true);
         if (pausedStart) {
-          const reserved = scenario === 'dispatching';
-          const second = runTick('01');
-          children.push(second);
-          expect((await second.result()).evaluatedMonitors).toEqual(
-            reserved ? [] : ['api'],
-          );
-          expect(requests()).toEqual(reserved ? [] : ['/old']);
+          const superseded = scenario === 'superseded';
+          const reader = new Database(dbPath, { readonly: true });
+          try {
+            const acquisition = reader.prepare(
+              `SELECT reservation, dispatching, attempted_at_ms FROM monitor_acquisition
+               WHERE monitor_id = 'api'`,
+            );
+            expect(acquisition.get()).toEqual({
+              reservation: expect.any(String),
+              dispatching: first.child.pid,
+              attempted_at_ms: Date.parse('2026-12-10T12:00:00Z'),
+            });
+            expect(requests()).toEqual([]);
+            const second = runTick('01', superseded ? 'supersede' : undefined);
+            children.push(second);
+            expect((await second.result()).evaluatedMonitors).toEqual(
+              superseded ? ['api'] : [],
+            );
+            expect(requests()).toEqual(superseded ? ['/old'] : []);
+            if (superseded) {
+              expect(acquisition.get()).toEqual({
+                reservation: null,
+                dispatching: 0,
+                attempted_at_ms: Date.parse('2026-12-10T12:00:01Z'),
+              });
+            }
+          } finally {
+            reader.close();
+          }
           writeFileSync(gate + '.resume', '');
-          expect((await first.result()).evaluatedMonitors).toEqual(
-            reserved ? ['api'] : [],
-          );
+          const resumed = await first.result();
           expect(requests()).toEqual(['/old']);
+          expect(resumed.evaluatedMonitors).toEqual(superseded ? [] : ['api']);
         } else {
           const writer = new Database(dbPath);
           try {
