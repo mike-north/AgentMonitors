@@ -44,7 +44,13 @@ const urgencySchema = z.enum(urgencyValues satisfies readonly Urgency[]);
 const deliveryLifecycleSchema = z.enum(
   deliveryLifecycleValues satisfies readonly DeliveryLifecycle[],
 );
-const openSessionParamsSchema = z.object({
+import { daemonEndpointSchema } from './daemon-replies.js';
+import type { DaemonEndpoint } from './workspace-daemon-record.js';
+
+const endpointRequestSchema = z.object({
+  includeEndpoint: z.boolean().optional(),
+});
+const openSessionParamsSchema = endpointRequestSchema.extend({
   adapter: z.string(),
   hostSessionId: z.string(),
   workspacePath: z.string().optional(),
@@ -242,6 +248,7 @@ interface DispatchContext {
   runtime: AgentMonitorRuntime;
   /** Database identity captured when composing the serving runtime. */
   dbPath?: string | undefined;
+  endpoint?: DaemonEndpoint | undefined;
   /** Data root identity captured when the serving process starts. */
   dataRoot?: string;
   startupCliPathForTest?: string | undefined;
@@ -338,9 +345,20 @@ const scopedPostParams = z.preprocess(
 export const daemonMethods = {
   // Health probes have historically accepted a bare true or an omitted result.
   ping: method(
-    noParams,
-    z.union([okReply, z.literal(true)]).optional(),
-    () => ({ ok: true }) as const,
+    endpointRequestSchema,
+    z
+      .union([
+        z.object({
+          ok: z.literal(true),
+          endpoint: daemonEndpointSchema.exactOptional(),
+        }),
+        z.literal(true),
+      ])
+      .optional(),
+    ({ includeEndpoint }, { endpoint }) => ({
+      ok: true as const,
+      ...(includeEndpoint && endpoint ? { endpoint } : {}),
+    }),
   ),
   status: method(noParams, statusReply, (_, { runtime, reapAfterMs }) => ({
     ...runtime.status(),
@@ -358,8 +376,8 @@ export const daemonMethods = {
   'session.open': method(
     openSessionParamsSchema,
     sessionReply,
-    (params, { runtime }) =>
-      runtime.openSession({
+    (params, { runtime, endpoint }) => ({
+      ...runtime.openSession({
         adapter: params.adapter,
         hostSessionId: params.hostSessionId,
         agentIdentity: params.agentIdentity,
@@ -370,14 +388,23 @@ export const daemonMethods = {
           : {}),
         ...(params.role ? { role: params.role } : {}),
       }),
+      ...(params.includeEndpoint && endpoint ? { endpoint } : {}),
+    }),
   ),
   'session.close': method(
     sessionCloseParamsSchema,
     sessionReply,
     ({ sessionId }, { runtime }) => runtime.closeSession(sessionId),
   ),
-  'session.list': method(noParams, z.array(sessionReply), (_, { runtime }) =>
-    runtime.listSessions(),
+  'session.list': method(
+    endpointRequestSchema,
+    z.array(sessionReply),
+    ({ includeEndpoint }, { runtime, endpoint }) => {
+      const sessions = runtime.listSessions();
+      return includeEndpoint && endpoint
+        ? sessions.map((session) => ({ ...session, endpoint }))
+        : sessions;
+    },
   ),
   'events.list': method(
     eventsListParamsSchema,

@@ -1851,6 +1851,7 @@ already created through a sidecar alias
 ([008 §4.2](./008-reliability-process-hygiene.md#42-the-restart-sweep-current-linux-and-macos-cleanup-for-command-poll-adjacent-hygiene-remains-target--426)).
 
 Migration 4 adds the external receipt and object-sequence tables and their unique indexes (§15).
+Migration 5 adds the explicit session-close flag. Existing rows retain their prior dormancy behavior.
 
 After setting up the connection, every opener MUST check the ledger under an immediate writer
 transaction, including when the initial check found the current version. Each pending migration
@@ -2639,7 +2640,10 @@ Verified: `libs/core/src/runtime/store.ts` — `insertEvent()` filters `sessions
 
 ### 6.1 Session identity
 
-Opening a session with the same `(adapter, hostSessionId)` pair resumes the existing AgentMon session record instead of creating a duplicate. Closing a session marks it dormant (`status = 'dormant'`, `dormantAt` set) but preserves all history.
+Opening a session with the same `(adapter, hostSessionId)` pair resumes the existing AgentMon session record instead of creating a duplicate. Closing a session marks it dormant (`status = 'dormant'`, `dormantAt` set) and preserves all history.
+An explicit close stays in force until the session is opened again. A foreground reservation checks
+the close and records activity in the same transaction. Foreground activity can resume a session
+that became dormant by inactivity.
 
 Verified: `libs/core/src/runtime/store.ts` — `openSession()` (lines 102–152): checks for an existing row by `(adapter, hostSessionId)`; if found, sets `status = 'active'` and clears `dormantAt`. `closeSession()` (lines 175–188) sets `status = 'dormant'`.
 
@@ -3208,22 +3212,25 @@ reaping). This is the primary self-termination mechanism for daemons booted by `
 
 If the persisted `reap-after-ms` is outside the CLI's accepted integer range, lazy boot omits it and uses the daemon default. The session-start diagnostic names the omitted setting and value; the persisted setting is left unchanged.
 
-**Mid-session delivery liveness (#536).** A context hook or a channel that has already attached
-can recover the daemon for a live session in an enabled workspace. The serving daemon records its
-workspace, socket and opened database path and file identity. Recovery requires the session's
-recorded socket and database to match that binding and the original database file to exist. It
-refuses a missing, replaced, in-memory or unverified database. A socket override can connect to
-another endpoint, but automatic startup requires the configured socket and its recorded workspace
-owner. A channel that has never attached waits for SessionStart or a manually started daemon.
-SessionEnd makes the ended session ineligible for recovery. Foreground activity can still resume a
-session that became dormant by inactivity. A successful replacement restores access to unread
-events and stateful source checkpoints.
+**Mid-session delivery liveness (#536).** An enabled workspace can recover delivery for a live
+session using its derived socket and database. The session must have received evidence from the
+serving daemon that it used the default endpoint. The stale socket left by the failed listener
+and the database must still match their recorded file identities. A missing or replaced file,
+including a socket removed during clean shutdown, requires a manual restart. A session using a
+custom socket or database, an explicit socket override, or an `AGENTMONITORS_DB` override needs
+a manual restart. Its outage notice gives the workspace's `agentmonitors doctor` command and,
+when the original path settings are known, the `agentmonitors daemon run --detach` command
+with the recorded socket and database. See [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329).
+An unattached channel waits for SessionStart or a manual start. SessionEnd prevents recovery
+for that session. A successful replacement restores access to unread events and source checkpoints.
 
-SessionStart and recovery serialize detached launches and read the current enablement and binding
-inside that admission boundary. The child validates again under a socket lifetime lock before
-journal reconciliation and opening SQLite. The lock remains held through shutdown and journal
-close. The published socket is removed only when its filesystem identity matches the serving
-socket. A new contender cannot remove a live listener.
+SessionStart and recovery serialize detached launches. Under the socket lifetime lock, the
+child checks current enablement, binding, and session lifetime before journal reconciliation,
+before publishing the socket, and before starting watchers. The lock stays held through shutdown
+and journal close. It identifies its owner by PID and process start identity. A recycled PID or
+zombie does not hold admission. The public socket remains at its resolved spelling, including the
+owner-private long-path fallback. Shutdown removes the published inode only if it still belongs
+to the closing listener.
 
 Claude hooks and channel polls wait up to eight seconds for readiness, plus a final bounded
 probe. A child that exits before readiness ends the wait, and failed launches back off for 30

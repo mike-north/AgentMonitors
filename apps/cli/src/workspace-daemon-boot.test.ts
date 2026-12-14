@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
 import {
+  mkdirSync,
   mkdtempSync,
+  symlinkSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -12,31 +14,52 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   acquireStartupLock,
   daemonAvailable,
+  createDaemonServer,
   daemonProcessAlive,
   releaseStartupLock,
+  lockPath,
+  resolveSocketPath,
+  socketFileIdentity,
 } from './daemon-ipc.js';
 import { spawnDetachedDaemon } from './detached-spawn.js';
 import { readLocalState, writeLocalState } from './local-state.js';
 import {
   bootWorkspaceDaemon,
+  workspaceDaemonBinding,
   type WorkspaceBootRequest,
 } from './workspace-daemon-boot.js';
 import {
-  recordWorkspaceDaemon,
+  databaseIdentity,
+  writeWorkspaceRecord,
+  workspaceRecordPath,
   recordWorkspaceSession,
 } from './workspace-daemon-record.js';
 import { writeCodexSessionEndMarker } from './codex-session-end-marker.js';
 import { runCodexHook } from './codex-hook-deadline.js';
 import { runLoop } from './commands/daemon.js';
+import { workspacePaths } from './workspace-paths.js';
+import { deliveryOutageMessage } from './delivery-outage.js';
 
+vi.mock('@agentmonitors/core', async (original) => {
+  const core = await original<typeof import('@agentmonitors/core')>();
+  return {
+    ...core,
+    readProcessStartIdentity: (pid: number) =>
+      pid === 4242 ? 'child-start' : core.readProcessStartIdentity(pid),
+  };
+});
 vi.mock('./daemon-ipc.js', async (original) => ({
   ...(await original<typeof import('./daemon-ipc.js')>()),
   daemonAvailable: vi.fn(),
+  probeSocket: vi.fn().mockResolvedValue(false),
+  socketFileIdentity: vi.fn(() => 'original-socket'),
+  createDaemonServer: vi.fn(),
   daemonProcessAlive: vi.fn(() => true),
 }));
 vi.mock('./detached-spawn.js', () => ({ spawnDetachedDaemon: vi.fn() }));
 
 let root: string;
+let data: string;
 let socket: string;
 let db: string;
 let child: EventEmitter;
@@ -49,15 +72,26 @@ const boot = () => bootWorkspaceDaemon(root, socket, request, () => undefined);
 beforeEach(() => {
   vi.clearAllMocks();
   root = mkdtempSync(path.join(tmpdir(), 'boot-'));
-  socket = path.join(root, 's');
-  db = path.join(root, 'actual.db');
-  vi.stubEnv('XDG_DATA_HOME', path.join(root, 'data'));
+  data = path.join(tmpdir(), 'd');
+  vi.stubEnv('XDG_DATA_HOME', data);
+  const paths = workspacePaths(root);
+  socket = resolveSocketPath(paths.socket);
+  db = paths.db;
+  mkdirSync(paths.dir, { recursive: true });
   writeFileSync(db, '');
-  writeLocalState(root, { enabled: true, socket });
-  recordWorkspaceDaemon({ workspacePath: root, socket, db });
-  recordWorkspaceSession(root, socket, request, 1);
+  writeLocalState(root, { enabled: true, socket, db });
+  recordWorkspaceSession(root, socket, request, 1, false, {
+    endpoint: {
+      workspacePath: root,
+      db,
+      defaultDatabase: databaseIdentity(db),
+      defaultSocket: 'original-socket',
+      monitorsDir: path.join(root, '.claude', 'monitors'),
+    },
+  });
   child = new EventEmitter();
   vi.mocked(daemonAvailable).mockResolvedValue(false);
+  vi.mocked(socketFileIdentity).mockReturnValue('original-socket');
   vi.mocked(daemonProcessAlive).mockReturnValue(true);
   vi.mocked(spawnDetachedDaemon).mockReturnValue({
     pid: 4242,
@@ -67,9 +101,10 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
+  rmSync(data, { recursive: true, force: true });
 });
 
-it('uses the database observed by the serving daemon even when configuration omits it', async () => {
+it('starts on the verified derived database', async () => {
   expect(await runCodexHook(boot)).toBe('starting');
   expect(spawnDetachedDaemon).toHaveBeenCalledWith(
     expect.objectContaining({ db, socket }),
@@ -77,10 +112,16 @@ it('uses the database observed by the serving daemon even when configuration omi
 });
 
 it('refuses a replacement file at the same database pathname', async () => {
-  const other = path.join(root, 'other');
+  const other = path.join(path.dirname(db), 'other');
   writeFileSync(other, '');
   rmSync(db);
   renameSync(other, db);
+  expect(await boot()).toBe('unavailable');
+  expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+});
+
+it('refuses a socket replaced by a listener that did not provide session evidence', async () => {
+  vi.mocked(socketFileIdentity).mockReturnValue('replacement-socket');
   expect(await boot()).toBe('unavailable');
   expect(spawnDetachedDaemon).not.toHaveBeenCalled();
 });
@@ -112,37 +153,46 @@ it('refuses a copied coordination file in another workspace', async () => {
   expect(spawnDetachedDaemon).not.toHaveBeenCalled();
 });
 
-it('allows initial SessionStart on an unclaimed custom socket with an explicit workspace database', async () => {
-  const alternate = path.join(
-    path.dirname(root),
-    `${path.basename(root)}.sock`,
+it('refuses a custom database on the derived socket after a different listener replies', async () => {
+  const customDb = path.join(root, "manual's.db");
+  const monitors = path.join(root, '.claude', 'monitors');
+  recordWorkspaceSession(root, socket, request, 1, false, {
+    endpoint: { workspacePath: root, db: customDb, monitorsDir: monitors },
+  });
+  expect(await boot()).toBe('unavailable');
+  expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+  const notice = deliveryOutageMessage(root, socket, request);
+  const quotedDb = customDb.replaceAll("'", "'\\''");
+  expect(notice).toContain(
+    `AGENTMONITORS_DB='${quotedDb}' agentmonitors doctor --workspace '${root}' --socket '${socket}' --dir '${monitors}'`,
   );
-  writeLocalState(root, { enabled: true, socket: alternate, db });
-  const start = () =>
-    bootWorkspaceDaemon(
-      root,
-      alternate,
-      { ...request, startedAt: Date.now() },
-      () => undefined,
-    );
-  expect(await runCodexHook(start)).toBe('starting');
-  expect(spawnDetachedDaemon).toHaveBeenCalledWith(
-    expect.objectContaining({ socket: alternate, db }),
+  expect(notice).toContain(
+    `AGENTMONITORS_DB='${quotedDb}' agentmonitors daemon run --detach --workspace '${root}' --socket '${socket}' '${monitors}'`,
   );
+  expect(notice).toContain('restart the session.');
 });
 
-it('refuses SessionStart on a socket owned by another workspace even with a local database', async () => {
-  const copy = path.join(root, 'copy');
-  writeLocalState(copy, {
-    enabled: true,
-    socket,
-    db: path.join(copy, 'own.db'),
-  });
-  const start = { ...request, startedAt: Date.now() };
-  await expect(
-    bootWorkspaceDaemon(copy, socket, start, () => undefined),
-  ).resolves.toBe('unavailable');
+it('refuses an explicit override even when it names the derived socket', async () => {
+  expect(
+    await bootWorkspaceDaemon(
+      root,
+      socket,
+      { ...request, overridden: true },
+      () => undefined,
+    ),
+  ).toBe('unavailable');
   expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+});
+
+it('does not expand a short custom socket alias during SessionStart', () => {
+  const physical = path.join(root, 'x'.repeat(110));
+  mkdirSync(physical);
+  const alias = path.join(root, 'alias');
+  symlinkSync(physical, alias, 'dir');
+  const short = path.join(alias, 's');
+  expect(
+    workspaceDaemonBinding(root, { enabled: true, socket: short }).socket,
+  ).toBe(short);
 });
 
 it('refuses a late delivery after SessionEnd', async () => {
@@ -165,6 +215,64 @@ it('shares an in-progress bootstrap and fails fast with backoff after child exit
   await expect(boot()).resolves.toBe('unavailable');
   expect(spawnDetachedDaemon).toHaveBeenCalledOnce();
 }, 2_000);
+
+it('reaps a lock left by a different process that used the current PID', () => {
+  const endpoint = path.join(root, 'lock-target');
+  mkdirSync(lockPath(endpoint));
+  const mismatched = Buffer.from('recycled-owner').toString('base64url');
+  writeFileSync(
+    path.join(
+      lockPath(endpoint),
+      `owner-${String(process.pid)}-c43c5aca-8224-4a98-ad85-9e707a3b1cda-${mismatched}`,
+    ),
+    '',
+  );
+  expect(acquireStartupLock(endpoint)).toBe(true);
+  releaseStartupLock(endpoint);
+});
+
+it('honors backoff for a recycled launch PID and retries once it expires', async () => {
+  const file = workspaceRecordPath(root, 'daemon-boot.json');
+  const stale = {
+    id: 'old-attempt',
+    socket,
+    db,
+    owner: { pid: 4242, start: 'old-start' },
+  };
+  vi.mocked(daemonProcessAlive).mockImplementation(
+    (_pid, start) => start === 'child-start',
+  );
+  writeWorkspaceRecord(file, { ...stale, startedAt: Date.now() });
+  expect(await runCodexHook(boot)).toBe('unavailable');
+  expect(spawnDetachedDaemon).not.toHaveBeenCalled();
+  writeWorkspaceRecord(file, { ...stale, startedAt: Date.now() - 31_000 });
+  expect(await runCodexHook(boot)).toBe('starting');
+  expect(spawnDetachedDaemon).toHaveBeenCalledOnce();
+});
+
+it.each(['disabled', 'session ended'] as const)(
+  'revalidates the triggering session at publication (%s)',
+  async (change) => {
+    // The recovery child uses a real journal and database before constructing IPC.
+    // Change authorization during the asynchronous listen window.
+    rmSync(db);
+    const start = { ...request, startedAt: 10 };
+    const onReady = vi.fn();
+    vi.mocked(createDaemonServer).mockImplementation(({ beforePublish }) => ({
+      async listen() {
+        if (change === 'disabled')
+          writeLocalState(root, { enabled: false, socket, db });
+        else writeCodexSessionEndMarker(root, request.hostSessionId, 11);
+        beforePublish?.();
+      },
+      close: vi.fn().mockResolvedValue(undefined),
+    }));
+    await expect(
+      runLoop(root, root, 100, socket, 0, db, start, true, onReady),
+    ).rejects.toThrow('Workspace daemon startup is no longer authorized.');
+    expect(onReady).not.toHaveBeenCalled();
+  },
+);
 
 it('rejects another daemon before opening the workspace database under the socket lock', async () => {
   const unopened = path.join(root, 'unopened.db');

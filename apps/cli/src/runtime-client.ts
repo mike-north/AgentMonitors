@@ -64,10 +64,11 @@ export type {
 export async function openSessionClient(
   input: OpenSessionInput,
   socketPath?: string,
+  includeEndpoint = false,
 ): Promise<AgentSessionRecord> {
   return await callDaemon(
     'session.open',
-    input,
+    includeEndpoint ? { ...input, includeEndpoint } : input,
     socketPath ? { socketPath } : {},
   );
 }
@@ -85,8 +86,13 @@ export async function closeSessionClient(
 
 export async function listSessionsClient(
   socketPath?: string,
+  includeEndpoint = false,
 ): Promise<AgentSessionRecord[]> {
-  return await callDaemon('session.list', {}, socketPath ? { socketPath } : {});
+  return await callDaemon(
+    'session.list',
+    includeEndpoint ? { includeEndpoint } : {},
+    socketPath ? { socketPath } : {},
+  );
 }
 
 export async function listEventsClient(

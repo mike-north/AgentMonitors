@@ -634,13 +634,17 @@ survival of physical storage corruption or defeat hardware failure (§11).
 
 ### 4.4 An open session can recover delivery after daemon death (current — #536)
 
-The daemon records the workspace, public socket and database file it opened. A context hook or
-attached channel can use that binding to recover an enabled workspace's original database and
-keep unread events and source checkpoints available. The daemon acquires the socket lifetime lock
-before command journal reconciliation and SQLite open. Shutdown releases the lock after closing
-the journal and removes only the published socket inode that this daemon created. A failed child
-ends the readiness wait and callers share a retry delay. SessionEnd makes that session ineligible
-for recovery. See [002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)
+Automatic recovery applies to the derived per-workspace socket and database when the serving
+daemon confirmed that binding and the stale socket and database file identities still match. A socket override,
+`AGENTMONITORS_DB` override, or other custom endpoint requires a manual restart. The outage notice
+gives the diagnostic command and the original restart arguments when known.
+
+The socket lifetime lock covers command journal reconciliation, SQLite open, publication and
+shutdown. The child checks current authorization before publishing the socket and starting watchers.
+Shutdown releases the lock after closing the journal and removes only the published socket inode
+it created. Locks and pending launches identify their owner by PID and process start identity
+and disregard zombies. A failed child ends the readiness wait and callers share a retry delay.
+SessionEnd makes that session ineligible for recovery. See [002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)
 for admission and [006 §5.2.1](./006-agent-integration.md#521---debug-diagnosis-issue-334-and-the-always-on-unknown-session-warning-issue-329)
 for outage status.
 

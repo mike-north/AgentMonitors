@@ -19,27 +19,25 @@ import {
   previewSelectedDeliveryClient,
 } from '../runtime-client.js';
 import {
-  daemonAvailable,
-  DaemonConnectionError,
+  callDaemon,
   DaemonUnsupportedRequestError,
   resolveSocketPath,
 } from '../daemon-ipc.js';
 import { readLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import {
-  DELIVERY_OUTAGE_MESSAGE,
+  deliveryOutageMessage,
   hookDeliveryOutage,
   isDeliveryConnectionFailure,
 } from '../delivery-outage.js';
 import {
   bootWorkspaceDaemon,
+  hasWorkspaceEndpointOverride,
   workspaceSessionEnded,
 } from '../workspace-daemon-boot.js';
 import {
-  readWorkspaceDaemon,
   readWorkspaceSession,
   recordWorkspaceSession,
-  socketIdentity,
 } from '../workspace-daemon-record.js';
 import {
   MAX_CHANNEL_CONTENT,
@@ -439,7 +437,11 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   const socketPath = resolveChannelSocketPath(options.socket, workspace);
   const workspacePath = workspace ?? process.cwd();
   const request = hostSessionId
-    ? { host: 'claude' as const, hostSessionId }
+    ? {
+        host: 'claude' as const,
+        hostSessionId,
+        overridden: hasWorkspaceEndpointOverride(options.socket),
+      }
     : undefined;
   let attached = false;
 
@@ -467,27 +469,43 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   const resolveSession = async (): Promise<string> => {
     if (!request || workspaceSessionEnded(workspacePath, request))
       throw new Error('no live host session available');
-    if (sessionId) return sessionId;
+    const binding = readWorkspaceSession(workspacePath, request);
+    if (sessionId) {
+      const response = await callDaemon(
+        'ping',
+        { includeEndpoint: true },
+        { socketPath, timeoutMs: 500 },
+      );
+      if (binding)
+        recordWorkspaceSession(
+          workspacePath,
+          socketPath,
+          request,
+          binding.openedAt,
+          request.overridden,
+          response,
+        );
+      return sessionId;
+    }
     const session = await openSessionClient(
       claudeCodeAdapter.createSessionInput({
         hostSessionId: request.hostSessionId,
         ...(workspace ? { workspacePath: workspace } : {}),
       }),
       socketPath,
+      true,
     );
     if (workspaceSessionEnded(workspacePath, request))
       throw new Error('host session has ended');
-    const binding = readWorkspaceDaemon(workspacePath, socketPath);
-    if (binding?.socket === socketIdentity(socketPath)) {
-      if (!readWorkspaceSession(workspacePath, request))
-        recordWorkspaceSession(
-          workspacePath,
-          socketPath,
-          request,
-          session.createdAt.getTime(),
-        );
-      attached = true;
-    }
+    recordWorkspaceSession(
+      workspacePath,
+      socketPath,
+      request,
+      binding?.openedAt ?? session.createdAt.getTime(),
+      request.overridden,
+      session,
+    );
+    attached = true;
     sessionId = session.id;
     return sessionId;
   };
@@ -638,14 +656,6 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
           reservations,
         );
         recordOutcome(outcome);
-        if (
-          outcome === 'no-confirmation-source' &&
-          !(await daemonAvailable(socketPath))
-        ) {
-          throw new DaemonConnectionError('Workspace daemon unavailable');
-        }
-      } else if (!(await daemonAvailable(socketPath))) {
-        throw new DaemonConnectionError('Workspace daemon unavailable');
       }
       outage.clear();
     } catch (error) {
@@ -690,7 +700,11 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
                   mcp.notification({
                     method: 'notifications/claude/channel',
                     params: {
-                      content: DELIVERY_OUTAGE_MESSAGE,
+                      content: deliveryOutageMessage(
+                        workspacePath,
+                        socketPath,
+                        request,
+                      ),
                       meta: { [CHANNEL_DELIVERY_ID_META_KEY]: deliveryId },
                     },
                   }),

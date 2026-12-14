@@ -745,6 +745,7 @@ export class RuntimeStore {
               ? sql`CASE WHEN ${preserve} THEN ${agentSessions.threadId} ELSE NULL END`
               : (binding?.threadId ?? null),
           status: 'active',
+          explicitlyClosed: false,
           lastActiveAt: now,
           dormantAt: null,
           updatedAt: now,
@@ -841,11 +842,25 @@ export class RuntimeStore {
   }
 
   closeSession(sessionId: string): AgentSessionRecord {
+    return this.setSessionDormant(sessionId, true);
+  }
+
+  /** @internal */
+  expireSession(sessionId: string): AgentSessionRecord {
+    return this.setSessionDormant(sessionId, false);
+  }
+
+  private setSessionDormant(
+    sessionId: string,
+    explicitlyClosed: boolean,
+  ): AgentSessionRecord {
     const now = new Date();
     asInternalDb(this.db)
       .update(agentSessions)
       .set({
         status: 'dormant',
+        explicitlyClosed:
+          explicitlyClosed || sql`${agentSessions.explicitlyClosed}`,
         dormantAt: now,
         lastActiveAt: now,
         updatedAt: now,
@@ -853,6 +868,17 @@ export class RuntimeStore {
       .where(eq(agentSessions.id, sessionId))
       .run();
     return this.getSessionById(sessionId);
+  }
+
+  /** @internal */
+  isSessionClosed(sessionId: string): boolean {
+    return (
+      asInternalDb(this.db)
+        .select({ closed: agentSessions.explicitlyClosed })
+        .from(agentSessions)
+        .where(eq(agentSessions.id, sessionId))
+        .get()?.closed === true
+    );
   }
 
   /** Foreground activity resumes the same session and resets its dormancy clock. */
@@ -866,7 +892,12 @@ export class RuntimeStore {
         lastActiveAt: now,
         updatedAt: now,
       })
-      .where(eq(agentSessions.id, sessionId))
+      .where(
+        and(
+          eq(agentSessions.id, sessionId),
+          eq(agentSessions.explicitlyClosed, false),
+        ),
+      )
       .run();
   }
 

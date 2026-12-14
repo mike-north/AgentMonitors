@@ -1887,9 +1887,10 @@ or the workspace/session is not configured.
 1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; Codex also bounds incomplete input). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr** (see §12.2.1).
 2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). Claude treats `PreToolUse` and `Stop` as unmapped and warns on stderr. Codex silently returns on any event outside its four measured context events, even with an override.
 3. Read `.claude/agentmonitors.local.md` from payload `cwd`, then `CLAUDE_PROJECT_DIR` for Claude only, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
-4. Check daemon availability and attempt recovery for an eligible session on the original
-   workspace socket and database. A confirmed failure surfaces an outage advisory once per observed
-   outage. A Codex hook returns quietly while a detached start is pending (002 §10.2).
+4. Check daemon availability. Recovery requires the session's verified derived socket and
+   database. An override or custom endpoint requires a manual restart and gets the workspace's
+   diagnostic and restart commands in the outage advisory. A Codex hook returns quietly while a
+   detached start is pending (002 §10.2, 006 §5.2.1).
 5. List sessions, find the one matching `session_id` and the selected adapter. If not found → exit 0, print nothing on
    stdout; ALSO write `hook deliver: no session registered for host session id "<id>"` to
    **stderr**, unconditionally — not gated behind `--debug` (issue #329; see §12.2.1).
@@ -2146,8 +2147,9 @@ settle by that deadline, releases the monitor reservation to the hook path. Dire
 already prepared stay consumed (§18). The channel stops pushing for the rest of its process with
 one stderr note on an unconfirmed push. The heartbeat reports the resulting route (`confirmed` or
 `unproven`), which `doctor` (§15) and `verify` (§16) show. A channel that has attached to an
-eligible session attempts recovery when it loses the daemon. A confirmed channel can surface the
-outage advisory after a failed recovery. An unproven channel leaves the advisory to hook context
+eligible session attempts recovery when it loses the daemon. Eligibility requires the verified
+workspace defaults. A confirmed channel can surface the outage advisory, including manual restart
+instructions for a custom endpoint. An unproven channel leaves the advisory to hook context
 and the outage remains visible in `doctor` (002 §10.2, 006 §5.2.1).
 The server shuts down when stdin closes (MCP disconnect). Without a host session ID it stays
 connected and skips polling.

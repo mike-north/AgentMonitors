@@ -22,20 +22,19 @@ import {
 } from '../runtime-client.js';
 import { daemonAvailable } from '../daemon-ipc.js';
 import {
-  DELIVERY_OUTAGE_MESSAGE,
+  deliveryOutageMessage,
   hookDeliveryOutage,
   isDeliveryConnectionFailure,
 } from '../delivery-outage.js';
 import {
   bootWorkspaceDaemon,
+  hasWorkspaceEndpointOverride,
   workspaceSessionEnded,
   type WorkspaceBootResult,
 } from '../workspace-daemon-boot.js';
 import {
-  readWorkspaceDaemon,
   readWorkspaceSession,
   recordWorkspaceSession,
-  socketIdentity,
 } from '../workspace-daemon-record.js';
 import { resolveHookSocket } from '../hook-socket.js';
 import { readLocalState } from '../local-state.js';
@@ -839,7 +838,11 @@ Diagnosis:
             debug(describeNoSocket());
             return;
           }
-          const request = { host: options.host, hostSessionId };
+          const request = {
+            host: options.host,
+            hostSessionId,
+            overridden: hasWorkspaceEndpointOverride(options.socket),
+          };
           if (workspaceSessionEnded(workspacePath, request)) return;
           const outage = hookDeliveryOutage(
             workspacePath,
@@ -863,7 +866,7 @@ Diagnosis:
             )
               return;
             await outage.report(async () => {
-              const additionalContext = `AgentMon: ${DELIVERY_OUTAGE_MESSAGE}`;
+              const additionalContext = `AgentMon: ${deliveryOutageMessage(workspacePath, socketPath, request)}`;
               const output: HookDeliveryOutput = {
                 continue: true,
                 hookSpecificOutput: {
@@ -896,7 +899,10 @@ Diagnosis:
           // 002 §9.1) — so this ONE branch always writes a one-line stderr
           // diagnostic, regardless of --debug (issue #329). STDOUT is
           // untouched either way.
-          const sessions = await deadlineWait(listSessionsClient(socketPath));
+          const binding = readWorkspaceSession(workspacePath, request);
+          const sessions = await deadlineWait(
+            listSessionsClient(socketPath, true),
+          );
           const match = sessions.find((s) =>
             matchesHookSession(s, hostSessionId, options.host),
           );
@@ -907,17 +913,14 @@ Diagnosis:
             return;
           }
           if (workspaceSessionEnded(workspacePath, request)) return;
-          const binding = readWorkspaceDaemon(workspacePath, socketPath);
-          if (
-            binding?.socket === socketIdentity(socketPath) &&
-            match.workspacePath === workspacePath &&
-            !readWorkspaceSession(workspacePath, request)
-          )
+          if (match.workspacePath === workspacePath)
             recordWorkspaceSession(
               workspacePath,
               socketPath,
               request,
-              match.createdAt.getTime(),
+              binding?.openedAt ?? match.createdAt.getTime(),
+              request.overridden,
+              match,
             );
           debug(describeSessionMatch(match));
 

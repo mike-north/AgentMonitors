@@ -1,7 +1,10 @@
 /** Admission and retry policy shared by session registration and delivery recovery. */
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ensurePrivateDir } from '@agentmonitors/core';
+import {
+  ensurePrivateDir,
+  readProcessStartIdentity,
+} from '@agentmonitors/core';
 import { z } from 'zod';
 import { hookDeadlineSignal } from './codex-hook-deadline.js';
 import { readCodexSessionEndMarker } from './codex-session-end-marker.js';
@@ -12,6 +15,7 @@ import {
   ensureSocketDir,
   releaseStartupLock,
   resolveSocketPath,
+  socketFileIdentity,
 } from './daemon-ipc.js';
 import { spawnDetachedDaemon } from './detached-spawn.js';
 import { MAX_TIMER_DELAY_MS, parseIntegerOption } from './integer-option.js';
@@ -19,11 +23,8 @@ import { readLocalState, type LocalState } from './local-state.js';
 import { resolvePathIdentity, workspacePaths } from './workspace-paths.js';
 import {
   databaseIdentity,
-  readSocketDaemon,
-  readWorkspaceDaemon,
   readWorkspaceRecord,
   readWorkspaceSession,
-  socketIdentity,
   workspaceRecordPath,
   writeWorkspaceRecord,
   type WorkspaceDaemonBinding,
@@ -45,6 +46,16 @@ export type WorkspaceBootResult =
 export interface WorkspaceBootRequest extends WorkspaceSession {
   /** SessionStart may create a daemon and establish a new session generation. */
   startedAt?: number;
+  overridden?: boolean;
+}
+
+/** An override makes delivery recovery ineligible for this invocation. @internal */
+export function hasWorkspaceEndpointOverride(socket?: string): boolean {
+  return [
+    socket,
+    process.env['AGENTMONITORS_DB'],
+    process.env['AGENTMONITORS_SOCKET'],
+  ].some(Boolean);
 }
 
 /** Resolve the configured workspace endpoint and database. @internal */
@@ -56,7 +67,7 @@ export function workspaceDaemonBinding(
   const paths = workspacePaths(work);
   return {
     workspacePath: work,
-    socket: socketIdentity(resolveSocketPath(state.socket ?? paths.socket)),
+    socket: resolveSocketPath(state.socket ?? paths.socket),
     db: state.db ?? paths.db,
   };
 }
@@ -91,46 +102,53 @@ function managedDb(workspace: string, db: string): boolean {
   });
 }
 
-/** Revalidate under both the caller's spawn lock and the daemon's lifetime lock. @internal */
+/** Only the derived spelling or its normal long-path fallback is eligible. */
+export function isDefaultWorkspaceBinding(
+  binding: WorkspaceDaemonBinding,
+): boolean {
+  const defaults = workspacePaths(binding.workspacePath);
+  return (
+    binding.socket === resolveSocketPath(defaults.socket) &&
+    binding.db === defaults.db
+  );
+}
+
+/** Revalidate under launch admission and again before publishing the listener. */
 export function authorizedWorkspaceBoot(
   workspace: string,
   socket: string,
   request: WorkspaceBootRequest,
   state = readLocalState(workspace),
+  published = false,
 ): WorkspaceDaemonBinding | undefined {
   if (!state.enabled || workspaceSessionEnded(workspace, request))
     return undefined;
   const binding = workspaceDaemonBinding(workspace, state);
-  if (socketIdentity(socket) !== binding.socket) return undefined;
-  const previous = readSocketDaemon(socket);
-  if (previous && previous.workspacePath !== resolvePathIdentity(workspace))
-    return undefined;
+  if (socket !== binding.socket) return undefined;
   if (request.startedAt === undefined) {
+    if (request.overridden || !isDefaultWorkspaceBinding(binding))
+      return undefined;
     const session = readWorkspaceSession(workspace, request);
     if (
-      session?.socket !== binding.socket ||
-      session.database !== previous?.identity
+      session?.overridden ||
+      session?.socket !== socket ||
+      session.endpoint?.db !== binding.db ||
+      !session.endpoint.defaultDatabase ||
+      session.endpoint.defaultDatabase !== databaseIdentity(binding.db) ||
+      !session.endpoint.defaultSocket ||
+      (!published &&
+        session.endpoint.defaultSocket !== socketFileIdentity(socket))
     )
       return undefined;
+    return binding;
   }
-  if (previous?.socket === binding.socket) {
-    const configured =
-      state.db === undefined ? undefined : resolvePathIdentity(state.db);
-    if (configured === previous.configuredDb || configured === previous.db)
-      return databaseIdentity(previous.db) === previous.identity
-        ? { ...binding, db: previous.db }
-        : undefined;
-  }
-  // Only SessionStart can establish an initial binding. An unclaimed custom
-  // socket can be paired with an explicitly configured workspace database.
+  // SessionStart may establish a new local binding. Configuration copied from
+  // another workspace cannot authorize starting on its database.
   if (
-    request.startedAt !== undefined &&
     (state.socket === undefined ||
-      binding.socket ===
-        socketIdentity(
-          resolveSocketPath(workspacePaths(binding.workspacePath).socket),
-        ) ||
-      managedDb(binding.workspacePath, binding.socket) ||
+      socket ===
+        resolveSocketPath(workspacePaths(binding.workspacePath).socket) ||
+      managedDb(binding.workspacePath, socket) ||
       (state.db !== undefined && path.isAbsolute(state.db))) &&
     managedDb(binding.workspacePath, binding.db)
   )
@@ -141,7 +159,11 @@ export function authorizedWorkspaceBoot(
 const attemptSchema = z.object({
   id: z.string(),
   socket: z.string(),
-  pid: z.number().int().positive().optional(),
+  db: z.string(),
+  owner: z
+    .object({ pid: z.number().int().positive(), start: z.string() })
+    .exactOptional(),
+  ready: z.literal(true).exactOptional(),
   startedAt: z.number(),
   failedAt: z.number().optional(),
 });
@@ -152,6 +174,7 @@ export const detachedWorkspaceBootSchema = z.object({
     host: z.enum(['claude', 'codex']),
     hostSessionId: z.string().min(1),
     startedAt: z.number().exactOptional(),
+    overridden: z.boolean().exactOptional(),
   }) satisfies z.ZodType<WorkspaceBootRequest>,
   attemptId: z.uuid(),
 });
@@ -171,16 +194,27 @@ function withBootLock<T>(workspace: string, action: () => T): T | undefined {
 }
 
 /** A detached child can record failure even after the requesting hook exits. @internal */
-export function recordWorkspaceBootFailure(
+export function recordWorkspaceBootResult(
   workspace: string,
   id: string,
+  ready: boolean,
 ): void {
   try {
     withBootLock(workspace, () => {
       const file = workspaceRecordPath(workspace, 'daemon-boot.json');
       const record = readWorkspaceRecord(file, attemptSchema);
-      if (record?.id === id && record.failedAt === undefined)
-        writeWorkspaceRecord(file, { ...record, failedAt: Date.now() });
+      if (
+        record?.id !== id ||
+        record.ready ||
+        (!ready && record.failedAt !== undefined)
+      )
+        return;
+      writeWorkspaceRecord(
+        file,
+        ready
+          ? { ...record, ready: true }
+          : { ...record, failedAt: Date.now() },
+      );
     });
   } catch {
     // Waiting callers can also detect the exited child from its PID.
@@ -197,10 +231,9 @@ export async function bootWorkspaceDaemon(
 ): Promise<WorkspaceBootResult> {
   const live = () => shouldContinue() && !hookDeadlineSignal()?.aborted;
   const attemptFile = workspaceRecordPath(workspacePath, 'daemon-boot.json');
-  const endpoint = socketIdentity(socket);
   const current = () => {
     const attempt = readWorkspaceRecord(attemptFile, attemptSchema);
-    return attempt?.socket === endpoint ? attempt : undefined;
+    return attempt?.socket === socket ? attempt : undefined;
   };
   try {
     if (!live()) return 'ineligible';
@@ -224,22 +257,17 @@ export async function bootWorkspaceDaemon(
       );
       if (!binding) return 'unavailable';
       const old = current();
-      const previous = readWorkspaceDaemon(workspacePath, socket);
-      if (
-        old?.pid &&
-        old.pid !== previous?.pid &&
-        old.failedAt === undefined &&
-        daemonProcessAlive(old.pid)
-      )
-        return Date.now() - old.startedAt < WORKSPACE_BOOT_TIMEOUT_MS
-          ? 'starting'
-          : 'unavailable';
-      if (
-        old &&
-        (old.pid === undefined || old.pid !== previous?.pid) &&
-        Date.now() - (old.failedAt ?? old.startedAt) < BOOT_RETRY_MS
-      )
-        return 'unavailable';
+      if (old?.db === binding.db && !old.ready) {
+        if (
+          old.failedAt === undefined &&
+          (!old.owner || daemonProcessAlive(old.owner.pid, old.owner.start))
+        )
+          return Date.now() - old.startedAt < WORKSPACE_BOOT_TIMEOUT_MS
+            ? 'starting'
+            : 'unavailable';
+        if (Date.now() - (old.failedAt ?? old.startedAt) < BOOT_RETRY_MS)
+          return 'unavailable';
+      }
       // A draining daemon or a manually started contender may already hold
       // admission. The detached child acquires it independently before I/O.
       ensureSocketDir(binding.socket);
@@ -258,7 +286,7 @@ export async function bootWorkspaceDaemon(
         );
       const startedAt = Date.now();
       const id = randomUUID();
-      const attempt = { id, socket: binding.socket, startedAt };
+      const attempt = { id, socket: binding.socket, db: binding.db, startedAt };
       writeWorkspaceRecord(attemptFile, attempt);
       const started = spawnDetachedDaemon({
         ...binding,
@@ -270,12 +298,23 @@ export async function bootWorkspaceDaemon(
           diagnostic(`Failed to spawn daemon: ${error.message}`);
         },
       });
-      writeWorkspaceRecord(attemptFile, { ...attempt, pid: started.pid });
+      const pid = started.pid;
+      const start =
+        pid === undefined ? undefined : readProcessStartIdentity(pid);
       const failed = () => {
-        recordWorkspaceBootFailure(workspacePath, id);
+        recordWorkspaceBootResult(workspacePath, id, false);
       };
       started.child.once('exit', failed);
       started.child.once('error', failed);
+      if (pid === undefined || start === null) {
+        writeWorkspaceRecord(attemptFile, { ...attempt, failedAt: Date.now() });
+        return 'unavailable';
+      }
+      if (start)
+        writeWorkspaceRecord(attemptFile, {
+          ...attempt,
+          owner: { pid, start },
+        });
       return 'starting';
     });
     if (result && result !== 'starting') return result;
@@ -288,10 +327,10 @@ export async function bootWorkspaceDaemon(
       const attempt = current();
       if (
         attempt &&
-        (attempt.pid === undefined ||
-          attempt.pid !== readWorkspaceDaemon(workspacePath, socket)?.pid) &&
+        !attempt.ready &&
         (attempt.failedAt !== undefined ||
-          (attempt.pid !== undefined && !daemonProcessAlive(attempt.pid)))
+          (attempt.owner &&
+            !daemonProcessAlive(attempt.owner.pid, attempt.owner.start)))
       )
         return 'unavailable';
       await new Promise<void>((resolve) => setTimeout(resolve, 100));

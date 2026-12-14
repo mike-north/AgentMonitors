@@ -24,6 +24,11 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
 
+vi.mock('@agentmonitors/core', async (original) => ({
+  ...(await original<typeof import('@agentmonitors/core')>()),
+  readProcessStartIdentity: vi.fn(() => 'child-start'),
+}));
+
 vi.mock('../hook-payload.js', () => ({
   readHookPayload: vi.fn(),
 }));

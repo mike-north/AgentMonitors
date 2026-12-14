@@ -236,6 +236,17 @@ const migrations = [
       `);
     },
   },
+  {
+    version: 5,
+    apply: (sqlite: BetterSQLiteClient) => {
+      addColumnIfMissing(
+        sqlite,
+        'agent_sessions',
+        'explicitly_closed',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';

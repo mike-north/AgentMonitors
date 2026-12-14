@@ -974,19 +974,25 @@ always exits 0 regardless of IPC failures, missing state, or unexpected errors.
 
 ### 5.2.1 `--debug` diagnosis (issue #334) and the always-on unknown-session warning (issue #329)
 
-**Delivery outage advisory (#536).** A failed recovery can surface status in
-`additionalContext` (or plain text with Claude's `--format text`). A channel with a previously
-confirmed route can send the advisory after MCP initialization and records it as delivered when the
-transcript confirms it. If the route is unproven, hook context can surface the advisory and
-`agentmonitors doctor` shows the daemon outage. The status directs the reader to run
-`agentmonitors doctor` in the workspace. Hook context carries the `AgentMon: ` prefix. Channel
-metadata identifies the notification for confirmation. The status carries no event or
-acknowledgment.
+**Delivery outage advisory (#536).** If the daemon remains unavailable, a context hook can
+surface status in `additionalContext` (or plain text with Claude's `--format text`). A channel
+with a previously confirmed route can send the advisory after MCP initialization and records
+delivery when the transcript confirms it. An unproven channel leaves the advisory to hook context
+and `agentmonitors doctor`.
 
-The hook and channel share a workspace, socket, host and session marker across invocations. A
-healthy attempt clears only the marker generation it observed before checking the daemon. A
-failed output releases its own generation so another invocation can report the outage. If marker
-storage is unavailable, output is best effort.
+Automatic recovery requires the verified derived per-workspace socket and database. A session on
+a custom endpoint, including one using an explicit socket or `AGENTMONITORS_DB` override, receives
+manual restart instructions. The notice gives `agentmonitors doctor --workspace <path>` and, when
+the settings are known, the shell-quoted daemon start command with the workspace, socket, database
+and monitor directory, followed by a prompt to restart the session. If the original database is
+unknown, the notice directs the reader to use the original launch settings after diagnosis.
+
+Hook context carries the `AgentMon: ` prefix. Channel metadata identifies the notification for
+confirmation. The status carries no event or acknowledgment. A shared workspace, socket, host, and
+session marker distinguishes a pending claim from confirmed output. A dead claim owner releases
+eligibility for another route. A healthy attempt clears only the marker generation it observed
+before checking the daemon. Failed output releases its own generation. Output is best effort if
+marker storage is unavailable.
 
 **Unresolved `session_id` (issue #329).** Step 6 writes one line to stderr regardless of `--debug`:
 

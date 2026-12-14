@@ -25,6 +25,7 @@ export interface SpawnDaemonOptions {
   pollMs?: number;
   reapAfterMs?: number;
   workspaceBoot?: DetachedWorkspaceBoot;
+  defaultEndpoint?: boolean;
   /** Route asynchronous spawn errors through the caller's diagnostic policy. */
   onSpawnError?: (error: Error) => void;
   /**
@@ -149,6 +150,7 @@ export function spawnDetachedDaemon(
         ...process.env,
         AGENTMONITORS_DB: options.db,
         AGENTMONITORS_SOCKET: options.socket,
+        AGENTMONITORS_DEFAULT_ENDPOINT: options.defaultEndpoint ? '1' : '',
         AGENTMONITORS_WORKSPACE_BOOT: options.workspaceBoot
           ? JSON.stringify(options.workspaceBoot)
           : '',

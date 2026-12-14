@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -21,10 +22,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { callDaemon } from '../daemon-ipc.js';
+import { callDaemon, resolveSocketPath } from '../daemon-ipc.js';
 import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
 import { cliEntry } from '../detached-spawn.js';
 import { writeLocalState } from '../local-state.js';
+import { workspaceHash } from '../workspace-paths.js';
 
 const cli = cliEntry();
 const exec = promisify(execFile);
@@ -32,17 +34,24 @@ const hostSessionId = 'delivery-liveness';
 const cleanups: (() => Promise<void>)[] = [];
 
 /** Isolate the CLI's runtime files and optional detached children. */
-function makeWorkspace(configureDb = true) {
+function makeWorkspace(customDb = false) {
   const workspace = mkdtempSync(path.join(tmpdir(), 'w-'));
-  const socket = path.join(workspace, 's');
-  const db = path.join(workspace, 'inbox.db');
+  const data = path.join(workspace, 'data');
+  const derived = path.join(
+    data,
+    'agentmonitors',
+    'workspaces',
+    workspaceHash(workspace),
+  );
+  const socket = resolveSocketPath(path.join(derived, 'agentmonitors.sock'));
+  const db = path.join(customDb ? workspace : derived, 'inbox.db');
   const transcriptPath = path.join(workspace, `${hostSessionId}.jsonl`);
   writeFileSync(transcriptPath, '');
   const env = {
     ...process.env,
-    AGENTMONITORS_DB: db,
-    AGENTMONITORS_SOCKET: socket,
-    XDG_DATA_HOME: path.join(workspace, 'data'),
+    AGENTMONITORS_DB: customDb ? db : '',
+    AGENTMONITORS_SOCKET: '',
+    XDG_DATA_HOME: data,
   };
   const run = (args: string[]) =>
     exec(process.execPath, [cli, ...args], {
@@ -50,8 +59,7 @@ function makeWorkspace(configureDb = true) {
       env,
       timeout: 15_000,
     });
-  const hookEnv = { ...env };
-  if (!configureDb) delete (hookEnv as NodeJS.ProcessEnv)['AGENTMONITORS_DB'];
+  const hookEnv = { ...env, AGENTMONITORS_DB: '' };
   const hook = (command: string, hookEvent: string, args: string[] = []) =>
     new Promise<string>((resolve, reject) => {
       const child = spawn(
@@ -95,19 +103,18 @@ function makeWorkspace(configureDb = true) {
   writeLocalState(workspace, {
     enabled: true,
     socket,
-    ...(configureDb ? { db } : {}),
     reapAfterMs: 0,
   });
   cleanups.push(() => {
     rmSync(workspace, { recursive: true, force: true });
     return Promise.resolve();
   });
-  return { workspace, socket, env, run, hook };
+  return { workspace, socket, db, env, run, hook };
 }
 
 /** Start through the CLI and admit an unread observation before killing the daemon. */
-async function startSession(configureDb = true) {
-  const { workspace, socket, env, run, hook } = makeWorkspace(configureDb);
+async function startSession(customDb = false) {
+  const { workspace, socket, db, env, run, hook } = makeWorkspace(customDb);
   const monitors = path.join(workspace, '.claude', 'monitors');
   const monitor = path.join(monitors, 'file-change');
   const watched = path.join(workspace, 'watched.txt');
@@ -140,8 +147,6 @@ async function startSession(configureDb = true) {
       monitors,
       '--workspace',
       workspace,
-      '--socket',
-      socket,
       '--poll-ms',
       '100',
       '--reap-after-ms',
@@ -202,6 +207,7 @@ async function startSession(configureDb = true) {
   return {
     workspace,
     socket,
+    db,
     env,
     status,
     unread,
@@ -304,15 +310,22 @@ async function connectChannel(
   return notifications;
 }
 
-it('keeps the database of a manually started daemon whose DB override is absent from the hook environment', async () => {
-  const session = await startSession(false);
+it('leaves a manually overridden database down and gives its exact restart command', async () => {
+  const session = await startSession(true);
   await session.crash();
-  expect(await session.deliver()).toContain('events list');
-  expect(await session.unread()).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ id: session.before.id }),
-    ]),
+  const actualDb = path.join(
+    realpathSync(session.workspace),
+    path.basename(session.db),
   );
+  const output = await session.deliver();
+  expect(output).toContain(
+    `agentmonitors doctor --workspace '${session.workspace}'`,
+  );
+  expect(output).toContain(
+    `AGENTMONITORS_DB='${actualDb}' agentmonitors daemon run --detach --workspace '${session.workspace}' --socket '${session.socket}' '${path.join(session.workspace, '.claude', 'monitors')}'`,
+  );
+  expect(await session.deliver()).toBe('');
+  await expect(session.status()).rejects.toThrow();
 });
 
 async function channelHeartbeat(
@@ -385,7 +398,7 @@ it('admits exactly one replacement when two hook processes encounter the crash t
   const session = await startSession();
   await session.crash();
   const countSweeps = () => {
-    const db = new Database(session.env.AGENTMONITORS_DB, {
+    const db = new Database(session.db, {
       readonly: true,
       fileMustExist: true,
     });
@@ -486,7 +499,7 @@ function preventDaemonStart(
   writeLocalState(session.workspace, {
     enabled: true,
     socket: session.socket,
-    db: session.env.AGENTMONITORS_DB,
+    db: session.db,
     reapAfterMs: 0,
     claimTtlMs: 'claim-ttl-ms: invalid',
   });

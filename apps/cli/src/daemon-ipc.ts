@@ -22,6 +22,7 @@ import {
   isErrnoException,
   PRIVATE_DIR_MODE,
   PRIVATE_FILE_MODE,
+  readProcessStartIdentity,
   restrictExistingPathMode,
   restrictSocketMode,
   withRestrictedUmask,
@@ -46,6 +47,7 @@ import {
   type DaemonResult,
 } from './daemon-methods.js';
 import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
+import type { DaemonEndpoint } from './workspace-daemon-record.js';
 
 export type { DaemonStatusResult } from './daemon-replies.js';
 
@@ -82,12 +84,15 @@ export interface DaemonServerOptions {
   runtime: AgentMonitorRuntime;
   /** Startup database locator of this runtime, once known by its owner. */
   dbPath?: string;
+  endpoint?: DaemonEndpoint;
   /** Built CLI entry for fixtures that start this server in the test process. @internal */
   startupCliPathForTest?: string;
   socketPath: string;
   onStop?: () => void;
   /** The daemon loop already holds admission from before opening the database. */
   admitted?: boolean;
+  /** Runs synchronously under admission immediately before publication. */
+  beforePublish?: () => void;
   /** Startup configuration of the loop that acquires observations. */
   observationLoop?: DaemonObservationLoop;
   /** Read daemon-local Codex verification state for the report's active lead sessions. */
@@ -367,6 +372,18 @@ function cleanupSocket(socketPath: string): void {
   }
 }
 
+/** Identity of the published socket, including a stale file after abrupt exit. */
+export function socketFileIdentity(socketPath: string): string | undefined {
+  try {
+    const value = lstatSync(socketPath, { bigint: true });
+    return value.isSocket()
+      ? `${String(value.dev)}:${String(value.ino)}:${String(value.birthtimeNs)}`
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Attempt a short-lived connect to socketPath. Returns true if something
  * answered (a real daemon is running), false if the socket is stale / absent.
@@ -426,11 +443,15 @@ export function lockPath(socketPath: string): string {
 }
 
 const ownedLocks = new Map<string, string>();
+let ownStart: string | undefined;
 
 /** Atomically publish a nonempty lock so a stale reaper cannot remove a new owner. @internal */
 export function acquireStartupLock(socketPath: string): boolean {
   const lock = lockPath(socketPath);
-  const owner = `owner-${String(process.pid)}-${randomUUID()}`;
+  ownStart ??= readProcessStartIdentity(process.pid) ?? undefined;
+  if (!ownStart) throw new Error('Could not identify the startup lock owner.');
+  const identity = Buffer.from(ownStart).toString('base64url');
+  const owner = `owner-${String(process.pid)}-${randomUUID()}-${identity}`;
   const staging = mkdtempSync(`${lock}.new-`);
   try {
     writeFileSync(path.join(staging, owner), '', { mode: PRIVATE_FILE_MODE });
@@ -458,7 +479,7 @@ export function acquireStartupLock(socketPath: string): boolean {
     if (entries.length !== 1) return false;
     const entry = entries[0];
     if (!entry) return false;
-    const match = /^owner-(\d+)-[a-f0-9-]+$/.exec(entry);
+    const match = /^owner-(\d+)-[a-f0-9-]{36}(?:-([\w-]+))?$/.exec(entry);
     let pid = Number(match?.[1]);
     if (entry === 'pid') {
       try {
@@ -468,7 +489,17 @@ export function acquireStartupLock(socketPath: string): boolean {
       }
     }
     if (Number.isSafeInteger(pid) && pid > 0) {
-      if (daemonProcessAlive(pid)) return false;
+      const identity = match?.[2];
+      const start = readProcessStartIdentity(pid);
+      if (start === undefined || (start !== null && !identity))
+        throw Object.assign(
+          new Error(
+            'EADDRINUSE: startup lock owner identity could not be verified',
+          ),
+          { code: 'EADDRINUSE' },
+        );
+      if (identity && start === Buffer.from(identity, 'base64url').toString())
+        return false;
     } else if (entry !== 'pid') return false;
     const ownerFile = path.join(lock, entry);
     try {
@@ -499,13 +530,12 @@ export function acquireStartupLock(socketPath: string): boolean {
 }
 
 /** Check that the recorded owner still has a process. @internal */
-export function daemonProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return !(isErrnoException(error) && error.code === 'ESRCH');
-  }
+export function daemonProcessAlive(pid: number, start?: string): boolean {
+  const current = readProcessStartIdentity(pid);
+  return (
+    current === undefined ||
+    (current !== null && (start === undefined || current === start))
+  );
 }
 
 /** Release only this process's claim. @internal */
@@ -609,6 +639,7 @@ function ensureOwnerPrivateTmpDir(dir: string): void {
 export function createDaemonServer({
   runtime,
   dbPath,
+  endpoint,
   startupCliPathForTest,
   socketPath,
   onStop,
@@ -616,6 +647,7 @@ export function createDaemonServer({
   observationLoop,
   codexDeliveryStatus,
   admitted = false,
+  beforePublish,
 }: DaemonServerOptions): {
   listen(): Promise<void>;
   close(): Promise<void>;
@@ -628,6 +660,7 @@ export function createDaemonServer({
 
   let closing: Promise<void> | undefined;
   let bound: { dev: bigint; ino: bigint } | undefined;
+  let servingEndpoint = endpoint;
   let locked = false;
   const removeBoundSocket = () => {
     try {
@@ -762,6 +795,7 @@ export function createDaemonServer({
           daemonMethods[request.method].dispatch(request.params, {
             runtime,
             dbPath,
+            endpoint: servingEndpoint,
             dataRoot,
             startupCliPathForTest: testStartupEntry,
             stop,
@@ -820,7 +854,6 @@ export function createDaemonServer({
             throw new Error(
               `Socket path changed or is not a socket: ${socketPath}`,
             );
-          unlinkSync(socketPath);
         }
         const dir = path.dirname(socketPath);
         // The advertised name is already bounded. Reserve room for a sibling
@@ -862,7 +895,23 @@ export function createDaemonServer({
           );
         }
         // link() refuses to replace a pathname created since the probe.
+        beforePublish?.();
+        const current = inspectSocket();
+        if (current) {
+          if (
+            !current.isSocket() ||
+            current.dev !== stale?.dev ||
+            current.ino !== stale.ino
+          )
+            throw new Error(
+              `Socket path changed before publication: ${socketPath}`,
+            );
+          unlinkSync(socketPath);
+        }
         linkSync(privatePath, socketPath);
+        const defaultSocket =
+          endpoint?.defaultDatabase && socketFileIdentity(socketPath);
+        if (defaultSocket) servingEndpoint = { ...endpoint, defaultSocket };
       } catch (error) {
         await close().catch(() => undefined);
         throw error;

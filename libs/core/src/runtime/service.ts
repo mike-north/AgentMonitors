@@ -1578,11 +1578,21 @@ export class AgentMonitorRuntime {
   }
 
   closeSession(sessionId: string, now = new Date()): AgentSessionRecord {
+    return this.makeSessionDormant(sessionId, now, true);
+  }
+
+  private makeSessionDormant(
+    sessionId: string,
+    now: Date,
+    explicitlyClosed: boolean,
+  ): AgentSessionRecord {
     // Commit owner liveness, declaration retirement and accepted-work accounting
     // together. Failure leaves the owner and every held envelope recoverable.
     const { session, ephemerals } = runRuntimeTransaction(this.store, () => {
       const ephemerals = this.store.listEphemeralMonitorsForSession(sessionId);
-      const session = this.store.closeSession(sessionId);
+      const session = explicitlyClosed
+        ? this.store.closeSession(sessionId)
+        : this.store.expireSession(sessionId);
       for (const record of ephemerals) {
         this.discardRetiringNotifyWork(
           record.id,
@@ -1884,7 +1894,7 @@ export class AgentMonitorRuntime {
       // share ONE path (status → dormant, ephemeral monitors reaped, verify
       // artifacts handed cleanup authority, hook state refreshed).
       try {
-        this.closeSession(session.id, now);
+        this.makeSessionDormant(session.id, now, false);
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
         // The close transaction rolled back for this owner. Its watches must
@@ -3442,6 +3452,7 @@ export class AgentMonitorRuntime {
     lifecycle: DeliveryLifecycle,
     maxEvents?: number,
   ): DeliveryClaim | null {
+    if (this.store.isSessionClosed(sessionId)) return null;
     this.store.touchSession(sessionId);
     const decision = this.decideDelivery(
       sessionId,
@@ -3490,16 +3501,22 @@ export class AgentMonitorRuntime {
         'Selecting reservation events requires turn-interruptible delivery',
       );
     }
-    if (!options?.passive) this.store.touchSession(sessionId);
     const now = new Date();
-    const decision = this.decideDelivery(
-      sessionId,
-      lifecycle,
-      maxEvents,
-      this.deliveryDecisionNow(),
-      options?.eventIds,
-      options?.includeDirectPosts,
-    );
+    const decide = () => {
+      if (this.store.isSessionClosed(sessionId)) return null;
+      if (!options?.passive) this.store.touchSession(sessionId);
+      return this.decideDelivery(
+        sessionId,
+        lifecycle,
+        maxEvents,
+        this.deliveryDecisionNow(),
+        options?.eventIds,
+        options?.includeDirectPosts,
+      );
+    };
+    const decision = options?.passive
+      ? decide()
+      : runRuntimeTransaction(this.store, decide);
     if (!decision) return null;
     const expectedReminder = options?.expectedReminder;
     if (
@@ -3983,6 +4000,7 @@ export class AgentMonitorRuntime {
     includeDirectPosts = true,
     options?: { touchSessionWhenIdle?: boolean },
   ): DeliveryClaim | null {
+    if (this.store.isSessionClosed(sessionId)) return null;
     const claim =
       this.decideDelivery(
         sessionId,

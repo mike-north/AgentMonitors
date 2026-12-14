@@ -132,7 +132,7 @@ describe('reserve → commit/release delivery semantics (issue #300)', () => {
       if (attempt === 'empty reserve') {
         h.runtime.claimDelivery(h.sessionId, 'turn-interruptible');
       }
-      h.runtime.closeSession(h.sessionId);
+      h.store.expireSession(h.sessionId);
       expect(h.store.getSessionById(h.sessionId).status).toBe('dormant');
 
       if (attempt === 'claim') {
@@ -152,6 +152,35 @@ describe('reserve → commit/release delivery semantics (issue #300)', () => {
       expect(h.store.getSessionById(h.sessionId).dormantAt).toBeUndefined();
     },
   );
+
+  it('refuses a late reservation after an explicit close until registration reopens the session', () => {
+    const h = makeHarness({ urgency: 'normal' });
+    const session = h.store.getSessionById(h.sessionId);
+    h.runtime.closeSession(h.sessionId);
+    expect(
+      h.runtime.previewDelivery(h.sessionId, 'turn-interruptible', true, {
+        touchSessionWhenIdle: true,
+      }),
+    ).toBeNull();
+    expect(
+      h.runtime.reserveDelivery(h.sessionId, 'turn-interruptible'),
+    ).toBeNull();
+    expect(
+      h.runtime.reserveDelivery(h.sessionId, 'turn-interruptible', undefined, {
+        passive: true,
+      }),
+    ).toBeNull();
+    expect(h.store.getSessionById(h.sessionId).status).toBe('dormant');
+    h.runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: session.hostSessionId,
+        workspacePath: h.workspacePath,
+      }),
+    );
+    expect(
+      h.runtime.reserveDelivery(h.sessionId, 'turn-interruptible'),
+    ).not.toBeNull();
+  });
 
   it('supplies wake consent for a reminder that has no event summaries', () => {
     const h = makeHarness({ urgency: 'normal', wakeOnDelivery: true });

@@ -31,15 +31,12 @@ import { readLocalState, writeLocalState } from '../local-state.js';
 import { cliEntry } from '../detached-spawn.js';
 import {
   bootWorkspaceDaemon,
+  hasWorkspaceEndpointOverride,
   WORKSPACE_BOOT_TIMEOUT_MS,
   workspaceDaemonBinding,
   workspaceSessionEnded,
 } from '../workspace-daemon-boot.js';
-import {
-  readSocketDaemon,
-  recordWorkspaceSession,
-} from '../workspace-daemon-record.js';
-import { resolvePathIdentity } from '../workspace-paths.js';
+import { recordWorkspaceSession } from '../workspace-daemon-record.js';
 import { readHookPayload } from '../hook-payload.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
@@ -367,6 +364,7 @@ export async function runSessionStartAction(
     host,
     hostSessionId,
     startedAt: startedAt ?? entryTime,
+    overridden: hasWorkspaceEndpointOverride(),
   };
   if (workspaceSessionEnded(workspacePath, bootRequest)) return;
   if (!(await deadlineWait(daemonAvailable(socket)))) {
@@ -447,21 +445,14 @@ export async function runSessionStartAction(
     return;
   const currentBinding = workspaceDaemonBinding(workspacePath, current);
   if (currentBinding.socket !== socket) return;
-  const serving = readSocketDaemon(socket);
-  if (
-    serving &&
-    (serving.socket !== socket ||
-      serving.workspacePath !== resolvePathIdentity(workspacePath))
-  )
-    return;
-  if (current.db !== state.db && current.db !== serving?.db) return;
-  // Preserve operator edits that happened while readiness was pending.
-  if (current.socket === state.socket && current.db === state.db) {
+  if (current.db !== state.db) return;
+  // Persist the configured paths after readiness without adopting a manual override.
+  if (current.socket === state.socket) {
     const { lastBootFailureAt: _staleBootFailure, ...clearedState } = current;
     writeLocalState(workspacePath, {
       ...clearedState,
       socket,
-      db: serving?.db ?? binding.db,
+      db: binding.db,
     });
   }
 
@@ -483,6 +474,7 @@ export async function runSessionStartAction(
               workspacePath,
             }),
             socket,
+            true,
           ),
         );
         if (!workspaceSessionEnded(workspacePath, bootRequest))
@@ -491,6 +483,8 @@ export async function runSessionStartAction(
             socket,
             bootRequest,
             bootRequest.startedAt,
+            bootRequest.overridden,
+            session,
           );
         return session;
       } finally {

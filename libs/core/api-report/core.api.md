@@ -1558,6 +1558,9 @@ export type ProcessTableReading = {
 export function readMonitorFileSync(filePath: string): string | undefined;
 
 // @public
+export function readProcessStartIdentity(pid: number, platform?: NodeJS.Platform): string | null | undefined;
+
+// @public
 export function readProcessTable(platform?: NodeJS.Platform): Promise<ProcessTableReading>;
 
 // @public
@@ -1677,6 +1680,8 @@ export class RuntimeStore {
     // @internal
     endPostResurfacing(sessionId: string, eventId: string): void;
     enqueueMaterializationRetries(inputs: EnqueueMaterializationRetryInput[], now?: Date): MaterializationRetryRecord[];
+    // @internal (undocumented)
+    expireSession(sessionId: string): AgentSessionRecord;
     externalEventReceiptStatus(workspaceIdentity: string, receiptId: string): ExternalEventReceiptRecord | null;
     externalObjectSequence(workspaceIdentity: string, monitorId: string, source: string, objectId: string): ExternalObjectSequenceRecord | null;
     findEphemeralMonitorById(id: string): EphemeralMonitorRecord | null;
@@ -1713,6 +1718,8 @@ export class RuntimeStore {
         created: boolean;
     };
     interpretDigestsForSession(sessionId: string, eventIds: string[]): Map<string, string>;
+    // @internal (undocumented)
+    isSessionClosed(sessionId: string): boolean;
     isVerifyArtifactCleanupEffective(input: {
         workspacePath: string;
         monitorId: string;

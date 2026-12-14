@@ -1094,6 +1094,37 @@ describe('createDaemonServer listen() — startup lock', () => {
     expect(existsSync(lockDir)).toBe(false);
   });
 
+  it('abandons a bound private listener when authorization changes before publication', async () => {
+    const socketPath = tempSocketPath('revoked-before-publish');
+    let allowed = true;
+    const listener = net.Server.prototype.listen;
+    const revokeDuringListen = vi
+      .spyOn(net.Server.prototype, 'listen')
+      .mockImplementationOnce(function (this: net.Server, ...args: unknown[]) {
+        allowed = false;
+        return Reflect.apply(listener, this, args);
+      });
+    try {
+      const server = createDaemonServer({
+        runtime: createRuntime(':memory:'),
+        socketPath,
+        beforePublish: () => {
+          expect(existsSync(lockPath(socketPath))).toBe(true);
+          if (!allowed) throw new Error('startup revoked');
+        },
+      });
+      try {
+        await expect(server.listen()).rejects.toThrow('startup revoked');
+        expect(existsSync(socketPath)).toBe(false);
+        expect(existsSync(lockPath(socketPath))).toBe(false);
+      } finally {
+        await server.close();
+      }
+    } finally {
+      revokeDuringListen.mockRestore();
+    }
+  });
+
   it('releases the startup lock even when bind fails', async () => {
     const socketPath = tempSocketPath('lock-released-on-fail');
     const lockDir = startupLockDir(socketPath);

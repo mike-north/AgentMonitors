@@ -1,14 +1,12 @@
-/** Durable startup facts recorded by the daemon that opened the workspace database. */
+/** Local delivery evidence and workspace-scoped coordination files. */
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { writePrivateFileAtomic } from '@agentmonitors/core';
+import { ensurePrivateDir, writePrivateFileAtomic } from '@agentmonitors/core';
 import { z } from 'zod';
-import {
-  resolveDataRoot,
-  resolvePathIdentity,
-  workspacePaths,
-} from './workspace-paths.js';
+import { acquireStartupLock, releaseStartupLock } from './daemon-ipc.js';
+import { daemonEndpointSchema } from './daemon-replies.js';
+import { resolvePathIdentity, workspacePaths } from './workspace-paths.js';
 
 export interface WorkspaceDaemonBinding {
   workspacePath: string;
@@ -21,15 +19,6 @@ export interface WorkspaceSession {
   host: DeliveryHost;
   hostSessionId: string;
 }
-
-const daemonRecord = z.object({
-  workspacePath: z.string(),
-  socket: z.string(),
-  db: z.string(),
-  configuredDb: z.string().optional(),
-  identity: z.string(),
-  pid: z.number().int().positive(),
-});
 
 export function readWorkspaceRecord<T>(
   file: string,
@@ -52,18 +41,6 @@ export function workspaceRecordPath(workspace: string, file: string): string {
   return path.join(workspacePaths(resolvePathIdentity(workspace)).dir, file);
 }
 
-export function socketIdentity(socket: string): string {
-  // Resolve the parent while preserving the name of the actual listening inode.
-  const parent = path.dirname(socket);
-  let canonical: string;
-  try {
-    canonical = realpathSync.native(parent);
-  } catch {
-    canonical = resolvePathIdentity(parent);
-  }
-  return path.join(canonical, path.basename(socket));
-}
-
 export function databaseIdentity(db: string): string | undefined {
   try {
     if (db === ':memory:') return undefined;
@@ -76,48 +53,11 @@ export function databaseIdentity(db: string): string | undefined {
   }
 }
 
-function daemonRecordPath(socket: string): string {
-  const key = createHash('sha256').update(socketIdentity(socket)).digest('hex');
-  return path.join(
-    resolveDataRoot(),
-    'agentmonitors',
-    'daemon-bindings',
-    `${key}.json`,
-  );
-}
+export type DaemonEndpoint = z.infer<typeof daemonEndpointSchema>;
 
-export function recordWorkspaceDaemon(
-  binding: WorkspaceDaemonBinding,
-  configuredDb?: string,
-): void {
-  const identity = databaseIdentity(binding.db);
-  const file = daemonRecordPath(binding.socket);
-  if (!identity) {
-    // An in-memory daemon supersedes any previous file-backed daemon.
-    rmSync(file, { force: true });
-    return;
-  }
-  writeWorkspaceRecord(file, {
-    workspacePath: resolvePathIdentity(binding.workspacePath),
-    socket: socketIdentity(binding.socket),
-    db: realpathSync(binding.db),
-    identity,
-    configuredDb,
-    pid: process.pid,
-  });
-}
-
-/** Read the owner that last published this endpoint. @internal */
-export function readSocketDaemon(socket: string) {
-  return readWorkspaceRecord(daemonRecordPath(socket), daemonRecord);
-}
-
-/** Read serving evidence belonging to this workspace. @internal */
-export function readWorkspaceDaemon(workspace: string, socket: string) {
-  const record = readSocketDaemon(socket);
-  return record?.workspacePath === resolvePathIdentity(workspace)
-    ? record
-    : undefined;
+export function daemonEndpointFrom(reply: unknown): DaemonEndpoint | undefined {
+  const result = z.object({ endpoint: daemonEndpointSchema }).safeParse(reply);
+  return result.data?.endpoint;
 }
 
 function sessionRecordPath(
@@ -127,32 +67,66 @@ function sessionRecordPath(
   const key = createHash('sha256')
     .update(JSON.stringify([session.host, session.hostSessionId]))
     .digest('hex');
-  return workspaceRecordPath(workspace, `sessions/${key}.json`);
+  return workspaceRecordPath(workspace, `delivery-sessions/${key}.json`);
 }
 
 const sessionRecord = z.object({
   socket: z.string(),
-  database: z.string(),
+  endpoint: daemonEndpointSchema.exactOptional(),
+  overridden: z.boolean(),
   openedAt: z.number(),
 });
 
+/** Store an authoritative reply or invalidate prior evidence from an older daemon. */
 export function recordWorkspaceSession(
   workspace: string,
   socket: string,
   session: WorkspaceSession,
   openedAt: number,
+  overridden: boolean,
+  reply: unknown,
 ): void {
-  const binding = readWorkspaceDaemon(workspace, socket);
-  const endpoint = socketIdentity(socket);
-  if (binding?.socket !== endpoint) return;
+  const endpoint = daemonEndpointFrom(reply);
+  const file = sessionRecordPath(workspace, session);
+  const record = {
+    socket,
+    ...(path.resolve(workspace) === endpoint?.workspacePath
+      ? { endpoint }
+      : {}),
+    overridden,
+    openedAt,
+  };
+  const unchanged = (previous: z.infer<typeof sessionRecord> | undefined) =>
+    previous?.openedAt === openedAt &&
+    previous.socket === socket &&
+    previous.overridden === overridden &&
+    previous.endpoint?.db === record.endpoint?.db &&
+    previous.endpoint?.defaultDatabase === record.endpoint?.defaultDatabase &&
+    previous.endpoint?.defaultSocket === record.endpoint?.defaultSocket &&
+    previous.endpoint?.monitorsDir === record.endpoint?.monitorsDir;
+  if (unchanged(readWorkspaceSession(workspace, session))) return;
   try {
-    writeWorkspaceRecord(sessionRecordPath(workspace, session), {
-      socket: endpoint,
-      database: binding.identity,
-      openedAt,
-    });
+    ensurePrivateDir(path.dirname(file));
+    if (!acquireStartupLock(file)) return;
+    try {
+      const previous = readWorkspaceSession(workspace, session);
+      if (unchanged(previous) || (previous && previous.openedAt > openedAt))
+        return;
+      // Once the session uses a custom or unverified route, only a new
+      // registration may make it eligible again. Late replies can downgrade.
+      if (
+        previous?.openedAt === openedAt &&
+        (previous.overridden || !previous.endpoint?.defaultDatabase) &&
+        record.endpoint?.defaultDatabase &&
+        !overridden
+      )
+        return;
+      writeWorkspaceRecord(file, record);
+    } finally {
+      releaseStartupLock(file);
+    }
   } catch {
-    // Existing delivery can proceed. Automatic recovery requires this evidence.
+    // Delivery remains available. Recovery requires durable evidence.
   }
 }
 
