@@ -39,10 +39,9 @@ import { shouldReap, BOOT_GRACE_MS } from '../reap-decision.js';
 import { ChannelReapLease } from '../channel-reap-lease.js';
 import {
   initializeTransportRegistry,
-  matchingChannelHeartbeats,
   readTransportHeartbeatsResult,
+  resolveChannelHeartbeatBindings,
   type ReadTransportHeartbeatsResult,
-  type TransportHeartbeat,
 } from '../transport-heartbeat.js';
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
@@ -52,10 +51,6 @@ import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
 /** Push readiness and host lifecycle polling are independent of source observation cadence. */
 const CODEX_POLL_MS = 3000;
-
-function heartbeatBindingKey(record: TransportHeartbeat): string {
-  return JSON.stringify([record.workspacePath, record.socketPath]);
-}
 
 /**
  * `daemon status` reads either the live daemon's own `status` response
@@ -497,16 +492,15 @@ async function runOwnedLoop(
         reapAfterMs > 0
           ? readTransportHeartbeatsResult({ captureWriteIds: true })
           : undefined;
-      const matchingRecords =
+      const bindingMayProtect =
         heartbeatScan && !heartbeatScan.readFailed
-          ? await matchingChannelHeartbeats(
+          ? await resolveChannelHeartbeatBindings(
               heartbeatScan.records,
               { workspacePath, socketPath },
               (records, binding) =>
                 filesystem.matchChannelAliases(records, binding),
-              shutdown.signal,
             )
-          : [];
+          : undefined;
       if (isStoppingRequested()) return;
       const workspaceSessions = runtime
         .listSessions()
@@ -517,24 +511,13 @@ async function runOwnedLoop(
       const anySession = workspaceSessions.length > 0;
       const now = performance.now();
       const wallTime = new Date();
-      // Reuse settled binding decisions without starting another lookup.
-      // A newly seen binding is a possible match until the next scan.
-      const matching = new Set(matchingRecords);
-      const rejectedBindings = new Set(
-        heartbeatScan?.records
-          .filter(
-            (record) => record.transport === 'channel' && !matching.has(record),
-          )
-          .map(heartbeatBindingKey),
-      );
-      const mayMatch = (record: TransportHeartbeat) =>
-        record.transport === 'channel' &&
-        !rejectedBindings.has(heartbeatBindingKey(record));
-      const candidateNames = matchingRecords.flatMap(({ registryWrite }) =>
-        registryWrite ? [registryWrite.name] : [],
+      const candidateNames = heartbeatScan?.records.flatMap((record) =>
+        record.registryWrite && bindingMayProtect?.(record, wallTime)
+          ? [record.registryWrite.name]
+          : [],
       );
       // Binding resolution can outlast a refresh or removal of a candidate.
-      const refreshedScan = candidateNames.length
+      const refreshedScan = candidateNames?.length
         ? readTransportHeartbeatsResult({
             captureWriteIds: true,
             onlyNames: candidateNames,
@@ -561,7 +544,9 @@ async function runOwnedLoop(
           (heartbeatScan.readFailed ||
             scan?.readFailed === true ||
             channelLease.observe(
-              scan?.records.filter(mayMatch) ?? [],
+              scan?.records.filter((record) =>
+                bindingMayProtect?.(record, wallTime),
+              ) ?? [],
               wallTime,
               now,
             ));

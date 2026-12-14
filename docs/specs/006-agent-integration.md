@@ -2278,18 +2278,18 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   genuinely absent channel resumes normal reaping as soon as reads succeed again.
 - **Binding comparisons preserve filesystem identity.** Native path
   resolution follows symlinks before interpreting parent components. If a socket is absent, the
-  comparison resolves its parent directory and appends the socket name. If neither identity can be
-  resolved for a path because a lookup fails, that path uses its normalized absolute spelling.
+  comparison resolves its parent directory and appends the socket name. A missing workspace or
+  an absent socket and parent use the normalized absolute spelling.
   The reaper compares identical spellings directly and resolves aliases in a child process.
   It groups repeated bindings and checks records that share the daemon's workspace or socket
-  spelling first. Each idle check handles one finite registry snapshot in order. A child whose
-  time or native lookup budget runs out returns the unexamined suffix for the next batch.
-  The idle decision waits for that sweep, while scheduled observations continue.
-  A record whose own lookup timed out grants no lease in that check. After binding resolution,
-  the reaper rereads candidate heartbeats before applying
-  their leases and checks for newly published heartbeats before stopping. Shutdown interrupts
-  the wait. `doctor` reports a socket mismatch when the workspace identities match and the
-  socket identities differ.
+  spelling first. Each idle check submits at most one batch while scheduled observations
+  continue. A completed mismatch excludes the binding. An unresolved binding stays eligible
+  while its heartbeat is fresh. This applies when the time, record, or native lookup budget
+  runs out or the helper pool refuses admission. For example, a slow unrelated alias can use
+  most of the batch time while a fresh heartbeat for a later alias still protects its session.
+  The reaper uses the same binding decisions when rereading candidate heartbeats and checks
+  for newly published heartbeats before stopping. Shutdown interrupts the wait. `doctor`
+  reports a socket mismatch when the workspace identities match and the socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 

@@ -484,7 +484,7 @@ describe('runLoop — channel lease deadlines', () => {
             } else {
               await vi.advanceTimersByTimeAsync(pollMs + 50);
               expect(ticksStarted()).toBe(2);
-              expect(stoppedAt()).toBe(pollMs + 50);
+              expect(stoppedAt()).toBeUndefined();
               expect(
                 realpath.mock.calls.filter(
                   ([value]) => value === stalledWorkspace,
@@ -500,7 +500,7 @@ describe('runLoop — channel lease deadlines', () => {
     },
   );
 
-  it('reaps an idle daemon when a fresh channel exceeds the shared alias budget', async () => {
+  it('keeps a fresh channel when an unrelated lookup uses most of the alias budget', async () => {
     await withDormantSession(
       async ({ stoppedAt, workspacePath, socketPath }) => {
         const workspaceAlias = path.join(workspacePath, 'workspace-alias');
@@ -510,6 +510,16 @@ describe('runLoop — channel lease deadlines', () => {
         );
         fs.symlinkSync(workspacePath, workspaceAlias, 'junction');
         fs.writeFileSync(socketPath, 'socket identity');
+        const unrelated = path.join(workspacePath, 'unrelated');
+        mkdirSync(unrelated);
+        expect(
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: unrelated,
+            socketPath,
+            hostSessionId: 'unrelated',
+          }),
+        ).toBeDefined();
         expect(fs.realpathSync.native(workspaceAlias)).toBe(
           fs.realpathSync.native(workspacePath),
         );
@@ -521,7 +531,7 @@ describe('runLoop — channel lease deadlines', () => {
           .spyOn(fsPromises, 'realpath')
           .mockImplementation(async (value) => {
             const delay =
-              value === workspaceAlias ? 40 : value === socketAlias ? 20 : 0;
+              value === unrelated ? 40 : value === workspaceAlias ? 20 : 0;
             if (delay > 0) {
               await new Promise<void>((resolve) => setTimeout(resolve, delay));
             }
@@ -539,9 +549,37 @@ describe('runLoop — channel lease deadlines', () => {
         await vi.advanceTimersByTimeAsync(pollMs);
         expect(refresh()).toBeDefined();
         await vi.advanceTimersByTimeAsync(pollMs);
+        expect(realpath).toHaveBeenCalledWith(unrelated);
         expect(realpath).toHaveBeenCalledWith(workspaceAlias);
-        expect(realpath).toHaveBeenCalledWith(socketAlias);
-        expect(stoppedAt()).toBe(pollMs + 50);
+        expect(realpath).not.toHaveBeenCalledWith(socketAlias);
+        expect(stoppedAt()).toBeUndefined();
+      },
+    );
+  });
+
+  it('keeps a fresh channel when the helper pool refuses its lookup and reaps after expiry', async () => {
+    await withDormantSession(
+      async ({ stoppedAt, workspacePath, socketPath }) => {
+        const boundary = vi.mocked(
+          DaemonFilesystem.prototype.matchChannelAliases,
+        );
+        boundary.mockResolvedValue(undefined);
+        const alias = path.join(workspacePath, 'workspace-alias');
+        fs.symlinkSync(workspacePath, alias, 'junction');
+        expect(
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: alias,
+            socketPath,
+            hostSessionId: 'channel',
+            ttlMs: 2 * pollMs,
+          }),
+        ).toBeDefined();
+        await vi.advanceTimersByTimeAsync(2 * pollMs);
+        expect(boundary).toHaveBeenCalled();
+        expect(stoppedAt()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(protectionMs + pollMs);
+        expect(stoppedAt()).toBeGreaterThan(2 * pollMs);
       },
     );
   });

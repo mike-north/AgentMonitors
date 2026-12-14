@@ -2,16 +2,16 @@
  * Filesystem calls on monitor and heartbeat paths can hang indefinitely. The
  * daemon delegates them to bounded pools of child processes. A completed scan
  * publishes results only after its last chunk. A timed-out child leaves live
- * capacity immediately, and its directory or mount stays isolated until exit.
+ * capacity immediately, and its directory stays isolated until exit.
  */
 import { fork, type ChildProcess } from 'node:child_process';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   sendVerifiedSignal,
   type MonitorFileAccess,
   type ParseOutcome,
 } from '@agentmonitors/core';
-import { MonitorLookupScope } from './daemon-monitor-scope.js';
 import {
   filesystemProgress,
   filesystemReply,
@@ -26,7 +26,7 @@ const MAX_PER_DIRECTORY = 32;
 const MAX_PENDING = 128;
 
 interface Lookup {
-  scopes: Set<string>;
+  directory: string | undefined;
   request: FilesystemRequest;
   deadline: number;
   timer?: NodeJS.Timeout;
@@ -40,13 +40,9 @@ interface Helper {
   lookup?: Lookup;
 }
 
-function overlaps(left: Set<string>, right: Set<string>): boolean {
-  return [...left].some((scope) => right.has(scope));
-}
-
 class FilesystemPool {
   private readonly live = new Set<Helper>();
-  private readonly retired = new Map<Helper, Set<string>>();
+  private readonly retired = new Map<Helper, string | undefined>();
   private readonly pending = new Set<Lookup>();
   private closed = false;
 
@@ -56,21 +52,22 @@ class FilesystemPool {
   ) {}
 
   request<T extends FilesystemRequest>(
-    scopes: Set<string>,
+    directory: string | undefined,
     request: T,
   ): Promise<FilesystemResults[T['kind']]> {
     if (this.closed)
       return Promise.reject(new Error('Filesystem lookup stopped'));
     if (
       this.pending.size >= MAX_PENDING ||
-      [...this.pending].filter((lookup) => overlaps(scopes, lookup.scopes))
-        .length >= MAX_PER_DIRECTORY
+      (directory !== undefined &&
+        [...this.pending].filter((lookup) => lookup.directory === directory)
+          .length >= MAX_PER_DIRECTORY)
     ) {
       return Promise.reject(new Error('Filesystem lookup capacity exceeded'));
     }
     return new Promise<unknown>((resolve, reject) => {
       this.pending.add({
-        scopes,
+        directory,
         request,
         deadline: 0,
         ...(request.kind === 'scan'
@@ -113,7 +110,7 @@ class FilesystemPool {
     if (!this.live.delete(helper)) return;
     const { child, lookup } = helper;
     if (child.pid !== undefined && lookup)
-      this.retired.set(helper, lookup.scopes);
+      this.retired.set(helper, lookup.directory);
     delete helper.lookup;
     if (child.connected) child.disconnect();
     void sendVerifiedSignal(
@@ -205,11 +202,11 @@ class FilesystemPool {
     );
     for (const lookup of this.pending) {
       if (busy.includes(lookup)) continue;
+      const { directory } = lookup;
       if (
         this.retired.size >= this.unreapedLimit ||
-        [...this.retired.values()].some((scopes) =>
-          overlaps(scopes, lookup.scopes),
-        )
+        (directory !== undefined &&
+          [...this.retired.values()].includes(directory))
       ) {
         this.reject(
           lookup,
@@ -217,7 +214,10 @@ class FilesystemPool {
         );
         continue;
       }
-      if (busy.some((running) => overlaps(running.scopes, lookup.scopes)))
+      if (
+        directory !== undefined &&
+        busy.some((running) => running.directory === directory)
+      )
         continue;
       // Reserve room for every running child to retire, if they all get stuck.
       if (this.retired.size + busy.length >= this.unreapedLimit) continue;
@@ -260,16 +260,12 @@ class FilesystemPool {
 export class DaemonFilesystem implements MonitorFileAccess {
   private readonly monitors = new FilesystemPool(4, 16);
   private readonly heartbeats = new FilesystemPool(1, 8);
-  private readonly monitorScopes = new MonitorLookupScope();
 
   scan(monitorsDir: string, _workspacePath?: string) {
-    return this.monitors.request(
-      this.monitorScopes.forPath('scan', monitorsDir),
-      {
-        kind: 'scan',
-        path: monitorsDir,
-      },
-    );
+    return this.monitors.request(path.resolve(monitorsDir), {
+      kind: 'scan',
+      path: monitorsDir,
+    });
   }
 
   async parse(
@@ -277,13 +273,10 @@ export class DaemonFilesystem implements MonitorFileAccess {
     _workspacePath?: string,
   ): Promise<FilesystemResults['parse']> {
     try {
-      return await this.monitors.request(
-        this.monitorScopes.forPath('parse', filePath),
-        {
-          kind: 'parse',
-          path: filePath,
-        },
-      );
+      return await this.monitors.request(path.dirname(path.resolve(filePath)), {
+        kind: 'parse',
+        path: filePath,
+      });
     } catch (error) {
       return {
         ok: false,
@@ -298,13 +291,10 @@ export class DaemonFilesystem implements MonitorFileAccess {
     _workspacePath?: string,
   ): Promise<FilesystemResults['stat']> {
     try {
-      return await this.monitors.request(
-        this.monitorScopes.forPath('stat', filePath),
-        {
-          kind: 'stat',
-          path: filePath,
-        },
-      );
+      return await this.monitors.request(path.dirname(path.resolve(filePath)), {
+        kind: 'stat',
+        path: filePath,
+      });
     } catch {
       return 'other';
     }
@@ -315,9 +305,7 @@ export class DaemonFilesystem implements MonitorFileAccess {
     binding: ChannelBinding,
   ): Promise<ChannelAliasResult | undefined> {
     try {
-      // The idle check submits one batch at a time. Retired workers must
-      // release capacity for later batches to inspect independent bindings.
-      return await this.heartbeats.request(new Set(), {
+      return await this.heartbeats.request(undefined, {
         kind: 'channel-bindings',
         records,
         binding,

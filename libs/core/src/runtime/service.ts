@@ -1516,6 +1516,7 @@ export interface MonitorFileAccess {
 type SourceAttempt<T> =
   | { now: Date; schedule: PollingDecision }
   | { now: Date; result: Promise<T> }
+  | { retry: true }
   | undefined;
 
 type DefinitionRead = ParseOutcome | undefined | typeof SUPERSEDED_DEFINITION;
@@ -5261,14 +5262,15 @@ export class AgentMonitorRuntime {
       this.admission.release(scope, identity);
       throw error;
     }
-    if (!attempt || 'schedule' in attempt) {
+    if (!attempt || !('result' in attempt)) {
       this.admission.release(scope, identity);
-      if (attempt) {
-        acc.skippedMonitors.push(
-          attempt.schedule.nextDueAt
-            ? { monitorId: monitor.id, nextDueAt: attempt.schedule.nextDueAt }
-            : { monitorId: monitor.id, waitingForCron: true },
-        );
+      if (attempt && 'schedule' in attempt) {
+        if (!attempt.schedule.due)
+          acc.skippedMonitors.push(
+            attempt.schedule.nextDueAt
+              ? { monitorId: monitor.id, nextDueAt: attempt.schedule.nextDueAt }
+              : { monitorId: monitor.id, waitingForCron: true },
+          );
         await this.flushMonitorDeadline(
           monitor,
           scope,
@@ -6816,7 +6818,9 @@ export class AgentMonitorRuntime {
               controller.abort();
               return undefined;
             }
+            if ('retry' in attempt) return { delayMs: 1 };
             if ('schedule' in attempt) {
+              if (attempt.schedule.due) return { delayMs: 1 };
               const nowMs = attempt.now.getTime();
               const minute = schedulingDefaults.scheduleTickMs;
               const retryMs =
@@ -7020,28 +7024,7 @@ export class AgentMonitorRuntime {
     return undefined;
   }
 
-  /** Verify source scope and cadence against the latest definition read (002 §2.2). */
-  private sourceDefinitionMatches(
-    monitor: MonitorDefinition,
-    targetKey: string,
-    ephemeralSessionId?: string,
-    parsed?: ParseOutcome,
-  ): boolean {
-    if (ephemeralSessionId !== undefined)
-      return this.canAdmitEphemeralWork(monitor.id, ephemeralSessionId);
-    const definition = this.monitorFiles
-      ? parsed
-      : parseMonitorFile(monitor.filePath);
-    if (!definition) return false;
-    const live = this.matchingSourceDefinition(monitor, targetKey, definition);
-    return (
-      live !== undefined &&
-      JSON.stringify(this.cadenceForMonitor(live)) ===
-        JSON.stringify(this.cadenceForMonitor(monitor))
-    );
-  }
-
-  /** Admit and call the source in one turn after the last definition read. */
+  /** Arm under the writer, then revalidate and invoke without holding it. */
   private acquireSourceAttempt<T>(
     monitor: MonitorDefinition,
     scope: AdmissionScope,
@@ -7066,91 +7049,127 @@ export class AgentMonitorRuntime {
     const snapshot = decide();
     if (!snapshot.schedule.due) return snapshot;
 
-    const dispatch = (parsed?: ParseOutcome): SourceAttempt<T> => {
-      const armed = db
-        .transaction(() => {
-          if (
-            !canDispatch() ||
-            !this.sourceDefinitionMatches(
-              monitor,
-              targetKey,
-              ephemeralSessionId,
-              parsed,
-            )
-          )
-            return undefined;
+    const armed = db
+      .transaction(() => {
+        if (
+          !canDispatch() ||
+          (ephemeralSessionId !== undefined &&
+            !this.canAdmitEphemeralWork(monitorId, ephemeralSessionId))
+        )
+          return undefined;
 
-          const { now, schedule, row } = decide();
-          if (!schedule.due) return { now, schedule };
-          if (row?.dispatching) {
-            // A stopped dispatcher may have entered the source before it stopped.
-            if (!sourceDispatcherIsAlive(row.dispatching, row.reservation)) {
-              writeMonitorAcquisition(
-                this.store,
-                workspacePath,
-                monitorId,
-                targetKey,
-                now,
-                null,
-              );
-              if (row.reservation)
-                interruptedSourceStarts.delete(row.reservation);
-            }
-            return {
-              now,
-              schedule: this.scheduleForMonitor(monitor, now, now.getTime()),
-            };
-          }
-
-          const start = prepare();
-          const reservation = ulid();
-          writeMonitorAcquisition(
-            this.store,
-            workspacePath,
-            monitorId,
-            targetKey,
-            now,
-            reservation,
-            process.pid,
-          );
-          return { now, reservation, start, previous: row };
-        })
-        .immediate();
-      if (!armed) return undefined;
-      if (!armed.start) return { now: armed.now, schedule: armed.schedule };
-
-      const cron = this.cadenceForMonitor(monitor).kind === 'cron';
-      const now = new Date();
-      const minute = schedulingDefaults.scheduleTickMs;
-      if (
-        !canDispatch() ||
-        (cron &&
-          Math.floor(now.getTime() / minute) !==
-            Math.floor(armed.now.getTime() / minute))
-      ) {
-        db.transaction(() => {
-          if (read()?.reservation !== armed.reservation) return;
-          const previous = armed.previous;
-          if (previous?.target_key === targetKey) {
+        const { now, schedule, row } = decide();
+        if (!schedule.due) return { now, schedule };
+        if (row?.dispatching) {
+          // A stopped dispatcher may have entered the source before it stopped.
+          if (!sourceDispatcherIsAlive(row.dispatching, row.reservation)) {
             writeMonitorAcquisition(
               this.store,
               workspacePath,
               monitorId,
               targetKey,
-              new Date(previous.attempted_at_ms),
-              previous.reservation,
-              previous.dispatching,
+              now,
+              null,
             );
-          } else {
-            deleteMonitorAcquisition(
-              this.store,
-              workspacePath,
-              monitorId,
-              targetKey,
-            );
+            if (row.reservation)
+              interruptedSourceStarts.delete(row.reservation);
           }
-        }).immediate();
+          return {
+            now,
+            schedule: this.scheduleForMonitor(monitor, now, now.getTime()),
+          };
+        }
+
+        const start = prepare();
+        const reservation = ulid();
+        writeMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+          now,
+          reservation,
+          process.pid,
+        );
+        return { now, reservation, start, previous: row };
+      })
+      .immediate();
+    if (!armed) return undefined;
+    if (!armed.start) return { now: armed.now, schedule: armed.schedule };
+
+    const cron = this.cadenceForMonitor(monitor).kind === 'cron';
+    const ownsReservation = () => read()?.reservation === armed.reservation;
+    const finish = db.transaction((attemptedAt?: Date) => {
+      if (!ownsReservation()) return;
+      const previous = armed.previous;
+      if (attemptedAt) {
+        writeMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+          attemptedAt,
+          null,
+        );
+      } else if (previous?.target_key === targetKey) {
+        writeMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+          new Date(previous.attempted_at_ms),
+          previous.reservation,
+          previous.dispatching,
+        );
+      } else {
+        deleteMonitorAcquisition(
+          this.store,
+          workspacePath,
+          monitorId,
+          targetKey,
+        );
+      }
+    });
+    const settle = (attemptedAt?: Date) => {
+      try {
+        finish.immediate(attemptedAt);
+      } catch (error) {
+        interruptedSourceStarts.add(armed.reservation);
+        throw error;
+      }
+    };
+    const dispatch = (parsed?: ParseOutcome): SourceAttempt<T> => {
+      const live =
+        parsed && this.matchingSourceDefinition(monitor, targetKey, parsed);
+      if (
+        !canDispatch() ||
+        !ownsReservation() ||
+        (ephemeralSessionId === undefined && !live)
+      ) {
+        settle();
         return undefined;
+      }
+      // A same-target edit can wait for reconciliation without retiring its watcher.
+      if (live && !isDeepStrictEqual(live, monitor)) {
+        settle();
+        return { retry: true };
+      }
+      const now = new Date();
+      const minute = schedulingDefaults.scheduleTickMs;
+      if (
+        cron &&
+        Math.floor(now.getTime() / minute) !==
+          Math.floor(armed.now.getTime() / minute)
+      ) {
+        settle();
+        return {
+          now,
+          schedule: this.scheduleForMonitor(
+            monitor,
+            now,
+            armed.previous?.attempted_at_ms,
+          ),
+        };
       }
 
       // The durable owner excludes competing starts without running plugin code under a writer.
@@ -7163,24 +7182,9 @@ export class AgentMonitorRuntime {
         );
       }
       try {
-        db.transaction(() => {
-          if (read()?.reservation === armed.reservation) {
-            const at = cron
-              ? armed.now
-              : new Date(Math.max(armed.now.getTime(), Date.now()));
-            writeMonitorAcquisition(
-              this.store,
-              workspacePath,
-              monitorId,
-              targetKey,
-              at,
-              null,
-            );
-          }
-        }).immediate();
+        settle(cron ? now : new Date(Math.max(now.getTime(), Date.now())));
       } catch (error) {
         void result.catch(() => undefined);
-        interruptedSourceStarts.add(armed.reservation);
         return {
           now,
           result: Promise.reject(
@@ -7191,9 +7195,19 @@ export class AgentMonitorRuntime {
       return { now, result };
     };
 
-    return this.monitorFiles && ephemeralSessionId === undefined
-      ? this.monitorFiles.parse(monitor.filePath, workspacePath).then(dispatch)
-      : dispatch();
+    if (ephemeralSessionId !== undefined) return dispatch();
+    if (!this.monitorFiles) return dispatch(parseMonitorFile(monitor.filePath));
+    const files = this.monitorFiles;
+    return (async () => {
+      let parsed: ParseOutcome;
+      try {
+        parsed = await files.parse(monitor.filePath, workspacePath);
+      } catch (error) {
+        settle();
+        throw error;
+      }
+      return dispatch(parsed);
+    })();
   }
 
   private dispatchNotify(

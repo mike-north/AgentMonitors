@@ -1002,15 +1002,16 @@ allows at most one acquisition per absolute minute, including through clock chan
 Adjacent matching minutes are eligible even when less than 60 seconds apart. A check after a
 window closes does not backfill it.
 
-SQLite serializes source starts. The daemon reads the definition through the isolated reader
-before taking the writer ([008 §3.4](./008-reliability-process-hygiene.md)). An offline runtime reads
-the definition under the writer. The writer checks the selected definition, current owner, gate,
-and durable cadence clock. A rescan of the same definition preserves an in-flight owner.
-A definition read that refuses dispatch leaves the previous cadence clock intact.
+SQLite serializes source starts. Under the writer the runtime checks the current owner, gate, and
+durable cadence clock, then arms the reservation. After committing the reservation the runtime
+reads the definition again. The daemon uses the isolated reader ([008 §3.4](./008-reliability-process-hygiene.md)).
+An unchanged rescan preserves an in-flight owner. A change to the definition while the writer was
+waiting refuses the source start, even if the earlier scan still owns the gate.
 
-Once validation succeeds, the runtime arms the reservation under the writer and invokes the source
-outside the transaction in the same turn. If admission closes or the writer crosses the reserved
-cron minute, the runtime releases the reservation and restores the previous clock.
+After the final read, the runtime checks the reservation, gate, definition contents, and cron
+minute before calling the source. A refusal releases the reservation and restores the previous
+clock. If arming or revalidation crosses the cron minute, a valid pull watcher stays active and
+waits for its next eligible pull. Adjacent matching minutes can retry immediately.
 An armed reservation excludes competing starts while its process can resume. A started attempt
 records its clock at millisecond precision. If a process dies while a reservation is armed, the
 next eligible check starts a fresh cooldown because the previous process may have called the source.

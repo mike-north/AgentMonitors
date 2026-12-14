@@ -1,13 +1,16 @@
 import { fork } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { MonitorFileAccess } from '@agentmonitors/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DaemonFilesystem } from './daemon-filesystem.js';
-import { MonitorLookupScope } from './daemon-monitor-scope.js';
 
 vi.mock('node:child_process', () => ({ fork: vi.fn() }));
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof fs>()),
+}));
 
 class Child extends EventEmitter {
   pid = 20_000;
@@ -51,25 +54,39 @@ describe('daemon filesystem lookup pool', () => {
   });
 
   it.skipIf(process.platform !== 'linux')(
-    'groups two mount paths on the same device while leaving other directories independent',
-    () => {
-      const table = [
-        '10 1 0:91 / /mnt/remote rw - nfs shared:/data rw',
-        '11 1 0:91 / /mnt/alias rw - nfs shared:/data rw',
-        '12 1 0:92 / /mnt/other rw - nfs other:/data rw',
-        '13 1 0:93 / /tmp rw - tmpfs tmpfs rw',
-      ].join('\n');
-      const routes = new MonitorLookupScope(() => table);
-      const scan = routes.forPath('scan', '/mnt/remote/workspace/monitors');
-      const revalidate = routes.forPath('parse', '/mnt/alias/other/monitor.md');
-      const other = routes.forPath('scan', '/mnt/other/monitors');
-      const local = routes.forPath('scan', '/tmp/local');
-      expect([...scan].filter((scope) => revalidate.has(scope))).toEqual([
-        'mount:0:91',
-      ]);
-      expect(
-        [...scan].some((scope) => other.has(scope) || local.has(scope)),
-      ).toBe(false);
+    'scans an unrelated directory while a child for a sibling symlink remains unreaped',
+    async () => {
+      const root = fs.mkdtempSync(path.join(tmpdir(), 'am-mount-fixture-'));
+      const localMount = path.join(root, 'local');
+      const remoteMount = path.join(root, 'remote');
+      const alias = path.join(localMount, 'alias');
+      const healthy = path.join(localMount, 'healthy');
+      fs.mkdirSync(healthy, { recursive: true });
+      fs.mkdirSync(remoteMount);
+      fs.symlinkSync(remoteMount, alias, 'dir');
+      const readFile = fs.readFileSync;
+      const mounts = vi
+        .spyOn(fs, 'readFileSync')
+        .mockImplementation((file, options) =>
+          file === '/proc/self/mountinfo'
+            ? [
+                `10 1 0:91 / ${localMount} rw - ext4 /dev/local rw`,
+                `11 1 0:92 / ${remoteMount} rw - nfs remote:/data rw`,
+              ].join('\n')
+            : readFile(file, options),
+        );
+      try {
+        const failure = expect(files.scan(alias)).rejects.toThrow('timed out');
+        await vi.advanceTimersByTimeAsync(1_000);
+        await failure;
+        expect(children[0]?.kill).toHaveBeenCalledWith('SIGKILL');
+        const scan = expect(files.scan(healthy)).resolves.toEqual(emptyScan);
+        children[1]?.emit('message', { ok: true, value: [] });
+        await scan;
+      } finally {
+        mounts.mockRestore();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     },
   );
 

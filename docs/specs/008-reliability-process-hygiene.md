@@ -323,13 +323,10 @@ A stalled lookup for one workspace leaves other workspace ticks runnable and
 cannot keep the daemon process open on shutdown. Source observation and watch
 filesystem work lies outside this rule.
 
-Monitor work uses up to four reusable children. Admission groups jobs by their actual lookup
-directory and known mount route. It accepts at most 32 pending jobs per directory or mount and
-128 across the pool. The Linux mount table groups covered paths on the same mounted device,
-including separate mounted spellings. Memory-backed mounts use directory groups so that a
-single special file cannot serialize all work on a shared temporary filesystem. Standard macOS
-volume and automount routes and Windows UNC shares are grouped by their path prefixes. A
-path whose mount identity is unavailable uses its directory group.
+Monitor work uses up to four reusable children. Admission groups jobs by the requested scan
+directory or the parent directory of a file or metadata lookup. It accepts at most 32 pending
+jobs per directory and 128 across the pool. Directory keys use the requested absolute spelling.
+For example, a scan stalled through a symlink leaves scans of sibling directories eligible.
 
 An admitted job starts its one-second inactivity deadline when assigned to a child. Monitor
 discovery reports progress as directory entries, file reads, and parses complete, and streams
@@ -341,22 +338,24 @@ regular descriptors ([001 monitor input admission](./001-monitor-definition.md#m
 
 Heartbeat alias resolution has a separate child and an independent idle check. A batch admits
 at most 256 records and 256 distinct native lookups, with a 50 ms time budget inside the child
-and a one-second parent inactivity deadline. The reaper revisits unexamined candidates in the
-same sweep. Exact bindings require no filesystem lookup. A registry-directory read failure
-retains its existing lease treatment ([006 §12.8](./006-agent-integration.md)).
+and a one-second parent inactivity deadline. Each check submits one batch. Exact bindings
+require no filesystem lookup. A fresh heartbeat with an unresolved binding remains eligible,
+including when the pool refuses the batch. A registry-directory read failure retains its
+existing lease treatment ([006 §12.8](./006-agent-integration.md)).
 
 At expiry or shutdown, the daemon disconnects the child and sends SIGKILL through its verified
 live handle. A heartbeat batch also retires its child when native calls remain outstanding.
 Retirement releases the live slot immediately. An uninterruptible kernel wait can keep a retired
-child unreaped. New monitor jobs for its directory or known mount are refused until it exits.
+child unreaped. New monitor jobs for its directory are refused until it exits.
 The monitor pool reserves space for up to 16 unreaped jobs and the heartbeat pool for up to
 eight. Each running job reserves room to retire, and admission fails when the pool has used its
 full unreaped allowance. Shutdown releases IPC and gives the signal without waiting for child exit.
 
-**Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory and mount scopes, replacement,
+**Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory scopes, replacement,
 and incremental discovery), `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
-(FIFO isolation and SIGTERM), `apps/cli/src/transport-heartbeat.test.ts` (binding sweeps and
-timeouts), and `libs/core/src/runtime/monitor-cadence.test.ts` (overlapping discovery and cadence).
+(FIFO isolation and SIGTERM), `apps/cli/src/transport-heartbeat.test.ts` (binding budgets),
+`apps/cli/src/commands/daemon.test.ts` (fresh unresolved leases), and
+`libs/core/src/runtime/monitor-cadence.test.ts` (overlap, post-arm edits, and cron rollover).
 
 ## 4. Crash Survival — "it survives its own death without leaving a mess"
 

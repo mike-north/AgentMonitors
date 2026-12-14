@@ -12,6 +12,7 @@ import { parseMonitorFile } from '../parser/parse-monitor.js';
 import { scanMonitors } from '../parser/scan-monitors.js';
 import { AgentMonitorRuntime, type MonitorFileAccess } from './service.js';
 import { RuntimeStore } from './store.js';
+import { storeWriter } from './store-writer.js';
 
 let workspace: string;
 let monitors: string;
@@ -67,6 +68,20 @@ function open(
     observe,
     store,
   };
+}
+
+function onArm(store: RuntimeStore, callback: () => void): void {
+  const db = storeWriter(store);
+  db.function('on_arm', () => {
+    callback();
+    return 0;
+  });
+  db.exec(`
+    CREATE TEMP TRIGGER after_insert_arm AFTER INSERT ON monitor_acquisition
+    WHEN NEW.dispatching > 0 BEGIN SELECT on_arm(); END;
+    CREATE TEMP TRIGGER after_update_arm AFTER UPDATE ON monitor_acquisition
+    WHEN NEW.dispatching > 0 BEGIN SELECT on_arm(); END;
+  `);
 }
 
 const everyMinute = "cadence:\n  cron: '* * * * *'\n";
@@ -134,6 +149,72 @@ describe('durable monitor cadence', () => {
       ['hourly'],
     );
     expect(observe).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a source start when its definition changes during arming', async () => {
+    const interval = 'cadence:\n  interval: 1h\n';
+    define('edited', '  target: old\n', interval);
+    const { runtime, store, observe } = open(
+      {},
+      {
+        scan: scanMonitors,
+        parse: async (file) => parseMonitorFile(file),
+        stat: async () => 'other',
+      },
+    );
+    let edited = false;
+    onArm(store, () => {
+      if (edited) return;
+      edited = true;
+      define('edited', '  target: new\n', interval);
+    });
+
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      [],
+    );
+    expect(edited).toBe(true);
+    expect(observe).not.toHaveBeenCalled();
+    define('edited', '  target: old\n', interval);
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      ['edited'],
+    );
+    expect(observe).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a pull watcher when arming crosses into the next cron minute', async () => {
+    define('rollover', '', everyMinute);
+    const pulled = vi.fn();
+    const { runtime, store } = open(
+      {
+        watchMode: 'pull',
+        async *watch(_config, { now }) {
+          pulled(now);
+          yield { observations: [] };
+        },
+      },
+      {
+        scan: scanMonitors,
+        parse: async (file) => parseMonitorFile(file),
+        stat: async () => 'other',
+      },
+    );
+    let advanced = false;
+    onArm(store, () => {
+      if (advanced) return;
+      advanced = true;
+      vi.setSystemTime(new Date('2026-06-01T12:01:00Z'));
+    });
+
+    const handle = await runtime.watchMonitors(monitors, workspace);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(advanced).toBe(true);
+      expect(pulled).toHaveBeenCalledExactlyOnceWith(
+        new Date('2026-06-01T12:01:00.001Z'),
+      );
+    } finally {
+      await handle.stop();
+    }
   });
 
   it.each([NaN, -1, Infinity, 0])(

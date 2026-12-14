@@ -12,10 +12,12 @@ import {
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -3724,75 +3726,74 @@ describe('daemon once acquisition across processes', () => {
         'test-fixtures',
         'cadence-fence-preload.mjs',
       );
-      const requests: string[] = [];
+      const requestLog = path.join(workspace, 'requests');
+      const requests = () =>
+        readFileSync(requestLog, 'utf8').split('\n').filter(Boolean);
       const children: ReturnType<typeof runTick>[] = [];
-      const server = createServer((request, response) => {
-        requests.push(request.url ?? '');
-        response.setHeader('Content-Type', 'application/json');
-        response.end('{"ok": true}');
-      });
       function runTick(
         seconds: string,
-        pause?: 'before' | 'after' | 'dispatching',
+        pause?: 'before' | 'snapshot' | 'dispatching',
       ) {
-        const child = spawn(
-          process.execPath,
-          [
-            '--import',
-            preload,
-            CLI_PATH,
-            'daemon',
-            'once',
-            monitors,
-            '--workspace',
-            workspace,
-            '--format',
-            'json',
-          ],
-          {
-            cwd: workspace,
-            env: {
-              ...process.env,
-              AGENTMONITORS_DB: dbPath,
-              AM_CADENCE_CLOCK: `2026-12-10T12:00:${seconds}Z`,
-              AM_CADENCE_GATE: gate,
-              AM_CADENCE_PAUSE: pause ?? '',
+        const stdout = path.join(workspace, `tick-${children.length}.json`);
+        const stderr = path.join(workspace, `tick-${children.length}.err`);
+        const output: number[] = [];
+        try {
+          output.push(openSync(stdout, 'w'));
+          output.push(openSync(stderr, 'w'));
+          const child = spawn(
+            process.execPath,
+            [
+              '--import',
+              preload,
+              CLI_PATH,
+              'daemon',
+              'once',
+              monitors,
+              '--workspace',
+              workspace,
+              '--format',
+              'json',
+            ],
+            {
+              cwd: workspace,
+              stdio: ['ignore', ...output],
+              env: {
+                ...process.env,
+                AGENTMONITORS_DB: dbPath,
+                AM_CADENCE_CLOCK: `2026-12-10T12:00:${seconds}Z`,
+                AM_CADENCE_GATE: gate,
+                AM_CADENCE_REQUESTS: requestLog,
+                AM_CADENCE_PAUSE: pause ?? '',
+              },
             },
-          },
-        );
-        let stdout = '';
-        let stderr = '';
-        child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-          stdout += chunk;
-        });
-        child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-          stderr += chunk;
-        });
-        const closed = once(child, 'close');
-        return {
-          child,
-          closed,
-          async result() {
-            const [code] = await closed;
-            expect(code, stderr).toBe(0);
-            return JSON.parse(stdout) as {
-              evaluatedMonitors: string[];
-              skippedMonitors: { monitorId: string; validationError: string }[];
-            };
-          },
-        };
+          );
+          const closed = once(child, 'close');
+          return {
+            child,
+            closed,
+            async result() {
+              const [code] = await closed;
+              expect(code, readFileSync(stderr, 'utf8')).toBe(0);
+              return JSON.parse(readFileSync(stdout, 'utf8')) as {
+                evaluatedMonitors: string[];
+                skippedMonitors: {
+                  monitorId: string;
+                  validationError: string;
+                }[];
+              };
+            },
+          };
+        } finally {
+          for (const fd of output) closeSync(fd);
+        }
       }
       mkdirSync(monitors);
-      server.listen(0, '127.0.0.1');
+      writeFileSync(requestLog, '');
       try {
-        await once(server, 'listening');
-        const address = server.address();
-        if (!address || typeof address === 'string')
-          throw new Error('Expected TCP listener');
         const define = (target: string) => {
           writeFileSync(
             file,
-            `---\nwatch:\n  type: api-poll\n  url: http://127.0.0.1:${String(address.port)}/${target}\n${scenario === 'invalid interval' ? '  interval: 5' : 'cadence:\n  interval: 1s'}\n---\nObserve target.\n`,
+            `---\nwatch:\n  type: api-poll\n  url: https://cadence.example.test/${target}\n${scenario === 'invalid interval' ? '  interval: 5' : 'cadence:\n  interval: 1s'}\n---\nObserve target.\n`,
           );
         };
         define('old');
@@ -3809,7 +3810,7 @@ describe('daemon once acquisition across processes', () => {
               },
             ],
           });
-          expect(requests).toEqual([]);
+          expect(requests()).toEqual([]);
           return;
         }
 
@@ -3820,7 +3821,7 @@ describe('daemon once acquisition across processes', () => {
           scenario === 'dispatching'
             ? scenario
             : pausedStart
-              ? 'after'
+              ? 'snapshot'
               : 'before',
         );
         children.push(first);
@@ -3834,12 +3835,12 @@ describe('daemon once acquisition across processes', () => {
           expect((await second.result()).evaluatedMonitors).toEqual(
             reserved ? [] : ['api'],
           );
-          expect(requests).toEqual(reserved ? [] : ['/old']);
+          expect(requests()).toEqual(reserved ? [] : ['/old']);
           writeFileSync(gate + '.resume', '');
           expect((await first.result()).evaluatedMonitors).toEqual(
             reserved ? ['api'] : [],
           );
-          expect(requests).toEqual(['/old']);
+          expect(requests()).toEqual(['/old']);
         } else {
           const writer = new Database(dbPath);
           try {
@@ -3852,21 +3853,17 @@ describe('daemon once acquisition across processes', () => {
             writer.close();
           }
           expect((await first.result()).evaluatedMonitors).toEqual([]);
-          expect(requests).toEqual([]);
+          expect(requests()).toEqual([]);
           if (scenario === 'edited') {
             const second = runTick('00');
             children.push(second);
             expect((await second.result()).evaluatedMonitors).toEqual(['api']);
-            expect(requests).toEqual(['/new']);
+            expect(requests()).toEqual(['/new']);
           }
         }
       } finally {
         for (const { child } of children) child.kill();
-        server.closeAllConnections();
-        await Promise.allSettled([
-          ...children.map(({ closed }) => closed),
-          new Promise<void>((resolve) => server.close(() => resolve())),
-        ]);
+        await Promise.allSettled(children.map(({ closed }) => closed));
         rmSync(workspace, { recursive: true, force: true });
       }
     },

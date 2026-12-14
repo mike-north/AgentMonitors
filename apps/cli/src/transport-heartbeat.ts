@@ -1048,93 +1048,90 @@ function exactChannelBinding(
   );
 }
 
-/** Select channel bindings without touching any record’s paths in the daemon. @internal */
-export async function matchingChannelHeartbeats(
+/** Resolve one bounded batch and reuse its decisions when rereading heartbeat records. @internal */
+export async function resolveChannelHeartbeatBindings(
   records: ReadTransportHeartbeatsResult['records'],
   binding: ChannelBinding,
   matchAliases: (
     records: ChannelBinding[],
     binding: ChannelBinding,
   ) => Promise<ChannelAliasResult | undefined>,
-  signal?: AbortSignal,
-): Promise<ReadTransportHeartbeatsResult['records']> {
-  const exact = new Set<TransportHeartbeat>();
+) {
   const hinted: ChannelBinding[] = [];
   const other: ChannelBinding[] = [];
   // Resolve a spelling once even if several channel sessions share it.
-  const aliases = new Map<string, ChannelBinding>();
+  const aliases = new Set<string>();
   const key = ({ workspacePath, socketPath }: ChannelBinding) =>
     JSON.stringify([workspacePath, socketPath]);
   for (const record of records) {
-    if (record.transport !== 'channel') continue;
-    if (exactChannelBinding(record, binding)) {
-      exact.add(record);
+    if (record.transport !== 'channel' || exactChannelBinding(record, binding))
       continue;
-    }
     const id = key(record);
     if (aliases.has(id)) continue;
     const alias = {
       workspacePath: record.workspacePath,
       socketPath: record.socketPath,
     };
-    aliases.set(id, alias);
+    aliases.add(id);
     const likely =
       alias.workspacePath === binding.workspacePath ||
       alias.socketPath === binding.socketPath;
     (likely ? hinted : other).push(alias);
   }
 
-  const matches = new Set<string>();
-  const candidates = [...hinted, ...other];
-  for (let index = 0; index < candidates.length && !signal?.aborted; ) {
-    const batch = candidates.slice(index, index + MAX_CHANNEL_ALIAS_RECORDS);
-    const result = await matchAliases(batch, binding);
-    for (const match of result?.matches ?? []) {
-      const alias = batch[match];
-      if (alias) matches.add(key(alias));
-    }
-    // The unresolved suffix gets the next budget ahead of any new snapshot.
-    // With no reply, retire the first candidate from this sweep and give
-    // unrelated candidates a fresh helper and budget.
-    index += Math.min(batch.length, Math.max(1, result?.examined ?? 1));
+  const batch = [...hinted, ...other].slice(0, MAX_CHANNEL_ALIAS_RECORDS);
+  const result = batch.length ? await matchAliases(batch, binding) : undefined;
+  const decisions = new Map<string, boolean>();
+  for (const index of result?.matches ?? []) {
+    const alias = batch[index];
+    if (alias) decisions.set(key(alias), true);
   }
-
-  return records.filter(
-    (record) =>
-      record.transport === 'channel' &&
-      (exact.has(record) || matches.has(key(record))),
-  );
+  for (const index of result?.mismatches ?? []) {
+    const alias = batch[index];
+    if (alias) decisions.set(key(alias), false);
+  }
+  return (record: TransportHeartbeat, now: Date): boolean =>
+    record.transport === 'channel' &&
+    (exactChannelBinding(record, binding) ||
+      (decisions.get(key(record)) ?? !isHeartbeatStale(record, now)));
 }
 
 /**
- * Resolve aliases inside the filesystem subprocess. A batch that times out
- * stops admitting native calls and leaves its unexamined suffix for the caller.
+ * Resolve aliases inside the filesystem subprocess. Omitted indexes are unresolved.
  * The caller terminates this child if it has outstanding native calls. @internal
  */
 export async function resolveChannelBindingAliases(
   records: ChannelBinding[],
   binding: ChannelBinding,
 ): Promise<ChannelAliasResult & { abandon: boolean }> {
-  const timeout = Symbol('path lookup timed out');
-  const deferred = Symbol('path lookup deferred');
-  const realpaths = new Map<string, Promise<string | null | typeof timeout>>();
+  const unresolved = Symbol('path lookup unresolved');
+  const realpaths = new Map<
+    string,
+    Promise<string | null | typeof unresolved>
+  >();
   let outstanding = 0;
   const deadlineAt = performance.now() + CHANNEL_BINDING_LOOKUP_TIMEOUT_MS;
   let expire!: () => void;
-  const deadline = new Promise<typeof timeout>((resolve) => {
+  const deadline = new Promise<typeof unresolved>((resolve) => {
     expire = () => {
-      resolve(timeout);
+      resolve(unresolved);
     };
   });
   const timer = setTimeout(expire, CHANNEL_BINDING_LOOKUP_TIMEOUT_MS);
   const resolveNative = (absolute: string) => {
     const cached = realpaths.get(absolute);
     if (cached) return cached;
-    if (performance.now() >= deadlineAt) return timeout;
-    if (realpaths.size >= MAX_CHANNEL_REALPATHS) return deferred;
+    if (
+      performance.now() >= deadlineAt ||
+      realpaths.size >= MAX_CHANNEL_REALPATHS
+    )
+      return unresolved;
     outstanding++;
     const lookup = realpath(absolute)
-      .catch(() => null)
+      .catch((error: unknown) => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        return code === 'ENOENT' || code === 'ENOTDIR' ? null : unresolved;
+      })
       .finally(() => outstanding--);
     const result = Promise.race([lookup, deadline]);
     realpaths.set(absolute, result);
@@ -1156,10 +1153,8 @@ export async function resolveChannelBindingAliases(
   const samePath = (
     left: Awaited<ReturnType<typeof resolveWorkspace>>,
     right: Awaited<ReturnType<typeof resolveWorkspace>>,
-  ) => {
-    if (left === deferred || right === deferred) return deferred;
-    return typeof left === 'string' && left === right;
-  };
+  ) =>
+    left === unresolved || right === unresolved ? undefined : left === right;
   const match = async (record: ChannelBinding) => {
     if (record.workspacePath !== binding.workspacePath) {
       const sameWorkspace = samePath(
@@ -1184,16 +1179,15 @@ export async function resolveChannelBindingAliases(
   };
 
   const matches: number[] = [];
-  let examined = 0;
+  const mismatches: number[] = [];
   try {
-    for (const record of records) {
+    for (const [index, record] of records.entries()) {
       if (performance.now() >= deadlineAt) break;
       const result = await match(record);
-      if (result === deferred) break;
-      if (result) matches.push(examined);
-      examined++;
+      if (result === true) matches.push(index);
+      if (result === false) mismatches.push(index);
     }
-    return { matches, examined, abandon: outstanding > 0 };
+    return { matches, mismatches, abandon: outstanding > 0 };
   } finally {
     clearTimeout(timer);
   }

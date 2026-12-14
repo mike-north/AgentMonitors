@@ -9,8 +9,7 @@ export type ChannelBinding = z.infer<typeof channelBindingSchema>;
 
 export interface ChannelAliasResult {
   matches: number[];
-  /** The remaining candidates were deferred without a binding decision. */
-  examined: number;
+  mismatches: number[];
 }
 
 export const MAX_CHANNEL_ALIAS_RECORDS = 256;
