@@ -264,17 +264,19 @@ export class SourceAdmission {
     return undefined;
   }
 
+  /** Wait for a usable definition, or for the next publication after a refused pull. */
   async waitForWatchDefinition(
     scope: AdmissionScope,
     identity: AdmissionIdentity,
     signal: AbortSignal,
+    afterRevision?: symbol,
   ): Promise<void> {
     const slot = this.slot(scope);
     if (!slot) return;
     while (
       !signal.aborted &&
       slot.watch === identity &&
-      (!slot.policy || slot.poll)
+      (!slot.policy || slot.poll || slot.definitionRevision === afterRevision)
     ) {
       await new Promise<void>((resolve) => {
         const wake = () => {

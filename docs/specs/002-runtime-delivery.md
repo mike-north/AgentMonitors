@@ -1008,11 +1008,14 @@ reads the definition again. The daemon uses the isolated reader ([008 §3.4](./0
 An unchanged rescan preserves an in-flight owner. A definition edit during arming refuses a new
 poll or watcher factory, even if the earlier scan still owns the gate. An established pull watcher
 keeps its execution snapshot. The reread **MUST** match the published source scope, effective
-cadence, effective notify policy, and urgency band before the runtime requests another pull. For
-example, an edit from immediate delivery to yearly rollup delays the next pull until reconciliation
-publishes the rollup policy. `runtime/notify-boundaries.test.ts` verifies that the next observation
-enters the rollup hold. Each yielded batch still checks the current admission gate before making
-durable writes (§2.4).
+cadence, effective notify policy, and urgency band before the runtime requests another pull. If
+the reread finds an unpublished edit within the same source scope and refuses the pull, the
+watcher **MUST** release the reservation and wait for reconciliation to publish a definition or
+for the watcher to stop. While waiting, the watcher performs no filesystem rereads or acquisition
+writes. For example, an edit from immediate delivery to yearly rollup delays the next pull until
+reconciliation publishes the rollup policy. `runtime/notify-boundaries.test.ts` verifies that the
+watcher waits without rereading or rearming and that the next observation enters the rollup hold.
+Each yielded batch still checks the current admission gate before making durable writes (§2.4).
 
 After the final read, the runtime checks the reservation, gate, definition contents, and cron
 minute before calling the source. A refusal releases the reservation and restores the previous

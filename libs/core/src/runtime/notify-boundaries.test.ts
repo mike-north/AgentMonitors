@@ -16,7 +16,7 @@ import type { Database } from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createDb } from '../storage/db.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
-import { parseMonitor } from '../parser/parse-monitor.js';
+import * as monitorParser from '../parser/parse-monitor.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
   Observation,
@@ -138,7 +138,10 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
       file,
       `---\nwatch:\n  type: boundary-source\n  interval: ${interval}\nurgency: ${band}\nbaseline-strategy: incremental\n${next}---\n${body}\n`,
     );
-    const monitor = parseMonitor(readFileSync(file, 'utf8'), file).monitor;
+    const monitor = monitorParser.parseMonitor(
+      readFileSync(file, 'utf8'),
+      file,
+    ).monitor;
     if (!monitor) throw new Error('Invalid test definition');
     return monitor;
   }
@@ -231,7 +234,7 @@ function fixture(policy = DEBOUNCE, urgency = 'normal') {
       release({ done: false, value: batch });
       return settled;
     },
-    /** A batch is parked on the closed admission gate. */
+    /** The watcher is parked on an admission wait. */
     gated() {
       return sourceAdmissionFor(current.runtime)
         .snapshot()
@@ -418,6 +421,50 @@ it('waits for a rollup edit to reconcile before pulling a new batch', async () =
         ({ observation }) => observation.title,
       ),
   ).toEqual(['C']);
+});
+
+it('waits for a rollup edit without rearming or rereading until reconciliation', async () => {
+  const f = fixture('');
+  await f.watch();
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(START);
+  const count = f.current.client.prepare('SELECT total_changes()').pluck();
+  const changes = () => count.get() as number;
+  const beforeEdit = changes();
+  const parse = vi.spyOn(monitorParser, 'parseMonitorFile');
+  const nextPull = f.send({ observations: [] });
+  try {
+    f.edit(ROLLUP);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+    expect(changes() - beforeEdit).toBeLessThanOrEqual(4);
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(f.pullPending).toBe(false);
+  } finally {
+    parse.mockRestore();
+  }
+
+  expect((await f.tick()).erroredObservations).toEqual([]);
+  await nextPull;
+  await f.sendC();
+  expect(f.rows()).toEqual([]);
+  expect(f.state().notifyState.pendingRollup?.observations).toMatchObject([
+    { observation: { title: 'C' } },
+  ]);
+});
+
+it('stops a pull watcher waiting for a notify edit without reconciliation', async () => {
+  const f = fixture('');
+  const handle = await f.watch();
+  const nextPull = f.send({ observations: [] });
+  f.edit(ROLLUP);
+  await turns();
+  expect(f.gated()).toBe(true);
+
+  await handle.stop();
+  await nextPull;
+  expect(f.gated()).toBe(false);
+  expect(f.pullPending).toBe(false);
 });
 
 it('mutating an admission snapshot cannot extend the next watch batch’s debounce', async () => {

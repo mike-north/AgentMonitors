@@ -1516,7 +1516,7 @@ export interface MonitorFileAccess {
 type SourceAttempt<T> =
   | { now: Date; schedule: PollingDecision }
   | { now: Date; result: Promise<T> }
-  | { retry: true }
+  | { retryAfterRevision: symbol | undefined }
   | undefined;
 
 type DefinitionRead = ParseOutcome | undefined | typeof SUPERSEDED_DEFINITION;
@@ -6819,7 +6819,7 @@ export class AgentMonitorRuntime {
               controller.abort();
               return undefined;
             }
-            if ('retry' in attempt) return { delayMs: 1 };
+            if ('retryAfterRevision' in attempt) return attempt;
             if ('schedule' in attempt) {
               if (attempt.schedule.due) return { delayMs: 1 };
               const nowMs = attempt.now.getTime();
@@ -6833,6 +6833,15 @@ export class AgentMonitorRuntime {
           },
         );
         if (!pull) break;
+        if ('retryAfterRevision' in pull) {
+          await this.admission.waitForWatchDefinition(
+            scope,
+            identity,
+            signal,
+            pull.retryAfterRevision,
+          );
+          continue;
+        }
         if ('delayMs' in pull) {
           await this.admission.waitForWatchCadence(
             scope,
@@ -7164,8 +7173,9 @@ export class AgentMonitorRuntime {
             notifyPolicyKey(live) === notifyPolicyKey(monitor)
           : isDeepStrictEqual(live, monitor))
       ) {
+        const retryAfterRevision = this.admission.definitionRevision(scope);
         settle();
-        return { retry: true };
+        return { retryAfterRevision };
       }
       const now = new Date();
       const minute = schedulingDefaults.scheduleTickMs;
