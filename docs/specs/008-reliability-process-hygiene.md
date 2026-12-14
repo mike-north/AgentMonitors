@@ -328,7 +328,8 @@ directory or the parent directory of a file or metadata lookup. It accepts at mo
 jobs per directory and 128 across the pool. Directory keys use the requested absolute spelling.
 For example, a scan stalled through a symlink leaves scans of sibling directories eligible.
 
-An admitted job starts its one-second inactivity deadline when assigned to a child. Monitor
+An admitted job starts its one-second inactivity deadline when assigned to a child. The deadline
+uses elapsed time independently of monitor cadence, debounce, and the daemon wake interval. Monitor
 discovery reports progress as directory entries, file reads, and parses complete, and streams
 parsed results with backpressure. A scan is accepted in full when its child completes, including
 duplicate-ID detection. A progressing scan can exceed one second of total elapsed time.
@@ -352,7 +353,7 @@ eight. Each running job reserves room to retire, and admission fails when the po
 full unreaped allowance. Shutdown releases IPC and gives the signal without waiting for child exit.
 
 **Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory scopes, replacement,
-and incremental discovery), `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
+incremental discovery, and elapsed-time deadlines), `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
 (FIFO isolation and SIGTERM), `apps/cli/src/transport-heartbeat.test.ts` (binding budgets),
 `apps/cli/src/commands/daemon.test.ts` (fresh unresolved leases), and
 `libs/core/src/runtime/monitor-cadence.test.ts` (overlap, post-arm edits, and cron rollover).

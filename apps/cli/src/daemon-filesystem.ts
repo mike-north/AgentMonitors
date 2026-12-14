@@ -6,6 +6,7 @@
  */
 import { fork, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+import timers from 'node:timers';
 import { fileURLToPath } from 'node:url';
 import {
   sendVerifiedSignal,
@@ -81,9 +82,10 @@ class FilesystemPool {
   }
 
   private touch(helper: Helper, lookup: Lookup): void {
-    clearTimeout(lookup.timer);
+    timers.clearTimeout(lookup.timer);
     lookup.deadline = performance.now() + LOOKUP_INACTIVITY_MS;
-    lookup.timer = setTimeout(() => {
+    // The elapsed I/O budget is independent of the monitor scheduling clock.
+    lookup.timer = timers.setTimeout(() => {
       this.expire(helper, lookup);
     }, LOOKUP_INACTIVITY_MS);
   }
@@ -98,7 +100,7 @@ class FilesystemPool {
   }
 
   private finish(lookup: Lookup): boolean {
-    clearTimeout(lookup.timer);
+    timers.clearTimeout(lookup.timer);
     return this.pending.delete(lookup);
   }
 

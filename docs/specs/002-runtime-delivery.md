@@ -1005,8 +1005,10 @@ window closes does not backfill it.
 SQLite serializes source starts. Under the writer the runtime checks the current owner, gate, and
 durable cadence clock, then arms the reservation. After committing the reservation the runtime
 reads the definition again. The daemon uses the isolated reader ([008 §3.4](./008-reliability-process-hygiene.md)).
-An unchanged rescan preserves an in-flight owner. A change to the definition while the writer was
-waiting refuses the source start, even if the earlier scan still owns the gate.
+An unchanged rescan preserves an in-flight owner. A definition edit during arming refuses a new
+poll or watcher factory, even if the earlier scan still owns the gate. An established pull watcher
+keeps its execution snapshot and can continue with the same source scope and effective cadence.
+Its yielded batch still checks the current notify gate before making durable writes (§2.4).
 
 After the final read, the runtime checks the reservation, gate, definition contents, and cron
 minute before calling the source. A refusal releases the reservation and restores the previous

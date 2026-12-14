@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import timers from 'node:timers';
 import type { MonitorFileAccess } from '@agentmonitors/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DaemonFilesystem } from './daemon-filesystem.js';
@@ -10,6 +11,9 @@ import { DaemonFilesystem } from './daemon-filesystem.js';
 vi.mock('node:child_process', () => ({ fork: vi.fn() }));
 vi.mock('node:fs', async (importOriginal) => ({
   ...(await importOriginal<typeof fs>()),
+}));
+vi.mock('node:timers', () => ({
+  default: { setTimeout: vi.fn(), clearTimeout: vi.fn() },
 }));
 
 class Child extends EventEmitter {
@@ -36,6 +40,8 @@ describe('daemon filesystem lookup pool', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.mocked(timers.setTimeout).mockImplementation(globalThis.setTimeout);
+    vi.mocked(timers.clearTimeout).mockImplementation(globalThis.clearTimeout);
     children = [];
     vi.mocked(fork)
       .mockReset()
@@ -166,6 +172,23 @@ describe('daemon filesystem lookup pool', () => {
     child?.emit('message', { ok: true, value: [] });
     await expect(result).resolves.toEqual({ ...emptyScan, errors: [outcome] });
     expect(child?.kill).not.toHaveBeenCalled();
+  });
+
+  it('keeps the lookup deadline independent of accelerated scheduling', async () => {
+    const schedule = globalThis.setTimeout;
+    const accelerated = vi
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((callback, delay, ...args) =>
+        schedule(callback, (delay ?? 0) / 20, ...args),
+      );
+    try {
+      const result = files.scan(directory('healthy'));
+      vi.advanceTimersByTime(100);
+      children[0]?.emit('message', { ok: true, value: [] });
+      await expect(result).resolves.toEqual(emptyScan);
+    } finally {
+      accelerated.mockRestore();
+    }
   });
 
   it('discards partial results when scan progress stops', async () => {

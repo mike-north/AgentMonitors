@@ -6810,6 +6810,7 @@ export class AgentMonitorRuntime {
               undefined,
               canPull,
               () => next,
+              iterator !== undefined,
             );
             const attempt =
               acquisition instanceof Promise ? await acquisition : acquisition;
@@ -7032,6 +7033,7 @@ export class AgentMonitorRuntime {
     ephemeralSessionId: string | undefined,
     canDispatch: () => boolean,
     prepare: () => (now: Date) => T | Promise<T>,
+    continuingWatch = false,
   ): SourceAttempt<T> | Promise<SourceAttempt<T>> {
     const { workspacePath, monitorId } = scope;
     const db = storeWriter(this.store);
@@ -7097,7 +7099,8 @@ export class AgentMonitorRuntime {
     if (!armed) return undefined;
     if (!armed.start) return { now: armed.now, schedule: armed.schedule };
 
-    const cron = this.cadenceForMonitor(monitor).kind === 'cron';
+    const cadence = this.cadenceForMonitor(monitor);
+    const cron = cadence.kind === 'cron';
     const ownsReservation = () => read()?.reservation === armed.reservation;
     const finish = db.transaction((attemptedAt?: Date) => {
       if (!ownsReservation()) return;
@@ -7149,8 +7152,14 @@ export class AgentMonitorRuntime {
         settle();
         return undefined;
       }
-      // A same-target edit can wait for reconciliation without retiring its watcher.
-      if (live && !isDeepStrictEqual(live, monitor)) {
+      // An established iterator keeps its execution snapshot. Its next batch
+      // still goes through the live notify gate before it can write anything.
+      if (
+        live &&
+        !(continuingWatch
+          ? isDeepStrictEqual(this.cadenceForMonitor(live), cadence)
+          : isDeepStrictEqual(live, monitor))
+      ) {
         settle();
         return { retry: true };
       }
