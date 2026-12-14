@@ -1353,6 +1353,8 @@ function summarizeMaterializationFailures(
  * that it was re-armed (or otherwise cleared) from another connection.
  */
 const TERMINAL_RETRY_RECHECK_MS = 60_000;
+const WATCH_DEFINITION_RECHECK_INITIAL_MS = 250;
+const WATCH_DEFINITION_RECHECK_MAX_MS = 30_000;
 
 /**
  * Why retained work still blocks newer source input after a drain attempt
@@ -6733,6 +6735,7 @@ export class AgentMonitorRuntime {
     let iterator: AsyncIterator<ObservationResult> | undefined;
     let completed = false;
     let expectedSourceState = '';
+    let definitionRecheckMs = WATCH_DEFINITION_RECHECK_INITIAL_MS;
     try {
       // Startup keeps the gate closed until retained work and policy reconcile.
       await this.admission.waitForWatchDefinition(scope, identity, signal);
@@ -6834,11 +6837,13 @@ export class AgentMonitorRuntime {
         );
         if (!pull) break;
         if ('retryAfterRevision' in pull) {
-          await this.admission.waitForWatchDefinition(
-            scope,
-            identity,
-            signal,
-            pull.retryAfterRevision,
+          await this.admission.waitForWatchDefinition(scope, identity, signal, {
+            afterRevision: pull.retryAfterRevision,
+            delayMs: definitionRecheckMs,
+          });
+          definitionRecheckMs = Math.min(
+            definitionRecheckMs * 2,
+            WATCH_DEFINITION_RECHECK_MAX_MS,
           );
           continue;
         }
@@ -6851,6 +6856,7 @@ export class AgentMonitorRuntime {
           );
           continue;
         }
+        definitionRecheckMs = WATCH_DEFINITION_RECHECK_INITIAL_MS;
         const result = await pull.result;
         if (result.done) {
           completed = true;

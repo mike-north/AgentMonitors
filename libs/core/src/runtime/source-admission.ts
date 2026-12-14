@@ -1,3 +1,4 @@
+import timers from 'node:timers';
 import type { ObservationResult } from '../observation/types.js';
 import type { MonitorDefinition } from '../schema/types.js';
 
@@ -264,29 +265,45 @@ export class SourceAdmission {
     return undefined;
   }
 
-  /** Wait for a usable definition, or for the next publication after a refused pull. */
+  /** After a refused pull, also recheck when its elapsed-time delay expires. */
   async waitForWatchDefinition(
     scope: AdmissionScope,
     identity: AdmissionIdentity,
     signal: AbortSignal,
-    afterRevision?: symbol,
+    recheck?: { afterRevision: symbol | undefined; delayMs: number },
   ): Promise<void> {
     const slot = this.slot(scope);
     if (!slot) return;
-    while (
-      !signal.aborted &&
-      slot.watch === identity &&
-      (!slot.policy || slot.poll || slot.definitionRevision === afterRevision)
-    ) {
-      await new Promise<void>((resolve) => {
-        const wake = () => {
-          signal.removeEventListener('abort', wake);
-          slot.waiters.delete(wake);
-          resolve();
-        };
-        slot.waiters.add(wake);
-        signal.addEventListener('abort', wake, { once: true });
-      });
+    const wait: { expired: boolean; wake?: () => void } = { expired: false };
+    // Keep one deadline even if a rescan wakes us before a policy is usable.
+    const timer =
+      recheck &&
+      timers.setTimeout(() => {
+        wait.expired = true;
+        wait.wake?.();
+      }, recheck.delayMs);
+    try {
+      while (
+        !wait.expired &&
+        !signal.aborted &&
+        slot.watch === identity &&
+        (!slot.policy ||
+          slot.poll ||
+          (recheck && slot.definitionRevision === recheck.afterRevision))
+      ) {
+        await new Promise<void>((resolve) => {
+          const wake = () => {
+            signal.removeEventListener('abort', wake);
+            slot.waiters.delete(wake);
+            resolve();
+          };
+          wait.wake = wake;
+          slot.waiters.add(wake);
+          signal.addEventListener('abort', wake, { once: true });
+        });
+      }
+    } finally {
+      if (timer) timers.clearTimeout(timer);
     }
   }
 

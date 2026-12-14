@@ -423,7 +423,7 @@ it('waits for a rollup edit to reconcile before pulling a new batch', async () =
   ).toEqual(['C']);
 });
 
-it('waits for a rollup edit without rearming or rereading until reconciliation', async () => {
+it('backs off definition reads and rearming while waiting for a rollup edit', async () => {
   const f = fixture('');
   await f.watch();
   vi.useRealTimers();
@@ -437,8 +437,10 @@ it('waits for a rollup edit without rearming or rereading until reconciliation',
   try {
     f.edit(ROLLUP);
     await new Promise<void>((resolve) => setTimeout(resolve, 1000));
-    expect(changes() - beforeEdit).toBeLessThanOrEqual(4);
-    expect(parse).toHaveBeenCalledTimes(1);
+    // The first read and the retries at 250 ms and 750 ms fit in this window.
+    expect(changes() - beforeEdit).toBeLessThanOrEqual(8);
+    expect(parse).toHaveBeenCalled();
+    expect(parse.mock.calls.length).toBeLessThanOrEqual(3);
     expect(f.pullPending).toBe(false);
   } finally {
     parse.mockRestore();
@@ -451,6 +453,26 @@ it('waits for a rollup edit without rearming or rereading until reconciliation',
   expect(f.state().notifyState.pendingRollup?.observations).toMatchObject([
     { observation: { title: 'C' } },
   ]);
+});
+
+it('resumes an established pull watcher after a cadence edit is reverted without a tick', async () => {
+  const f = fixture('');
+  await f.watch();
+  const file = path.join(f.root, 'monitors', 'held', 'MONITOR.md');
+  const original = readFileSync(file, 'utf8');
+  const nextPull = f.send({ observations: [] });
+  writeFileSync(file, original.replace('interval: 0s', 'interval: 1s'));
+  await turns();
+  expect(f.gated()).toBe(true);
+  expect(f.pullPending).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+
+  writeFileSync(file, original);
+  vi.useRealTimers();
+  await vi.waitFor(() => expect(f.pullPending).toBe(true), { timeout: 1000 });
+  await nextPull;
+  await f.sendC();
+  expect(f.rows()).toEqual(['C']);
 });
 
 it('stops a pull watcher waiting for a notify edit without reconciliation', async () => {

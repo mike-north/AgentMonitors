@@ -1,6 +1,13 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
@@ -179,6 +186,39 @@ describe('durable monitor cadence', () => {
       ['edited'],
     );
     expect(observe).toHaveBeenCalledOnce();
+  });
+
+  it('starts a first pull watcher after a body edit is reverted without a tick', async () => {
+    const file = define('edited');
+    const original = readFileSync(file, 'utf8');
+    const watch = vi.fn(async function* () {
+      yield { observations: [] };
+    });
+    const { runtime, store } = open({ watchMode: 'pull', watch });
+    let edited = false;
+    onArm(store, () => {
+      if (edited) return;
+      edited = true;
+      writeFileSync(
+        file,
+        original.replace('Report changes.', 'Temporary body.'),
+      );
+    });
+
+    const handle = await runtime.watchMonitors(monitors, workspace);
+    try {
+      await turn();
+      expect(edited).toBe(true);
+      expect(watch).not.toHaveBeenCalled();
+      writeFileSync(file, original);
+
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(watch).toHaveBeenCalledOnce(), {
+        timeout: 1000,
+      });
+    } finally {
+      await handle.stop();
+    }
   });
 
   it('keeps a pull watcher when arming crosses into the next cron minute', async () => {
