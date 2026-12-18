@@ -7,6 +7,9 @@ description: Install Agent Monitors, author your first monitor, and see a signal
 
 ## Install
 
+Agent Monitors needs Node.js 24 or later on macOS or Linux. Native Windows is not supported;
+on Windows, install and run it inside [WSL 2](https://learn.microsoft.com/windows/wsl/install).
+
 Install the CLI globally from npm:
 
 ```bash

@@ -22,6 +22,9 @@ delivers signals into your agent sessions automatically.
 Requires **Node.js 24 or later** (`engines.node: >=24`). Node 24 is the version CI tests;
 newer majors are permitted by the range but not yet exercised in CI.
 
+Runs on **macOS and Linux**. Native Windows is not supported; on Windows, install and run it
+inside [WSL 2](https://learn.microsoft.com/windows/wsl/install).
+
 ### 1. Install the CLI
 
 ```bash
