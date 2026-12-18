@@ -706,10 +706,14 @@ daemonCommand
       .choices(['text', 'json'])
       .default('text'),
   )
+  .option(
+    '--force',
+    'Evaluate every monitor even if it is not yet due, and release held debounce batches now (for testing)',
+  )
   .action(
     async (
       monitorsDir: string,
-      options: { workspace: string; format: string },
+      options: { workspace: string; format: string; force?: boolean },
     ) => {
       try {
         const now = new Date();
@@ -722,7 +726,11 @@ daemonCommand
         // bare global default, so a directly-invoked `daemon once` agrees
         // with every other workspace-aware command.
         const dbPath = resolveWorkspaceDbPath(workspace);
-        const result = await daemonTickClient(monitorsDir, workspace, dbPath);
+        // `--force` (issue #801) bypasses the not-due check and releases held
+        // debounce batches, so a quick demo sees its event on this tick.
+        const result = await daemonTickClient(monitorsDir, workspace, dbPath, {
+          force: options.force === true,
+        });
         if (options.format === 'json') {
           console.log(JSON.stringify(result, null, 2));
           return;

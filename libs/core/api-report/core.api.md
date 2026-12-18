@@ -84,7 +84,7 @@ export class AgentMonitorRuntime {
         now?: Date;
     }): number;
     // (undocumented)
-    tick(monitorsDir: string, workspacePath?: string): Promise<RuntimeTickResult>;
+    tick(monitorsDir: string, workspacePath?: string, options?: RuntimeTickOptions): Promise<RuntimeTickResult>;
     watchMonitors(monitorsDir: string, workspacePath?: string, options?: {
         onError?: (monitorId: string, error: Error) => void;
     }): Promise<WatchHandle>;
@@ -1884,6 +1884,11 @@ export class RuntimeStore {
     verifyArtifactsAwaitingCleanup(workspacePath: string): VerifyArtifactRecord[];
     verifyArtifactsAwaitingCleanupForOwner(ownerSessionId: string): VerifyArtifactRecord[];
     withExternalEventReceipt(input: ExternalEventReceiptInput, operation: ExternalEventReceiptOperation, acceptedAt?: Date): ExternalEventReceiptDecision;
+}
+
+// @public
+export interface RuntimeTickOptions {
+    force?: boolean;
 }
 
 // @public
