@@ -3184,6 +3184,14 @@ interval. The daemon stops cleanly once the idle interval and any channel protec
 have elapsed. `--reap-after-ms` configures the idle interval (default `300000`; `0` disables idle
 reaping). This is the primary self-termination mechanism for daemons booted by `session start`.
 
+**Exit logging (issue #808):** the first stop request logs
+`AgentMon daemon stopping at <ISO time>: <reason>.` and the daemon logs
+`AgentMon daemon stopped at <ISO time>: <reason>.` once its server has closed, so a log never ends
+without saying why. The reason names an idle reap (with the elapsed window, the `--reap-after-ms`
+value and that dormant sessions do not count), `SIGINT`, `SIGTERM`, or an IPC stop request. Verified
+by the `runLoop — exit reasons are logged (issue #808)` cases in `apps/cli/src/commands/daemon.test.ts`
+and `describeIdleReap` in `apps/cli/src/reap-decision.test.ts`.
+
 **A live channel-transport heartbeat counts as activity (issue #435 Option A).** A channel server (`agentmonitors channel serve`, [006 §12](./006-agent-integration.md)) is the push surface for an **idle** agent — it delivers monitor events into a session that is no longer prompting, and so fires no hooks. Without this exemption those two contracts compose to "push works only while the session is active enough not to need it": the idle session goes dormant, the active-session count reaches zero, the daemon reaps ~`reap-after-ms` later, monitors stop ticking, and the channel is permanently silent exactly when it is needed (issue #435). So the reaper additionally treats a workspace as active — resetting the idle clock, exactly as an open session does — whenever a **non-stale** `channel` heartbeat exists for it. Precisely:
 
 - A matching channel heartbeat counts as activity for its declared TTL, capped at 90 seconds.
