@@ -276,7 +276,7 @@ const eventsAckCommand = eventsCommand
             // it, so the store path acknowledges only the ids it is given.
             if (ids === undefined) {
               throw new Error(
-                'With no daemon reachable, `events ack` needs --event-ids: name the events you handled (from `events list --unread`).',
+                'Nothing acknowledged: with no daemon reachable, `events ack` needs --event-ids naming the events you handled (from `events list --unread`).',
               );
             }
             runtime.acknowledgeSession(options.session, ids);

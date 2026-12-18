@@ -48,6 +48,16 @@ export type ManualCommandVia = 'daemon' | 'in-process';
 export const IN_PROCESS_STORE_NOTICE =
   'No daemon running — used the persisted store for this workspace directly.';
 
+/**
+ * The store path was refused because a daemon answers for the workspace. A
+ * transport-level diagnostic: reported on stderr as text even with
+ * `--format json`, like every other manual-command transport failure (005 §17).
+ * @internal
+ */
+export class StoreFallbackRefusedError extends Error {
+  override readonly name = 'StoreFallbackRefusedError';
+}
+
 /** Which workspace's store a fallback may use, and how the caller chose it. @internal */
 export interface StoreFallbackTarget {
   /** Absolute workspace path whose persisted store answers with no daemon. */
@@ -92,7 +102,7 @@ export async function withInProcessStoreFallback<T>(
     if (socketNamed && !target.explicitWorkspace) throw error;
     const ownSocket = workspaceOwnSocket(target.workspacePath);
     if (error.socketPath !== ownSocket && (await daemonAvailable(ownSocket))) {
-      throw new Error(
+      throw new StoreFallbackRefusedError(
         `No daemon answered at ${error.socketPath ?? 'the requested socket'}, but a daemon is running for workspace ${target.workspacePath} at ${ownSocket}. Not using the persisted store behind it; run the command against that daemon (omit --socket).`,
         { cause: error },
       );

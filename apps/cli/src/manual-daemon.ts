@@ -7,6 +7,7 @@ import {
   resolveSocketPath,
 } from './daemon-ipc.js';
 import { reportError } from './output.js';
+import { StoreFallbackRefusedError } from './manual-store-fallback.js';
 import { readLocalState } from './local-state.js';
 import { workspacePaths } from './workspace-paths.js';
 
@@ -92,6 +93,10 @@ export function reportManualDaemonError(
   json: boolean,
   mutation?: ManualDaemonMutation,
 ): void {
+  if (error instanceof StoreFallbackRefusedError) {
+    reportError(error.message, false);
+    return;
+  }
   if (!(error instanceof DaemonConnectionError)) {
     reportError(error instanceof Error ? error.message : String(error), json);
     return;

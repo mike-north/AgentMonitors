@@ -384,6 +384,20 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
     ]);
     expect(received).toEqual(['ping']);
     expect(result.exitCode).toBe(1);
+    // A transport diagnostic: stderr text even with --format json.
+    const json = await agentmonitors([
+      'session',
+      'list',
+      '--workspace',
+      root,
+      '--socket',
+      path.join(root, 'elsewhere.sock'),
+      '--format',
+      'json',
+    ]);
+    expect(json.exitCode).toBe(1);
+    expect(json.stdout).toBe('');
+    expect(json.stderr).toContain('a daemon is running for workspace');
     expect(result.stderr).toContain(
       `a daemon is running for workspace ${root} at ${socketPath}`,
     );
