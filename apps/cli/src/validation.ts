@@ -1,5 +1,8 @@
 import { existsSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { reportError } from './output.js';
+
+const MONITOR_FILE_NAME = 'MONITOR.md';
 
 /**
  * Validate that a path exists and is a directory.
@@ -29,32 +32,36 @@ export function requireDirectory(dirPath: string, json: boolean): boolean {
 }
 
 /**
- * Validate that a path exists and is a single file (not a directory).
- * Reports an error (text or JSON) and sets exit code 1 on failure. Symmetric
- * counterpart to {@link requireDirectory}: `validate` takes a directory and
- * redirects a file argument to `monitor test`; `monitor test` takes a single
- * `MONITOR.md` file and redirects a directory argument to `validate` (issue
- * #338, item 6) rather than surfacing a raw `EISDIR` read error.
+ * Resolve the `MONITOR.md` file a `monitor test` argument names. Accepts
+ * either the file itself or the monitor's folder (the folder name is the
+ * monitor ID, so the folder is the natural argument — issue #800). A folder
+ * that does not directly contain a `MONITOR.md` file is rejected with a
+ * redirect to `validate`, the symmetric command for a whole directory, rather
+ * than a raw `EISDIR` read error (issue #338, item 6). Reports an error (text
+ * or JSON) and sets exit code 1 on failure.
  *
- * @returns `true` if the path is a valid file, `false` otherwise.
+ * @returns the path of the monitor file to read, or `undefined` on failure.
  */
-export function requireFile(filePath: string, json: boolean): boolean {
+export function resolveMonitorFile(
+  filePath: string,
+  json: boolean,
+): string | undefined {
   if (!existsSync(filePath)) {
     reportError(`Monitor file not found: ${filePath}`, json);
-    return false;
+    return undefined;
   }
   try {
-    if (statSync(filePath).isDirectory()) {
-      reportError(
-        `"${filePath}" is a directory, not a file. Pass a single MONITOR.md file. To validate a whole directory, use: agentmonitors validate '${filePath}'`,
-        json,
-      );
-      return false;
-    }
+    if (!statSync(filePath).isDirectory()) return filePath;
+    const candidate = join(filePath, MONITOR_FILE_NAME);
+    if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+    reportError(
+      `"${filePath}" is a directory with no ${MONITOR_FILE_NAME} file. Pass a monitor's folder or its ${MONITOR_FILE_NAME} file. To validate a whole directory of monitors, use: agentmonitors validate '${filePath}'`,
+      json,
+    );
+    return undefined;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     reportError(`Cannot access "${filePath}": ${msg}`, json);
-    return false;
+    return undefined;
   }
-  return true;
 }

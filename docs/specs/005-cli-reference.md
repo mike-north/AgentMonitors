@@ -342,7 +342,7 @@ If no monitors are found: prints `No monitors found.`
 
 If a file path (rather than a directory) is passed: prints an error to stderr naming
 `agentmonitors monitor test` as the symmetric command for single-file testing, and exits 1
-(`monitor test` redirects the other direction for a directory argument — §6).
+(`monitor test` redirects the other direction for a directory with no `MONITOR.md` of its own — §6).
 
 **JSON format (`--format json`):**
 
@@ -466,7 +466,7 @@ Rows written through the removed `InboxService` API are available in SQLite afte
 
 ### Purpose
 
-Reads a single `MONITOR.md` file, resolves its source, and runs a live observation cycle to verify configuration without writing to the database. For stateful sources (`source.stateful === true`), automatically runs a second observation after 100 ms to demonstrate change detection.
+Reads a single `MONITOR.md` file (given directly or as the monitor's folder), resolves its source, and runs a live observation cycle to verify configuration without writing to the database. For stateful sources (`source.stateful === true`), automatically runs a second observation after 100 ms to demonstrate change detection.
 
 ### Source configuration validation
 
@@ -487,10 +487,10 @@ HTTP/file sentinels before `monitor test` error-output assertions, with valid so
 agentmonitors monitor test <path> [options]
 ```
 
-| Argument / Flag     | Type                  | Default | Description                        |
-| ------------------- | --------------------- | ------- | ---------------------------------- |
-| `<path>`            | positional (required) | —       | Path to a single `MONITOR.md` file |
-| `--format <format>` | choices               | `text`  | Output format: `text`, `json`      |
+| Argument / Flag     | Type                  | Default | Description                                 |
+| ------------------- | --------------------- | ------- | ------------------------------------------- |
+| `<path>`            | positional (required) | —       | A monitor's folder or its `MONITOR.md` file |
+| `--format <format>` | choices               | `text`  | Output format: `text`, `json`               |
 
 ### Output
 
@@ -506,10 +506,16 @@ agentmonitors monitor test <path> [options]
   Absent/null initial state fails with `Observation failed: Stateful source "<sourceName>" returned no baseline state.`
   The `no-files-matched` diagnostic above takes precedence over this guard.
 - Prints observation titles and snapshots.
-- If a directory (rather than a single file) is passed: prints an error to stderr naming
-  `agentmonitors validate` as the symmetric command for a whole directory, and exits 1 — instead of
-  a raw `EISDIR` read error (issue #338 item 6; the shared `requireFile()` helper mirrors
-  `validate`'s own `requireDirectory()` file-vs-directory redirect, §3).
+- If a monitor's folder is passed (a directory that directly contains a `MONITOR.md` file), that
+  file is tested, exactly as if its path had been passed — the folder name is the monitor ID, and
+  `validate`/`scan` take directories, so the folder is the natural argument (issue #800). The path is resolved
+  against the working directory before the monitor id is derived, so `monitor test .` (or a bare
+  `MONITOR.md`) run from inside the monitor's folder works.
+- If any other directory is passed (one with no `MONITOR.md` of its own, such as a monitors root):
+  prints an error to stderr naming `agentmonitors validate` as the symmetric command for a whole
+  directory, and exits 1 — instead of a raw `EISDIR` read error (issue #338 item 6; the shared
+  `resolveMonitorFile()` helper mirrors `validate`'s own `requireDirectory()` file-vs-directory
+  redirect, §3).
 
 **JSON format (`--format json`):**
 
