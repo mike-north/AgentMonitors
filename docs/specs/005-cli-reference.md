@@ -46,6 +46,17 @@ Commands divide into two transport modes:
 
 **`daemon once` is notable:** although it lives under the `daemon` command group, its implementation in `runtime-client.ts` (`daemonTickClient`) calls `createRuntime()` and `runtime.tick()` directly without using the socket. It is a single-tick in-process run, not a socket call. This is consistent with [002-runtime-delivery.md](./002-runtime-delivery.md).
 
+**`session open/close/list` and `events list/ack` are socket-first with a no-daemon store path (_current_, issue #802):** each round-trips the daemon socket when one accepts the connection. When **no daemon accepted the connection** (`DaemonConnectionError` with `requestSent === false`), the command runs the **same** core method (`openSession`, `closeSession`, `listSessions`, `listEvents`, `acknowledgeSession`) in-process against the workspace's persisted store, resolved by `resolveWorkspaceDbPath()` for `--workspace` (default: `CLAUDE_PROJECT_DIR`, else the current directory; `session open` defaults to the current directory, so run a headless consumer from the workspace or pass `--workspace` to every command), and prints `No daemon running — used the persisted store for this workspace directly.` on **stderr**, so stdout stays exactly the command's output (`--format json` and `--format id` remain parseable). A daemon's refusal is reported as before. Two guards keep the store path from acting on the wrong store or behind a live daemon: a socket named by `--socket` or `AGENTMONITORS_SOCKET` **without** `--workspace` names a daemon, not a store, so with that daemon down the command keeps the no-daemon diagnostic (exit 1); and when the contacted socket is not the workspace's own, the workspace's own socket is probed first and a daemon answering there refuses the store path (exit 1). Neither guard sees a daemon bound to another socket over the same database, or one that starts between the probe and the write. So the one write whose safety depends on a daemon's memory is refused on the store path: a bare `events ack` (no `--event-ids`) skips rows leased by in-flight delivery reservations (issue #300), which exist only in a live daemon's memory, so with no daemon reachable `events ack` requires `--event-ids` (exit 1 otherwise, nothing acknowledged). Because these commands now succeed with no daemon, they are not a liveness probe; use `daemon status`. A request a daemon **received** but never answered (`requestSent === true`) is reported as an unknown outcome (exit 3) and is **never** applied in-process, because the daemon may already have applied it — the same rule as `monitor retry`. This is the headless consumer path: with no resident process, a timer runs `daemon once`, which projects new events into every lead session of the workspace, then the consumer reads and acknowledges its own session's unread events:
+
+```bash
+SESSION=$(agentmonitors session open --host-session-id ci-watcher --format id)  # idempotent: resumes the same session
+agentmonitors daemon once
+agentmonitors events list --session "$SESSION" --unread --format json  # act on each event …
+agentmonitors events ack --session "$SESSION" --event-ids "$HANDLED_IDS"
+```
+
+The consumer acknowledges exactly the ids it handled. Unacknowledged events stay unread across runs, so a consumer that crashes before `events ack` sees them again on its next run. A headless session that is not reopened goes dormant after the inactivity threshold (002 §6.2); re-running `session open` with the same host session id each run resumes the same session and keeps it active. Covered by `apps/cli/src/commands/headless-consumer.integration.test.ts`.
+
 **`monitor history` and `monitor explain` are socket-first but degrade gracefully:** both round-trip the daemon socket when one is reachable, but on a genuine connection failure they fall back to reading the persisted SQLite store **in-process** (via `daemonStatus`-style `createRuntime()` calls — `listObservationHistoryInProcess` / `explainMonitorInProcess` in `runtime-client.ts`). This keeps read-only diagnosis working after `daemon once` with no daemon running (#150). See their sections in §6 for the banner and remediation semantics.
 
 ### Socket path resolution
@@ -1478,7 +1489,7 @@ Resolves the socket the same workspace-aware way `daemon status` does (issue #33
 ## §10 `session` — Manage agent sessions
 
 **Source:** `apps/cli/src/commands/session.ts`
-**Status:** Fully implemented. All subcommands route through the daemon socket.
+**Status:** Fully implemented. `open`, `close` and `list` route through the daemon socket, with the no-daemon store path described under "In-process vs. socket commands" (issue #802). `start` and `end` are hook lifecycle commands and keep their own daemon handling.
 
 ### §10.1 `session open`
 
@@ -1496,7 +1507,7 @@ agentmonitors session open --host-session-id <id> [options]
 | `--role <role>`            | choices           | `lead`                    | `lead`, `subagent`                                                                                                                                                                                                                                               |
 | `--format <format>`        | choices           | `text`                    | `text`, `json`, `id`                                                                                                                                                                                                                                             |
 
-Calls `claudeCodeAdapter.createSessionInput()` before sending to the daemon (`session.open` IPC method).
+Calls `claudeCodeAdapter.createSessionInput()` before sending to the daemon (`session.open` IPC method). With no daemon accepting the connection, the same input opens (or resumes) the session in the workspace's persisted store, so the next `daemon once` projects into it.
 
 **Text output:**
 
@@ -1522,11 +1533,12 @@ AGENTMON_SESSION_ID=$(agentmonitors session open --host-session-id "$HOST_ID" --
 agentmonitors session close <sessionId> [options]
 ```
 
-| Argument / Flag     | Type                  | Default          | Description             |
-| ------------------- | --------------------- | ---------------- | ----------------------- |
-| `<sessionId>`       | positional (required) | —                | AgentMon session id     |
-| `--socket <path>`   | string                | resolved default | Unix domain socket path |
-| `--format <format>` | choices               | `text`           | `text`, `json`          |
+| Argument / Flag      | Type                  | Default                                               | Description                                                              |
+| -------------------- | --------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
+| `<sessionId>`        | positional (required) | —                                                     | AgentMon session id                                                      |
+| `--socket <path>`    | string                | resolved default                                      | Unix domain socket path                                                  |
+| `--workspace <path>` | string                | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store holds the session (issue #802) |
+| `--format <format>`  | choices               | `text`                                                | `text`, `json`                                                           |
 
 Marks the session dormant (`session.close` IPC method).
 
@@ -1540,10 +1552,11 @@ Marks the session dormant (`session.close` IPC method).
 agentmonitors session list [options]
 ```
 
-| Flag                | Type    | Default          | Description             |
-| ------------------- | ------- | ---------------- | ----------------------- |
-| `--socket <path>`   | string  | resolved default | Unix domain socket path |
-| `--format <format>` | choices | `text`           | `text`, `json`          |
+| Flag                 | Type    | Default                                               | Description                                                    |
+| -------------------- | ------- | ----------------------------------------------------- | -------------------------------------------------------------- |
+| `--socket <path>`    | string  | resolved default                                      | Unix domain socket path                                        |
+| `--workspace <path>` | string  | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store to read (issue #802) |
+| `--format <format>`  | choices | `text`                                                | `text`, `json`                                                 |
 
 **Text output:** one line per session: `<id>  <status>  <agentIdentity>  <workspacePath | "(global)">`
 
@@ -1642,7 +1655,7 @@ enabled, the daemon stops at a tick once both deadlines have elapsed. See [§9.2
 ## §11 `events` — Query or acknowledge runtime events
 
 **Source:** `apps/cli/src/commands/events.ts`
-**Status:** Fully implemented. All subcommands route through the daemon socket.
+**Status:** Fully implemented. Both subcommands route through the daemon socket, with the no-daemon store path described under "In-process vs. socket commands" (issue #802).
 
 ### §11.1 `events list`
 
@@ -1650,17 +1663,18 @@ enabled, the daemon stops at a tick once both deadlines have elapsed. See [§9.2
 agentmonitors events list --session <id> [options]
 ```
 
-| Flag                  | Type                | Default          | Description                                          |
-| --------------------- | ------------------- | ---------------- | ---------------------------------------------------- |
-| `--session <id>`      | string (required)   | —                | AgentMon session id                                  |
-| `--socket <path>`     | string              | resolved default | Unix domain socket path                              |
-| `--monitor <id>`      | string              | —                | Filter by monitor id                                 |
-| `--urgency <urgency>` | choices             | —                | `low`, `normal`, `high`                              |
-| `--tag <tag>`         | string (repeatable) | `[]`             | Filter by tag; may be specified multiple times       |
-| `--scope <pairs>`     | string              | —                | Scope filters as `key=value,key2=value2`             |
-| `--unread`            | boolean flag        | —                | Only unread events (unacknowledged — see note below) |
-| `--since-baseline`    | boolean flag        | —                | Only events since the session baseline               |
-| `--format <format>`   | choices             | auto (see §1)    | `toon`, `json`, `text`                               |
+| Flag                  | Type                | Default                                               | Description                                                              |
+| --------------------- | ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
+| `--session <id>`      | string (required)   | —                                                     | AgentMon session id                                                      |
+| `--socket <path>`     | string              | resolved default                                      | Unix domain socket path                                                  |
+| `--workspace <path>`  | string              | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store holds the session (issue #802) |
+| `--monitor <id>`      | string              | —                                                     | Filter by monitor id                                                     |
+| `--urgency <urgency>` | choices             | —                                                     | `low`, `normal`, `high`                                                  |
+| `--tag <tag>`         | string (repeatable) | `[]`                                                  | Filter by tag; may be specified multiple times                           |
+| `--scope <pairs>`     | string              | —                                                     | Scope filters as `key=value,key2=value2`                                 |
+| `--unread`            | boolean flag        | —                                                     | Only unread events (unacknowledged — see note below)                     |
+| `--since-baseline`    | boolean flag        | —                                                     | Only events since the session baseline                                   |
+| `--format <format>`   | choices             | auto (see §1)                                         | `toon`, `json`, `text`                                                   |
 
 **`--session` discovery (issue #420 P2).** `--session` is required, but a manual/no-docs user has
 no obvious way to find an id from the bare `error: required option '--session <id>' not specified`
@@ -1737,11 +1751,12 @@ list. Malformed cells never match `--tag`.
 agentmonitors events ack --session <id> [options]
 ```
 
-| Flag                | Type              | Default          | Description                                       |
-| ------------------- | ----------------- | ---------------- | ------------------------------------------------- |
-| `--session <id>`    | string (required) | —                | AgentMon session id                               |
-| `--socket <path>`   | string            | resolved default | Unix domain socket path                           |
-| `--event-ids <ids>` | string            | —                | Comma-separated event ids; omit to ack all unread |
+| Flag                 | Type              | Default                                               | Description                                                              |
+| -------------------- | ----------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
+| `--session <id>`     | string (required) | —                                                     | AgentMon session id                                                      |
+| `--socket <path>`    | string            | resolved default                                      | Unix domain socket path                                                  |
+| `--workspace <path>` | string            | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store holds the session (issue #802) |
+| `--event-ids <ids>`  | string            | —                                                     | Comma-separated event ids; omit to ack all unread                        |
 
 Prints `Acknowledged events.` on success. No `--format` flag; error output goes to stderr.
 
@@ -3270,14 +3285,14 @@ static health checks — it proves the _dynamic_ delivery path the checks can't 
 
 ### General conventions
 
-| Condition                                                           | Exit code                        | Output target                                       |
-| ------------------------------------------------------------------- | -------------------------------- | --------------------------------------------------- |
-| Success                                                             | `0`                              | —                                                   |
-| Validation/argument error                                           | `1` (via `process.exitCode = 1`) | stderr (text) or stdout (JSON `{ "error": "..." }`) |
-| Nine manual socket commands: connection failed before request write | `1`                              | stderr                                              |
-| Nine manual socket commands: request written, no reply              | `3`                              | stderr                                              |
-| Unknown source / parse failure                                      | `1`                              | stderr or JSON error                                |
-| Placeholder command invoked                                         | `1`                              | stderr                                              |
+| Condition                                                           | Exit code                                                                      | Output target                                       |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------- |
+| Success                                                             | `0`                                                                            | —                                                   |
+| Validation/argument error                                           | `1` (via `process.exitCode = 1`)                                               | stderr (text) or stdout (JSON `{ "error": "..." }`) |
+| Nine manual socket commands: connection failed before request write | `1`, or `0` when a session/event command used the persisted store (issue #802) | stderr                                              |
+| Nine manual socket commands: request written, no reply              | `3`                                                                            | stderr                                              |
+| Unknown source / parse failure                                      | `1`                                                                            | stderr or JSON error                                |
+| Placeholder command invoked                                         | `1`                                                                            | stderr                                              |
 
 ### Error output routing
 
@@ -3288,7 +3303,10 @@ The usual `reportError()` (`apps/cli/src/output.ts`) routing for commands that s
 
 For manual socket commands (`session open|close|list`, `events ack|list`, `hook claim`, and
 `watch declare|cancel|list`), transport failures always use stderr text, even with `--format json`.
-Before a request is written, the existing workspace-daemon remediation is unchanged (exit 1).
+Before a request is written, `hook claim` and `watch declare|cancel|list` keep the existing
+workspace-daemon remediation (exit 1); `session open|close|list` and `events ack|list` instead use
+the workspace's persisted store, unless a guard in "In-process vs. socket commands" refuses it, in
+which case they also exit 1 (issue #802).
 After a request is written, a timeout, socket error or close without a reply exits 3:
 
 Mutations print the following message. Action labels are `Session open`, `Session close`,
