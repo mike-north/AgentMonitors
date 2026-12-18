@@ -7458,11 +7458,11 @@ describe('monitor test', () => {
     expect(parsed.error).toContain('Monitor file not found');
   });
 
-  // Issue #338 item 6: `monitor test` takes a single MONITOR.md file; passing
-  // a directory used to surface a raw `EISDIR` read error. It must redirect
-  // to the symmetric command (`validate`) instead, mirroring `validate`'s own
-  // file-vs-directory redirect.
-  it('redirects to `validate` when given a directory instead of a single file', () => {
+  // Issue #338 item 6: passing a directory used to surface a raw `EISDIR`
+  // read error. A directory with no MONITOR.md of its own (e.g. a whole
+  // monitors root) must redirect to the symmetric command (`validate`),
+  // mirroring `validate`'s own file-vs-directory redirect.
+  it('redirects to `validate` when given a directory with no MONITOR.md', () => {
     const dir = path.join(tempDir, 'monitor-test-on-dir');
     const monitorsDir = path.join(dir, 'monitors');
     mkdirSync(monitorsDir, { recursive: true });
@@ -7471,7 +7471,7 @@ describe('monitor test', () => {
     const result = run(['monitor', 'test', monitorsDir]);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).not.toContain('EISDIR');
-    expect(result.stderr).toContain('is a directory, not a file');
+    expect(result.stderr).toContain('is a directory with no MONITOR.md file');
     expect(result.stderr).toContain('agentmonitors validate');
     expect(result.stderr).toContain(monitorsDir);
 
@@ -7503,6 +7503,36 @@ describe('monitor test', () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('Baseline established');
     expect(result.stdout).toContain('fingerprint');
+  });
+
+  // Issue #800: the monitor ID is its folder name and `validate`/`scan` take
+  // directories, so a monitor's folder is the natural argument. Given a folder
+  // that contains MONITOR.md, `monitor test` tests that file.
+  it("tests a monitor when given the monitor's folder", () => {
+    const dir = path.join(tempDir, 'monitor-test-folder');
+    const monitorsDir = path.join(dir, 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    run(['init', 'fp-folder', '--dir', monitorsDir], dir);
+
+    const monitorDir = path.join(monitorsDir, 'fp-folder');
+    writeFileSync(
+      path.join(monitorDir, 'index.ts'),
+      'export const value = 1;\n',
+    );
+
+    const result = run(['monitor', 'test', monitorDir]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).not.toContain('is a directory');
+    expect(result.stdout).toContain('Baseline established');
+
+    const jsonResult = run(['monitor', 'test', monitorDir, '--format', 'json']);
+    expect(jsonResult.exitCode).toBe(0);
+    const parsed = JSON.parse(jsonResult.stdout) as {
+      source: string;
+      baseline: boolean;
+    };
+    expect(parsed.source).toBe('file-fingerprint');
+    expect(parsed.baseline).toBe(true);
   });
 
   it('returns JSON output for a valid monitor', () => {

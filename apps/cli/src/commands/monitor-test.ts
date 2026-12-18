@@ -28,7 +28,7 @@ import {
   type IntegerOptionInput,
   parseIntegerOptions,
 } from '../integer-option.js';
-import { requireFile } from '../validation.js';
+import { resolveMonitorFile } from '../validation.js';
 import { appendErrorHints } from '../command-hints.js';
 import { monitorRetryCommand } from './monitor-retry.js';
 import { renderToon, resolveFormat } from '../toon-format.js';
@@ -417,16 +417,17 @@ async function handleStatefulSource(
 monitorTestCommand
   .command('test')
   .description('Dry-run a monitor observation source')
-  .argument('<path>', 'Path to MONITOR.md file')
+  .argument('<path>', "Path to a monitor's folder or its MONITOR.md file")
   .addOption(
     new Option('--format <format>', 'Output format')
       .choices(['text', 'json'])
       .default('text'),
   )
-  .action(async (filePath: string, options: { format: string }) => {
+  .action(async (pathArg: string, options: { format: string }) => {
     const json = options.format === 'json';
 
-    if (!requireFile(filePath, json)) return;
+    const filePath = resolveMonitorFile(pathArg, json);
+    if (filePath === undefined) return;
 
     let content: string;
     try {
