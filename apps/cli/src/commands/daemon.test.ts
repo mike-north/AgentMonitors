@@ -242,6 +242,79 @@ describe('runLoop — idle-reaping errors do not crash the daemon (issue #398)',
   });
 });
 
+describe('runLoop — exit reasons are logged (issue #808)', () => {
+  function stoppingLines(logSpy: { mock: { calls: unknown[][] } }): string[] {
+    return logSpy.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.startsWith('AgentMon daemon stop'));
+  }
+
+  it('logs the idle reap, its window and the setting that disables it', async () => {
+    const dir = tempDir();
+    const socketPath = path.join(dir, 'agentmon.sock');
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    // A session that has already gone dormant: the field case from #808,
+    // where the only session stopped counting as active.
+    const listSessions = AgentMonitorRuntime.prototype.listSessions;
+    let seeded = false;
+    vi.spyOn(AgentMonitorRuntime.prototype, 'listSessions').mockImplementation(
+      function (this: AgentMonitorRuntime) {
+        if (!seeded) {
+          seeded = true;
+          const session = this.openSession({
+            adapter: 'claude-code',
+            hostSessionId: 'headless-watcher',
+            agentIdentity: 'claude',
+            workspacePath: dir,
+            hookStatePath: path.join(dir, 'hook-state.json'),
+          });
+          this.closeSession(session.id);
+        }
+        return listSessions.call(this);
+      },
+    );
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {
+      // Captured below.
+    });
+
+    await runLoop(dir, dir, 20, socketPath, 1, ':memory:');
+
+    const lines = stoppingLines(logSpy);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(
+      /^AgentMon daemon stopping at \d{4}-\d{2}-\d{2}T[^ ]+Z: idle reap: no active session \(dormant sessions do not count\) and no attached channel in this workspace for 0s \(--reap-after-ms 1; pass --reap-after-ms 0 to keep the daemon running\)\.$/,
+    );
+    expect(lines[1]).toMatch(/^AgentMon daemon stopped at .+Z: idle reap: /);
+  });
+
+  it('logs an IPC stop request as the reason', async () => {
+    const dir = tempDir();
+    const socketPath = path.join(dir, 'agentmon.sock');
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {
+      // Captured below.
+    });
+
+    const loop = runLoop(dir, dir, 20, socketPath, 0, ':memory:');
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !(await daemonAvailable(socketPath))) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await callDaemon('stop', {}, { socketPath });
+    await loop;
+
+    const lines = stoppingLines(logSpy);
+    expect(lines).toEqual([
+      expect.stringMatching(
+        /^AgentMon daemon stopping at .+Z: stop requested over IPC \(daemon stop\)\.$/,
+      ),
+      expect.stringMatching(
+        /^AgentMon daemon stopped at .+Z: stop requested over IPC \(daemon stop\)\.$/,
+      ),
+    ]);
+  });
+});
+
 describe('runLoop — reap registry scan runs only when the lease could matter', () => {
   /** Observe real registry reads after a full loop iteration with a lead session open. */
   async function observeRegistryReads(reapAfterMs: number): Promise<number> {

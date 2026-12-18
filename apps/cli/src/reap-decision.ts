@@ -117,3 +117,24 @@ export function shouldReap(s: ShouldReapInput): ShouldReapOutput {
     nextHasSeenSession: s.hasSeenSession,
   };
 }
+
+/**
+ * The exit reason the daemon logs when idle reaping stops it (issue #808).
+ * It names the rule and the setting so a log that ends here explains itself.
+ */
+export function describeIdleReap(
+  reapAfterMs: number,
+  hasSeenSession: boolean,
+): string {
+  const window = hasSeenSession
+    ? reapAfterMs
+    : Math.max(reapAfterMs, BOOT_GRACE_MS);
+  const seconds = String(Math.round(window / 1000));
+  const cause = hasSeenSession
+    ? 'no active session (dormant sessions do not count) and no attached channel'
+    : 'no session ever opened and no attached channel';
+  return (
+    `idle reap: ${cause} in this workspace for ${seconds}s ` +
+    `(--reap-after-ms ${String(reapAfterMs)}; pass --reap-after-ms 0 to keep the daemon running)`
+  );
+}

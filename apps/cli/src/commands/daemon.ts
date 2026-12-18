@@ -34,7 +34,11 @@ import {
   type DaemonStatusResult,
 } from '../daemon-ipc.js';
 import { daemonStatusClient, daemonTickClient } from '../runtime-client.js';
-import { shouldReap, BOOT_GRACE_MS } from '../reap-decision.js';
+import {
+  shouldReap,
+  BOOT_GRACE_MS,
+  describeIdleReap,
+} from '../reap-decision.js';
 import { ChannelReapLease } from '../channel-reap-lease.js';
 import {
   initializeTransportRegistry,
@@ -436,7 +440,16 @@ async function runOwnedLoop(
     daemonSocketPath: socketPath,
     controlSocketPath: codexControlSocketPath(),
   });
-  const stop = () => {
+  // The first stop request names why the daemon exits (issue #808): an idle
+  // reap, a signal or an IPC stop must never end the log without a reason.
+  let stopReason: string | undefined;
+  const stop = (reason: string) => {
+    if (stopReason === undefined) {
+      stopReason = reason;
+      console.log(
+        `AgentMon daemon stopping at ${new Date().toISOString()}: ${reason}.`,
+      );
+    }
     stopping = true;
     shutdown.abort();
     void codex.close().catch(() => {
@@ -451,7 +464,9 @@ async function runOwnedLoop(
     reapAfterMs,
     observationLoop: { monitorsDir, workspacePath, pollMs },
     codexDeliveryStatus: (session) => codex.status(session),
-    onStop: stop,
+    onStop: () => {
+      stop('stop requested over IPC (daemon stop)');
+    },
   });
   const isStoppingRequested = () => stopping;
 
@@ -459,8 +474,14 @@ async function runOwnedLoop(
   let hasSeenSession = false;
   const channelLease = new ChannelReapLease();
 
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
+  const onSigint = () => {
+    stop('received SIGINT');
+  };
+  const onSigterm = () => {
+    stop('received SIGTERM');
+  };
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
   await server.listen();
   console.log(`AgentMon daemon listening on ${socketPath}`);
   const pollCodex = () => {
@@ -648,7 +669,7 @@ async function runOwnedLoop(
         idleSince = decision.nextIdleSince;
         hasSeenSession = decision.nextHasSeenSession;
         if (decision.reap) {
-          stop();
+          stop(describeIdleReap(reapAfterMs, hasSeenSession));
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -670,8 +691,8 @@ async function runOwnedLoop(
     }
   } finally {
     clearInterval(codexTimer);
-    process.off('SIGINT', stop);
-    process.off('SIGTERM', stop);
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
     try {
       await codex.close();
     } finally {
@@ -679,6 +700,9 @@ async function runOwnedLoop(
         if (watchHandle) await watchHandle.stop();
       } finally {
         await server.close();
+        console.log(
+          `AgentMon daemon stopped at ${new Date().toISOString()}: ${stopReason ?? 'run loop ended'}.`,
+        );
       }
     }
   }
