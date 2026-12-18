@@ -10,6 +10,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   collectEnvironment,
+  databasePathProblem,
   directoryCreationProblem,
   environmentSystem,
   lookupExecutable,
@@ -197,23 +198,23 @@ describe('environment report', () => {
     ).toBe(bin);
   });
 
-  it('names a database directory that cannot be created and fails on it', () => {
+  it('names a database path that cannot be opened or created and fails on it', () => {
     const report = collectEnvironment({
       ...clean,
       dbPath: '/home/user/.local/share/agentmonitors/inbox.db',
-      directoryProblem: (dir) =>
-        dir === '/home/user/.local/share/agentmonitors'
+      databaseProblem: (dbPath) =>
+        dbPath === '/home/user/.local/share/agentmonitors/inbox.db'
           ? '/home/user/.local is a symbolic link to /missing, which does not exist'
-          : 'unexpected directory',
+          : 'unexpected path',
     });
     expect(report.findings).toContainEqual({
-      code: 'state-directory-unusable',
+      code: 'database-path-unusable',
       detail:
-        'The directory for database /home/user/.local/share/agentmonitors/inbox.db cannot be created: /home/user/.local is a symbolic link to /missing, which does not exist.',
+        'Database /home/user/.local/share/agentmonitors/inbox.db cannot be opened or created: /home/user/.local is a symbolic link to /missing, which does not exist.',
       remediation: expect.stringContaining('XDG_DATA_HOME'),
     });
     expect(renderEnvironment(report)).toContain(
-      'Error [state-directory-unusable]',
+      'Error [database-path-unusable]',
     );
   });
 
@@ -221,7 +222,7 @@ describe('environment report', () => {
     const report = collectEnvironment({
       ...clean,
       dbPath: ':memory:',
-      directoryProblem: () => 'should not be asked',
+      databaseProblem: () => 'should not be asked',
     });
     expect(report.findings).toEqual([]);
   });
@@ -271,6 +272,34 @@ describe('directoryCreationProblem', () => {
     writeFileSync(file, '');
     expect(directoryCreationProblem(path.join(file, 'agentmonitors'))).toBe(
       `${file} is not a directory`,
+    );
+  });
+});
+
+describe('databasePathProblem', () => {
+  it('accepts an existing file and a missing file in a creatable directory', ({
+    onTestFinished,
+  }) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'doctor-db-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const db = path.join(root, 'inbox.db');
+    expect(databasePathProblem(path.join(root, 'new', 'inbox.db'))).toBe(
+      undefined,
+    );
+    writeFileSync(db, '');
+    expect(databasePathProblem(db)).toBeUndefined();
+  });
+
+  it('names a database file that is a dangling symlink', ({
+    onTestFinished,
+  }) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'doctor-db-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const db = path.join(root, 'inbox.db');
+    const missing = path.join(root, 'gone.db');
+    symlinkSync(missing, db);
+    expect(databasePathProblem(db)).toBe(
+      `${db} is a symbolic link to ${missing}, which does not exist`,
     );
   });
 });

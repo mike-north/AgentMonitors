@@ -89,16 +89,16 @@ it('diagnoses an uncreatable data root without creating state (issue #799)', ({
 
   const text = run([]);
   expect(text.stderr).not.toContain('ENOENT');
-  expect(text.stdout).toContain('Error [state-directory-unusable]');
+  expect(text.stdout).toContain('Error [database-path-unusable]');
   expect(text.stdout).toContain(`${link} is a symbolic link`);
-  expect(text.stdout).toMatch(/✗ state-directory-unusable/);
+  expect(text.stdout).toMatch(/✗ database-path-unusable/);
   expect(text.stdout).toContain('Summary:');
   expect(text.status).toBe(1);
 
   const json = JSON.parse(run(['--json']).stdout);
   expect(json.error).toBeUndefined();
   expect(json.environment.findings).toContainEqual(
-    expect.objectContaining({ code: 'state-directory-unusable' }),
+    expect.objectContaining({ code: 'database-path-unusable' }),
   );
   expect(existsSync(path.join(home, 'missing'))).toBe(false);
 });
@@ -122,6 +122,6 @@ it('leaves a missing data root uncreated while reporting (issue #799)', ({
   );
   expect(result.stderr).not.toContain('ENOENT');
   expect(result.stdout).toContain('Summary:');
-  expect(result.stdout).not.toContain('state-directory-unusable');
+  expect(result.stdout).not.toContain('database-path-unusable');
   expect(existsSync(path.join(home, '.local'))).toBe(false);
 });

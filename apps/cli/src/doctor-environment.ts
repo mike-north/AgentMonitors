@@ -47,10 +47,10 @@ export interface EnvironmentInput {
   realpath: (file: string) => string;
   lookup: (name: string, searchPath: string) => string | undefined;
   /**
-   * Why `dir` could not be created, or `undefined` when it exists or can be.
-   * Omitted, the database directory is not inspected.
+   * Why the database at this path could not be opened or created, or
+   * `undefined` when nothing blocks it. Omitted, the path is not inspected.
    */
-  directoryProblem?: (dir: string) => string | undefined;
+  databaseProblem?: (dbPath: string) => string | undefined;
 }
 
 /** Facts retain unknown values rather than implying an absent process agrees. @internal */
@@ -202,20 +202,18 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
     });
   }
   // Every command that opens the database first creates its directory. A
-  // broken symlink or read-only ancestor makes that fail for the daemon and
+  // broken symlink or read-only directory makes that fail for the daemon and
   // hooks alike, so name the blocking path here (issue #799).
   const onDiskDb =
     input.dbPath && input.dbPath !== ':memory:' ? input.dbPath : undefined;
-  const dbDirectoryProblem =
-    onDiskDb === undefined
-      ? undefined
-      : input.directoryProblem?.(path.dirname(path.resolve(onDiskDb)));
-  if (onDiskDb !== undefined && dbDirectoryProblem !== undefined) {
+  const dbProblem =
+    onDiskDb === undefined ? undefined : input.databaseProblem?.(onDiskDb);
+  if (onDiskDb !== undefined && dbProblem !== undefined) {
     findings.push({
-      code: 'state-directory-unusable',
-      detail: `The directory for database ${onDiskDb} cannot be created: ${dbDirectoryProblem}.`,
+      code: 'database-path-unusable',
+      detail: `Database ${onDiskDb} cannot be opened or created: ${dbProblem}.`,
       remediation:
-        'Create the missing directory (or repair the broken link), or set XDG_DATA_HOME to a writable directory, then restart the daemon and sessions.',
+        'Create the missing directory (or repair the broken link or permissions), or set XDG_DATA_HOME to a writable directory, then restart the daemon and sessions.',
     });
   }
   const pins = [
@@ -323,12 +321,10 @@ export function isDaemonProvenanceMismatch(code: string): boolean {
 
 /**
  * A finding that makes doctor fail: a known mismatch against the serving
- * daemon, or a database directory no command can create. @internal
+ * daemon, or a database path no command can open or create. @internal
  */
 export function failsWorkspaceChecks(code: string): boolean {
-  return (
-    isDaemonProvenanceMismatch(code) || code === 'state-directory-unusable'
-  );
+  return isDaemonProvenanceMismatch(code) || code === 'database-path-unusable';
 }
 
 /** Format exactly the evidence and warnings carried by the structured report. @internal */
@@ -368,10 +364,10 @@ export function lookupExecutable(
 }
 
 /**
- * Explain why `mkdir -p dir` would fail, without creating anything. Walks up to
- * the deepest existing ancestor: each existing component must resolve to a
- * directory, and the ancestor a new directory would be made in must be
- * writable. A dangling symlink is the case `mkdir -p` reports as a bare ENOENT.
+ * Explain why `mkdir -p dir` followed by creating a file in `dir` would fail,
+ * without creating anything. Walks up to the deepest existing ancestor: each
+ * existing component must resolve to a directory, and the directory something
+ * new would be made in must be writable. A dangling symlink is the case `mkdir -p` reports as a bare ENOENT.
  * @internal
  */
 export function directoryCreationProblem(dir: string): string | undefined {
@@ -402,13 +398,37 @@ export function directoryCreationProblem(dir: string): string | undefined {
       continue;
     }
     if (!isDirectory) return `${current} is not a directory`;
-    if (current === target) return undefined;
     try {
       accessSync(current, constants.W_OK | constants.X_OK);
     } catch {
       return `${current} is not writable`;
     }
     return undefined;
+  }
+}
+
+/**
+ * Explain why the database at `dbPath` could not be opened or created, without
+ * touching it. An existing file is left to SQLite; a symbolic link to a missing
+ * target is refused; a missing file needs a creatable, writable directory.
+ * @internal
+ */
+export function databasePathProblem(dbPath: string): string | undefined {
+  const target = path.resolve(dbPath);
+  try {
+    if (!lstatSync(target).isSymbolicLink()) return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return directoryCreationProblem(path.dirname(target));
+    }
+    return `${target} cannot be inspected (${code ?? String(error)})`;
+  }
+  try {
+    statSync(target);
+    return undefined;
+  } catch {
+    return `${target} is a symbolic link to ${readlinkSync(target)}, which does not exist`;
   }
 }
 
@@ -434,7 +454,7 @@ export const environmentSystem = {
   },
   realpath: realpathSync,
   lookup: lookupExecutable,
-  directoryProblem: directoryCreationProblem,
+  databaseProblem: databasePathProblem,
   tempRoots: [
     os.tmpdir(),
     '/tmp',

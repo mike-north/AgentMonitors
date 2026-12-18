@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkCodexHooks } from '../codex-hook-check.js';
@@ -1261,6 +1261,19 @@ export async function gatherDeliveryDiagnoses(
   };
 }
 
+/**
+ * Whether anything, even a dangling symlink, occupies `target`. A file standing
+ * in the path (ENOTDIR) means nothing can be there; any other error is treated
+ * as present so opening it reports the error.
+ */
+function pathEntryExists(target: string): boolean {
+  try {
+    return lstatSync(target, { throwIfNoEntry: false }) !== undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOTDIR';
+  }
+}
+
 export const doctorCommand = new Command('doctor')
   .description(
     'Diagnose workspace monitoring health: run named checks and a per-monitor rollup',
@@ -1379,11 +1392,15 @@ export const doctorCommand = new Command('doctor')
           // Doctor never mutates state (005 §15). Opening a database that does
           // not exist yet would create it and its data directory, and fail with
           // a raw ENOENT where that directory cannot be created (issue #799).
-          // A missing database holds no persisted state, so an empty in-memory
-          // store yields the same report without touching the filesystem.
+          // Nothing at the path means no persisted state, so an empty in-memory
+          // store yields the same report without touching the filesystem. Any
+          // existing entry, a dangling symlink included, is opened as before so
+          // its error is reported rather than masked by an empty store.
+          const nothingPersisted =
+            dbPath !== ':memory:' && !pathEntryExists(dbPath);
           report = await doctorReportInProcess(
             { monitorsDir, workspacePath: workspace },
-            dbPath === ':memory:' || existsSync(dbPath) ? dbPath : ':memory:',
+            nothingPersisted ? ':memory:' : dbPath,
           );
         }
 
