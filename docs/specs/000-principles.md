@@ -81,15 +81,17 @@ The current repository contains both public-facing docs and implementation code.
 
 **NP5: Not a cloud-agent delivery target (current scope).** Agent Monitors delivers to local agent hosts only; cloud-hosted agents are out of scope while the only known integration path is a polling loop that contradicts the push model (pairs with NP1). Revisit only if a host exposes a local push/hook primitive.
 
+**NP6: Native Windows is not a supported platform (current scope).** Agent Monitors supports macOS and Linux. On Windows, run it inside WSL 2, which is Linux for this purpose. The daemon's IPC is a Unix-domain socket path ([002 §10](./002-runtime-delivery.md#10-daemon-and-ipc)), command-poll admission is refused off POSIX ([003](./003-source-plugins.md)), and Codex workspace hooks are POSIX-only ([005](./005-cli-reference.md)). CI's Windows install check only guards that the packed CLI installs and its native SQLite module loads on Windows; it does not make native Windows a supported runtime. Revisit only with user demand and a plan for named-pipe IPC and Windows process containment ([008](./008-reliability-process-hygiene.md)).
+
 ## 7. Cross-Reference Index
 
-| Property set                                                | Referenced by                                                                                           |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| PP1–PP3, SP1–SP2, AP4                                       | [001 — Monitor Definition & Authoring](./001-monitor-definition.md)                                     |
-| PP1, PP4–PP7, PP9–PP10, SP3–SP5, AP1–AP3, AP7, BP1–BP2, BP4 | [002 — Runtime, Delivery & Persistence](./002-runtime-delivery.md)                                      |
-| PP3, PP6–PP7, AP4, BP3, NP3–NP4                             | [003 — Source Plugins](./003-source-plugins.md)                                                         |
-| PP7–PP8, AP4–AP6, BP3                                       | [004 — Validation & Testing](./004-validation-testing.md)                                               |
-| AP6, PP5, PP10                                              | [005 — CLI Reference](./005-cli-reference.md)                                                           |
-| PP4, PP9–PP10, AP1, AP3, AP6–AP7, BP2, NP5                  | [006 — Agent Integration & Delivery Transports](./006-agent-integration.md)                             |
-| PP1, PP4, PP9–PP10, AP3, AP6–AP7, SP4–SP5, BP1–BP2, NP5     | [007 — Agent-Facing Interaction, Ephemeral Monitors & Observability](./007-agent-facing-interaction.md) |
-| PP7, BP1, BP4, NP4                                          | [008 — Reliability & Process Hygiene](./008-reliability-process-hygiene.md)                             |
+| Property set                                                     | Referenced by                                                                                           |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| PP1–PP3, SP1–SP2, AP4                                            | [001 — Monitor Definition & Authoring](./001-monitor-definition.md)                                     |
+| PP1, PP4–PP7, PP9–PP10, SP3–SP5, AP1–AP3, AP7, BP1–BP2, BP4, NP6 | [002 — Runtime, Delivery & Persistence](./002-runtime-delivery.md)                                      |
+| PP3, PP6–PP7, AP4, BP3, NP3–NP4, NP6                             | [003 — Source Plugins](./003-source-plugins.md)                                                         |
+| PP7–PP8, AP4–AP6, BP3                                            | [004 — Validation & Testing](./004-validation-testing.md)                                               |
+| AP6, PP5, PP10, NP6                                              | [005 — CLI Reference](./005-cli-reference.md)                                                           |
+| PP4, PP9–PP10, AP1, AP3, AP6–AP7, BP2, NP5                       | [006 — Agent Integration & Delivery Transports](./006-agent-integration.md)                             |
+| PP1, PP4, PP9–PP10, AP3, AP6–AP7, SP4–SP5, BP1–BP2, NP5          | [007 — Agent-Facing Interaction, Ephemeral Monitors & Observability](./007-agent-facing-interaction.md) |
+| PP7, BP1, BP4, NP4, NP6                                          | [008 — Reliability & Process Hygiene](./008-reliability-process-hygiene.md)                             |

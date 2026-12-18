@@ -14,7 +14,8 @@ agentmonitors --help
 
 ## Requirements
 
-Node.js `>=24`.
+Node.js `>=24`, on macOS or Linux. Native Windows is not supported; on Windows, use
+[WSL 2](https://learn.microsoft.com/windows/wsl/install).
 
 ## Documentation
 
