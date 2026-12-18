@@ -18,9 +18,13 @@
  *   that daemon down the command keeps the no-daemon diagnostic.
  * - When the contacted socket is not the workspace's own, the workspace's own
  *   socket is probed first, and a daemon answering there refuses the store
- *   path. A live daemon's delivery reservations exist only in its memory, so
- *   an in-process bare `events ack` could otherwise acknowledge a row its
- *   in-flight push still leases (issue #300).
+ *   path.
+ *
+ * Neither guard can see a daemon bound to some other socket over the same
+ * database, nor one that starts between the probe and the write. So the
+ * one write whose safety depends on a daemon's memory, a bare `events ack`
+ * (which skips rows leased by in-flight delivery reservations, issue #300),
+ * is refused on the store path by its caller.
  */
 import type { AgentMonitorRuntime } from '@agentmonitors/core';
 import {
@@ -81,9 +85,10 @@ export async function withInProcessStoreFallback<T>(
     if (!(error instanceof DaemonConnectionError) || error.requestSent) {
       throw error;
     }
+    // Truthiness, as `resolveManualDaemonSocketPath` reads the variable.
     const socketNamed =
       target.explicitSocket !== undefined ||
-      process.env['AGENTMONITORS_SOCKET'] !== undefined;
+      Boolean(process.env['AGENTMONITORS_SOCKET']);
     if (socketNamed && !target.explicitWorkspace) throw error;
     const ownSocket = workspaceOwnSocket(target.workspacePath);
     if (error.socketPath !== ownSocket && (await daemonAvailable(ownSocket))) {
@@ -102,7 +107,7 @@ export async function withInProcessStoreFallback<T>(
     undefined,
     target.workspacePath,
   );
-  const result = inProcess(runtime);
+  // Announced first, so an error the store reports is read in that context.
   console.error(IN_PROCESS_STORE_NOTICE);
-  return { result, via: 'in-process' };
+  return { result: inProcess(runtime), via: 'in-process' };
 }

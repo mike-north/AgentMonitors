@@ -270,6 +270,15 @@ const eventsAckCommand = eventsCommand
             );
           },
           (runtime) => {
+            // A bare ack skips rows leased by a live daemon's in-flight
+            // delivery reservations (issue #300). Those exist only in that
+            // daemon's memory, and the store cannot prove no daemon shares
+            // it, so the store path acknowledges only the ids it is given.
+            if (ids === undefined) {
+              throw new Error(
+                'With no daemon reachable, `events ack` needs --event-ids: name the events you handled (from `events list --unread`).',
+              );
+            }
             runtime.acknowledgeSession(options.session, ids);
           },
         );

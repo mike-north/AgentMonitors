@@ -268,14 +268,25 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
     expect(second).toHaveLength(1);
     expect(second[0]?.id).not.toBe(first[0]?.id);
 
-    // A bare ack (no ids) acknowledges everything unread.
-    const ackAll = await agentmonitors([
+    // A bare ack would skip rows a live daemon's in-flight delivery still
+    // leases, which only that daemon knows, so the store path refuses it
+    // and leaves the event unread.
+    const bare = await agentmonitors(['events', 'ack', '--session', sessionId]);
+    expect(bare.exitCode).toBe(1);
+    expect(bare.stderr).toContain(NOTICE);
+    expect(bare.stderr).toContain('`events ack` needs --event-ids');
+    expect((await unread(sessionId)).map(({ id }) => id)).toEqual([
+      second[0]?.id,
+    ]);
+    const ackSecond = await agentmonitors([
       'events',
       'ack',
       '--session',
       sessionId,
+      '--event-ids',
+      second[0]?.id ?? '',
     ]);
-    expect(ackAll.exitCode, ackAll.stderr).toBe(0);
+    expect(ackSecond.exitCode, ackSecond.stderr).toBe(0);
     expect(await unread(sessionId)).toEqual([]);
 
     const listed = await agentmonitors(['session', 'list', '--format', 'json']);
@@ -405,5 +416,45 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
     expect(JSON.parse(result.stdout)).toEqual([]);
     expect(result.stderr).toBe('');
     expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it('uses the store for a named socket when --workspace names the store', async () => {
+    const named = path.join(root, 'elsewhere.sock');
+    const viaFlag = await agentmonitors([
+      'session',
+      'open',
+      '--host-session-id',
+      'ci-watcher',
+      '--workspace',
+      root,
+      '--socket',
+      named,
+      '--format',
+      'id',
+    ]);
+    expect(viaFlag.exitCode, viaFlag.stderr).toBe(0);
+    expect(viaFlag.stderr).toContain(NOTICE);
+
+    // The environment's socket counts as named too.
+    env = { ...env, AGENTMONITORS_SOCKET: named };
+    const unnamedStore = await agentmonitors(['session', 'list']);
+    expect(unnamedStore.exitCode).toBe(1);
+    expect(unnamedStore.stderr).toBe(`Error: ${NO_WORKSPACE_DAEMON_MESSAGE}\n`);
+    const viaEnv = await agentmonitors([
+      'session',
+      'list',
+      '--workspace',
+      root,
+      '--format',
+      'json',
+    ]);
+    expect(viaEnv.exitCode, viaEnv.stderr).toBe(0);
+    expect(viaEnv.stderr).toContain(NOTICE);
+    expect(
+      (JSON.parse(viaEnv.stdout) as { id: string }[]).map(({ id }) => id),
+    ).toEqual([viaFlag.stdout.trim()]);
+    expect(storedSessions()).toEqual([
+      { id: viaFlag.stdout.trim(), status: 'active' },
+    ]);
   });
 });

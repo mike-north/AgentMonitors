@@ -4994,7 +4994,10 @@ describe('manual daemon socket commands', () => {
           ['events', 'list', '--session', sessionId, '--format', 'text'],
           'No events found.',
         ],
-        [['events', 'ack', '--session', sessionId], 'Acknowledged events.'],
+        [
+          ['events', 'ack', '--session', sessionId, '--event-ids', 'none'],
+          'Acknowledged events.',
+        ],
         [['session', 'close', sessionId], `Closed session: ${sessionId}`],
       ] as const) {
         const result = runWithCleanEnv([...args], env, ws);
