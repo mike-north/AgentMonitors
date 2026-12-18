@@ -508,7 +508,9 @@ agentmonitors monitor test <path> [options]
 - Prints observation titles and snapshots.
 - If a monitor's folder is passed (a directory that directly contains a `MONITOR.md` file), that
   file is tested, exactly as if its path had been passed — the folder name is the monitor ID, and
-  `validate`/`scan` take directories, so the folder is the natural argument (issue #800).
+  `validate`/`scan` take directories, so the folder is the natural argument (issue #800). The path is resolved
+  against the working directory before the monitor id is derived, so `monitor test .` (or a bare
+  `MONITOR.md`) run from inside the monitor's folder works.
 - If any other directory is passed (one with no `MONITOR.md` of its own, such as a monitors root):
   prints an error to stderr naming `agentmonitors validate` as the symmetric command for a whole
   directory, and exits 1 — instead of a raw `EISDIR` read error (issue #338 item 6; the shared

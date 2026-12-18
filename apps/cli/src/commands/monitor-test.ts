@@ -438,7 +438,10 @@ monitorTestCommand
       return;
     }
 
-    const result = parseMonitor(content, filePath);
+    // Resolve before deriving the monitor id from the parent folder name: a
+    // relative `.` or bare `MONITOR.md` run from inside the monitor's folder
+    // would otherwise yield the id "." (issue #800).
+    const result = parseMonitor(content, path.resolve(filePath));
 
     if (!result.ok) {
       reportError(`Parse error: ${result.error}`, json);

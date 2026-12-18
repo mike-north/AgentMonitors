@@ -7535,6 +7535,26 @@ describe('monitor test', () => {
     expect(parsed.baseline).toBe(true);
   });
 
+  it("tests a monitor given `.` from inside the monitor's folder", () => {
+    const dir = path.join(tempDir, 'monitor-test-dot');
+    const monitorsDir = path.join(dir, 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    run(['init', 'fp-dot', '--dir', monitorsDir], dir);
+
+    const monitorDir = path.join(monitorsDir, 'fp-dot');
+    writeFileSync(
+      path.join(monitorDir, 'index.ts'),
+      'export const value = 1;\n',
+    );
+
+    for (const arg of ['.', './', 'MONITOR.md']) {
+      const result = run(['monitor', 'test', arg], monitorDir);
+      expect(result.stderr).not.toContain('Could not derive a monitor id');
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain('Baseline established');
+    }
+  });
+
   it('returns JSON output for a valid monitor', () => {
     const dir = path.join(tempDir, 'monitor-test-json');
     const monitorsDir = path.join(dir, 'monitors');
