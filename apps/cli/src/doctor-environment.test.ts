@@ -10,6 +10,8 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   collectEnvironment,
+  databasePathProblem,
+  directoryCreationProblem,
   environmentSystem,
   lookupExecutable,
   renderEnvironment,
@@ -194,5 +196,110 @@ describe('environment report', () => {
     expect(
       lookupExecutable('agentmonitors', [first, second].join(path.delimiter)),
     ).toBe(bin);
+  });
+
+  it('names a database path that cannot be opened or created and fails on it', () => {
+    const report = collectEnvironment({
+      ...clean,
+      dbPath: '/home/user/.local/share/agentmonitors/inbox.db',
+      databaseProblem: (dbPath) =>
+        dbPath === '/home/user/.local/share/agentmonitors/inbox.db'
+          ? '/home/user/.local is a symbolic link to /missing, which does not exist'
+          : 'unexpected path',
+    });
+    expect(report.findings).toContainEqual({
+      code: 'database-path-unusable',
+      detail:
+        'Database /home/user/.local/share/agentmonitors/inbox.db cannot be opened or created: /home/user/.local is a symbolic link to /missing, which does not exist.',
+      remediation: expect.stringContaining('AGENTMONITORS_DB'),
+    });
+    expect(renderEnvironment(report)).toContain(
+      'Error [database-path-unusable]',
+    );
+  });
+
+  it('does not inspect a directory for an in-memory database', () => {
+    const report = collectEnvironment({
+      ...clean,
+      dbPath: ':memory:',
+      databaseProblem: () => 'should not be asked',
+    });
+    expect(report.findings).toEqual([]);
+  });
+});
+
+describe('directoryCreationProblem', () => {
+  const fixture = (onTestFinished: (fn: () => void) => void): string => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'doctor-mkdir-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
+  it('accepts an existing directory and missing levels under one', ({
+    onTestFinished,
+  }) => {
+    const root = fixture(onTestFinished);
+    expect(directoryCreationProblem(root)).toBeUndefined();
+    expect(
+      directoryCreationProblem(path.join(root, 'share', 'agentmonitors')),
+    ).toBeUndefined();
+  });
+
+  it('names a dangling symlink, which mkdir -p reports as a bare ENOENT', ({
+    onTestFinished,
+  }) => {
+    const root = fixture(onTestFinished);
+    const link = path.join(root, '.local');
+    const missing = path.join(root, 'missing');
+    symlinkSync(missing, link);
+    expect(
+      directoryCreationProblem(path.join(link, 'share', 'agentmonitors')),
+    ).toBe(`${link} is a symbolic link to ${missing}, which does not exist`);
+  });
+
+  it('follows a symlink to an existing directory', ({ onTestFinished }) => {
+    const root = fixture(onTestFinished);
+    mkdirSync(path.join(root, 'real'));
+    symlinkSync(path.join(root, 'real'), path.join(root, 'alias'));
+    expect(
+      directoryCreationProblem(path.join(root, 'alias', 'share')),
+    ).toBeUndefined();
+  });
+
+  it('names a file standing in the path', ({ onTestFinished }) => {
+    const root = fixture(onTestFinished);
+    const file = path.join(root, 'share');
+    writeFileSync(file, '');
+    expect(directoryCreationProblem(path.join(file, 'agentmonitors'))).toBe(
+      `${file} is not a directory`,
+    );
+  });
+});
+
+describe('databasePathProblem', () => {
+  it('accepts an existing file and a missing file in a creatable directory', ({
+    onTestFinished,
+  }) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'doctor-db-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const db = path.join(root, 'inbox.db');
+    expect(databasePathProblem(path.join(root, 'new', 'inbox.db'))).toBe(
+      undefined,
+    );
+    writeFileSync(db, '');
+    expect(databasePathProblem(db)).toBeUndefined();
+  });
+
+  it('names a database file that is a dangling symlink', ({
+    onTestFinished,
+  }) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'doctor-db-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const db = path.join(root, 'inbox.db');
+    const missing = path.join(root, 'gone.db');
+    symlinkSync(missing, db);
+    expect(databasePathProblem(db)).toBe(
+      `${db} is a symbolic link to ${missing}, which does not exist`,
+    );
   });
 });
