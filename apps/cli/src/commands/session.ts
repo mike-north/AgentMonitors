@@ -48,6 +48,18 @@ import {
   reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
+import { withInProcessStoreFallback } from '../manual-store-fallback.js';
+
+/**
+ * The workspace whose daemon -- or, with none running, whose persisted store
+ * (issue #802) -- `session list` / `session close` use. Defaults the same way
+ * the socket lookup does, so both paths reach the same workspace.
+ */
+function resolveManualWorkspace(workspace?: string): string {
+  return path.resolve(
+    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+  );
+}
 
 /**
  * Reserve → render → write → commit the SessionStart post-compact recap for
@@ -149,19 +161,24 @@ sessionCommand
         // it is the same directory.
         const workspace = path.resolve(options.workspace);
         const socket = resolveManualDaemonSocketPath(options.socket, workspace);
-        const session = await openSessionClient(
-          claudeCodeAdapter.createSessionInput({
-            hostSessionId: options.hostSessionId,
-            workspacePath: workspace,
-            ...(options.agentIdentity
-              ? { agentIdentity: options.agentIdentity }
-              : {}),
-            role: options.role,
-            ...(options.hookStatePath
-              ? { hookStatePath: options.hookStatePath }
-              : {}),
-          }),
-          socket,
+        const input = claudeCodeAdapter.createSessionInput({
+          hostSessionId: options.hostSessionId,
+          workspacePath: workspace,
+          ...(options.agentIdentity
+            ? { agentIdentity: options.agentIdentity }
+            : {}),
+          role: options.role,
+          ...(options.hookStatePath
+            ? { hookStatePath: options.hookStatePath }
+            : {}),
+        });
+        // With no daemon running, register the session in the workspace's
+        // persisted store (issue #802): the next `daemon once` (or a daemon
+        // started later) projects into it like any other lead session.
+        const { result: session } = await withInProcessStoreFallback(
+          workspace,
+          () => openSessionClient(input, socket),
+          (runtime) => runtime.openSession(input),
         );
         if (options.format === 'json') {
           console.log(JSON.stringify(session, null, 2));
@@ -188,17 +205,30 @@ sessionCommand
   .description('Mark an agent session dormant')
   .argument('<sessionId>', 'AgentMon session id')
   .option('--socket <path>', 'Unix domain socket path for the daemon')
+  .option(
+    '--workspace <path>',
+    'Workspace whose daemon or persisted store holds the session (defaults to the current working directory)',
+  )
   .addOption(
     new Option('--format <format>', 'Output format')
       .choices(['text', 'json'])
       .default('text'),
   )
   .action(
-    async (sessionId: string, options: { socket?: string; format: string }) => {
+    async (
+      sessionId: string,
+      options: { socket?: string; workspace?: string; format: string },
+    ) => {
       try {
-        const session = await closeSessionClient(
-          sessionId,
-          resolveManualDaemonSocketPath(options.socket),
+        const workspace = resolveManualWorkspace(options.workspace);
+        const { result: session } = await withInProcessStoreFallback(
+          workspace,
+          () =>
+            closeSessionClient(
+              sessionId,
+              resolveManualDaemonSocketPath(options.socket, workspace),
+            ),
+          (runtime) => runtime.closeSession(sessionId),
         );
         if (options.format === 'json') {
           console.log(JSON.stringify(session, null, 2));
@@ -218,33 +248,49 @@ sessionCommand
   .command('list')
   .description('List known agent sessions')
   .option('--socket <path>', 'Unix domain socket path for the daemon')
+  .option(
+    '--workspace <path>',
+    'Workspace whose daemon or persisted store to read (defaults to the current working directory)',
+  )
   .addOption(
     new Option('--format <format>', 'Output format')
       .choices(['text', 'json'])
       .default('text'),
   )
-  .action(async (options: { socket?: string; format: string }) => {
-    try {
-      const sessions = await listSessionsClient(
-        resolveManualDaemonSocketPath(options.socket),
-      );
-      if (options.format === 'json') {
-        console.log(JSON.stringify(sessions, null, 2));
-        return;
-      }
-      if (sessions.length === 0) {
-        console.log('No sessions found.');
-        return;
-      }
-      for (const session of sessions) {
-        console.log(
-          `${session.id}  ${session.status}  ${session.agentIdentity}  ${session.workspacePath ?? '(global)'}`,
+  .action(
+    async (options: {
+      socket?: string;
+      workspace?: string;
+      format: string;
+    }) => {
+      try {
+        const workspace = resolveManualWorkspace(options.workspace);
+        const { result: sessions } = await withInProcessStoreFallback(
+          workspace,
+          () =>
+            listSessionsClient(
+              resolveManualDaemonSocketPath(options.socket, workspace),
+            ),
+          (runtime) => runtime.listSessions(),
         );
+        if (options.format === 'json') {
+          console.log(JSON.stringify(sessions, null, 2));
+          return;
+        }
+        if (sessions.length === 0) {
+          console.log('No sessions found.');
+          return;
+        }
+        for (const session of sessions) {
+          console.log(
+            `${session.id}  ${session.status}  ${session.agentIdentity}  ${session.workspacePath ?? '(global)'}`,
+          );
+        }
+      } catch (error) {
+        reportManualDaemonError(error, options.format === 'json');
       }
-    } catch (error) {
-      reportManualDaemonError(error, options.format === 'json');
-    }
-  });
+    },
+  );
 
 /**
  * `session start`'s actual Commander action handler, extracted and exported

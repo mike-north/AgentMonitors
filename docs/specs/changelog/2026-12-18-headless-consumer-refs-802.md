@@ -1,0 +1,3 @@
+## 2026-12-18 — Consume events without a resident daemon (005 §10, §11) — Refs #802
+
+`session open`, `session close`, `session list`, `events list` and `events ack` still go to the workspace's daemon when one accepts the connection. When none does, they run the same core method against the workspace's persisted store and say so on stderr. A request a daemon received but never answered is still reported as an unknown outcome and is never applied in-process. Each of these commands gains `--workspace` to pick that workspace. A timer that runs `daemon once`, then lists, acts on and acknowledges its own lead session's unread events, now needs no resident daemon. Events it has not acknowledged stay unread for its next run.

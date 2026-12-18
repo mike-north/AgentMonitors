@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { Command, Option } from 'commander';
 import { shellSingleQuote } from '@agentmonitors/core';
 import { renderToon, resolveFormat } from '../toon-format.js';
@@ -10,6 +11,21 @@ import {
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
 import { appendErrorHints } from '../command-hints.js';
+import { withInProcessStoreFallback } from '../manual-store-fallback.js';
+
+/**
+ * The workspace whose daemon -- or, with none running, whose persisted store
+ * (issue #802) -- holds the session. Defaults the same way the socket lookup
+ * does, so both paths reach the same workspace.
+ */
+const WORKSPACE_OPTION_DESCRIPTION =
+  'Workspace whose daemon or persisted store holds the session (defaults to the current working directory)';
+
+function resolveCommandWorkspace(workspace?: string): string {
+  return path.resolve(
+    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+  );
+}
 
 /**
  * Both `events list` and `events ack` require `--session`, an id the user has
@@ -87,6 +103,7 @@ const eventsListCommand = eventsCommand
   .description('List events for a session (requires --session <id>)')
   .requiredOption('--session <id>', 'AgentMon session id (required)')
   .option('--socket <path>', 'Unix domain socket path for the daemon')
+  .option('--workspace <path>', WORKSPACE_OPTION_DESCRIPTION)
   .option('--monitor <id>', 'Filter by monitor id')
   .addOption(
     new Option('--urgency <urgency>', 'Filter by urgency').choices([
@@ -109,6 +126,7 @@ const eventsListCommand = eventsCommand
     async (options: {
       session: string;
       socket?: string;
+      workspace?: string;
       monitor?: string;
       urgency?: 'low' | 'normal' | 'high';
       tag: string[];
@@ -120,17 +138,27 @@ const eventsListCommand = eventsCommand
       const format = resolveFormat(options.format);
       try {
         const scope = parseScope(options.scope);
-        const events = await listEventsClient(
-          {
-            sessionId: options.session,
-            ...(options.monitor ? { monitorId: options.monitor } : {}),
-            ...(options.urgency ? { urgency: options.urgency } : {}),
-            ...(options.tag.length > 0 ? { tags: options.tag } : {}),
-            ...(scope ? { scope } : {}),
-            ...(options.unread ? { unreadOnly: true } : {}),
-            ...(options.sinceBaseline ? { sinceBaseline: true } : {}),
-          },
-          resolveManualDaemonSocketPath(options.socket),
+        const workspace = resolveCommandWorkspace(options.workspace);
+        const query = {
+          sessionId: options.session,
+          ...(options.monitor ? { monitorId: options.monitor } : {}),
+          ...(options.urgency ? { urgency: options.urgency } : {}),
+          ...(options.tag.length > 0 ? { tags: options.tag } : {}),
+          ...(scope ? { scope } : {}),
+          ...(options.unread ? { unreadOnly: true } : {}),
+          ...(options.sinceBaseline ? { sinceBaseline: true } : {}),
+        };
+        // With no daemon running, read the workspace's persisted store
+        // directly (issue #802), so a headless consumer can list what
+        // `daemon once` projected into its session.
+        const { result: events } = await withInProcessStoreFallback(
+          workspace,
+          () =>
+            listEventsClient(
+              query,
+              resolveManualDaemonSocketPath(options.socket, workspace),
+            ),
+          (runtime) => runtime.listEvents(query),
         );
         if (format === 'json') {
           console.log(JSON.stringify(events, null, 2));
@@ -202,6 +230,7 @@ const eventsAckCommand = eventsCommand
   )
   .requiredOption('--session <id>', 'AgentMon session id (required)')
   .option('--socket <path>', 'Unix domain socket path for the daemon')
+  .option('--workspace <path>', WORKSPACE_OPTION_DESCRIPTION)
   .option(
     '--event-ids <ids>',
     'Comma-separated event ids; omit to ack all unread (except any rows leased by an in-flight delivery reservation)',
@@ -210,6 +239,7 @@ const eventsAckCommand = eventsCommand
     async (options: {
       session: string;
       socket?: string;
+      workspace?: string;
       eventIds?: string;
     }) => {
       const ids = options.eventIds
@@ -217,10 +247,23 @@ const eventsAckCommand = eventsCommand
         .map((value) => value.trim())
         .filter(Boolean);
       try {
-        await acknowledgeEventsClient(
-          options.session,
-          ids,
-          resolveManualDaemonSocketPath(options.socket),
+        const workspace = resolveCommandWorkspace(options.workspace);
+        // With no daemon that accepted the connection, apply the same core
+        // acknowledgement to the persisted store (issue #802). A daemon that
+        // received the request but never replied is reported as an unknown
+        // outcome below and never re-applied here.
+        await withInProcessStoreFallback(
+          workspace,
+          async () => {
+            await acknowledgeEventsClient(
+              options.session,
+              ids,
+              resolveManualDaemonSocketPath(options.socket, workspace),
+            );
+          },
+          (runtime) => {
+            runtime.acknowledgeSession(options.session, ids);
+          },
         );
         console.log('Acknowledged events.');
       } catch (error) {

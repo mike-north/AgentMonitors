@@ -4945,7 +4945,7 @@ describe('manual daemon socket commands', () => {
   // Criterion 2 (issue #331): the shared daemon-unreachable message across
   // session/events/hook commands also points at `agentmonitors doctor` for
   // the full picture, alongside the `daemon run` fix-it command.
-  it('manual socket commands report an actionable no-daemon message without a stack trace', () => {
+  it('with no daemon, hook claim reports an actionable message and session/event commands use the persisted store', () => {
     const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-manual-down-'));
     const socket = path.join(
       tmpdir(),
@@ -4956,12 +4956,8 @@ describe('manual daemon socket commands', () => {
     const env = { CLAUDE_PROJECT_DIR: ws, AGENTMONITORS_DB: db };
 
     try {
-      for (const args of [
-        ['session', 'open', '--host-session-id', 'missing-host'],
-        ['session', 'close', 'missing-session'],
-        ['session', 'list'],
-        ['events', 'list', '--session', 'missing-session'],
-        ['events', 'ack', '--session', 'missing-session'],
+      // Delivery claims still need a live daemon.
+      const claim = runWithCleanEnv(
         [
           'hook',
           'claim',
@@ -4970,15 +4966,55 @@ describe('manual daemon socket commands', () => {
           '--lifecycle',
           'turn-interruptible',
         ],
-      ]) {
-        const result = runWithCleanEnv(args, env, ws);
-        expect(result.exitCode).toBe(1);
-        expect(result.stderr).toContain('No daemon running for this workspace');
-        expect(result.stderr).toContain('agentmonitors daemon run');
-        expect(result.stderr).toContain('agentmonitors doctor');
-        expect(result.stderr).not.toContain('DaemonConnectionError');
-        expect(result.stderr).not.toContain('at ');
+        env,
+        ws,
+      );
+      expect(claim.exitCode).toBe(1);
+      expect(claim.stderr).toContain('No daemon running for this workspace');
+      expect(claim.stderr).toContain('agentmonitors daemon run');
+      expect(claim.stderr).toContain('agentmonitors doctor');
+      expect(claim.stderr).not.toContain('DaemonConnectionError');
+      expect(claim.stderr).not.toContain('at ');
+
+      // Session and event commands use the workspace's persisted store
+      // instead (issue #802), and say so on stderr.
+      const notice =
+        'No daemon running — used the persisted store for this workspace directly.';
+      const open = runWithCleanEnv(
+        ['session', 'open', '--host-session-id', 'headless', '--format', 'id'],
+        env,
+        ws,
+      );
+      expect(open.exitCode).toBe(0);
+      const sessionId = open.stdout.trim();
+      expect(sessionId).toMatch(/^[0-9A-Z]{26}$/);
+      for (const [args, stdout] of [
+        [['session', 'list'], sessionId],
+        [
+          ['events', 'list', '--session', sessionId, '--format', 'text'],
+          'No events found.',
+        ],
+        [['events', 'ack', '--session', sessionId], 'Acknowledged events.'],
+        [['session', 'close', sessionId], `Closed session: ${sessionId}`],
+      ] as const) {
+        const result = runWithCleanEnv([...args, '--socket', socket], env, ws);
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(result.stdout).toContain(stdout);
       }
+      // The workspace's persisted db holds the session.
+      expect(
+        new Database(db, { readonly: true })
+          .prepare('SELECT status FROM agent_sessions WHERE id = ?')
+          .get(sessionId),
+      ).toEqual({ status: 'dormant' });
+      // Even a run that succeeded says where its answer came from.
+      const listed = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'session', 'list', '--socket', socket],
+        { cwd: ws, env: cleanEnv(env), encoding: 'utf-8' },
+      );
+      expect(listed.status).toBe(0);
+      expect(listed.stderr).toContain(notice);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
