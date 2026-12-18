@@ -125,3 +125,32 @@ it('leaves a missing data root uncreated while reporting (issue #799)', ({
   expect(result.stdout).not.toContain('database-path-unusable');
   expect(existsSync(path.join(home, '.local'))).toBe(false);
 });
+
+it('reports a dangling database symlink as a failed check (issue #799)', ({
+  onTestFinished,
+}) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'doctor-dangling-db-'));
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
+  const workspace = path.join(home, 'project');
+  mkdirSync(workspace);
+  const db = path.join(home, 'inbox.db');
+  symlinkSync(path.join(home, 'gone', 'inbox.db'), db);
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    XDG_DATA_HOME: home,
+    AGENTMONITORS_DB: db,
+  };
+  delete env['AGENTMONITORS_SOCKET'];
+  const result = spawnSync(
+    process.execPath,
+    [cli, 'doctor', '--workspace', workspace],
+    { cwd: workspace, env, encoding: 'utf8' },
+  );
+  expect(result.stderr).not.toContain('ENOENT');
+  expect(result.stdout).toContain(`${db} is a symbolic link`);
+  expect(result.stdout).toMatch(/✗ database-path-unusable/);
+  expect(result.stdout).toContain('Summary:');
+  expect(result.status).toBe(1);
+});

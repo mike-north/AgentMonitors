@@ -2306,8 +2306,8 @@ has `path` and `source` (`env` for `XDG_DATA_HOME`,
 does not set the root: it can pin `socket` and `db` independently, exposed in `localPins` alongside
 the paths selected by the current invocation in `selectedPaths`. With a live report, the database
 actually read is `environment.daemon.db`, captured at daemon startup. Offline reports read
-`selectedPaths.db` when anything exists at that path, a dangling symlink included. When nothing
-does, there is no persisted state to read,
+`selectedPaths.db` when something exists at that path and no `database-path-unusable` finding
+applies. Otherwise there is no persisted state doctor can read,
 and doctor builds the report from an empty in-memory store rather than creating the database or its
 directory (issue #799). The `environment.daemon` object also records the serving process's binary and
 data root when known. The daemon captures these as real absolute paths at startup. A relative data

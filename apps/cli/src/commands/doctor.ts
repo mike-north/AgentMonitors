@@ -1392,12 +1392,17 @@ export const doctorCommand = new Command('doctor')
           // Doctor never mutates state (005 §15). Opening a database that does
           // not exist yet would create it and its data directory, and fail with
           // a raw ENOENT where that directory cannot be created (issue #799).
-          // Nothing at the path means no persisted state, so an empty in-memory
-          // store yields the same report without touching the filesystem. Any
-          // existing entry, a dangling symlink included, is opened as before so
-          // its error is reported rather than masked by an empty store.
+          // Nothing at the path means no persisted state, and an unusable path
+          // is already a failed `database-path-unusable` check, so an empty
+          // in-memory store yields the report without touching the filesystem.
+          // Any other existing entry is opened as before, so its error is
+          // reported rather than masked by an empty store.
           const nothingPersisted =
-            dbPath !== ':memory:' && !pathEntryExists(dbPath);
+            dbPath !== ':memory:' &&
+            (!pathEntryExists(dbPath) ||
+              environment.findings.some(
+                ({ code }) => code === 'database-path-unusable',
+              ));
           report = await doctorReportInProcess(
             { monitorsDir, workspacePath: workspace },
             nothingPersisted ? ':memory:' : dbPath,
