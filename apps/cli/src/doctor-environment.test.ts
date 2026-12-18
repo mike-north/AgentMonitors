@@ -10,6 +10,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   collectEnvironment,
+  directoryCreationProblem,
   environmentSystem,
   lookupExecutable,
   renderEnvironment,
@@ -194,5 +195,82 @@ describe('environment report', () => {
     expect(
       lookupExecutable('agentmonitors', [first, second].join(path.delimiter)),
     ).toBe(bin);
+  });
+
+  it('names a database directory that cannot be created and fails on it', () => {
+    const report = collectEnvironment({
+      ...clean,
+      dbPath: '/home/user/.local/share/agentmonitors/inbox.db',
+      directoryProblem: (dir) =>
+        dir === '/home/user/.local/share/agentmonitors'
+          ? '/home/user/.local is a symbolic link to /missing, which does not exist'
+          : 'unexpected directory',
+    });
+    expect(report.findings).toContainEqual({
+      code: 'state-directory-unusable',
+      detail:
+        'The directory for database /home/user/.local/share/agentmonitors/inbox.db cannot be created: /home/user/.local is a symbolic link to /missing, which does not exist.',
+      remediation: expect.stringContaining('XDG_DATA_HOME'),
+    });
+    expect(renderEnvironment(report)).toContain(
+      'Error [state-directory-unusable]',
+    );
+  });
+
+  it('does not inspect a directory for an in-memory database', () => {
+    const report = collectEnvironment({
+      ...clean,
+      dbPath: ':memory:',
+      directoryProblem: () => 'should not be asked',
+    });
+    expect(report.findings).toEqual([]);
+  });
+});
+
+describe('directoryCreationProblem', () => {
+  const fixture = (onTestFinished: (fn: () => void) => void): string => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'doctor-mkdir-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
+  it('accepts an existing directory and missing levels under one', ({
+    onTestFinished,
+  }) => {
+    const root = fixture(onTestFinished);
+    expect(directoryCreationProblem(root)).toBeUndefined();
+    expect(
+      directoryCreationProblem(path.join(root, 'share', 'agentmonitors')),
+    ).toBeUndefined();
+  });
+
+  it('names a dangling symlink, which mkdir -p reports as a bare ENOENT', ({
+    onTestFinished,
+  }) => {
+    const root = fixture(onTestFinished);
+    const link = path.join(root, '.local');
+    const missing = path.join(root, 'missing');
+    symlinkSync(missing, link);
+    expect(
+      directoryCreationProblem(path.join(link, 'share', 'agentmonitors')),
+    ).toBe(`${link} is a symbolic link to ${missing}, which does not exist`);
+  });
+
+  it('follows a symlink to an existing directory', ({ onTestFinished }) => {
+    const root = fixture(onTestFinished);
+    mkdirSync(path.join(root, 'real'));
+    symlinkSync(path.join(root, 'real'), path.join(root, 'alias'));
+    expect(
+      directoryCreationProblem(path.join(root, 'alias', 'share')),
+    ).toBeUndefined();
+  });
+
+  it('names a file standing in the path', ({ onTestFinished }) => {
+    const root = fixture(onTestFinished);
+    const file = path.join(root, 'share');
+    writeFileSync(file, '');
+    expect(directoryCreationProblem(path.join(file, 'agentmonitors'))).toBe(
+      `${file} is not a directory`,
+    );
   });
 });

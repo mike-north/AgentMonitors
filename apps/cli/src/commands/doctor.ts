@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkCodexHooks } from '../codex-hook-check.js';
@@ -48,7 +49,7 @@ import {
 import {
   collectEnvironment,
   environmentSystem,
-  isDaemonProvenanceMismatch,
+  failsWorkspaceChecks,
   renderEnvironment,
   type EnvironmentReport,
 } from '../doctor-environment.js';
@@ -1375,9 +1376,14 @@ export const doctorCommand = new Command('doctor')
           }
           daemonRunning = false;
           daemonErrorMessage = error.message;
+          // Doctor never mutates state (005 §15). Opening a database that does
+          // not exist yet would create it and its data directory, and fail with
+          // a raw ENOENT where that directory cannot be created (issue #799).
+          // A missing database holds no persisted state, so an empty in-memory
+          // store yields the same report without touching the filesystem.
           report = await doctorReportInProcess(
             { monitorsDir, workspacePath: workspace },
-            dbPath,
+            dbPath === ':memory:' || existsSync(dbPath) ? dbPath : ':memory:',
           );
         }
 
@@ -1577,7 +1583,7 @@ export const doctorCommand = new Command('doctor')
         });
 
         for (const { code, detail, remediation } of environment.findings) {
-          if (isDaemonProvenanceMismatch(code)) {
+          if (failsWorkspaceChecks(code)) {
             checks.push({ name: code, status: 'fail', detail, remediation });
           }
         }
