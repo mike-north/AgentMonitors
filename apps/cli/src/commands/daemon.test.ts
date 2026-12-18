@@ -282,7 +282,7 @@ describe('runLoop — exit reasons are logged (issue #808)', () => {
     const lines = stoppingLines(logSpy);
     expect(lines).toHaveLength(2);
     expect(lines[0]).toMatch(
-      /^AgentMon daemon stopping at \d{4}-\d{2}-\d{2}T[^ ]+Z: idle reap: no active session \(dormant sessions do not count\) and no attached channel in this workspace for 0s \(--reap-after-ms 1; pass --reap-after-ms 0 to keep the daemon running\)\.$/,
+      /^AgentMon daemon stopping at \d{4}-\d{2}-\d{2}T[^ ]+Z: idle reap: no active session \(dormant sessions do not count\) and no attached channel in this workspace for at least 1ms \(--reap-after-ms 1; pass --reap-after-ms 0 to keep the daemon running\)\.$/,
     );
     expect(lines[1]).toMatch(/^AgentMon daemon stopped at .+Z: idle reap: /);
   });

@@ -3186,8 +3186,9 @@ reaping). This is the primary self-termination mechanism for daemons booted by `
 
 **Exit logging (issue #808):** the first stop request logs
 `AgentMon daemon stopping at <ISO time>: <reason>.` and the daemon logs
-`AgentMon daemon stopped at <ISO time>: <reason>.` once its server has closed, so a log never ends
-without saying why. The reason names an idle reap (with the elapsed window, the `--reap-after-ms`
+`AgentMon daemon stopped at <ISO time>: <reason>.` once its server has closed, so a requested or
+reaped stop always says why. A `SIGKILL`, a crash or a failed bind still ends the log without one.
+The reason names an idle reap (with the minimum idle window that applied, the `--reap-after-ms`
 value and that dormant sessions do not count), `SIGINT`, `SIGTERM`, or an IPC stop request. Verified
 by the `runLoop — exit reasons are logged (issue #808)` cases in `apps/cli/src/commands/daemon.test.ts`
 and `describeIdleReap` in `apps/cli/src/reap-decision.test.ts`.
@@ -3569,6 +3570,9 @@ with the daemon connection error.
 > Current behavior hashes the workspace path into the socket and database paths, so every repository
 > and every worktree a host opens gets its own daemon, and idle reaping is the only thing that stops
 > them piling up. Reaping then stops monitoring that a person still relies on (issue #808).
+>
+> **Depends on** [§6.3](#63-session-liveness-by-host-process-and-suspension-target) (Refs #396):
+> workspace detach below needs host-process liveness, so this lands after it.
 
 **Property.** At most one daemon runs for each user and data root (`XDG_DATA_HOME ?? ~/.local/share`)
 at any time, however many repositories, worktrees and sessions are open. Daemons never accumulate.
@@ -3582,89 +3586,130 @@ at any time, however many repositories, worktrees and sessions are open. Daemons
   own database and command journal under `workspaces/<hash>/`, its monitors directory, its watchers,
   its Codex delivery, its channel leases and its poll schedule. Separate databases mean no data
   migration, and one workspace's database fault cannot corrupt another's.
-- Every workspace-scoped IPC request names its workspace. The daemon routes it to that workspace and
-  attaches the workspace first if needed (opening the database and sweeping its command journal,
-  [008 §4.2](./008-reliability-process-hygiene.md)). Requests that name a session route by that
-  session's workspace.
-- `--socket`, `AGENTMONITORS_SOCKET` and `AGENTMONITORS_DB` keep their meaning: an explicit override
-  runs an isolated daemon at that path, as tests and deliberate isolation need.
+- **Attach request.** A client attaches a workspace with one request that carries the workspace
+  path, its monitors directory, `pollMs`, `reapAfterMs`, its database path and the **environment**
+  its monitored commands run with. The environment is the starting client's, as each workspace's
+  daemon inherits it today; one workspace's environment is never used for another's commands or
+  sources. A later attach of an already attached workspace replaces these settings from the next
+  tick, and the daemon logs the change. Detaching discards them.
+- **Routing.** Every workspace-scoped IPC request, including every session-scoped one, names its
+  workspace, and the daemon routes it to that workspace, attaching it first if needed. A request whose
+  workspace is unknown and cannot be attached is refused with that reason rather than searched for
+  across databases.
+- **Overrides.** `--socket`, `AGENTMONITORS_SOCKET` and `AGENTMONITORS_DB` keep their meaning: an
+  explicit override runs an isolated daemon at that path, as tests and deliberate isolation need. An
+  `AGENTMONITORS_DB` override is the one case where several workspaces share a database, as
+  [§10.3](#103-socket-path-resolution) allows today.
 
 **Start or join.** A hook client (`session start`, and any other command that lazily boots) MUST start
 a daemon only when none is answering at the per-user socket, and otherwise use the running one:
 
 1. Probe the per-user socket. If a compatible daemon answers, attach the workspace and continue. No
    process is spawned.
-2. Otherwise check the start-attempt record (below). While a backoff is in force, do not spawn: return
-   at once with a one-line diagnostic naming the backoff and `agentmonitors doctor`. A hook in backoff
-   adds no wait to the host's turn.
-3. Otherwise take the per-user startup lock (exclusive create, owner-only), probe once more, then
-   spawn one detached `daemon run` and wait up to 8 seconds for its socket. A client that finds the
-   lock held by a live holder waits for that holder's socket instead of spawning. A stale lock (holder
-   gone, checked by process identity as in [008 §5](./008-reliability-process-hygiene.md)) is taken
-   over.
+2. Otherwise check the start-attempt record (below). While a backoff is in force, do not spawn and do
+   not wait: return at once with a one-line diagnostic naming the backoff and `agentmonitors doctor`.
+   The host session is not opened. The first hook after the backoff ends that finds a daemon, or
+   starts one, opens it, as a resume ([§6.1](#61-session-identity)).
+3. Otherwise take the **spawn lock**, `<dataRoot>/agentmonitors/daemon-spawn.lock.d`: an
+   owner-only exclusive `mkdir` holding the holder's pid and start time. It is distinct from the
+   daemon's own bind lock ([§10.2](#102-daemon-run--continuous-loop--unix-socket-server)), so the
+   spawned daemon can bind while its starter still holds the spawn lock. Probe once more, then spawn
+   one detached `daemon run` and wait up to 8 seconds for its socket.
+   - A client that finds the spawn lock held by a live holder waits for the socket for at most
+     2 seconds, then returns as in step 2 without spawning.
+   - A holder is stale when its process is gone, checked by pid and start time as in
+     [008 §5](./008-reliability-process-hygiene.md), or when the lock is older than 30 seconds. A
+     stale lock is taken over. The daemon's bind lock uses the same identity check.
 
-Many hooks firing at once therefore produce at most one spawn, and a daemon that keeps failing to
-start produces at most one spawn per backoff interval.
+Many hooks firing at once therefore produce at most one spawn and at most one 8-second wait, and a
+daemon that keeps failing to start produces at most one spawn per backoff interval.
 
 **Start-attempt record.** The daemon's starters keep a per-user, owner-only record of the **10 most
-recent** start attempts at `<dataRoot>/agentmonitors/daemon-starts.json`, oldest dropped first. Each
-entry holds the attempt time, the starting client's pid and CLI version, what started it (`hook` or
-`manual`), and its outcome: `started`, `failed` (exit code or signal), `timed-out` (no socket within
-the wait), or `joined` (another starter's daemon came up first). A failed or timed-out entry also holds
-a bounded tail of the daemon log (at most 20 lines or 4 KiB). Writes are atomic (write then rename)
-so concurrent starters never leave a torn record.
+recent** start attempts at `<dataRoot>/agentmonitors/daemon-starts.json`, oldest dropped first. The
+record carries a schema version. Each entry holds the attempt time, the starting client's pid and CLI
+version, what started it (`hook` or `manual`), and its outcome: `started`, `failed` (exit code or
+signal) or `timed-out` (no socket within the wait). A failed or timed-out entry also holds a bounded
+tail of the daemon log (at most 20 lines or 4 KiB).
 
-- **Backoff.** After `n` consecutive `failed` or `timed-out` hook attempts, hook clients do not spawn
-  again until `min(5 s × 2^(n−1), 10 min)` after the latest one. A `started` or `joined` outcome
-  resets the count. A person running `agentmonitors daemon run` directly ignores the backoff, and the
-  attempt is recorded as `manual`.
-- **Visibility.** `doctor` shows the record, the current consecutive-failure count and when the
-  backoff ends, and the log tail of the latest failure. `daemon status` reports the count and the end
-  of the backoff when no daemon answers.
+- **One writer.** Only the holder of the spawn lock, or a person's `daemon run`, writes the record,
+  with write-then-rename. Waiters never write it, so neither a lost update nor a storm of waiters can
+  change the failure count.
+- **Backoff.** After `n` consecutive `failed` or `timed-out` attempts of any origin, hook clients do
+  not spawn again until `min(5 s × 2^(n−1), 10 min)` after the latest one. A `started` outcome resets
+  the count. A backoff end more than 10 minutes in the future, as after a clock step back, is treated
+  as 10 minutes from now. A person running `agentmonitors daemon run` directly ignores the backoff.
+- **Visibility.** `doctor` shows the record, the current consecutive-failure count, when the backoff
+  ends and the log tail of the latest failure. `daemon status` reports the count and the end of the
+  backoff when no daemon answers.
 
-**Version compatibility.** The `daemon status` reply carries the daemon's CLI version and an IPC
-protocol version. A client inside the daemon's supported protocol window uses it as is. A client
-outside it MUST NOT spawn a second daemon beside it. It reports the mismatch in its diagnostic and in
-`doctor`, and a client with the newer protocol MAY ask the daemon to hand over: the daemon stops
-cleanly and the client starts its own through the startup lock, recording the attempt.
+**Version compatibility.** With CLIs pinned per repository, mixed versions on one machine are the
+normal case. The `daemon status` reply carries the daemon's CLI version and an IPC protocol version,
+and the daemon serves every client within a supported protocol window that spans at least the
+previous minor release.
+
+- A client with a **newer** protocol than the daemon supports MUST ask it to hand over: the daemon
+  stops cleanly (claims stay durable, [§7.1](#71-claim-expiry-current)) and the client starts the
+  replacement through the spawn lock, recording the attempt.
+- A client with an **older** protocol than the window MUST NOT spawn beside the newer daemon or ask
+  it to hand over, so two versions cannot alternate. Its hook reports, in one line and in `doctor`,
+  that this repository's CLI is too old for the running daemon and needs an upgrade.
 
 **Lifecycle.**
 
 - The process does not idle-reap. With no attached workspace it ticks nothing and arms no timers
   beyond its socket, so its idle cost meets [008 §8](./008-reliability-process-hygiene.md). It stops
-  on a signal or `daemon stop`, and logs why and when, as in
+  on a signal, `daemon stop` or a handover, and logs why and when, as in
   [§10.2](#102-daemon-run--continuous-loop--unix-socket-server).
 - Idle handling moves down to the workspace. A workspace stays attached and ticking while it has a
   live session ([§6.3](#63-session-liveness-by-host-process-and-suspension-target)), a session whose
   liveness is unknown, such as a headless `session open`, or a live channel lease. It detaches,
-  stopping its ticks and closing its database, `--reap-after-ms` after the last of those ends.
-  Detaching logs the workspace, the time and the reason. A later request reattaches it, and each
-  source resumes from its durable state.
+  stopping its ticks and closing its database, `reapAfterMs` after the last of those ends. Detaching
+  logs the workspace, the time and the reason. A later request reattaches it, and each source resumes
+  from its own durable state. A workspace's command journal is swept when it attaches
+  ([008 §4.2](./008-reliability-process-hygiene.md)), so a detached workspace's leftover commands
+  are swept at its next attach.
 - **Fault isolation.** Each workspace ticks on its own schedule. A slow observation in one workspace
   MUST NOT delay another workspace's due tick beyond that workspace's poll interval. A workspace whose
   database cannot be opened is reported and left detached, while the others keep running.
 - **Crash.** One crash now stops every workspace's monitoring. The next hook client restarts the
-  daemon through start-or-join, within the backoff. Supervised restart is tracked separately (#536).
+  daemon through start or join, within the backoff. Supervised restart is tracked separately (#536).
 
-**Migration.** An upgraded client that finds a live per-workspace daemon from an earlier release keeps
-using it until it stops, as the legacy fallback of [§10.3](#103-socket-path-resolution) does. The
-per-user daemon MUST NOT attach a workspace whose database a live legacy daemon still holds. It reports
-that workspace in `doctor` instead, so two daemons never tick one database. The persisted `socket`
-field in `.claude/agentmonitors.local.md` and the `doctor` socket checks move to the per-user socket.
+**Migration.**
+
+- An upgraded client that finds a live per-workspace daemon from an earlier release, at the
+  workspace's legacy socket, its `/tmp/agentmonitors-<uid>/` fallback or the global default
+  `<dataRoot>/agentmonitors/agentmonitors.sock`, keeps using it until it stops, as the legacy fallback
+  of [§10.3](#103-socket-path-resolution) does. The per-user daemon MUST NOT attach a workspace whose
+  database a live legacy daemon holds; it reports that workspace in `doctor`.
+- The reverse must also hold: an **older** CLI that knows only its per-workspace socket must not boot
+  a legacy daemon on a database the per-user daemon has attached. While a workspace is attached, the
+  per-user daemon therefore holds that workspace's legacy bind lock (`<legacy socket>.lock.d`) with
+  its own identity, so an older `daemon run` meets its existing "startup lock held" refusal.
+- A channel server ([006 §12](./006-agent-integration.md)) that started against a legacy socket
+  re-resolves its socket when that socket stops answering. Until then, lease matching accepts its
+  heartbeat by workspace, as it does today for a relative socket path.
+- The persisted `socket` field in `.claude/agentmonitors.local.md` and the `doctor` socket checks
+  move to the per-user socket.
 
 **Open questions.**
 
 - Whether the per-user daemon should still exit after a long period with no attached workspace. The
   recommendation is no: a resident daemon with nothing attached costs close to nothing, and exiting
   reopens the start-storm risk this section closes.
-- The supported protocol window and how a handover drains in-flight claims.
+- How a handover drains in-flight reservations and held notify timers.
 
-**Required tests** ([004](./004-validation-testing.md)): concurrent hook starts produce one daemon and
-one `started` entry; a daemon that fails to start is retried no sooner than the backoff, and the record
-keeps exactly the 10 latest attempts; two workspaces in one daemon keep isolated sessions, events and
-cursors across a restart; a slow observation in one workspace does not delay the other's tick; a
-headless session's workspace keeps ticking with no hook activity (issue #808); a live legacy
-per-workspace daemon is never joined by a second daemon on the same database.
+**Required tests** ([004](./004-validation-testing.md)):
+
+- Concurrent hook starts produce one daemon and one `started` entry; waiters write nothing.
+- A daemon that fails to start is retried no sooner than the backoff, and the record keeps exactly
+  the 10 latest attempts.
+- Two workspaces in one daemon keep isolated sessions, events, cursors and command environments
+  across a restart, and a later attach with different settings applies them.
+- A slow observation in one workspace does not delay the other's tick.
+- A headless session's workspace keeps ticking with no hook activity (issue #808).
+- A live legacy daemon is never joined by the per-user daemon, and an older CLI cannot boot a legacy
+  daemon on an attached workspace.
+- A newer client hands over and an older client reports the mismatch without spawning.
 
 ## 11. Agent Integration (Adapters)
 

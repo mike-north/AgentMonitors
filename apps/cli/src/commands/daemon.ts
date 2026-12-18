@@ -480,9 +480,10 @@ async function runOwnedLoop(
   const onSigterm = () => {
     stop('received SIGTERM');
   };
+  await server.listen();
+  // Registered only once the socket is bound, so a failed bind leaks no handlers.
   process.on('SIGINT', onSigint);
   process.on('SIGTERM', onSigterm);
-  await server.listen();
   console.log(`AgentMon daemon listening on ${socketPath}`);
   const pollCodex = () => {
     if (!stopping)
@@ -691,8 +692,6 @@ async function runOwnedLoop(
     }
   } finally {
     clearInterval(codexTimer);
-    process.off('SIGINT', onSigint);
-    process.off('SIGTERM', onSigterm);
     try {
       await codex.close();
     } finally {
@@ -703,6 +702,10 @@ async function runOwnedLoop(
         console.log(
           `AgentMon daemon stopped at ${new Date().toISOString()}: ${stopReason ?? 'run loop ended'}.`,
         );
+        // Removed only after cleanup, so a second Ctrl-C during shutdown is
+        // absorbed instead of killing the process before this line is logged.
+        process.off('SIGINT', onSigint);
+        process.off('SIGTERM', onSigterm);
       }
     }
   }

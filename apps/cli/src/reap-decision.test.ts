@@ -335,14 +335,14 @@ describe('shouldReap', () => {
 describe('describeIdleReap (issue #808)', () => {
   it('names the boot-grace window when no session was ever seen', () => {
     expect(describeIdleReap(1_000, false)).toBe(
-      'idle reap: no session ever opened and no attached channel in this workspace for 10s ' +
+      'idle reap: no session ever opened and no attached channel in this workspace for at least 10s ' +
         '(--reap-after-ms 1000; pass --reap-after-ms 0 to keep the daemon running)',
     );
   });
 
   it('names the configured window and the dormant-session rule after a session', () => {
     expect(describeIdleReap(300_000, true)).toContain(
-      'no active session (dormant sessions do not count) and no attached channel in this workspace for 300s (--reap-after-ms 300000;',
+      'no active session (dormant sessions do not count) and no attached channel in this workspace for at least 300s (--reap-after-ms 300000;',
     );
   });
 });

@@ -349,7 +349,8 @@ Interpret → Deliver → [React]`:
   behind a startup lock and a backoff read from a record of the 10 latest start attempts; idle handling
   per workspace instead of per process ([002 §10.8](./002-runtime-delivery.md)).
 - **Governs:** [002](./002-runtime-delivery.md) §10.2, §10.3, §10.8; [005](./005-cli-reference.md)
-  `daemon`, `doctor`; [008 §8](./008-reliability-process-hygiene.md).
+  `daemon`, `doctor`; [006 §12](./006-agent-integration.md) channel leases;
+  [008 §4.2, §8](./008-reliability-process-hygiene.md). Lands after G22's host-process liveness.
 - **Files (anticipated):** `apps/cli/src/commands/daemon.ts`, `apps/cli/src/daemon-ipc.ts`,
   `apps/cli/src/detached-spawn.ts`, `apps/cli/src/workspace-paths.ts`, `apps/cli/src/local-state.ts`,
   `apps/cli/src/commands/{session,doctor}.ts`.
