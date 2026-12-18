@@ -3647,18 +3647,18 @@ normal case. The `daemon status` reply carries the daemon's CLI version and an I
 and the daemon serves every client within a supported protocol window that spans at least the
 previous minor release.
 
-- A client with a **newer** protocol than the daemon supports MUST ask it to hand over: the daemon
-  stops cleanly (claims stay durable, [§7.1](#71-claim-expiry-current)) and the client starts the
-  replacement through the spawn lock, recording the attempt.
+- A client whose CLI version is **newer** than the daemon's MUST ask it to drain and restart on
+  the newer version (see Decisions below), recording the attempt. An older client inside the window
+  uses the daemon as it is.
 - A client with an **older** protocol than the window MUST NOT spawn beside the newer daemon or ask
-  it to hand over, so two versions cannot alternate. Its hook reports, in one line and in `doctor`,
+  it to restart, so two versions cannot alternate. Its hook reports, in one line and in `doctor`,
   that this repository's CLI is too old for the running daemon and needs an upgrade.
 
 **Lifecycle.**
 
 - The process does not idle-reap. With no attached workspace it ticks nothing and arms no timers
   beyond its socket, so its idle cost meets [008 §8](./008-reliability-process-hygiene.md). It stops
-  on a signal, `daemon stop` or a handover, and logs why and when, as in
+  on a signal, `daemon stop` or a drain-and-restart, and logs why and when, as in
   [§10.2](#102-daemon-run--continuous-loop--unix-socket-server).
 - Idle handling moves down to the workspace. A workspace stays attached and ticking while it has a
   live session ([§6.3](#63-session-liveness-by-host-process-and-suspension-target)), a session whose
@@ -3691,12 +3691,17 @@ previous minor release.
 - The persisted `socket` field in `.claude/agentmonitors.local.md` and the `doctor` socket checks
   move to the per-user socket.
 
-**Open questions.**
+**Decisions** (Mike, 2026-12-18).
 
-- Whether the per-user daemon should still exit after a long period with no attached workspace. The
-  recommendation is no: a resident daemon with nothing attached costs close to nothing, and exiting
-  reopens the start-storm risk this section closes.
-- How a handover drains in-flight reservations and held notify timers.
+- **No idle exit.** The per-user daemon never exits for being idle, even with no workspace
+  attached. A resident daemon with nothing attached costs close to nothing, and exiting would reopen
+  the start-storm risk this section closes. It stops only on a signal, `daemon stop` or a drain-and-restart.
+- **Newer replaces older, never the reverse.** A newer CLI asks the running daemon to **drain and
+  restart** on the newer version. Draining stops admitting new requests and ticks, lets in-flight
+  ticks finish, releases unexpired delivery reservations so their work returns to pending, and keeps
+  held notify work in its durable rows for the replacement to resume. The old daemon then exits and
+  the newer client starts the replacement through the spawn lock. An older CLI never replaces a newer
+  daemon.
 
 **Required tests** ([004](./004-validation-testing.md)):
 
@@ -3709,7 +3714,8 @@ previous minor release.
 - A headless session's workspace keeps ticking with no hook activity (issue #808).
 - A live legacy daemon is never joined by the per-user daemon, and an older CLI cannot boot a legacy
   daemon on an attached workspace.
-- A newer client hands over and an older client reports the mismatch without spawning.
+- A newer client drains and replaces an older daemon without losing a reservation or held notify
+  work, and an older client reports the mismatch without spawning.
 
 ## 11. Agent Integration (Adapters)
 
