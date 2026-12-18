@@ -3,7 +3,9 @@ import {
   accessSync,
   closeSync,
   constants,
+  lstatSync,
   openSync,
+  readlinkSync,
   readSync,
   realpathSync,
   statSync,
@@ -44,6 +46,11 @@ export interface EnvironmentInput {
   readFile: (file: string) => string;
   realpath: (file: string) => string;
   lookup: (name: string, searchPath: string) => string | undefined;
+  /**
+   * Why the database at this path could not be opened or created, or
+   * `undefined` when nothing blocks it. Omitted, the path is not inspected.
+   */
+  databaseProblem?: (dbPath: string) => string | undefined;
 }
 
 /** Facts retain unknown values rather than implying an absent process agrees. @internal */
@@ -194,6 +201,21 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
         'Choose a durable database path in AGENTMONITORS_DB or the workspace db entry in .claude/agentmonitors.local.md. If the database path is derived, use a durable data root. Restart the daemon after correcting the setting.',
     });
   }
+  // Every command that opens the database first creates its directory. A
+  // broken symlink or read-only directory makes that fail for the daemon and
+  // hooks alike, so name the blocking path here (issue #799).
+  const onDiskDb =
+    input.dbPath && input.dbPath !== ':memory:' ? input.dbPath : undefined;
+  const dbProblem =
+    onDiskDb === undefined ? undefined : input.databaseProblem?.(onDiskDb);
+  if (onDiskDb !== undefined && dbProblem !== undefined) {
+    findings.push({
+      code: 'database-path-unusable',
+      detail: `Database ${onDiskDb} cannot be opened or created: ${dbProblem}.`,
+      remediation:
+        'Create the missing directory (or repair the broken link or permissions), or choose a writable database path in AGENTMONITORS_DB or the workspace db entry in .claude/agentmonitors.local.md. A database derived for an enabled workspace follows XDG_DATA_HOME. Restart the daemon and sessions after correcting it.',
+    });
+  }
   const pins = [
     ['socket', input.localState.socket],
     ['db', input.localState.db],
@@ -297,6 +319,14 @@ export function isDaemonProvenanceMismatch(code: string): boolean {
   );
 }
 
+/**
+ * A finding that makes doctor fail: a known mismatch against the serving
+ * daemon, or a database path no command can open or create. @internal
+ */
+export function failsWorkspaceChecks(code: string): boolean {
+  return isDaemonProvenanceMismatch(code) || code === 'database-path-unusable';
+}
+
 /** Format exactly the evidence and warnings carried by the structured report. @internal */
 export function renderEnvironment(report: EnvironmentReport): string {
   return [
@@ -308,7 +338,7 @@ export function renderEnvironment(report: EnvironmentReport): string {
     `  Daemon: binary ${report.daemon.binary ?? 'unknown'}; data root ${report.daemon.dataRoot ?? 'unknown'}; database ${report.daemon.db ?? 'unknown'}`,
     `  Versions: CLI ${report.versions.cli}; daemon ${report.versions.daemon ?? 'unknown'}; channel ${report.versions.channel ?? 'unknown'}`,
     ...report.findings.flatMap((finding) => [
-      `  ${isDaemonProvenanceMismatch(finding.code) ? 'Error' : 'Warning'} [${finding.code}]: ${finding.detail}`,
+      `  ${failsWorkspaceChecks(finding.code) ? 'Error' : 'Warning'} [${finding.code}]: ${finding.detail}`,
       `    ↳ ${finding.remediation}`,
     ]),
   ].join('\n');
@@ -333,6 +363,75 @@ export function lookupExecutable(
   return undefined;
 }
 
+/**
+ * Explain why `mkdir -p dir` followed by creating a file in `dir` would fail,
+ * without creating anything. Walks up to the deepest existing ancestor: each
+ * existing component must resolve to a directory, and the directory something
+ * new would be made in must be writable. A dangling symlink is the case `mkdir -p` reports as a bare ENOENT.
+ * @internal
+ */
+export function directoryCreationProblem(dir: string): string | undefined {
+  const target = path.resolve(dir);
+  let current = target;
+  for (;;) {
+    let isDirectory: boolean;
+    try {
+      const link = lstatSync(current);
+      if (link.isSymbolicLink()) {
+        try {
+          isDirectory = statSync(current).isDirectory();
+        } catch {
+          return `${current} is a symbolic link to ${readlinkSync(current)}, which does not exist`;
+        }
+      } else {
+        isDirectory = link.isDirectory();
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // ENOTDIR: a file stands in the path; walking up reports it below.
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return `${current} cannot be inspected (${code ?? String(error)})`;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return undefined;
+      current = parent;
+      continue;
+    }
+    if (!isDirectory) return `${current} is not a directory`;
+    try {
+      accessSync(current, constants.W_OK | constants.X_OK);
+    } catch {
+      return `${current} is not writable`;
+    }
+    return undefined;
+  }
+}
+
+/**
+ * Explain why the database at `dbPath` could not be opened or created, without
+ * touching it. An existing file is left to SQLite; a symbolic link to a missing
+ * target is refused; a missing file needs a creatable, writable directory.
+ * @internal
+ */
+export function databasePathProblem(dbPath: string): string | undefined {
+  const target = path.resolve(dbPath);
+  try {
+    if (!lstatSync(target).isSymbolicLink()) return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return directoryCreationProblem(path.dirname(target));
+    }
+    return `${target} cannot be inspected (${code ?? String(error)})`;
+  }
+  try {
+    statSync(target);
+    return undefined;
+  } catch {
+    return `${target} is a symbolic link to ${readlinkSync(target)}, which does not exist`;
+  }
+}
+
 /** Live filesystem dependencies for a diagnostic invocation. @internal */
 export const environmentSystem = {
   readFile: (file: string): string => {
@@ -355,6 +454,7 @@ export const environmentSystem = {
   },
   realpath: realpathSync,
   lookup: lookupExecutable,
+  databaseProblem: databasePathProblem,
   tempRoots: [
     os.tmpdir(),
     '/tmp',

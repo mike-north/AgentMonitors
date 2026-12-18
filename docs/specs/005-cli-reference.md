@@ -2335,7 +2335,10 @@ has `path` and `source` (`env` for `XDG_DATA_HOME`,
 does not set the root: it can pin `socket` and `db` independently, exposed in `localPins` alongside
 the paths selected by the current invocation in `selectedPaths`. With a live report, the database
 actually read is `environment.daemon.db`, captured at daemon startup. Offline reports read
-`selectedPaths.db`. The `environment.daemon` object also records the serving process's binary and
+`selectedPaths.db` when something exists at that path and no `database-path-unusable` finding
+applies. Otherwise there is no persisted state doctor can read,
+and doctor builds the report from an empty in-memory store rather than creating the database or its
+directory (issue #799). The `environment.daemon` object also records the serving process's binary and
 data root when known. The daemon captures these as real absolute paths at startup. A relative data
 root is resolved in the serving process's working directory. Doctor compares these identities
 directly with its own startup paths. `versions` contains `cli`, `daemon` and `channel`. The channel version comes
@@ -2355,10 +2358,15 @@ A launcher whose behavior depends on shell expansion or control flow can remain 
 `data-root-temporary` and `database-temporary` independently flag the root and selected database
 under a known temporary directory. Containment follows symlinks through the deepest existing
 ancestor, including on first use. The database check applies to on-disk paths.
+`database-path-unusable` names what prevents opening or creating the selected database: the
+database path itself being a symbolic link to a missing target, or, when nothing exists there, a
+directory component that is a symbolic link to a missing target (which `mkdir -p` reports as a bare
+`ENOENT`), a file where a directory is needed, or an unwritable directory where the next component
+would be created. Doctor inspects these paths without creating them (issue #799).
 `local-path-mismatch` flags a pinned socket or database outside the root and allows the workspace's
 derived short-socket fallback. `daemon-binary-mismatch`, `daemon-root-mismatch` and
-`daemon-db-mismatch` compare known serving-process evidence with the current invocation. Each
-produces a failed check of the same name and exits 1. Other findings, including
+`daemon-db-mismatch` compare known serving-process evidence with the current invocation. These
+three and `database-path-unusable` each produce a failed check of the same name and exit 1. Other findings, including
 `daemon-version-mismatch`, are advisory.
 
 ### Transport and data source
