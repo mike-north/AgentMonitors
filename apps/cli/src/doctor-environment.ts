@@ -213,7 +213,7 @@ export function collectEnvironment(input: EnvironmentInput): EnvironmentReport {
       code: 'database-path-unusable',
       detail: `Database ${onDiskDb} cannot be opened or created: ${dbProblem}.`,
       remediation:
-        'Create the missing directory (or repair the broken link or permissions), or set XDG_DATA_HOME to a writable directory, then restart the daemon and sessions.',
+        'Create the missing directory (or repair the broken link or permissions), or choose a writable database path in AGENTMONITORS_DB or the workspace db entry in .claude/agentmonitors.local.md. A database derived for an enabled workspace follows XDG_DATA_HOME. Restart the daemon and sessions after correcting it.',
     });
   }
   const pins = [

@@ -211,7 +211,7 @@ describe('environment report', () => {
       code: 'database-path-unusable',
       detail:
         'Database /home/user/.local/share/agentmonitors/inbox.db cannot be opened or created: /home/user/.local is a symbolic link to /missing, which does not exist.',
-      remediation: expect.stringContaining('XDG_DATA_HOME'),
+      remediation: expect.stringContaining('AGENTMONITORS_DB'),
     });
     expect(renderEnvironment(report)).toContain(
       'Error [database-path-unusable]',
