@@ -4176,6 +4176,60 @@ When the file changes, review it.
   });
 });
 
+/**
+ * Issue #801: a quick `daemon once` demo of a high-urgency monitor looked like
+ * nothing fired — the second tick skipped the monitor (not due), and once due
+ * its change was held by the 15s debounce. `--force` evaluates the monitor
+ * anyway and releases the held batch on the same tick.
+ *
+ * @see https://github.com/mike-north/AgentMonitors/issues/801
+ */
+describe('daemon once --force (issue #801)', () => {
+  it('emits a high-urgency change on the next forced tick', () => {
+    const dir = path.join(tempDir, 'once-force');
+    const monitorDir = path.join(dir, '.claude', 'monitors', 'hot-file');
+    mkdirSync(monitorDir, { recursive: true });
+    const watched = path.join(dir, 'watched.txt');
+    writeFileSync(watched, 'initial', 'utf-8');
+    writeFileSync(
+      path.join(monitorDir, 'MONITOR.md'),
+      `---
+name: Hot file
+watch:
+  type: file-fingerprint
+  globs:
+    - watched.txt
+  interval: 10s
+urgency: high
+---
+When the file changes, review it.
+`,
+      'utf-8',
+    );
+    const monitorsRoot = path.dirname(monitorDir);
+    const env = { AGENTMONITORS_DB: path.join(dir, 'agentmon.db') };
+    const once = (...extra: string[]) =>
+      runWithEnv(
+        ['daemon', 'once', monitorsRoot, '--workspace', dir, ...extra],
+        env,
+      );
+
+    expect(once().stdout).toContain('Evaluated 1 monitor(s)');
+    writeFileSync(watched, 'changed', 'utf-8');
+
+    // Without --force the monitor is inside its interval and skipped.
+    const unforced = once();
+    expect(unforced.exitCode).toBe(0);
+    expect(unforced.stdout).toContain('1 not yet due');
+
+    const forced = once('--force');
+    expect(forced.exitCode).toBe(0);
+    expect(forced.stdout).toContain(
+      'Evaluated 1 monitor(s), emitted 1 event(s).',
+    );
+  });
+});
+
 describe('runtime flow', () => {
   it('opens a session, detects file changes through the daemon, claims a hook delivery, and acknowledges events', async () => {
     const dir = path.join(tempDir, 'runtime-flow');
