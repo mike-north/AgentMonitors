@@ -1390,9 +1390,11 @@ export interface RuntimeTickOptions {
    * testing (`daemon once --force`): a monitor inside its interval or before
    * its cron window is observed anyway, and a debounce batch that would
    * otherwise settle until its `dueAt` is materialized now. The acquisition
-   * is still recorded, so the next unforced tick waits a full interval.
-   * Rollup windows, throttle suppression and an in-flight source dispatch in
-   * another process are unchanged. Defaults to `false`.
+   * is still recorded, so the next unforced tick waits a full interval (for
+   * cron cadence, the current minute counts as consumed). Rollup windows,
+   * throttle suppression and a source dispatch in flight in another process
+   * (that monitor is skipped and its held batch keeps its deadline) are
+   * unchanged. Defaults to `false`.
    */
   force?: boolean;
 }

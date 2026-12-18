@@ -4946,6 +4946,7 @@ export class AgentMonitorRuntime {
                       message,
                     }),
                   ...(drainedHistory ? { drained: drainedHistory } : {}),
+                  releaseHeldDebounce: acc.force,
                 },
               ),
           );
@@ -5192,6 +5193,9 @@ export class AgentMonitorRuntime {
             ? { monitorId: monitor.id, nextDueAt: attempt.schedule.nextDueAt }
             : { monitorId: monitor.id, waitingForCron: true },
         );
+        // Under force the only way here is a source dispatch still in flight
+        // in another process; this monitor was not evaluated, so its held
+        // batch keeps its own deadline (issue #801).
         await this.flushMonitorDeadline(
           monitor,
           scope,
@@ -5199,6 +5203,7 @@ export class AgentMonitorRuntime {
           acc,
           drainedHistory,
           ephemeralSessionId,
+          false,
         );
       }
       return;
@@ -5938,6 +5943,7 @@ export class AgentMonitorRuntime {
     acc: TickAccumulator,
     drained: DrainedHistory,
     ephemeralSessionId?: string,
+    force = acc.force,
   ): Promise<void> {
     const pending = this.store.getMonitorState(
       scope.monitorId,
@@ -5945,7 +5951,7 @@ export class AgentMonitorRuntime {
     ).notifyState.pendingDebounce;
     if (
       monitor.frontmatter.notify?.strategy !== 'rollup' &&
-      (!pending || (!acc.force && new Date(pending.dueAt) > now))
+      (!pending || (!force && new Date(pending.dueAt) > now))
     )
       return;
     await this.reportHeldNotifyFlush(
@@ -5955,7 +5961,7 @@ export class AgentMonitorRuntime {
         scope.workspacePath,
         ephemeralSessionId,
         drained,
-        acc.force,
+        force,
       ),
       scope.monitorId,
       scope.workspacePath,
