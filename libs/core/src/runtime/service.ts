@@ -147,6 +147,7 @@ import type {
   PollingDecision,
   ProcessObservationInput,
   UnretainedObservationLoss,
+  RuntimeTickOptions,
   RuntimeTickResult,
   StoredObservationEnvelope,
   RegisterVerifyArtifactInput,
@@ -740,6 +741,12 @@ interface TickAccumulator {
   emittedEventIds: string[];
   erroredObservations: ErroredObservation[];
   skippedMonitors: RuntimeTickResult['skippedMonitors'];
+  /**
+   * `RuntimeTickOptions.force` for this tick (issue #801): bypass the
+   * not-due check and release held debounce batches. Always `false` for a
+   * watcher's startup accumulator.
+   */
+  force: boolean;
 }
 
 /** Committed event plus its exact recipient set for post-commit interpretation. */
@@ -4264,6 +4271,7 @@ export class AgentMonitorRuntime {
   async tick(
     monitorsDir: string,
     workspacePath = monitorsDir,
+    options: RuntimeTickOptions = {},
   ): Promise<RuntimeTickResult> {
     const result = await scanMonitors(monitorsDir);
     const now = new Date();
@@ -4272,6 +4280,7 @@ export class AgentMonitorRuntime {
       emittedEventIds: [],
       erroredObservations: [],
       skippedMonitors: [],
+      force: options.force === true,
     };
 
     const invalidCadencePaths = new Set<string>();
@@ -4937,6 +4946,7 @@ export class AgentMonitorRuntime {
                       message,
                     }),
                   ...(drainedHistory ? { drained: drainedHistory } : {}),
+                  releaseHeldDebounce: acc.force,
                 },
               ),
           );
@@ -5169,6 +5179,7 @@ export class AgentMonitorRuntime {
         scope,
         targetKey,
         ephemeralSessionId,
+        acc.force,
       );
     } catch (error) {
       this.admission.release(scope, identity);
@@ -5182,6 +5193,9 @@ export class AgentMonitorRuntime {
             ? { monitorId: monitor.id, nextDueAt: attempt.schedule.nextDueAt }
             : { monitorId: monitor.id, waitingForCron: true },
         );
+        // Under force the only way here is a source dispatch still in flight
+        // in another process; this monitor was not evaluated, so its held
+        // batch keeps its own deadline (issue #801).
         await this.flushMonitorDeadline(
           monitor,
           scope,
@@ -5189,6 +5203,7 @@ export class AgentMonitorRuntime {
           acc,
           drainedHistory,
           ephemeralSessionId,
+          false,
         );
       }
       return;
@@ -5215,6 +5230,7 @@ export class AgentMonitorRuntime {
             workspacePath,
           }),
         ephemeralSessionId,
+        acc.force,
       );
       if (!started) {
         this.admission.release(scope, identity);
@@ -5333,6 +5349,7 @@ export class AgentMonitorRuntime {
           onNotHeld: (message) =>
             acc.erroredObservations.push({ monitorId: monitor.id, message }),
           drained: drainedHistory,
+          releaseHeldDebounce: acc.force,
         },
       );
       // Deterministic admission ran synchronously in that call; relinquish the
@@ -5792,6 +5809,11 @@ export class AgentMonitorRuntime {
       onNotHeld?: (message: string) => void;
       /** Retries this tick already drained for the monitor (002 §2.7). */
       drained?: DrainedHistory;
+      /**
+       * Materialize the monitor's debounce batch, including observations
+       * this span adds, instead of holding it until `dueAt` (issue #801).
+       */
+      releaseHeldDebounce?: boolean;
     },
   ): Promise<MaterializationSpanResult> {
     // Pre-filter: a `payload.form: structured` CEL gate that evaluates `false`
@@ -5847,6 +5869,7 @@ export class AgentMonitorRuntime {
         now,
         monitorState.notifyState,
         options.acquiredAtMs,
+        options.releaseHeldDebounce === true,
       );
       const spanOptions: MaterializationSpanOptions = {
         // A filtered verify artifact is not an observation of the workspace.
@@ -5920,6 +5943,7 @@ export class AgentMonitorRuntime {
     acc: TickAccumulator,
     drained: DrainedHistory,
     ephemeralSessionId?: string,
+    force = acc.force,
   ): Promise<void> {
     const pending = this.store.getMonitorState(
       scope.monitorId,
@@ -5927,7 +5951,7 @@ export class AgentMonitorRuntime {
     ).notifyState.pendingDebounce;
     if (
       monitor.frontmatter.notify?.strategy !== 'rollup' &&
-      (!pending || new Date(pending.dueAt) > now)
+      (!pending || (!force && new Date(pending.dueAt) > now))
     )
       return;
     await this.reportHeldNotifyFlush(
@@ -5937,6 +5961,7 @@ export class AgentMonitorRuntime {
         scope.workspacePath,
         ephemeralSessionId,
         drained,
+        force,
       ),
       scope.monitorId,
       scope.workspacePath,
@@ -5966,6 +5991,7 @@ export class AgentMonitorRuntime {
     workspacePath: string,
     ephemeralSessionId?: string,
     drained?: DrainedHistory,
+    releaseHeldDebounce = false,
   ): Promise<MaterializationSpanResult> {
     const admitted = runRuntimeTransaction(this.store, () => {
       // An older tick's rollup check or source-failure flush has no authority
@@ -5979,6 +6005,8 @@ export class AgentMonitorRuntime {
         [],
         now,
         current.notifyState,
+        undefined,
+        releaseHeldDebounce,
       );
       const options: MaterializationSpanOptions = {
         observed: 0,
@@ -6454,6 +6482,7 @@ export class AgentMonitorRuntime {
       emittedEventIds: [],
       erroredObservations: [],
       skippedMonitors: [],
+      force: false,
     };
     const invalidNotifyIds = this.reportBlockedNotifyStates(
       result,
@@ -6964,6 +6993,7 @@ export class AgentMonitorRuntime {
     scope: AdmissionScope,
     targetKey: string,
     ephemeralSessionId?: string,
+    force = false,
   ):
     | { now: Date; schedule: PollingDecision; reservation?: string }
     | undefined {
@@ -6976,9 +7006,14 @@ export class AgentMonitorRuntime {
         targetKey,
       );
       const now = new Date();
+      // A forced tick (issue #801) treats the cadence as due. The reservation,
+      // the in-flight dispatcher check and the recorded attempt time below
+      // still apply, so the next unforced tick waits a full interval.
       return {
         now,
-        schedule: this.scheduleForMonitor(monitor, now, row?.attempted_at_ms),
+        schedule: force
+          ? { due: true }
+          : this.scheduleForMonitor(monitor, now, row?.attempted_at_ms),
         row,
       };
     };
@@ -7034,6 +7069,7 @@ export class AgentMonitorRuntime {
     reservation: string,
     start: (now: Date) => T | Promise<T>,
     ephemeralSessionId?: string,
+    force = false,
   ): { now: Date; result: Promise<T> } | undefined {
     const { workspacePath, monitorId } = scope;
     const db = storeWriter(this.store);
@@ -7049,7 +7085,8 @@ export class AgentMonitorRuntime {
     const cadence = this.cadenceForMonitor(monitor);
     const canStart = (now: Date, reservedAtMs: number) =>
       this.sourceDefinitionMatches(monitor, targetKey, ephemeralSessionId) &&
-      (cadence.kind !== 'cron' ||
+      (force ||
+        cadence.kind !== 'cron' ||
         (Math.floor(now.getTime() / schedulingDefaults.scheduleTickMs) ===
           Math.floor(reservedAtMs / schedulingDefaults.scheduleTickMs) &&
           this.scheduleForMonitor(monitor, now, undefined).due));
@@ -7118,6 +7155,7 @@ export class AgentMonitorRuntime {
     observedAt: Date,
     state: NotifyRuntimeState,
     acquiredAtMs?: number,
+    releaseHeldDebounce = false,
   ): NotifyDispatchResult {
     const emitted: StoredObservationEnvelope[] = [];
     const notHeld: NotHeldObservation[] = [];
@@ -7148,7 +7186,7 @@ export class AgentMonitorRuntime {
 
     if (nextState.pendingDebounce) {
       const dueAt = new Date(nextState.pendingDebounce.dueAt);
-      if (dueAt.getTime() <= observedAt.getTime()) {
+      if (releaseHeldDebounce || dueAt.getTime() <= observedAt.getTime()) {
         emitted.push(
           ...nextState.pendingDebounce.observations.map(
             hydrateStoredObservationEnvelope,
@@ -7275,6 +7313,22 @@ export class AgentMonitorRuntime {
             parseDuration(notify['settle-for']),
         ).toISOString(),
       };
+    }
+
+    // Forced release (issue #801): the batch this dispatch built or extended
+    // materializes now rather than at `dueAt`, exactly as the escalation flush
+    // above would release it. A refusal made while observations were held
+    // keeps its place right after them.
+    if (releaseHeldDebounce && nextState.pendingDebounce) {
+      for (const { refusal, held } of refusedBehindHeld) {
+        refusal.emittedBefore = emitted.length + held;
+      }
+      emitted.push(
+        ...nextState.pendingDebounce.observations.map(
+          hydrateStoredObservationEnvelope,
+        ),
+      );
+      delete nextState.pendingDebounce;
     }
 
     return { emitted, nextState, notHeld };

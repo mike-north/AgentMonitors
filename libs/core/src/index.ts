@@ -288,6 +288,7 @@ export type {
   PendingDebounceState,
   PendingRollupState,
   RuntimeStatus,
+  RuntimeTickOptions,
   RuntimeTickResult,
   SessionEventFilter,
   SessionObjectCursorRecord,

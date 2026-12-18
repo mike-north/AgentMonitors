@@ -1272,6 +1272,7 @@ agentmonitors daemon once [monitorsDir] [options]
 | `[monitorsDir]`      | positional (optional) | `.claude/monitors` | Directory containing `MONITOR.md` files                                                              |
 | `--workspace <path>` | string                | `process.cwd()`    | Workspace path for session projection and per-workspace db resolution (resolved to an absolute path) |
 | `--format <format>`  | choices               | `text`             | `text`, `json`                                                                                       |
+| `--force`            | boolean               | `false`            | Evaluate every monitor even if not yet due, and release held debounce batches now (for testing)      |
 
 **Transport: in-process.** `daemonTickClient` calls `createRuntime(dbPath).tick()` directly — no daemon socket is contacted. `dbPath` is resolved via `resolveWorkspaceDbPath()` (see "Database path resolution" above) — for an enabled workspace this is the persisted-or-derived per-workspace db, not the bare global default, so `daemon once`'s writes are visible to `doctor` and every other workspace-aware command (issue #335).
 
@@ -1288,6 +1289,13 @@ it is accurate for both interval-based monitors (file-fingerprint, api-poll) and
 whose cron window has not yet opened. This makes a second `daemon once` run within a monitor's
 next-due window distinguishable from "no monitors found" — the two situations previously produced
 identical output (issue #152).
+
+**`--force` (issue #801):** for testing a monitor without waiting. Every monitor is observed even
+when its interval has not elapsed or its cron window has not opened, and a debounce batch that would
+otherwise settle (e.g. `urgency: high`'s 15s default) is materialized on this tick, so a change made
+just before the run is reported as `emitted`. The forced observation is still recorded, so an
+unforced run right after it reports the monitor as not yet due. Rollup windows and throttle
+suppression are unchanged. See [002 §10.1](./002-runtime-delivery.md#101-daemon-once--single-tick).
 
 Authors may configure a top-level `cadence.interval` or `cadence.cron` with an optional
 `cadence.timezone` in the `MONITOR.md` frontmatter. Legacy cadence remains accepted (001 §3.1).
