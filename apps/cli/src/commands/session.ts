@@ -124,7 +124,6 @@ sessionCommand
   .option(
     '--workspace <path>',
     'Workspace path for the session (defaults to the current working directory; resolved to an absolute path, same as `doctor`)',
-    process.cwd(),
   )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option('--agent-identity <id>', 'Explicit AgentMon identity')
@@ -145,7 +144,7 @@ sessionCommand
   .action(
     async (options: {
       hostSessionId: string;
-      workspace: string;
+      workspace?: string;
       socket?: string;
       agentIdentity?: string;
       hookStatePath?: string;
@@ -159,7 +158,7 @@ sessionCommand
         // verbatim on the session record and silently fail the exact-string
         // workspace match `doctor`'s lead-session check performs, even though
         // it is the same directory.
-        const workspace = path.resolve(options.workspace);
+        const workspace = path.resolve(options.workspace ?? process.cwd());
         const socket = resolveManualDaemonSocketPath(options.socket, workspace);
         const input = claudeCodeAdapter.createSessionInput({
           hostSessionId: options.hostSessionId,
@@ -176,7 +175,11 @@ sessionCommand
         // persisted store (issue #802): the next `daemon once` (or a daemon
         // started later) projects into it like any other lead session.
         const { result: session } = await withInProcessStoreFallback(
-          workspace,
+          {
+            workspacePath: workspace,
+            explicitWorkspace: options.workspace !== undefined,
+            explicitSocket: options.socket,
+          },
           () => openSessionClient(input, socket),
           (runtime) => runtime.openSession(input),
         );
@@ -207,7 +210,7 @@ sessionCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace whose daemon or persisted store holds the session (defaults to the current working directory)',
+    'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -222,7 +225,11 @@ sessionCommand
       try {
         const workspace = resolveManualWorkspace(options.workspace);
         const { result: session } = await withInProcessStoreFallback(
-          workspace,
+          {
+            workspacePath: workspace,
+            explicitWorkspace: options.workspace !== undefined,
+            explicitSocket: options.socket,
+          },
           () =>
             closeSessionClient(
               sessionId,
@@ -250,7 +257,7 @@ sessionCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace whose daemon or persisted store to read (defaults to the current working directory)',
+    'Workspace whose daemon or persisted store to read (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -266,7 +273,11 @@ sessionCommand
       try {
         const workspace = resolveManualWorkspace(options.workspace);
         const { result: sessions } = await withInProcessStoreFallback(
-          workspace,
+          {
+            workspacePath: workspace,
+            explicitWorkspace: options.workspace !== undefined,
+            explicitSocket: options.socket,
+          },
           () =>
             listSessionsClient(
               resolveManualDaemonSocketPath(options.socket, workspace),

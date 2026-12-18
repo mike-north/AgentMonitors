@@ -150,15 +150,6 @@ const commands = [
   { args: ['watch', 'list', '--session', 'session-1'], method: 'watch.list' },
 ];
 
-/** Methods whose commands fall back to the persisted store with no daemon (issue #802). */
-const STORE_FALLBACK = new Set([
-  'session.open',
-  'session.close',
-  'session.list',
-  'events.list',
-  'events.ack',
-]);
-
 /** Capture both channels without blocking the peer's request reader. */
 async function run(
   args: string[],
@@ -369,10 +360,7 @@ describe.each(['text', 'json'])(
       },
     );
 
-    // These commands use the workspace's persisted store when no daemon
-    // accepts the connection (issue #802); headless-consumer.integration.test.ts
-    // covers that path. Every other manual command keeps the diagnostic.
-    it.each(commands.filter(({ method }) => !STORE_FALLBACK.has(method)))(
+    it.each(commands)(
       '$method preserves the unreachable-daemon diagnostic',
       async ({ args, method }) => {
         const result = await run([

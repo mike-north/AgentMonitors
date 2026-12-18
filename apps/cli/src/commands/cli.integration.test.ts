@@ -4997,7 +4997,7 @@ describe('manual daemon socket commands', () => {
         [['events', 'ack', '--session', sessionId], 'Acknowledged events.'],
         [['session', 'close', sessionId], `Closed session: ${sessionId}`],
       ] as const) {
-        const result = runWithCleanEnv([...args, '--socket', socket], env, ws);
+        const result = runWithCleanEnv([...args], env, ws);
         expect(result.exitCode, result.stderr).toBe(0);
         expect(result.stdout).toContain(stdout);
       }
@@ -5010,7 +5010,7 @@ describe('manual daemon socket commands', () => {
       // Even a run that succeeded says where its answer came from.
       const listed = spawnSync(
         process.execPath,
-        [CLI_PATH, 'session', 'list', '--socket', socket],
+        [CLI_PATH, 'session', 'list'],
         { cwd: ws, env: cleanEnv(env), encoding: 'utf-8' },
       );
       expect(listed.status).toBe(0);

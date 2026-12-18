@@ -19,7 +19,7 @@ import { withInProcessStoreFallback } from '../manual-store-fallback.js';
  * does, so both paths reach the same workspace.
  */
 const WORKSPACE_OPTION_DESCRIPTION =
-  'Workspace whose daemon or persisted store holds the session (defaults to the current working directory)';
+  'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)';
 
 function resolveCommandWorkspace(workspace?: string): string {
   return path.resolve(
@@ -152,7 +152,11 @@ const eventsListCommand = eventsCommand
         // directly (issue #802), so a headless consumer can list what
         // `daemon once` projected into its session.
         const { result: events } = await withInProcessStoreFallback(
-          workspace,
+          {
+            workspacePath: workspace,
+            explicitWorkspace: options.workspace !== undefined,
+            explicitSocket: options.socket,
+          },
           () =>
             listEventsClient(
               query,
@@ -253,7 +257,11 @@ const eventsAckCommand = eventsCommand
         // received the request but never replied is reported as an unknown
         // outcome below and never re-applied here.
         await withInProcessStoreFallback(
-          workspace,
+          {
+            workspacePath: workspace,
+            explicitWorkspace: options.workspace !== undefined,
+            explicitSocket: options.socket,
+          },
           async () => {
             await acknowledgeEventsClient(
               options.session,

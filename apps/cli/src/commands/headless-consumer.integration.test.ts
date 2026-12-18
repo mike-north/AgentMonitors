@@ -13,6 +13,7 @@
  */
 import { execFile } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -23,7 +24,10 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { writeLocalState } from '../local-state.js';
+import { NO_WORKSPACE_DAEMON_MESSAGE } from '../manual-daemon.js';
 
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
@@ -34,8 +38,12 @@ const NOTICE =
 let root: string;
 let monitors: string;
 let watched: string;
-/** Nothing listens here unless a case starts its own fake daemon. */
+/**
+ * The enabled workspace's own socket and per-workspace db. Nothing listens on
+ * the socket unless a case starts its own fake daemon there.
+ */
 let socketPath: string;
+let dbPath: string;
 let env: NodeJS.ProcessEnv;
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -44,18 +52,21 @@ beforeEach(() => {
   monitors = path.join(root, '.claude', 'monitors');
   watched = path.join(root, 'watched.txt');
   socketPath = path.join(root, 'daemon.sock');
+  dbPath = path.join(root, 'workspace.db');
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(
       ([key]) => key !== 'AGENTMONITORS_DB' && key !== 'AGENTMONITORS_SOCKET',
     ),
   );
-  // No AGENTMONITORS_DB: the store is the one the workspace resolves to, the
-  // same one `daemon once` writes, so the case proves both agree on it.
+  // No AGENTMONITORS_DB or AGENTMONITORS_SOCKET: every command resolves the
+  // enabled workspace's own socket and per-workspace db from its local state,
+  // the same db `daemon once` writes, so the cases prove they agree on it.
   env = {
     ...inherited,
     HOME: root,
     XDG_DATA_HOME: path.join(root, 'data'),
   };
+  writeLocalState(root, { enabled: true, socket: socketPath, db: dbPath });
   mkdirSync(path.join(monitors, 'watcher'), { recursive: true });
   writeFileSync(
     path.join(monitors, 'watcher', 'MONITOR.md'),
@@ -132,8 +143,6 @@ async function openSession(): Promise<string> {
     'open',
     '--host-session-id',
     'ci-watcher',
-    '--socket',
-    socketPath,
     '--format',
     'id',
   ]);
@@ -155,8 +164,6 @@ async function unread(sessionId: string): Promise<ListedEvent[]> {
     '--session',
     sessionId,
     '--unread',
-    '--socket',
-    socketPath,
     '--format',
     'json',
   ]);
@@ -166,8 +173,15 @@ async function unread(sessionId: string): Promise<ListedEvent[]> {
   return JSON.parse(result.stdout) as ListedEvent[];
 }
 
-/** A fake daemon that accepts each request and closes without replying. */
-async function silentDaemon(): Promise<string[]> {
+/**
+ * A fake daemon on `at`. `reply` returns the response line for a request, or
+ * `undefined` to close the connection without replying. Returns the methods
+ * it received.
+ */
+async function fakeDaemon(
+  reply: (request: { id: string; method: string }) => object | undefined,
+  at = socketPath,
+): Promise<string[]> {
   const received: string[] = [];
   const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
@@ -180,21 +194,42 @@ async function silentDaemon(): Promise<string[]> {
       buffer += chunk;
       const end = buffer.indexOf('\n');
       if (end === -1) return;
-      received.push(
-        (JSON.parse(buffer.slice(0, end)) as { method: string }).method,
-      );
-      socket.destroy();
+      const request = JSON.parse(buffer.slice(0, end)) as {
+        id: string;
+        method: string;
+      };
+      received.push(request.method);
+      const response = reply(request);
+      if (response === undefined) socket.destroy();
+      else socket.end(`${JSON.stringify(response)}\n`);
     });
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(socketPath, resolve);
+    server.listen(at, resolve);
   });
   cleanups.push(async () => {
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
   return received;
+}
+
+/** Accepts each request and closes without replying. */
+function silentDaemon(): Promise<string[]> {
+  return fakeDaemon(() => undefined);
+}
+
+/** Session rows in the workspace's own db. */
+function storedSessions(): { id: string; status: string }[] {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    return db
+      .prepare('SELECT id, status FROM agent_sessions ORDER BY id')
+      .all() as { id: string; status: string }[];
+  } finally {
+    db.close();
+  }
 }
 
 describe('headless consumer without a resident daemon (issue #802)', () => {
@@ -218,8 +253,6 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
       sessionId,
       '--event-ids',
       first[0]?.id ?? '',
-      '--socket',
-      socketPath,
     ]);
     expect(ack.exitCode, ack.stderr).toBe(0);
     expect(ack.stdout).toContain('Acknowledged events.');
@@ -241,20 +274,11 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
       'ack',
       '--session',
       sessionId,
-      '--socket',
-      socketPath,
     ]);
     expect(ackAll.exitCode, ackAll.stderr).toBe(0);
     expect(await unread(sessionId)).toEqual([]);
 
-    const listed = await agentmonitors([
-      'session',
-      'list',
-      '--socket',
-      socketPath,
-      '--format',
-      'json',
-    ]);
+    const listed = await agentmonitors(['session', 'list', '--format', 'json']);
     expect(listed.exitCode, listed.stderr).toBe(0);
     expect(listed.stderr).toContain(NOTICE);
     expect(
@@ -267,8 +291,6 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
       'session',
       'close',
       sessionId,
-      '--socket',
-      socketPath,
       '--format',
       'json',
     ]);
@@ -276,6 +298,10 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
     expect((JSON.parse(closed.stdout) as { status: string }).status).toBe(
       'dormant',
     );
+    // Every write landed in the enabled workspace's own db, never the
+    // global default under XDG_DATA_HOME.
+    expect(storedSessions()).toEqual([{ id: sessionId, status: 'dormant' }]);
+    expect(existsSync(path.join(root, 'data'))).toBe(false);
     // Three ticks with two whole-second mtime waits, each a CLI subprocess.
   }, 30_000);
 
@@ -289,14 +315,7 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
     expect(event).toBeDefined();
 
     const received = await silentDaemon();
-    const ack = await agentmonitors([
-      'events',
-      'ack',
-      '--session',
-      sessionId,
-      '--socket',
-      socketPath,
-    ]);
+    const ack = await agentmonitors(['events', 'ack', '--session', sessionId]);
     expect(received).toEqual(['events.ack']);
     expect(ack.exitCode).toBe(3);
     expect(ack.stderr).toContain('Events ack outcome unknown');
@@ -314,23 +333,77 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
       'open',
       '--host-session-id',
       'ci-watcher',
-      '--socket',
-      socketPath,
     ]);
     expect(received).toEqual(['session.open']);
     expect(open.exitCode).toBe(3);
     expect(open.stderr).toContain('Session open outcome unknown');
 
     for (const cleanup of cleanups.splice(0)) await cleanup();
-    const listed = await agentmonitors([
-      'session',
-      'list',
-      '--socket',
-      socketPath,
-      '--format',
-      'json',
-    ]);
+    const listed = await agentmonitors(['session', 'list', '--format', 'json']);
     expect(listed.exitCode, listed.stderr).toBe(0);
     expect(JSON.parse(listed.stdout)).toEqual([]);
+  });
+
+  it('keeps the no-daemon diagnostic for a named socket without --workspace', async () => {
+    const named = path.join(root, 'elsewhere.sock');
+    for (const args of [
+      ['session', 'list', '--socket', named],
+      ['events', 'ack', '--session', 'session-1', '--socket', named],
+    ]) {
+      const result = await agentmonitors(args);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toBe(`Error: ${NO_WORKSPACE_DAEMON_MESSAGE}\n`);
+    }
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it('refuses the store when the workspace daemon answers but the named socket does not', async () => {
+    const received = await fakeDaemon(({ id, method }) =>
+      method === 'ping' ? { id, result: { ok: true } } : undefined,
+    );
+    const result = await agentmonitors([
+      'events',
+      'ack',
+      '--session',
+      'session-1',
+      '--workspace',
+      root,
+      '--socket',
+      path.join(root, 'elsewhere.sock'),
+    ]);
+    expect(received).toEqual(['ping']);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(
+      `a daemon is running for workspace ${root} at ${socketPath}`,
+    );
+    expect(result.stderr).not.toContain(NOTICE);
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it("reports a live daemon's refusal and never retries it in-process", async () => {
+    const received = await fakeDaemon(({ id }) => ({
+      id,
+      error: 'Session not found: session-1',
+    }));
+    const result = await agentmonitors([
+      'events',
+      'ack',
+      '--session',
+      'session-1',
+    ]);
+    expect(received).toEqual(['events.ack']);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('Session not found: session-1');
+    expect(result.stderr).not.toContain(NOTICE);
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it('prints no store notice when a daemon answers', async () => {
+    await fakeDaemon(({ id }) => ({ id, result: [] }));
+    const result = await agentmonitors(['session', 'list', '--format', 'json']);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual([]);
+    expect(result.stderr).toBe('');
+    expect(existsSync(dbPath)).toBe(false);
   });
 });

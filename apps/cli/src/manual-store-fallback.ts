@@ -9,12 +9,29 @@
  * request, a missing reply is rethrown unchanged: the daemon may already have
  * applied it, so the store is never written from here (the same rule as
  * `monitor retry`, 005).
+ *
+ * Two further guards keep the store path from acting behind a live daemon or
+ * on the wrong workspace:
+ *
+ * - A socket named explicitly (`--socket` or `AGENTMONITORS_SOCKET`) without
+ *   `--workspace` says which daemon the caller meant, not which store; with
+ *   that daemon down the command keeps the no-daemon diagnostic.
+ * - When the contacted socket is not the workspace's own, the workspace's own
+ *   socket is probed first, and a daemon answering there refuses the store
+ *   path. A live daemon's delivery reservations exist only in its memory, so
+ *   an in-process bare `events ack` could otherwise acknowledge a row its
+ *   in-flight push still leases (issue #300).
  */
 import type { AgentMonitorRuntime } from '@agentmonitors/core';
-import { DaemonConnectionError } from './daemon-ipc.js';
+import {
+  DaemonConnectionError,
+  daemonAvailable,
+  resolveSocketPath,
+} from './daemon-ipc.js';
 import { readLocalState } from './local-state.js';
 import { createRuntime } from './runtime.js';
 import { resolveWorkspaceDbPath } from './workspace-db-path.js';
+import { workspacePaths } from './workspace-paths.js';
 
 /** Where a manual command was answered: the live daemon, or the store directly. @internal */
 export type ManualCommandVia = 'daemon' | 'in-process';
@@ -27,15 +44,34 @@ export type ManualCommandVia = 'daemon' | 'in-process';
 export const IN_PROCESS_STORE_NOTICE =
   'No daemon running — used the persisted store for this workspace directly.';
 
+/** Which workspace's store a fallback may use, and how the caller chose it. @internal */
+export interface StoreFallbackTarget {
+  /** Absolute workspace path whose persisted store answers with no daemon. */
+  readonly workspacePath: string;
+  /** Whether the caller passed `--workspace` rather than taking the default. */
+  readonly explicitWorkspace: boolean;
+  /** The `--socket` flag, when given. */
+  readonly explicitSocket?: string | undefined;
+}
+
+/** The workspace's own daemon socket, as `daemon run` binds it by default. */
+function workspaceOwnSocket(workspacePath: string): string {
+  const state = readLocalState(workspacePath);
+  return state.enabled
+    ? resolveSocketPath(state.socket ?? workspacePaths(workspacePath).socket)
+    : resolveSocketPath();
+}
+
 /**
  * Run `viaDaemon`; if no daemon accepted the connection, run `inProcess`
  * against the workspace's persisted store and announce that on stderr.
  * Every other error (a daemon's refusal, or a request a daemon received but
- * never answered) propagates for the caller's existing reporting.
+ * never answered) propagates for the caller's existing reporting, as does the
+ * connection error itself when a guard above refuses the store path.
  * @internal
  */
 export async function withInProcessStoreFallback<T>(
-  workspacePath: string,
+  target: StoreFallbackTarget,
   viaDaemon: () => Promise<T>,
   inProcess: (runtime: AgentMonitorRuntime) => T,
 ): Promise<{ result: T; via: ManualCommandVia }> {
@@ -45,12 +81,26 @@ export async function withInProcessStoreFallback<T>(
     if (!(error instanceof DaemonConnectionError) || error.requestSent) {
       throw error;
     }
+    const socketNamed =
+      target.explicitSocket !== undefined ||
+      process.env['AGENTMONITORS_SOCKET'] !== undefined;
+    if (socketNamed && !target.explicitWorkspace) throw error;
+    const ownSocket = workspaceOwnSocket(target.workspacePath);
+    if (error.socketPath !== ownSocket && (await daemonAvailable(ownSocket))) {
+      throw new Error(
+        `No daemon answered at ${error.socketPath ?? 'the requested socket'}, but a daemon is running for workspace ${target.workspacePath} at ${ownSocket}. Not using the persisted store behind it; run the command against that daemon (omit --socket).`,
+        { cause: error },
+      );
+    }
   }
   const runtime = createRuntime(
-    resolveWorkspaceDbPath(workspacePath, readLocalState(workspacePath)),
+    resolveWorkspaceDbPath(
+      target.workspacePath,
+      readLocalState(target.workspacePath),
+    ),
     undefined,
     undefined,
-    workspacePath,
+    target.workspacePath,
   );
   const result = inProcess(runtime);
   console.error(IN_PROCESS_STORE_NOTICE);
