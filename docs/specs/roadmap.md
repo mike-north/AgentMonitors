@@ -340,6 +340,22 @@ Interpret → Deliver → [React]`:
 - **Proof:** the success criteria of #396, #636, #468, #462 and #535 (milestone "M3 — Delivery is
   honest on Claude").
 
+### G23 — One daemon per user (P1)
+
+- **Current:** each workspace path (every repository and worktree) gets its own daemon, which stops
+  itself after `--reap-after-ms` with no active session; a headless session that goes dormant loses
+  its monitoring (issue #808).
+- **Target:** one per-user daemon hosting many workspaces; hooks start it only when none answers,
+  behind a startup lock and a backoff read from a record of the 10 latest start attempts; idle handling
+  per workspace instead of per process ([002 §10.8](./002-runtime-delivery.md)).
+- **Governs:** [002](./002-runtime-delivery.md) §10.2, §10.3, §10.8; [005](./005-cli-reference.md)
+  `daemon`, `doctor`; [006 §12](./006-agent-integration.md) channel leases;
+  [008 §4.2, §8](./008-reliability-process-hygiene.md). Lands after G22's host-process liveness.
+- **Files (anticipated):** `apps/cli/src/commands/daemon.ts`, `apps/cli/src/daemon-ipc.ts`,
+  `apps/cli/src/detached-spawn.ts`, `apps/cli/src/workspace-paths.ts`, `apps/cli/src/local-state.ts`,
+  `apps/cli/src/commands/{session,doctor}.ts`.
+- **Proof:** the required tests listed in [002 §10.8](./002-runtime-delivery.md).
+
 ## Test gaps
 
 All test gaps tracked from [004 §3](./004-validation-testing.md) are now closed:

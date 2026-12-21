@@ -35,7 +35,11 @@ import {
   type DaemonStatusResult,
 } from '../daemon-ipc.js';
 import { daemonStatusClient, daemonTickClient } from '../runtime-client.js';
-import { shouldReap, BOOT_GRACE_MS } from '../reap-decision.js';
+import {
+  shouldReap,
+  BOOT_GRACE_MS,
+  describeIdleReap,
+} from '../reap-decision.js';
 import { ChannelReapLease } from '../channel-reap-lease.js';
 import {
   initializeTransportRegistry,
@@ -434,7 +438,16 @@ async function runOwnedLoop(
     daemonSocketPath: socketPath,
     controlSocketPath: codexControlSocketPath(),
   });
-  const stop = () => {
+  // The first stop request names why the daemon exits (issue #808): an idle
+  // reap, a signal or an IPC stop must never end the log without a reason.
+  let stopReason: string | undefined;
+  const stop = (reason: string) => {
+    if (stopReason === undefined) {
+      stopReason = reason;
+      console.log(
+        `AgentMon daemon stopping at ${new Date().toISOString()}: ${reason}.`,
+      );
+    }
     stopping = true;
     filesystem.close();
     shutdown.abort();
@@ -450,7 +463,9 @@ async function runOwnedLoop(
     reapAfterMs,
     observationLoop: { monitorsDir, workspacePath, pollMs },
     codexDeliveryStatus: (session) => codex.status(session),
-    onStop: stop,
+    onStop: () => {
+      stop('stop requested over IPC (daemon stop)');
+    },
   });
   const isStoppingRequested = () => stopping;
 
@@ -572,7 +587,7 @@ async function runOwnedLoop(
       idleSince = decision.nextIdleSince;
       hasSeenSession = decision.nextHasSeenSession;
       if (decision.reap) {
-        stop();
+        stop(describeIdleReap(reapAfterMs, hasSeenSession));
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -588,8 +603,12 @@ async function runOwnedLoop(
     });
   };
 
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
+  const onSigint = () => {
+    stop('received SIGINT');
+  };
+  const onSigterm = () => {
+    stop('received SIGTERM');
+  };
   const pollCodex = () => {
     if (!stopping)
       void codex.poll().catch(() => {
@@ -602,6 +621,8 @@ async function runOwnedLoop(
   try {
     await server.listen();
     listening = true;
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
     console.log(`AgentMon daemon listening on ${socketPath}`);
     codexTimer = setInterval(pollCodex, CODEX_POLL_MS);
     codexTimer.unref();
@@ -680,15 +701,22 @@ async function runOwnedLoop(
     filesystem.close();
     shutdown.abort();
     clearInterval(codexTimer);
-    process.off('SIGINT', stop);
-    process.off('SIGTERM', stop);
     try {
       await codex.close();
     } finally {
       try {
         if (watchHandle) await watchHandle.stop();
       } finally {
-        if (listening) await server.close();
+        try {
+          if (listening) await server.close();
+          if (listening)
+            console.log(
+              `AgentMon daemon stopped at ${new Date().toISOString()}: ${stopReason ?? 'run loop ended'}.`,
+            );
+        } finally {
+          process.off('SIGINT', onSigint);
+          process.off('SIGTERM', onSigterm);
+        }
       }
     }
   }
@@ -716,10 +744,14 @@ daemonCommand
       .choices(['text', 'json'])
       .default('text'),
   )
+  .option(
+    '--force',
+    'Evaluate every monitor even if it is not yet due, and release held debounce batches now (for testing)',
+  )
   .action(
     async (
       monitorsDir: string,
-      options: { workspace: string; format: string },
+      options: { workspace: string; format: string; force?: boolean },
     ) => {
       try {
         const now = new Date();
@@ -732,7 +764,11 @@ daemonCommand
         // bare global default, so a directly-invoked `daemon once` agrees
         // with every other workspace-aware command.
         const dbPath = resolveWorkspaceDbPath(workspace);
-        const result = await daemonTickClient(monitorsDir, workspace, dbPath);
+        // `--force` (issue #801) bypasses the not-due check and releases held
+        // debounce batches, so a quick demo sees its event on this tick.
+        const result = await daemonTickClient(monitorsDir, workspace, dbPath, {
+          force: options.force === true,
+        });
         if (options.format === 'json') {
           console.log(JSON.stringify(result, null, 2));
           return;

@@ -9,4 +9,6 @@ npm i -g agentmonitors
 agentmonitors --help
 ```
 
+Requires Node.js 24 or later on macOS or Linux. Native Windows is not supported; on Windows, use [WSL 2](https://learn.microsoft.com/windows/wsl/install).
+
 All functionality lives in `@agentmonitors/cli`. See the [Agent Monitors documentation](https://agentmonitors.io) for usage.

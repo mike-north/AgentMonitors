@@ -1381,6 +1381,25 @@ export type SkippedMonitor =
     };
 
 /**
+ * Options for a single `AgentMonitorRuntime.tick()` call.
+ */
+export interface RuntimeTickOptions {
+  /**
+   * Evaluate every monitor as if it were due and release held debounce
+   * batches on this tick (002 §2.1, §4.1; issue #801). Intended for one-shot
+   * testing (`daemon once --force`): a monitor inside its interval or before
+   * its cron window is observed anyway, and a debounce batch that would
+   * otherwise settle until its `dueAt` is materialized now. The acquisition
+   * is still recorded, so the next unforced tick waits a full interval (for
+   * cron cadence, the current minute counts as consumed). Rollup windows,
+   * throttle suppression and a source dispatch in flight in another process
+   * (that monitor is skipped and its held batch keeps its deadline) are
+   * unchanged. Defaults to `false`.
+   */
+  force?: boolean;
+}
+
+/**
  * Summary returned by a single `AgentMonitorRuntime.tick()` call.
  *
  * Note: errored monitors (whose `observe()` threw, or whose `ingest()` failed)

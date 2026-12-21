@@ -4187,6 +4187,60 @@ When the file changes, review it.
   });
 });
 
+/**
+ * Issue #801: a quick `daemon once` demo of a high-urgency monitor looked like
+ * nothing fired — the second tick skipped the monitor (not due), and once due
+ * its change was held by the 15s debounce. `--force` evaluates the monitor
+ * anyway and releases the held batch on the same tick.
+ *
+ * @see https://github.com/mike-north/AgentMonitors/issues/801
+ */
+describe('daemon once --force (issue #801)', () => {
+  it('emits a high-urgency change on the next forced tick', () => {
+    const dir = path.join(tempDir, 'once-force');
+    const monitorDir = path.join(dir, '.claude', 'monitors', 'hot-file');
+    mkdirSync(monitorDir, { recursive: true });
+    const watched = path.join(dir, 'watched.txt');
+    writeFileSync(watched, 'initial', 'utf-8');
+    writeFileSync(
+      path.join(monitorDir, 'MONITOR.md'),
+      `---
+name: Hot file
+watch:
+  type: file-fingerprint
+  globs:
+    - watched.txt
+  interval: 10s
+urgency: high
+---
+When the file changes, review it.
+`,
+      'utf-8',
+    );
+    const monitorsRoot = path.dirname(monitorDir);
+    const env = { AGENTMONITORS_DB: path.join(dir, 'agentmon.db') };
+    const once = (...extra: string[]) =>
+      runWithEnv(
+        ['daemon', 'once', monitorsRoot, '--workspace', dir, ...extra],
+        env,
+      );
+
+    expect(once().stdout).toContain('Evaluated 1 monitor(s)');
+    writeFileSync(watched, 'changed', 'utf-8');
+
+    // Without --force the monitor is inside its interval and skipped.
+    const unforced = once();
+    expect(unforced.exitCode).toBe(0);
+    expect(unforced.stdout).toContain('1 not yet due');
+
+    const forced = once('--force');
+    expect(forced.exitCode).toBe(0);
+    expect(forced.stdout).toContain(
+      'Evaluated 1 monitor(s), emitted 1 event(s).',
+    );
+  });
+});
+
 describe('runtime flow', () => {
   it('opens a session, detects file changes through the daemon, claims a hook delivery, and acknowledges events', async () => {
     const dir = path.join(tempDir, 'runtime-flow');
@@ -4956,7 +5010,7 @@ describe('manual daemon socket commands', () => {
   // Criterion 2 (issue #331): the shared daemon-unreachable message across
   // session/events/hook commands also points at `agentmonitors doctor` for
   // the full picture, alongside the `daemon run` fix-it command.
-  it('manual socket commands report an actionable no-daemon message without a stack trace', () => {
+  it('with no daemon, hook claim reports an actionable message and session/event commands use the persisted store', () => {
     const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-manual-down-'));
     const socket = path.join(
       tmpdir(),
@@ -4967,12 +5021,8 @@ describe('manual daemon socket commands', () => {
     const env = { CLAUDE_PROJECT_DIR: ws, AGENTMONITORS_DB: db };
 
     try {
-      for (const args of [
-        ['session', 'open', '--host-session-id', 'missing-host'],
-        ['session', 'close', 'missing-session'],
-        ['session', 'list'],
-        ['events', 'list', '--session', 'missing-session'],
-        ['events', 'ack', '--session', 'missing-session'],
+      // Delivery claims still need a live daemon.
+      const claim = runWithCleanEnv(
         [
           'hook',
           'claim',
@@ -4981,15 +5031,58 @@ describe('manual daemon socket commands', () => {
           '--lifecycle',
           'turn-interruptible',
         ],
-      ]) {
-        const result = runWithCleanEnv(args, env, ws);
-        expect(result.exitCode).toBe(1);
-        expect(result.stderr).toContain('No daemon running for this workspace');
-        expect(result.stderr).toContain('agentmonitors daemon run');
-        expect(result.stderr).toContain('agentmonitors doctor');
-        expect(result.stderr).not.toContain('DaemonConnectionError');
-        expect(result.stderr).not.toContain('at ');
+        env,
+        ws,
+      );
+      expect(claim.exitCode).toBe(1);
+      expect(claim.stderr).toContain('No daemon running for this workspace');
+      expect(claim.stderr).toContain('agentmonitors daemon run');
+      expect(claim.stderr).toContain('agentmonitors doctor');
+      expect(claim.stderr).not.toContain('DaemonConnectionError');
+      expect(claim.stderr).not.toContain('at ');
+
+      // Session and event commands use the workspace's persisted store
+      // instead (issue #802), and say so on stderr.
+      const notice =
+        'No daemon running — used the persisted store for this workspace directly.';
+      const open = runWithCleanEnv(
+        ['session', 'open', '--host-session-id', 'headless', '--format', 'id'],
+        env,
+        ws,
+      );
+      expect(open.exitCode).toBe(0);
+      const sessionId = open.stdout.trim();
+      expect(sessionId).toMatch(/^[0-9A-Z]{26}$/);
+      for (const [args, stdout] of [
+        [['session', 'list'], sessionId],
+        [
+          ['events', 'list', '--session', sessionId, '--format', 'text'],
+          'No events found.',
+        ],
+        [
+          ['events', 'ack', '--session', sessionId, '--event-ids', 'none'],
+          'Acknowledged events.',
+        ],
+        [['session', 'close', sessionId], `Closed session: ${sessionId}`],
+      ] as const) {
+        const result = runWithCleanEnv([...args], env, ws);
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect(result.stdout).toContain(stdout);
       }
+      // The workspace's persisted db holds the session.
+      expect(
+        new Database(db, { readonly: true })
+          .prepare('SELECT status FROM agent_sessions WHERE id = ?')
+          .get(sessionId),
+      ).toEqual({ status: 'dormant' });
+      // Even a run that succeeded says where its answer came from.
+      const listed = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'session', 'list'],
+        { cwd: ws, env: cleanEnv(env), encoding: 'utf-8' },
+      );
+      expect(listed.status).toBe(0);
+      expect(listed.stderr).toContain(notice);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -7469,11 +7562,11 @@ describe('monitor test', () => {
     expect(parsed.error).toContain('Monitor file not found');
   });
 
-  // Issue #338 item 6: `monitor test` takes a single MONITOR.md file; passing
-  // a directory used to surface a raw `EISDIR` read error. It must redirect
-  // to the symmetric command (`validate`) instead, mirroring `validate`'s own
-  // file-vs-directory redirect.
-  it('redirects to `validate` when given a directory instead of a single file', () => {
+  // Issue #338 item 6: passing a directory used to surface a raw `EISDIR`
+  // read error. A directory with no MONITOR.md of its own (e.g. a whole
+  // monitors root) must redirect to the symmetric command (`validate`),
+  // mirroring `validate`'s own file-vs-directory redirect.
+  it('redirects to `validate` when given a directory with no MONITOR.md', () => {
     const dir = path.join(tempDir, 'monitor-test-on-dir');
     const monitorsDir = path.join(dir, 'monitors');
     mkdirSync(monitorsDir, { recursive: true });
@@ -7482,7 +7575,7 @@ describe('monitor test', () => {
     const result = run(['monitor', 'test', monitorsDir]);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).not.toContain('EISDIR');
-    expect(result.stderr).toContain('is a directory, not a file');
+    expect(result.stderr).toContain('is a directory with no MONITOR.md file');
     expect(result.stderr).toContain('agentmonitors validate');
     expect(result.stderr).toContain(monitorsDir);
 
@@ -7514,6 +7607,56 @@ describe('monitor test', () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('Baseline established');
     expect(result.stdout).toContain('fingerprint');
+  });
+
+  // Issue #800: the monitor ID is its folder name and `validate`/`scan` take
+  // directories, so a monitor's folder is the natural argument. Given a folder
+  // that contains MONITOR.md, `monitor test` tests that file.
+  it("tests a monitor when given the monitor's folder", () => {
+    const dir = path.join(tempDir, 'monitor-test-folder');
+    const monitorsDir = path.join(dir, 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    run(['init', 'fp-folder', '--dir', monitorsDir], dir);
+
+    const monitorDir = path.join(monitorsDir, 'fp-folder');
+    writeFileSync(
+      path.join(monitorDir, 'index.ts'),
+      'export const value = 1;\n',
+    );
+
+    const result = run(['monitor', 'test', monitorDir]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).not.toContain('is a directory');
+    expect(result.stdout).toContain('Baseline established');
+
+    const jsonResult = run(['monitor', 'test', monitorDir, '--format', 'json']);
+    expect(jsonResult.exitCode).toBe(0);
+    const parsed = JSON.parse(jsonResult.stdout) as {
+      source: string;
+      baseline: boolean;
+    };
+    expect(parsed.source).toBe('file-fingerprint');
+    expect(parsed.baseline).toBe(true);
+  });
+
+  it("tests a monitor given `.` from inside the monitor's folder", () => {
+    const dir = path.join(tempDir, 'monitor-test-dot');
+    const monitorsDir = path.join(dir, 'monitors');
+    mkdirSync(monitorsDir, { recursive: true });
+    run(['init', 'fp-dot', '--dir', monitorsDir], dir);
+
+    const monitorDir = path.join(monitorsDir, 'fp-dot');
+    writeFileSync(
+      path.join(monitorDir, 'index.ts'),
+      'export const value = 1;\n',
+    );
+
+    for (const arg of ['.', './', 'MONITOR.md']) {
+      const result = run(['monitor', 'test', arg], monitorDir);
+      expect(result.stderr).not.toContain('Could not derive a monitor id');
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain('Baseline established');
+    }
   });
 
   it('returns JSON output for a valid monitor', () => {
