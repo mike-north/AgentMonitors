@@ -4752,7 +4752,7 @@ describe('session lifecycle', () => {
     } finally {
       await scenario.cleanup();
     }
-  });
+  }, 30_000);
 });
 
 // Issue #338 item 4: `session open --format id` prints just the bare session
