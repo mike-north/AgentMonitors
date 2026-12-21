@@ -369,6 +369,8 @@ export function detectClaudeCodeHostProcess(options: {
     readonly env: Readonly<Record<string, string | undefined>>;
     readonly selfPid: number;
     readonly read?: HostAncestryReader;
+    readonly readArguments?: HostArgumentsReader;
+    readonly budgetMs?: number;
 }): Promise<HostProcessEvidence>;
 
 // @public
@@ -376,7 +378,9 @@ export function detectHostProcess(options: {
     readonly selfPid: number;
     readonly signature: HostProcessSignature;
     readonly read?: HostAncestryReader;
+    readonly readArguments?: HostArgumentsReader;
     readonly maxDepth?: number;
+    readonly budgetMs?: number;
 }): Promise<HostProcessEvidence>;
 
 // @public
@@ -768,6 +772,9 @@ export type HostAncestryLookup = {
 export type HostAncestryReader = (pid: number) => Promise<HostAncestryLookup>;
 
 // @public
+export type HostArgumentsReader = (pid: number) => Promise<string | undefined>;
+
+// @public
 export type HostProcessEvidence = {
     readonly kind: 'identified';
     readonly pid: number;
@@ -795,7 +802,9 @@ export type HostProcessRecord = HostProcessEvidence & {
 export interface HostProcessSignature {
     readonly hostLabel: string;
     isHost(entry: HostAncestryEntry): boolean;
+    isHostByArguments?(entry: HostAncestryEntry, args: string): boolean;
     isIntermediary(entry: HostAncestryEntry): boolean;
+    needsArguments?(entry: HostAncestryEntry): boolean;
 }
 
 // @public

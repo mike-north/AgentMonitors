@@ -237,17 +237,27 @@ const migrations = [
     },
   },
   {
+    // Reserved: the session-lifecycle migration (#792) takes this number. The
+    // ledger is contiguous (`migrations[current]` must be `current + 1`), so
+    // version 6 cannot apply without an entry here. Replace with #792's body
+    // when it merges.
     version: 5,
+    apply: () => undefined,
+  },
+  {
+    version: 6,
     apply: (sqlite: BetterSQLiteClient) => {
       // Host-process evidence for session liveness (002 §6.3). Existing
       // sessions keep NULL: no hook has recorded evidence for them yet.
-      sqlite.exec(`
-        ALTER TABLE agent_sessions ADD COLUMN host_process_kind TEXT;
-        ALTER TABLE agent_sessions ADD COLUMN host_process_pid INTEGER;
-        ALTER TABLE agent_sessions ADD COLUMN host_process_start_time TEXT;
-        ALTER TABLE agent_sessions ADD COLUMN host_process_detail TEXT;
-        ALTER TABLE agent_sessions ADD COLUMN host_process_observed_at INTEGER;
-      `);
+      for (const [column, type] of [
+        ['host_process_kind', 'TEXT'],
+        ['host_process_pid', 'INTEGER'],
+        ['host_process_start_time', 'TEXT'],
+        ['host_process_detail', 'TEXT'],
+        ['host_process_observed_at', 'INTEGER'],
+      ] as const) {
+        addColumnIfMissing(sqlite, 'agent_sessions', column, type);
+      }
     },
   },
 ];

@@ -8,7 +8,7 @@ export function restoreVersionFourDatabase(client: Database): void {
     ALTER TABLE agent_sessions DROP COLUMN host_process_start_time;
     ALTER TABLE agent_sessions DROP COLUMN host_process_detail;
     ALTER TABLE agent_sessions DROP COLUMN host_process_observed_at;
-    DELETE FROM agentmonitors_migrations WHERE version = 5;
+    DELETE FROM agentmonitors_migrations WHERE version >= 5;
   `);
 }
 

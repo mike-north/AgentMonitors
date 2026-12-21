@@ -89,6 +89,7 @@ export type {
   HostAncestryEntry,
   HostAncestryLookup,
   HostAncestryReader,
+  HostArgumentsReader,
   HostProcessEvidence,
   HostProcessLiveness,
   HostProcessSignature,

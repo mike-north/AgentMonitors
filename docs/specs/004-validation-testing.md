@@ -1067,8 +1067,8 @@ rows, indexes, trigger definitions and metadata; tests inject real SQLite DDL ra
 than a fabricated error or public fault-injection API.
 
 Workspace schema ledger tests (002 §3.2) require a fresh open and each released shape to reach the
-current version. Fresh databases and databases upgraded from versions 1, 2, 3 and 4 converge on the
-same version 5 schema. A version 1 upgrade archives the inbox, creates the command journal, and
+current version. Fresh databases and databases upgraded from versions 1, 2, 3, 4 and 5 converge on the
+same version 6 schema. A version 1 upgrade archives the inbox, creates the command journal, and
 installs receipt storage. Queued and acknowledged rows retain every value in `legacy_inbox_items`,
 and sessions, events and delivery rows survive. Replaying pre-ledger startup
 DDL can recreate an empty `inbox_items` table alongside the archive, with primary-key indexes for

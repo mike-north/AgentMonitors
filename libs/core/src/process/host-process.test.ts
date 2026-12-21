@@ -363,3 +363,113 @@ describe('Claude Code host-process gate', () => {
     });
   });
 });
+
+describe('host-process walk: node launchers and the time budget (002 §6.3)', () => {
+  const args =
+    (byPid: Record<number, string>) =>
+    (pid: number): Promise<string | undefined> =>
+      Promise.resolve(byPid[pid]);
+  const run = (
+    rows: readonly Row[],
+    byPid: Record<number, string>,
+    extra: { budgetMs?: number } = {},
+  ) =>
+    detectHostProcess({
+      selfPid: 100,
+      signature: claudeCodeCliSignature,
+      read: table(rows),
+      readArguments: args(byPid),
+      ...extra,
+    });
+
+  it('treats a node process running the Claude Code entrypoint as a Claude candidate', async () => {
+    const result = await run(
+      [
+        [100, 90, 'sh'],
+        [90, 70, 'node'],
+        [70, 60, 'zsh'],
+        [60, 1, 'login'],
+      ],
+      { 90: 'node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js' },
+    );
+    expect(result).toEqual({
+      kind: 'identified',
+      pid: 90,
+      startTime: 'start-90',
+    });
+  });
+
+  it('abstains when an npm-installed claude runs inside a native claude', async () => {
+    // The inner claude shows comm "node"; without its argv it would be walked
+    // through as a wrapper and the outer claude recorded: a wrong process.
+    const result = await run(
+      [
+        [100, 90, 'sh'],
+        [90, 80, 'node'],
+        [80, 70, 'bash'],
+        [70, 60, 'claude'],
+        [60, 1, 'zsh'],
+      ],
+      { 90: 'node /opt/homebrew/bin/claude --resume' },
+    );
+    expect(result).toMatchObject({
+      kind: 'unknown',
+      reason: expect.stringContaining('more than one') as unknown,
+    });
+  });
+
+  it('abstains when a second claude sits above an unrecognised process', async () => {
+    const result = await run(
+      [
+        [100, 90, 'sh'],
+        [90, 70, 'claude'],
+        [70, 65, 'tmux'],
+        [65, 60, 'claude'],
+        [60, 1, 'zsh'],
+      ],
+      {},
+    );
+    expect(result).toMatchObject({
+      kind: 'unknown',
+      reason: expect.stringContaining('more than one') as unknown,
+    });
+  });
+
+  it('still walks through a node wrapper whose argv is not Claude', async () => {
+    const result = await run(
+      [
+        [100, 90, 'node'],
+        [90, 70, 'npx'],
+        [70, 60, 'claude'],
+        [60, 1, 'zsh'],
+      ],
+      { 90: 'npx agentmonitors session start' },
+    );
+    expect(result).toMatchObject({ kind: 'identified', pid: 70 });
+  });
+
+  it('abstains to unknown when the walk exceeds its time budget', async () => {
+    const hang: HostAncestryReader = () => new Promise(() => undefined);
+    const started = Date.now();
+    const result = await detectHostProcess({
+      selfPid: 100,
+      signature: claudeCodeCliSignature,
+      read: hang,
+      budgetMs: 50,
+    });
+    expect(result).toMatchObject({
+      kind: 'unknown',
+      reason: expect.stringContaining('did not finish within 50 ms') as unknown,
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe('host-process readHostArguments', () => {
+  it('reads this process command line on Linux', async () => {
+    if (process.platform !== 'linux') return;
+    const { readHostArguments } = await import('./host-process.js');
+    const text = await readHostArguments(process.pid);
+    expect(text).toContain(process.argv[1] ?? '');
+  });
+});

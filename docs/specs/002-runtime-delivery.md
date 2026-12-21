@@ -2758,16 +2758,22 @@ reports (008 §5): `/proc/<pid>/stat` start time on Linux, `ps` `lstart` on macO
 comparison treats a pid whose start identity differs as gone.
 
 - The hook walks up its own ancestry. It climbs only through processes it recognises as wrappers:
-  shells and package-runner launchers. It identifies the first `claude` process it reaches.
+  shells and package-runner launchers. It identifies the first `claude` process it reaches. An
+  npm-installed `claude` shows its interpreter (`node`) as its command name, so for `node`, `npm`
+  and `npx` the walk also reads the command line (`/proc/<pid>/cmdline` on Linux, `ps -o args=` on
+  macOS); one that runs the Claude Code entrypoint counts as a `claude` process.
 - It records `unknown` whenever the answer is uncertain: a parent exits during the walk, the walk
   reaches pid 1 or its depth cap, an unrecognised process sits between the hook and `claude`, a
-  second `claude` sits above the first (a host launched by another host, or a launcher wrapper),
-  the candidate's start identity or parent link changes while the walk confirms it, or a read fails.
+  second `claude` sits anywhere above the first (a host launched by another host, or a launcher
+  wrapper), the walk does not finish within its 500 ms budget, the candidate's start identity or parent link changes while the walk confirms it, or a read fails.
 - Detection is gated. Only the Claude Code CLI surface (`CLAUDE_CODE_ENTRYPOINT=cli`) has a
   detector, and it runs only for surfaces on a verified list that is **empty** until a live trace
   confirms how each surface runs its hooks. Until then every Claude surface records `unknown`. An
   internal environment variable, `AGENTMONITORS_INTERNAL_VERIFIED_HOST_SURFACES`, adds surfaces to
-  the list for that trace. It is not a user setting.
+  the list for that trace. It is not a user setting, but any process can set it through inherited
+  environment, so it is not a trusted source: it **MUST NOT** become an authority for retiring or
+  suspending sessions. Step 2 (suspension on host loss) needs a trusted source for the verified
+  list, such as a constant shipped in the release after a live trace confirms the surface.
 - A refresh that carries no evidence keeps what an earlier hook recorded. A headless
   `session open` records nothing: such a session is logical only, its liveness is unknown, and it
   is never retired for host loss.
@@ -2777,7 +2783,7 @@ comparison treats a pid whose start identity differs as gone.
 
 Verified: `libs/core/src/process/host-process.ts` (`detectHostProcess`, `hostProcessLiveness`),
 `libs/core/src/adapter/claude-host-process.ts` (`detectClaudeCodeHostProcess`), the
-`agent_sessions` columns of migration 5 (§3.2) written by `openSession()` in
+`agent_sessions` columns of migration 6 (§3.2) written by `openSession()` in
 `libs/core/src/runtime/store.ts`, and `runSessionStartAction()` in
 `apps/cli/src/commands/session.ts`. Proven by `libs/core/src/process/host-process.test.ts`
 (the found case, multiple candidates, wrapper shells to pid 1, an unrecognised intermediary, a

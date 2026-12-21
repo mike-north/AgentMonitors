@@ -12,9 +12,10 @@ export type AgentSessionStatus = (typeof agentSessionStatus)[number];
 
 export const agentSessionRole = ['lead', 'subagent'] as const;
 
+export type AgentSessionRole = (typeof agentSessionRole)[number];
+
 /** Whether a hook identified the session's host process (002 §6.3). */
 export const hostProcessEvidenceKind = ['identified', 'unknown'] as const;
-export type AgentSessionRole = (typeof agentSessionRole)[number];
 
 export const agentSessions = sqliteTable('agent_sessions', {
   id: text('id').primaryKey(),

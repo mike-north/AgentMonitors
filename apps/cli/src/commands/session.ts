@@ -113,7 +113,8 @@ async function acquireLifecycleLock(
 }
 
 /** The `session list` suffix for a session's host-process evidence (002 §6.3). */
-function describeHostProcess(session: AgentSessionRecord): string {
+/** @internal */
+export function describeHostProcess(session: AgentSessionRecord): string {
   const host = session.hostProcess;
   if (host === undefined) return '';
   return host.kind === 'identified'

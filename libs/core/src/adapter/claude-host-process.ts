@@ -14,6 +14,7 @@ import {
   detectHostProcess,
   type HostAncestryEntry,
   type HostAncestryReader,
+  type HostArgumentsReader,
   type HostProcessEvidence,
   type HostProcessSignature,
 } from '../process/host-process.js';
@@ -61,6 +62,29 @@ const INTERMEDIARY_COMMANDS: ReadonlySet<string> = new Set([
   'pnpm',
 ]);
 
+/** Interpreters and package runners an npm-installed `claude` shows as its command. */
+const LAUNCHER_COMMANDS: ReadonlySet<string> = new Set([
+  'node',
+  'nodejs',
+  'npx',
+  'npm',
+]);
+
+/**
+ * Whether a command line is a Claude Code CLI entrypoint run by an
+ * interpreter: an argument whose path names the `claude` bin or the
+ * `@anthropic-ai/claude-code` package.
+ */
+function isClaudeCodeEntrypoint(args: string): boolean {
+  return args
+    .split(/\s+/)
+    .some(
+      (arg) =>
+        /(^|[/\\])claude(\.m?js|\.cjs)?$/.test(arg) ||
+        /@anthropic-ai[/\\]claude-code(?:[/\\]|$)/.test(arg),
+    );
+}
+
 /**
  * Process signature of the Claude Code CLI: the `claude` command. Hooks run
  * under shells and package-runner launchers, which the walk climbs through.
@@ -72,6 +96,10 @@ export const claudeCodeCliSignature: HostProcessSignature = {
   isHost: (entry: HostAncestryEntry) => commandName(entry) === 'claude',
   isIntermediary: (entry: HostAncestryEntry) =>
     INTERMEDIARY_COMMANDS.has(commandName(entry)),
+  needsArguments: (entry: HostAncestryEntry) =>
+    LAUNCHER_COMMANDS.has(commandName(entry)),
+  isHostByArguments: (_entry: HostAncestryEntry, args: string) =>
+    isClaudeCodeEntrypoint(args),
 };
 
 /**
@@ -110,6 +138,8 @@ export async function detectClaudeCodeHostProcess(options: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly selfPid: number;
   readonly read?: HostAncestryReader;
+  readonly readArguments?: HostArgumentsReader;
+  readonly budgetMs?: number;
 }): Promise<HostProcessEvidence> {
   const surface = claudeCodeSurface(options.env);
   if (surface !== 'claude-code-cli') {
@@ -128,5 +158,7 @@ export async function detectClaudeCodeHostProcess(options: {
     selfPid: options.selfPid,
     signature: claudeCodeCliSignature,
     ...(options.read ? { read: options.read } : {}),
+    ...(options.readArguments ? { readArguments: options.readArguments } : {}),
+    ...(options.budgetMs !== undefined ? { budgetMs: options.budgetMs } : {}),
   });
 }

@@ -16,9 +16,11 @@
  * - a parent exits during the walk, or the walk reaches pid 1 or its depth cap
  *   without finding a host (a missing parent, or a hook run by hand);
  * - an unrecognised process sits between the hook and the first host match;
- * - a second host match sits above the first, joined only by intermediaries
- *   (a host launched by another host, or a launcher wrapper), so it is not
- *   clear which one owns the session;
+ * - a second host match sits anywhere above the first (a host launched by
+ *   another host, or a launcher wrapper), so it is not clear which one owns
+ *   the session. A launcher such as `node` counts as a host when its command
+ *   line shows the host's entrypoint;
+ * - the walk does not finish within its time budget;
  * - the candidate's identity changes while the walk confirms it (the pid was
  *   reused, or the link from the process below it no longer points at it);
  * - the platform has no process evidence, or a read fails.
@@ -89,7 +91,23 @@ export interface HostProcessSignature {
    * the host, such as a shell the host runs the hook command under.
    */
   isIntermediary(entry: HostAncestryEntry): boolean;
+  /**
+   * Whether an intermediary's command line must be inspected before it is
+   * trusted as a wrapper. A `node` process may be the host itself (an
+   * npm-installed CLI shows the interpreter as its command name).
+   */
+  needsArguments?(entry: HostAncestryEntry): boolean;
+  /** Whether this process's command line shows it is the host. */
+  isHostByArguments?(entry: HostAncestryEntry, args: string): boolean;
 }
+
+/**
+ * Reads one process's command line, or `undefined` when it cannot be read.
+ * Injectable for tests.
+ *
+ * @public
+ */
+export type HostArgumentsReader = (pid: number) => Promise<string | undefined>;
 
 /**
  * What a hook recorded about its session's host process.
@@ -125,6 +143,12 @@ const DEFAULT_MAX_DEPTH = 16;
 const PS_TIMEOUT_MS = 1_000;
 
 /**
+ * Overall time the walk may take. A hook runs on the session's critical path,
+ * so an ancestry walk that has not finished abstains instead of delaying it.
+ */
+const DEFAULT_BUDGET_MS = 500;
+
+/**
  * Find the host process that owns the calling hook by walking up from
  * `selfPid` (the hook process itself).
  *
@@ -136,25 +160,64 @@ export async function detectHostProcess(options: {
   readonly selfPid: number;
   readonly signature: HostProcessSignature;
   readonly read?: HostAncestryReader;
+  readonly readArguments?: HostArgumentsReader;
   readonly maxDepth?: number;
+  /** Overall time budget in milliseconds; exceeding it records `unknown`. */
+  readonly budgetMs?: number;
 }): Promise<HostProcessEvidence> {
   const read = options.read ?? readHostAncestryEntry;
+  const readArgs = options.readArguments ?? readHostArguments;
+  const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS;
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<HostProcessEvidence>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(
+        unknown(
+          `the process ancestry walk did not finish within ${String(budgetMs)} ms`,
+        ),
+      );
+    }, budgetMs);
+  });
   try {
-    return await walk(
-      options.selfPid,
-      options.signature,
-      read,
-      options.maxDepth ?? DEFAULT_MAX_DEPTH,
-    );
-  } catch (error) {
-    return unknown(`reading the process ancestry failed (${message(error)})`);
+    return await Promise.race([
+      walk(
+        options.selfPid,
+        options.signature,
+        read,
+        readArgs,
+        options.maxDepth ?? DEFAULT_MAX_DEPTH,
+      ).catch((error: unknown) =>
+        unknown(`reading the process ancestry failed (${message(error)})`),
+      ),
+      expired,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+/** Whether `entry` is the host, by command name or, for launchers, by argv. */
+async function isHostProcess(
+  entry: HostAncestryEntry,
+  signature: HostProcessSignature,
+  readArgs: HostArgumentsReader,
+): Promise<boolean> {
+  if (signature.isHost(entry)) return true;
+  if (
+    signature.needsArguments?.(entry) !== true ||
+    signature.isHostByArguments === undefined
+  ) {
+    return false;
+  }
+  const args = await readArgs(entry.pid);
+  return args !== undefined && signature.isHostByArguments(entry, args);
 }
 
 async function walk(
   selfPid: number,
   signature: HostProcessSignature,
   read: HostAncestryReader,
+  readArgs: HostArgumentsReader,
   maxDepth: number,
 ): Promise<HostProcessEvidence> {
   const self = await read(selfPid);
@@ -184,7 +247,7 @@ async function walk(
     }
     if (lookup.status === 'unreadable') return unknown(lookup.reason);
     const parent = lookup.entry;
-    if (signature.isHost(parent)) {
+    if (await isHostProcess(parent, signature, readArgs)) {
       host = parent;
       break;
     }
@@ -201,8 +264,9 @@ async function walk(
     );
   }
 
-  // A second host match above the first, joined only by intermediaries,
-  // leaves it unclear which one owns the session.
+  // Any second host match anywhere above the first leaves it unclear which
+  // one owns the session: a nested host, or a launcher wrapper. The climb
+  // does not stop at unrecognised processes.
   let above = host;
   for (let depth = 0; depth < maxDepth; depth++) {
     if (above.ppid <= 1) break;
@@ -210,12 +274,11 @@ async function walk(
     if (lookup.status === 'absent') break;
     if (lookup.status === 'unreadable') return unknown(lookup.reason);
     const ancestor = lookup.entry;
-    if (signature.isHost(ancestor)) {
+    if (await isHostProcess(ancestor, signature, readArgs)) {
       return unknown(
         `more than one ${signature.hostLabel} process is in the hook's ancestry (${describe(host)} and ${describe(ancestor)}), so the session's host is ambiguous`,
       );
     }
-    if (!signature.isIntermediary(ancestor)) break;
     above = ancestor;
   }
 
@@ -227,7 +290,7 @@ async function walk(
   if (
     again.status !== 'found' ||
     again.entry.startTime !== host.startTime ||
-    !signature.isHost(again.entry)
+    !(await isHostProcess(again.entry, signature, readArgs))
   ) {
     return unknown(
       `the ${signature.hostLabel} candidate pid ${String(host.pid)} changed identity or exited during the walk`,
@@ -397,6 +460,44 @@ function readDarwinAncestryEntry(pid: number): Promise<HostAncestryLookup> {
       },
     );
   });
+}
+
+/**
+ * Read one process's command line: `/proc/<pid>/cmdline` on Linux, `ps -o
+ * args=` on macOS. `undefined` when it cannot be read.
+ *
+ * @internal
+ */
+export async function readHostArguments(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  if (platform === 'linux') {
+    try {
+      const raw = await readFile(`/proc/${String(pid)}/cmdline`, 'utf8');
+      return raw.split('\0').join(' ').trim();
+    } catch {
+      return undefined;
+    }
+  }
+  if (platform === 'darwin') {
+    return new Promise((resolve) => {
+      execFile(
+        '/bin/ps',
+        ['-p', String(pid), '-o', 'args='],
+        {
+          env: { ...process.env, LC_ALL: 'C' },
+          timeout: PS_TIMEOUT_MS,
+          maxBuffer: 256 * 1024,
+        },
+        (error, stdout) => {
+          resolve(error ? undefined : stdout.trim());
+        },
+      );
+    });
+  }
+  return undefined;
 }
 
 /** The command's base name, for matching and for reasons. @internal */
