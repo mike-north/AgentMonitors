@@ -196,6 +196,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   expect(interleaving.descriptors.size).toBe(0);
   delete interleaving.candidate;
@@ -1869,7 +1870,22 @@ describe('heartbeat binding', () => {
         });
       });
       const native = vi.spyOn(realpathSync, 'native');
-      const asyncRealpath = vi.spyOn(fsPromises, 'realpath');
+      // The 50 ms lookup budget is covered by the time-budget tests below.
+      // Here a loaded host must not exhaust it, so freeze the lookup clock and
+      // stall every real lookup by 1 ms to prove the result ignores wall time.
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'performance'],
+      });
+      const realRealpath = fsPromises.realpath;
+      const stall = new Int32Array(new SharedArrayBuffer(4));
+      const asyncRealpath = vi
+        .spyOn(fsPromises, 'realpath')
+        .mockImplementation((async (
+          ...args: Parameters<typeof realRealpath>
+        ) => {
+          Atomics.wait(stall, 0, 0, 1);
+          return realRealpath(...args);
+        }) as typeof realRealpath);
       const wrongSocket = heartbeat({
         workspacePath,
         socketPath: path.join(workspacePath, 'different.sock'),
