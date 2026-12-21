@@ -656,14 +656,18 @@ it('independent processes reread holds under the writer after a stale pre-lock r
   }
   const owned = [start('peer')];
   try {
-    await vi.waitFor(() => expect(owned[0]?.output).toContain('READ'), {
-      timeout: 5_000,
-    });
+    // Each child transpiles and loads core's source before it prints; on a
+    // loaded CI runner that alone can take several seconds.
+    await vi.waitFor(
+      () => expect(owned[0]?.output, owned[0]?.errors).toContain('READ'),
+      { timeout: 20_000 },
+    );
     const owner = start('owner');
     owned.push(owner);
-    await vi.waitFor(() => expect(owner.output).toContain('LOCKED'), {
-      timeout: 5_000,
-    });
+    await vi.waitFor(
+      () => expect(owner.output, owner.errors).toContain('LOCKED'),
+      { timeout: 20_000 },
+    );
     writeFileSync(path.join(f.root, 'start-peer'), 'go');
     writeFileSync(path.join(f.root, 'release-owner'), 'go');
     const codes = await Promise.all(owned.map((p) => p.exited));
@@ -684,7 +688,7 @@ it('independent processes reread holds under the writer after a stale pre-lock r
     }
     await Promise.allSettled(owned.map((p) => p.exited));
   }
-}, 15_000);
+}, 60_000);
 
 it('rejects invalid captured urgency without substituting the edited band', async () => {
   const f = fixture(policies.rollup);
