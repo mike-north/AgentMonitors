@@ -1,6 +1,13 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
@@ -8,8 +15,11 @@ import type {
   ObservationContext,
   ObservationSource,
 } from '../observation/types.js';
-import { AgentMonitorRuntime } from './service.js';
+import { parseMonitorFile } from '../parser/parse-monitor.js';
+import { scanMonitors } from '../parser/scan-monitors.js';
+import { AgentMonitorRuntime, type MonitorFileAccess } from './service.js';
 import { RuntimeStore } from './store.js';
+import { storeWriter } from './store-writer.js';
 
 let workspace: string;
 let monitors: string;
@@ -37,7 +47,10 @@ function define(id: string, scope = '', cadence = ''): string {
   return file;
 }
 
-function open(source: Partial<ObservationSource> = {}) {
+function open(
+  source: Partial<ObservationSource> = {},
+  monitorFiles?: MonitorFileAccess,
+) {
   const registry = new SourceRegistry();
   const observe = vi.fn(
     async (_config: Record<string, unknown>, _context: ObservationContext) => ({
@@ -51,13 +64,199 @@ function open(source: Partial<ObservationSource> = {}) {
     ...source,
   });
   const store = new RuntimeStore(createDb(path.join(workspace, 'runtime.db')));
-  return { runtime: new AgentMonitorRuntime(store, registry), observe, store };
+  return {
+    runtime: new AgentMonitorRuntime(
+      store,
+      registry,
+      [],
+      undefined,
+      monitorFiles && { monitorFiles },
+    ),
+    observe,
+    store,
+  };
+}
+
+function onArm(store: RuntimeStore, callback: () => void): void {
+  const db = storeWriter(store);
+  db.function('on_arm', () => {
+    callback();
+    return 0;
+  });
+  db.exec(`
+    CREATE TEMP TRIGGER after_insert_arm AFTER INSERT ON monitor_acquisition
+    WHEN NEW.dispatching > 0 BEGIN SELECT on_arm(); END;
+    CREATE TEMP TRIGGER after_update_arm AFTER UPDATE ON monitor_acquisition
+    WHEN NEW.dispatching > 0 BEGIN SELECT on_arm(); END;
+  `);
 }
 
 const everyMinute = "cadence:\n  cron: '* * * * *'\n";
 const noon = "cadence:\n  cron: '0 12 * * *'\n";
 
 describe('durable monitor cadence', () => {
+  it('dispatches the due poll when an unchanged rescan completes during its definition read', async () => {
+    define('hourly', '', 'cadence:\n  interval: 1h\n');
+    const entered = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    let reads = 0;
+    const { runtime, observe } = open(
+      {},
+      {
+        scan: (directory) => scanMonitors(directory),
+        async parse(filePath) {
+          const parsed = parseMonitorFile(filePath);
+          if (++reads === 2) {
+            entered.resolve(undefined);
+            await release.promise;
+          }
+          return parsed;
+        },
+        stat: async () => 'other',
+      },
+    );
+
+    const first = runtime.tick(monitors, workspace);
+    try {
+      await entered.promise;
+      expect(
+        (await runtime.tick(monitors, workspace)).evaluatedMonitors,
+      ).toEqual([]);
+    } finally {
+      release.resolve(undefined);
+      await first;
+    }
+    expect((await first).evaluatedMonitors).toEqual(['hourly']);
+    expect(observe).toHaveBeenCalledOnce();
+    expect((await runtime.tick(monitors, workspace)).skippedMonitors).toEqual([
+      { monitorId: 'hourly', nextDueAt: new Date(Date.now() + 3_600_000) },
+    ]);
+  });
+
+  it('leaves cadence due when the definition read refuses dispatch', async () => {
+    define('hourly', '', 'cadence:\n  interval: 1h\n');
+    let reads = 0;
+    const { runtime, observe } = open(
+      {},
+      {
+        scan: (directory) => scanMonitors(directory),
+        async parse(filePath) {
+          return ++reads === 2
+            ? { ok: false, filePath, error: 'Filesystem lookup timed out' }
+            : parseMonitorFile(filePath);
+        },
+        stat: async () => 'other',
+      },
+    );
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      [],
+    );
+    expect(observe).not.toHaveBeenCalled();
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      ['hourly'],
+    );
+    expect(observe).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a source start when its definition changes during arming', async () => {
+    const interval = 'cadence:\n  interval: 1h\n';
+    define('edited', '  target: old\n', interval);
+    const { runtime, store, observe } = open(
+      {},
+      {
+        scan: scanMonitors,
+        parse: async (file) => parseMonitorFile(file),
+        stat: async () => 'other',
+      },
+    );
+    let edited = false;
+    onArm(store, () => {
+      if (edited) return;
+      edited = true;
+      define('edited', '  target: new\n', interval);
+    });
+
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      [],
+    );
+    expect(edited).toBe(true);
+    expect(observe).not.toHaveBeenCalled();
+    define('edited', '  target: old\n', interval);
+    expect((await runtime.tick(monitors, workspace)).evaluatedMonitors).toEqual(
+      ['edited'],
+    );
+    expect(observe).toHaveBeenCalledOnce();
+  });
+
+  it('starts a first pull watcher after a body edit is reverted without a tick', async () => {
+    const file = define('edited');
+    const original = readFileSync(file, 'utf8');
+    const watch = vi.fn(async function* () {
+      yield { observations: [] };
+    });
+    const { runtime, store } = open({ watchMode: 'pull', watch });
+    let edited = false;
+    onArm(store, () => {
+      if (edited) return;
+      edited = true;
+      writeFileSync(
+        file,
+        original.replace('Report changes.', 'Temporary body.'),
+      );
+    });
+
+    const handle = await runtime.watchMonitors(monitors, workspace);
+    try {
+      await turn();
+      expect(edited).toBe(true);
+      expect(watch).not.toHaveBeenCalled();
+      writeFileSync(file, original);
+
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(watch).toHaveBeenCalledOnce(), {
+        timeout: 1000,
+      });
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it('keeps a pull watcher when arming crosses into the next cron minute', async () => {
+    define('rollover', '', everyMinute);
+    const pulled = vi.fn();
+    const { runtime, store } = open(
+      {
+        watchMode: 'pull',
+        async *watch(_config, { now }) {
+          pulled(now);
+          yield { observations: [] };
+        },
+      },
+      {
+        scan: scanMonitors,
+        parse: async (file) => parseMonitorFile(file),
+        stat: async () => 'other',
+      },
+    );
+    let advanced = false;
+    onArm(store, () => {
+      if (advanced) return;
+      advanced = true;
+      vi.setSystemTime(new Date('2026-06-01T12:01:00Z'));
+    });
+
+    const handle = await runtime.watchMonitors(monitors, workspace);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(advanced).toBe(true);
+      expect(pulled).toHaveBeenCalledExactlyOnceWith(
+        new Date('2026-06-01T12:01:00.001Z'),
+      );
+    } finally {
+      await handle.stop();
+    }
+  });
+
   it.each([NaN, -1, Infinity, 0])(
     'uses the five-minute fallback with an invalid source default of %s',
     async (defaultPollMs) => {

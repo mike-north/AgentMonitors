@@ -1,0 +1,256 @@
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { callDaemon } from '../daemon-ipc.js';
+import { writeLocalState } from '../local-state.js';
+import {
+  CHANNEL_HEARTBEAT_TTL_MS,
+  TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
+} from '../transport-heartbeat.js';
+
+const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
+const preload = path.join(
+  import.meta.dirname,
+  'fixtures/daemon-filesystem-stall.cjs',
+);
+
+async function waitFor(
+  condition: () => boolean | Promise<boolean>,
+  description: string,
+  timeoutMs: number,
+) {
+  const deadline = performance.now() + timeoutMs;
+  while (!(await condition())) {
+    if (performance.now() >= deadline)
+      throw new Error(`Timed out waiting for ${description}`);
+    await delay(10);
+  }
+}
+
+function writeMonitor(workspacePath: string, monitorsDir: string) {
+  mkdirSync(monitorsDir, { recursive: true });
+  writeFileSync(path.join(workspacePath, 'input.txt'), 'initial\n');
+  writeFileSync(
+    path.join(monitorsDir, 'sample.md'),
+    [
+      '---',
+      'watch:',
+      '  type: file-fingerprint',
+      '  globs: [input.txt]',
+      `  cwd: ${JSON.stringify(workspacePath)}`,
+      '  interval: 0s',
+      'urgency: normal',
+      '---',
+      'Read the change.',
+      '',
+    ].join('\n'),
+  );
+}
+
+describe.skipIf(process.platform === 'win32')(
+  'daemon filesystem isolation',
+  () => {
+    it.each(['scan', 'parse', 'heartbeat'] as const)(
+      'keeps scheduled ticks running and exits while %s is stalled in a FIFO open',
+      async (kind) => {
+        const root = mkdtempSync(path.join(tmpdir(), 'am-fs-'));
+        onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+        const workspace = path.join(root, 'healthy');
+        const monitorsDir = path.join(workspace, 'monitors');
+        const otherWorkspace = path.join(root, 'blocked');
+        const otherMonitors = path.join(otherWorkspace, 'monitors');
+        const dataHome = path.join(root, 'data');
+        const socketPath = path.join(root, 'daemon.sock');
+        const dbPath = path.join(root, 'daemon.db');
+        const marker = path.join(root, 'entered');
+        const registry = path.join(dataHome, 'agentmonitors', 'transports');
+        const fifo = path.join(root, 'stall.fifo');
+        const blockedAlias = path.join(root, 'alias');
+        const target =
+          kind === 'parse'
+            ? path.join(otherMonitors, 'sample.md')
+            : kind === 'scan'
+              ? otherMonitors
+              : blockedAlias;
+        writeMonitor(workspace, monitorsDir);
+        writeMonitor(otherWorkspace, otherMonitors);
+        writeLocalState(workspace, {
+          enabled: true,
+          socket: socketPath,
+          db: dbPath,
+        });
+        mkdirSync(registry, { mode: 0o700, recursive: true });
+        // A genuine FIFO monitor must also be rejected without a writer.
+        execFileSync('mkfifo', [
+          fifo,
+          path.join(monitorsDir, 'fifo-monitor.md'),
+        ]);
+
+        const child = spawn(
+          process.execPath,
+          [
+            '--require',
+            preload,
+            cli,
+            'daemon',
+            'run',
+            monitorsDir,
+            '--workspace',
+            workspace,
+            '--socket',
+            socketPath,
+            '--poll-ms',
+            '50',
+            '--reap-after-ms',
+            kind === 'heartbeat' ? '60000' : '0',
+          ],
+          {
+            cwd: workspace,
+            env: {
+              ...process.env,
+              XDG_DATA_HOME: dataHome,
+              AGENTMONITORS_DB: dbPath,
+              AGENTMONITORS_SOCKET: socketPath,
+              AM_STALL_KIND: kind,
+              AM_STALL_PATH: target,
+              AM_STALL_FIFO: fifo,
+              AM_STALL_MARKER: marker,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        let output = '';
+        child.stdout.on('data', (value: Buffer) => {
+          output += String(value);
+        });
+        child.stderr.on('data', (value: Buffer) => {
+          output += String(value);
+        });
+        const exit = new Promise<{
+          code: number | null;
+          signal: NodeJS.Signals | null;
+        }>((resolve, reject) => {
+          child.once('error', reject);
+          child.once('exit', (code, signal) => resolve({ code, signal }));
+        });
+        void exit.catch(() => undefined);
+        let otherTick: Promise<unknown> | undefined;
+        try {
+          await waitFor(
+            () => output.includes('daemon listening'),
+            'daemon readiness',
+            5_000,
+          );
+          // Prime a baseline and prove the real monitor FIFO permits completion.
+          await waitFor(
+            async () => {
+              const tick = await callDaemon(
+                'daemon.tick',
+                { monitorsDir, workspacePath: workspace },
+                { socketPath },
+              );
+              return tick.evaluatedMonitors.includes('sample');
+            },
+            'healthy monitor baseline',
+            2_000,
+          );
+
+          if (kind === 'heartbeat') {
+            const now = new Date().toISOString();
+            writeFileSync(
+              path.join(registry, 'channel-stalled.json'),
+              JSON.stringify({
+                schemaVersion: TRANSPORT_HEARTBEAT_SCHEMA_VERSION,
+                transport: 'channel',
+                pid: process.pid,
+                cliPath: cli,
+                execPath: process.execPath,
+                version: '0.0.0',
+                home: root,
+                dataRoot: dataHome,
+                workspacePath: blockedAlias,
+                socketPath,
+                startedAt: now,
+                updatedAt: now,
+                ttlMs: CHANNEL_HEARTBEAT_TTL_MS,
+              }),
+            );
+          } else {
+            otherTick = callDaemon(
+              'daemon.tick',
+              { monitorsDir: otherMonitors, workspacePath: otherWorkspace },
+              { socketPath },
+            ).catch((error: unknown) => error);
+          }
+
+          await waitFor(
+            () => existsSync(marker) && readFileSync(marker, 'utf8') !== '',
+            'blocked lookup',
+            5_000,
+          );
+          const helperPid = Number(readFileSync(marker, 'utf8'));
+          expect(helperPid).not.toBe(child.pid);
+          const before = output.length;
+          writeFileSync(
+            path.join(workspace, 'input.txt'),
+            'changed while blocked\n',
+          );
+          await waitFor(
+            () => output.slice(before).includes('Emitted 1 event(s)'),
+            'scheduled healthy tick',
+            650,
+          );
+          process.kill(helperPid, 0);
+
+          child.kill('SIGTERM');
+          await waitFor(
+            () => child.exitCode !== null || child.signalCode !== null,
+            'daemon exit',
+            750,
+          );
+          expect(await exit).toEqual({ code: 0, signal: null });
+          await waitFor(
+            () => {
+              try {
+                process.kill(helperPid, 0);
+                return false;
+              } catch (error) {
+                return (error as NodeJS.ErrnoException).code === 'ESRCH';
+              }
+            },
+            'helper reaping',
+            3_000,
+          );
+        } catch (error) {
+          throw new Error(`${String(error)}\n${output}`, { cause: error });
+        } finally {
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill('SIGKILL');
+          await exit.catch(() => undefined);
+          // Release a fixture left blocked if daemon cleanup regresses.
+          try {
+            closeSync(
+              openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK),
+            );
+          } catch {
+            // The usual case has no reader left to unblock.
+          }
+          await otherTick;
+        }
+      },
+    );
+  },
+);

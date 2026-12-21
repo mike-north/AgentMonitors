@@ -1,3 +1,4 @@
+import timers from 'node:timers';
 import type { ObservationResult } from '../observation/types.js';
 import type { MonitorDefinition } from '../schema/types.js';
 
@@ -33,6 +34,7 @@ interface AdmissionSlot {
   readonly waiters: Set<() => void>;
   policy: MonitorDefinition | null;
   currentPath?: string;
+  definitionRevision?: symbol;
   watch?: AdmissionIdentity;
   poll?: Poll;
 }
@@ -225,12 +227,17 @@ export class SourceAdmission {
     return this.slot(scope)?.currentPath;
   }
 
+  definitionRevision(scope: AdmissionScope): symbol | undefined {
+    return this.slot(scope)?.definitionRevision;
+  }
+
   /** Closing without a new path preserves the latest selected location. */
   block(scope: AdmissionScope, path?: string): void {
     const slot = this.slot(scope);
     if (!slot) return;
     if (path !== undefined) slot.currentPath = path;
     slot.policy = null;
+    slot.definitionRevision = Symbol();
     this.wake(slot);
   }
 
@@ -239,6 +246,7 @@ export class SourceAdmission {
     if (!slot) return;
     slot.currentPath = definition.filePath;
     slot.policy = definition;
+    slot.definitionRevision = Symbol();
     this.wake(slot);
   }
 
@@ -246,27 +254,56 @@ export class SourceAdmission {
     return this.slot(scope)?.watch === identity;
   }
 
+  watchPolicy(
+    scope: AdmissionScope,
+    identity: AdmissionIdentity,
+    signal: AbortSignal,
+  ) {
+    const slot = this.slot(scope);
+    if (!signal.aborted && slot?.watch === identity && !slot.poll)
+      return slot.policy;
+    return undefined;
+  }
+
+  /** After a refused pull, also recheck when its elapsed-time delay expires. */
   async waitForWatchDefinition(
     scope: AdmissionScope,
     identity: AdmissionIdentity,
     signal: AbortSignal,
+    recheck?: { afterRevision: symbol | undefined; delayMs: number },
   ): Promise<void> {
     const slot = this.slot(scope);
     if (!slot) return;
-    while (
-      !signal.aborted &&
-      slot.watch === identity &&
-      (!slot.policy || slot.poll)
-    ) {
-      await new Promise<void>((resolve) => {
-        const wake = () => {
-          signal.removeEventListener('abort', wake);
-          slot.waiters.delete(wake);
-          resolve();
-        };
-        slot.waiters.add(wake);
-        signal.addEventListener('abort', wake, { once: true });
-      });
+    const wait: { expired: boolean; wake?: () => void } = { expired: false };
+    // Keep one deadline even if a rescan wakes us before a policy is usable.
+    const timer =
+      recheck &&
+      timers.setTimeout(() => {
+        wait.expired = true;
+        wait.wake?.();
+      }, recheck.delayMs);
+    try {
+      while (
+        !wait.expired &&
+        !signal.aborted &&
+        slot.watch === identity &&
+        (!slot.policy ||
+          slot.poll ||
+          (recheck && slot.definitionRevision === recheck.afterRevision))
+      ) {
+        await new Promise<void>((resolve) => {
+          const wake = () => {
+            signal.removeEventListener('abort', wake);
+            slot.waiters.delete(wake);
+            resolve();
+          };
+          wait.wake = wake;
+          slot.waiters.add(wake);
+          signal.addEventListener('abort', wake, { once: true });
+        });
+      }
+    } finally {
+      if (timer) timers.clearTimeout(timer);
     }
   }
 

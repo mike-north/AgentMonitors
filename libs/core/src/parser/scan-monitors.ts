@@ -1,6 +1,8 @@
 /** Discover monitor definitions through bounded intake, retaining per-file diagnostics. */
+import type { Dirent } from 'node:fs';
+import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import { globSync } from 'glob';
+import { glob, globSync, type GlobOptions } from 'glob';
 import type { ParseError, ParseOutcome, ParseResult } from './parse-monitor.js';
 import { monitorByteLimitError, parseMonitor } from './parse-monitor.js';
 import { readMonitorFile } from './read-monitor-file.js';
@@ -31,12 +33,69 @@ export interface ScanResult {
   duplicateIds: DuplicateMonitorId[];
 }
 
+/** Progress and result callbacks for a hosted discovery scan. @public */
+export interface MonitorScanOptions {
+  /** Called after a filesystem operation or parse completes. */
+  onProgress?: () => void;
+  /** Receives parsed results in sorted path order. Awaited for backpressure. */
+  onOutcome?: (outcome: ParseOutcome) => Promise<void>;
+}
+
+function scanFilesystem(
+  onProgress: () => void,
+): NonNullable<GlobOptions['fs']> {
+  const readDirectory = async (filePath: string): Promise<Dirent[]> => {
+    const directory = await fs.opendir(filePath, { bufferSize: 256 });
+    onProgress();
+    const entries: Dirent[] = [];
+    for await (const entry of directory) {
+      entries.push(entry);
+      onProgress();
+    }
+    return entries;
+  };
+  return {
+    readdir: (filePath, _options, callback) => {
+      void readDirectory(filePath).then(
+        (entries) => {
+          callback(null, entries);
+        },
+        (error: unknown) => {
+          callback(error as NodeJS.ErrnoException);
+        },
+      );
+    },
+    promises: {
+      readdir: readDirectory,
+      lstat: (filePath) => fs.lstat(filePath).finally(onProgress),
+      readlink: (filePath) => fs.readlink(filePath).finally(onProgress),
+      realpath: (filePath) => fs.realpath(filePath).finally(onProgress),
+    },
+  };
+}
+
 /**
  * Scan a directory for MONITOR.md files, parse each, and return results + errors.
  *
  * @param baseDir - Directory to scan (e.g., `~/.claude/monitors` or `<project>/.claude/monitors`)
+ * @public
  */
-export async function scanMonitors(baseDir: string): Promise<ScanResult> {
+export function scanMonitors(baseDir: string): Promise<ScanResult> {
+  return scanMonitorDefinitions(baseDir);
+}
+
+/** Scan monitor definitions and report progress while the scan runs. @public */
+export function scanMonitorsWithProgress(
+  baseDir: string,
+  options: MonitorScanOptions,
+): Promise<ScanResult> {
+  return scanMonitorDefinitions(baseDir, options);
+}
+
+async function scanMonitorDefinitions(
+  baseDir: string,
+  options?: MonitorScanOptions,
+): Promise<ScanResult> {
   // Folder monitors live at `<id>/MONITOR.md` (at least one directory deep — the
   // folder name is the id). A bare `<monitors-root>/MONITOR.md` at depth-0 is NOT
   // a valid monitor (it would derive its id from the monitors-root name), so it is
@@ -44,47 +103,60 @@ export async function scanMonitors(baseDir: string): Promise<ScanResult> {
   // markdown assets nested inside a folder monitor are intentionally NOT discovered
   // (only depth-1 `*.md`, minus any stray MONITOR.md the flat glob would pick up).
   const resolvedBase = path.resolve(baseDir);
-  const folderMatches = globSync('**/MONITOR.md', {
-    cwd: baseDir,
-    absolute: true,
-  }).filter(
-    (filePath) => path.dirname(path.resolve(filePath)) !== resolvedBase,
+  const globOptions = { cwd: baseDir, absolute: true } as const;
+  const onProgress = options?.onProgress;
+  const { onOutcome } = options ?? {};
+  const scan = (pattern: string) =>
+    onProgress || onOutcome
+      ? glob(
+          pattern,
+          onProgress
+            ? { ...globOptions, fs: scanFilesystem(onProgress) }
+            : globOptions,
+        )
+      : globSync(pattern, globOptions);
+  const folders = scan('**/MONITOR.md');
+  const folderMatches = (
+    folders instanceof Promise ? await folders : folders
+  ).filter((filePath) => path.dirname(path.resolve(filePath)) !== resolvedBase);
+  // Dot-prefixed files and directories are ignored by the default glob options.
+  const flat = scan('*.md');
+  const flatMatches = (flat instanceof Promise ? await flat : flat).filter(
+    (filePath) => path.basename(filePath) !== 'MONITOR.md',
   );
-  // Dot-prefixed files and directories (e.g. `.hidden.md`) are intentionally
-  // ignored — `*.md` does not match dotfiles under glob default options.
-  const flatMatches = globSync('*.md', {
-    cwd: baseDir,
-    absolute: true,
-  }).filter((filePath) => path.basename(filePath) !== 'MONITOR.md');
   // Sort for deterministic output regardless of filesystem order.
   const matches = [...folderMatches, ...flatMatches].sort();
 
-  const outcomes: ParseOutcome[] = await Promise.all(
-    matches.map(async (filePath) => {
-      const absolutePath = path.resolve(filePath);
-      try {
-        const content = await readMonitorFile(absolutePath);
-        return content === undefined
-          ? monitorByteLimitError(absolutePath)
-          : parseMonitor(content, absolutePath);
-      } catch {
-        return {
-          ok: false as const,
-          filePath: absolutePath,
-          error: 'Failed to read file',
-        };
-      }
-    }),
-  );
-
+  const parse = async (filePath: string): Promise<ParseOutcome> => {
+    const absolutePath = path.resolve(filePath);
+    try {
+      const content = await readMonitorFile(absolutePath, onProgress);
+      return content === undefined
+        ? monitorByteLimitError(absolutePath)
+        : parseMonitor(content, absolutePath);
+    } catch {
+      return {
+        ok: false,
+        filePath: absolutePath,
+        error: 'Failed to read file',
+      };
+    } finally {
+      onProgress?.();
+    }
+  };
   const monitors: ParseResult[] = [];
   const errors: ParseError[] = [];
-
-  for (const outcome of outcomes) {
-    if (outcome.ok) {
-      monitors.push(outcome);
-    } else {
-      errors.push(outcome);
+  // Limit hosted intake so backpressure bounds the number of parsed files
+  // waiting to cross IPC. Offline discovery retains its existing read order.
+  const batchSize = onOutcome ? 8 : Math.max(matches.length, 1);
+  for (let index = 0; index < matches.length; index += batchSize) {
+    const outcomes = await Promise.all(
+      matches.slice(index, index + batchSize).map(parse),
+    );
+    for (const outcome of outcomes) {
+      if (onOutcome) await onOutcome(outcome);
+      if (outcome.ok) monitors.push(outcome);
+      else errors.push(outcome);
     }
   }
 

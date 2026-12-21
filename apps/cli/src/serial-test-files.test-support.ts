@@ -23,4 +23,5 @@ export const serialTestFiles = [
   // Caller-exit timing is measured in a real subprocess.
   'src/commands/source-command-lifetime.test.ts',
   'src/commands/daemon-reaper-lease.integration.test.ts',
+  'src/commands/daemon-filesystem.integration.test.ts',
 ];

@@ -17,6 +17,7 @@ export class AgentMonitorRuntime {
         sessionDormancyMs?: number;
         deliveryReservationTtlMs?: number;
         deliveryDecisionNow?: () => Date;
+        monitorFiles?: MonitorFileAccess;
     });
     acknowledgeSession(sessionId: string, eventIds?: string[]): void;
     // (undocumented)
@@ -1103,6 +1104,16 @@ export type MonitorExplainStageId = 'definition' | 'scheduling' | 'observation' 
 // @public
 export type MonitorExplainStageStatus = 'ok' | 'pending' | 'healthy' | 'failure';
 
+// @public
+export interface MonitorFileAccess {
+    // (undocumented)
+    parse(filePath: string, workspacePath: string): Promise<ParseOutcome>;
+    // (undocumented)
+    scan(monitorsDir: string, workspacePath: string): Promise<ScanResult>;
+    // (undocumented)
+    stat(filePath: string, workspacePath: string): Promise<'directory' | 'absent' | 'other'>;
+}
+
 // @public (undocumented)
 export type MonitorFrontmatter = z.infer<typeof monitorFrontmatterSchema>;
 
@@ -1268,6 +1279,12 @@ export interface MonitorRuntimeState {
     notifyState: NotifyRuntimeState;
     // (undocumented)
     sourceState?: unknown;
+}
+
+// @public
+export interface MonitorScanOptions {
+    onOutcome?: (outcome: ParseOutcome) => Promise<void>;
+    onProgress?: () => void;
 }
 
 // @public
@@ -1908,6 +1925,9 @@ export function scanClaudeTranscriptForChannelPush(appended: Uint8Array, query: 
 
 // @public
 export function scanMonitors(baseDir: string): Promise<ScanResult>;
+
+// @public
+export function scanMonitorsWithProgress(baseDir: string, options: MonitorScanOptions): Promise<ScanResult>;
 
 // @public (undocumented)
 export interface ScanResult {
