@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { MonitorFileAccess } from '@agentmonitors/core';
+import type { MonitorFileAccess, ObservationResult } from '@agentmonitors/core';
 
 const channelBindingSchema = z.object({
   workspacePath: z.string(),
@@ -22,6 +22,18 @@ export const filesystemRequest = z.discriminatedUnion('kind', [
     records: z.array(channelBindingSchema).max(MAX_CHANNEL_ALIAS_RECORDS),
     binding: channelBindingSchema,
   }),
+  // Bundled filesystem source observation (008 §3.4). The helper runs the
+  // same source package the daemon would otherwise run in process.
+  z.object({
+    kind: z.literal('observe'),
+    source: z.literal('file-fingerprint'),
+    config: z.record(z.string(), z.unknown()),
+    context: z.object({
+      previousState: z.unknown().optional(),
+      now: z.date(),
+      workspacePath: z.string().optional(),
+    }),
+  }),
 ]);
 
 export type FilesystemRequest = z.infer<typeof filesystemRequest>;
@@ -31,6 +43,7 @@ export interface FilesystemResults {
   parse: Awaited<ReturnType<MonitorFileAccess['parse']>>;
   stat: Awaited<ReturnType<MonitorFileAccess['stat']>>;
   'channel-bindings': ChannelAliasResult;
+  observe: ObservationResult;
 }
 
 // Only the packaged helper can send results. Validate the envelope here;

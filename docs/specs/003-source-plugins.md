@@ -496,6 +496,13 @@ retry or settling timer. A stable empty or partial file is legitimate input: thi
 infer a writer's future intent, and does not promise atomicity against undetectable concurrent
 writes. Verified: `plugins/source-file-fingerprint/src/read-consistency.test.ts`.
 
+**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount or a FIFO
+with no writer. The daemon therefore runs this source's `observe()` in a killable child with a
+10-second deadline ([008 §3.4](./008-reliability-process-hygiene.md)). The source code and its
+contract are unchanged. A timed-out observation fails like any other source error: the previous
+checkpoint is kept and no event is produced. In-process callers such as `daemon once` and
+`monitor test` call the source directly.
+
 ### 3.3 Change kinds
 
 After the baseline run, the source classifies every observed transition and sets the observation's

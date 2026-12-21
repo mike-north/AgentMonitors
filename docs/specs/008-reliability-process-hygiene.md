@@ -320,8 +320,8 @@ remain unimplemented; this guarantee is specifically for macOS/Linux.
 The daemon MUST run monitor discovery, file reads and revalidation, and native
 workspace and socket lookups for channel heartbeat matching in child processes.
 A stalled lookup for one workspace leaves other workspace ticks runnable and
-cannot keep the daemon process open on shutdown. Source observation and watch
-filesystem work lies outside this rule.
+cannot keep the daemon process open on shutdown. The daemon also runs the bundled
+`file-fingerprint` source's whole `observe()` in a child (#790), as described below.
 
 Monitor work uses up to four reusable children. Admission groups jobs by the requested scan
 directory or the parent directory of a file or metadata lookup. It accepts at most 32 pending
@@ -352,9 +352,27 @@ The monitor pool reserves space for up to 16 unreaped jobs and the heartbeat poo
 eight. Each running job reserves room to retire, and admission fails when the pool has used its
 full unreaped allowance. Shutdown releases IPC and gives the signal without waiting for child exit.
 
+**Bundled source observation (current — #790).** The daemon registers `file-fingerprint` with
+its own name, scope schema, cadence and statefulness, but sends each `observe()` call, with its
+scope, previous checkpoint, time and workspace path, to a separate pool of up to four reusable
+children that run the same source package. The child does the source's glob expansion, `stat`
+calls and file reads. Admission groups observations by the directory their relative globs resolve
+against (the resolved `cwd`, else the workspace path), with the per-directory, pending, unreaped
+and retirement rules above (16 unreaped jobs). The child reports no progress while it observes, so
+each observation has a 10-second elapsed deadline from assignment instead of the one-second
+inactivity deadline. The deadline bounds stalls; it does not pace a healthy hashing pass.
+A timeout, refused admission, child failure or source error rejects the call. The runtime treats
+that as an errored observation ([002 §2.1](./002-runtime-delivery.md)): it records the error,
+keeps the previous source checkpoint, materializes no event, and consumes the attempt, so the next
+eligible poll retries from the old baseline. Other workspaces' ticks and shutdown proceed as for
+monitor lookups. `daemon once`, `monitor test` and other in-process callers still run the source
+in process. No bundled source does filesystem work on configured paths in `watch()`. Third-party
+or embedder-registered sources still run `observe()` and `watch()` in the hosting process; the
+source contract (003 §2) is unchanged.
+
 **Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory scopes, replacement,
 incremental discovery, and elapsed-time deadlines), `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
-(FIFO isolation and SIGTERM), `apps/cli/src/transport-heartbeat.test.ts` (binding budgets),
+(FIFO isolation and SIGTERM, including a `file-fingerprint` read of a writerless FIFO), `apps/cli/src/transport-heartbeat.test.ts` (binding budgets),
 `apps/cli/src/commands/daemon.test.ts` (fresh unresolved leases), and
 `libs/core/src/runtime/monitor-cadence.test.ts` (overlap, post-arm edits, and cron rollover).
 

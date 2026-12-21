@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -58,6 +59,53 @@ function writeMonitor(workspacePath: string, monitorsDir: string) {
       '',
     ].join('\n'),
   );
+}
+
+/**
+ * The daemon and its descendants that have a thread waiting in a FIFO open,
+ * found through Linux procfs (the open has not installed a descriptor yet).
+ */
+function fifoWaiters(daemonPid: number): number[] {
+  const parents = new Map<number, number>();
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      parents.set(Number(entry), Number(fields[1]));
+    } catch {
+      // Exited while listing.
+    }
+  }
+  const tree = new Set([daemonPid]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [pid, parent] of parents)
+      if (tree.has(parent) && !tree.has(pid)) {
+        tree.add(pid);
+        grew = true;
+      }
+  }
+  return [...tree].filter((pid) => {
+    try {
+      return readdirSync(`/proc/${pid}/task`).some(
+        (task) =>
+          readFileSync(`/proc/${pid}/task/${task}/wchan`, 'utf8') ===
+          'wait_for_partner',
+      );
+    } catch {
+      return false;
+    }
+  });
+}
+
+function processGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
 }
 
 describe.skipIf(process.platform === 'win32')(
@@ -248,6 +296,160 @@ describe.skipIf(process.platform === 'win32')(
           } catch {
             // The usual case has no reader left to unblock.
           }
+          await otherTick;
+        }
+      },
+    );
+    // Source observation (#790): file-fingerprint opens a writerless FIFO
+    // matched by its own globs. No interception: the real read blocks.
+    it.skipIf(process.platform !== 'linux')(
+      'keeps scheduled ticks running and exits while a file-fingerprint observation reads a FIFO',
+      async () => {
+        const root = mkdtempSync(path.join(tmpdir(), 'am-fs-'));
+        onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+        const workspace = path.join(root, 'healthy');
+        const monitorsDir = path.join(workspace, 'monitors');
+        const otherWorkspace = path.join(root, 'blocked');
+        const otherMonitors = path.join(otherWorkspace, 'monitors');
+        const socketPath = path.join(root, 'daemon.sock');
+        const dbPath = path.join(root, 'daemon.db');
+        const fifo = path.join(otherWorkspace, 'stall.fifo');
+        writeMonitor(workspace, monitorsDir);
+        mkdirSync(otherMonitors, { recursive: true });
+        execFileSync('mkfifo', [fifo]);
+        writeFileSync(
+          path.join(otherMonitors, 'sample.md'),
+          [
+            '---',
+            'watch:',
+            '  type: file-fingerprint',
+            '  globs: [stall.fifo]',
+            '  interval: 0s',
+            'urgency: normal',
+            '---',
+            'Read the change.',
+            '',
+          ].join('\n'),
+        );
+        writeLocalState(workspace, {
+          enabled: true,
+          socket: socketPath,
+          db: dbPath,
+        });
+
+        const child = spawn(
+          process.execPath,
+          [
+            cli,
+            'daemon',
+            'run',
+            monitorsDir,
+            '--workspace',
+            workspace,
+            '--socket',
+            socketPath,
+            '--poll-ms',
+            '50',
+            '--reap-after-ms',
+            '0',
+          ],
+          {
+            cwd: workspace,
+            env: {
+              ...process.env,
+              XDG_DATA_HOME: path.join(root, 'data'),
+              AGENTMONITORS_DB: dbPath,
+              AGENTMONITORS_SOCKET: socketPath,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        let output = '';
+        child.stdout.on('data', (value: Buffer) => {
+          output += String(value);
+        });
+        child.stderr.on('data', (value: Buffer) => {
+          output += String(value);
+        });
+        const exit = new Promise<{
+          code: number | null;
+          signal: NodeJS.Signals | null;
+        }>((resolve, reject) => {
+          child.once('error', reject);
+          child.once('exit', (code, signal) => resolve({ code, signal }));
+        });
+        void exit.catch(() => undefined);
+        let otherTick: Promise<unknown> | undefined;
+        try {
+          await waitFor(
+            () => output.includes('daemon listening'),
+            'daemon readiness',
+            5_000,
+          );
+          await waitFor(
+            async () => {
+              const tick = await callDaemon(
+                'daemon.tick',
+                { monitorsDir, workspacePath: workspace },
+                { socketPath },
+              );
+              return tick.evaluatedMonitors.includes('sample');
+            },
+            'healthy monitor baseline',
+            2_000,
+          );
+
+          otherTick = callDaemon(
+            'daemon.tick',
+            { monitorsDir: otherMonitors, workspacePath: otherWorkspace },
+            { socketPath },
+          ).catch((error: unknown) => error);
+          let readers: number[] = [];
+          await waitFor(
+            () => (readers = fifoWaiters(child.pid ?? -1)).length > 0,
+            'blocked observation',
+            5_000,
+          );
+
+          const before = output.length;
+          writeFileSync(
+            path.join(workspace, 'input.txt'),
+            'changed while blocked\n',
+          );
+          await waitFor(
+            () => output.slice(before).includes('Emitted 1 event(s)'),
+            'scheduled healthy tick',
+            650,
+          );
+
+          child.kill('SIGTERM');
+          await waitFor(
+            () => child.exitCode !== null || child.signalCode !== null,
+            'daemon exit',
+            750,
+          );
+          expect(await exit).toEqual({ code: 0, signal: null });
+          // The read ran in a helper, which shutdown kills.
+          expect(readers).not.toContain(child.pid);
+          await waitFor(
+            () => readers.every(processGone),
+            'helper reaping',
+            3_000,
+          );
+        } catch (error) {
+          throw new Error(`${String(error)}\n${output}`, { cause: error });
+        } finally {
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill('SIGKILL');
+          // Release a reader left blocked if isolation regresses.
+          try {
+            closeSync(
+              openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK),
+            );
+          } catch {
+            // The usual case has no reader left to unblock.
+          }
+          await exit.catch(() => undefined);
           await otherTick;
         }
       },

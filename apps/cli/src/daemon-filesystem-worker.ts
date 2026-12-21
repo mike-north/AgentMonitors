@@ -4,6 +4,7 @@ import {
   parseMonitorFile,
   scanMonitorsWithProgress,
 } from '@agentmonitors/core';
+import fileFingerprint from '@agentmonitors/source-file-fingerprint';
 import { resolveChannelBindingAliases } from './transport-heartbeat.js';
 import {
   filesystemRequest,
@@ -47,6 +48,14 @@ if (process.send) {
             request.binding,
           );
           await send({ ok: true, value, abandon });
+        } else if (request.kind === 'observe') {
+          const { previousState, now, workspacePath } = request.context;
+          const value = await fileFingerprint.observe(request.config, {
+            previousState,
+            now,
+            ...(workspacePath === undefined ? {} : { workspacePath }),
+          });
+          await send({ ok: true, value });
         } else if (request.kind === 'scan') {
           let nextProgressAt = 0;
           const { duplicateIds } = await scanMonitorsWithProgress(

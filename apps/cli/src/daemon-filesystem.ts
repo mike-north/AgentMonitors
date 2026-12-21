@@ -1,8 +1,9 @@
 /**
- * Filesystem calls on monitor and heartbeat paths can hang indefinitely. The
- * daemon delegates them to bounded pools of child processes. A completed scan
- * publishes results only after its last chunk. A timed-out child leaves live
- * capacity immediately, and its directory stays isolated until exit.
+ * Filesystem calls on monitor, heartbeat and bundled-source paths can hang
+ * indefinitely. The daemon delegates them to bounded pools of child processes.
+ * A completed scan publishes results only after its last chunk. A timed-out
+ * child leaves live capacity immediately, and its directory stays isolated
+ * until exit.
  */
 import { fork, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
@@ -11,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 import {
   sendVerifiedSignal,
   type MonitorFileAccess,
+  type ObservationContext,
+  type ObservationResult,
   type ParseOutcome,
 } from '@agentmonitors/core';
 import {
@@ -23,12 +26,21 @@ import {
 } from './daemon-filesystem-protocol.js';
 
 const LOOKUP_INACTIVITY_MS = 1_000;
+/**
+ * Elapsed budget for one isolated source observation. The helper reports no
+ * progress while it observes, so this bounds the whole call. It is far above
+ * a healthy glob, stat and hash pass and exists to bound stalls, not to pace
+ * hashing throughput.
+ * @internal
+ */
+export const SOURCE_OBSERVE_DEADLINE_MS = 10_000;
 const MAX_PER_DIRECTORY = 32;
 const MAX_PENDING = 128;
 
 interface Lookup {
   directory: string | undefined;
   request: FilesystemRequest;
+  timeoutMs: number;
   deadline: number;
   timer?: NodeJS.Timeout;
   scan?: FilesystemResults['scan'];
@@ -55,6 +67,7 @@ class FilesystemPool {
   request<T extends FilesystemRequest>(
     directory: string | undefined,
     request: T,
+    timeoutMs = LOOKUP_INACTIVITY_MS,
   ): Promise<FilesystemResults[T['kind']]> {
     if (this.closed)
       return Promise.reject(new Error('Filesystem lookup stopped'));
@@ -70,6 +83,7 @@ class FilesystemPool {
       this.pending.add({
         directory,
         request,
+        timeoutMs,
         deadline: 0,
         ...(request.kind === 'scan'
           ? { scan: { monitors: [], errors: [], duplicateIds: [] } }
@@ -83,18 +97,22 @@ class FilesystemPool {
 
   private touch(helper: Helper, lookup: Lookup): void {
     timers.clearTimeout(lookup.timer);
-    lookup.deadline = performance.now() + LOOKUP_INACTIVITY_MS;
+    lookup.deadline = performance.now() + lookup.timeoutMs;
     // The elapsed I/O budget is independent of the monitor scheduling clock.
     lookup.timer = timers.setTimeout(() => {
       this.expire(helper, lookup);
-    }, LOOKUP_INACTIVITY_MS);
+    }, lookup.timeoutMs);
   }
 
   private expire(helper: Helper, lookup: Lookup): void {
     this.retire(helper);
     this.reject(
       lookup,
-      new Error(`Filesystem ${lookup.request.kind} lookup timed out`),
+      new Error(
+        lookup.request.kind === 'observe'
+          ? `${lookup.request.source} observation timed out after ${String(lookup.timeoutMs)} ms; its helper was stopped`
+          : `Filesystem ${lookup.request.kind} lookup timed out`,
+      ),
     );
     this.dispatch();
   }
@@ -258,10 +276,43 @@ class FilesystemPool {
   }
 }
 
+/**
+ * Runs a bundled source's whole `observe()` outside the daemon process. A
+ * rejection is an ordinary errored observation: the runtime keeps the prior
+ * source checkpoint and materializes no event (002 §2.1).
+ * @internal
+ */
+export interface IsolatedSourceObservation {
+  observe(
+    source: 'file-fingerprint',
+    config: Record<string, unknown>,
+    context: ObservationContext,
+  ): Promise<ObservationResult>;
+}
+
+/**
+ * Admission key for a file-fingerprint observation: the directory its
+ * relative globs resolve against, as the source itself resolves it.
+ */
+function observeDirectory(
+  config: Record<string, unknown>,
+  workspacePath: string | undefined,
+): string | undefined {
+  const cwd = config['cwd'];
+  if (typeof cwd !== 'string') return workspacePath;
+  if (path.isAbsolute(cwd)) return cwd;
+  return workspacePath === undefined
+    ? undefined
+    : path.resolve(workspacePath, cwd);
+}
+
 /** Filesystem boundary for a single daemon lifetime. @internal */
-export class DaemonFilesystem implements MonitorFileAccess {
+export class DaemonFilesystem
+  implements MonitorFileAccess, IsolatedSourceObservation
+{
   private readonly monitors = new FilesystemPool(4, 16);
   private readonly heartbeats = new FilesystemPool(1, 8);
+  private readonly sources = new FilesystemPool(4, 16);
 
   scan(monitorsDir: string, _workspacePath?: string) {
     return this.monitors.request(path.resolve(monitorsDir), {
@@ -317,8 +368,30 @@ export class DaemonFilesystem implements MonitorFileAccess {
     }
   }
 
+  observe(
+    source: 'file-fingerprint',
+    config: Record<string, unknown>,
+    { previousState, now, workspacePath }: ObservationContext,
+  ): Promise<ObservationResult> {
+    return this.sources.request(
+      observeDirectory(config, workspacePath),
+      {
+        kind: 'observe',
+        source,
+        config,
+        context: {
+          previousState,
+          now,
+          ...(workspacePath === undefined ? {} : { workspacePath }),
+        },
+      },
+      SOURCE_OBSERVE_DEADLINE_MS,
+    );
+  }
+
   close(): void {
     this.monitors.close();
     this.heartbeats.close();
+    this.sources.close();
   }
 }
