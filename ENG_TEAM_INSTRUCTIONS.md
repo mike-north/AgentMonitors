@@ -1,7 +1,7 @@
 # Engineering Team Instructions
 
 Conventions for the engineering fleet working this repo. The PM agent maintains this file;
-`CLAUDE.md` covers the codebase itself — this covers how we work together. Keep both.
+`AGENTS.md` and `CONTRIBUTING.md` cover the codebase itself — this covers how we work together. Keep them separate.
 
 ## Picking up work
 
@@ -16,7 +16,7 @@ Conventions for the engineering fleet working this repo. The PM agent maintains 
    work. When in doubt about priority: dated items, then P1/table-stakes language, then file
    order.
 4. **Do not implement issues labeled `needs-decision`.** Such an issue has an unresolved design
-   choice (often a pending CEO voice session) — building it bakes in an answer that may be reverted.
+   choice — building it bakes in an answer that may be reverted.
    The queue is for decided work. If you believe a `needs-decision` issue is actually ready, comment
    asking the PM to resolve and unlabel it; don't build around it. (This is distinct from a normal
    open issue, which is greenlit.)
@@ -29,7 +29,7 @@ Conventions for the engineering fleet working this repo. The PM agent maintains 
 
 ## Building
 
-7. **Specs govern.** Consult the `docs/specs/` doc matching your task (map in `CLAUDE.md`).
+7. **Specs govern.** Consult the `docs/specs/` doc matching your task (map in `AGENTS.md`).
    Behavior changes update the matching spec **in the same PR**, plus a
    new entry file under `docs/specs/changelog/`. If a spec section moves from _target_ to _current_,
    add `verified:` references and retire the roadmap item per `docs/specs/roadmap.md`.
@@ -90,22 +90,8 @@ Conventions for the engineering fleet working this repo. The PM agent maintains 
 
 ## Context that helps
 
-- **Current campaign (2026-07): adoption-readiness.** External authors are live (Wave 2 of
-  `docs/product/distribution-strategy.md` started 2026-06-18); the goal now is a product
-  that is effortless to adopt end-to-end. Priority order for new work:
-  1. **Truthful pipeline** — CI proves what we ship (consumer smoke coverage, release
-     dry-runs, spec/CLI parity).
-  2. **Setup + visible health** — one-shot bootstrap, a unified doctor/health surface, no
-     silent dead-ends.
-  3. **Host integration** — Claude Code polish and Codex delivery (Epic #259 governs;
-     spec precedes build), with the hooks-only/no-MCP path first-class for restricted
-     corporate environments.
-  4. **Website completeness** — CLI reference, troubleshooting, integration pages, and an
-     agent-readable installer served at `agentmonitors.io/skill.md`.
-  5. **Fresh-environment acceptance** — scripted install→first-signal proofs on every
-     supported path (hooks-only, MCP, Codex).
-     Issue bodies name the workstream they belong to; queue ranking mechanics are unchanged
-     (deadline → priority label → issue number).
+- **Current priorities** are the open GitHub milestones, earliest first. Queue ranking mechanics
+  are unchanged (deadline → priority label → issue number).
 - **Review priorities** (also in `.github/copilot-instructions.md`): durable-state bugs,
   session-isolation errors, and event loss during debounce/compaction/batching/restart
   outrank style. Design your tests to attack those first.
