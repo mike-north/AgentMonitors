@@ -255,6 +255,22 @@ const migrations = [
       `);
     },
   },
+  {
+    version: 6,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Host-process evidence for session liveness (002 §6.3). Existing
+      // sessions keep NULL: no hook has recorded evidence for them yet.
+      for (const [column, type] of [
+        ['host_process_kind', 'TEXT'],
+        ['host_process_pid', 'INTEGER'],
+        ['host_process_start_time', 'TEXT'],
+        ['host_process_detail', 'TEXT'],
+        ['host_process_observed_at', 'INTEGER'],
+      ] as const) {
+        addColumnIfMissing(sqlite, 'agent_sessions', column, type);
+      }
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';

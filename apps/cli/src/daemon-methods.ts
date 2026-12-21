@@ -51,6 +51,17 @@ const openSessionParamsSchema = z.object({
   role: sessionRoleSchema.optional(),
   agentIdentity: z.string(),
   hookStatePath: z.string(),
+  // Host-process evidence from a hook (002 §6.3); an older client omits it.
+  hostProcess: z
+    .discriminatedUnion('kind', [
+      z.object({
+        kind: z.literal('identified'),
+        pid: z.number().int().positive(),
+        startTime: z.string().min(1),
+      }),
+      z.object({ kind: z.literal('unknown'), reason: z.string() }),
+    ])
+    .optional(),
   /** Host registration time in epoch milliseconds (002 §6.1). */
   registeredAt: z.number().int().nonnegative().optional(),
 });
@@ -381,6 +392,7 @@ export const daemonMethods = {
           ? { workspacePath: params.workspacePath }
           : {}),
         ...(params.role ? { role: params.role } : {}),
+        ...(params.hostProcess ? { hostProcess: params.hostProcess } : {}),
         ...(params.registeredAt !== undefined
           ? { registeredAt: new Date(params.registeredAt) }
           : {}),

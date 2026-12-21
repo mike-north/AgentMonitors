@@ -82,6 +82,21 @@ export {
   readProcessStartIdentity,
   readProcessTable,
 } from './process/process-table.js';
+// Host-process evidence for session liveness (002 §6.3, Refs #396).
+export {
+  detectHostProcess,
+  hostProcessLiveness,
+  readHostAncestryEntry,
+} from './process/host-process.js';
+export type {
+  HostAncestryEntry,
+  HostAncestryLookup,
+  HostAncestryReader,
+  HostArgumentsReader,
+  HostProcessEvidence,
+  HostProcessLiveness,
+  HostProcessSignature,
+} from './process/host-process.js';
 export type {
   ProcessIdentityRecord,
   ProcessTableReader,
@@ -235,6 +250,7 @@ export type {
   AgentSessionRole,
   AgentSessionStatus,
   AgentSessionRecord,
+  HostProcessRecord,
   DeclareEphemeralMonitorInput,
   DeliveryClaim,
   DeliveryEventSummary,
@@ -322,6 +338,11 @@ export {
 
 // Adapters
 export { claudeCodeAdapter } from './adapter/claude.js';
+export {
+  claudeCodeSurface,
+  detectClaudeCodeHostProcess,
+} from './adapter/claude-host-process.js';
+export type { ClaudeCodeSurface } from './adapter/claude-host-process.js';
 export {
   CHANNEL_DELIVERY_ID_META_KEY,
   isChannelDeliveryId,

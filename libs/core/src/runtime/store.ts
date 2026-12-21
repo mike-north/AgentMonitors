@@ -79,6 +79,7 @@ import {
 } from './runtime-transaction.js';
 import type {
   AgentSessionRecord,
+  HostProcessRecord,
   EnqueueMaterializationRetryInput,
   EphemeralMonitorRecord,
   EventQuery,
@@ -111,6 +112,7 @@ import {
   MATERIALIZATION_RETRY_MAX_BYTES,
   MATERIALIZATION_RETRY_MAX_RECORDS,
 } from './types.js';
+import type { HostProcessEvidence } from '../process/host-process.js';
 import type { Urgency } from '../schema/types.js';
 import { buildDiff, changeDetectionStrategyOf } from './diff.js';
 import { safeDiagnosticText } from './diagnostic-text.js';
@@ -151,6 +153,61 @@ function parseJson<T>(value: string, fallback: T): T {
   }
 }
 
+/**
+ * Read a session row's host-process evidence (002 §6.3). A row whose columns
+ * do not form a whole record, which only a hand-edited store could produce,
+ * reads as `unknown` rather than as an identified process.
+ */
+function hostProcessFromRow(row: typeof agentSessions.$inferSelect): {
+  hostProcess?: HostProcessRecord;
+} {
+  const observedAt = row.hostProcessObservedAt;
+  if (row.hostProcessKind === null || observedAt === null) return {};
+  if (
+    row.hostProcessKind === 'identified' &&
+    row.hostProcessPid !== null &&
+    row.hostProcessStartTime !== null
+  ) {
+    return {
+      hostProcess: {
+        kind: 'identified',
+        pid: row.hostProcessPid,
+        startTime: row.hostProcessStartTime,
+        observedAt,
+      },
+    };
+  }
+  return {
+    hostProcess: {
+      kind: 'unknown',
+      reason:
+        row.hostProcessKind === 'unknown'
+          ? (row.hostProcessDetail ?? 'no reason was recorded')
+          : 'the recorded host-process evidence is incomplete',
+      observedAt,
+    },
+  };
+}
+
+/** Column values that record `evidence`, observed at `now`. */
+function hostProcessColumns(evidence: HostProcessEvidence, now: Date) {
+  return evidence.kind === 'identified'
+    ? {
+        hostProcessKind: 'identified' as const,
+        hostProcessPid: evidence.pid,
+        hostProcessStartTime: evidence.startTime,
+        hostProcessDetail: null,
+        hostProcessObservedAt: now,
+      }
+    : {
+        hostProcessKind: 'unknown' as const,
+        hostProcessPid: null,
+        hostProcessStartTime: null,
+        hostProcessDetail: evidence.reason,
+        hostProcessObservedAt: now,
+      };
+}
+
 function rowToSession(
   row: typeof agentSessions.$inferSelect,
 ): AgentSessionRecord {
@@ -170,6 +227,7 @@ function rowToSession(
           },
         }
       : {}),
+    ...hostProcessFromRow(row),
     status: row.status,
     baselineAt: row.baselineAt,
     lastActiveAt: row.lastActiveAt,
@@ -768,6 +826,10 @@ export class RuntimeStore {
             binding === undefined
               ? sql`CASE WHEN ${preserve} THEN ${agentSessions.threadId} ELSE NULL END`
               : (binding?.threadId ?? null),
+          // A refresh without evidence keeps what an earlier hook recorded.
+          ...(input.hostProcess
+            ? hostProcessColumns(input.hostProcess, now)
+            : {}),
           status: 'active',
           closedAt: null,
           ...(registeredAt !== undefined &&
@@ -796,6 +858,9 @@ export class RuntimeStore {
         hookStatePath: input.hookStatePath,
         controlSocketPath: binding?.controlSocketPath ?? null,
         threadId: binding?.threadId ?? null,
+        ...(input.hostProcess
+          ? hostProcessColumns(input.hostProcess, now)
+          : {}),
         status: 'active',
         registeredAt: registeredAt ?? null,
         baselineAt: now,

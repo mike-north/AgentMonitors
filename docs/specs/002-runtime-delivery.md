@@ -1851,6 +1851,12 @@ under a different name, preserving any dependents, then reopen the database.
 Rows written through the removed `InboxService` API stay in the archive with their original
 lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
 
+Migration 6 appends the host-process evidence columns of [§6.3](#63-session-liveness-by-host-process-and-suspension-target)
+to `agent_sessions` (`host_process_kind`, `host_process_pid`, `host_process_start_time`,
+`host_process_detail`, `host_process_observed_at`). Every existing session keeps `NULL` in all five:
+no hook has recorded evidence for it. Verified by the `host-process evidence migration` case in
+`libs/core/src/storage/db.migration.test.ts`.
+
 ```sql
 SELECT * FROM legacy_inbox_items;
 ```
@@ -2739,6 +2745,8 @@ dormancy window` cases in `libs/core/src/runtime/ephemeral-monitors.test.ts`.
 ### 6.3 Session liveness by host process, and suspension (_target_)
 
 > **Status: target** (Refs #396). Replaces the inactivity trigger of [§6.2](#62-per-session-dormancy-current).
+> Step 1, recording host-process evidence, is **current**; see _Host-process evidence (current)_
+> below. Suspension, re-arming and the removal of the inactivity reap remain target.
 
 A session is **alive while its host process is alive**. Activity, or its absence, is never a
 liveness signal.
@@ -2769,6 +2777,44 @@ liveness signal.
 - **Unknown liveness.** If the adapter cannot identify a host process, the session's ephemeral
   monitors are kept until an explicit end or retention retires them. The runtime **MUST NOT** fall
   back to an inactivity timer.
+
+**Host-process evidence (current, step 1).** When the Claude Code `SessionStart` hook registers or
+resumes a session, it records on the session either `identified` with the host's pid and start
+identity, or `unknown` with a reason. The start identity is the same token the process table
+reports (008 §5): `/proc/<pid>/stat` start time on Linux, `ps` `lstart` on macOS. A later
+comparison treats a pid whose start identity differs as gone.
+
+- The hook walks up its own ancestry. It climbs only through processes it recognises as wrappers:
+  shells and package-runner launchers. It identifies the first `claude` process it reaches. An
+  npm-installed `claude` shows its interpreter (`node`) as its command name, so for `node`, `npm`
+  and `npx` the walk also reads the command line (`/proc/<pid>/cmdline` on Linux, `ps -o args=` on
+  macOS); one that runs the Claude Code entrypoint counts as a `claude` process.
+- It records `unknown` whenever the answer is uncertain: a parent exits during the walk, the walk
+  reaches pid 1 or its depth cap, an unrecognised process sits between the hook and `claude`, a
+  second `claude` sits anywhere above the first (a host launched by another host, or a launcher
+  wrapper), the walk does not finish within its 500 ms budget, the candidate's start identity or parent link changes while the walk confirms it, or a read fails.
+- Detection is gated. Only the Claude Code CLI surface (`CLAUDE_CODE_ENTRYPOINT=cli`) has a
+  detector, and it runs only for surfaces on a verified list that is **empty** until a live trace
+  confirms how each surface runs its hooks. Until then every Claude surface records `unknown`. An
+  internal environment variable, `AGENTMONITORS_INTERNAL_VERIFIED_HOST_SURFACES`, adds surfaces to
+  the list for that trace. It is not a user setting, but any process can set it through inherited
+  environment, so it is not a trusted source: it **MUST NOT** become an authority for retiring or
+  suspending sessions. Step 2 (suspension on host loss) needs a trusted source for the verified
+  list, such as a constant shipped in the release after a live trace confirms the surface.
+- A refresh that carries no evidence keeps what an earlier hook recorded. A headless
+  `session open` records nothing: such a session is logical only, its liveness is unknown, and it
+  is never retired for host loss.
+- Recorded evidence changes no behaviour yet. Sessions still go dormant by §6.2's inactivity rule
+  until the later steps land. `session list --format json` includes the evidence as `hostProcess`,
+  and the text listing adds `host pid <n>` or `host unknown`.
+
+Verified: `libs/core/src/process/host-process.ts` (`detectHostProcess`, `hostProcessLiveness`),
+`libs/core/src/adapter/claude-host-process.ts` (`detectClaudeCodeHostProcess`), the
+`agent_sessions` columns of migration 6 (§3.2) written by `openSession()` in
+`libs/core/src/runtime/store.ts`, and `runSessionStartAction()` in
+`apps/cli/src/commands/session.ts`. Proven by `libs/core/src/process/host-process.test.ts`
+(the found case, multiple candidates, wrapper shells to pid 1, an unrecognised intermediary, a
+missing parent, a reused or re-parented candidate, the gate) and the migration case above.
 
 **Where suspension appears.** Suspension is a session status. Sessions gain a third status,
 `suspended`, beside `active` and `dormant`, and `session list` shows it. An ephemeral monitor owned
@@ -4299,23 +4345,28 @@ Verified: `libs/core/src/storage/schema.ts` (`sessionObjectCursor`), `libs/core/
 
 One row per known agent session. Upserted on open (via `hostSessionId` + `adapter` uniqueness).
 
-| Column                  | Type             | Notes                                                                    |
-| ----------------------- | ---------------- | ------------------------------------------------------------------------ |
-| `id`                    | TEXT PK          | ULID                                                                     |
-| `adapter`               | TEXT NOT NULL    | e.g. `claude-code`                                                       |
-| `host_session_id`       | TEXT NOT NULL    | Session ID from the integrating runtime                                  |
-| `agent_identity`        | TEXT NOT NULL    | Human-readable agent identifier                                          |
-| `role`                  | TEXT NOT NULL    | `lead \| subagent`; default `lead`                                       |
-| `workspace_path`        | TEXT nullable    | `NULL` = global session                                                  |
-| `hook_state_path`       | TEXT NOT NULL    | Absolute path to the hook-state JSON file                                |
-| `status`                | TEXT NOT NULL    | `active \| dormant`                                                      |
-| `baseline_at`           | INTEGER NOT NULL | Session open time; used for event baseline filtering                     |
-| `last_active_at`        | INTEGER NOT NULL | Updated on each `touchSession()`                                         |
-| `last_recap_at`         | INTEGER nullable | Set by `updateSessionRecap()`                                            |
-| `dormant_at`            | INTEGER nullable | Set when session is closed                                               |
-| `created_at`            | INTEGER NOT NULL |                                                                          |
-| `updated_at`            | INTEGER NOT NULL |                                                                          |
-| `registration_sequence` | INTEGER nullable | Materialization-order position reserved at first registration; see below |
+| Column                     | Type             | Notes                                                                    |
+| -------------------------- | ---------------- | ------------------------------------------------------------------------ |
+| `id`                       | TEXT PK          | ULID                                                                     |
+| `adapter`                  | TEXT NOT NULL    | e.g. `claude-code`                                                       |
+| `host_session_id`          | TEXT NOT NULL    | Session ID from the integrating runtime                                  |
+| `agent_identity`           | TEXT NOT NULL    | Human-readable agent identifier                                          |
+| `role`                     | TEXT NOT NULL    | `lead \| subagent`; default `lead`                                       |
+| `workspace_path`           | TEXT nullable    | `NULL` = global session                                                  |
+| `hook_state_path`          | TEXT NOT NULL    | Absolute path to the hook-state JSON file                                |
+| `status`                   | TEXT NOT NULL    | `active \| dormant`                                                      |
+| `baseline_at`              | INTEGER NOT NULL | Session open time; used for event baseline filtering                     |
+| `last_active_at`           | INTEGER NOT NULL | Updated on each `touchSession()`                                         |
+| `last_recap_at`            | INTEGER nullable | Set by `updateSessionRecap()`                                            |
+| `dormant_at`               | INTEGER nullable | Set when session is closed                                               |
+| `created_at`               | INTEGER NOT NULL |                                                                          |
+| `updated_at`               | INTEGER NOT NULL |                                                                          |
+| `registration_sequence`    | INTEGER nullable | Materialization-order position reserved at first registration; see below |
+| `host_process_kind`        | TEXT nullable    | `identified \| unknown`; `NULL` when no hook recorded evidence (§6.3)    |
+| `host_process_pid`         | INTEGER nullable | Host process id, when `identified`                                       |
+| `host_process_start_time`  | TEXT nullable    | Host start identity (same token as the process table, 008 §5)            |
+| `host_process_detail`      | TEXT nullable    | Why detection abstained, when `unknown`                                  |
+| `host_process_observed_at` | INTEGER nullable | When a hook last recorded the evidence (ms)                              |
 
 `registration_sequence` is the position a session reserved in the `monitor_events` materialization
 order (that table's AUTOINCREMENT counter, the counter a retry's `admission_sequence` comes from)

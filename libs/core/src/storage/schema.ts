@@ -11,7 +11,11 @@ export const agentSessionStatus = ['active', 'dormant'] as const;
 export type AgentSessionStatus = (typeof agentSessionStatus)[number];
 
 export const agentSessionRole = ['lead', 'subagent'] as const;
+
 export type AgentSessionRole = (typeof agentSessionRole)[number];
+
+/** Whether a hook identified the session's host process (002 §6.3). */
+export const hostProcessEvidenceKind = ['identified', 'unknown'] as const;
 
 export const agentSessions = sqliteTable('agent_sessions', {
   id: text('id').primaryKey(),
@@ -46,6 +50,22 @@ export const agentSessions = sqliteTable('agent_sessions', {
    * positions were reserved.
    */
   registrationSequence: integer('registration_sequence'),
+  /**
+   * Host-process evidence a hook recorded for this session (002 §6.3, schema
+   * version 6). `host_process_kind` is NULL when no hook recorded any (a
+   * headless `session open`, or a session registered before version 6).
+   * `identified` rows carry the pid and its start identity; `unknown` rows
+   * carry the reason in `host_process_detail`.
+   */
+  hostProcessKind: text('host_process_kind', {
+    enum: hostProcessEvidenceKind,
+  }),
+  hostProcessPid: integer('host_process_pid'),
+  hostProcessStartTime: text('host_process_start_time'),
+  hostProcessDetail: text('host_process_detail'),
+  hostProcessObservedAt: integer('host_process_observed_at', {
+    mode: 'timestamp_ms',
+  }),
 });
 
 /**

@@ -152,7 +152,12 @@ describe('session registration and end are judged by the daemon', () => {
       UPDATE agent_sessions SET dormant_at = 5000;
       ALTER TABLE agent_sessions DROP COLUMN registered_at;
       ALTER TABLE agent_sessions DROP COLUMN closed_at;
-      DELETE FROM agentmonitors_migrations WHERE version = 5;
+      ALTER TABLE agent_sessions DROP COLUMN host_process_kind;
+      ALTER TABLE agent_sessions DROP COLUMN host_process_pid;
+      ALTER TABLE agent_sessions DROP COLUMN host_process_start_time;
+      ALTER TABLE agent_sessions DROP COLUMN host_process_detail;
+      ALTER TABLE agent_sessions DROP COLUMN host_process_observed_at;
+      DELETE FROM agentmonitors_migrations WHERE version >= 5;
     `);
     raw.close();
 

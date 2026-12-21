@@ -574,6 +574,7 @@ describe('built Codex hook commands', () => {
       rmSync(workspace, { recursive: true, force: true });
     }
   });
+  const HOOK_SHELL_CASE_TIMEOUT_MS = 20_000;
   const actions: Record<string, string> = {
     SessionStart: 'session-start',
     UserPromptSubmit: 'deliver',
@@ -754,6 +755,10 @@ describe('built Codex hook commands', () => {
           rmSync(root, { recursive: true, force: true });
         }
       },
+      // Each case spawns login and non-login shells and runs the hook in each,
+      // which costs about 3.3-4.7 s on GitHub runners: too close to Vitest's 5 s
+      // default. This is a budget for that real work, not a looser assertion.
+      HOOK_SHELL_CASE_TIMEOUT_MS,
     );
   }
 });
