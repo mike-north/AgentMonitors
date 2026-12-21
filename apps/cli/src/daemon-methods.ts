@@ -51,9 +51,13 @@ const openSessionParamsSchema = z.object({
   role: sessionRoleSchema.optional(),
   agentIdentity: z.string(),
   hookStatePath: z.string(),
+  /** Host registration time in epoch milliseconds (002 §6.1). */
+  registeredAt: z.number().int().nonnegative().optional(),
 });
 const sessionCloseParamsSchema = z.object({
   sessionId: z.string(),
+  /** Host end time in epoch milliseconds; omitted means now. */
+  endedAt: z.number().int().nonnegative().optional(),
 });
 const eventsListParamsSchema = z.object({
   sessionId: z.string().optional(),
@@ -315,6 +319,14 @@ function method<P extends z.ZodType, R>(
 
 const noParams = z.object({});
 const okReply = z.looseObject({ ok: z.literal(true) });
+
+/**
+ * Version of the lifecycle and delivery contract a daemon serves. Hook clients
+ * write only to a daemon that reports the same version on `ping` (002 §10.4).
+ * Bump it whenever a hook's lifecycle or delivery requests change meaning.
+ * @internal
+ */
+export const DAEMON_PROTOCOL_VERSION = 1;
 const cleanupReply: z.ZodType<VerifyArtifactCleanupResult> = z.looseObject({
   artifact: verifyArtifactReply,
   retractedEventCount: z.number(),
@@ -340,7 +352,7 @@ export const daemonMethods = {
   ping: method(
     noParams,
     z.union([okReply, z.literal(true)]).optional(),
-    () => ({ ok: true }) as const,
+    () => ({ ok: true, protocol: DAEMON_PROTOCOL_VERSION }) as const,
   ),
   status: method(noParams, statusReply, (_, { runtime, reapAfterMs }) => ({
     ...runtime.status(),
@@ -369,12 +381,20 @@ export const daemonMethods = {
           ? { workspacePath: params.workspacePath }
           : {}),
         ...(params.role ? { role: params.role } : {}),
+        ...(params.registeredAt !== undefined
+          ? { registeredAt: new Date(params.registeredAt) }
+          : {}),
       }),
   ),
   'session.close': method(
     sessionCloseParamsSchema,
     sessionReply,
-    ({ sessionId }, { runtime }) => runtime.closeSession(sessionId),
+    ({ sessionId, endedAt }, { runtime }) =>
+      runtime.closeSession(
+        sessionId,
+        new Date(),
+        endedAt === undefined ? undefined : new Date(endedAt),
+      ),
   ),
   'session.list': method(noParams, z.array(sessionReply), (_, { runtime }) =>
     runtime.listSessions(),

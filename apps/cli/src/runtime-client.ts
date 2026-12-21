@@ -66,9 +66,13 @@ export async function openSessionClient(
   input: OpenSessionInput,
   socketPath?: string,
 ): Promise<AgentSessionRecord> {
+  const { registeredAt, ...rest } = input;
   return await callDaemon(
     'session.open',
-    input,
+    {
+      ...rest,
+      ...(registeredAt ? { registeredAt: registeredAt.getTime() } : {}),
+    },
     socketPath ? { socketPath } : {},
   );
 }
@@ -76,10 +80,11 @@ export async function openSessionClient(
 export async function closeSessionClient(
   sessionId: string,
   socketPath?: string,
+  endedAt?: Date,
 ): Promise<AgentSessionRecord> {
   return await callDaemon(
     'session.close',
-    { sessionId },
+    { sessionId, ...(endedAt ? { endedAt: endedAt.getTime() } : {}) },
     socketPath ? { socketPath } : {},
   );
 }
