@@ -260,6 +260,21 @@ const migrations = [
       }
     },
   },
+  {
+    version: 7,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Suspension on host loss (002 §6.3): the verified surface that recorded
+      // the host process, and the suspension time and its fixed expiry.
+      // Existing sessions keep NULL: none is suspended.
+      for (const [column, type] of [
+        ['host_process_surface', 'TEXT'],
+        ['suspended_at', 'INTEGER'],
+        ['suspension_expires_at', 'INTEGER'],
+      ] as const) {
+        addColumnIfMissing(sqlite, 'agent_sessions', column, type);
+      }
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';

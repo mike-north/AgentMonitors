@@ -22,7 +22,9 @@ const barrierRemedies: Record<HeldNotifyBarrier, string> = {
   'source-unavailable':
     'The source is unavailable. Restore the source registration so the runtime can release this work under its notify policy.',
   'owner-inactive':
-    'The ephemeral owner is inactive or due for dormancy reaping; no future tick will release this work under this owner. There is no definition file to edit.',
+    'The ephemeral owner has ended; no future tick will release this work under this owner. There is no definition file to edit.',
+  'owner-suspended':
+    'The ephemeral owner is suspended because its host process is gone. The work is kept and releases under its notify policy when the session resumes; if it is not resumed before the suspension expires, the work is discarded on retirement.',
   'declaration-retired':
     'The ephemeral declaration is retired; no future tick will release this work, and there is no definition file to edit.',
   'workspace-mismatch':

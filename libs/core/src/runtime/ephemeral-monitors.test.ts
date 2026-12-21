@@ -17,6 +17,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
+import type { HostLivenessOptions } from './service.js';
 import { createDb, type RuntimeDb } from '../storage/db.js';
 import { agentSessions } from '../storage/schema.js';
 import { SourceRegistry } from '../observation/registry.js';
@@ -121,7 +122,7 @@ interface Harness {
 function makeHarness(
   dbPath: string,
   workspace: string,
-  options: { sessionDormancyMs?: number } = {},
+  options: { hostLiveness?: HostLivenessOptions } = {},
 ): Harness {
   const db = createDb(dbPath);
   const store = new RuntimeStore(db);
@@ -621,53 +622,8 @@ describe('ephemeral monitors — lifecycle (007 §4.4, criterion 3)', () => {
     );
   });
 
-  it('reaps on per-session dormancy by inactivity (002 §6.2 / 007 §4.4)', async () => {
-    const workspace = mkdtempSync(path.join(tmpdir(), 'am-eph-dormancy-'));
-    tempDirs.push(workspace);
-    // A tiny dormancy threshold so an inactive session goes dormant quickly.
-    const { runtime, store, monitorsDir } = makeHarness(':memory:', workspace, {
-      sessionDormancyMs: 40,
-    });
-    const session = openLead(runtime, workspace, 'host-dormancy');
-    runtime.declareEphemeralMonitor({
-      sessionId: session.id,
-      source: 'test-ephemeral',
-      scope: { target: 'foo' },
-    });
-
-    // Let the session go stale (no lastActiveAt advance) past the threshold.
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    const result = await runtime.tick(monitorsDir, workspace);
-
-    // The tick transitioned the session to dormant and reaped its ephemeral
-    // monitor before evaluating it, so nothing fired.
-    expect(result.emittedEventIds).toHaveLength(0);
-    expect(store.getSessionById(session.id).status).toBe('dormant');
-    expect(runtime.listEphemeralMonitors(session.id)).toHaveLength(0);
-  });
-
-  it('does NOT reap a session that is still within the dormancy window', async () => {
-    const workspace = mkdtempSync(path.join(tmpdir(), 'am-eph-live-'));
-    tempDirs.push(workspace);
-    // A generous threshold: a freshly-opened session is not stale.
-    const { runtime, store, monitorsDir } = makeHarness(':memory:', workspace, {
-      sessionDormancyMs: 60_000,
-    });
-    const session = openLead(runtime, workspace, 'host-live');
-    runtime.declareEphemeralMonitor({
-      sessionId: session.id,
-      source: 'test-ephemeral',
-      scope: { target: 'foo' },
-    });
-
-    const result = await runtime.tick(monitorsDir, workspace);
-    expect(result.emittedEventIds).toHaveLength(1);
-    expect(store.getSessionById(session.id).status).toBe('active');
-    expect(runtime.listEphemeralMonitors(session.id)).toHaveLength(1);
-  });
-
-  // ── Declaring is activity: dormancy must not reap a session that just declared
-  //    a watch (regression for the long-quiet-live-session event-loss bug). ─────
+  // ── Inactivity never retires a session (002 §6.3, #396): a session that is
+  //    quiet for days keeps its watches, whatever its liveness evidence. ───────
 
   it('advances the declaring session lastActiveAt — declaring a watch is session activity (007 §4.4)', () => {
     const workspace = mkdtempSync(path.join(tmpdir(), 'am-eph-bump-'));
@@ -686,75 +642,37 @@ describe('ephemeral monitors — lifecycle (007 §4.4, criterion 3)', () => {
       scope: { target: 'foo' },
     });
 
-    // The declaration itself counts as activity and resets the dormancy clock.
+    // The declaration is recorded as session activity.
     const after = store.getSessionById(session.id).lastActiveAt.getTime();
     expect(after).toBeGreaterThan(before);
   });
 
-  it('does NOT reap a long-quiet live session that declared a watch within the dormancy window; the watch stays armed and fires (007 §4.4)', async () => {
-    const workspace = mkdtempSync(path.join(tmpdir(), 'am-eph-declare-wait-'));
+  it('never retires a session for inactivity alone: a long-quiet session with unknown liveness keeps its watch and it fires (002 §6.3)', async () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'am-eph-quiet-'));
     tempDirs.push(workspace);
-    // 60s window; the session's prior activity is 90s stale — beyond it.
     const { runtime, store, monitorsDir, db } = makeHarness(
       ':memory:',
       workspace,
-      { sessionDormancyMs: 60_000 },
     );
-    const session = openLead(runtime, workspace, 'host-declare-wait');
-
-    // The session did its last hook-driven activity 90s ago (e.g. it then began
-    // one long blocking tool call that emits no hooks), so lastActiveAt is stale.
-    backdateLastActive(db, session.id, new Date(Date.now() - 90_000));
-
-    // It declares a watch NOW — exactly the scenario a watch exists for. This
-    // must reset the dormancy clock; before the fix, declaring left lastActiveAt
-    // stale and the very next tick reaped the just-declared watch (event loss).
+    const session = openLead(runtime, workspace, 'host-quiet');
     const record = runtime.declareEphemeralMonitor({
       sessionId: session.id,
       source: 'test-ephemeral',
       scope: { target: 'foo' },
     });
+
+    // No hook or claim for two days: far beyond the retired 30-minute window.
+    backdateLastActive(
+      db,
+      session.id,
+      new Date(Date.now() - 2 * 24 * 60 * 60_000),
+    );
 
     const result = await runtime.tick(monitorsDir, workspace);
 
-    // The session is still active, the watch survives, and its event fires.
     expect(store.getSessionById(session.id).status).toBe('active');
     expect(store.findEphemeralMonitorById(record.id)?.status).toBe('active');
     expect(result.emittedEventIds).toHaveLength(1);
-  });
-
-  it('staleActiveSessions exempts a session with an active ephemeral declared within the window (declaredAt guard, 007 §4.4)', () => {
-    const workspace = mkdtempSync(
-      path.join(tmpdir(), 'am-eph-declared-guard-'),
-    );
-    tempDirs.push(workspace);
-    const { runtime, store, db } = makeHarness(':memory:', workspace);
-    const session = openLead(runtime, workspace, 'host-declared-guard');
-    const record = runtime.declareEphemeralMonitor({
-      sessionId: session.id,
-      source: 'test-ephemeral',
-      scope: { target: 'foo' },
-    });
-
-    // Force the divergence the production bump alone cannot produce: a
-    // lastActiveAt older than the (fresh) declaration. This isolates the
-    // independent declaredAt exemption — the durable "a watch was declared
-    // recently" signal — from the lastActiveAt bump, so removing the guard is
-    // caught even if the bump still runs.
-    backdateLastActive(db, session.id, new Date(Date.now() - 90_000));
-    const staleBefore = new Date(Date.now() - 60_000);
-
-    // The fresh declaration (createdAt ~ now, > staleBefore) exempts the session
-    // even though its lastActiveAt (90s ago) is before the cutoff.
-    const stale = store.staleActiveSessions(workspace, staleBefore);
-    expect(stale.some((s) => s.id === session.id)).toBe(false);
-
-    // Remove the only active ephemeral: with no recent declaration, the stale
-    // lastActiveAt now makes the session dormant — proving the exemption above
-    // came from the declaration, not something else.
-    runtime.cancelEphemeralMonitor(session.id, record.id);
-    const staleAfter = store.staleActiveSessions(workspace, staleBefore);
-    expect(staleAfter.some((s) => s.id === session.id)).toBe(true);
   });
 
   it('retains already-materialized events + projections after a post-tick reap (007 §4.4 retention)', async () => {

@@ -7,7 +7,7 @@ import {
 
 export const urgencyValues = ['low', 'normal', 'high'] as const;
 
-export const agentSessionStatus = ['active', 'dormant'] as const;
+export const agentSessionStatus = ['active', 'suspended', 'dormant'] as const;
 export type AgentSessionStatus = (typeof agentSessionStatus)[number];
 
 export const agentSessionRole = ['lead', 'subagent'] as const;
@@ -60,6 +60,22 @@ export const agentSessions = sqliteTable('agent_sessions', {
   hostProcessStartTime: text('host_process_start_time'),
   hostProcessDetail: text('host_process_detail'),
   hostProcessObservedAt: integer('host_process_observed_at', {
+    mode: 'timestamp_ms',
+  }),
+  /**
+   * The host surface that recorded an `identified` process (schema version 7),
+   * such as `claude-code-cli`. Host loss is judged only for a surface on the
+   * code-level verified list (002 §6.3).
+   */
+  hostProcessSurface: text('host_process_surface'),
+  /**
+   * When the daemon suspended the session for host loss, and when the
+   * suspension expires (schema version 7, 002 §6.3). Both NULL unless
+   * `status = 'suspended'`. The expiry is fixed at suspension, so what
+   * `session list` advertises is what the sweep applies.
+   */
+  suspendedAt: integer('suspended_at', { mode: 'timestamp_ms' }),
+  suspensionExpiresAt: integer('suspension_expires_at', {
     mode: 'timestamp_ms',
   }),
 });

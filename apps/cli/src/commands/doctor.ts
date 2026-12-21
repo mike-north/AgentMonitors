@@ -436,6 +436,26 @@ function buildChecks(
         },
   );
 
+  // 5b. suspended lead sessions (002 §6.3): the host process is gone, the
+  // watches are paused, not lost. Informational, so `idle`, never `fail`.
+  const suspendedLeads = report.leadSessions.filter(
+    (session) => session.status === 'suspended',
+  );
+  if (suspendedLeads.length > 0) {
+    checks.push({
+      name: 'suspended-sessions',
+      status: 'idle',
+      detail: `${String(suspendedLeads.length)} lead session(s) suspended because their host process is gone: ${suspendedLeads
+        .map(
+          (session) =>
+            `${session.id} (expires ${session.suspensionExpiresAt?.toISOString() ?? 'unknown'})`,
+        )
+        .join(
+          ', ',
+        )}. Their watches are paused, not lost; resuming the same host session re-arms them, and a suspension that is not resumed is retired at its expiry.`,
+    });
+  }
+
   // 6. per-monitor health (criterion 2 rollup embedded in each check line)
   for (const monitor of report.monitors) {
     const name = `monitor:${monitor.id}`;

@@ -360,6 +360,7 @@ describe('Claude Code host-process gate', () => {
       kind: 'identified',
       pid: 90,
       startTime: 'start-90',
+      surface: 'claude-code-cli',
     });
   });
 });

@@ -238,7 +238,7 @@ advance durable state while blocked nor prevent the tick returning for recovery;
 admits it in order using current pacing and captured handling. Cover restart from the unchanged
 cursor, healthy sibling/workspace isolation and startup overlapping a valid poll. At the actual
 factory boundary, exercise a gate closing, cancellation and replacement with a newer initial
-definition. Repeated declare/tick/cancel, close and dormancy cycles must release cached definitions
+definition. Repeated declare/tick/cancel, close and suspension-expiry cycles must release cached definitions
 without deleting accepted history; live blocked watcher/poll waiters and teardown remain functional.
 
 `runtime/notify-checkpoint-teardown.test.ts` MUST block an actual yielded baseline batch with a

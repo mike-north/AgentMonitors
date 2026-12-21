@@ -169,7 +169,7 @@ computes a textual diff of one observed object **between two stored points in ti
 > session-scoped monitors via `agentmonitors watch` (005 §14.4), the daemon persists them durably and
 > runs them on the same tick/notify/materialize/project pipeline as persistent monitors (AP7), their
 > events project into the declaring session only (§4.6 isolation), and they are reaped on session
-> close, on `watch cancel`, and on per-session dormancy (§4.4). Moved target → current when it shipped
+> close and on `watch cancel`, and paused when their session's host is lost (§4.4). Moved target → current when it shipped
 > (process: [004 §5–6](./004-validation-testing.md)); the §8 decisions are resolved below. The rest of
 > this document (§2, §3, §5) remains _target_.
 >
@@ -256,25 +256,22 @@ An ephemeral monitor's lifetime is **bound to its declaring session's lifetime**
   ([002 §2](./002-runtime-delivery.md)) exactly like a persistent monitor;
 - it **MUST** be **reaped** when its declaring session **ends** (explicit session close,
   [002 §6.1](./002-runtime-delivery.md)) — an ephemeral monitor **MUST NOT** outlive its session or
-  leak into another session (session isolation). Reaping when the session transitions to **dormant**
-  (without an explicit close) is required too, now defined by the **per-session dormancy trigger** of
-  [002 §6.2](./002-runtime-delivery.md) (Refs #312): a session that has not advanced its
-  `lastActiveAt` for at least `DEFAULT_SESSION_DORMANCY_MS` is treated as dormant, and the runtime
-  transitions it and reaps its ephemeral monitors at the start of the next tick — a backstop for a
-  session that vanished without an explicit close. (The daemon's own idle self-termination,
+  leak into another session (session isolation). There is **no inactivity reap**: a session is alive
+  while its host process is alive ([002 §6.3](./002-runtime-delivery.md), Refs #396), so an agent can
+  declare a watch and wait for it as long as it needs. (The daemon's own idle self-termination,
   [002 §10.2](./002-runtime-delivery.md), is a **different** concern: it reaps the _daemon_ after all
   active sessions for a workspace hit zero, not an individual session.)
-  **Target (Refs #396):** the inactivity trigger is replaced by host-process liveness
-  ([002 §6.3](./002-runtime-delivery.md)). While the host process lives, an ephemeral monitor is
-  never reaped for inactivity, so an agent can declare a watch and wait for it as long as it needs.
-  On an explicit session end it is reaped as above. If the host process is lost without an end, the
-  monitor is **suspended**, not reaped: observation stops, its durable state is kept, and it
-  re-arms when the session resumes. This narrows the "reaping is terminal" rule to ends,
-  cancellations and retention; suspension is not a reap. Held notify work follows
-  [002 §6.4](./002-runtime-delivery.md).
-  **Current (step 1):** a Claude Code `SessionStart` hook records the session's host-process
-  evidence (002 §6.3). Detection is gated off for every surface until a live trace verifies it, so
-  every session records `unknown` and the inactivity trigger above still applies.
+- if the host process of a session on a **verified** host surface is lost without an end, the
+  monitor is **suspended**, not reaped: observation stops, its durable state and held notify work are
+  kept ([002 §6.4](./002-runtime-delivery.md)), and it re-arms when the session resumes (the same
+  `(adapter, hostSessionId)` opens again), observing from its own durable state, across a daemon
+  restart too. Suspension is not a reap; "reaping is terminal" applies to ends, cancellations and
+  expiry only. A suspension carries a fixed expiry (default 7 days, advertised by `session list` and
+  `doctor`); a session not resumed by then is retired and its monitors are reaped.
+- a session with **unknown liveness** (headless `session open`, an unverified host surface, or
+  evidence the hook could not establish) is never suspended or retired automatically; its monitors
+  last until an explicit end. Every Claude surface is unverified today, because the verified list is
+  empty, so a released build suspends nothing yet.
 - an agent **MAY** cancel it earlier (`agentmonitors watch cancel <id>`), which reaps it immediately;
 - while the session lives, the ephemeral monitor and its durable state (source state, snapshots,
   per-recipient cursors, unread/claimed/acknowledged rows) **MUST survive a daemon restart and a
@@ -335,7 +332,7 @@ through the declaring session's session-scoped read. In short: a `monitorId`-tar
 observation-history read is diagnostic and permitted; the instruction-bearing event body is not.
 
 An in-flight tick **MUST NOT** deliver for a reaped watch: because a tick pre-fetches its active
-ephemeral monitors before `observe()` yields, a `watch cancel` (or session close/dormancy) that
+ephemeral monitors before `observe()` yields, a `watch cancel` (or session close/suspension) that
 races the observation could otherwise still project into the (possibly still-active) declaring
 session. Delivery therefore re-checks, at materialization/insert time, that the ephemeral monitor is
 still `active` and its declaring session is still `active`; if either has been reaped, the observed
@@ -430,9 +427,9 @@ When this document's rules ship, tests **MUST** prove:
 - **Ephemeral identity (§4.3).** An ephemeral id is namespaced, unique against persistent ids in the
   same workspace, and stable across a tick and a daemon restart.
 - **Ephemeral lifecycle (§4.4).** An ephemeral monitor survives a daemon restart while its session is
-  active, is reaped on explicit session close ([002 §6.1](./002-runtime-delivery.md)) — and, once the
-  per-session dormancy trigger is defined (§8), on dormancy — and does **not** resurrect after session
-  end; `watch cancel` reaps immediately.
+  active, is reaped on explicit session close ([002 §6.1](./002-runtime-delivery.md)) or when a
+  suspension expires ([002 §6.3](./002-runtime-delivery.md)), is paused while its session is
+  suspended, and does **not** resurrect after session end; `watch cancel` reaps immediately.
 - **Session isolation (§4.6).** An ephemeral monitor's events project into the declaring session
   only, not into a sibling lead session in the same workspace.
 - **Observability three-bucket distinctness (§5).** A change inside a settle/debounce/rollup window
@@ -464,14 +461,11 @@ reviewer can pin it before build:
   the semantics are fixed regardless.
 - **Snapshot retention floor (§3.2).** How far back historical `monitor_snapshots` are retained for
   arbitrary two-point diffs, and the error shape when a referenced point has been pruned.
-- **Per-session dormancy trigger (§4.4). RESOLVED (Refs #312).** Defined as inactivity:
-  [002 §6.2](./002-runtime-delivery.md) now specifies that an `active` session whose `lastActiveAt`
-  has not advanced for at least `DEFAULT_SESSION_DORMANCY_MS` (default 30 min) is transitioned to
-  `dormant` at the start of the next tick, and its ephemeral monitors are reaped — distinct from the
-  daemon-wide idle self-termination of [002 §10.2](./002-runtime-delivery.md).
-  **Revisited (Refs #396):** inactivity proved to be the wrong signal, because a live agent waiting
-  for a delivery makes no hook calls. The target replaces it with host-process liveness and
-  suspension ([002 §6.3](./002-runtime-delivery.md)).
+- **Per-session dormancy trigger (§4.4). RESOLVED (Refs #312), REPLACED (Refs #396).** #312 defined
+  inactivity as the trigger (30 minutes). Inactivity proved to be the wrong signal, because a live
+  agent waiting for a delivery makes no hook calls. It is removed. Host-process liveness with
+  suspension and a fixed expiry replaces it ([002 §6.3](./002-runtime-delivery.md)); a session of
+  unknown liveness is never retired automatically.
 - **Ephemeral-id scheme (§4.3). RESOLVED (Refs #312).** Reserved prefix
   `ephemeral:<sessionId>/<ulid>` — collision-proof against directory-derived persistent ids by the
   mandatory `/` (see §4.3).

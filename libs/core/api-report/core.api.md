@@ -14,7 +14,7 @@ export class AgentMonitorRuntime {
     constructor(store: RuntimeStore, registry: SourceRegistry, adapters?: AgentRuntimeAdapter[],
     interpretAdapter?: InterpretAdapter | undefined,
     options?: {
-        sessionDormancyMs?: number;
+        hostLiveness?: HostLivenessOptions;
         deliveryReservationTtlMs?: number;
         deliveryDecisionNow?: () => Date;
         monitorFiles?: MonitorFileAccess;
@@ -140,6 +140,8 @@ export interface AgentSessionRecord {
     role: AgentSessionRole;
     // (undocumented)
     status: AgentSessionStatus;
+    suspendedAt?: Date;
+    suspensionExpiresAt?: Date;
     transportBinding?: TransportBinding;
     // (undocumented)
     updatedAt: Date;
@@ -151,7 +153,7 @@ export interface AgentSessionRecord {
 export type AgentSessionRole = 'lead' | 'subagent';
 
 // @public (undocumented)
-export type AgentSessionStatus = 'active' | 'dormant';
+export type AgentSessionStatus = 'active' | 'suspended' | 'dormant';
 
 // @public
 export function applyPayloadTransform(canonical: unknown, transform: PayloadTransform): TransformOutcome;
@@ -290,6 +292,9 @@ export interface DeclareEphemeralMonitorInput {
 
 // @public
 export const DEFAULT_OPERATION_TIMEOUT_MS = 30000;
+
+// @public
+export const DEFAULT_SUSPENSION_RETENTION_MS: number;
 
 // @public
 export function defaultNotifyConfigForUrgency(urgency: Urgency, notify?: NotifyConfig): NotifyConfig | undefined;
@@ -692,7 +697,7 @@ export interface GroupMembershipTracking {
 }
 
 // @public
-export type HeldNotifyBarrier = 'none' | 'definition-rejected' | 'source-unavailable' | 'owner-inactive' | 'declaration-retired' | 'workspace-mismatch' | 'declaration-invalid' | 'retained-work' | 'capture-invalid';
+export type HeldNotifyBarrier = 'none' | 'definition-rejected' | 'source-unavailable' | 'owner-inactive' | 'owner-suspended' | 'declaration-retired' | 'workspace-mismatch' | 'declaration-invalid' | 'retained-work' | 'capture-invalid';
 
 // @public
 export interface HeldNotifyDisposition {
@@ -775,10 +780,18 @@ export type HostAncestryReader = (pid: number) => Promise<HostAncestryLookup>;
 export type HostArgumentsReader = (pid: number) => Promise<string | undefined>;
 
 // @public
+export interface HostLivenessOptions {
+    readProcess?: HostAncestryReader;
+    suspensionRetentionMs?: number;
+    verifiedSurfaces?: ReadonlySet<string>;
+}
+
+// @public
 export type HostProcessEvidence = {
     readonly kind: 'identified';
     readonly pid: number;
     readonly startTime: string;
+    readonly surface?: string;
 } | {
     readonly kind: 'unknown';
     readonly reason: string;
@@ -1748,6 +1761,8 @@ export interface RuntimeStatus {
     events: number;
     // (undocumented)
     sessions: number;
+    // (undocumented)
+    suspendedSessions: number;
 }
 
 // @public (undocumented)
@@ -1762,6 +1777,7 @@ export class RuntimeStore {
         objectKey: string;
         workspacePath: string | null;
     }[];
+    activeSessionsWithHostProcess(workspacePath: string | null): AgentSessionRecord[];
     advanceSessionObjectCursor(input: {
         sessionId: string;
         monitorId: string;
@@ -1786,6 +1802,7 @@ export class RuntimeStore {
     // @internal
     endPostResurfacing(sessionId: string, eventId: string): void;
     enqueueMaterializationRetries(inputs: EnqueueMaterializationRetryInput[], now?: Date): MaterializationRetryRecord[];
+    expiredSuspendedSessions(workspacePath: string | null, now: Date): AgentSessionRecord[];
     externalEventReceiptStatus(workspaceIdentity: string, receiptId: string): ExternalEventReceiptRecord | null;
     externalObjectSequence(workspaceIdentity: string, monitorId: string, source: string, objectId: string): ExternalObjectSequenceRecord | null;
     findEphemeralMonitorById(id: string): EphemeralMonitorRecord | null;
@@ -1970,9 +1987,12 @@ export class RuntimeStore {
         outcome: 'skipped' | 'verify-artifact-cleanup';
         retry: MaterializationRetryRecord;
     };
-    staleActiveSessions(workspacePath: string | null, staleBefore: Date): AgentSessionRecord[];
     // (undocumented)
     status(): RuntimeStatus;
+    suspendSession(sessionId: string, judged: {
+        readonly pid: number;
+        readonly startTime: string;
+    }, now: Date, expiresAt: Date): boolean;
     // (undocumented)
     touchSession(sessionId: string): void;
     // @internal

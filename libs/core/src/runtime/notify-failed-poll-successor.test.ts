@@ -167,13 +167,7 @@ function fixture(
     return { client, store: new RuntimeStore(db) };
   }
   const { client, store } = open();
-  const runtime = new AgentMonitorRuntime(
-    store,
-    registry,
-    [claudeCodeAdapter],
-    undefined,
-    { sessionDormancyMs: 24 * 60 * 60 * 1_000 },
-  );
+  const runtime = new AgentMonitorRuntime(store, registry, [claudeCodeAdapter]);
   runtime.openSession(
     claudeCodeAdapter.createSessionInput({
       hostSessionId: 'lead',

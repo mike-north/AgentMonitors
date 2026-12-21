@@ -23,6 +23,7 @@
  * @see docs/specs/changelog/2026-07-16-0266-verify-use-workspace-daemon-suppresses-not-waits-to-retract-its-scratch-events-005-16.md (Refs #414)
  * @see docs/specs/changelog/2026-07-16-0265-verify-cleanup-uses-two-mechanisms-with-non-overlapping-safe-domains-005-16-refs-418.md (Refs #418)
  */
+import { expireSuspension } from './session-liveness-test-support.js';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -326,8 +327,6 @@ describe('object-event suppressions (issue #414)', () => {
       new RuntimeStore(db),
       new SourceRegistry(),
       [claudeCodeAdapter],
-      undefined,
-      { sessionDormancyMs: 60_000 },
     );
     const store = new RuntimeStore(db);
     // A verify run that was killed uncatchably: an active verify session, its
@@ -358,8 +357,9 @@ describe('object-event suppressions (issue #414)', () => {
     });
     expect(runtime.listEvents({ sessionId: orphan.id })).toHaveLength(1);
 
-    // Advance past the dormancy window and tick.
+    // The owner's suspension has run out; the next tick retires it.
     vi.setSystemTime(new Date('2026-07-16T00:05:00.000Z'));
+    expireSuspension(store, orphan.id, new Date());
     await runtime.tick(monitorsDir, rootDir);
 
     const reaped = runtime.listSessions().find((s) => s.id === orphan.id);
@@ -538,13 +538,9 @@ describe('object-event suppression safety guards (issue #418)', () => {
       const registry = new SourceRegistry();
       registry.register(source);
       const store = new RuntimeStore(createDb(':memory:'));
-      const runtime = new AgentMonitorRuntime(
-        store,
-        registry,
-        [claudeCodeAdapter],
-        undefined,
-        { sessionDormancyMs: 60000 },
-      );
+      const runtime = new AgentMonitorRuntime(store, registry, [
+        claudeCodeAdapter,
+      ]);
       const owner = runtime.openSession(
         claudeCodeAdapter.createSessionInput({
           hostSessionId: 'agentmonitors-verify-abcdef012345',
@@ -572,6 +568,7 @@ describe('object-event suppression safety guards (issue #418)', () => {
       });
       const reapAt = new Date('2026-11-05T12:02:00Z');
       vi.setSystemTime(reapAt);
+      expireSuspension(store, owner.id, reapAt);
       const tick = await runtime.tick(monitorsDir, rootDir);
       // The rejected config is still refused before observation.
       expect(tick.evaluatedMonitors).toEqual([]);

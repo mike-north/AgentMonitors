@@ -1,3 +1,4 @@
+import { expireSuspension } from './session-liveness-test-support.js';
 import { recordMonitorAcquisition } from './store-writer.js';
 /** 002 §4.6 / accepted #556: asynchronous admissions retain work and release retired snapshots. */
 import {
@@ -28,7 +29,7 @@ import type { EphemeralMonitorRecord } from './types.js';
 
 /** Retirement consumes only accepted holds, atomically with declaration liveness. */
 for (const strategy of ['debounce', 'rollup'] as const) {
-  for (const retirement of ['cancel', 'close', 'dormant'] as const) {
+  for (const retirement of ['cancel', 'close', 'expiry'] as const) {
     for (const failWrite of [false, true]) {
       it(`${retirement} ${strategy} ${failWrite ? 'rolls back a failed disposition' : 'records the accepted discard without later emission'}`, async () => {
         vi.useFakeTimers({ toFake: ['Date'] });
@@ -55,7 +56,6 @@ for (const strategy of ['debounce', 'rollup'] as const) {
           registry,
           undefined,
           undefined,
-          { sessionDormancyMs: 1_000 },
         );
         // Declarations currently expose urgency only. Exercise rollup through
         // the same tick pipeline without expanding the declaration API.
@@ -105,7 +105,7 @@ for (const strategy of ['debounce', 'rollup'] as const) {
             runtime.cancelEphemeralMonitor(session.id, monitor.id);
           else if (retirement === 'close') runtime.closeSession(session.id);
           else {
-            vi.setSystemTime(new Date(start.getTime() + 2_000));
+            expireSuspension(store, session.id);
             await runtime.tick(dir, root);
           }
         };
@@ -114,7 +114,9 @@ for (const strategy of ['debounce', 'rollup'] as const) {
           expect(store.getEphemeralMonitorById(monitor.id).status).toBe(
             'active',
           );
-          expect(store.getSessionById(session.id).status).toBe('active');
+          expect(store.getSessionById(session.id).status).toBe(
+            retirement === 'expiry' ? 'suspended' : 'active',
+          );
           expect(store.getMonitorState(monitor.id, root)).toEqual(before);
           write.mockRestore();
           await retire();
@@ -185,7 +187,7 @@ for (const interleaving of [
   'separate connection',
 ] as const) {
   for (const strategy of ['debounce', 'rollup'] as const) {
-    for (const retirement of ['cancel', 'close', 'dormant'] as const) {
+    for (const retirement of ['cancel', 'close', 'expiry'] as const) {
       it(`${interleaving} cannot admit ${strategy} work after ${retirement}`, async () => {
         vi.useFakeTimers({ toFake: ['Date'] });
         vi.setSystemTime(new Date('2026-03-20T08:00:00Z'));
@@ -222,9 +224,6 @@ for (const interleaving of [
           registry,
           undefined,
           undefined,
-          {
-            sessionDormancyMs: 1_000,
-          },
         );
         // The public declaration contract has no rollup option. Only definition
         // reconstruction is substituted; ticks and all persistence remain real.
@@ -296,9 +295,7 @@ for (const interleaving of [
             registry,
             undefined,
             undefined,
-            {
-              sessionDormancyMs: 1_000,
-            },
+            {},
           );
         }
         if (retirement === 'cancel') {
@@ -306,7 +303,7 @@ for (const interleaving of [
         } else if (retirement === 'close') {
           retiring.closeSession(session.id);
         } else {
-          vi.setSystemTime(new Date(Date.now() + 2_000));
+          expireSuspension(store, session.id);
           await retiring.tick(dir, root);
         }
         const terminal = store.getMonitorState(target.id, root);
@@ -525,13 +522,7 @@ function fixture(watched = false) {
     return {
       client,
       store,
-      runtime: new AgentMonitorRuntime(
-        store,
-        registry,
-        [claudeCodeAdapter],
-        undefined,
-        { sessionDormancyMs: 1_000 },
-      ),
+      runtime: new AgentMonitorRuntime(store, registry, [claudeCodeAdapter]),
     };
   }
   let current = open();
@@ -797,7 +788,7 @@ for (const action of ['blocked', 'abort', 'newer'] as const) {
   });
 }
 
-for (const retirement of ['cancel', 'close', 'dormant'] as const) {
+for (const retirement of ['cancel', 'close', 'expiry'] as const) {
   it(`poll-only declaration ${retirement} releases all private snapshots without touching durable history`, async () => {
     const f = fixture();
     f.registry.register({
@@ -830,7 +821,7 @@ for (const retirement of ['cancel', 'close', 'dormant'] as const) {
       else if (retirement === 'close')
         f.current.runtime.closeSession(session.id);
       else {
-        vi.setSystemTime(new Date(Date.now() + 2_000));
+        expireSuspension(f.current.store, session.id);
         await f.tick();
       }
       expect(f.current.runtime.listEphemeralMonitors(session.id)).toEqual([]);
@@ -868,7 +859,7 @@ it('persistent poll and watcher snapshots retire after deletion', async () => {
   expect(f.policies().size).toBe(0);
 });
 
-for (const retirement of ['cancel', 'close', 'dormant'] as const) {
+for (const retirement of ['cancel', 'close', 'expiry'] as const) {
   it(`${retirement} retires an in-flight ephemeral admission without resurrecting timing or retaining its definition`, async () => {
     const f = fixture();
     rmSync(f.file);
@@ -894,7 +885,7 @@ for (const retirement of ['cancel', 'close', 'dormant'] as const) {
     else if (retirement === 'close')
       f.current.runtime.closeSession(f.session.id);
     else {
-      vi.setSystemTime(new Date(Date.now() + 2_000));
+      expireSuspension(f.current.store, f.session.id);
       await f.tick();
     }
     f.observation.resolve({

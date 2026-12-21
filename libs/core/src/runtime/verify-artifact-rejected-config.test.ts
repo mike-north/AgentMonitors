@@ -8,6 +8,7 @@
  *
  * @see ../../../../docs/specs/002-runtime-delivery.md §2.0 (preflight), §2.8 (verify artifact ownership)
  */
+import { expireSuspension } from './session-liveness-test-support.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -40,13 +41,7 @@ it("keeps a reaped owner's scratch deletion out of a later lead through rejected
     const store = new RuntimeStore(db);
     return {
       store,
-      runtime: new AgentMonitorRuntime(
-        store,
-        registry,
-        [claudeCodeAdapter],
-        undefined,
-        { sessionDormancyMs: 60000 },
-      ),
+      runtime: new AgentMonitorRuntime(store, registry, [claudeCodeAdapter]),
       // RuntimeDb hides the driver; this harness closes only its owned connection
       // to prove durable pause/recovery without adding a production API.
       close: () =>
@@ -135,6 +130,7 @@ it("keeps a reaped owner's scratch deletion out of a later lead through rejected
     writeFileSync(sibling, 'healthy progress');
     const reapAt = new Date('2026-11-05T12:02:00Z');
     vi.setSystemTime(reapAt);
+    expireSuspension(current.store, owner.id, reapAt);
     const rejected = await current.runtime.tick(monitorsDir, workspace);
     expect(rejected.skippedMonitors).toEqual([
       {

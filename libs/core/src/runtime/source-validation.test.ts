@@ -4,6 +4,7 @@
  * Real registered sources write a marker so rejection cannot pass by merely
  * changing tick accounting while still invoking the source.
  */
+import { expireSuspension } from './session-liveness-test-support.js';
 import {
   appendFileSync,
   existsSync,
@@ -317,13 +318,9 @@ describe('source config execution preflight', () => {
     const registry = new SourceRegistry();
     registry.register(fileFingerprintSource);
     const store = new RuntimeStore(createDb(path.join(f.root, 'reaper.db')));
-    const runtime = new AgentMonitorRuntime(
-      store,
-      registry,
-      [claudeCodeAdapter],
-      undefined,
-      { sessionDormancyMs: 60000 },
-    );
+    const runtime = new AgentMonitorRuntime(store, registry, [
+      claudeCodeAdapter,
+    ]);
     const write = (interval: string, notify = '') => {
       const dir = path.join(f.monitorsDir, 'aaa-invalid');
       mkdirSync(dir, { recursive: true });
@@ -385,6 +382,7 @@ describe('source config execution preflight', () => {
     writeFileSync(sibling, 'healthy progress');
     const reapAt = new Date(start.getTime() + 120000);
     vi.setSystemTime(reapAt);
+    expireSuspension(store, verify.id, reapAt);
     const result = await runtime.tick(f.monitorsDir, f.root);
     expect(store.getSessionById(verify.id).status).toBe('dormant');
     expect(result.skippedMonitors).toEqual([

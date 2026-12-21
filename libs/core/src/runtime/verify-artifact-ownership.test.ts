@@ -15,6 +15,7 @@
  * @see ../../../../docs/specs/005-cli-reference.md §16 step 9
  * @see ../../../../docs/specs/004-validation-testing.md §2.5
  */
+import { expireSuspension } from './session-liveness-test-support.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -113,13 +114,7 @@ function harness(source: ObservationSource = fileSource) {
     closers.push(close);
     return {
       store,
-      runtime: new AgentMonitorRuntime(
-        store,
-        registry,
-        [claudeCodeAdapter],
-        undefined,
-        { sessionDormancyMs: 60_000 },
-      ),
+      runtime: new AgentMonitorRuntime(store, registry, [claudeCodeAdapter]),
       close,
     };
   };
@@ -351,7 +346,8 @@ describe('verify artifact ownership through delayed recovery (#562)', () => {
     );
     h.writeMonitor({ invalid: true, settle: '30s' });
 
-    // The stale owner is reaped while the monitor stays invalid.
+    // The owner's suspension runs out and it is retired while the monitor stays invalid.
+    expireSuspension(current.store, owner.id);
     await tickAfter(current.runtime, 120_000, h.monitorsDir, h.workspace);
     expect(current.store.getSessionById(owner.id).status).toBe('dormant');
     current.close();
@@ -445,7 +441,8 @@ describe('verify artifact ownership through delayed recovery (#562)', () => {
       current.store.getMonitorState(MONITOR_ID, h.workspace).notifyState
         .pendingRollup?.observations,
     ).toHaveLength(2);
-    // The run dies; the owner is reaped before the window opens.
+    // The run dies; its suspension runs out before the window opens.
+    expireSuspension(current.store, owner.id);
     await tickAfter(current.runtime, 90_000, h.monitorsDir, h.workspace);
     expect(current.store.getSessionById(owner.id).status).toBe('dormant');
     current.close();
@@ -729,7 +726,8 @@ describe('verify artifact ownership exactness (#562)', () => {
     });
     expect(created).toHaveLength(1);
 
-    // The verify-named session goes stale and is reaped.
+    // The verify-named session's suspension runs out and it is retired.
+    expireSuspension(current.store, stale.id);
     await tickAfter(current.runtime, 120_000, h.monitorsDir, h.workspace);
     expect(current.store.getSessionById(stale.id).status).toBe('dormant');
     expect(
@@ -885,6 +883,7 @@ describe('verify artifact ownership across crashes (#562)', () => {
 
     vi.advanceTimersByTime(120_000);
     current = h.open();
+    expireSuspension(current.store, owner.id);
     await current.runtime.tick(h.monitorsDir, h.workspace);
     const [reaped] = current.store.listVerifyArtifacts(h.workspace);
     expect(reaped?.cleanupRequestedAt).toEqual(
@@ -947,7 +946,8 @@ describe('verify artifact ownership across crashes (#562)', () => {
     expect(
       current.runtime.listEvents({ sessionId: owner.id, objectKey: h.scratch }),
     ).toHaveLength(1);
-    // The run is killed: its session simply goes stale.
+    // The run is killed: its session's suspension runs out.
+    expireSuspension(current.store, owner.id);
     await tickAfter(current.runtime, 120_000, h.monitorsDir, h.workspace);
     expect(
       current.runtime.listEvents({

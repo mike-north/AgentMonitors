@@ -16,7 +16,6 @@ import {
   lt,
   lte,
   ne,
-  notExists,
   notLike,
   or,
   sql,
@@ -173,6 +172,7 @@ function hostProcessFromRow(row: typeof agentSessions.$inferSelect): {
         kind: 'identified',
         pid: row.hostProcessPid,
         startTime: row.hostProcessStartTime,
+        ...(row.hostProcessSurface ? { surface: row.hostProcessSurface } : {}),
         observedAt,
       },
     };
@@ -196,6 +196,7 @@ function hostProcessColumns(evidence: HostProcessEvidence, now: Date) {
         hostProcessKind: 'identified' as const,
         hostProcessPid: evidence.pid,
         hostProcessStartTime: evidence.startTime,
+        hostProcessSurface: evidence.surface ?? null,
         hostProcessDetail: null,
         hostProcessObservedAt: now,
       }
@@ -203,6 +204,7 @@ function hostProcessColumns(evidence: HostProcessEvidence, now: Date) {
         hostProcessKind: 'unknown' as const,
         hostProcessPid: null,
         hostProcessStartTime: null,
+        hostProcessSurface: null,
         hostProcessDetail: evidence.reason,
         hostProcessObservedAt: now,
       };
@@ -233,6 +235,10 @@ function rowToSession(
     lastActiveAt: row.lastActiveAt,
     ...(row.lastRecapAt ? { lastRecapAt: row.lastRecapAt } : {}),
     ...(row.dormantAt ? { dormantAt: row.dormantAt } : {}),
+    ...(row.suspendedAt ? { suspendedAt: row.suspendedAt } : {}),
+    ...(row.suspensionExpiresAt
+      ? { suspensionExpiresAt: row.suspensionExpiresAt }
+      : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -809,6 +815,10 @@ export class RuntimeStore {
           status: 'active',
           lastActiveAt: now,
           dormantAt: null,
+          // A resume ends a suspension (002 §6.3); the ephemeral monitors the
+          // suspension kept observe again from their own durable state.
+          suspendedAt: null,
+          suspensionExpiresAt: null,
           updatedAt: now,
         })
         .where(eq(agentSessions.id, existing.id))
@@ -912,12 +922,104 @@ export class RuntimeStore {
       .set({
         status: 'dormant',
         dormantAt: now,
+        suspendedAt: null,
+        suspensionExpiresAt: null,
         lastActiveAt: now,
         updatedAt: now,
       })
       .where(eq(agentSessions.id, sessionId))
       .run();
     return this.getSessionById(sessionId);
+  }
+
+  /**
+   * Suspend an `active` session whose recorded host process is gone (002
+   * §6.3). The update applies only while the session is still active and still
+   * records the exact process that was judged gone, so a resume that recorded a
+   * new host between the check and this write is never suspended. Returns
+   * whether the session was suspended. Ephemeral monitors and all durable state
+   * are untouched.
+   */
+  suspendSession(
+    sessionId: string,
+    judged: { readonly pid: number; readonly startTime: string },
+    now: Date,
+    expiresAt: Date,
+  ): boolean {
+    return (
+      asInternalDb(this.db)
+        .update(agentSessions)
+        .set({
+          status: 'suspended',
+          suspendedAt: now,
+          suspensionExpiresAt: expiresAt,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(agentSessions.id, sessionId),
+            eq(agentSessions.status, 'active'),
+            eq(agentSessions.hostProcessKind, 'identified'),
+            eq(agentSessions.hostProcessPid, judged.pid),
+            eq(agentSessions.hostProcessStartTime, judged.startTime),
+          ),
+        )
+        .run().changes === 1
+    );
+  }
+
+  /**
+   * The `active` sessions in `workspacePath` (plus global) whose hook recorded
+   * an identified host process: the only sessions whose host loss can be judged
+   * (002 §6.3). Sessions with unknown liveness are never returned.
+   */
+  activeSessionsWithHostProcess(
+    workspacePath: string | null,
+  ): AgentSessionRecord[] {
+    return asInternalDb(this.db)
+      .select()
+      .from(agentSessions)
+      .where(
+        and(
+          eq(agentSessions.status, 'active'),
+          eq(agentSessions.hostProcessKind, 'identified'),
+          workspacePath == null
+            ? isNull(agentSessions.workspacePath)
+            : or(
+                eq(agentSessions.workspacePath, workspacePath),
+                isNull(agentSessions.workspacePath),
+              ),
+        ),
+      )
+      .all()
+      .map(rowToSession);
+  }
+
+  /**
+   * The `suspended` sessions in `workspacePath` (plus global) whose fixed
+   * expiry is at or before `now` (002 §6.3 final expiry).
+   */
+  expiredSuspendedSessions(
+    workspacePath: string | null,
+    now: Date,
+  ): AgentSessionRecord[] {
+    return asInternalDb(this.db)
+      .select()
+      .from(agentSessions)
+      .where(
+        and(
+          eq(agentSessions.status, 'suspended'),
+          lte(agentSessions.suspensionExpiresAt, now),
+          workspacePath == null
+            ? isNull(agentSessions.workspacePath)
+            : or(
+                eq(agentSessions.workspacePath, workspacePath),
+                isNull(agentSessions.workspacePath),
+              ),
+        ),
+      )
+      .all()
+      .map(rowToSession);
   }
 
   touchSession(sessionId: string): void {
@@ -1087,67 +1189,6 @@ export class RuntimeStore {
       )
       .run();
     return active.map((record) => record.id);
-  }
-
-  /**
-   * The `active` sessions for `workspacePath` (plus global) that have gone
-   * dormant by inactivity (002 §6.2 / 007 §4.4 per-session dormancy trigger).
-   * Used by the runtime to transition them to `dormant` and reap their ephemeral
-   * monitors.
-   *
-   * A session's effective last-activity is the later of its `lastActiveAt` and
-   * its newest active ephemeral monitor's declaration time: declaring a watch is
-   * itself activity, so a session with an ephemeral monitor declared **after**
-   * `staleBefore` is NOT stale even if `lastActiveAt` is older. Concretely, a
-   * session that declares a watch and
-   * then blocks on one long tool call (emitting no hooks) keeps its watches for
-   * at least one dormancy window past the declaration, instead of being reaped
-   * mid-wait and silently losing the finishing event. A crashed session stops
-   * declaring, so its newest declaration ages out and cleanup still bounds.
-   *
-   * TODO(#396): this only extends coverage by one dormancy window past the
-   * newest declaration; a wait longer than the window is still reaped. Whether a
-   * live session should hold its watches for an arbitrarily long blocking wait is
-   * an open spec decision — tracked by issue #396 (dormancy vs long-running-wait).
-   */
-  staleActiveSessions(
-    workspacePath: string | null,
-    staleBefore: Date,
-  ): AgentSessionRecord[] {
-    const internalDb = asInternalDb(this.db);
-    return internalDb
-      .select()
-      .from(agentSessions)
-      .where(
-        and(
-          eq(agentSessions.status, 'active'),
-          workspacePath == null
-            ? isNull(agentSessions.workspacePath)
-            : or(
-                eq(agentSessions.workspacePath, workspacePath),
-                isNull(agentSessions.workspacePath),
-              ),
-          lte(agentSessions.lastActiveAt, staleBefore),
-          // Exempt a session that declared a watch within the dormancy window:
-          // an active ephemeral monitor with `created_at > staleBefore` means the
-          // session was active (declared) more recently than `lastActiveAt`
-          // records, so it is not yet dormant (see method doc).
-          notExists(
-            internalDb
-              .select({ one: sql`1` })
-              .from(ephemeralMonitors)
-              .where(
-                and(
-                  eq(ephemeralMonitors.sessionId, agentSessions.id),
-                  eq(ephemeralMonitors.status, 'active'),
-                  gt(ephemeralMonitors.createdAt, staleBefore),
-                ),
-              ),
-          ),
-        ),
-      )
-      .all()
-      .map(rowToSession);
   }
 
   /**
@@ -4296,6 +4337,9 @@ export class RuntimeStore {
       sessions: sessions.length,
       activeSessions: sessions.filter((session) => session.status === 'active')
         .length,
+      suspendedSessions: sessions.filter(
+        (session) => session.status === 'suspended',
+      ).length,
       dormantSessions: sessions.filter(
         (session) => session.status === 'dormant',
       ).length,

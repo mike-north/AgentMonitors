@@ -3,6 +3,9 @@ import type { Database } from 'better-sqlite3';
 /** Undo the host-process columns while retaining receipt storage (002 §6.3). @internal */
 export function restoreVersionFourDatabase(client: Database): void {
   client.exec(`
+    ALTER TABLE agent_sessions DROP COLUMN suspension_expires_at;
+    ALTER TABLE agent_sessions DROP COLUMN suspended_at;
+    ALTER TABLE agent_sessions DROP COLUMN host_process_surface;
     ALTER TABLE agent_sessions DROP COLUMN host_process_kind;
     ALTER TABLE agent_sessions DROP COLUMN host_process_pid;
     ALTER TABLE agent_sessions DROP COLUMN host_process_start_time;

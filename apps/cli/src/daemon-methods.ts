@@ -58,6 +58,7 @@ const openSessionParamsSchema = z.object({
         kind: z.literal('identified'),
         pid: z.number().int().positive(),
         startTime: z.string().min(1),
+        surface: z.string().min(1).optional(),
       }),
       z.object({ kind: z.literal('unknown'), reason: z.string() }),
     ])
@@ -380,7 +381,21 @@ export const daemonMethods = {
           ? { workspacePath: params.workspacePath }
           : {}),
         ...(params.role ? { role: params.role } : {}),
-        ...(params.hostProcess ? { hostProcess: params.hostProcess } : {}),
+        ...(params.hostProcess
+          ? {
+              hostProcess:
+                params.hostProcess.kind === 'identified'
+                  ? {
+                      kind: 'identified' as const,
+                      pid: params.hostProcess.pid,
+                      startTime: params.hostProcess.startTime,
+                      ...(params.hostProcess.surface
+                        ? { surface: params.hostProcess.surface }
+                        : {}),
+                    }
+                  : params.hostProcess,
+            }
+          : {}),
       }),
   ),
   'session.close': method(
