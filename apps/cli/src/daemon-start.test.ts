@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import {
   mkdirSync,
   mkdtempSync,
+  symlinkSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -11,6 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  LAUNCH_READY_MS,
   readStartAttempts,
   resolveStartTarget,
   START_RECORD_LIMIT,
@@ -51,6 +53,7 @@ function fakeDaemon(options: { readyAfter?: number; exitCode?: number } = {}) {
   let clock = 1_000_000;
   const deps: Partial<DaemonStartDeps> = {
     socketAccepts: () => Promise.resolve(false),
+    servingPid: () => Promise.resolve(1),
     ping: () => {
       pings++;
       return Promise.resolve(
@@ -101,7 +104,7 @@ const attempt = (
 describe('start-attempt backoff', () => {
   it('doubles from 5 s after consecutive failures and caps at 10 min', () => {
     const now = 100_000_000;
-    expect(startBackoff([attempt('failed', now)], now)).toEqual({
+    expect(startBackoff([attempt('failed', now)], now)).toMatchObject({
       failures: 1,
       until: now + 5_000,
     });
@@ -343,5 +346,209 @@ describe('resolveStartTarget', () => {
         'session-start',
       ),
     ).toMatchObject({ socket: custom });
+  });
+});
+
+function spawnWith(
+  deps: Partial<DaemonStartDeps>,
+  options: Parameters<DaemonStartDeps['spawn']>[0],
+): SpawnedDaemon {
+  if (!deps.spawn) throw new Error('fake daemon has no spawn');
+  return deps.spawn(options);
+}
+
+/** A clock and probes for a hook that hands its start to a detached child. */
+function detachedHook() {
+  let clock = 1_000_000;
+  let launches = 0;
+  const deps: Partial<DaemonStartDeps> = {
+    socketAccepts: () => Promise.resolve(false),
+    ping: () => Promise.resolve(false),
+    now: () => clock,
+  };
+  return {
+    run: (t: DaemonStartTarget) =>
+      startOrJoinDaemon(t, {
+        deps,
+        detach: () => {
+          launches++;
+        },
+      }),
+    launches: () => launches,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
+}
+
+describe('launches that never reach the spawn lock (#794)', () => {
+  it('launches once while a child is within its readiness window', async () => {
+    const t = target();
+    const hook = detachedHook();
+    await hook.run(t);
+    hook.advance(LAUNCH_READY_MS - 1);
+    await expect(hook.run(t)).resolves.toMatchObject({ status: 'pending' });
+    expect(hook.launches()).toBe(1);
+    expect(readStartAttempts(t.socket)).toEqual([]);
+  });
+
+  it('counts a stalled launch as a failed start and applies backoff', async () => {
+    const t = target();
+    const hook = detachedHook();
+    const statuses: string[] = [];
+    // Every child stalls before the lock; a prompt arrives each window.
+    for (let prompt = 0; prompt < 5; prompt++) {
+      if (prompt > 0) hook.advance(LAUNCH_READY_MS + 1);
+      statuses.push((await hook.run(t)).status);
+    }
+    expect(hook.launches()).toBeLessThan(5);
+    expect(statuses).toContain('backoff');
+    expect(readStartAttempts(t.socket).map((a) => a.outcome)).toContain(
+      'timed-out',
+    );
+    // Inside the backoff no further child is launched.
+    const before = hook.launches();
+    const result = await hook.run(t);
+    expect(result.status).toBe('backoff');
+    expect(hook.launches()).toBe(before);
+  });
+
+  it('clears the launch when a starter reaches the lock', async () => {
+    const t = target();
+    const hook = detachedHook();
+    await hook.run(t);
+    const daemon = fakeDaemon({ readyAfter: 0 });
+    await startOrJoinDaemon(t, { deps: daemon.deps });
+    expect(
+      JSON.parse(readFileSync(startRecordPaths(t.socket).record, 'utf8')),
+    ).not.toHaveProperty('launch');
+    hook.advance(LAUNCH_READY_MS * 3);
+    await hook.run(t);
+    expect(readStartAttempts(t.socket).map((a) => a.outcome)).toEqual([
+      'started',
+    ]);
+  });
+});
+
+describe('contention is not a failed start (#813)', () => {
+  it('does not record a failure when another daemon binds first', async () => {
+    const t = target();
+    let spawned = false;
+    const daemon = fakeDaemon({ exitCode: 1 });
+    const result = await startOrJoinDaemon(t, {
+      deps: {
+        ...daemon.deps,
+        // Our child lost the bind; another starter's daemon (pid 99) answers.
+        ping: () => Promise.resolve(spawned),
+        servingPid: () => Promise.resolve(99),
+        spawn: (options) => {
+          spawned = true;
+          return spawnWith(daemon.deps, options);
+        },
+      },
+    });
+    expect(result).toEqual({ status: 'ready', started: false });
+    expect(readStartAttempts(t.socket)).toEqual([]);
+  });
+
+  it('does not record a failure when the winner has not answered yet', async () => {
+    const t = target();
+    const daemon = fakeDaemon({ exitCode: 1 });
+    let spawned = false;
+    const result = await startOrJoinDaemon(t, {
+      deps: {
+        ...daemon.deps,
+        socketAccepts: () => Promise.resolve(spawned),
+        spawn: (options) => {
+          spawned = true;
+          return spawnWith(daemon.deps, options);
+        },
+      },
+    });
+    expect(result).toMatchObject({ status: 'uncertain' });
+    expect(readStartAttempts(t.socket)).toEqual([]);
+    const next = await startOrJoinDaemon(t, {
+      deps: { ...daemon.deps, socketAccepts: () => Promise.resolve(false) },
+    });
+    expect(next.status).toBe('failed');
+  });
+
+  it('does not launch beside a starter that holds the spawn lock', async () => {
+    const t = target();
+    const { lock } = startRecordPaths(t.socket);
+    mkdirSync(lock);
+    writeFileSync(
+      path.join(lock, 'owner-live'),
+      JSON.stringify({ pid: process.pid, start: null, acquiredAt: Date.now() }),
+    );
+    const hook = detachedHook();
+    await expect(hook.run(t)).resolves.toMatchObject({ status: 'pending' });
+    expect(hook.launches()).toBe(0);
+    expect(readStartAttempts(t.socket)).toEqual([]);
+  });
+});
+
+describe('backoff deadlines (#814)', () => {
+  const HOUR = 3_600_000;
+  it('stores the retry deadline with the attempt', async () => {
+    const t = target();
+    const daemon = fakeDaemon({ exitCode: 1 });
+    await startOrJoinDaemon(t, { deps: daemon.deps });
+    const [failed] = readStartAttempts(t.socket);
+    expect(failed?.nextAttemptAt).toBe((failed?.at ?? 0) + 5_000);
+  });
+
+  it('keeps one fixed end after the clock steps back', async () => {
+    const t = target();
+    const daemon = fakeDaemon({ exitCode: 1 });
+    await startOrJoinDaemon(t, { deps: daemon.deps });
+    const failedAt = readStartAttempts(t.socket)[0]?.at ?? 0;
+    // Failures piled up, then the clock moved back an hour.
+    const record = startRecordPaths(t.socket).record;
+    const parsed = JSON.parse(readFileSync(record, 'utf8'));
+    parsed.attempts[0].at = failedAt + HOUR;
+    parsed.attempts[0].nextAttemptAt = failedAt + HOUR + 600_000;
+    writeFileSync(record, JSON.stringify(parsed));
+    const ends: number[] = [];
+    for (let minute = 0; minute < 3; minute++) {
+      daemon.setClock(failedAt + minute * 60_000);
+      const result = await startOrJoinDaemon(t, { deps: daemon.deps });
+      expect(result.status).toBe('backoff');
+      ends.push(readStartAttempts(t.socket)[0]?.nextAttemptAt ?? 0);
+    }
+    expect(new Set(ends).size).toBe(1);
+    expect(ends[0]).toBe(failedAt + 600_000);
+    daemon.setClock(failedAt + 600_001);
+    await startOrJoinDaemon(t, { deps: daemon.deps });
+    expect(daemon.spawned()).toBe(2);
+  });
+
+  it('ignores a stored deadline that has passed', () => {
+    const now = 100_000_000;
+    expect(
+      startBackoff(
+        [{ ...attempt('failed', now), nextAttemptAt: now - 1 }],
+        now,
+      ),
+    ).toBeUndefined();
+  });
+
+  it('shares one history across data roots and aliases of an endpoint', async () => {
+    const shared = target();
+    const other = target();
+    const alias = path.join(other.workspacePath, 'alias');
+    symlinkSync(path.dirname(shared.socket), alias);
+    const viaAlias = {
+      ...other,
+      socket: path.join(alias, path.basename(shared.socket)),
+    };
+    const daemon = fakeDaemon({ exitCode: 1 });
+    await startOrJoinDaemon(shared, { deps: daemon.deps });
+    const result = await startOrJoinDaemon(viaAlias, { deps: daemon.deps });
+    expect(result.status).toBe('backoff');
+    expect(daemon.spawned()).toBe(1);
+    expect(startRecordPaths(viaAlias.socket)).toEqual(
+      startRecordPaths(shared.socket),
+    );
   });
 });

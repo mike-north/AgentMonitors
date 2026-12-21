@@ -3276,12 +3276,26 @@ per-user socket lands (only the key then changes):
 4. Under the lock, ping once more, then spawn one detached `daemon run` and wait up to 8 seconds.
    The record gains `started`, `failed` (the child exited first; result **failed**, naming the exit
    code or signal) or `timed-out` (result **uncertain**).
+   **Contention is not a failure.** If the child exits and a daemon answers (another starter's, or a
+   manual `daemon run --detach` that bound first) or is still binding the socket, the starter records
+   nothing and reports ready or **uncertain**. A daemon that answers is the starter's own only if it
+   reports the spawned child's pid.
+5. A host that cannot wait out a start (Codex) hands it to a detached child. Under the spawn lock the
+   hook first records a **launch** (`launch: {at, pid}` in the record) and releases the lock; a hook
+   that finds the lock held, or a launch younger than 8 seconds, reports **pending** and launches
+   nothing. A starter that reaches the lock clears the launch. A launch still present after 8 seconds
+   never reached the lock: the next hook records it as a `timed-out` attempt, so repeated stalled
+   launches back off and then report **backoff**, which the hook surfaces as the outage notice.
 
 The record is `<socket>.starts.json` (owner-only, written with write-then-rename by the spawn-lock
 holder only): schema version 1, the 10 most recent attempts with time, starter PID, CLI version,
 origin and outcome. After `n` consecutive `failed` or `timed-out` attempts, hooks do not spawn until
-`min(5 s × 2^(n−1), 10 min)` after the latest one, and an end more than 10 minutes ahead is treated as
-10 minutes from now. A `started` attempt resets the count. Manual commands (`daemon run`, the #805
+`min(5 s × 2^(n−1), 10 min)` after the latest one. That deadline is stored with the attempt
+(`nextAttemptAt`), so it is read, not recomputed, and a deadline in the past ends the backoff. An end
+more than 10 minutes ahead, as after a clock step back, is capped at 10 minutes from now and the
+capped end is stored (by the spawn-lock holder), so every later hook sees one fixed end. The lock and
+record are keyed by the socket's directory resolved through symlinks, so every data root or path alias
+reaching one endpoint shares one history. A `started` attempt resets the count. Manual commands (`daemon run`, the #805
 in-process fallbacks) neither read nor write the record. The record does not yet hold a daemon log
 tail; `doctor` and `daemon status` do not yet show it (target, §10.8).
 
