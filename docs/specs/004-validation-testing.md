@@ -485,6 +485,19 @@ of CI's release-collateral path filter, and the duplicated CI `test:scripts` ste
 The dry-run reads the registry and packs artifacts without publishing; packaging tests
 perform fresh installs and require network access.
 
+CI Vitest runs use the default console reporter plus a JSON reporter, with one
+process-specific result under `test-results/` for each completed invocation. CI
+skips the Nx cache for these jobs and streams task output so reports are produced
+on each run. Each test job uploads the directory even on failure. A failed Vitest
+step prints failed test names and messages, suite errors, available memory and
+available kernel OOM/kill messages. The command wrapper prints its exit code or
+signal. For example, a suite-load error appears even when no individual test ran.
+A killed process may not write its report; the diagnostics say so, and kernel
+messages are best effort when access is denied. The wrapper can identify its
+immediate child’s signal, not necessarily the signal of a more distant process.
+Local console output is unchanged without the CI report directory. The summary
+fixture in `scripts/ci-test-summary.test.ts` covers failures and malformed reports.
+
 Nx still schedules dependency builds and caches eligible package targets, including
 `test:serial`. Use `NX_SKIP_NX_CACHE=true pnpm verify` for fresh execution evidence.
 A green result means these commands succeeded on this host, subject to reported skips;

@@ -12,6 +12,10 @@ jobs:
     name: Workspace Checks and Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
+      NX_SKIP_NX_CACHE: 'true'
+      NX_OUTPUT_STYLE: stream
 
     steps:
       - name: Checkout
@@ -46,7 +50,17 @@ jobs:
         run: pnpm check:api-report
 
       - name: Test
-        run: pnpm test
+        id: test
+        run: |
+          mkdir -p "$VITEST_REPORT_DIR"
+          node scripts/ci-test-command.mjs test
+
+      - name: Diagnose Test
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
 
       - name: Test (standalone consumer)
         run: pnpm test:standalone-consumer
@@ -58,10 +72,22 @@ jobs:
       - name: Test (E2E fresh-environment install-to-first-signal, hooks path)
         run: pnpm test:e2e-fresh-install-hooks
 
+      - name: Upload Vitest results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-test
+          path: test-results/
+          if-no-files-found: warn
+
   serial-tests:
     name: Serial Daemon Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
+      NX_SKIP_NX_CACHE: 'true'
+      NX_OUTPUT_STYLE: stream
 
     steps:
       - name: Checkout
@@ -80,15 +106,47 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Test (serial daemon-spawn)
-        run: pnpm test:serial
+        id: serial
+        run: |
+          mkdir -p "$VITEST_REPORT_DIR"
+          node scripts/ci-test-command.mjs test:serial
+
+      - name: Diagnose Test (serial daemon-spawn)
+        if: ${{ failure() && steps.serial.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
 
       - name: Test (Docker install smoke)
-        run: pnpm test:docker-smoke
+        id: docker
+        run: |
+          mkdir -p "$VITEST_REPORT_DIR"
+          node scripts/ci-test-command.mjs test:docker-smoke
+
+      - name: Diagnose Test (Docker install smoke)
+        if: ${{ failure() && steps.docker.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
+
+      - name: Upload Vitest results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-serial-tests
+          path: test-results/
+          if-no-files-found: warn
 
   script-tests:
     name: Build Script Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
+      NX_SKIP_NX_CACHE: 'true'
+      NX_OUTPUT_STYLE: stream
 
     steps:
       - name: Checkout
@@ -111,7 +169,25 @@ jobs:
         run: pnpm build
 
       - name: Test (build script source coverage)
-        run: pnpm test:scripts
+        id: scripts
+        run: |
+          mkdir -p "$VITEST_REPORT_DIR"
+          node scripts/ci-test-command.mjs test:scripts
+
+      - name: Diagnose Test (build script source coverage)
+        if: ${{ failure() && steps.scripts.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
+
+      - name: Upload Vitest results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-script-tests
+          path: test-results/
+          if-no-files-found: warn
 
   required-checks:
     # Main's ruleset requires this exact check name. Always evaluate the
