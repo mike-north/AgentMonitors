@@ -125,6 +125,12 @@ export type HostProcessEvidence =
       readonly kind: 'identified';
       readonly pid: number;
       readonly startTime: string;
+      /**
+       * The host surface whose detector identified the process, such as
+       * `claude-code-cli`. Host loss is judged only for a surface on the
+       * code-level verified list (002 §6.3).
+       */
+      readonly surface?: string;
     }
   | { readonly kind: 'unknown'; readonly reason: string };
 

@@ -2082,3 +2082,59 @@ describe('gatherDeliveryDiagnoses', () => {
     expect(result.unavailableSessionIds).toEqual([]);
   });
 });
+
+it.each([
+  { activity: '2026-07-19T12:30:00.000Z', warns: true },
+  { activity: '2026-07-19T11:00:00.000Z', warns: false },
+])(
+  'warns about a suspended session only for activity after its suspension ($activity)',
+  async ({ activity, warns }) => {
+    const workspace = mkdtempSync(path.join(tmpdir(), 'doctor-suspended-'));
+    vi.stubEnv('XDG_DATA_HOME', workspace);
+    writeLocalState(workspace, { enabled: true, socket: SOCKET });
+    vi.mocked(doctorReportClient).mockResolvedValue({
+      generatedAt: new Date(),
+      monitorsDir: workspace,
+      workspacePath: workspace,
+      monitorsDirExists: true,
+      monitors: [],
+      invalidCount: 0,
+      duplicateIds: [],
+      parseErrors: [],
+      leadSessions: [
+        {
+          ...leadSession('paused'),
+          status: 'suspended',
+          suspendedAt: new Date('2026-07-19T12:00:00.000Z'),
+          suspensionExpiresAt: new Date('2026-07-26T12:00:00.000Z'),
+          lastActiveAt: new Date(activity),
+        },
+      ],
+      hasLeadSession: true,
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const prior = process.exitCode;
+    onTestFinished(() => {
+      process.exitCode = prior;
+      log.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(workspace, { recursive: true, force: true });
+    });
+    await doctorCommand.parseAsync(['--workspace', workspace, '--json'], {
+      from: 'user',
+    });
+    const { checks } = JSON.parse(String(log.mock.lastCall?.[0])) as {
+      checks: { name: string; detail: string }[];
+    };
+    const warning = checks.find(
+      (check) => check.name === 'suspended-session-activity',
+    );
+    if (warns) {
+      expect(warning?.detail).toContain('Warning:');
+      expect(warning?.detail).toContain('host-paused');
+      expect(warning?.detail).toContain('claude --resume');
+    } else {
+      expect(warning).toBeUndefined();
+    }
+  },
+);

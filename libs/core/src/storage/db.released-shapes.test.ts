@@ -28,6 +28,9 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RuntimeStore } from '../runtime/store.js';
+import { AgentMonitorRuntime } from '../runtime/service.js';
+import { SourceRegistry } from '../observation/registry.js';
+import { claudeCodeAdapter } from '../adapter/claude.js';
 import { createDb } from './db.js';
 import {
   recordedMigrationVersions,
@@ -363,7 +366,7 @@ describe('opening a database written by a released version (#569)', () => {
     original.close();
 
     const migrated = openWithCurrentCode(dbPath);
-    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 
     // Every seeded value survives in its own column; the only additions are the
     // private order key (rowid order, 002 §5.2) and columns added after it.
@@ -407,7 +410,7 @@ describe('opening a database written by a released version (#569)', () => {
 
     // Reopening is a no-op: nothing is rebuilt twice.
     const reopened = openWithCurrentCode(dbPath);
-    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(rowsByRowid(reopened, 'monitor_events')).toHaveLength(
       shape.events.length + 1,
     );
@@ -436,7 +439,9 @@ describe('opening a database written by a released version (#569)', () => {
         ),
       );
       const persisted = rawClient(dbPath);
-      expect(recordedMigrationVersions(persisted)).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(recordedMigrationVersions(persisted)).toEqual([
+        1, 2, 3, 4, 5, 6, 7,
+      ]);
       expect(persisted.pragma('user_version', { simple: true })).toBe(
         headerVersion,
       );
@@ -943,6 +948,10 @@ describe('opening agent_sessions written by a released version (002 §2.7)', () 
           host_process_start_time: null,
           host_process_detail: null,
           host_process_observed_at: null,
+          // Schema version 7 (002 §6.3): nothing is suspended.
+          host_process_surface: null,
+          suspended_at: null,
+          suspension_expires_at: null,
         });
       });
       migrated.close();
@@ -1007,6 +1016,57 @@ function cursorRow(
     updated_at: OBSERVED_AT + 50 + index,
   };
 }
+
+describe('opening a version 6 session with identified host evidence (002 §6.3)', () => {
+  it('migrates with a NULL surface and is not suspended, though its process is gone', async () => {
+    const dbPath = tempDbPath();
+    const seeded = new RuntimeStore(createDb(dbPath));
+    const { id } = seeded.openSession({
+      adapter: 'claude-code',
+      hostSessionId: 'host-v6',
+      agentIdentity: 'claude-code',
+      role: 'lead',
+      workspacePath: '/ws',
+      hookStatePath: path.join(path.dirname(dbPath), 'hook.json'),
+      hostProcess: { kind: 'identified', pid: 4242, startTime: 'gone' },
+    });
+    // Back to the version 6 shape: no surface or suspension columns.
+    const v6 = rawClient(dbPath);
+    v6.exec(sql`
+      ALTER TABLE agent_sessions DROP COLUMN host_process_surface;
+      ALTER TABLE agent_sessions DROP COLUMN suspended_at;
+      ALTER TABLE agent_sessions DROP COLUMN suspension_expires_at;
+      DELETE FROM agentmonitors_migrations WHERE version = 7;
+    `);
+    v6.close();
+
+    const store = new RuntimeStore(createDb(dbPath));
+    const runtime = new AgentMonitorRuntime(
+      store,
+      new SourceRegistry(),
+      [claudeCodeAdapter],
+      undefined,
+      {
+        hostLiveness: {
+          verifiedSurfaces: new Set(['claude-code-cli']),
+          readProcess: () => Promise.resolve({ status: 'absent' }),
+        },
+      },
+    );
+    const monitorsDir = path.dirname(dbPath);
+    await runtime.tick(monitorsDir, '/ws');
+
+    const session = store.getSessionById(id);
+    expect(session.status).toBe('active');
+    expect(session.suspendedAt).toBeUndefined();
+    expect(session.hostProcess).toMatchObject({
+      kind: 'identified',
+      pid: 4242,
+      startTime: 'gone',
+    });
+    expect(session.hostProcess).not.toHaveProperty('surface');
+  });
+});
 
 describe('opening session_object_cursor written by a released version (002 §1.1.2, #298)', () => {
   it('keeps every cursor and records the stable order position of its baseline event', () => {

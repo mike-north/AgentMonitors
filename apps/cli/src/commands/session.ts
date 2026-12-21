@@ -125,6 +125,14 @@ export function describeHostProcess(session: AgentSessionRecord): string {
     : '  host unknown';
 }
 
+/** The `session list` suffix for a suspended session and its fixed expiry (002 §6.3). */
+/** @internal */
+export function describeSuspension(session: AgentSessionRecord): string {
+  if (session.status !== 'suspended') return '';
+  const expires = session.suspensionExpiresAt?.toISOString() ?? 'unknown';
+  return `  suspended since ${session.suspendedAt?.toISOString() ?? 'unknown'}, expires ${expires}`;
+}
+
 export const sessionCommand = new Command('session').description(
   'Manage agent sessions tracked by AgentMon',
 );
@@ -314,7 +322,7 @@ sessionCommand
         }
         for (const session of sessions) {
           console.log(
-            `${session.id}  ${session.status}  ${session.agentIdentity}  ${session.workspacePath ?? '(global)'}${describeHostProcess(session)}`,
+            `${session.id}  ${session.status}  ${session.agentIdentity}  ${session.workspacePath ?? '(global)'}${describeHostProcess(session)}${describeSuspension(session)}`,
           );
         }
       } catch (error) {

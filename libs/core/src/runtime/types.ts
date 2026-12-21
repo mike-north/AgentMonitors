@@ -26,7 +26,7 @@ export type DeliveryLifecycle =
   | 'post-compact';
 
 export type AgentSessionRole = 'lead' | 'subagent';
-export type AgentSessionStatus = 'active' | 'dormant';
+export type AgentSessionStatus = 'active' | 'suspended' | 'dormant';
 export type DeliveryMode = 'delivery' | 'recap';
 export type UrgencyCounts = Record<Urgency, number>;
 
@@ -91,6 +91,10 @@ export interface AgentSessionRecord {
   lastActiveAt: Date;
   lastRecapAt?: Date;
   dormantAt?: Date;
+  /** When the daemon suspended the session for host loss (002 §6.3). */
+  suspendedAt?: Date;
+  /** When the suspension expires and retires the session, fixed at suspension (002 §6.3). */
+  suspensionExpiresAt?: Date;
   /** Host time of the explicit end that closed this session (002 §6.1). */
   endedAt?: Date;
   createdAt: Date;
@@ -801,6 +805,7 @@ export type HeldNotifyBarrier =
   | 'definition-rejected'
   | 'source-unavailable'
   | 'owner-inactive'
+  | 'owner-suspended'
   | 'declaration-retired'
   | 'workspace-mismatch'
   | 'declaration-invalid'
@@ -1519,6 +1524,7 @@ export interface NotHeldObservation {
 export interface RuntimeStatus {
   sessions: number;
   activeSessions: number;
+  suspendedSessions: number;
   dormantSessions: number;
   events: number;
 }

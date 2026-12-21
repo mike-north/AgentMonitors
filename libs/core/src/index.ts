@@ -183,9 +183,13 @@ export type { Notifier, NotifyCallback } from './notify/types.js';
 // Runtime
 export {
   AgentMonitorRuntime,
+  DEFAULT_SUSPENSION_RETENTION_MS,
   isVerifyScratchObjectKey,
 } from './runtime/service.js';
-export type { MonitorFileAccess } from './runtime/service.js';
+export type {
+  HostLivenessOptions,
+  MonitorFileAccess,
+} from './runtime/service.js';
 export {
   POST_MONITOR_ID,
   postMessageInputSchema,

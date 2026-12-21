@@ -1459,6 +1459,7 @@ Reaping: disabled|stops after <n>s idle
   "pid": <number>,
   "sessions": <number>,
   "activeSessions": <number>,
+  "suspendedSessions": <number>,
   "dormantSessions": <number>,
   "events": <number>,
   "reapAfterMs": <number>
@@ -1558,7 +1559,7 @@ agentmonitors session list [options]
 | `--workspace <path>` | string  | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store to read (issue #802) |
 | `--format <format>`  | choices | `text`                                                | `text`, `json`                                                 |
 
-**Text output:** one line per session: `<id>  <status>  <agentIdentity>  <workspacePath | "(global)">`
+**Text output:** one line per session: `<id>  <status>  <agentIdentity>  <workspacePath | "(global)">`, then `  host pid <n>` or `  host unknown` when a hook recorded evidence, then for a suspended session `  suspended since <ISO time>, expires <ISO time>` (002 §6.3). `<status>` is `active`, `suspended` or `dormant`.
 
 **JSON output:** `AgentSessionRecord[]` array.
 
@@ -2261,7 +2262,7 @@ The declaration **performs no watching**: it registers intent and returns; the d
 observation/scheduling/notify/persist/project/deliver (PP9/PP10). Its events project into the
 **declaring session only**, never a sibling lead session in the same workspace
 ([007 §4.6](./007-agent-facing-interaction.md)). The monitor is **reaped when its declaring session
-ends or goes dormant** ([002 §6.2](./002-runtime-delivery.md)) and survives a daemon restart while the
+ends or goes dormant** ([002 §6.2](./002-runtime-delivery.md)), including when a suspension expires ([002 §6.3](./002-runtime-delivery.md)); it is paused while the session is suspended, and survives a daemon restart while the
 session lives ([007 §4.4](./007-agent-facing-interaction.md)); `watch cancel` reaps it immediately and
 only the owning session may cancel it. `watch <source>` is the default action, so `agentmonitors watch
 schedule --session … --scope …` and `agentmonitors watch declare schedule …` are equivalent. (A
@@ -2690,7 +2691,8 @@ An active ephemeral declaration supplies its definition without a file. Both
 commands use the barrier classification in 002 §10.7 and preserve the same reason
 in text and JSON. Eligibility first applies tick's dormancy predicate, including
 its recent-declaration exemption, then the active workspace/global declaration
-query. An inactive owner, including one already due for reaping, gets
+query. A suspended owner gets `releaseBarrier: "owner-suspended"` (the work is kept and
+releases after a resume). An inactive owner, including one already due for reaping, gets
 `releaseBarrier: "owner-inactive"`: no future tick releases this work under that
 owner, and no definition file exists to edit. An unavailable source gets
 `"source-unavailable"` and asks to restore its registration. A cancelled/reaped

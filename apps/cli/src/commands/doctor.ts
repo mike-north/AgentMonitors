@@ -436,6 +436,48 @@ function buildChecks(
         },
   );
 
+  // 5b. suspended lead sessions (002 §6.3): the host process is gone, the
+  // watches are paused, not lost. Informational, so `idle`, never `fail`.
+  const suspendedLeads = report.leadSessions.filter(
+    (session) => session.status === 'suspended',
+  );
+  if (suspendedLeads.length > 0) {
+    checks.push({
+      name: 'suspended-sessions',
+      status: 'idle',
+      detail: `${String(suspendedLeads.length)} lead session(s) suspended because their host process is gone: ${suspendedLeads
+        .map(
+          (session) =>
+            `${session.id} (expires ${session.suspensionExpiresAt?.toISOString() ?? 'unknown'})`,
+        )
+        .join(
+          ', ',
+        )}. Their watches are paused, not lost; resuming the same host session re-arms them, and a suspension that is not resumed is retired at its expiry.`,
+    });
+  }
+
+  // 5c. activity after suspension means the recorded process was probably the
+  // wrong one. Activity never ends a suspension, so name what does.
+  const activeWhileSuspended = suspendedLeads.filter(
+    (session) =>
+      session.suspendedAt !== undefined &&
+      session.lastActiveAt > session.suspendedAt,
+  );
+  if (activeWhileSuspended.length > 0) {
+    checks.push({
+      name: 'suspended-session-activity',
+      status: 'idle',
+      detail: `Warning: ${activeWhileSuspended
+        .map(
+          (session) =>
+            `session ${session.id} (host session ${session.hostSessionId}) showed activity at ${session.lastActiveAt.toISOString()}, after it was suspended`,
+        )
+        .join(
+          '; ',
+        )}. It may still be running, with the wrong host process recorded. Its watches stay paused and are retired at expiry. To re-arm them, resume that host session (for Claude Code, \`claude --resume <host session id>\`) so its SessionStart hook registers it again.`,
+    });
+  }
+
   // 6. per-monitor health (criterion 2 rollup embedded in each check line)
   for (const monitor of report.monitors) {
     const name = `monitor:${monitor.id}`;

@@ -30,7 +30,7 @@ import {
 const timestamp = z.iso.datetime().transform((value) => new Date(value));
 const urgency = z.enum(['low', 'normal', 'high']);
 const sessionRole = z.enum(['lead', 'subagent']);
-const sessionStatus = z.enum(['active', 'dormant']);
+const sessionStatus = z.enum(['active', 'suspended', 'dormant']);
 const lifecycle = z.enum(['turn-interruptible', 'turn-idle', 'post-compact']);
 const deliveryState = z.enum(['unread', 'claimed', 'acknowledged']);
 const strings = z.array(z.string());
@@ -46,6 +46,8 @@ export interface DaemonStatusResult extends RuntimeStatus {
 export const statusReply: z.ZodType<DaemonStatusResult> = z.looseObject({
   sessions: z.number(),
   activeSessions: z.number(),
+  // Older daemons predate suspension.
+  suspendedSessions: z.number().default(0),
   dormantSessions: z.number(),
   events: z.number(),
   // Older daemons predate these process-local facts.
@@ -74,6 +76,7 @@ export const sessionReply: z.ZodType<AgentSessionRecord> = z.looseObject({
         kind: z.literal('identified'),
         pid: z.number(),
         startTime: z.string(),
+        surface: z.string().exactOptional(),
         observedAt: timestamp,
       }),
       z.looseObject({
@@ -88,6 +91,8 @@ export const sessionReply: z.ZodType<AgentSessionRecord> = z.looseObject({
   lastActiveAt: timestamp,
   lastRecapAt: timestamp.exactOptional(),
   dormantAt: timestamp.exactOptional(),
+  suspendedAt: timestamp.exactOptional(),
+  suspensionExpiresAt: timestamp.exactOptional(),
   endedAt: timestamp.exactOptional(),
   createdAt: timestamp,
   updatedAt: timestamp,

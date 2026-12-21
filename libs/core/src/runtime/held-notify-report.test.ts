@@ -3,6 +3,10 @@
  * discovery. Rejected files must preserve accepted envelopes byte-for-byte;
  * neither diagnostics nor same-id work in another workspace can consume them.
  */
+import {
+  expireSuspension,
+  suspendUntil,
+} from './session-liveness-test-support.js';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -638,7 +642,7 @@ it.each([
     'captured semantics',
   ],
 ])(
-  'preserves a held row with %s when inactivity retirement sees it after reopen',
+  'preserves a held row with %s when expiry retirement sees it after reopen',
   async (_kind, patch, reason) => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(now);
@@ -663,10 +667,11 @@ it.each([
       vi.setSystemTime(new Date(now.getTime() + 31 * 60 * 1000));
       const store = new RuntimeStore(db);
       const runtime = new AgentMonitorRuntime(store, f.registry);
+      expireSuspension(store, f.session.id);
       const tick = await runtime.tick(f.dir, f.workspace);
 
       expect(db.$client.prepare(sql).get(f.monitor.id)).toEqual(before);
-      expect(store.getSessionById(f.session.id).status).toBe('active');
+      expect(store.getSessionById(f.session.id).status).toBe('suspended');
       expect(store.getEphemeralMonitorById(f.monitor.id).status).toBe('active');
       expect(tick.erroredObservations).toEqual([
         {
@@ -906,24 +911,34 @@ async function expectEphemeralBarrier(
   expect(db.$client.serialize()).toEqual(before);
 }
 
-it('diagnoses an already stale owner before the next tick reaps its declaration', async () => {
+it('diagnoses a suspended owner as waiting for resume, keeps its hold, and discards it only when the suspension expires', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(now);
   const fixture = await ephemeralHold(false);
   const { db, runtime, store, session, monitor, workspace, dir } = fixture;
   try {
-    // Both the last owner activity and declaration precede the full dormancy window.
-    vi.setSystemTime(new Date(now.getTime() + 48 * 60 * 60 * 1000));
-    expect(store.getSessionById(session.id).status).toBe('active');
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    suspendUntil(store, session.id, now, expiresAt);
     expect(store.getEphemeralMonitorById(monitor.id).status).toBe('active');
     await expectEphemeralBarrier(
       fixture,
       runtime,
-      'owner-inactive',
-      'owner is inactive',
+      'owner-suspended',
+      'owner is suspended',
     );
+    // Days pass inside the suspension: nothing is released or discarded.
+    vi.setSystemTime(new Date(now.getTime() + 48 * 60 * 60 * 1000));
     const held = store.getMonitorState(monitor.id, workspace).notifyState;
     expect((await runtime.tick(dir, workspace)).emittedEventIds).toEqual([]);
+    expect(store.getSessionById(session.id).status).toBe('suspended');
+    expect(store.getEphemeralMonitorById(monitor.id).status).toBe('active');
+    expect(store.getMonitorState(monitor.id, workspace).notifyState).toEqual(
+      held,
+    );
+    // The advertised expiry passes: the sweep retires the session and its hold.
+    vi.setSystemTime(new Date(expiresAt.getTime() + 1_000));
+    expect((await runtime.tick(dir, workspace)).emittedEventIds).toEqual([]);
+    expect(store.getSessionById(session.id).status).toBe('dormant');
     expect(store.getEphemeralMonitorById(monitor.id).status).toBe('reaped');
     expect(
       store.getMonitorState(monitor.id, workspace).notifyState,
@@ -933,6 +948,47 @@ it('diagnoses an already stale owner before the next tick reaps its declaration'
         observations: held.pendingDebounce?.observations.length,
       },
     });
+  } finally {
+    db.$client.close();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps a suspended owner's accepted hold and releases it through normal notify timing after a resume", async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(now);
+  const fixture = await ephemeralHold(false);
+  const { db, runtime, store, session, monitor, workspace, dir } = fixture;
+  try {
+    suspendUntil(
+      store,
+      session.id,
+      now,
+      new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
+    );
+    // The hold's own deadline passes while suspended; nothing is released.
+    vi.setSystemTime(new Date(now.getTime() + 48 * 60 * 60 * 1000));
+    expect((await runtime.tick(dir, workspace)).emittedEventIds).toEqual([]);
+    expect(
+      store.getMonitorState(monitor.id, workspace).notifyState.pendingDebounce
+        ?.observations,
+    ).toHaveLength(1);
+    // A resume of the same host session re-arms it; the overdue hold releases
+    // on the first tick.
+    const resumed = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: session.hostSessionId,
+        workspacePath: workspace,
+      }),
+    );
+    expect(resumed.id).toBe(session.id);
+    expect(resumed.status).toBe('active');
+    expect((await runtime.tick(dir, workspace)).emittedEventIds).toHaveLength(
+      1,
+    );
+    expect(
+      store.getMonitorState(monitor.id, workspace).notifyState.pendingDebounce,
+    ).toBeUndefined();
   } finally {
     db.$client.close();
     vi.useRealTimers();
@@ -1015,6 +1071,39 @@ it('preserves an active owner and its accepted hold after an interrupted close a
     );
   } finally {
     db.$client.close();
+  }
+});
+
+it('diagnoses an already stale owner before the next tick reaps its declaration', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(now);
+  const fixture = await ephemeralHold(false);
+  const { db, runtime, store, session, monitor, workspace, dir } = fixture;
+  try {
+    // Both the last owner activity and declaration precede the full dormancy window.
+    vi.setSystemTime(new Date(now.getTime() + 48 * 60 * 60 * 1000));
+    expect(store.getSessionById(session.id).status).toBe('active');
+    expect(store.getEphemeralMonitorById(monitor.id).status).toBe('active');
+    await expectEphemeralBarrier(
+      fixture,
+      runtime,
+      'owner-inactive',
+      'owner is inactive',
+    );
+    const held = store.getMonitorState(monitor.id, workspace).notifyState;
+    expect((await runtime.tick(dir, workspace)).emittedEventIds).toEqual([]);
+    expect(store.getEphemeralMonitorById(monitor.id).status).toBe('reaped');
+    expect(
+      store.getMonitorState(monitor.id, workspace).notifyState,
+    ).toMatchObject({
+      disposition: {
+        disposition: 'discarded-on-retirement',
+        observations: held.pendingDebounce?.observations.length,
+      },
+    });
+  } finally {
+    db.$client.close();
+    vi.useRealTimers();
   }
 });
 

@@ -173,6 +173,7 @@ function hostProcessFromRow(row: typeof agentSessions.$inferSelect): {
         kind: 'identified',
         pid: row.hostProcessPid,
         startTime: row.hostProcessStartTime,
+        ...(row.hostProcessSurface ? { surface: row.hostProcessSurface } : {}),
         observedAt,
       },
     };
@@ -196,6 +197,7 @@ function hostProcessColumns(evidence: HostProcessEvidence, now: Date) {
         hostProcessKind: 'identified' as const,
         hostProcessPid: evidence.pid,
         hostProcessStartTime: evidence.startTime,
+        hostProcessSurface: evidence.surface ?? null,
         hostProcessDetail: null,
         hostProcessObservedAt: now,
       }
@@ -203,6 +205,7 @@ function hostProcessColumns(evidence: HostProcessEvidence, now: Date) {
         hostProcessKind: 'unknown' as const,
         hostProcessPid: null,
         hostProcessStartTime: null,
+        hostProcessSurface: null,
         hostProcessDetail: evidence.reason,
         hostProcessObservedAt: now,
       };
@@ -233,6 +236,10 @@ function rowToSession(
     lastActiveAt: row.lastActiveAt,
     ...(row.lastRecapAt ? { lastRecapAt: row.lastRecapAt } : {}),
     ...(row.dormantAt ? { dormantAt: row.dormantAt } : {}),
+    ...(row.suspendedAt ? { suspendedAt: row.suspendedAt } : {}),
+    ...(row.suspensionExpiresAt
+      ? { suspensionExpiresAt: row.suspensionExpiresAt }
+      : {}),
     ...(row.closedAt ? { endedAt: row.closedAt } : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -839,6 +846,10 @@ export class RuntimeStore {
             : {}),
           lastActiveAt: now,
           dormantAt: null,
+          // A resume ends a suspension (002 §6.3); the ephemeral monitors the
+          // suspension kept observe again from their own durable state.
+          suspendedAt: null,
+          suspensionExpiresAt: null,
           updatedAt: now,
         })
         .where(eq(agentSessions.id, existing.id))
@@ -965,6 +976,8 @@ export class RuntimeStore {
                 ? row.closedAt
                 : end,
             dormantAt: now,
+            suspendedAt: null,
+            suspensionExpiresAt: null,
             lastActiveAt: now,
             updatedAt: now,
           })
@@ -983,6 +996,8 @@ export class RuntimeStore {
       .set({
         status: 'dormant',
         dormantAt: now,
+        suspendedAt: null,
+        suspensionExpiresAt: null,
         lastActiveAt: now,
         updatedAt: now,
       })
@@ -992,15 +1007,106 @@ export class RuntimeStore {
   }
 
   /**
+   * Suspend an `active` session whose recorded host process is gone (002
+   * §6.3). The update applies only while the session is still active and still
+   * records the exact process that was judged gone, so a resume that recorded a
+   * new host between the check and this write is never suspended. Returns
+   * whether the session was suspended. Ephemeral monitors and all durable state
+   * are untouched.
+   */
+  suspendSession(
+    sessionId: string,
+    judged: { readonly pid: number; readonly startTime: string },
+    now: Date,
+    expiresAt: Date,
+  ): boolean {
+    return (
+      asInternalDb(this.db)
+        .update(agentSessions)
+        .set({
+          status: 'suspended',
+          suspendedAt: now,
+          suspensionExpiresAt: expiresAt,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(agentSessions.id, sessionId),
+            eq(agentSessions.status, 'active'),
+            eq(agentSessions.hostProcessKind, 'identified'),
+            eq(agentSessions.hostProcessPid, judged.pid),
+            eq(agentSessions.hostProcessStartTime, judged.startTime),
+          ),
+        )
+        .run().changes === 1
+    );
+  }
+
+  /**
+   * The `active` sessions in `workspacePath` (plus global) whose hook recorded
+   * an identified host process: the only sessions whose host loss can be judged
+   * (002 §6.3). Sessions with unknown liveness are never returned.
+   */
+  activeSessionsWithHostProcess(
+    workspacePath: string | null,
+  ): AgentSessionRecord[] {
+    return asInternalDb(this.db)
+      .select()
+      .from(agentSessions)
+      .where(
+        and(
+          eq(agentSessions.status, 'active'),
+          eq(agentSessions.hostProcessKind, 'identified'),
+          workspacePath == null
+            ? isNull(agentSessions.workspacePath)
+            : or(
+                eq(agentSessions.workspacePath, workspacePath),
+                isNull(agentSessions.workspacePath),
+              ),
+        ),
+      )
+      .all()
+      .map(rowToSession);
+  }
+
+  /**
+   * The `suspended` sessions in `workspacePath` (plus global) whose fixed
+   * expiry is at or before `now` (002 §6.3 final expiry).
+   */
+  expiredSuspendedSessions(
+    workspacePath: string | null,
+    now: Date,
+  ): AgentSessionRecord[] {
+    return asInternalDb(this.db)
+      .select()
+      .from(agentSessions)
+      .where(
+        and(
+          eq(agentSessions.status, 'suspended'),
+          lte(agentSessions.suspensionExpiresAt, now),
+          workspacePath == null
+            ? isNull(agentSessions.workspacePath)
+            : or(
+                eq(agentSessions.workspacePath, workspacePath),
+                isNull(agentSessions.workspacePath),
+              ),
+        ),
+      )
+      .all()
+      .map(rowToSession);
+  }
+
+  /**
    * Record foreground activity. A dormant session that is still being used
-   * becomes active again; an explicitly ended session never does.
+   * becomes active again; an explicitly ended session never does. A suspended
+   * session stays suspended: only a registration ends a suspension (002 §6.3).
    */
   touchSession(sessionId: string): void {
     const now = new Date();
     asInternalDb(this.db)
       .update(agentSessions)
       .set({
-        status: 'active',
+        status: sql`CASE ${agentSessions.status} WHEN 'suspended' THEN 'suspended' ELSE 'active' END`,
         dormantAt: null,
         lastActiveAt: now,
         updatedAt: now,
@@ -1187,10 +1293,8 @@ export class RuntimeStore {
    * mid-wait and silently losing the finishing event. A crashed session stops
    * declaring, so its newest declaration ages out and cleanup still bounds.
    *
-   * TODO(#396): this only extends coverage by one dormancy window past the
-   * newest declaration; a wait longer than the window is still reaped. Whether a
-   * live session should hold its watches for an arbitrarily long blocking wait is
-   * an open spec decision — tracked by issue #396 (dormancy vs long-running-wait).
+   * The runtime applies this only to sessions whose host cannot be verified by
+   * process (002 §6.2); see `AgentMonitorRuntime.sessionsDueForDormancy`.
    */
   staleActiveSessions(
     workspacePath: string | null,
@@ -3732,7 +3836,8 @@ export class RuntimeStore {
             `Cannot register a verify artifact: owner session "${input.ownerSessionId}" was not found.`,
           );
         }
-        if (owner.status !== 'active') {
+        // A suspended owner is still present: suspension keeps durable state.
+        if (owner.status === 'dormant') {
           throw new Error(
             `Cannot register a verify artifact: owner session "${input.ownerSessionId}" is not active.`,
           );
@@ -3844,7 +3949,8 @@ export class RuntimeStore {
 
   /**
    * Registered artifacts still without recorded cleanup whose owner session is
-   * missing or no longer active, for one workspace. The partial index keeps
+   * missing or dormant (a suspended owner is still present, 002 §6.3), for one
+   * workspace. The partial index keeps
    * this to the few in-flight rows; retired rows are never scanned.
    */
   verifyArtifactsAwaitingCleanup(
@@ -3862,7 +3968,7 @@ export class RuntimeStore {
         and(
           eq(verifyArtifacts.workspacePath, workspacePath),
           isNull(verifyArtifacts.cleanupRequestedAt),
-          or(isNull(agentSessions.id), ne(agentSessions.status, 'active')),
+          or(isNull(agentSessions.id), eq(agentSessions.status, 'dormant')),
         ),
       )
       .all()
@@ -3889,7 +3995,7 @@ export class RuntimeStore {
   /**
    * Whether cleanup authority is in effect for this exact artifact: it is
    * registered for this workspace, monitor and key, and either cleanup was
-   * recorded or its owner session is missing or no longer active. An
+   * recorded or its owner session is missing or dormant. An
    * unregistered key, even one that looks like a verify scratch path, never
    * has authority.
    */
@@ -3914,7 +4020,7 @@ export class RuntimeStore {
           or(
             isNotNull(verifyArtifacts.cleanupRequestedAt),
             isNull(agentSessions.id),
-            ne(agentSessions.status, 'active'),
+            eq(agentSessions.status, 'dormant'),
           ),
         ),
       )
@@ -4378,6 +4484,9 @@ export class RuntimeStore {
       sessions: sessions.length,
       activeSessions: sessions.filter((session) => session.status === 'active')
         .length,
+      suspendedSessions: sessions.filter(
+        (session) => session.status === 'suspended',
+      ).length,
       dormantSessions: sessions.filter(
         (session) => session.status === 'dormant',
       ).length,

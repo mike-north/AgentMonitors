@@ -1,3 +1,4 @@
+import { expireSuspension } from './session-liveness-test-support.js';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -8,7 +9,7 @@ import { parseMonitor } from '../parser/parse-monitor.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
 
-it('isolates a stale owner with malformed notify state from other retirements and a sibling flush', async () => {
+it('isolates an expired owner with malformed notify state from other retirements and a sibling flush', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const start = new Date('2026-11-14T12:00:00Z');
   vi.setSystemTime(start);
@@ -71,6 +72,8 @@ Inspect the change.
     const affectedHold = row.get(sameOwner.id);
     const due = new Date(start.getTime() + 31 * 60 * 1000);
     vi.setSystemTime(due);
+    expireSuspension(store, affected.id, due);
+    expireSuspension(store, other.id, due);
 
     const tick = await runtime.tick(monitorsDir, workspacePath);
     expect(tick.erroredObservations).toEqual([
@@ -80,7 +83,8 @@ Inspect the change.
     expect(store.getEventById(tick.emittedEventIds[0] ?? '').monitorId).toBe(
       'held',
     );
-    expect(store.getSessionById(affected.id).status).toBe('active');
+    // The roll-back leaves the suspension in place for the next tick.
+    expect(store.getSessionById(affected.id).status).toBe('suspended');
     expect(store.getEphemeralMonitorById(broken.id).status).toBe('active');
     expect(store.getSessionById(other.id).status).toBe('dormant');
     expect(store.getEphemeralMonitorById(otherOwner.id).status).toBe('reaped');
@@ -98,7 +102,7 @@ Inspect the change.
     ).toMatchObject({
       notifyStateErrors: [{ monitorId: broken.id, workspacePath }],
       heldNotifyWork: [
-        { monitorId: sameOwner.id, releaseBarrier: 'owner-inactive' },
+        { monitorId: sameOwner.id, releaseBarrier: 'owner-suspended' },
       ],
     });
   } finally {

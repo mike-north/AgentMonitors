@@ -32,6 +32,10 @@ export type ClaudeCodeSurface = 'claude-code-cli' | `claude-code:${string}`;
  * Surfaces whose host-process detection has been confirmed by a live trace.
  * Empty: no surface is verified yet, so detection never runs by default.
  *
+ * This is also the daemon's authority for suspending a session on host loss
+ * (002 §6.3): the environment switch below only enables the detection trace and
+ * never reaches the daemon's check.
+ *
  * @internal
  */
 export const VERIFIED_CLAUDE_HOST_SURFACES: ReadonlySet<ClaudeCodeSurface> =
@@ -154,11 +158,14 @@ export async function detectClaudeCodeHostProcess(options: {
       reason: `host-process detection for ${surface} is not yet verified by a live trace`,
     };
   }
-  return detectHostProcess({
+  const evidence = await detectHostProcess({
     selfPid: options.selfPid,
     signature: claudeCodeCliSignature,
     ...(options.read ? { read: options.read } : {}),
     ...(options.readArguments ? { readArguments: options.readArguments } : {}),
     ...(options.budgetMs !== undefined ? { budgetMs: options.budgetMs } : {}),
   });
+  // The surface travels with the evidence so the daemon can check it against
+  // its own code-level list (002 §6.3).
+  return evidence.kind === 'identified' ? { ...evidence, surface } : evidence;
 }

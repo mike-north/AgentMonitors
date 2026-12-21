@@ -1141,6 +1141,7 @@ daemonCommand
         console.log(`Pid: ${String(status.pid)}`);
         console.log(`Sessions: ${String(status.sessions)}`);
         console.log(`Active sessions: ${String(status.activeSessions)}`);
+        console.log(`Suspended sessions: ${String(status.suspendedSessions)}`);
         console.log(`Dormant sessions: ${String(status.dormantSessions)}`);
         console.log(`Events: ${String(status.events)}`);
         console.log(
@@ -1151,6 +1152,7 @@ daemonCommand
       } else {
         console.log(`Sessions: ${String(status.sessions)}`);
         console.log(`Active sessions: ${String(status.activeSessions)}`);
+        console.log(`Suspended sessions: ${String(status.suspendedSessions)}`);
         console.log(`Dormant sessions: ${String(status.dormantSessions)}`);
         console.log(`Events: ${String(status.events)}`);
       }

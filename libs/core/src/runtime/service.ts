@@ -38,6 +38,11 @@ import type {
 } from '../observation/types.js';
 import type { SourceRegistry } from '../observation/registry.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
+import { VERIFIED_CLAUDE_HOST_SURFACES } from '../adapter/claude-host-process.js';
+import {
+  readHostAncestryEntry,
+  type HostAncestryReader,
+} from '../process/host-process.js';
 import type { AgentRuntimeAdapter } from '../adapter/types.js';
 import type { InterpretAdapter } from '../adapter/interpret.js';
 import { buildDiff, changeDetectionStrategyOf } from './diff.js';
@@ -192,16 +197,40 @@ const MAX_RECAP_EVENTS = 10;
 export { isVerifyScratchObjectKey };
 
 /**
- * Per-session dormancy threshold (002 §6.2 / 007 §4.4). A session that has not
- * advanced its `lastActiveAt` for at least this long is treated as **dormant by
- * inactivity** — a backstop for a session that vanished without an explicit
- * close ([002 §6.1](../../../docs/specs/002-runtime-delivery.md)) — so its
- * ephemeral monitors are reaped even though it never called `session close`.
- * This is a per-session transition, distinct from the daemon-wide idle
- * self-termination (002 §10.2). Overridable via the runtime constructor for
- * deterministic tests.
+ * Per-session inactivity threshold for a session whose liveness cannot be
+ * verified (002 §6.2 / 007 §4.4): no verified surface with host pid evidence.
+ * It is the interim bound for a host that vanishes without an explicit close.
+ * Distinct from the daemon-wide idle self-termination (002 §10.2). Overridable
+ * through the runtime constructor for deterministic tests.
  */
 const DEFAULT_SESSION_DORMANCY_MS = 30 * 60 * 1_000;
+
+/**
+ * How long a suspended session is kept before the sweep retires it (002
+ * §6.3). The expiry is computed once, at suspension, and stored on the session
+ * so `session list` advertises exactly what the sweep applies. A fixed time,
+ * not a count cap, is the owner's choice. Overridable through the runtime
+ * constructor's `hostLiveness.suspensionRetentionMs`.
+ */
+export const DEFAULT_SUSPENSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+
+/**
+ * Host-process liveness policy (002 §6.3, Refs #396). Every field is optional:
+ * the defaults are the code-level verified list (empty until a live trace
+ * verifies a surface), the platform process reader and a 7-day retention.
+ */
+export interface HostLivenessOptions {
+  /**
+   * Surfaces whose host-process evidence may suspend a session. Defaults to
+   * the code-level list; the `AGENTMONITORS_INTERNAL_VERIFIED_HOST_SURFACES`
+   * environment variable never reaches it. Tests inject their own.
+   */
+  verifiedSurfaces?: ReadonlySet<string>;
+  /** Reads one process for the liveness check; tests inject a fake table. */
+  readProcess?: HostAncestryReader;
+  /** How long a suspension lasts before the session is retired. */
+  suspensionRetentionMs?: number;
+}
 
 const EXPLAIN_STAGE_LABELS: Record<MonitorExplainStageId, string> = {
   definition: 'Definition',
@@ -1554,11 +1583,13 @@ export class AgentMonitorRuntime {
     }
   >();
 
-  /**
-   * The per-session dormancy threshold in ms (002 §6.2 / 007 §4.4). Defaults to
-   * {@link DEFAULT_SESSION_DORMANCY_MS}; overridable for deterministic tests.
-   */
+  /** Inactivity bound for sessions of unverifiable liveness (002 §6.2). */
   private readonly sessionDormancyMs: number;
+
+  /** Host-process liveness policy (002 §6.3). */
+  private readonly verifiedHostSurfaces: ReadonlySet<string>;
+  private readonly readHostProcess: HostAncestryReader;
+  private readonly suspensionRetentionMs: number;
 
   /**
    * In-memory reservations for the reserve → commit/release surfacing protocol
@@ -1585,15 +1616,18 @@ export class AgentMonitorRuntime {
      */
     private readonly interpretAdapter?: InterpretAdapter,
     /**
-     * Optional runtime tuning. `sessionDormancyMs` overrides the per-session
-     * dormancy threshold (002 §6.2 / 007 §4.4) — used by tests to exercise
-     * inactivity-triggered ephemeral-monitor reaping deterministically.
+     * Optional runtime tuning. `sessionDormancyMs` overrides the inactivity
+     * threshold for sessions of unverifiable liveness (002 §6.2).
+     * `hostLiveness` sets the host-process liveness
+     * policy (002 §6.3) — tests inject the verified surfaces and a fake process
+     * table to exercise suspension deterministically.
      * `deliveryReservationTtlMs` overrides the uncommitted-reservation lifetime
      * (006 §4, issue #300) — used by tests to exercise lease expiry
      * deterministically.
      */
     options: {
       sessionDormancyMs?: number;
+      hostLiveness?: HostLivenessOptions;
       deliveryReservationTtlMs?: number;
       /** Supplies delivery eligibility time for previews, diagnosis and claims. */
       deliveryDecisionNow?: () => Date;
@@ -1604,6 +1638,13 @@ export class AgentMonitorRuntime {
     this.monitorFiles = options.monitorFiles;
     this.sessionDormancyMs =
       options.sessionDormancyMs ?? DEFAULT_SESSION_DORMANCY_MS;
+    this.verifiedHostSurfaces =
+      options.hostLiveness?.verifiedSurfaces ?? VERIFIED_CLAUDE_HOST_SURFACES;
+    this.readHostProcess =
+      options.hostLiveness?.readProcess ?? readHostAncestryEntry;
+    this.suspensionRetentionMs =
+      options.hostLiveness?.suspensionRetentionMs ??
+      DEFAULT_SUSPENSION_RETENTION_MS;
     this.reservations = new DeliveryReservationRegistry(
       options.deliveryReservationTtlMs,
     );
@@ -1806,12 +1847,8 @@ export class AgentMonitorRuntime {
       instruction: input.instruction ?? '',
       ...(input.displayName ? { displayName: input.displayName } : {}),
     });
-    // Declaring a watch IS session activity: bump the session's `lastActiveAt`
-    // so a declaration on its own resets the per-session dormancy clock (002
-    // §6.2 / 007 §4.4). Without this, only `claimDelivery`/recap advance it, so a
-    // session that declares a watch and then blocks on one long tool call (no
-    // hooks) would be reaped mid-wait and lose its watches — exactly the case a
-    // watch exists for. See also the declaredAt guard in `staleActiveSessions`.
+    // Declaring a watch is session activity: it resets the inactivity clock of
+    // a session whose liveness cannot be verified (002 §6.2).
     this.store.touchSession(session.id);
     return record;
   }
@@ -1941,46 +1978,123 @@ export class AgentMonitorRuntime {
   }
 
   /**
-   * Per-session dormancy transition (002 §6.2 / 007 §4.4). Before evaluating
-   * monitors on a tick, move any `active` session in `workspacePath` that has
-   * been inactive for at least {@link sessionDormancyMs} to `dormant` and reap
-   * its ephemeral monitors — a backstop for a session that vanished without an
-   * explicit `session close`. Distinct from the daemon-wide idle self-termination
-   * (002 §10.2), which stops the whole daemon once ALL a workspace's sessions are
-   * inactive. A stale verify session is ended through the same close, which
-   * gives its registered artifacts cleanup authority (issue #562).
+   * Session liveness sweep (002 §6.2–§6.3), run before monitors are evaluated
+   * on a tick.
+   *
+   * 1. A suspension that has reached its fixed expiry is retired.
+   * 2. A session whose liveness cannot be verified (no verified surface with
+   *    host pid evidence) goes dormant after {@link sessionDormancyMs} without
+   *    activity, the bound on a host that vanished without an explicit close.
+   * 3. An `active` session on a verified surface is never retired for
+   *    inactivity. It is suspended when its recorded process is gone: its
+   *    ephemeral monitors stop observing but keep their durable state and
+   *    accepted work. An unreadable process table changes nothing.
+   *
+   * Both retirements share the explicit close's path (ephemeral monitors
+   * reaped, accepted notify work recorded `discarded-on-retirement`).
+   * Returns the owners whose retirement rolled back on malformed notify state.
    */
-  private reapDormantSessions(
+  private async sweepSessionLiveness(
     now: Date,
     workspacePath: string,
-  ): Map<string, InvalidNotifyStateError> {
+  ): Promise<Map<string, InvalidNotifyStateError>> {
     const blockedOwners = new Map<string, InvalidNotifyStateError>();
-    for (const session of this.sessionsDueForDormancy(now, workspacePath)) {
-      // The dormancy transition and an explicit close share ONE path (status →
-      // dormant, ephemeral monitors reaped, verify artifacts handed cleanup
-      // authority, hook state refreshed). Only an explicit close records an
-      // end, so later activity can resume a session that merely went quiet.
+    for (const session of [
+      ...this.store.expiredSuspendedSessions(workspacePath, now),
+      ...this.sessionsDueForDormancy(now, workspacePath),
+    ]) {
+      // Only an explicit close records an end, so a later resume or activity
+      // can still revive a session retired here.
       try {
         this.retireSession(session.id, now, undefined);
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
-        // The close transaction rolled back for this owner. Its watches must
-        // stay unevaluated on this tick while independent owners can retire.
+        // The close transaction rolled back for this owner. Its watches stay
+        // unevaluated on this tick while independent owners can retire.
         blockedOwners.set(session.id, error);
       }
+    }
+    for (const session of this.store.activeSessionsWithHostProcess(
+      workspacePath,
+    )) {
+      const host = session.hostProcess;
+      if (host?.kind !== 'identified' || !this.hasVerifiableHost(session)) {
+        continue;
+      }
+      if (!(await this.hostProcessIsGone(host))) continue;
+      this.suspendSession(session.id, host, now);
     }
     return blockedOwners;
   }
 
-  /** Read tick's dormancy decision, including recent declarations, without closing owners. */
+  /** Whether this session's host can be checked by process (002 §6.3). */
+  private hasVerifiableHost(session: AgentSessionRecord): boolean {
+    const host = session.hostProcess;
+    return (
+      host?.kind === 'identified' &&
+      host.surface !== undefined &&
+      this.verifiedHostSurfaces.has(host.surface)
+    );
+  }
+
+  /**
+   * The unverifiable sessions the inactivity bound retires (002 §6.2),
+   * including the recent-declaration exemption, without closing them.
+   */
   private sessionsDueForDormancy(
     now: Date,
     workspacePath: string,
   ): AgentSessionRecord[] {
-    return this.store.staleActiveSessions(
-      workspacePath,
-      new Date(now.getTime() - this.sessionDormancyMs),
+    return this.store
+      .staleActiveSessions(
+        workspacePath,
+        new Date(now.getTime() - this.sessionDormancyMs),
+      )
+      .filter((session) => !this.hasVerifiableHost(session));
+  }
+
+  /** Whether the recorded process is gone; an unreadable table is not "gone". */
+  private async hostProcessIsGone(host: {
+    readonly pid: number;
+    readonly startTime: string;
+  }): Promise<boolean> {
+    let lookup: Awaited<ReturnType<HostAncestryReader>>;
+    try {
+      lookup = await this.readHostProcess(host.pid);
+    } catch {
+      return false;
+    }
+    if (lookup.status === 'unreadable') return false;
+    if (lookup.status === 'absent') return true;
+    return lookup.entry.startTime !== host.startTime;
+  }
+
+  /**
+   * Suspend a session whose host process is gone (002 §6.3). The ephemeral
+   * monitors stay `active` declarations that no tick evaluates while the owner
+   * is suspended; nothing durable is dropped. Their in-flight polls are
+   * retired so a late result cannot be admitted for a paused watch. Returns
+   * whether the session was suspended (a concurrent resume wins).
+   */
+  private suspendSession(
+    sessionId: string,
+    judged: { readonly pid: number; readonly startTime: string },
+    now: Date,
+  ): boolean {
+    const suspended = this.store.suspendSession(
+      sessionId,
+      judged,
+      now,
+      new Date(now.getTime() + this.suspensionRetentionMs),
     );
+    if (!suspended) return false;
+    for (const record of this.store.listEphemeralMonitorsForSession(
+      sessionId,
+    )) {
+      this.retirePollAdmissions(record.id);
+    }
+    this.refreshHookState(sessionId);
+    return true;
   }
 
   /**
@@ -2288,8 +2402,8 @@ export class AgentMonitorRuntime {
     const ephemeral = monitorId.startsWith(EPHEMERAL_MONITOR_ID_PREFIX);
     if (ephemeral) {
       const declaration = this.store.findEphemeralMonitorById(monitorId);
-      // Tick reaps stale owners before querying declarations. This read includes
-      // the store's recent-declaration exemption; persisted active is insufficient.
+      // Tick retires stale owners before querying declarations; persisted
+      // `active` alone is insufficient.
       if (
         declaration &&
         this.sessionsDueForDormancy(now, workspacePath).some(
@@ -2303,8 +2417,11 @@ export class AgentMonitorRuntime {
       }
       const active = this.store.listActiveEphemeralMonitors(workspacePath);
       if (!active.some((record) => record.id === monitorId)) {
-        return this.store.findSessionById(declaration.sessionId)?.status !==
-          'active'
+        const ownerStatus = this.store.findSessionById(
+          declaration.sessionId,
+        )?.status;
+        if (ownerStatus === 'suspended') return 'owner-suspended';
+        return ownerStatus !== 'active'
           ? 'owner-inactive'
           : 'workspace-mismatch';
       }
@@ -4382,11 +4499,10 @@ export class AgentMonitorRuntime {
     }
     this.assertNoDuplicateIds(result, monitorsDir);
 
-    // Per-session dormancy (002 §6.2 / 007 §4.4): before evaluating anything,
-    // transition stale active sessions to dormant and reap their ephemeral
-    // monitors, so a session that vanished without an explicit close still
-    // releases its session-scoped watches this tick (and they never fire below).
-    const blockedOwners = this.reapDormantSessions(now, workspacePath);
+    // Session liveness (002 §6.2–§6.3): before evaluating anything, retire
+    // stale unverifiable sessions and expired suspensions, and suspend sessions
+    // whose verified host process is gone, so their watches never observe below.
+    const blockedOwners = await this.sweepSessionLiveness(now, workspacePath);
     // Verify artifacts whose owner ended without a recorded cleanup gain it
     // before any observation or held work is admitted (002 §2.8, issue #562).
     this.reconcileVerifyArtifacts(now, workspacePath);
