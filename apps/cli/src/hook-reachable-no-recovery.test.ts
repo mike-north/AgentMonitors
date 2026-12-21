@@ -3,10 +3,14 @@
  * 002 §10.8): one ping, then delivery. No start-attempt record is read, no
  * lock or process identity is checked and nothing is spawned.
  */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 
 const daemon = vi.hoisted(() => ({
   requests: [] as string[],
+  socket: '/a/daemon.sock',
   probe: { state: 'compatible' } as
     | { state: 'compatible' }
     | { state: 'absent' },
@@ -20,9 +24,7 @@ vi.mock('./hook-payload.js', () => ({
   }),
 }));
 vi.mock('./local-state.js', () => ({
-  readLocalState: vi
-    .fn()
-    .mockReturnValue({ enabled: true, socket: '/a/daemon.sock' }),
+  readLocalState: vi.fn(() => ({ enabled: true, socket: daemon.socket })),
 }));
 vi.mock('./transport-heartbeat.js', () => ({
   writeTransportHeartbeat: vi.fn(),
@@ -114,9 +116,66 @@ async function deliver(): Promise<string> {
   }
 }
 
+const dirs: string[] = [];
 afterEach(() => {
   vi.clearAllMocks();
   daemon.probe = { state: 'compatible' };
+  daemon.socket = '/a/daemon.sock';
+  vi.mocked(restoreHookDelivery).mockResolvedValue({
+    restored: false,
+    reason: 'pending',
+    notice: 'starting',
+  });
+  for (const dir of dirs.splice(0))
+    rmSync(dir, { recursive: true, force: true });
+});
+
+function realSocketDir(): void {
+  const dir = mkdtempSync(path.join(tmpdir(), 'am-outage-'));
+  dirs.push(dir);
+  daemon.socket = path.join(dir, 'daemon.sock');
+}
+
+function refusedOutage(): void {
+  daemon.probe = { state: 'absent' };
+  vi.mocked(restoreHookDelivery).mockResolvedValue({
+    restored: false,
+    reason: 'refused',
+    notice: 'refused until a person acts',
+  });
+}
+
+it('tells the agent about a persistent outage once, then again after the daemon answers', async () => {
+  realSocketDir();
+  refusedOutage();
+  expect(await deliver()).toContain('refused until a person acts');
+  // Later hooks, each a fresh process, stay silent while the outage lasts.
+  expect(await deliver()).toBe('');
+  expect(await deliver()).toBe('');
+
+  daemon.probe = { state: 'compatible' };
+  await deliver();
+
+  refusedOutage();
+  expect(await deliver()).toContain('refused until a person acts');
+});
+
+it('announces a changed outage state', async () => {
+  realSocketDir();
+  daemon.probe = { state: 'absent' };
+  vi.mocked(restoreHookDelivery).mockResolvedValue({
+    restored: false,
+    reason: 'pending',
+    notice: 'starting',
+  });
+  expect(await deliver()).toContain('starting');
+  expect(await deliver()).toBe('');
+  vi.mocked(restoreHookDelivery).mockResolvedValue({
+    restored: false,
+    reason: 'backoff',
+    notice: 'paused',
+  });
+  expect(await deliver()).toContain('paused');
 });
 
 it('does no recovery work when the daemon answers', async () => {

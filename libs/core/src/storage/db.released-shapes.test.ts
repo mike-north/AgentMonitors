@@ -930,7 +930,11 @@ describe('opening agent_sessions written by a released version (002 §2.7)', () 
           ...before[index],
           registration_sequence: null,
           registered_at: null,
-          closed_at: null,
+          // A dormant row may have been ended; it counts as closed when it went dormant.
+          closed_at:
+            before[index]?.['status'] === 'dormant'
+              ? before[index]?.['dormant_at']
+              : null,
           control_socket_path: null,
           thread_id: null,
         });

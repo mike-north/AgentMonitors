@@ -302,11 +302,15 @@ export async function startOrJoinDaemon(
   try {
     // Something holds the socket but did not answer the hook's ping: a busy
     // or wedged daemon. Starting another would only fail to bind.
-    if (await deps.socketAccepts(socket))
+    if (await deps.socketAccepts(socket)) {
+      // A daemon another hook just started accepts before it answers; ask
+      // once more before calling it wedged.
+      if (await deps.ping(socket)) return { status: 'ready', started: false };
       return {
         status: 'uncertain',
         message: `Monitor delivery is uncertain: a process holds the daemon socket ${socket} but did not answer. Run \`${doctor}\`.`,
       };
+    }
     const backoff = backoffResult();
     if (backoff) return backoff;
 

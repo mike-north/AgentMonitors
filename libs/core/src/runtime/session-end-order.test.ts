@@ -2,6 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
@@ -137,5 +138,34 @@ describe('session registration and end are judged by the daemon', () => {
       opener.openSession({ ...input, registeredAt: new Date(2_500) }).status,
     ).toBe('active');
     expect(ender.endSession(session.id, new Date(2_400)).ended).toBe(false);
+  });
+
+  it('keeps a session that ended before the upgrade ended', () => {
+    const file = dbPath();
+    // A database written by the release before registration and end markers:
+    // an explicit end was just a dormant row.
+    const first = createRuntime(file);
+    const session = first.openSession(input);
+    first.closeSession(session.id, new Date(5_000));
+    const raw = new Database(file);
+    raw.exec(`
+      UPDATE agent_sessions SET dormant_at = 5000;
+      ALTER TABLE agent_sessions DROP COLUMN registered_at;
+      ALTER TABLE agent_sessions DROP COLUMN closed_at;
+      DELETE FROM agentmonitors_migrations WHERE version = 5;
+    `);
+    raw.close();
+
+    const store = new RuntimeStore(createDb(file));
+    // A late hook delivery or watch declaration is activity, not a resume.
+    store.touchSession(session.id);
+    expect(store.getSessionById(session.id).status).toBe('dormant');
+    expect(store.getSessionById(session.id).endedAt).toEqual(new Date(5_000));
+    // A genuine resume registers after the end and still reopens it.
+    const resumed = store.openSession({
+      ...input,
+      registeredAt: new Date(6_000),
+    });
+    expect(resumed.status).toBe('active');
   });
 });

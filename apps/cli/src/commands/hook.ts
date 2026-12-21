@@ -27,6 +27,7 @@ import {
   preparePostDeliveryClient,
 } from '../runtime-client.js';
 import { probeDaemon } from '../daemon-ipc.js';
+import { claimOutageNotice, clearOutageNotice } from '../hook-outage-notice.js';
 import {
   CODEX_START_BACKGROUND_ENV,
   restoreHookDelivery,
@@ -857,8 +858,20 @@ Diagnosis:
             if (background) return;
             if (!recovery.restored) {
               // Say exactly why delivery is down, through the route the
-              // agent reads. A hook emits at most this one envelope.
+              // agent reads: once per outage and session, however many
+              // hooks run (002 §10.8). A hook emits at most one envelope.
               const additionalContext = `AgentMon: ${recovery.notice}`;
+              if (
+                !claimOutageNotice(
+                  socketPath,
+                  hostSessionId,
+                  recovery.reason,
+                  recovery.notice,
+                )
+              ) {
+                diagnostic(`${additionalContext}\n`);
+                return;
+              }
               await writeStreamChunk(
                 process.stdout,
                 options.format === 'text' && options.host === 'claude'
@@ -883,6 +896,9 @@ Diagnosis:
                 `AgentMon: restarted the workspace daemon at ${socketPath}\n`,
               );
           }
+
+          // The daemon answers: the next outage is announced afresh.
+          clearOutageNotice(socketPath, hostSessionId);
 
           // Resolve the host session id to an AgentMon session record. Unlike
           // every other quiet-return branch above, an unresolvable session_id

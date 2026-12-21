@@ -2673,7 +2673,10 @@ authorizes a reopen.
   clears `endedAt`. Equal or earlier registrations leave the end in force and return the ended row.
 - A `session.open` **without** `registeredAt` — a delivery-side attach, a channel bind, or a client
   from a release that predates these fields — never clears an explicit end. Across an upgrade the
-  migration adds both columns empty, so no stored end is lost.
+  migration adds `registered_at` empty and backfills `closed_at` from `dormant_at` for every
+  dormant row: before this release an explicit end left only a dormant row, indistinguishable from
+  idle dormancy, so both count as ended. Late hook activity therefore cannot reactivate a
+  pre-upgrade session; the next SessionStart registers later than that time and reopens it.
 - Delivery activity (a claim or a non-passive reservation) returns a session that went dormant by
   inactivity to `active` (issue #536: a hooks-only session that is still prompting is not dormant).
   It never reactivates an ended session.
@@ -3263,8 +3266,9 @@ recovery work at all — no record reads, process lookups or extra probes. Start
 start-attempt rules of [§10.8](#108-one-daemon-per-user-target), applied per endpoint until the
 per-user socket lands (only the key then changes):
 
-1. If something accepts connections at the socket but did not answer the ping, do not spawn; the
-   result is **uncertain**.
+1. If something accepts connections at the socket but did not answer the ping, ping once more (a
+   daemon another hook just started accepts before it answers; the result is then ready). If it
+   still does not answer, do not spawn; the result is **uncertain**.
 2. If the start-attempt record is in backoff, do not spawn or wait; the result is **backoff**.
 3. Take the spawn lock `<socket>.spawn.lock.d` (owner PID and start identity, [008 §5](./008-reliability-process-hygiene.md);
    stale when its owner is gone or after 30 s). A hook that finds it held waits up to 2 seconds for
@@ -3280,6 +3284,21 @@ origin and outcome. After `n` consecutive `failed` or `timed-out` attempts, hook
 10 minutes from now. A `started` attempt resets the count. Manual commands (`daemon run`, the #805
 in-process fallbacks) neither read nor write the record. The record does not yet hold a daemon log
 tail; `doctor` and `daemon status` do not yet show it (target, §10.8).
+
+**Outage notices (_current_).** A delivery hook that cannot restore delivery tells the agent why
+through `additionalContext`, **once per outage and session**, not on every hook. Each hook is a
+fresh process, so the marker is `<socket>.noticed.json` (owner-only, schema version 1, a map from
+host session id to outage identity). For the persistent states, a refusal or an incompatible
+daemon, the identity is the exact notice, so a different protocol or refusal is announced again;
+for `pending`, `backoff`, `failed` and `uncertain` it is the state, so a change of state is
+announced and a repeat is not. A hook that finds the marker current stays silent on stdout (stderr
+keeps the line). The session's marker is removed when the daemon answers that session's hook again
+(compatible ping, or a restored start), so the next outage is announced afresh.
+
+**Known limit (_current_).** A `SessionEnd` hook never writes to a daemon on another protocol
+version (§10.4), so an end that arrives while an incompatible daemon is still running is dropped.
+The session stays active until the idle reaper (§6.2) makes it dormant. Recording the end for a
+later compatible daemon would need a version-safe pending-end store; that is not built.
 
 `session start` starts the workspace's configured endpoint, as before, then opens the session with
 its registration time (§6.1). A delivery hook (`hook deliver`) restarts a daemon **only** for a

@@ -15,3 +15,9 @@ time never does, and a stale end is ignored. Delivery activity returns a dormant
 never an ended one. `ping` reports a protocol version and hooks make no lifecycle or delivery write
 across versions. Every host hook exits zero, enforced once at the CLI entry. Lock and launch owners
 are identified by PID and process start identity.
+
+Review follow-ups: the migration backfills `closed_at` from `dormant_at`, so a session that ended
+before the upgrade stays ended against late hook activity. An outage notice reaches the agent once
+per outage and session, tracked in a marker beside the socket and cleared when the daemon answers,
+and a socket that accepts is pinged once more before the result is uncertain. A SessionEnd during an
+incompatible-daemon window is dropped; this is a documented known limit.

@@ -989,11 +989,15 @@ outcome is exactly one of:
 | `uncertain` | The socket accepts but does not answer, a started daemon did not answer within 8 s, or a check failed     | Context line: what could not be confirmed and `agentmonitors doctor --workspace …`                  |
 
 The context line is the hook's single `additionalContext` envelope (`AgentMon: …`), written in the
-host's wire format, and repeated on stderr. It is written on every delivery hook while the outage
-lasts; nothing is recorded to deduplicate it. A restart reuses the workspace database, so unread
+host's wire format, and repeated on stderr. The envelope reaches the agent once per outage and
+session: a marker beside the socket ([002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server))
+records what the session was told, a refusal or incompatible daemon is not repeated until the
+notice changes, `pending`, `backoff`, `failed` and `uncertain` are announced again only when the
+state changes, and the marker clears when the daemon answers again. A restart reuses the workspace database, so unread
 events and source state survive, and the same hook then delivers them. Proven through real
 processes by `apps/cli/src/commands/delivery-liveness.integration.test.ts`; that a hook with a
-reachable daemon does no recovery work is proven by `apps/cli/src/hook-reachable-no-recovery.test.ts`.
+reachable daemon does no recovery work, and the once-per-outage notice, are proven by
+`apps/cli/src/hook-reachable-no-recovery.test.ts`.
 
 **The channel does not start a daemon.** A `channel serve` poll that loses its daemon writes one
 stderr line per outage and keeps retrying; the next delivery hook restarts the daemon or reports why

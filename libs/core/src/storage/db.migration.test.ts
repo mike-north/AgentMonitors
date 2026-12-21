@@ -617,7 +617,10 @@ describe('workspace schema ledger (002 §3.2)', () => {
         agent_sessions: runtimeRows['agent_sessions']?.map((row) => ({
           ...row,
           registered_at: null,
-          closed_at: null,
+          closed_at:
+            row['status'] === 'dormant'
+              ? (row['dormant_at'] ?? row['updated_at'])
+              : null,
         })),
         agentmonitors_migrations: [
           { version: 1 },
@@ -1515,7 +1518,14 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
         ).toEqual(
           rows.map((row) => {
             if (table === 'agent_sessions')
-              return { ...row, registered_at: null, closed_at: null };
+              return {
+                ...row,
+                registered_at: null,
+                closed_at:
+                  row['status'] === 'dormant'
+                    ? (row['dormant_at'] ?? row['updated_at'])
+                    : null,
+              };
             if (table !== 'monitor_events' && table !== 'monitor_snapshots')
               return row;
             const {

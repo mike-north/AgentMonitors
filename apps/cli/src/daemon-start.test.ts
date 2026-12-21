@@ -259,6 +259,22 @@ describe('startOrJoinDaemon', () => {
     expect(daemon.spawned()).toBe(0);
   });
 
+  it('is ready when a socket that accepted answers the second ping', async () => {
+    const t = target();
+    const daemon = fakeDaemon();
+    // The caller's ping already failed; the daemon answers by the next one.
+    const ping = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+    const result = await startOrJoinDaemon(t, {
+      deps: {
+        ...daemon.deps,
+        ping,
+        socketAccepts: () => Promise.resolve(true),
+      },
+    });
+    expect(result).toEqual({ status: 'ready', started: false });
+    expect(daemon.spawned()).toBe(0);
+  });
+
   it('hands a needed start to a detached starter', async () => {
     const t = target();
     const daemon = fakeDaemon();
