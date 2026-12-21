@@ -125,6 +125,20 @@ its own checked-in API report. If you change a package's **public** API surface,
 Direct package scripts bypass Nx and require a prior build; root `pnpm fix:api-report` schedules
 the build prerequisites automatically.
 
+## Pull requests
+
+- Reference issues with `Refs #N`. Use `Closes #N` or `Fixes #N` only when the PR completes the
+  issue's full acceptance criteria, because GitHub closes the issue on merge.
+- A bug fix ships a regression test that fails before the fix. Daemon, CLI-surface and plugin-wiring
+  changes get integration coverage; `apps/cli/src/commands/cli.integration.test.ts` shows the
+  pattern, including making sure no daemon is left running.
+- Before opening a PR, run `pnpm check`, the affected test suites, and `pnpm check:api-report`;
+  run `pnpm check:aipm` too if you touched `agent-plugins/`.
+- Answer every review comment before merge, with what you changed or why you didn't, and reply on a
+  thread before resolving it.
+- Never flip repo visibility, publish packages locally, or change repo secrets. Releases happen only
+  through the CI pipeline.
+
 ## Conventions
 
 - **TypeScript**: explicit named unions/interfaces for public contracts; Zod at IPC/process

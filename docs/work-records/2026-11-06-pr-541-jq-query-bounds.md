@@ -100,4 +100,4 @@ Not run: full verify, complete package/serial suites, product Docker smoke, cons
 fresh-install/publish workloads, API-report validation, live audit, Windows/site checks,
 or successor CI completion. Normal diagnostic-drain remains unconfirmed. No agents,
 reviews/review requests, remote-thread writes or merge; root owns successor review,
-CI and acceptance. Delivery uses normal Mike author/committer hooks and append push.
+CI and acceptance. Delivery uses normal author/committer hooks and append push.

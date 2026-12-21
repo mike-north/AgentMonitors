@@ -93,5 +93,5 @@ Not run: full verify, complete package/serial suites, product Docker smoke, cons
 fresh-install/publish workloads, API-report validation, live audit, Windows/site checks,
 or successor GitHub CI completion. Targeted Linux proof is not all-platform or successor
 CI acceptance. Root owns successor reviews, CI and acceptance. No agents, reviews/review
-requests, remote-thread writes or merge; normal Mike author/committer hooks, verified
+requests, remote-thread writes or merge; normal author/committer hooks, verified
 file/tree bytes and ordinary append push/readback are used for delivery.

@@ -29,8 +29,8 @@ the `NODE_AUTH_TOKEN` fallback instead of OIDC.
    [changesets action](https://github.com/changesets/action) opens or updates
    the **"Release packages"** Version PR (bumping versions and consuming the
    changeset files).
-4. **Mike merges the Version PR** — this is a deliberate manual release gate;
-   the fleet never touches it (see `ENG_TEAM_INSTRUCTIONS.md`).
+4. **A maintainer merges the Version PR.** Merging it is a deliberate manual
+   release gate; automation never merges it.
 5. Merging the Version PR lands the version bumps on `main` with no remaining
    changesets. The next successful main CI run triggers Release again; this time
    the gate sees unpublished current versions and the publisher publishes them.

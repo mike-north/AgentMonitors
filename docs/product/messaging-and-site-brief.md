@@ -4,7 +4,7 @@
 > prototype), and the imagery agent.
 > **Audience of THIS doc:** us + the design/imagery agents. Not user-facing.
 > Companion to [vision-and-positioning.md](./vision-and-positioning.md) (the _why_),
-> [use-cases.md](./use-cases.md) (journeys), and [distribution-strategy.md](./distribution-strategy.md) (who/when).
+> and [use-cases.md](./use-cases.md) (journeys).
 
 ## 0. The job of the site
 

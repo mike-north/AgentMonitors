@@ -141,5 +141,5 @@ drain remains unconfirmed. No retry, blanket skip or ignored cleanup failure was
 Not run: full verify, complete package/daemon serial suites, product Docker smoke,
 consumer/fresh-install/publish workloads, API-report validation, live audit, Windows/site
 checks, or successor GitHub CI completion. Root owns reviews, CI and acceptance. No
-agents, review requests, remote-thread writes or merge. Delivery uses normal Mike author/
+agents, review requests, remote-thread writes or merge. Delivery uses normal author/
 committer hooks, tested-file/tree verification and ordinary append push/readback.
