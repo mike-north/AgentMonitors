@@ -1805,6 +1805,88 @@ it('confirms a reap once a SIGKILLed target that still read as running is schedu
   expect(result.outcomes.some((o) => o.status === 'failed')).toBe(false);
 });
 
+it('confirms reaps in a batched signal once SIGKILLed targets that read as running exit (#791)', async () => {
+  const f = await fixture();
+  const command = { pid: firstPid, pgid: firstPid, startTime: 'command' };
+  const watchdog = { pid: secondPid, pgid: firstPid, startTime: 'watchdog' };
+  vi.mocked(readProcessTable).mockResolvedValue({
+    supported: true,
+    processes: [command, watchdog],
+  });
+  vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
+    supported: true,
+    marks: new Map(pids.map((pid) => [pid, f.token])),
+  }));
+  // Two marked members share one signal batch. The command reads as running
+  // twice before the kernel acts on its queued SIGKILL.
+  let commandReads = 0;
+  vi.mocked(readCommandTerminal).mockImplementation(async (record) =>
+    record.pid === command.pid && ++commandReads <= 2
+      ? 'running'
+      : 'terminated',
+  );
+  const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+  const result = await f.journal.sweep();
+  expect(kill.mock.calls).toEqual(
+    expect.arrayContaining([
+      [command.pid, 'SIGKILL'],
+      [watchdog.pid, 'SIGKILL'],
+    ]),
+  );
+  expect(kill).toHaveBeenCalledTimes(2);
+  expect(commandReads).toBe(3);
+  for (const pid of [command.pid, watchdog.pid])
+    expect(result.outcomes).toContainEqual(
+      expect.objectContaining({ pid, status: 'reaped' }),
+    );
+  expect(result.outcomes.some((o) => o.status === 'failed')).toBe(false);
+});
+
+// A SIGKILL can stay pending (for example on a D-state process). Waiting the
+// full confirmation bound per PID or batch would hold the sweep, and so the
+// daemon socket, past SessionStart's 8 s boot wait after four stuck targets.
+for (const path of ['single', 'batch'] as const) {
+  it(`shares one confirmation budget across every stuck ${path} signal in a sweep (#791)`, async () => {
+    const f = await fixture();
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+    // Each discovery pass finds fresh marked work that forked from the last
+    // signalled target, so every pass sends and confirms anew.
+    vi.mocked(readProcessTable).mockImplementation(async () => {
+      const base = firstPid + kill.mock.calls.length;
+      return {
+        supported: true,
+        processes:
+          path === 'single'
+            ? [{ pid: base, pgid: base, startTime: 'fork' }]
+            : [
+                { pid: base, pgid: base, startTime: 'fork' },
+                { pid: base + 1, pgid: base, startTime: 'fork' },
+              ],
+      };
+    });
+    vi.mocked(readCommandMarks).mockImplementation(async (pids) => ({
+      supported: true,
+      marks: new Map(pids.map((pid) => [pid, f.token])),
+    }));
+    vi.mocked(readCommandTerminal).mockResolvedValue('running');
+    const started = performance.now();
+    const result = await f.journal.sweep();
+    const elapsed = performance.now() - started;
+    const stuck = result.outcomes.filter(
+      (o) =>
+        o.status === 'failed' &&
+        o.reason ===
+          'SIGKILL sent, but termination could not be confirmed (running)',
+    );
+    // Several separate confirmation calls, each stuck until the budget ends.
+    expect(kill.mock.calls.length).toBeGreaterThanOrEqual(4);
+    expect(stuck).toHaveLength(kill.mock.calls.length);
+    expect(result.outcomes.some((o) => o.status === 'reaped')).toBe(false);
+    // One 2 s budget for the sweep, not 2 s for each of these calls.
+    expect(elapsed).toBeLessThan(4_000);
+  }, 20_000);
+}
+
 it('does not transfer a recycled marked PID onto an unrelated group from an older snapshot', async () => {
   const f = await fixture();
   const old = {

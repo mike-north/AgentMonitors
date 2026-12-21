@@ -394,6 +394,8 @@ export class CommandProcessJournal implements CommandProcessOwner {
       reason: 'Command life is recorded in both journals',
     }));
     const startedAt = new Date().toISOString();
+    // Every confirmation wait in this sweep shares one deadline.
+    const confirmation: TerminalConfirmationBudget = {};
     const receipt = this.sql
       .prepare('INSERT INTO restart_sweeps(workspace,result) VALUES(?,?)')
       .run(
@@ -800,6 +802,7 @@ export class CommandProcessJournal implements CommandProcessOwner {
                 watchdogs,
                 reaped,
                 commitDecisions,
+                confirmation,
               )
             : undefined;
         // Synchronous abstentions share one durable write before the next await.
@@ -943,7 +946,9 @@ export class CommandProcessJournal implements CommandProcessOwner {
             progress.observed = true;
             const terminal =
               decision?.terminal ??
-              (await confirmSignalledTerminals([record])).get(record.pid) ??
+              (await confirmSignalledTerminals([record], confirmation)).get(
+                record.pid,
+              ) ??
               'unavailable';
             outcomes.push({
               status: terminal === 'terminated' ? 'reaped' : 'failed',
@@ -1300,20 +1305,33 @@ const MAX_DISCOVERY_PASSES = 8;
  * kill(2) only queues SIGKILL: the target ends when the kernel next schedules
  * it. On a loaded host that can follow an immediate status read, which then
  * sees a still-running process (#791). A target that reads as running is
- * re-read within this bound; no further signal is sent, and termination that
- * is still unconfirmed at the deadline stays `failed`.
+ * re-read; no further signal is sent, and termination that is still
+ * unconfirmed when the budget ends stays `failed`. The budget is one deadline
+ * for the whole sweep, not per batch or PID: a pending SIGKILL (for example on
+ * a D-state process) can stay pending indefinitely, and the sweep runs before
+ * the daemon socket opens, well inside SessionStart's 8 s boot wait.
  */
 const SIGNALLED_TERMINAL_CONFIRMATION_MS = 2_000;
 /** Interval between re-reads of a signalled target that still reads as running. */
 const SIGNALLED_TERMINAL_POLL_MS = 20;
 
 /**
+ * One sweep's shared confirmation deadline, set by its first confirmation.
+ * Once it passes, each later target gets a single terminal read.
+ */
+interface TerminalConfirmationBudget {
+  deadline?: number;
+}
+
+/**
  * Read post-SIGKILL terminal evidence for every signalled record, re-reading
- * only `running` targets until they turn terminal or the shared deadline ends.
- * Linux reads stay serialized; macOS keeps one batched status query per read.
+ * only `running` targets until they turn terminal or the sweep's shared
+ * confirmation deadline passes. Linux reads stay serialized; macOS keeps one
+ * batched status query per read.
  */
 async function confirmSignalledTerminals(
   records: readonly ProcessIdentityRecord[],
+  budget: TerminalConfirmationBudget,
 ): Promise<Map<number, CommandTerminalEvidence>> {
   const read = async (
     batch: readonly ProcessIdentityRecord[],
@@ -1324,7 +1342,8 @@ async function confirmSignalledTerminals(
       states.set(record.pid, await readCommandTerminal(record));
     return states;
   };
-  const deadline = performance.now() + SIGNALLED_TERMINAL_CONFIRMATION_MS;
+  const deadline = (budget.deadline ??=
+    performance.now() + SIGNALLED_TERMINAL_CONFIRMATION_MS);
   const terminals = new Map(await read(records));
   for (;;) {
     const running = records.filter(
@@ -1393,6 +1412,7 @@ async function signalCandidateBatch(
   commitDecisions: (
     decisions: ReadonlyMap<number, SweepSignalDecision>,
   ) => void,
+  confirmation: TerminalConfirmationBudget,
 ): Promise<ReadonlyMap<number, SweepSignalDecision>> {
   if (candidates.length === 0) return new Map();
   const freshBoot = await readBootIdentity();
@@ -1522,6 +1542,7 @@ async function signalCandidateBatch(
   // independent of candidate count and no terminal await ages signal evidence.
   const terminals = await confirmSignalledTerminals(
     sent.map((result) => result.record),
+    confirmation,
   );
 
   return new Map(
