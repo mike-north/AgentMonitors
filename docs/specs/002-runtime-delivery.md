@@ -3393,7 +3393,9 @@ travel as ISO strings and reach the CLI client as `Date` objects. Populated
 `acquiredAt` values follow the same rule and explicit `null` stays `null`. Legacy
 optional fields may be absent, and empty delivery claims remain `null`. A
 legacy `hook.reserve` reply containing only `reservationId` and `claim` MUST
-remain usable for delivery and commit.
+still decode. Hook clients no longer deliver through a daemon from an earlier
+release: the protocol check below refuses it before any delivery write
+(`apps/cli/src/daemon-client-compat.integration.test.ts`).
 
 Reply decoding MUST preserve the relative wire order of retained object keys
 at every level. CLI presentation applies its existing field order after
