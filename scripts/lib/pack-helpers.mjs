@@ -9,8 +9,8 @@ import { packageManagerEntry } from './package-manager-entry.mjs';
  * Pack one workspace package with `pnpm pack`, resolving the tarball it
  * produced by diffing `packDestDir`'s contents before and after — `pnpm
  * pack`'s own stdout format for the produced filename is not something we
- * want to depend on parsing. Throws with the command's stderr surfaced (and
- * echoed to this process's stderr) on failure.
+ * want to depend on parsing. Echoes both output streams to this process's
+ * stderr on failure before throwing.
  *
  * Shared by `scripts/test-standalone-consumer.mjs` and
  * `scripts/test-e2e-fresh-install-hooks.mjs` so both stay byte-for-byte
@@ -40,11 +40,14 @@ export function packPackage(packageDir, packDestDir) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (result.status !== 0) {
+    if (typeof result.stdout === 'string' && result.stdout.length > 0) {
+      process.stderr.write(result.stdout);
+    }
     if (typeof result.stderr === 'string' && result.stderr.length > 0) {
       process.stderr.write(result.stderr);
     }
     const errorMessageParts = [
-      `Command failed (${String(result.status ?? 'unknown')}): ${command} pack --pack-destination ${packDestDir} (cwd: ${packageDir})`,
+      `Command failed (${String(result.status ?? 'unknown')}): ${[command, ...args].join(' ')} (cwd: ${packageDir})`,
     ];
     if (result.error?.message) {
       errorMessageParts.push(`Spawn error: ${result.error.message}`);

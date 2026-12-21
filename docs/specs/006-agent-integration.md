@@ -2278,16 +2278,20 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   genuinely absent channel resumes normal reaping as soon as reads succeed again.
 - **Binding comparisons preserve filesystem identity.** Native path
   resolution follows symlinks before interpreting parent components. If a socket is absent, the
-  comparison resolves its parent directory and appends the socket name. If neither identity can be
-  resolved for a path because a lookup fails, that path uses its normalized absolute spelling.
-  The reaper compares identical spellings directly, resolves other spellings asynchronously,
-  and verifies the workspace before looking up the socket. Each scan shares one 50 ms path
-  lookup budget and reuses lookups for shared paths within that budget. An unfinished lookup
-  keeps the heartbeat eligible to protect its session until the lookup completes or the session
-  ends. After binding resolution, the reaper rereads candidate heartbeats before applying
-  their leases and checks for newly published heartbeats before stopping. Shutdown interrupts
-  the wait. `doctor` reports a socket mismatch when the workspace identities match and the
-  socket identities differ.
+  comparison resolves its parent directory and appends the socket name. A missing workspace or
+  an absent socket and parent use the normalized absolute spelling.
+  The reaper compares identical spellings directly and resolves aliases in a child process.
+  It groups repeated bindings and checks records that share the daemon's workspace or socket
+  spelling first. Each idle check submits at most one batch while scheduled observations
+  continue. A completed mismatch excludes the binding. An unresolved binding stays eligible
+  while its heartbeat is fresh. This applies when the time, record, or native lookup budget
+  runs out or the helper pool refuses admission. For example, a slow unrelated alias can use
+  most of the batch time while a fresh heartbeat for a later alias still protects its session.
+  The reaper uses the same binding decisions when rereading candidate heartbeats and checks
+  for newly published heartbeats before stopping. A decision applies only to the record write
+  it resolved: a heartbeat replaced or rewritten during the wait is unresolved again and stays
+  eligible while fresh, because a restored alias can make the new write match (issue #776). Shutdown interrupts the wait. `doctor`
+  reports a socket mismatch when the workspace identities match and the socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)
 

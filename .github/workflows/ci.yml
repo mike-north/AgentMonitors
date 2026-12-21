@@ -12,6 +12,8 @@ jobs:
     name: Workspace Checks and Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
 
     steps:
       - name: Checkout
@@ -46,7 +48,15 @@ jobs:
         run: pnpm check:api-report
 
       - name: Test
-        run: pnpm test
+        id: test
+        run: bash scripts/ci-test-step.sh test
+
+      - name: Diagnose Test
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/test.log"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
 
       - name: Test (standalone consumer)
         run: pnpm test:standalone-consumer
@@ -58,10 +68,21 @@ jobs:
       - name: Test (E2E fresh-environment install-to-first-signal, hooks path)
         run: pnpm test:e2e-fresh-install-hooks
 
+      - name: Upload Vitest results
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-test
+          path: test-results/*.json
+          if-no-files-found: warn
+
   serial-tests:
     name: Serial Daemon Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
 
     steps:
       - name: Checkout
@@ -80,15 +101,42 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Test (serial daemon-spawn)
-        run: pnpm test:serial
+        id: serial
+        run: bash scripts/ci-test-step.sh test:serial
+
+      - name: Diagnose Test (serial daemon-spawn)
+        if: ${{ failure() && steps.serial.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/test-serial.log"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
 
       - name: Test (Docker install smoke)
-        run: pnpm test:docker-smoke
+        id: docker
+        run: bash scripts/ci-test-step.sh test:docker-smoke
+
+      - name: Diagnose Test (Docker install smoke)
+        if: ${{ failure() && steps.docker.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/test-docker-smoke.log"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
+
+      - name: Upload Vitest results
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-serial-tests
+          path: test-results/*.json
+          if-no-files-found: warn
 
   script-tests:
     name: Build Script Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
 
     steps:
       - name: Checkout
@@ -111,7 +159,24 @@ jobs:
         run: pnpm build
 
       - name: Test (build script source coverage)
-        run: pnpm test:scripts
+        id: scripts
+        run: bash scripts/ci-test-step.sh test:scripts
+
+      - name: Diagnose Test (build script source coverage)
+        if: ${{ failure() && steps.scripts.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/test-scripts.log"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
+
+      - name: Upload Vitest results
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-script-tests
+          path: test-results/*.json
+          if-no-files-found: warn
 
   required-checks:
     # Main's ruleset requires this exact check name. Always evaluate the
@@ -133,7 +198,7 @@ jobs:
             "Serial Daemon Tests: $SERIAL_RESULT" "Build Script Tests: $SCRIPT_RESULT"
           [[ "$WORKSPACE_RESULT" == success && "$SERIAL_RESULT" == success && "$SCRIPT_RESULT" == success ]]
 
-  # Guards the failure class in ENG_TEAM_INSTRUCTIONS.md rule 8: a package
+  # Guards a known release failure class: a package
   # missing CHANGELOG.md, publishConfig, or a built entry point has broken
   # the release pipeline at release time (crashing the changesets action)
   # rather than at PR time. This detects "should this PR even run the
@@ -182,6 +247,8 @@ jobs:
       (github.event_name != 'pull_request' || needs.release-collateral-changed.outputs.changed == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
 
     steps:
       - name: Checkout
@@ -206,7 +273,24 @@ jobs:
         run: pnpm publish:packages:dry-run
 
       - name: Publish dry-run collateral tests
-        run: pnpm test:scripts
+        id: collateral
+        run: bash scripts/ci-test-step.sh test:scripts
+
+      - name: Diagnose Publish dry-run collateral tests
+        if: ${{ failure() && steps.collateral.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/test-scripts.log"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
+
+      - name: Upload Vitest results
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-publish-dry-run
+          path: test-results/*.json
+          if-no-files-found: warn
 
   # Review finding on PR #517 (Refs #516/#509): bumping better-sqlite3 to
   # ^13.0.3 can make the published CLI fail to install for a Windows user

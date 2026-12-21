@@ -19,6 +19,7 @@ import type {
   ObservationHistoryQuery,
   ObservationHistoryRecord,
   OpenSessionInput,
+  RuntimeTickOptions,
   RuntimeTickResult,
 } from '@agentmonitors/core';
 import {
@@ -573,9 +574,10 @@ export async function daemonTickClient(
   monitorsDir: string,
   workspacePath?: string,
   dbPath?: string,
+  options: RuntimeTickOptions = {},
 ): Promise<RuntimeTickResult> {
   const runtime = createRuntime(dbPath, undefined, undefined, workspacePath);
-  return await runtime.tick(monitorsDir, workspacePath);
+  return await runtime.tick(monitorsDir, workspacePath, options);
 }
 
 /**

@@ -13,6 +13,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -393,6 +394,8 @@ export class CommandProcessJournal implements CommandProcessOwner {
       reason: 'Command life is recorded in both journals',
     }));
     const startedAt = new Date().toISOString();
+    // Every confirmation wait in this sweep shares one deadline.
+    const confirmation: TerminalConfirmationBudget = {};
     const receipt = this.sql
       .prepare('INSERT INTO restart_sweeps(workspace,result) VALUES(?,?)')
       .run(
@@ -799,6 +802,7 @@ export class CommandProcessJournal implements CommandProcessOwner {
                 watchdogs,
                 reaped,
                 commitDecisions,
+                confirmation,
               )
             : undefined;
         // Synchronous abstentions share one durable write before the next await.
@@ -941,7 +945,11 @@ export class CommandProcessJournal implements CommandProcessOwner {
           if (outcome.status === 'sent') {
             progress.observed = true;
             const terminal =
-              decision?.terminal ?? (await readCommandTerminal(record));
+              decision?.terminal ??
+              (await confirmSignalledTerminals([record], confirmation)).get(
+                record.pid,
+              ) ??
+              'unavailable';
             outcomes.push({
               status: terminal === 'terminated' ? 'reaped' : 'failed',
               ...(terminal !== 'terminated'
@@ -1293,6 +1301,61 @@ function readLegacyJournal(
 /** Bound startup discovery even if marked work continuously forks while being reconciled. */
 const MAX_DISCOVERY_PASSES = 8;
 
+/**
+ * kill(2) only queues SIGKILL: the target ends when the kernel next schedules
+ * it. On a loaded host that can follow an immediate status read, which then
+ * sees a still-running process (#791). A target that reads as running is
+ * re-read; no further signal is sent, and termination that is still
+ * unconfirmed when the budget ends stays `failed`. The budget is one deadline
+ * for the whole sweep, not per batch or PID: a pending SIGKILL (for example on
+ * a D-state process) can stay pending indefinitely, and the sweep runs before
+ * the daemon socket opens, well inside SessionStart's 8 s boot wait.
+ */
+const SIGNALLED_TERMINAL_CONFIRMATION_MS = 2_000;
+/** Interval between re-reads of a signalled target that still reads as running. */
+const SIGNALLED_TERMINAL_POLL_MS = 20;
+
+/**
+ * One sweep's shared confirmation deadline, set by its first confirmation.
+ * Once it passes, each later target gets a single terminal read.
+ */
+interface TerminalConfirmationBudget {
+  deadline?: number;
+}
+
+/**
+ * Read post-SIGKILL terminal evidence for every signalled record, re-reading
+ * only `running` targets until they turn terminal or the sweep's shared
+ * confirmation deadline passes. Linux reads stay serialized; macOS keeps one
+ * batched status query per read.
+ */
+async function confirmSignalledTerminals(
+  records: readonly ProcessIdentityRecord[],
+  budget: TerminalConfirmationBudget,
+): Promise<Map<number, CommandTerminalEvidence>> {
+  const read = async (
+    batch: readonly ProcessIdentityRecord[],
+  ): Promise<ReadonlyMap<number, CommandTerminalEvidence>> => {
+    if (process.platform === 'darwin') return readDarwinCommandTerminals(batch);
+    const states = new Map<number, CommandTerminalEvidence>();
+    for (const record of batch)
+      states.set(record.pid, await readCommandTerminal(record));
+    return states;
+  };
+  const deadline = (budget.deadline ??=
+    performance.now() + SIGNALLED_TERMINAL_CONFIRMATION_MS);
+  const terminals = new Map(await read(records));
+  for (;;) {
+    const running = records.filter(
+      (record) => terminals.get(record.pid) === 'running',
+    );
+    if (running.length === 0 || performance.now() >= deadline) break;
+    await delay(SIGNALLED_TERMINAL_POLL_MS);
+    for (const [pid, state] of await read(running)) terminals.set(pid, state);
+  }
+  return terminals;
+}
+
 /** Missing mark evidence names an uncertainty; it does not attribute the PID to a command. */
 const UNREADABLE_OWNERSHIP_REASON =
   'Same-user ownership mark could not be read; command attribution is unknown';
@@ -1349,6 +1412,7 @@ async function signalCandidateBatch(
   commitDecisions: (
     decisions: ReadonlyMap<number, SweepSignalDecision>,
   ) => void,
+  confirmation: TerminalConfirmationBudget,
 ): Promise<ReadonlyMap<number, SweepSignalDecision>> {
   if (candidates.length === 0) return new Map();
   const freshBoot = await readBootIdentity();
@@ -1476,16 +1540,10 @@ async function signalCandidateBatch(
   // Each Linux terminal query already fans out across up to 32 /proc files.
   // Serialize those queries after ALL signals so their descriptor bound remains
   // independent of candidate count and no terminal await ages signal evidence.
-  const terminals = new Map<number, CommandTerminalEvidence>();
-  if (process.platform === 'darwin') {
-    for (const [pid, state] of await readDarwinCommandTerminals(
-      sent.map((result) => result.record),
-    ))
-      terminals.set(pid, state);
-  } else {
-    for (const { record } of sent)
-      terminals.set(record.pid, await readCommandTerminal(record));
-  }
+  const terminals = await confirmSignalledTerminals(
+    sent.map((result) => result.record),
+    confirmation,
+  );
 
   return new Map(
     results.map(({ record, outcome }) => [

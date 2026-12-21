@@ -46,8 +46,15 @@ export type {
   ParseError,
   ParseOutcome,
 } from './parser/parse-monitor.js';
-export { scanMonitors } from './parser/scan-monitors.js';
-export type { ScanResult, DuplicateMonitorId } from './parser/scan-monitors.js';
+export {
+  scanMonitors,
+  scanMonitorsWithProgress,
+} from './parser/scan-monitors.js';
+export type {
+  ScanResult,
+  MonitorScanOptions,
+  DuplicateMonitorId,
+} from './parser/scan-monitors.js';
 
 // Identity-verified cleanup signals (008 §5): the one gate every cleanup or
 // enforcement signal passes through, shared by the CLI and source plugins so
@@ -163,6 +170,7 @@ export {
   AgentMonitorRuntime,
   isVerifyScratchObjectKey,
 } from './runtime/service.js';
+export type { MonitorFileAccess } from './runtime/service.js';
 export {
   POST_MONITOR_ID,
   postMessageInputSchema,
@@ -291,6 +299,7 @@ export type {
   PendingDebounceState,
   PendingRollupState,
   RuntimeStatus,
+  RuntimeTickOptions,
   RuntimeTickResult,
   SessionEventFilter,
   SessionObjectCursorRecord,

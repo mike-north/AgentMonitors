@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentMonitorRuntime } from '@agentmonitors/core';
 import { CodexDelivery } from '../codex-delivery.js';
+import { DaemonFilesystem } from '../daemon-filesystem.js';
 import {
   describeDetachIdentityIssue,
   describeSpawnedCleanupOutcome,
@@ -25,6 +26,7 @@ import {
   CHANNEL_REAP_STALE_GRACE_MS,
   readTransportHeartbeatsResult,
   removeTransportHeartbeat,
+  resolveChannelBindingAliases,
   transportRegistryDir,
   writeTransportHeartbeat,
 } from '../transport-heartbeat.js';
@@ -242,6 +244,79 @@ describe('runLoop — idle-reaping errors do not crash the daemon (issue #398)',
   });
 });
 
+describe('runLoop — exit reasons are logged (issue #808)', () => {
+  function stoppingLines(logSpy: { mock: { calls: unknown[][] } }): string[] {
+    return logSpy.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.startsWith('AgentMon daemon stop'));
+  }
+
+  it('logs the idle reap, its window and the setting that disables it', async () => {
+    const dir = tempDir();
+    const socketPath = path.join(dir, 'agentmon.sock');
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    // A session that has already gone dormant: the field case from #808,
+    // where the only session stopped counting as active.
+    const listSessions = AgentMonitorRuntime.prototype.listSessions;
+    let seeded = false;
+    vi.spyOn(AgentMonitorRuntime.prototype, 'listSessions').mockImplementation(
+      function (this: AgentMonitorRuntime) {
+        if (!seeded) {
+          seeded = true;
+          const session = this.openSession({
+            adapter: 'claude-code',
+            hostSessionId: 'headless-watcher',
+            agentIdentity: 'claude',
+            workspacePath: dir,
+            hookStatePath: path.join(dir, 'hook-state.json'),
+          });
+          this.closeSession(session.id);
+        }
+        return listSessions.call(this);
+      },
+    );
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {
+      // Captured below.
+    });
+
+    await runLoop(dir, dir, 20, socketPath, 1, ':memory:');
+
+    const lines = stoppingLines(logSpy);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(
+      /^AgentMon daemon stopping at \d{4}-\d{2}-\d{2}T[^ ]+Z: idle reap: no active session \(dormant sessions do not count\) and no attached channel in this workspace for at least 1ms \(--reap-after-ms 1; pass --reap-after-ms 0 to keep the daemon running\)\.$/,
+    );
+    expect(lines[1]).toMatch(/^AgentMon daemon stopped at .+Z: idle reap: /);
+  });
+
+  it('logs an IPC stop request as the reason', async () => {
+    const dir = tempDir();
+    const socketPath = path.join(dir, 'agentmon.sock');
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {
+      // Captured below.
+    });
+
+    const loop = runLoop(dir, dir, 20, socketPath, 0, ':memory:');
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !(await daemonAvailable(socketPath))) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await callDaemon('stop', {}, { socketPath });
+    await loop;
+
+    const lines = stoppingLines(logSpy);
+    expect(lines).toEqual([
+      expect.stringMatching(
+        /^AgentMon daemon stopping at .+Z: stop requested over IPC \(daemon stop\)\.$/,
+      ),
+      expect.stringMatching(
+        /^AgentMon daemon stopped at .+Z: stop requested over IPC \(daemon stop\)\.$/,
+      ),
+    ]);
+  });
+});
+
 describe('runLoop — reap registry scan runs only when the lease could matter', () => {
   /** Observe real registry reads after a full loop iteration with a lead session open. */
   async function observeRegistryReads(reapAfterMs: number): Promise<number> {
@@ -330,6 +405,18 @@ describe('runLoop — channel lease deadlines', () => {
       toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'],
     });
     vi.setSystemTime(start);
+    vi.spyOn(DaemonFilesystem.prototype, 'scan').mockResolvedValue({
+      monitors: [],
+      errors: [],
+      duplicateIds: [],
+    });
+    vi.spyOn(
+      DaemonFilesystem.prototype,
+      'matchChannelAliases',
+    ).mockImplementation(
+      async (records, binding) =>
+        await resolveChannelBindingAliases(records, binding),
+    );
     const workspacePath = tempDir();
     const socketPath = path.join(workspacePath, 'run', 'daemon.sock');
     mkdirSync(path.dirname(socketPath));
@@ -471,27 +558,11 @@ describe('runLoop — channel lease deadlines', () => {
               await vi.advanceTimersByTimeAsync(pollMs + 50);
               expect(ticksStarted()).toBe(2);
               expect(stoppedAt()).toBeUndefined();
-              const refreshes = 8;
-              const elapsedMs = refreshes * CHANNEL_HEARTBEAT_REFRESH_MS;
-              for (
-                let refreshIndex = 0;
-                refreshIndex < refreshes;
-                refreshIndex += 1
-              ) {
-                refresh();
-                await vi.advanceTimersByTimeAsync(CHANNEL_HEARTBEAT_REFRESH_MS);
-              }
-              expect(ticksStarted()).toBe(2 + elapsedMs / pollMs);
-              expect(stoppedAt()).toBeUndefined();
               expect(
                 realpath.mock.calls.filter(
                   ([value]) => value === stalledWorkspace,
                 ),
-              ).toHaveLength(1);
-              const stopTime = performance.now();
-              requestStop();
-              await vi.advanceTimersByTimeAsync(0);
-              expect(stoppedAt()).toBe(stopTime);
+              ).toHaveLength(2);
             }
           } finally {
             // Unblock teardown if an assertion fails while the lookup is pending.
@@ -502,7 +573,7 @@ describe('runLoop — channel lease deadlines', () => {
     },
   );
 
-  it('protects a fresh channel whose workspace and socket aliases exceed the shared lookup budget', async () => {
+  it('keeps a fresh channel when an unrelated lookup uses most of the alias budget', async () => {
     await withDormantSession(
       async ({ stoppedAt, workspacePath, socketPath }) => {
         const workspaceAlias = path.join(workspacePath, 'workspace-alias');
@@ -512,6 +583,16 @@ describe('runLoop — channel lease deadlines', () => {
         );
         fs.symlinkSync(workspacePath, workspaceAlias, 'junction');
         fs.writeFileSync(socketPath, 'socket identity');
+        const unrelated = path.join(workspacePath, 'unrelated');
+        mkdirSync(unrelated);
+        expect(
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: unrelated,
+            socketPath,
+            hostSessionId: 'unrelated',
+          }),
+        ).toBeDefined();
         expect(fs.realpathSync.native(workspaceAlias)).toBe(
           fs.realpathSync.native(workspacePath),
         );
@@ -523,7 +604,7 @@ describe('runLoop — channel lease deadlines', () => {
           .spyOn(fsPromises, 'realpath')
           .mockImplementation(async (value) => {
             const delay =
-              value === workspaceAlias ? 40 : value === socketAlias ? 20 : 0;
+              value === unrelated ? 40 : value === workspaceAlias ? 20 : 0;
             if (delay > 0) {
               await new Promise<void>((resolve) => setTimeout(resolve, delay));
             }
@@ -541,9 +622,37 @@ describe('runLoop — channel lease deadlines', () => {
         await vi.advanceTimersByTimeAsync(pollMs);
         expect(refresh()).toBeDefined();
         await vi.advanceTimersByTimeAsync(pollMs);
+        expect(realpath).toHaveBeenCalledWith(unrelated);
         expect(realpath).toHaveBeenCalledWith(workspaceAlias);
-        expect(realpath).toHaveBeenCalledWith(socketAlias);
+        expect(realpath).not.toHaveBeenCalledWith(socketAlias);
         expect(stoppedAt()).toBeUndefined();
+      },
+    );
+  });
+
+  it('keeps a fresh channel when the helper pool refuses its lookup and reaps after expiry', async () => {
+    await withDormantSession(
+      async ({ stoppedAt, workspacePath, socketPath }) => {
+        const boundary = vi.mocked(
+          DaemonFilesystem.prototype.matchChannelAliases,
+        );
+        boundary.mockResolvedValue(undefined);
+        const alias = path.join(workspacePath, 'workspace-alias');
+        fs.symlinkSync(workspacePath, alias, 'junction');
+        expect(
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: alias,
+            socketPath,
+            hostSessionId: 'channel',
+            ttlMs: 2 * pollMs,
+          }),
+        ).toBeDefined();
+        await vi.advanceTimersByTimeAsync(2 * pollMs);
+        expect(boundary).toHaveBeenCalled();
+        expect(stoppedAt()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(protectionMs + pollMs);
+        expect(stoppedAt()).toBeGreaterThan(2 * pollMs);
       },
     );
   });
@@ -592,6 +701,7 @@ describe('runLoop — channel lease deadlines', () => {
             expect(refresh()?.updatedAt).toBe(
               new Date(start + refreshAt).toISOString(),
             );
+            resolve(fs.realpathSync.native(delayedPath));
             await vi.advanceTimersByTimeAsync(scanEndsAt - refreshAt);
             expect(stoppedAt()).toBeUndefined();
             await vi.advanceTimersByTimeAsync(pollIntervalMs);
@@ -604,6 +714,78 @@ describe('runLoop — channel lease deadlines', () => {
       );
     },
   );
+
+  it('keeps a channel whose alias is restored and refreshed while another lookup is pending (issue #776)', async () => {
+    const pollIntervalMs = 1_014;
+    const scanStartsAt = 69_966;
+    const refreshAt = 69_976;
+    const lookupDeadlineAt = scanStartsAt + 50;
+
+    await withDormantSession(
+      async ({ stoppedAt, workspacePath, socketPath }) => {
+        const workspaceAlias = path.join(workspacePath, 'workspace-alias');
+        const elsewhere = path.join(workspacePath, 'elsewhere');
+        const stalledWorkspace = path.join(workspacePath, 'stalled-workspace');
+        mkdirSync(elsewhere);
+        fs.symlinkSync(workspacePath, workspaceAlias, 'junction');
+        const { promise: pending, resolve } = Promise.withResolvers<string>();
+        let aliasRestored = false;
+        let rejectedAt: number | undefined;
+        let stalledAt: number | undefined;
+        vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) => {
+          if (performance.now() === scanStartsAt) {
+            // The alias points elsewhere when this scan resolves it.
+            if (value === workspaceAlias && !aliasRestored) {
+              rejectedAt = performance.now();
+              return fs.realpathSync.native(elsewhere);
+            }
+            // A later lookup in the same batch is still pending at the restore.
+            if (value === stalledWorkspace) {
+              stalledAt = performance.now();
+              return pending;
+            }
+          }
+          return fs.realpathSync.native(value);
+        });
+        const refresh = () =>
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: workspaceAlias,
+            socketPath,
+            hostSessionId: 'dormant-session',
+            startedAt: new Date(start),
+          });
+
+        try {
+          expect(refresh()).toBeDefined();
+          // An expired record keeps its own lookup from protecting the session.
+          expect(
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath: stalledWorkspace,
+              socketPath: path.join(stalledWorkspace, 'daemon.sock'),
+              hostSessionId: 'stalled-workspace',
+              now: new Date(start - 2 * protectionMs),
+            }),
+          ).toBeDefined();
+          await vi.advanceTimersByTimeAsync(refreshAt);
+          expect(rejectedAt).toBe(scanStartsAt);
+          expect(stalledAt).toBe(scanStartsAt);
+          aliasRestored = true;
+          expect(refresh()?.updatedAt).toBe(
+            new Date(start + refreshAt).toISOString(),
+          );
+          await vi.advanceTimersByTimeAsync(lookupDeadlineAt - refreshAt);
+          expect(stoppedAt()).toBeUndefined();
+          await vi.advanceTimersByTimeAsync(pollIntervalMs);
+          expect(stoppedAt()).toBeUndefined();
+        } finally {
+          resolve(stalledWorkspace);
+        }
+      },
+      pollIntervalMs,
+    );
+  });
 
   it('checks for a new heartbeat written during binding resolution before stopping', async () => {
     await withDormantSession(

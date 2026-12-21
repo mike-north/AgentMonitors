@@ -81,6 +81,8 @@ The current repository contains both public-facing docs and implementation code.
 
 **NP5: Not a cloud-agent delivery target (current scope).** Agent Monitors delivers to local agent hosts only; cloud-hosted agents are out of scope while the only known integration path is a polling loop that contradicts the push model (pairs with NP1). Revisit only if a host exposes a local push/hook primitive.
 
+**NP6: Native Windows is not a supported platform (current scope).** Agent Monitors supports macOS and Linux. On Windows, run it inside WSL 2, which is Linux for this purpose. The daemon's IPC is a Unix-domain socket path ([002 §10](./002-runtime-delivery.md#10-daemon-and-ipc)), command-poll admission is refused on any host other than macOS or Linux ([003](./003-source-plugins.md)), and Codex workspace hooks are POSIX-only ([005](./005-cli-reference.md)). CI's Windows install check only guards that the packed CLI installs and its native SQLite module loads on Windows; it does not make native Windows a supported runtime. Revisit only with user demand and a plan for named-pipe IPC and Windows process containment ([008](./008-reliability-process-hygiene.md)).
+
 ## 7. Cross-Reference Index
 
 | Property set                                                | Referenced by                                                                                           |

@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { shouldReap, BOOT_GRACE_MS } from './reap-decision.js';
+import {
+  shouldReap,
+  BOOT_GRACE_MS,
+  describeIdleReap,
+} from './reap-decision.js';
 import {
   CHANNEL_HEARTBEAT_REFRESH_MS,
   CHANNEL_HEARTBEAT_TTL_MS,
@@ -325,5 +329,20 @@ describe('shouldReap', () => {
     });
     expect(result.reap).toBe(false);
     expect(result.nextIdleSince).toBeNull();
+  });
+});
+
+describe('describeIdleReap (issue #808)', () => {
+  it('names the boot-grace window when no session was ever seen', () => {
+    expect(describeIdleReap(1_000, false)).toBe(
+      'idle reap: no session ever opened and no attached channel in this workspace for at least 10s ' +
+        '(--reap-after-ms 1000; pass --reap-after-ms 0 to keep the daemon running)',
+    );
+  });
+
+  it('names the configured window and the dormant-session rule after a session', () => {
+    expect(describeIdleReap(300_000, true)).toContain(
+      'no active session (dormant sessions do not count) and no attached channel in this workspace for at least 300s (--reap-after-ms 300000;',
+    );
   });
 });

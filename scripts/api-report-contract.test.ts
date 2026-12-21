@@ -72,7 +72,7 @@ describe('API report build ownership', () => {
   );
 
   it('describes build and report ownership in the command summary', () => {
-    const summary = readFileSync(path.join(root, 'CLAUDE.md'), 'utf8')
+    const summary = readFileSync(path.join(root, 'AGENTS.md'), 'utf8')
       .split('\n')
       .find((line) => line.startsWith('pnpm fix:api-report '));
     expect(summary).toContain('reports');

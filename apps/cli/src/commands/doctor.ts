@@ -1,3 +1,4 @@
+import { lstatSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkCodexHooks } from '../codex-hook-check.js';
@@ -48,7 +49,7 @@ import {
 import {
   collectEnvironment,
   environmentSystem,
-  isDaemonProvenanceMismatch,
+  failsWorkspaceChecks,
   renderEnvironment,
   type EnvironmentReport,
 } from '../doctor-environment.js';
@@ -1260,6 +1261,19 @@ export async function gatherDeliveryDiagnoses(
   };
 }
 
+/**
+ * Whether anything, even a dangling symlink, occupies `target`. A file standing
+ * in the path (ENOTDIR) means nothing can be there; any other error is treated
+ * as present so opening it reports the error.
+ */
+function pathEntryExists(target: string): boolean {
+  try {
+    return lstatSync(target, { throwIfNoEntry: false }) !== undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOTDIR';
+  }
+}
+
 export const doctorCommand = new Command('doctor')
   .description(
     'Diagnose workspace monitoring health: run named checks and a per-monitor rollup',
@@ -1375,9 +1389,23 @@ export const doctorCommand = new Command('doctor')
           }
           daemonRunning = false;
           daemonErrorMessage = error.message;
+          // Doctor never mutates state (005 §15). Opening a database that does
+          // not exist yet would create it and its data directory, and fail with
+          // a raw ENOENT where that directory cannot be created (issue #799).
+          // Nothing at the path means no persisted state, and an unusable path
+          // is already a failed `database-path-unusable` check, so an empty
+          // in-memory store yields the report without touching the filesystem.
+          // Any other existing entry is opened as before, so its error is
+          // reported rather than masked by an empty store.
+          const nothingPersisted =
+            dbPath !== ':memory:' &&
+            (!pathEntryExists(dbPath) ||
+              environment.findings.some(
+                ({ code }) => code === 'database-path-unusable',
+              ));
           report = await doctorReportInProcess(
             { monitorsDir, workspacePath: workspace },
-            dbPath,
+            nothingPersisted ? ':memory:' : dbPath,
           );
         }
 
@@ -1577,7 +1605,7 @@ export const doctorCommand = new Command('doctor')
         });
 
         for (const { code, detail, remediation } of environment.findings) {
-          if (isDaemonProvenanceMismatch(code)) {
+          if (failsWorkspaceChecks(code)) {
             checks.push({ name: code, status: 'fail', detail, remediation });
           }
         }

@@ -1,6 +1,13 @@
 /** The built command exposes environment evidence in both output formats. */
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -56,4 +63,94 @@ it('prints environment evidence and structured findings from the built CLI', ({
       }),
     ]),
   });
+});
+
+it('diagnoses an uncreatable data root without creating state (issue #799)', ({
+  onTestFinished,
+}) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'doctor-no-share-'));
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
+  const workspace = path.join(home, 'project');
+  mkdirSync(workspace);
+  // `mkdir -p` through a dangling symlink fails with a bare ENOENT.
+  const link = path.join(home, '.local');
+  symlinkSync(path.join(home, 'missing'), link);
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home };
+  delete env['XDG_DATA_HOME'];
+  delete env['AGENTMONITORS_DB'];
+  delete env['AGENTMONITORS_SOCKET'];
+  const run = (args: string[]) =>
+    spawnSync(
+      process.execPath,
+      [cli, 'doctor', '--workspace', workspace, ...args],
+      { cwd: workspace, env, encoding: 'utf8' },
+    );
+
+  const text = run([]);
+  expect(text.stderr).not.toContain('ENOENT');
+  expect(text.stdout).toContain('Error [database-path-unusable]');
+  expect(text.stdout).toContain(`${link} is a symbolic link`);
+  expect(text.stdout).toMatch(/✗ database-path-unusable/);
+  expect(text.stdout).toContain('Summary:');
+  expect(text.status).toBe(1);
+
+  const json = JSON.parse(run(['--json']).stdout);
+  expect(json.error).toBeUndefined();
+  expect(json.environment.findings).toContainEqual(
+    expect.objectContaining({ code: 'database-path-unusable' }),
+  );
+  expect(existsSync(path.join(home, 'missing'))).toBe(false);
+});
+
+it('leaves a missing data root uncreated while reporting (issue #799)', ({
+  onTestFinished,
+}) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'doctor-fresh-home-'));
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
+  const workspace = path.join(home, 'project');
+  mkdirSync(workspace);
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home };
+  delete env['XDG_DATA_HOME'];
+  delete env['AGENTMONITORS_DB'];
+  delete env['AGENTMONITORS_SOCKET'];
+  const result = spawnSync(
+    process.execPath,
+    [cli, 'doctor', '--workspace', workspace],
+    { cwd: workspace, env, encoding: 'utf8' },
+  );
+  expect(result.stderr).not.toContain('ENOENT');
+  expect(result.stdout).toContain('Summary:');
+  expect(result.stdout).not.toContain('database-path-unusable');
+  expect(existsSync(path.join(home, '.local'))).toBe(false);
+});
+
+it('reports a dangling database symlink as a failed check (issue #799)', ({
+  onTestFinished,
+}) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'doctor-dangling-db-'));
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
+  const workspace = path.join(home, 'project');
+  mkdirSync(workspace);
+  const db = path.join(home, 'inbox.db');
+  symlinkSync(path.join(home, 'gone', 'inbox.db'), db);
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    XDG_DATA_HOME: home,
+    AGENTMONITORS_DB: db,
+  };
+  delete env['AGENTMONITORS_SOCKET'];
+  const result = spawnSync(
+    process.execPath,
+    [cli, 'doctor', '--workspace', workspace],
+    { cwd: workspace, env, encoding: 'utf8' },
+  );
+  expect(result.stderr).not.toContain('ENOENT');
+  expect(result.stdout).toContain(`${db} is a symbolic link`);
+  expect(result.stdout).toMatch(/✗ database-path-unusable/);
+  expect(result.stdout).toContain('Summary:');
+  expect(result.status).toBe(1);
 });

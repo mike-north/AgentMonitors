@@ -1,1 +1,2 @@
 **/api-report/*.api.md linguist-generated=true
+apps/agentmonitors/bin/agentmonitors.cjs text eol=lf

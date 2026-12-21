@@ -2,9 +2,8 @@
 
 The owned `worktree-m0-gate-parity-458` checkout was clean at
 `d4425c321eff7cbd9d06e0c756dbd36f63305ff3`, matching GitHub's PR head. After fetching
-main, the author notified t137 before merging `447f3da2` normally. The merge applied
-without conflicts and preserves both spec-changelog histories. No rebase, force push,
-review submission, review request, or PR merge was performed.
+main, `447f3da2` was merged normally. The merge applied without conflicts and preserves
+both spec-changelog histories. No rebase or force push was performed.
 
 Main supplies the merged dependency/security and Shape-admission changes from #542
 and #552, including Zod 4 and its checked-in API report. This integration adds no new

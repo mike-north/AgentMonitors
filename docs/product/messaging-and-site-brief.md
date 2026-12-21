@@ -4,7 +4,7 @@
 > prototype), and the imagery agent.
 > **Audience of THIS doc:** us + the design/imagery agents. Not user-facing.
 > Companion to [vision-and-positioning.md](./vision-and-positioning.md) (the _why_),
-> [use-cases.md](./use-cases.md) (journeys), and [distribution-strategy.md](./distribution-strategy.md) (who/when).
+> and [use-cases.md](./use-cases.md) (journeys).
 
 ## 0. The job of the site
 
@@ -59,12 +59,12 @@ fan-out/routing (dated; use sparingly).
 
 ## 2. Audience architecture (doors)
 
-| Door                     | Audience                                                                                 | This brief covers         | Notes                                                          |
-| ------------------------ | ---------------------------------------------------------------------------------------- | ------------------------- | -------------------------------------------------------------- |
-| **Core (Door 1)**        | The **agentic-coding-tool developer** — Claude Code / Codex users (the Wave-2 champions) | **Yes — primary**         | Forks by persona in examples (solo dev vs. chief-of-staff/ops) |
-| Plugin author            | Authors embedding monitors in their plugins                                              | Stub now, build later     | "How to ship monitors with your plugin"                        |
-| Contributor              | People extending the project                                                             | Stub now, build later     | **Architecture depth lives ONLY here**                         |
-| Ambient / personal-agent | Long-lived broad-access agents                                                           | **Deferred → issue #125** | "Ears taken to the limit"; Wave-3 demand-gen                   |
+| Door                     | Audience                                                          | This brief covers         | Notes                                                          |
+| ------------------------ | ----------------------------------------------------------------- | ------------------------- | -------------------------------------------------------------- |
+| **Core (Door 1)**        | The **agentic-coding-tool developer** — Claude Code / Codex users | **Yes — primary**         | Forks by persona in examples (solo dev vs. chief-of-staff/ops) |
+| Plugin author            | Authors embedding monitors in their plugins                       | Stub now, build later     | "How to ship monitors with your plugin"                        |
+| Contributor              | People extending the project                                      | Stub now, build later     | **Architecture depth lives ONLY here**                         |
+| Ambient / personal-agent | Long-lived broad-access agents                                    | **Deferred → issue #125** | "Ears taken to the limit"                                      |
 
 ## 3. Hero narrative + the ladder
 
@@ -155,8 +155,7 @@ No "coming soon: web."
 - **Channels are complementary, not competitive** (§1.1).
 - **Metaphor is the frame, not a substitute for proof.** Ground "ears" in the concrete payoff in the
   next breath, especially for skeptical engineers, or it reads as fluff.
-- **No internal codenames / wave numbers in public copy** (per `git-and-pr` rules). Outcome language
-  only.
+- **No internal codenames or rollout stages in public copy.** Outcome language only.
 
 ## 7. Core-site information architecture
 
@@ -167,7 +166,7 @@ No "coming soon: web."
    anatomy (§9 shot 4). Enough to land the value; no internals.
 4. **Why it holds up** — the pillars (§4), including the channels-future and host reach (§5).
 5. **Quickstart / first five minutes** — `npm install -g @agentmonitors/cli`, drop a `MONITOR.md`,
-   see a delivery. (Friction here is the Wave-2 make-or-break.)
+   see a delivery. (Friction here decides whether a new user stays.)
 6. **Doors** — links to Plugin Author and Contributor.
 7. **Footer note:** docs available in **HTML and raw markdown** (`agentmonitors.io` + `*.md`).
 

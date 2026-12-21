@@ -94,6 +94,18 @@ function writeMonitor(dir: string, id: string): void {
   );
 }
 
+/**
+ * Replace the watched file's content in one step, as an editor's atomic save
+ * does. `writeFileSync` truncates before it writes, so a daemon tick that
+ * lands between the two reads a real, empty file and materializes it as its
+ * own event; under load that window is wide enough to hit.
+ */
+function replaceWatched(content: string): void {
+  const staged = `${watched}.staged`;
+  writeFileSync(staged, content);
+  renameSync(staged, watched);
+}
+
 afterEach(async () => {
   for (const stop of daemons.splice(0)) await stop();
   rmSync(root, { recursive: true, force: true });
@@ -428,7 +440,7 @@ describe.each([
     const baseline = eventContents();
     const stop = await daemonForRepair();
     // Newer input waits behind the paused retry.
-    writeFileSync(watched, 'v3');
+    replaceWatched('v3');
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect(eventContents()).toEqual(baseline);
 
@@ -464,7 +476,7 @@ describe.each([
     const id = await seedRetry({ keepFault: true });
     const baseline = eventContents();
     const stop = await daemonForRepair();
-    writeFileSync(watched, 'v3');
+    replaceWatched('v3');
 
     const rearmed = await run(repairArgs('rearm', id, '--format', 'text'));
     expect(rearmed.code).toBe(0);
@@ -529,7 +541,7 @@ describe.each([
 
     // The monitor takes newer input, and the event for the same file
     // supersedes the loss.
-    writeFileSync(watched, 'v3');
+    replaceWatched('v3');
     await vi.waitFor(
       () => expect(eventContents()).toEqual([...baseline, 'v3']),
       { timeout: 15_000, interval: 100 },
@@ -766,7 +778,7 @@ describe('monitor retry without a daemon', () => {
     );
     expect(retryRow(id)).toMatchObject({ status: 'pending', attemptCount: 0 });
 
-    writeFileSync(watched, 'v3');
+    replaceWatched('v3');
     // The re-armed retry is due after its first retry delay.
     await new Promise((resolve) => setTimeout(resolve, 2_100));
     const tick = await run([
@@ -1079,7 +1091,7 @@ describe('monitor retry on a retired verify artifact', () => {
     expect(
       doctor.checks.find(({ name }) => name === `monitor:${MONITOR}`)?.status,
     ).not.toBe('fail');
-    writeFileSync(watched, 'v3');
+    replaceWatched('v3');
     await vi.waitFor(
       () => expect(eventContents()).toEqual([...baseline, 'v3']),
       { timeout: 15_000, interval: 100 },

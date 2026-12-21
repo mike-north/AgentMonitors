@@ -228,7 +228,8 @@ export async function readDarwinCommandTerminals(
 /**
  * A delivered SIGKILL alone is not a reap receipt: an uninterruptible process
  * can retain a pending signal. Confirm absence, a changed incarnation, or a
- * terminal zombie/dead state without adding a grace period or more signals.
+ * terminal zombie/dead state from one read, without sending more signals.
+ * Re-reads of a still-running target are the caller's bounded decision.
  * @internal
  */
 export async function readCommandTerminal(

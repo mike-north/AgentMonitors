@@ -22,6 +22,9 @@ delivers signals into your agent sessions automatically.
 Requires **Node.js 24 or later** (`engines.node: >=24`). Node 24 is the version CI tests;
 newer majors are permitted by the range but not yet exercised in CI.
 
+Runs on **macOS and Linux**. Native Windows is not supported; on Windows, install and run it
+inside [WSL 2](https://learn.microsoft.com/windows/wsl/install).
+
 ### 1. Install the CLI
 
 ```bash
@@ -167,20 +170,7 @@ Run `agentmonitors --help` for the full command surface, or see the
 
 Agent Monitors is a pnpm + Nx monorepo.
 
-```bash
-pnpm install
-pnpm build      # build all publishable packages
-pnpm test       # run all package suites (vitest)
-pnpm check      # type-check every package + eslint + prettier
-```
-
-To run the CLI from a source checkout without publishing:
-
-```bash
-git clone https://github.com/mike-north/AgentMonitors.git
-cd AgentMonitors && pnpm install && pnpm build
-alias agentmonitors="node \"$(pwd)/apps/cli/dist/index.cjs\""
-```
+Setup, commands, the pre-push gate and release steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Package                           | Name                                     | Purpose                                          |
 | --------------------------------- | ---------------------------------------- | ------------------------------------------------ |
@@ -194,9 +184,8 @@ alias agentmonitors="node \"$(pwd)/apps/cli/dist/index.cjs\""
 | `agent-plugins/agentmonitors`     | —                                        | The Claude Code plugin (hooks + skill)           |
 | `apps/website`                    | —                                        | Public docs site (agentmonitors.io)              |
 
-Changes affecting a published package's behavior or public types should include a
-[Changeset](https://github.com/changesets/changesets) (`pnpm changeset`). Full contributor guidance
-lives in [CLAUDE.md](CLAUDE.md).
+Changes affecting a published package's behavior or public types need a
+[Changeset](https://github.com/changesets/changesets) (`pnpm changeset`).
 
 ## License
 
