@@ -456,6 +456,28 @@ function buildChecks(
     });
   }
 
+  // 5c. activity after suspension means the recorded process was probably the
+  // wrong one. Activity never ends a suspension, so name what does.
+  const activeWhileSuspended = suspendedLeads.filter(
+    (session) =>
+      session.suspendedAt !== undefined &&
+      session.lastActiveAt > session.suspendedAt,
+  );
+  if (activeWhileSuspended.length > 0) {
+    checks.push({
+      name: 'suspended-session-activity',
+      status: 'idle',
+      detail: `Warning: ${activeWhileSuspended
+        .map(
+          (session) =>
+            `session ${session.id} (host session ${session.hostSessionId}) showed activity at ${session.lastActiveAt.toISOString()}, after it was suspended`,
+        )
+        .join(
+          '; ',
+        )}. It may still be running, with the wrong host process recorded. Its watches stay paused and are retired at expiry. To re-arm them, resume that host session (for Claude Code, \`claude --resume <host session id>\`) so its SessionStart hook registers it again.`,
+    });
+  }
+
   // 6. per-monitor health (criterion 2 rollup embedded in each check line)
   for (const monitor of report.monitors) {
     const name = `monitor:${monitor.id}`;

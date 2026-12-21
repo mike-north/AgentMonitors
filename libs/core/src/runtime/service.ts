@@ -197,6 +197,15 @@ const MAX_RECAP_EVENTS = 10;
 export { isVerifyScratchObjectKey };
 
 /**
+ * Per-session inactivity threshold for a session whose liveness cannot be
+ * verified (002 §6.2 / 007 §4.4): no verified surface with host pid evidence.
+ * It is the interim bound for a host that vanishes without an explicit close.
+ * Distinct from the daemon-wide idle self-termination (002 §10.2). Overridable
+ * through the runtime constructor for deterministic tests.
+ */
+const DEFAULT_SESSION_DORMANCY_MS = 30 * 60 * 1_000;
+
+/**
  * How long a suspended session is kept before the sweep retires it (002
  * §6.3). The expiry is computed once, at suspension, and stored on the session
  * so `session list` advertises exactly what the sweep applies. A fixed time,
@@ -1574,6 +1583,9 @@ export class AgentMonitorRuntime {
     }
   >();
 
+  /** Inactivity bound for sessions of unverifiable liveness (002 §6.2). */
+  private readonly sessionDormancyMs: number;
+
   /** Host-process liveness policy (002 §6.3). */
   private readonly verifiedHostSurfaces: ReadonlySet<string>;
   private readonly readHostProcess: HostAncestryReader;
@@ -1604,7 +1616,9 @@ export class AgentMonitorRuntime {
      */
     private readonly interpretAdapter?: InterpretAdapter,
     /**
-     * Optional runtime tuning. `hostLiveness` sets the host-process liveness
+     * Optional runtime tuning. `sessionDormancyMs` overrides the inactivity
+     * threshold for sessions of unverifiable liveness (002 §6.2).
+     * `hostLiveness` sets the host-process liveness
      * policy (002 §6.3) — tests inject the verified surfaces and a fake process
      * table to exercise suspension deterministically.
      * `deliveryReservationTtlMs` overrides the uncommitted-reservation lifetime
@@ -1612,6 +1626,7 @@ export class AgentMonitorRuntime {
      * deterministically.
      */
     options: {
+      sessionDormancyMs?: number;
       hostLiveness?: HostLivenessOptions;
       deliveryReservationTtlMs?: number;
       /** Supplies delivery eligibility time for previews, diagnosis and claims. */
@@ -1621,6 +1636,8 @@ export class AgentMonitorRuntime {
     } = {},
   ) {
     this.monitorFiles = options.monitorFiles;
+    this.sessionDormancyMs =
+      options.sessionDormancyMs ?? DEFAULT_SESSION_DORMANCY_MS;
     this.verifiedHostSurfaces =
       options.hostLiveness?.verifiedSurfaces ?? VERIFIED_CLAUDE_HOST_SURFACES;
     this.readHostProcess =
@@ -1830,8 +1847,8 @@ export class AgentMonitorRuntime {
       instruction: input.instruction ?? '',
       ...(input.displayName ? { displayName: input.displayName } : {}),
     });
-    // Declaring a watch is session activity, recorded on `lastActiveAt`. It is
-    // bookkeeping only: inactivity never retires a session (002 §6.3).
+    // Declaring a watch is session activity: it resets the inactivity clock of
+    // a session whose liveness cannot be verified (002 §6.2).
     this.store.touchSession(session.id);
     return record;
   }
@@ -1961,18 +1978,20 @@ export class AgentMonitorRuntime {
   }
 
   /**
-   * Session liveness sweep (002 §6.3), run before monitors are evaluated on a
-   * tick. Inactivity is never a signal: only two transitions exist.
+   * Session liveness sweep (002 §6.2–§6.3), run before monitors are evaluated
+   * on a tick.
    *
-   * 1. A suspension that has reached its fixed expiry is retired through the
-   *    same close as an explicit end (ephemeral monitors reaped, accepted
-   *    notify work recorded `discarded-on-retirement`).
-   * 2. An `active` session whose recorded host process is gone, on a verified
-   *    surface, is suspended: its ephemeral monitors stop observing but keep
-   *    their durable state and accepted work. A session with unknown liveness
-   *    (no evidence, an unverified surface, an unreadable process table) is
-   *    never touched.
+   * 1. A suspension that has reached its fixed expiry is retired.
+   * 2. A session whose liveness cannot be verified (no verified surface with
+   *    host pid evidence) goes dormant after {@link sessionDormancyMs} without
+   *    activity, the bound on a host that vanished without an explicit close.
+   * 3. An `active` session on a verified surface is never retired for
+   *    inactivity. It is suspended when its recorded process is gone: its
+   *    ephemeral monitors stop observing but keep their durable state and
+   *    accepted work. An unreadable process table changes nothing.
    *
+   * Both retirements share the explicit close's path (ephemeral monitors
+   * reaped, accepted notify work recorded `discarded-on-retirement`).
    * Returns the owners whose retirement rolled back on malformed notify state.
    */
   private async sweepSessionLiveness(
@@ -1980,14 +1999,12 @@ export class AgentMonitorRuntime {
     workspacePath: string,
   ): Promise<Map<string, InvalidNotifyStateError>> {
     const blockedOwners = new Map<string, InvalidNotifyStateError>();
-    for (const session of this.store.expiredSuspendedSessions(
-      workspacePath,
-      now,
-    )) {
-      // Expiry shares the explicit close's path (status → dormant, ephemeral
-      // monitors reaped, verify artifacts handed cleanup authority, hook state
-      // refreshed). Only an explicit close records an end, so a later resume or
-      // activity can still revive an expired session.
+    for (const session of [
+      ...this.store.expiredSuspendedSessions(workspacePath, now),
+      ...this.sessionsDueForDormancy(now, workspacePath),
+    ]) {
+      // Only an explicit close records an end, so a later resume or activity
+      // can still revive a session retired here.
       try {
         this.retireSession(session.id, now, undefined);
       } catch (error) {
@@ -2001,17 +2018,39 @@ export class AgentMonitorRuntime {
       workspacePath,
     )) {
       const host = session.hostProcess;
-      if (host?.kind !== 'identified') continue;
-      if (
-        host.surface === undefined ||
-        !this.verifiedHostSurfaces.has(host.surface)
-      ) {
+      if (host?.kind !== 'identified' || !this.hasVerifiableHost(session)) {
         continue;
       }
       if (!(await this.hostProcessIsGone(host))) continue;
       this.suspendSession(session.id, host, now);
     }
     return blockedOwners;
+  }
+
+  /** Whether this session's host can be checked by process (002 §6.3). */
+  private hasVerifiableHost(session: AgentSessionRecord): boolean {
+    const host = session.hostProcess;
+    return (
+      host?.kind === 'identified' &&
+      host.surface !== undefined &&
+      this.verifiedHostSurfaces.has(host.surface)
+    );
+  }
+
+  /**
+   * The unverifiable sessions the inactivity bound retires (002 §6.2),
+   * including the recent-declaration exemption, without closing them.
+   */
+  private sessionsDueForDormancy(
+    now: Date,
+    workspacePath: string,
+  ): AgentSessionRecord[] {
+    return this.store
+      .staleActiveSessions(
+        workspacePath,
+        new Date(now.getTime() - this.sessionDormancyMs),
+      )
+      .filter((session) => !this.hasVerifiableHost(session));
   }
 
   /** Whether the recorded process is gone; an unreadable table is not "gone". */
@@ -2363,6 +2402,16 @@ export class AgentMonitorRuntime {
     const ephemeral = monitorId.startsWith(EPHEMERAL_MONITOR_ID_PREFIX);
     if (ephemeral) {
       const declaration = this.store.findEphemeralMonitorById(monitorId);
+      // Tick retires stale owners before querying declarations; persisted
+      // `active` alone is insufficient.
+      if (
+        declaration &&
+        this.sessionsDueForDormancy(now, workspacePath).some(
+          (session) => session.id === declaration.sessionId,
+        )
+      ) {
+        return 'owner-inactive';
+      }
       if (declaration?.status !== 'active') {
         return 'declaration-retired';
       }
@@ -4450,9 +4499,9 @@ export class AgentMonitorRuntime {
     }
     this.assertNoDuplicateIds(result, monitorsDir);
 
-    // Session liveness (002 §6.3): before evaluating anything, suspend sessions
-    // whose verified host process is gone and retire expired suspensions, so a
-    // paused watch never observes below. Inactivity alone never retires a session.
+    // Session liveness (002 §6.2–§6.3): before evaluating anything, retire
+    // stale unverifiable sessions and expired suspensions, and suspend sessions
+    // whose verified host process is gone, so their watches never observe below.
     const blockedOwners = await this.sweepSessionLiveness(now, workspacePath);
     // Verify artifacts whose owner ended without a recorded cleanup gain it
     // before any observation or held work is admitted (002 §2.8, issue #562).

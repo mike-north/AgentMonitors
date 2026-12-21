@@ -463,18 +463,27 @@ describe('suspension and the ended/dormant ordering of 002 §6.1', () => {
   });
 });
 
-describe('unknown liveness is never suspended or retired', () => {
+describe('unverifiable liveness keeps the inactivity bound and is never suspended', () => {
   const longAfter = 90 * DAY_MS;
+  const MINUTE_MS = 60 * 1000;
 
-  async function expectUntouched(
+  async function expectDormantOnlyAfterInactivity(
     w: World,
     sessionId: string,
     { runtime, store }: ReturnType<World['open']>,
   ) {
-    advance(longAfter);
+    advance(29 * MINUTE_MS);
     await runtime.tick(w.dir, w.root);
     expect(store.getSessionById(sessionId).status).toBe('active');
     expect(runtime.listEphemeralMonitors(sessionId)).toHaveLength(1);
+
+    advance(2 * MINUTE_MS);
+    await runtime.tick(w.dir, w.root);
+    const retired = store.getSessionById(sessionId);
+    expect(retired.status).toBe('dormant');
+    expect(retired.suspendedAt).toBeUndefined();
+    expect(retired.endedAt).toBeUndefined();
+    expect(runtime.listEphemeralMonitors(sessionId)).toHaveLength(0);
   }
 
   it('a headless session with no host evidence', async () => {
@@ -487,7 +496,7 @@ describe('unknown liveness is never suspended or retired', () => {
       source: 'versioned',
       scope: {},
     });
-    await expectUntouched(w, session.id, handle);
+    await expectDormantOnlyAfterInactivity(w, session.id, handle);
   });
 
   it('a hook that recorded unknown', async () => {
@@ -506,7 +515,7 @@ describe('unknown liveness is never suspended or retired', () => {
       source: 'versioned',
       scope: {},
     });
-    await expectUntouched(w, session.id, handle);
+    await expectDormantOnlyAfterInactivity(w, session.id, handle);
   });
 
   it('identified evidence from a surface that is not on the trusted list, however it was recorded', async () => {
@@ -521,7 +530,7 @@ describe('unknown liveness is never suspended or retired', () => {
       source: 'versioned',
       scope: {},
     });
-    await expectUntouched(w, session.id, handle);
+    await expectDormantOnlyAfterInactivity(w, session.id, handle);
   });
 
   it('the code-level verified list is empty, and the environment switch does not reach the daemon', async () => {

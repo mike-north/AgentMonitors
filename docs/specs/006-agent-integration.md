@@ -126,7 +126,7 @@ If more high-priority work settles after the lease, the driver includes the pend
 when the rendered reminder still fits. Otherwise it uses the measured reminder.
 
 The channel's sizing preview records session activity when no claim is available
-([002 §6.2](./002-runtime-delivery.md#62-inactivity-does-not-end-a-session-current)). When a running daemon
+([002 §6.2](./002-runtime-delivery.md#62-inactivity-retirement-for-unverifiable-sessions-current)). When a running daemon
 rejects the selected-preview request as unsupported, the channel writes a compatibility
 diagnostic to stderr and uses the legacy preview and bounded reservation calls for that binding.
 

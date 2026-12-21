@@ -15,7 +15,10 @@
  * @see ../../../../docs/specs/005-cli-reference.md §16 step 9
  * @see ../../../../docs/specs/004-validation-testing.md §2.5
  */
-import { expireSuspension } from './session-liveness-test-support.js';
+import {
+  expireSuspension,
+  suspendUntil,
+} from './session-liveness-test-support.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -786,6 +789,54 @@ describe('verify artifact ownership exactness (#562)', () => {
     expect(
       claimedIds(current.runtime.claimDelivery(later.id, 'turn-interruptible')),
     ).toEqual(real.map((event) => event.id));
+  });
+
+  it('treats a suspended owner as present: its artifact is kept and it can still register', async () => {
+    const h = harness();
+    h.writeMonitor({});
+    const current = h.open();
+    const owner = h.lead(current.runtime, `agentmonitors-verify-${RUN}`);
+    ownership.register(current.runtime, {
+      runId: RUN,
+      ownerSessionId: owner.id,
+      workspacePath: h.workspace,
+      objectKey: h.scratch,
+    });
+    suspendUntil(
+      current.store,
+      owner.id,
+      new Date(),
+      new Date(Date.now() + 60 * 60 * 1_000),
+    );
+
+    await current.runtime.tick(h.monitorsDir, h.workspace);
+
+    expect(current.store.getSessionById(owner.id).status).toBe('suspended');
+    const [kept] = current.store.listVerifyArtifacts(h.workspace);
+    expect(kept).toBeDefined();
+    expect(kept?.cleanupRequestedAt ?? undefined).toBeUndefined();
+    expect(
+      current.store.isVerifyArtifactCleanupEffective({
+        workspacePath: h.workspace,
+        monitorId: MONITOR_ID,
+        objectKey: h.scratch,
+      }),
+    ).toBe(false);
+
+    const second = h.lead(current.runtime, `agentmonitors-verify-${OTHER_RUN}`);
+    suspendUntil(
+      current.store,
+      second.id,
+      new Date(),
+      new Date(Date.now() + 60 * 60 * 1_000),
+    );
+    ownership.register(current.runtime, {
+      runId: OTHER_RUN,
+      ownerSessionId: second.id,
+      workspacePath: h.workspace,
+      objectKey: path.join(h.workspace, `agentmonitors-verify-${OTHER_RUN}.md`),
+    });
+    expect(current.store.listVerifyArtifacts(h.workspace)).toHaveLength(2);
   });
 
   it('refuses a key owned by another run, a key without the run identity, and an owner that is not active', () => {

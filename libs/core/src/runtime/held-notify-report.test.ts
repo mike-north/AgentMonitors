@@ -1074,13 +1074,65 @@ it('preserves an active owner and its accepted hold after an interrupted close a
   }
 });
 
-it('never retires a long-quiet owner whose liveness is unknown, and releases its due hold on the next tick', async () => {
+it('diagnoses an already stale owner before the next tick reaps its declaration', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(now);
   const fixture = await ephemeralHold(false);
   const { db, runtime, store, session, monitor, workspace, dir } = fixture;
   try {
+    // Both the last owner activity and declaration precede the full dormancy window.
     vi.setSystemTime(new Date(now.getTime() + 48 * 60 * 60 * 1000));
+    expect(store.getSessionById(session.id).status).toBe('active');
+    expect(store.getEphemeralMonitorById(monitor.id).status).toBe('active');
+    await expectEphemeralBarrier(
+      fixture,
+      runtime,
+      'owner-inactive',
+      'owner is inactive',
+    );
+    const held = store.getMonitorState(monitor.id, workspace).notifyState;
+    expect((await runtime.tick(dir, workspace)).emittedEventIds).toEqual([]);
+    expect(store.getEphemeralMonitorById(monitor.id).status).toBe('reaped');
+    expect(
+      store.getMonitorState(monitor.id, workspace).notifyState,
+    ).toMatchObject({
+      disposition: {
+        disposition: 'discarded-on-retirement',
+        observations: held.pendingDebounce?.observations.length,
+      },
+    });
+  } finally {
+    db.$client.close();
+    vi.useRealTimers();
+  }
+});
+
+it('honors the recent-declaration dormancy exemption in reports and the next tick', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(now);
+  const fixture = await ephemeralHold(false);
+  const { db, runtime, store, session, monitor, workspace, dir } = fixture;
+  try {
+    vi.setSystemTime(new Date(now.getTime() + 31 * 60 * 1000));
+    const recent = runtime.declareEphemeralMonitor({
+      sessionId: session.id,
+      source: 'test-held',
+      scope: {},
+      urgency: 'high',
+    });
+    // Declaration also touches its owner. Backdate activity independently to
+    // model an interrupted activity update, so only the durable declaration
+    // exemption can keep this stale owner active. Native SQLite uses seconds.
+    db.$client
+      .prepare('UPDATE agent_sessions SET last_active_at = ? WHERE id = ?')
+      .run(now.getTime() / 1000, session.id);
+    const owner = store.getSessionById(session.id);
+    expect(owner.status).toBe('active');
+    expect(owner.lastActiveAt.getTime()).toBe(now.getTime());
+    expect(Date.now() - owner.lastActiveAt.getTime()).toBeGreaterThan(
+      30 * 60 * 1000,
+    );
+    expect(recent.createdAt.getTime()).toBe(Date.now());
     const before = db.$client.serialize();
     const input = {
       monitorsDir: dir,

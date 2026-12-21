@@ -55,7 +55,7 @@ agentmonitors events list --session "$SESSION" --unread --format json  # act on 
 agentmonitors events ack --session "$SESSION" --event-ids "$HANDLED_IDS"
 ```
 
-The consumer acknowledges exactly the ids it handled. Unacknowledged events stay unread across runs, so a consumer that crashes before `events ack` sees them again on its next run. A headless session has unknown liveness and is never suspended or retired automatically (002 §6.3); it lasts until `session close`. Re-running `session open` with the same host session id each run resumes the same session. Covered by `apps/cli/src/commands/headless-consumer.integration.test.ts`.
+The consumer acknowledges exactly the ids it handled. Unacknowledged events stay unread across runs, so a consumer that crashes before `events ack` sees them again on its next run. A headless session that is not reopened goes dormant after the inactivity threshold (002 §6.2); re-running `session open` with the same host session id each run resumes the same session and keeps it active. Covered by `apps/cli/src/commands/headless-consumer.integration.test.ts`.
 
 **`monitor history` and `monitor explain` are socket-first but degrade gracefully:** both round-trip the daemon socket when one is reachable, but on a genuine connection failure they fall back to reading the persisted SQLite store **in-process** (via `daemonStatus`-style `createRuntime()` calls — `listObservationHistoryInProcess` / `explainMonitorInProcess` in `runtime-client.ts`). This keeps read-only diagnosis working after `daemon once` with no daemon running (#150). See their sections in §6 for the banner and remediation semantics.
 
@@ -2262,7 +2262,7 @@ The declaration **performs no watching**: it registers intent and returns; the d
 observation/scheduling/notify/persist/project/deliver (PP9/PP10). Its events project into the
 **declaring session only**, never a sibling lead session in the same workspace
 ([007 §4.6](./007-agent-facing-interaction.md)). The monitor is **reaped when its declaring session
-ends** ([002 §6.1](./002-runtime-delivery.md)), or when its suspension expires ([002 §6.3](./002-runtime-delivery.md)); it is paused while the session is suspended, and survives a daemon restart while the
+ends or goes dormant** ([002 §6.2](./002-runtime-delivery.md)), including when a suspension expires ([002 §6.3](./002-runtime-delivery.md)); it is paused while the session is suspended, and survives a daemon restart while the
 session lives ([007 §4.4](./007-agent-facing-interaction.md)); `watch cancel` reaps it immediately and
 only the owning session may cancel it. `watch <source>` is the default action, so `agentmonitors watch
 schedule --session … --scope …` and `agentmonitors watch declare schedule …` are equivalent. (A
@@ -2689,9 +2689,10 @@ keeps its existing validation failure and the hold's reason names definition
 repair as a prerequisite for release. Diagnosis never releases or edits a hold.
 An active ephemeral declaration supplies its definition without a file. Both
 commands use the barrier classification in 002 §10.7 and preserve the same reason
-in text and JSON. Eligibility applies the active workspace/global declaration
+in text and JSON. Eligibility first applies tick's dormancy predicate, including
+its recent-declaration exemption, then the active workspace/global declaration
 query. A suspended owner gets `releaseBarrier: "owner-suspended"` (the work is kept and
-releases after a resume). An ended owner gets
+releases after a resume). An inactive owner, including one already due for reaping, gets
 `releaseBarrier: "owner-inactive"`: no future tick releases this work under that
 owner, and no definition file exists to edit. An unavailable source gets
 `"source-unavailable"` and asks to restore its registration. A cancelled/reaped

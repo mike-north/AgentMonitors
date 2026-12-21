@@ -16,6 +16,7 @@ import {
   lt,
   lte,
   ne,
+  notExists,
   notLike,
   or,
   sql,
@@ -1274,6 +1275,65 @@ export class RuntimeStore {
       )
       .run();
     return active.map((record) => record.id);
+  }
+
+  /**
+   * The `active` sessions for `workspacePath` (plus global) that have gone
+   * dormant by inactivity (002 §6.2 / 007 §4.4 per-session dormancy trigger).
+   * Used by the runtime to transition them to `dormant` and reap their ephemeral
+   * monitors.
+   *
+   * A session's effective last-activity is the later of its `lastActiveAt` and
+   * its newest active ephemeral monitor's declaration time: declaring a watch is
+   * itself activity, so a session with an ephemeral monitor declared **after**
+   * `staleBefore` is NOT stale even if `lastActiveAt` is older. Concretely, a
+   * session that declares a watch and
+   * then blocks on one long tool call (emitting no hooks) keeps its watches for
+   * at least one dormancy window past the declaration, instead of being reaped
+   * mid-wait and silently losing the finishing event. A crashed session stops
+   * declaring, so its newest declaration ages out and cleanup still bounds.
+   *
+   * The runtime applies this only to sessions whose host cannot be verified by
+   * process (002 §6.2); see `AgentMonitorRuntime.sessionsDueForDormancy`.
+   */
+  staleActiveSessions(
+    workspacePath: string | null,
+    staleBefore: Date,
+  ): AgentSessionRecord[] {
+    const internalDb = asInternalDb(this.db);
+    return internalDb
+      .select()
+      .from(agentSessions)
+      .where(
+        and(
+          eq(agentSessions.status, 'active'),
+          workspacePath == null
+            ? isNull(agentSessions.workspacePath)
+            : or(
+                eq(agentSessions.workspacePath, workspacePath),
+                isNull(agentSessions.workspacePath),
+              ),
+          lte(agentSessions.lastActiveAt, staleBefore),
+          // Exempt a session that declared a watch within the dormancy window:
+          // an active ephemeral monitor with `created_at > staleBefore` means the
+          // session was active (declared) more recently than `lastActiveAt`
+          // records, so it is not yet dormant (see method doc).
+          notExists(
+            internalDb
+              .select({ one: sql`1` })
+              .from(ephemeralMonitors)
+              .where(
+                and(
+                  eq(ephemeralMonitors.sessionId, agentSessions.id),
+                  eq(ephemeralMonitors.status, 'active'),
+                  gt(ephemeralMonitors.createdAt, staleBefore),
+                ),
+              ),
+          ),
+        ),
+      )
+      .all()
+      .map(rowToSession);
   }
 
   /**
@@ -3776,7 +3836,8 @@ export class RuntimeStore {
             `Cannot register a verify artifact: owner session "${input.ownerSessionId}" was not found.`,
           );
         }
-        if (owner.status !== 'active') {
+        // A suspended owner is still present: suspension keeps durable state.
+        if (owner.status === 'dormant') {
           throw new Error(
             `Cannot register a verify artifact: owner session "${input.ownerSessionId}" is not active.`,
           );
@@ -3888,7 +3949,8 @@ export class RuntimeStore {
 
   /**
    * Registered artifacts still without recorded cleanup whose owner session is
-   * missing or no longer active, for one workspace. The partial index keeps
+   * missing or dormant (a suspended owner is still present, 002 §6.3), for one
+   * workspace. The partial index keeps
    * this to the few in-flight rows; retired rows are never scanned.
    */
   verifyArtifactsAwaitingCleanup(
@@ -3906,7 +3968,7 @@ export class RuntimeStore {
         and(
           eq(verifyArtifacts.workspacePath, workspacePath),
           isNull(verifyArtifacts.cleanupRequestedAt),
-          or(isNull(agentSessions.id), ne(agentSessions.status, 'active')),
+          or(isNull(agentSessions.id), eq(agentSessions.status, 'dormant')),
         ),
       )
       .all()
@@ -3933,7 +3995,7 @@ export class RuntimeStore {
   /**
    * Whether cleanup authority is in effect for this exact artifact: it is
    * registered for this workspace, monitor and key, and either cleanup was
-   * recorded or its owner session is missing or no longer active. An
+   * recorded or its owner session is missing or dormant. An
    * unregistered key, even one that looks like a verify scratch path, never
    * has authority.
    */
@@ -3958,7 +4020,7 @@ export class RuntimeStore {
           or(
             isNotNull(verifyArtifacts.cleanupRequestedAt),
             isNull(agentSessions.id),
-            ne(agentSessions.status, 'active'),
+            eq(agentSessions.status, 'dormant'),
           ),
         ),
       )

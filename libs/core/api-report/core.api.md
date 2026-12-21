@@ -14,6 +14,7 @@ export class AgentMonitorRuntime {
     constructor(store: RuntimeStore, registry: SourceRegistry, adapters?: AgentRuntimeAdapter[],
     interpretAdapter?: InterpretAdapter | undefined,
     options?: {
+        sessionDormancyMs?: number;
         hostLiveness?: HostLivenessOptions;
         deliveryReservationTtlMs?: number;
         deliveryDecisionNow?: () => Date;
@@ -1994,6 +1995,7 @@ export class RuntimeStore {
         outcome: 'skipped' | 'verify-artifact-cleanup';
         retry: MaterializationRetryRecord;
     };
+    staleActiveSessions(workspacePath: string | null, staleBefore: Date): AgentSessionRecord[];
     // (undocumented)
     status(): RuntimeStatus;
     suspendSession(sessionId: string, judged: {

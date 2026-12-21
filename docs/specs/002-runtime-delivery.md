@@ -1851,13 +1851,13 @@ under a different name, preserving any dependents, then reopen the database.
 Rows written through the removed `InboxService` API stay in the archive with their original
 lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
 
-Migration 6 appends the host-process evidence columns of [§6.3](#63-session-liveness-by-host-process-and-suspension-current)
+Migration 6 appends the host-process evidence columns of [§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)
 to `agent_sessions` (`host_process_kind`, `host_process_pid`, `host_process_start_time`,
 `host_process_detail`, `host_process_observed_at`). Every existing session keeps `NULL` in all five:
 no hook has recorded evidence for it. Verified by the `host-process evidence migration` case in
 `libs/core/src/storage/db.migration.test.ts`.
 
-Migration 7 appends the suspension columns of [§6.3](#63-session-liveness-by-host-process-and-suspension-current)
+Migration 7 appends the suspension columns of [§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)
 to `agent_sessions` (`host_process_surface`, `suspended_at`, `suspension_expires_at`). Existing
 sessions keep `NULL` in all three: none is suspended. Verified by the migration cases in
 `libs/core/src/storage/db.migration.test.ts` and `db.released-shapes.test.ts`.
@@ -2691,9 +2691,9 @@ authorizes a reopen.
 - Delivery activity (a claim or a non-passive reservation) returns a `dormant` session that has no
   recorded end to `active` (issue #536: a hooks-only session that is still prompting is not dormant).
   It never reactivates an ended session, and it never ends a suspension: only a registration does
-  ([§6.3](#63-session-liveness-by-host-process-and-suspension-current)).
-- Retiring an expired suspension (§6.3) does not record an end, so later activity or attach may
-  resume the session. Its reaped ephemeral monitors stay reaped.
+  ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)).
+- Dormancy by inactivity (§6.2) and retiring an expired suspension (§6.3) do not record an end, so
+  later activity or attach may resume the session. Its reaped ephemeral monitors stay reaped.
 
 Verified: `libs/core/src/runtime/store.ts` — `openSession()`, `endSession()`, `touchSession()`;
 `libs/core/src/runtime/service.ts` — `closeSession()`; schema migration 5 in
@@ -2702,41 +2702,55 @@ Verified: `libs/core/src/runtime/store.ts` — `openSession()`, `endSession()`, 
 explicitly ended session when recovery restarts the daemon" in
 `apps/cli/src/commands/delivery-liveness.integration.test.ts`.
 
-### 6.2 Inactivity does not end a session (_current_)
+### 6.2 Inactivity retirement for unverifiable sessions (_current_)
 
-> **Status: current** (Refs #396). Replaces the per-session dormancy-by-inactivity trigger added
-> for #312, which made a session `dormant` after 30 minutes without a hook or claim and reaped its
-> ephemeral monitors. That trigger is removed. Inactivity does not show that a session has gone: an
-> agent may legitimately wait, with no hook activity, until a delivery arrives and then act on it.
+> **Status: current** (Refs #312, #396). This is the interim bound for a session whose liveness
+> cannot be verified, which today is every session, because no host surface is verified
+> ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttargettarget)). Inactivity does not
+> show that a session has gone, so a session on a verified surface is exempt.
 
 §6.1 makes a session dormant on an **explicit** close (the `session close` verb, driven by the host's
-session-end hook). A session that goes away without one is handled by [§6.3](#63-session-liveness-by-host-process-and-suspension-current):
-host loss suspends it, and a suspension that is never resumed expires.
+session-end hook). A session can also go away **without** an explicit close: the host is killed or
+panics, or the end hook never fires. A session is **unverifiable** when it lacks `identified`
+host-process evidence from a verified surface (no evidence, `unknown`, or an unverified surface).
+For those sessions:
 
-- `lastActiveAt` still advances when a session is opened/resumed, touched by a delivery claim or
-  reservation, or declares a watch. It is bookkeeping for display; **no code path** makes a session
-  dormant, suspends it or reaps its ephemeral monitors because of it.
-- The `DEFAULT_SESSION_DORMANCY_MS` constant, the `sessionDormancyMs` constructor option and the
-  store's stale-session query are removed.
-- A session with **unknown liveness** (a headless `session open`, a hook that recorded `unknown`, or
-  a host surface that is not verified, which today includes every Claude surface) is kept until an
-  explicit end. It is never suspended or retired automatically.
-- This remains distinct from the daemon-wide idle self-termination of
-  [§10.2](#102-daemon-run--continuous-loop--unix-socket-server).
+- `lastActiveAt` advances whenever the session is opened/resumed ([§6.1](#61-session-identity)),
+  touched by a delivery claim or reservation, or declares a watch. The channel also requests
+  activity updates on idle sizing previews ([§10.5](#105-exposed-socket-commands)).
+- On each tick, **before** evaluating monitors, the runtime transitions every unverifiable `active`
+  session in the ticked workspace whose `lastActiveAt` is at or before
+  `now − DEFAULT_SESSION_DORMANCY_MS` (default **30 minutes**), and which declared no still-active
+  watch within that window, to `status = 'dormant'` (setting `dormantAt`), via the same path as an
+  explicit close. Its **ephemeral monitors** are reaped
+  ([007 §4.4](./007-agent-facing-interaction.md)), so a vanished session cannot keep firing watches
+  or keep the daemon alive indefinitely ([008 §8](./008-reliability-process-hygiene.md)).
+- If retirement encounters malformed notify state, the tick **MUST** report the affected monitor and
+  workspace, roll back that owner's retirement, and skip its ephemeral evaluations for that tick.
+  Other owners can retire and other monitors can proceed. Verified by
+  `persisted-json-columns.test.ts`.
+- This is a **per-session** transition and **MUST NOT** be conflated with the daemon-wide idle
+  self-termination of [§10.2](#102-daemon-run--continuous-loop--unix-socket-server). A resuming
+  session (`openSession` with the same `(adapter, hostSessionId)`) becomes `active` again with a
+  fresh `lastActiveAt`, but ephemeral monitors reaped during dormancy are **not** resurrected.
 
-Verified: `libs/core/src/runtime/service.ts` (no dormancy constant; `tick()` runs
-`sweepSessionLiveness()` only). Proven by `libs/core/src/runtime/host-liveness.test.ts`
-(a live host delivers after six hours of fake-clock quiet; unknown liveness survives ninety days) and
-`never retires a session for inactivity alone` in `libs/core/src/runtime/ephemeral-monitors.test.ts`.
+The threshold is overridable in-process (the `AgentMonitorRuntime` constructor's
+`sessionDormancyMs` option) for deterministic tests.
 
-### 6.3 Session liveness by host process, and suspension (_current_)
+Verified: `libs/core/src/runtime/service.ts` (`sweepSessionLiveness()`, `sessionsDueForDormancy()`);
+`libs/core/src/runtime/store.ts` (`staleActiveSessions()`). Proven by the dormancy cases in
+`libs/core/src/runtime/ephemeral-monitors.test.ts` and `host-liveness.test.ts`.
 
-> **Status: current** (Refs #396). Replaces the inactivity trigger of [§6.2](#62-inactivity-does-not-end-a-session-current).
-> Recording host-process evidence (step 1), suspension on host loss, re-arming on resume, expiry and
-> the removal of the inactivity reap (steps 2 and 3) are all current. They apply only to a session
-> on a **verified** host surface; today none is, so no session is suspended in a released build.
+### 6.3 Session liveness by host process, and suspension (_current/target_)
 
-A session is **alive while its host process is alive**. Activity, or its absence, is never a
+> **Status: current** for recording host-process evidence (step 1). The suspension, resume and
+> expiry mechanics (Refs #396) are implemented and tested, but **inert**: they apply only to a
+> session on a **verified** host surface, and no surface is verified. Behavior of a released build
+> under them is therefore **target**; every session follows
+> [§6.2](#62-inactivity-retirement-for-unverifiable-sessions-current). The `Verified:` references
+> below prove the mechanics with an injected verified surface.
+
+On a verified surface, a session is **alive while its host process is alive**. There, activity, or its absence, is never a
 liveness signal.
 
 - **Liveness evidence.** When a session is opened or resumed, the adapter records the identity of
@@ -2768,14 +2782,13 @@ liveness signal.
   reaped and accepted notify work is recorded `discarded-on-retirement`
   ([§6.4](#64-held-notify-work-when-an-ephemeral-declaration-retires-or-suspends-currenttarget)).
   This is the owner's choice of a fixed time over a count cap. The daemon has no setting for it yet.
-- **Unknown liveness.** If the adapter cannot identify a host process, the session's ephemeral
-  monitors are kept until an explicit end. The runtime **MUST NOT** fall back to an inactivity timer,
-  and never suspends or retires such a session automatically. A session has unknown liveness when it
-  has no evidence (headless `session open`), when its hook recorded `unknown`, when its recorded
-  surface is not on the trusted list, or when the process table cannot be read at the check.
+- **Unknown liveness.** A session with no evidence (headless `session open`), an `unknown` record or
+  an unverified surface is never suspended. It is bounded by
+  [§6.2](#62-inactivity-retirement-for-unverifiable-sessions-current) instead. On a verified surface,
+  a process table that cannot be read at the check changes nothing.
 
-**The check (current).** On each tick, before monitors are evaluated, the runtime (1) retires
-suspensions past their expiry, then (2) for each `active` session whose evidence is `identified`
+**The check (inert until a surface is verified).** On each tick, before monitors are evaluated, the
+runtime (1) retires suspensions past their expiry and stale unverifiable sessions (§6.2), then (2) for each `active` session whose evidence is `identified`
 **and** whose recorded `surface` is on the daemon's own verified list, reads that process. A process
 that is absent, or present with a different start identity, is gone; the session becomes `suspended`
 (`suspendedAt`, `suspension_expires_at` set) and the poll admissions of its ephemeral monitors are
@@ -2858,7 +2871,8 @@ alive. Its durable state survives the daemon stopping, and a resume re-arms it.
 
 ### 6.4 Held notify work when an ephemeral declaration retires or suspends (_current/target_)
 
-> **Status: current** for cancellation, explicit end, suspension and expiry of a suspension (#667, #636).
+> **Status: current** for cancellation, explicit end and inactivity retirement (#667). Suspension and
+> expiry of a suspension (#636) are implemented but inert until a host surface is verified (§6.3).
 
 Notify work that the runtime has accepted for an ephemeral monitor, such as a debounce batch or a
 rollup window, **MUST NOT** be held indefinitely or discarded silently when the declaration stops
@@ -2868,12 +2882,13 @@ being evaluated.
   disposition `discarded-on-cancel` at the moment of cancellation. The session asked to stop
   watching, so the work is not delivered after the cancel. The disposition is durable and appears in
   `monitor explain` and `doctor`.
-- **Suspension (current, #636)** ([§6.3](#63-session-liveness-by-host-process-and-suspension-current)): the held work
+- **Suspension (inert until a surface is verified, #636)** ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)): the held work
   is kept with its original acceptance and timing. On resume it is released through the normal
   notify timing. A deadline that passed while suspended releases on the first tick after resume.
-- **Explicit session end (current)**: `closeSession` records `discarded-on-retirement`, visible in the
-  same way as cancellation. There is no inactivity reap (§6.2).
-- **Expiry retiring a suspended session (current, #636)** records `discarded-on-retirement`.
+- **Explicit session end and inactivity reap (current)**: `closeSession` and the inactivity reap of
+  unverifiable sessions (§6.2) record `discarded-on-retirement`, visible in the same way as
+  cancellation.
+- **Expiry retiring a suspended session (inert until a surface is verified, #636)** records `discarded-on-retirement`.
 - After a cancellation, an explicit end or a retirement, no "held" entry may remain for the retired
   declaration in `doctor` or `monitor explain`. Suspension is not retirement, so its held work stays
   visible as held.
@@ -3372,7 +3387,7 @@ keeps the line). The session's marker is removed when the daemon answers that se
 
 **Known limit (_current_).** A `SessionEnd` hook never writes to a daemon on another protocol
 version (§10.4), so an end that arrives while an incompatible daemon is still running is dropped.
-The session stays active until the idle reaper (§6.2) makes it dormant. Recording the end for a
+The session stays active until the inactivity reap (§6.2) makes it dormant. Recording the end for a
 later compatible daemon would need a version-safe pending-end store; that is not built.
 
 `session start` starts the workspace's configured endpoint, as before, then opens the session with
@@ -3690,7 +3705,7 @@ Both report methods expose the first known prerequisite as `releaseBarrier`:
 | `definition-rejected` | Missing/unreadable/ambiguous persistent definition, invalid persistent scope or schedule, or duplicate ids aborting the tick; fix the definition.                                                                                             |
 | `source-unavailable`  | Registry resolution fails; restore the source registration.                                                                                                                                                                                   |
 | `owner-inactive`      | The active-declaration query excludes its ended/missing owner; no tick releases this batch under that owner and there is no file to edit.                                                                                                     |
-| `owner-suspended`     | The owner is suspended for host loss ([§6.3](#63-session-liveness-by-host-process-and-suspension-current)). The batch is kept and releases under its notify policy after a resume; it is discarded if the suspension expires.                 |
+| `owner-suspended`     | The owner is suspended for host loss ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)). The batch is kept and releases under its notify policy after a resume; it is discarded if the suspension expires.           |
 | `declaration-retired` | Legacy or inconsistent state has held envelopes with an absent/reaped declaration. Retirement consumes holds and admission checks declaration/owner liveness under the same SQLite writer lock (§6.4), preventing new holds after retirement. |
 | `workspace-mismatch`  | An active declaration and owner do not belong to the requested workspace/global query; inspect the declaring workspace.                                                                                                                       |
 | `declaration-invalid` | An ephemeral definition cannot rebuild or pass scope/schedule validation; restore a compatible source or declare a replacement, which does not release the original batch.                                                                    |
@@ -3763,7 +3778,7 @@ with the daemon connection error.
 > and every worktree a host opens gets its own daemon, and idle reaping is the only thing that stops
 > them piling up. Reaping then stops monitoring that a person still relies on (issue #808).
 >
-> **Depends on** [§6.3](#63-session-liveness-by-host-process-and-suspension-current) (Refs #396):
+> **Depends on** [§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget) (Refs #396):
 > workspace detach below needs host-process liveness, so this lands after it.
 
 **Property.** At most one daemon runs for each user and data root (`XDG_DATA_HOME ?? ~/.local/share`)
@@ -3853,7 +3868,7 @@ previous minor release.
   on a signal, `daemon stop` or a drain-and-restart, and logs why and when, as in
   [§10.2](#102-daemon-run--continuous-loop--unix-socket-server).
 - Idle handling moves down to the workspace. A workspace stays attached and ticking while it has a
-  live session ([§6.3](#63-session-liveness-by-host-process-and-suspension-current)), a session whose
+  live session ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)), a session whose
   liveness is unknown, such as a headless `session open`, or a live channel lease. It detaches,
   stopping its ticks and closing its database, `reapAfterMs` after the last of those ends. Detaching
   logs the workspace, the time and the reason. A later request reattaches it, and each source resumes

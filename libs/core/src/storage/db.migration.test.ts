@@ -519,7 +519,7 @@ function versionOneClient(dbPath: string): Database.Database {
 }
 
 describe('workspace schema ledger (002 §3.2)', () => {
-  it('commits all five migrations on a fresh database and reopens without schema changes', () => {
+  it('commits every migration on a fresh database and reopens without schema changes', () => {
     const filename = tempDbPath();
     const first = migrationClient(filename);
     expect(recordedMigrationVersions(first)).toEqual([1, 2, 3, 4, 5, 6, 7]);
