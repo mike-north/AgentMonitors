@@ -2871,8 +2871,9 @@ alive. Its durable state survives the daemon stopping, and a resume re-arms it.
 
 ### 6.4 Held notify work when an ephemeral declaration retires or suspends (_current/target_)
 
-> **Status: current** for cancellation, explicit end and inactivity retirement (#667). Suspension and
-> expiry of a suspension (#636) are implemented but inert until a host surface is verified (§6.3).
+> **Status: current** for cancellation, explicit end and inactivity retirement (#667). The
+> suspension and expiry rules (#636) are implemented and verified with an injected verified surface,
+> but **inert** in a released build until a host surface is verified (§6.3).
 
 Notify work that the runtime has accepted for an ephemeral monitor, such as a debounce batch or a
 rollup window, **MUST NOT** be held indefinitely or discarded silently when the declaration stops
@@ -2884,11 +2885,18 @@ being evaluated.
   `monitor explain` and `doctor`.
 - **Suspension (inert until a surface is verified, #636)** ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)): the held work
   is kept with its original acceptance and timing. On resume it is released through the normal
-  notify timing. A deadline that passed while suspended releases on the first tick after resume.
+  notify timing. A deadline that passed while suspended releases on the first tick after resume,
+  ahead of and separate from what that tick newly observes. A rollup batch has no deadline of its
+  own: it releases at its next window, as §4.4 requires, and a window that passed while suspended
+  is not replayed. An ephemeral declaration carries urgency only ([007 §4](./007-agent-facing-interaction.md)),
+  so the one hold a released build can create for it is the high-urgency debounce (§4.1).
 - **Explicit session end and inactivity reap (current)**: `closeSession` and the inactivity reap of
   unverifiable sessions (§6.2) record `discarded-on-retirement`, visible in the same way as
   cancellation.
-- **Expiry retiring a suspended session (inert until a surface is verified, #636)** records `discarded-on-retirement`.
+- **Expiry retiring a suspended session (inert until a surface is verified, #636)** records
+  `discarded-on-retirement`. The retirement re-reads the session inside its write transaction: a
+  session resumed since the sweep listed it keeps its watches and held work. Events already
+  materialized stay unread; retirement neither claims nor acknowledges them.
 - After a cancellation, an explicit end or a retirement, no "held" entry may remain for the retired
   declaration in `doctor` or `monitor explain`. Suspension is not retirement, so its held work stays
   visible as held.
@@ -2920,6 +2928,9 @@ Verified: `libs/core/src/runtime/service.ts` — `discardRetiringNotifyWork`,
 `libs/core/src/runtime/notify-admission-lifetime.test.ts` — both hold kinds across all three
 retirement paths (the third is suspension expiry), write-failure rollback, queued evaluations and separate-connection observations,
 writer-lock liveness checks, expired-owner refusal, no later emission, and database reopen;
+`libs/core/src/runtime/suspended-held-work.test.ts` — both hold kinds suspended by the real sweep
+across restarts, released once after a resume with the original acceptance or discarded at expiry,
+unread events kept, and a resume that wins over a stale expiry list;
 `libs/core/src/runtime/held-notify-report.test.ts` — cancelled receipt diagnosis after reopen
 and interrupted-close atomicity, plus real-hold diagnosis beside an existing receipt.
 

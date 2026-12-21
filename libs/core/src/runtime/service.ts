@@ -1683,12 +1683,19 @@ export class AgentMonitorRuntime {
     sessionId: string,
     now: Date,
     end: { endedAt: Date | undefined } | undefined,
+    stillDue?: () => boolean,
   ): AgentSessionRecord {
     // Commit owner liveness, declaration retirement and accepted-work accounting
     // together. Failure leaves the owner and every held envelope recoverable.
     const retired = runRuntimeTransaction(this.store, () => {
       const ephemerals = this.store.listEphemeralMonitorsForSession(sessionId);
       let session: AgentSessionRecord;
+      // A sweep's list of due sessions can predate a resume on another
+      // connection. That resume wins: its watches and held work stay.
+      if (stillDue && !stillDue()) {
+        session = this.store.getSessionById(sessionId);
+        return { session, ephemerals, applied: false };
+      }
       if (end) {
         const result = this.store.endSession(sessionId, end.endedAt);
         // A stale end leaves the newer registration and its watches alone.
@@ -1999,14 +2006,18 @@ export class AgentMonitorRuntime {
     workspacePath: string,
   ): Promise<Map<string, InvalidNotifyStateError>> {
     const blockedOwners = new Map<string, InvalidNotifyStateError>();
+    const expired = this.store.expiredSuspendedSessions(workspacePath, now);
     for (const session of [
-      ...this.store.expiredSuspendedSessions(workspacePath, now),
+      ...expired,
       ...this.sessionsDueForDormancy(now, workspacePath),
     ]) {
+      const stillSuspended = expired.includes(session)
+        ? () => this.store.getSessionById(session.id).status === 'suspended'
+        : undefined;
       // Only an explicit close records an end, so a later resume or activity
       // can still revive a session retired here.
       try {
-        this.retireSession(session.id, now, undefined);
+        this.retireSession(session.id, now, undefined, stillSuspended);
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
         // The close transaction rolled back for this owner. Its watches stay
