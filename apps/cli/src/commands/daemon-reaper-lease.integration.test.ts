@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   rmSync,
   writeFileSync,
+  appendFileSync,
   chmodSync,
   readdirSync,
   statSync,
@@ -12,7 +13,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHANNEL_DELIVERY_ID_META_KEY } from '@agentmonitors/core';
+import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
+import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import { writeLocalState } from '../local-state.js';
 
 /**
@@ -337,6 +343,74 @@ describe('daemon reaper heartbeat lease (issue #435 Option A)', () => {
       await daemon.waitForExit(5_000);
     }
   }, 30_000);
+
+  it('a REAL idle channel server keeps the daemon alive past the reap window, then pushes the next event (issue #435 end-to-end)', async () => {
+    const daemon = await startDaemon();
+    const hostSessionId = 'real-idle-listener';
+    // The session goes idle: no hooks fire, so only the channel server's own
+    // heartbeat (written by a real `channel serve` process) can protect the
+    // daemon.
+    openThenCloseSession(hostSessionId);
+    // The host's transcript is the push-confirmation evidence: the channel
+    // only pushes once it can confirm a delivery there, as Claude Code does.
+    vi.stubEnv('XDG_DATA_HOME', dataHome);
+    const transcript = path.join(workspace, `${hostSessionId}.jsonl`);
+    writeFileSync(transcript, '');
+    recordHostTranscriptPath(hostSessionId, transcript);
+    const messages: string[] = [];
+    const client = new Client({ name: 'reap-lease-host', version: '1.0.0' });
+    client.fallbackNotificationHandler = async ({ method, params }) => {
+      if (method !== 'notifications/claude/channel') return;
+      const { content, meta } = params as {
+        content: string;
+        meta: Record<string, string>;
+      };
+      messages.push(content);
+      const id = meta[CHANNEL_DELIVERY_ID_META_KEY];
+      if (id) {
+        appendFileSync(transcript, channelTranscriptLine(hostSessionId, id));
+      }
+    };
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        CLI_PATH,
+        'channel',
+        'serve',
+        '--host-session-id',
+        hostSessionId,
+        '--workspace',
+        workspace,
+        '--socket',
+        socketPath,
+        '--poll-ms',
+        '200',
+      ],
+      env: { ...(process.env as Record<string, string>), ...env },
+      stderr: 'pipe',
+    });
+    try {
+      await client.connect(transport);
+      // 5x the reap window with no hook activity at all. Without the lease
+      // the daemon exits here and nothing can ever be pushed.
+      const exit = await daemon.waitForExit(5_000);
+      expect(
+        exit,
+        'daemon must outlive the reap window while a real channel server is attached',
+      ).toBeNull();
+
+      writeFileSync(path.join(workspace, 'watched.txt'), 'changed', 'utf-8');
+      await expect
+        .poll(() => messages.length, { timeout: 15_000, interval: 200 })
+        .toBeGreaterThanOrEqual(1);
+      expect(messages.join('\n')).toContain('Monitored changes are pending');
+    } finally {
+      vi.unstubAllEnvs();
+      await client.close().catch(() => undefined);
+      daemon.stop();
+      await daemon.waitForExit(5_000);
+    }
+  }, 40_000);
 
   it('a STALE channel heartbeat does not suppress reaping — the lease has expired', async () => {
     const daemon = await startDaemon();
