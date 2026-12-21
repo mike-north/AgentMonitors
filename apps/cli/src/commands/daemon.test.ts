@@ -715,6 +715,78 @@ describe('runLoop — channel lease deadlines', () => {
     },
   );
 
+  it('keeps a channel whose alias is restored and refreshed while another lookup is pending (issue #776)', async () => {
+    const pollIntervalMs = 1_014;
+    const scanStartsAt = 69_966;
+    const refreshAt = 69_976;
+    const lookupDeadlineAt = scanStartsAt + 50;
+
+    await withDormantSession(
+      async ({ stoppedAt, workspacePath, socketPath }) => {
+        const workspaceAlias = path.join(workspacePath, 'workspace-alias');
+        const elsewhere = path.join(workspacePath, 'elsewhere');
+        const stalledWorkspace = path.join(workspacePath, 'stalled-workspace');
+        mkdirSync(elsewhere);
+        fs.symlinkSync(workspacePath, workspaceAlias, 'junction');
+        const { promise: pending, resolve } = Promise.withResolvers<string>();
+        let aliasRestored = false;
+        let rejectedAt: number | undefined;
+        let stalledAt: number | undefined;
+        vi.spyOn(fsPromises, 'realpath').mockImplementation(async (value) => {
+          if (performance.now() === scanStartsAt) {
+            // The alias points elsewhere when this scan resolves it.
+            if (value === workspaceAlias && !aliasRestored) {
+              rejectedAt = performance.now();
+              return fs.realpathSync.native(elsewhere);
+            }
+            // A later lookup in the same batch is still pending at the restore.
+            if (value === stalledWorkspace) {
+              stalledAt = performance.now();
+              return pending;
+            }
+          }
+          return fs.realpathSync.native(value);
+        });
+        const refresh = () =>
+          writeTransportHeartbeat({
+            transport: 'channel',
+            workspacePath: workspaceAlias,
+            socketPath,
+            hostSessionId: 'dormant-session',
+            startedAt: new Date(start),
+          });
+
+        try {
+          expect(refresh()).toBeDefined();
+          // An expired record keeps its own lookup from protecting the session.
+          expect(
+            writeTransportHeartbeat({
+              transport: 'channel',
+              workspacePath: stalledWorkspace,
+              socketPath: path.join(stalledWorkspace, 'daemon.sock'),
+              hostSessionId: 'stalled-workspace',
+              now: new Date(start - 2 * protectionMs),
+            }),
+          ).toBeDefined();
+          await vi.advanceTimersByTimeAsync(refreshAt);
+          expect(rejectedAt).toBe(scanStartsAt);
+          expect(stalledAt).toBe(scanStartsAt);
+          aliasRestored = true;
+          expect(refresh()?.updatedAt).toBe(
+            new Date(start + refreshAt).toISOString(),
+          );
+          await vi.advanceTimersByTimeAsync(lookupDeadlineAt - refreshAt);
+          expect(stoppedAt()).toBeUndefined();
+          await vi.advanceTimersByTimeAsync(pollIntervalMs);
+          expect(stoppedAt()).toBeUndefined();
+        } finally {
+          resolve(stalledWorkspace);
+        }
+      },
+      pollIntervalMs,
+    );
+  });
+
   it('checks for a new heartbeat written during binding resolution before stopping', async () => {
     await withDormantSession(
       async ({ write, stoppedAt, workspacePath, socketPath }) => {

@@ -2288,7 +2288,9 @@ is attached, even after the session it serves has gone dormant. The reaping cont
   runs out or the helper pool refuses admission. For example, a slow unrelated alias can use
   most of the batch time while a fresh heartbeat for a later alias still protects its session.
   The reaper uses the same binding decisions when rereading candidate heartbeats and checks
-  for newly published heartbeats before stopping. Shutdown interrupts the wait. `doctor`
+  for newly published heartbeats before stopping. A decision applies only to the record write
+  it resolved: a heartbeat replaced or rewritten during the wait is unresolved again and stays
+  eligible while fresh, because a restored alias can make the new write match (issue #776). Shutdown interrupts the wait. `doctor`
   reports a socket mismatch when the workspace identities match and the socket identities differ.
 
 ### 12.9 Schema versions and unreadable records (_current_)

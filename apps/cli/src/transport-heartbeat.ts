@@ -1090,10 +1090,24 @@ export async function resolveChannelHeartbeatBindings(
     const alias = batch[index];
     if (alias) decisions.set(key(alias), false);
   }
-  return (record: TransportHeartbeat, now: Date): boolean =>
+  // A decision describes the filesystem as it was during the wait. A record
+  // written since then may follow a restored alias, so it is unresolved again.
+  const resolvedWrites = new Map<string, string>();
+  for (const record of records) {
+    if (record.registryWrite)
+      resolvedWrites.set(
+        record.registryWrite.name,
+        record.registryWrite.identity,
+      );
+  }
+  type ScannedRecord = ReadTransportHeartbeatsResult['records'][number];
+  const writtenDuringWait = ({ registryWrite: write }: ScannedRecord) =>
+    write !== undefined && resolvedWrites.get(write.name) !== write.identity;
+  return (record: ScannedRecord, now: Date): boolean =>
     record.transport === 'channel' &&
     (exactChannelBinding(record, binding) ||
-      (decisions.get(key(record)) ?? !isHeartbeatStale(record, now)));
+      ((writtenDuringWait(record) ? undefined : decisions.get(key(record))) ??
+        !isHeartbeatStale(record, now)));
 }
 
 /**
