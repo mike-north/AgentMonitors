@@ -43,6 +43,7 @@ const SHARED_BUILD_CONFIG = [
 const TEST_ENVIRONMENT = 'runtime:node scripts/nx-test-environment.mjs';
 const DOCKER_ENVIRONMENT =
   'runtime:node scripts/nx-test-environment.mjs --docker';
+const CI_TEST_RUN = 'env:AGENTMONITORS_CI_TEST_RUN';
 
 let inspector: Inspector;
 
@@ -206,6 +207,7 @@ describe('host facilities that change what a suite exercises', () => {
         'file:scripts/test-isolation/config.mjs',
         'file:scripts/nx-test-environment.mjs',
         TEST_ENVIRONMENT,
+        CI_TEST_RUN,
       ]),
     );
   });
@@ -213,6 +215,7 @@ describe('host facilities that change what a suite exercises', () => {
   it('serial CLI tests hash the host fingerprint without Docker or install inputs', () => {
     const serialPlan = plan('@agentmonitors/cli', 'test:serial');
     expect(serialPlan).toContain(TEST_ENVIRONMENT);
+    expect(serialPlan).toContain(CI_TEST_RUN);
     expect(serialPlan).not.toContain(DOCKER_ENVIRONMENT);
     expect(serialPlan).not.toContain('file:pnpm-lock.yaml');
   });
@@ -222,9 +225,16 @@ describe('host facilities that change what a suite exercises', () => {
       expect.arrayContaining([
         'file:scripts/test-isolation/config.mjs',
         DOCKER_ENVIRONMENT,
+        CI_TEST_RUN,
       ]),
     );
   });
+});
+
+it('keeps the CI test invocation out of build and API report task hashes', () => {
+  for (const target of ['build', 'check', 'check:api-report']) {
+    expect(plan('@agentmonitors/core', target)).not.toContain(CI_TEST_RUN);
+  }
 });
 
 describe('host fingerprint script', () => {

@@ -15,7 +15,12 @@
       "!{projectRoot}/**/vitest.config.ts",
       "!{projectRoot}/**/__integration__/**"
     ],
-    "testIsolation": ["{workspaceRoot}/scripts/test-isolation/**/*"],
+    "testIsolation": [
+      "{workspaceRoot}/scripts/test-isolation/**/*",
+      {
+        "env": "AGENTMONITORS_CI_TEST_RUN"
+      }
+    ],
     "testEnvironment": [
       "{workspaceRoot}/scripts/nx-test-environment.mjs",
       {

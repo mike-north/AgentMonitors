@@ -486,17 +486,25 @@ The dry-run reads the registry and packs artifacts without publishing; packaging
 perform fresh installs and require network access.
 
 CI Vitest runs use the default console reporter plus a JSON reporter, with one
-process-specific result under `test-results/` for each completed invocation. CI
-skips the Nx cache for these jobs and streams task output so reports are produced
-on each run. Each test job uploads the directory even on failure. A failed Vitest
-step prints failed test names and messages, suite errors, available memory and
-available kernel OOM/kill messages. The command wrapper prints its exit code or
-signal. For example, a suite-load error appears even when no individual test ran.
-A killed process may not write its report; the diagnostics say so, and kernel
-messages are best effort when access is denied. The wrapper can identify its
-immediate child’s signal, not necessarily the signal of a more distant process.
-Local console output is unchanged without the CI report directory. The summary
-fixture in `scripts/ci-test-summary.test.ts` covers failures and malformed reports.
+process-specific result under `test-results/` for each completed invocation.
+The CI command wrapper uses `NX_DEFAULT_OUTPUT_STYLE=stream` and gives each
+invocation a unique input to Nx test task hashes. Tests execute fresh while
+dependency builds can reuse the job's Nx cache. Local runs retain their normal
+reporters and cache behavior.
+
+The workspace, serial, script, and publish dry-run Vitest jobs attempt to upload
+the JSON reports even after a failure. Upload errors leave the test verdict
+unchanged. On a failed step, the diagnostics print test names and messages, suite
+errors, unhandled errors from that command's console log, available memory, and
+available kernel OOM/kill messages. A suite-load error can appear without any
+tests running, and a worker exit can appear in the console log even when the
+JSON lists zero failed tests. A process killed before writing a report may
+leave only console or kernel evidence. Kernel output depends on runner access.
+The wrapper prints the immediate child's exit code or signal and returns that
+exit code, or 128 plus the signal number. Vitest can report an unexpected worker
+exit without exposing the worker's signal. The fixtures in
+`scripts/ci-test-summary.test.ts` cover report failures, console errors,
+malformed JSON, and command exit codes.
 
 Nx still schedules dependency builds and caches eligible package targets, including
 `test:serial`. Use `NX_SKIP_NX_CACHE=true pnpm verify` for fresh execution evidence.

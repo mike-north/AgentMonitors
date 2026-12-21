@@ -1,7 +1,10 @@
+import { createReadStream } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { stripVTControlCharacters } from 'node:util';
 
-const dir = process.argv[2];
+const [, , dir, consoleLog] = process.argv;
 let files = [];
 try {
   files = (await readdir(dir)).filter((name) => name.endsWith('.json')).sort();
@@ -35,6 +38,34 @@ for (const file of files) {
     }
   } catch (error) {
     console.log(`Cannot read result ${file}: ${error.message}`);
+  }
+}
+
+// Vitest 4.0.18 reports worker exits and unhandled errors on the console.
+if (consoleLog) {
+  try {
+    const lines = createInterface({
+      input: createReadStream(consoleLog),
+      crlfDelay: Infinity,
+    });
+    let remainingContext = 0;
+    for await (const rawLine of lines) {
+      const line = stripVTControlCharacters(rawLine);
+      if (
+        /\bUnhandled (?:Errors?|Rejection)\b|\bWorker exited unexpectedly\b|\b(?:SIGKILL|SIGTERM|SIGABRT|SIGSEGV)\b|\b(?:Killed|Aborted|Segmentation fault)(?: \(core dumped\))?\s*$/i.test(
+          line,
+        )
+      ) {
+        if (!remainingContext) console.log('\nProcess errors from test output');
+        remainingContext = 8;
+      }
+      if (remainingContext) {
+        console.log(line);
+        remainingContext--;
+      }
+    }
+  } catch (error) {
+    console.log(`Cannot read test console log ${consoleLog}: ${error.message}`);
   }
 }
 console.log(

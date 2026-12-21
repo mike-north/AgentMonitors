@@ -104,53 +104,60 @@ function normalizeReporting(candidate: IWorkflow): IWorkflow {
     test: { test: 'test' },
     'serial-tests': { serial: 'test:serial', docker: 'test:docker-smoke' },
     'script-tests': { scripts: 'test:scripts' },
+    'publish-dry-run': { collateral: 'test:scripts' },
   };
   for (const [jobId, steps] of Object.entries(reports)) {
     const job = result.jobs[jobId];
     const raw = job as typeof job & { env?: unknown };
     expect(raw.env).toEqual({
       VITEST_REPORT_DIR: '${{ github.workspace }}/test-results',
-      NX_SKIP_NX_CACHE: 'true',
-      NX_OUTPUT_STYLE: 'stream',
     });
     const { env: _env, ...rest } = raw;
     const normalized: IStep[] = [];
+    const remainingCommands = new Set(Object.keys(steps));
+    const remainingDiagnostics = new Set(Object.keys(steps));
+    let uploads = 0;
     for (const step of job.steps) {
       const entry = Object.entries(steps).find(
-        ([, command]) =>
-          step.run ===
-          `mkdir -p "$VITEST_REPORT_DIR"\nnode scripts/ci-test-command.mjs ${command}\n`,
+        ([, command]) => step.run === `bash scripts/ci-test-step.sh ${command}`,
       );
       if (entry) {
+        expect(remainingCommands.delete(entry[0])).toBe(true);
         expect(Object.keys(step).sort()).toEqual(['id', 'name', 'run']);
         expect((step as IStep & { id: string }).id).toBe(entry[0]);
         normalized.push({ run: `pnpm ${entry[1]}` });
       } else if (step.name?.startsWith('Diagnose ')) {
-        const id = Object.keys(steps).find(
-          (key) =>
-            step.if ===
-            `\${{ failure() && steps.${key}.outcome == 'failure' }}`,
+        const diagnostic = Object.entries(steps).find(
+          ([id]) =>
+            step.if === `\${{ failure() && steps.${id}.outcome == 'failure' }}`,
         );
-        expect(id).toBeDefined();
+        if (!diagnostic) throw new Error(`Unexpected diagnostic in ${jobId}`);
+        const [id, command] = diagnostic;
+        expect(remainingCommands.has(id)).toBe(false);
+        expect(remainingDiagnostics.delete(id)).toBe(true);
         expect(Object.keys(step).sort()).toEqual(['if', 'name', 'run']);
         expect(step.run).toBe(
-          'node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR"\n' +
+          `node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/${command.replaceAll(':', '-')}.log"\n` +
             'free -m || true\n' +
             "sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true\n",
         );
       } else if (step.uses === 'actions/upload-artifact@v4') {
+        expect(remainingDiagnostics.size, jobId).toBe(0);
+        uploads++;
         expect(step).toEqual({
           name: 'Upload Vitest results',
           if: '${{ always() }}',
+          'continue-on-error': true,
           uses: 'actions/upload-artifact@v4',
           with: {
             name: `vitest-results-${jobId}`,
-            path: 'test-results/',
+            path: 'test-results/*.json',
             'if-no-files-found': 'warn',
           },
         });
       } else normalized.push(step);
     }
+    expect(uploads, jobId).toBe(1);
     result.jobs[jobId] = { ...rest, steps: normalized };
   }
   return result;
