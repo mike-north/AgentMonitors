@@ -32,6 +32,10 @@ vi.mock('./daemon-ipc.js', () => ({
     daemon.requests.push('ping');
     return true;
   },
+  probeDaemon: async () => {
+    daemon.requests.push('ping');
+    return { state: 'compatible' };
+  },
   resolveSocketPath: (socket: string) => socket,
   callDaemon: async (method: string, params: { workspacePath?: string }) => {
     daemon.requests.push(method);

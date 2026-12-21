@@ -69,7 +69,7 @@ it.each([
   ['SessionStart', 'post-compact', 'recap'],
   ['UserPromptSubmit', 'turn-interruptible', 'delivery'],
 ] as const)(
-  'surfaces and commits a reservation from a 0.13.1 daemon on %s',
+  'makes no delivery write to a 0.13.1 daemon on %s and says why',
   async (hookEvent, lifecycle, mode) => {
     const claim = {
       sessionId: 'session',
@@ -82,24 +82,9 @@ it.each([
     };
     await withDaemonPeer(
       {
+        // A 0.13.1 daemon's ping carries no protocol version (002 §10.4).
         ping: { ok: true },
-        'session.list': [
-          {
-            id: claim.sessionId,
-            adapter: 'claude-code',
-            hostSessionId: 'host-session',
-            agentIdentity: 'claude-code',
-            role: 'lead',
-            status: 'active',
-            hookStatePath: 'hook-state.json',
-            baselineAt: timestamp,
-            lastActiveAt: timestamp,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-          },
-        ],
-        'hook.preview': [],
-        'hook.previewReminder': { reminder: null },
+        'session.list': [],
         'hook.reserve': { reservationId: 'legacy-lease', claim },
         'hook.commit': claim,
       },
@@ -126,23 +111,9 @@ it.each([
           }),
         );
         const { stdout } = await child;
-        expect(stdout).toContain(claim.message);
-        if (lifecycle === 'turn-interruptible') {
-          expect(requests.map(({ method }) => method)).toEqual(
-            expect.arrayContaining(['hook.preview', 'hook.previewReminder']),
-          );
-        }
-        expect(
-          requests.find(({ method }) => method === 'hook.reserve')?.params,
-        ).toMatchObject({ sessionId: claim.sessionId, lifecycle });
-        expect(
-          requests
-            .filter(({ method }) => method === 'hook.commit')
-            .map(({ params }) => params['reservationId']),
-        ).toEqual(['legacy-lease']);
-        expect(requests.map(({ method }) => method)).not.toContain(
-          'hook.release',
-        );
+        expect(stdout).toContain('Monitor delivery is paused');
+        expect(stdout).not.toContain(claim.message);
+        expect(requests.map(({ method }) => method)).toEqual(['ping']);
       },
     );
   },

@@ -2660,7 +2660,34 @@ Verified: `libs/core/src/runtime/store.ts` — `insertEvent()` filters `sessions
 
 Opening a session with the same `(adapter, hostSessionId)` pair resumes the existing AgentMon session record instead of creating a duplicate. Closing a session marks it dormant (`status = 'dormant'`, `dormantAt` set) but preserves all history.
 
-Verified: `libs/core/src/runtime/store.ts` — `openSession()` (lines 102–152): checks for an existing row by `(adapter, hostSessionId)`; if found, sets `status = 'active'` and clears `dormantAt`. `closeSession()` (lines 175–188) sets `status = 'dormant'`.
+**Registration versus end (_current_, issue #536).** The daemon alone decides whether a session is
+open or ended, by host timestamps, inside one write transaction. No client-side file or record
+authorizes a reopen.
+
+- An **explicit end** (`session.close`, driven by the host's session-end hook or `session close`)
+  records the host's end time as the session's `endedAt` (wire `endedAt`, epoch milliseconds;
+  omitted means now). An end older than the session's latest registration is stale and changes
+  nothing, so a delayed end cannot close a resumed session.
+- An **explicit registration** (`session.open` with `registeredAt`, sent by SessionStart and by
+  `session open`) reopens an ended session only when it is later than the recorded end, and then
+  clears `endedAt`. Equal or earlier registrations leave the end in force and return the ended row.
+- A `session.open` **without** `registeredAt` — a delivery-side attach, a channel bind, or a client
+  from a release that predates these fields — never clears an explicit end. Across an upgrade the
+  migration adds `registered_at` empty and backfills `closed_at` from `dormant_at` for every
+  dormant row: before this release an explicit end left only a dormant row, indistinguishable from
+  idle dormancy, so both count as ended. Late hook activity therefore cannot reactivate a
+  pre-upgrade session; the next SessionStart registers later than that time and reopens it.
+- Delivery activity (a claim or a non-passive reservation) returns a session that went dormant by
+  inactivity to `active` (issue #536: a hooks-only session that is still prompting is not dormant).
+  It never reactivates an ended session.
+- Dormancy by inactivity (§6.2) does not record an end, so later activity or attach may resume it.
+
+Verified: `libs/core/src/runtime/store.ts` — `openSession()`, `endSession()`, `touchSession()`;
+`libs/core/src/runtime/service.ts` — `closeSession()`; schema migration 5 in
+`libs/core/src/storage/db.ts`. Proven by `libs/core/src/runtime/session-end-order.test.ts`
+(including two connections and a database reopen) and the real-process case "never reopens an
+explicitly ended session when recovery restarts the daemon" in
+`apps/cli/src/commands/delivery-liveness.integration.test.ts`.
 
 ### 6.2 Per-session dormancy (_current_)
 
@@ -3232,7 +3259,65 @@ and `describeIdleReap` in `apps/cli/src/reap-decision.test.ts`.
 
 **Per-workspace isolation:** socket and db paths are derived from the workspace path via `workspacePaths()` in `apps/cli/src/workspace-paths.ts`, which hashes `resolve(workspacePath)` (SHA-256, first 16 hex chars) under `XDG_DATA_HOME ?? ~/.local/share/agentmonitors/workspaces/<hash>/`. Two sessions in the same repo share one daemon; two distinct repos get isolated daemons. This applies **regardless of how the daemon was started**: both `session start`'s lazy boot and a _directly_-invoked `agentmonitors daemon run`/`daemon once` — with no `--socket`/`AGENTMONITORS_DB`/`AGENTMONITORS_SOCKET` overrides — resolve to the same per-workspace paths for an enabled workspace (`resolveWorkspaceDbPath()` in `apps/cli/src/workspace-db-path.ts`, and the equivalent socket fallback in `resolveManualDaemonSocketPath()`). Prior to issue #335, only the lazy-boot path applied this convention; a directly-invoked `daemon run` (the Getting Started guide's own documented usage) silently bound to the bare global default instead, so `doctor` — which always assumed the per-workspace convention — read an empty, unrelated database and disagreed with `session list`/`daemon status` about whether a lead session existed, despite all three describing the exact same live daemon.
 
-**Lazy boot:** `session start` spawns `daemon run` as a detached background process when no daemon is already listening at the per-workspace socket path, waits up to 8 seconds for the socket to appear, then opens the session. The spawner unref's the child, so the parent (the hook process) can exit while the daemon continues running. The coordination file `.claude/agentmonitors.local.md` holds `enabled`, `socket`, `db`, and `reap-after-ms` fields so sibling hooks can locate the per-workspace daemon without re-deriving paths.
+**Lazy boot and recovery (_current_, issue #536):** `session start` and the delivery hooks share one
+**start-or-join** path, keyed on the socket path the resolver returns (§10.3). A hook enters it only
+after its single ping found no compatible daemon (§10.4); with a daemon answering, a hook does no
+recovery work at all — no record reads, process lookups or extra probes. Start-or-join follows the
+start-attempt rules of [§10.8](#108-one-daemon-per-user-target), applied per endpoint until the
+per-user socket lands (only the key then changes):
+
+1. If something accepts connections at the socket but did not answer the ping, ping once more (a
+   daemon another hook just started accepts before it answers; the result is then ready). If it
+   still does not answer, do not spawn; the result is **uncertain**.
+2. If the start-attempt record is in backoff, do not spawn or wait; the result is **backoff**.
+3. Take the spawn lock `<socket>.spawn.lock.d` (owner PID and start identity, [008 §5](./008-reliability-process-hygiene.md);
+   stale when its owner is gone or after 30 s). A hook that finds it held waits up to 2 seconds for
+   the socket and never spawns; the result is ready or **pending**.
+4. Under the lock, ping once more, then spawn one detached `daemon run` and wait up to 8 seconds.
+   The record gains `started`, `failed` (the child exited first; result **failed**, naming the exit
+   code or signal) or `timed-out` (result **uncertain**).
+
+The record is `<socket>.starts.json` (owner-only, written with write-then-rename by the spawn-lock
+holder only): schema version 1, the 10 most recent attempts with time, starter PID, CLI version,
+origin and outcome. After `n` consecutive `failed` or `timed-out` attempts, hooks do not spawn until
+`min(5 s × 2^(n−1), 10 min)` after the latest one, and an end more than 10 minutes ahead is treated as
+10 minutes from now. A `started` attempt resets the count. Manual commands (`daemon run`, the #805
+in-process fallbacks) neither read nor write the record. The record does not yet hold a daemon log
+tail; `doctor` and `daemon status` do not yet show it (target, §10.8).
+
+**Outage notices (_current_).** A delivery hook that cannot restore delivery tells the agent why
+through `additionalContext`, **once per outage and session**, not on every hook. Each hook is a
+fresh process, so the marker is `<socket>.noticed.json` (owner-only, schema version 1, a map from
+host session id to outage identity). For the persistent states, a refusal or an incompatible
+daemon, the identity is the exact notice, so a different protocol or refusal is announced again;
+for `pending`, `backoff`, `failed` and `uncertain` it is the state, so a change of state is
+announced and a repeat is not. A hook that finds the marker current stays silent on stdout (stderr
+keeps the line). The session's marker is removed when the daemon answers that session's hook again
+(compatible ping, or a restored start), so the next outage is announced afresh.
+
+**Known limit (_current_).** A `SessionEnd` hook never writes to a daemon on another protocol
+version (§10.4), so an end that arrives while an incompatible daemon is still running is dropped.
+The session stays active until the idle reaper (§6.2) makes it dormant. Recording the end for a
+later compatible daemon would need a version-safe pending-end store; that is not built.
+
+`session start` starts the workspace's configured endpoint, as before, then opens the session with
+its registration time (§6.1). A delivery hook (`hook deliver`) restarts a daemon **only** for a
+workspace on its derived default socket and database with no `--socket`, `AGENTMONITORS_SOCKET` or
+`AGENTMONITORS_DB` override; the replacement reuses the database, so unread events and source state
+survive. If the session row is missing after a restart (its SessionStart could not register), the
+hook attaches it as a resume — an open without a registration time, which never reopens an ended
+session. A Codex hook cannot wait inside its host deadline, so it hands the start to a detached
+`hook deliver --host codex` (or `hook session-start` registration) child and reports **pending**.
+
+A start's detached child is unref'd, so the hook process can exit while the daemon keeps running. The
+coordination file `.claude/agentmonitors.local.md` holds `enabled`, `socket`, `db`, and
+`reap-after-ms` fields so sibling hooks can locate the per-workspace daemon without re-deriving paths.
+
+Verified: `apps/cli/src/daemon-start.ts` (`startOrJoinDaemon`, `startBackoff`,
+`resolveStartTarget`), `apps/cli/src/hook-recovery.ts`; proven by `apps/cli/src/daemon-start.test.ts`,
+`apps/cli/src/hook-reachable-no-recovery.test.ts` and
+`apps/cli/src/commands/delivery-liveness.integration.test.ts`. What the agent is told for each
+outcome is in [006 §5.2](./006-agent-integration.md#52-behavior).
 
 If the persisted `reap-after-ms` is outside the CLI's accepted integer range, lazy boot omits it and uses the daemon default. The session-start diagnostic names the omitted setting and value; the persisted setting is left unchanged.
 
@@ -3327,7 +3412,9 @@ travel as ISO strings and reach the CLI client as `Date` objects. Populated
 `acquiredAt` values follow the same rule and explicit `null` stays `null`. Legacy
 optional fields may be absent, and empty delivery claims remain `null`. A
 legacy `hook.reserve` reply containing only `reservationId` and `claim` MUST
-remain usable for delivery and commit.
+still decode. Hook clients no longer deliver through a daemon from an earlier
+release: the protocol check below refuses it before any delivery write
+(`apps/cli/src/daemon-client-compat.integration.test.ts`).
 
 Reply decoding MUST preserve the relative wire order of retained object keys
 at every level. CLI presentation applies its existing field order after
@@ -3339,17 +3426,25 @@ Verified by the CLI's `tsc` check of `apps/cli/src/daemon-ipc.type-test.ts` and
 the socket tests in `apps/cli/src/daemon-ipc.test.ts` and
 `apps/cli/src/daemon-client-compat.integration.test.ts`.
 
+**Protocol version (_current_, issue #536).** `ping` replies `{ ok: true, protocol: N }`, where `N`
+is the lifecycle and delivery contract the daemon serves (`DAEMON_PROTOCOL_VERSION`, currently `1`;
+a daemon from an earlier release omits it). Hook clients (`session start`, `session end`,
+`hook deliver` and the Codex `hook` equivalents) make **no** lifecycle or delivery write to a daemon
+whose protocol differs from their own: `session start` and `hook deliver` report it (006 §5.2) and
+`session end` stays silent. This one check replaces per-request mixed-version fallbacks. Manual
+commands keep their existing behavior.
+
 ### 10.5 Exposed socket commands
 
 The daemon socket exposes the following commands from the method table:
 
 | Method                           | Description                                                                                                        |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `ping`                           | Health check; returns `{ ok: true }`                                                                               |
+| `ping`                           | Health check; returns `{ ok: true, protocol }` (§10.4)                                                             |
 | `status`                         | Returns `RuntimeStatus` (session counts, event count)                                                              |
 | `stop`                           | Requests graceful daemon shutdown                                                                                  |
-| `session.open`                   | Opens or resumes a session; returns `AgentSessionRecord`                                                           |
-| `session.close`                  | Marks a session dormant; returns `AgentSessionRecord`                                                              |
+| `session.open`                   | Opens or resumes a session, ordered against an explicit end by `registeredAt` (§6.1); returns `AgentSessionRecord` |
+| `session.close`                  | Ends a session at `endedAt` (§6.1); returns `AgentSessionRecord`                                                   |
 | `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                 |
 | `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                |
 | `events.ack`                     | Acknowledges events for a session                                                                                  |
@@ -3693,7 +3788,9 @@ previous minor release.
   MUST NOT delay another workspace's due tick beyond that workspace's poll interval. A workspace whose
   database cannot be opened is reported and left detached, while the others keep running.
 - **Crash.** One crash now stops every workspace's monitoring. The next hook client restarts the
-  daemon through start or join, within the backoff. Supervised restart is tracked separately (#536).
+  daemon through start or join, within the backoff. Start or join, the start-attempt record and its
+  backoff are already current per endpoint (§10.2, issue #536); moving to the per-user socket changes
+  only their key.
 
 **Migration.**
 

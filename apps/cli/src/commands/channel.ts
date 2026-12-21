@@ -19,6 +19,7 @@ import {
   previewSelectedDeliveryClient,
 } from '../runtime-client.js';
 import {
+  DaemonConnectionError,
   DaemonUnsupportedRequestError,
   resolveSocketPath,
 } from '../daemon-ipc.js';
@@ -567,6 +568,7 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   };
 
   let reservations = channelReservationClient(socketPath);
+  let outageReported = false;
   const poll = async (): Promise<void> => {
     try {
       const boundSession = await resolveSession();
@@ -593,16 +595,27 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
         );
         recordOutcome(outcome);
       }
+      outageReported = false;
     } catch (error) {
       if (error instanceof DeliveryCommitUncertainError) {
         process.stderr.write(
           'agentmonitors channel: push confirmed but the commit outcome is uncertain; monitor claims may be retried.\n',
         );
       }
-      // Reserve/commit/release IPC failed → daemon unreachable / socket missing:
-      // the hook-state transport still delivers durably (006 §7), and any
-      // reservation we couldn't release self-expires. Drop the cached session id
-      // and retry.
+      // Reserve/commit/release IPC failed → daemon unreachable / socket missing.
+      // Pending work stays durable and any reservation we couldn't release
+      // self-expires. The channel does not start a daemon: the next delivery
+      // hook does (002 §10.8). Say so once per outage, then retry.
+      const lostDaemon =
+        error instanceof DaemonConnectionError ||
+        (error instanceof Error &&
+          error.cause instanceof DaemonConnectionError);
+      if (lostDaemon && !outageReported) {
+        outageReported = true;
+        process.stderr.write(
+          `agentmonitors channel: no daemon answers at ${socketPath}; pushes resume once it is back. The next prompt's delivery hook restarts a workspace daemon on its default endpoint, or names the command to run.\n`,
+        );
+      }
       sessionId = undefined;
       reservations = channelReservationClient(socketPath);
     }

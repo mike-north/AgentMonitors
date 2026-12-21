@@ -16,6 +16,8 @@ import { hookCommand } from './commands/hook.js';
 import { channelCommand } from './commands/channel.js';
 import { watchCommand } from './commands/watch.js';
 import { CODEX_HOOK_DEADLINE_MS } from './codex-hook-deadline.js';
+import { CODEX_START_BACKGROUND_ENV } from './hook-recovery.js';
+import { enforceHookExitZero, HOST_HOOK_COMMANDS } from './hook-exit.js';
 
 const program = new Command();
 
@@ -44,11 +46,15 @@ program.addCommand(watchCommand);
 // Detached registration has its own lifecycle and must not use this watchdog.
 let codexHookWatchdog: NodeJS.Timeout | undefined;
 program.hook('preAction', (_command, action) => {
+  // A host hook never exits non-zero, whatever happens inside it.
+  if (HOST_HOOK_COMMANDS.has(`${action.parent?.name() ?? ''} ${action.name()}`))
+    enforceHookExitZero();
   if (
     action.parent?.name() === 'hook' &&
     ['deliver', 'session-start', 'session-end'].includes(action.name()) &&
     action.opts()['host'] === 'codex' &&
-    process.env['AGENTMONITORS_CODEX_REGISTER_BACKGROUND'] !== '1'
+    process.env['AGENTMONITORS_CODEX_REGISTER_BACKGROUND'] !== '1' &&
+    process.env[CODEX_START_BACKGROUND_ENV] !== '1'
   ) {
     codexHookWatchdog = setTimeout(
       () => process.exit(0),

@@ -48,6 +48,12 @@ export interface OpenSessionInput {
   role?: AgentSessionRole;
   agentIdentity: string;
   hookStatePath: string;
+  /**
+   * Host time of an explicit registration, such as a SessionStart hook. Only a
+   * registration later than the session's recorded end reopens an ended
+   * session; an open without it never does (002 §6.1).
+   */
+  registeredAt?: Date;
 }
 
 export interface AgentSessionRecord {
@@ -65,6 +71,8 @@ export interface AgentSessionRecord {
   lastActiveAt: Date;
   lastRecapAt?: Date;
   dormantAt?: Date;
+  /** Host time of the explicit end that closed this session (002 §6.1). */
+  endedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }

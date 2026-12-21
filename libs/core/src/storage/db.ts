@@ -236,6 +236,25 @@ const migrations = [
       `);
     },
   },
+  {
+    version: 5,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Registration and explicit end times let the daemon order session
+      // lifecycle writes itself (002 §6.1). Existing rows have no registration.
+      addColumnIfMissing(sqlite, 'agent_sessions', 'registered_at', 'INTEGER');
+      addColumnIfMissing(sqlite, 'agent_sessions', 'closed_at', 'INTEGER');
+      // Before this release an explicit end left the row `dormant` with no
+      // marker, indistinguishable from idle dormancy. Treat every dormant row
+      // as closed at its dormancy time so a late hook cannot reactivate a
+      // session that ended before the upgrade; a real resume still reopens it
+      // because SessionStart registers later than that time.
+      sqlite.exec(`
+        UPDATE agent_sessions
+           SET closed_at = COALESCE(dormant_at, updated_at)
+         WHERE status = 'dormant' AND closed_at IS NULL
+      `);
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';

@@ -78,7 +78,10 @@ export type {
   SpawnedProcessTarget,
   VerifiedSignalOptions,
 } from './process/process-identity.js';
-export { readProcessTable } from './process/process-table.js';
+export {
+  readProcessStartIdentity,
+  readProcessTable,
+} from './process/process-table.js';
 export type {
   ProcessIdentityRecord,
   ProcessTableReader,

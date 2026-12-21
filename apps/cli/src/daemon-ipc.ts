@@ -1,10 +1,13 @@
 /** Local daemon transport: bounded request admission, dispatch, and connection lifecycle. */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
   rmdirSync,
   rmSync,
   type Stats,
@@ -18,6 +21,7 @@ import {
   isErrnoException,
   PRIVATE_DIR_MODE,
   PRIVATE_FILE_MODE,
+  readProcessStartIdentity,
   restrictExistingPathMode,
   restrictSocketMode,
   withRestrictedUmask,
@@ -33,6 +37,7 @@ import {
 } from './input-limits.js';
 import { resolveDbPath } from './db-path.js';
 import {
+  DAEMON_PROTOCOL_VERSION,
   daemonMethods,
   decodeDaemonReply,
   isDaemonMethod,
@@ -423,88 +428,155 @@ export function lockPath(socketPath: string): string {
   return `${socketPath}.lock.d`;
 }
 
-/**
- * Attempt to acquire the startup lock for `socketPath`.
- *
- * The lock is a directory `<socketPath>.lock.d` that contains a `pid` file.
- * mkdir is atomic: the first caller succeeds, all others receive EEXIST.
- *
- * Stale-lock recovery: if the lock directory exists but the PID written inside
- * is dead (`process.kill(pid, 0)` throws ESRCH), the lock is stale — remove it
- * and try once more.  If the pid is alive, another daemon is starting right now
- * → return false so the caller can treat this as "already running".
- *
- * Returns true when the lock is held, false if a live peer holds it.
- */
-export function acquireStartupLock(socketPath: string): boolean {
-  const lock = lockPath(socketPath);
-  const pidFile = path.join(lock, 'pid');
+/** Options for {@link acquireLock}. @internal */
+export interface OwnerLockOptions {
+  /** Treat a lock held longer than this as stale, whatever its owner. */
+  maxAgeMs?: number;
+}
 
-  const tryMkdir = (): boolean => {
+const ownerSchema = z.object({
+  pid: z.number().int().positive(),
+  start: z.string().nullable(),
+  acquiredAt: z.number(),
+});
+
+/** Owner entries this process published, by lock directory. */
+const ownedLocks = new Map<string, string>();
+let ownStart: string | null | undefined;
+
+function currentStartIdentity(): string | null {
+  // Unknown on platforms without a start-time source: liveness then falls
+  // back to the PID alone.
+  ownStart ??= readProcessStartIdentity(process.pid) ?? null;
+  return ownStart;
+}
+
+/**
+ * Whether a recorded owner still runs. The PID must name a live process with
+ * the recorded start identity, so a reused PID never holds a lock (008 §5).
+ * Without a recorded or readable start identity, only the PID is checked.
+ * @internal
+ */
+export function lockOwnerAlive(pid: number, start: string | null): boolean {
+  const current = readProcessStartIdentity(pid);
+  if (current === null) return false;
+  if (current !== undefined && start !== null) return current === start;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else.
+    return !(isErrnoException(error) && error.code === 'ESRCH');
+  }
+}
+
+/**
+ * Take an owner-only directory lock. The directory appears atomically with
+ * exactly one uniquely named owner entry that records the owner's PID and
+ * process start identity, so a waiter can tell a live owner from a dead or
+ * recycled one. A stale owner is displaced by removing its own entry and
+ * renaming a new, populated directory over the emptied one: two contenders
+ * cannot both remove the same entry, so at most one takes over.
+ *
+ * A lock written by an older CLI holds a bare `pid` file; it is judged by PID.
+ * Returns false while a live owner holds the lock.
+ * @internal
+ */
+export function acquireLock(
+  lock: string,
+  options: OwnerLockOptions = {},
+): boolean {
+  const owner = `owner-${randomUUID()}`;
+  const staging = mkdtempSync(`${lock}.new-`);
+  try {
+    writeFileSync(
+      path.join(staging, owner),
+      JSON.stringify({
+        pid: process.pid,
+        start: currentStartIdentity(),
+        acquiredAt: Date.now(),
+      }),
+      { mode: PRIVATE_FILE_MODE },
+    );
+    restrictExistingPathMode(staging, PRIVATE_DIR_MODE);
+    const publish = (): boolean => {
+      try {
+        renameSync(staging, lock);
+        ownedLocks.set(lock, owner);
+        return true;
+      } catch (error) {
+        if (
+          isErrnoException(error) &&
+          ['EEXIST', 'ENOTEMPTY', 'ENOTDIR'].includes(error.code ?? '')
+        )
+          return false;
+        throw error;
+      }
+    };
+    if (publish()) return true;
+
+    let entries: string[];
     try {
-      // Owner-only lock directory + pid file (issue #292): the lock lives beside
-      // the socket, so leaking it would expose the daemon's liveness/pid to
-      // other local users. mkdir is atomic and non-recursive here.
-      mkdirSync(lock, { mode: PRIVATE_DIR_MODE });
-      // We own it — write our pid so a future caller can detect us as dead.
-      writeFileSync(pidFile, String(process.pid), {
-        encoding: 'utf-8',
-        mode: PRIVATE_FILE_MODE,
-      });
-      return true;
-    } catch (err) {
-      if (!isErrnoException(err) || err.code !== 'EEXIST') throw err;
+      entries = readdirSync(lock);
+    } catch {
       return false;
     }
-  };
-
-  if (tryMkdir()) return true;
-
-  // Lock exists. Read the holder pid and decide whether it's stale.
-  let holderPid: number | undefined;
-  try {
-    holderPid = parseInt(readFileSync(pidFile, 'utf-8'), 10);
-  } catch {
-    // The pid file was removed between our mkdir and now — concurrent startup;
-    // treat as live to be safe.
-    return false;
-  }
-
-  if (!Number.isFinite(holderPid) || holderPid <= 0) {
-    // Unreadable/corrupt pid — treat as stale.
-    holderPid = undefined;
-  }
-
-  const holderIsAlive = (() => {
-    if (holderPid === undefined) return false;
+    // An empty directory has no owner: a release or takeover was interrupted
+    // or is in progress. Renaming over it succeeds for one contender only.
+    if (entries.length === 0) return publish();
+    if (entries.length !== 1 || entries[0] === undefined) return false;
+    const entry = entries[0];
+    const entryPath = path.join(lock, entry);
+    let holder: z.infer<typeof ownerSchema>;
     try {
-      process.kill(holderPid, 0);
-      return true;
-    } catch (err) {
-      // ESRCH → process is dead; EPERM → alive but no permission (treated live)
-      if (isErrnoException(err) && err.code === 'ESRCH') return false;
-      return true;
+      const text = readFileSync(entryPath, 'utf8');
+      holder =
+        entry === 'pid'
+          ? { pid: Number(text.trim()), start: null, acquiredAt: Date.now() }
+          : ownerSchema.parse(JSON.parse(text));
+    } catch {
+      return false;
     }
-  })();
-
-  if (holderIsAlive) {
-    // Another process is actively starting up (or running) — yield.
-    return false;
+    const valid = Number.isSafeInteger(holder.pid) && holder.pid > 0;
+    const expired =
+      options.maxAgeMs !== undefined &&
+      Date.now() - holder.acquiredAt > options.maxAgeMs;
+    if (valid && !expired && lockOwnerAlive(holder.pid, holder.start))
+      return false;
+    try {
+      unlinkSync(entryPath);
+    } catch {
+      // Another contender displaced this owner first.
+      return false;
+    }
+    // Only an empty directory can be replaced by rename.
+    return publish();
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
+}
 
-  // Stale lock — remove it and try to acquire once.
+/** Release a lock taken by {@link acquireLock} in this process. @internal */
+export function releaseLock(lock: string): void {
+  const owner = ownedLocks.get(lock);
+  if (!owner) return;
+  ownedLocks.delete(lock);
   try {
-    unlinkSync(pidFile);
-  } catch {
-    /* already gone — that's fine */
-  }
-  try {
+    unlinkSync(path.join(lock, owner));
     rmdirSync(lock);
   } catch {
-    /* lost the removal race — another peer cleaned it up; just try mkdir */
+    // A contender displaced an expired claim, or already replaced the
+    // emptied directory.
   }
+}
 
-  return tryMkdir();
+/**
+ * Attempt to acquire the startup (bind) lock for `socketPath`: the directory
+ * `<socketPath>.lock.d`, owned as described in {@link acquireLock}. Returns
+ * true when the lock is held, false if a live peer holds it.
+ */
+export function acquireStartupLock(socketPath: string): boolean {
+  return acquireLock(lockPath(socketPath));
 }
 
 /**
@@ -513,18 +585,7 @@ export function acquireStartupLock(socketPath: string): boolean {
  * point on the bound socket itself is the liveness signal.
  */
 export function releaseStartupLock(socketPath: string): void {
-  const lock = lockPath(socketPath);
-  const pidFile = path.join(lock, 'pid');
-  try {
-    unlinkSync(pidFile);
-  } catch {
-    /* ignore */
-  }
-  try {
-    rmdirSync(lock);
-  } catch {
-    /* ignore */
-  }
+  releaseLock(lockPath(socketPath));
 }
 
 /**
@@ -554,7 +615,7 @@ export function releaseStartupLock(socketPath: string): void {
  * one, because silently tightening (or, as root, `chmod`-ing) someone else's or
  * a system directory would be wrong.
  */
-function ensureSocketDir(socketPath: string): void {
+export function ensureSocketDir(socketPath: string): void {
   const dir = path.dirname(socketPath);
   if (dir === socketFallbackDir()) {
     ensureOwnerPrivateTmpDir(dir);
@@ -1039,6 +1100,37 @@ export async function callDaemonAtSocket<M extends DaemonMethod>(
     });
     socket.connect(socketPath);
   });
+}
+
+/** What a hook found at its daemon endpoint. @internal */
+export type DaemonProbe =
+  | { state: 'compatible' }
+  | { state: 'incompatible'; protocol: number | undefined }
+  | { state: 'absent' };
+
+/**
+ * Ping the daemon once and compare its protocol with this CLI's (002 §10.4).
+ * Hook lifecycle and delivery writes go only to a compatible daemon. This is
+ * the same single request as {@link daemonAvailable}.
+ * @internal
+ */
+export async function probeDaemon(socketPath: string): Promise<DaemonProbe> {
+  let reply: unknown;
+  try {
+    reply = await callDaemon('ping', {}, { socketPath, timeoutMs: 500 });
+  } catch {
+    return { state: 'absent' };
+  }
+  const protocol =
+    typeof reply === 'object' &&
+    reply !== null &&
+    'protocol' in reply &&
+    typeof reply.protocol === 'number'
+      ? reply.protocol
+      : undefined;
+  return protocol === DAEMON_PROTOCOL_VERSION
+    ? { state: 'compatible' }
+    : { state: 'incompatible', protocol };
 }
 
 export async function daemonAvailable(socketPath?: string): Promise<boolean> {
