@@ -1,10 +1,9 @@
 # PR 541 negative filter driver scope
 
 Start: clean local/index/live fa916582e625c4e39d66bf5450d1a45fa4c52311.
-Read the full root watchdog brief, exact failed log/readback for CI 42220094347 and
-current stdin work record. Main Check And Test succeeds and the prior discovery EPIPE
+Inputs: the failed log for CI 42220094347 and the current stdin work record. Main Check And Test succeeds and the prior discovery EPIPE
 is gone; the collateral job fails one negative filter fixture at its 4-second watchdog
-while 421 tests pass. No CI retry or fresh review was requested.
+while 421 tests pass. No CI retry was requested.
 
 ## Tests first and phase diagnosis
 
@@ -92,6 +91,4 @@ uncertainty remain intact.
 Not run: full verify, complete package/serial suites, product Docker smoke, consumer,
 fresh-install/publish workloads, API-report validation, live audit, Windows/site checks,
 or successor GitHub CI completion. Targeted Linux proof is not all-platform or successor
-CI acceptance. Root owns successor reviews, CI and acceptance. No agents, reviews/review
-requests, remote-thread writes or merge; normal Mike author/committer hooks, verified
-file/tree bytes and ordinary append push/readback are used for delivery.
+CI acceptance.
