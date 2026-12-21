@@ -11,8 +11,25 @@ vi.mock('../local-state.js', () => ({
 }));
 vi.mock('../daemon-ipc.js', () => ({
   daemonAvailable: vi.fn(),
+  probeDaemon: vi.fn(async (socket: string) => {
+    const { daemonAvailable } = await import('../daemon-ipc.js');
+    return (await daemonAvailable(socket))
+      ? { state: 'compatible' }
+      : { state: 'absent' };
+  }),
   resolveSocketPath: vi.fn((value: string) => value),
   waitForDaemonAvailable: vi.fn(),
+}));
+vi.mock('../daemon-start.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../daemon-start.js')>()),
+  startOrJoinDaemon: vi.fn(
+    async (
+      ...args: Parameters<typeof import('../daemon-start.js').startOrJoinDaemon>
+    ) =>
+      (await import('../daemon-start.test-support.js')).fakeStartOrJoin(
+        ...args,
+      ),
+  ),
 }));
 vi.mock('../detached-spawn.js', () => ({
   spawnDetachedDaemon: vi.fn(),
@@ -186,7 +203,11 @@ describe('Codex session end ordering', () => {
     >);
     await start;
     await end;
-    expect(closeSessionClient).toHaveBeenCalledWith('session', '/socket');
+    expect(closeSessionClient).toHaveBeenCalledWith(
+      'session',
+      '/socket',
+      expect.any(Date),
+    );
     expect(active).toBe(false);
   });
 
@@ -237,7 +258,11 @@ describe('Codex session end ordering', () => {
     expect(readCodexSessionEndMarker(workspace, 'same-id')).toEqual(
       expect.any(Number),
     );
-    expect(closeSessionClient).toHaveBeenCalledWith('session', '/socket');
+    expect(closeSessionClient).toHaveBeenCalledWith(
+      'session',
+      '/socket',
+      expect.any(Date),
+    );
   });
 });
 

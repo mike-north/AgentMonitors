@@ -32,11 +32,28 @@ vi.mock('../local-state.js', () => ({
 }));
 vi.mock('../daemon-ipc.js', () => ({
   daemonAvailable: vi.fn(),
+  probeDaemon: vi.fn(async (socket: string) => {
+    const { daemonAvailable } = await import('../daemon-ipc.js');
+    return (await daemonAvailable(socket))
+      ? { state: 'compatible' }
+      : { state: 'absent' };
+  }),
   resolveSocketPath: vi.fn((socket: string) => socket),
   // Not exercised directly by any case here (every case mocks `daemonAvailable`
   // to resolve `true`, so `session.ts`'s boot-wait branch is never entered),
   // but stubbed so the mocked module still has the shape `session.ts` imports.
   waitForDaemonAvailable: vi.fn(),
+}));
+vi.mock('../daemon-start.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../daemon-start.js')>()),
+  startOrJoinDaemon: vi.fn(
+    async (
+      ...args: Parameters<typeof import('../daemon-start.js').startOrJoinDaemon>
+    ) =>
+      (await import('../daemon-start.test-support.js')).fakeStartOrJoin(
+        ...args,
+      ),
+  ),
 }));
 vi.mock('../detached-spawn.js', () => ({
   spawnDetachedDaemon: vi.fn(),

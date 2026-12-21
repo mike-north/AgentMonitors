@@ -12,15 +12,25 @@ import {
   runCodexHook,
 } from '../codex-hook-deadline.js';
 import type { DeliveryClaim, DeliveryLifecycle } from '@agentmonitors/core';
-import { POST_MONITOR_ID, shellSingleQuote } from '@agentmonitors/core';
+import {
+  claudeCodeAdapter,
+  codexAdapter,
+  POST_MONITOR_ID,
+  shellSingleQuote,
+} from '@agentmonitors/core';
 import {
   claimDeliveryClient,
   commitDeliveryClient,
   diagnoseHookDeliveryClient,
   listSessionsClient,
+  openSessionClient,
   preparePostDeliveryClient,
 } from '../runtime-client.js';
-import { daemonAvailable } from '../daemon-ipc.js';
+import { probeDaemon } from '../daemon-ipc.js';
+import {
+  CODEX_START_BACKGROUND_ENV,
+  restoreHookDelivery,
+} from '../hook-recovery.js';
 import { resolveHookSocket } from '../hook-socket.js';
 import { readLocalState } from '../local-state.js';
 import {
@@ -697,6 +707,10 @@ Diagnosis:
       host: 'claude' | 'codex';
     }) => {
       if (options.host === 'codex') guardCodexStderr();
+      // A detached Codex starter only starts or joins the daemon.
+      const background =
+        options.host === 'codex' &&
+        process.env[CODEX_START_BACKGROUND_ENV] === '1';
       const execute = async (): Promise<void> => {
         const diagnostic = (text: string): void => {
           if (options.host === 'codex') writeCodexDiagnostic(text);
@@ -823,9 +837,51 @@ Diagnosis:
             debug(describeNoSocket());
             return;
           }
-          if (!(await deadlineWait(daemonAvailable(socketPath)))) {
+          // One ping, as before. Only when it finds no compatible daemon does
+          // the hook do any recovery work (002 §10.8, issue #536).
+          const probe = await deadlineWait(probeDaemon(socketPath));
+          if (background && probe.state === 'compatible') return;
+          let recovered = false;
+          if (probe.state !== 'compatible') {
             debug(describeDaemonUnreachable(socketPath));
-            return;
+            const recovery = await restoreHookDelivery({
+              host: options.host,
+              workspacePath,
+              state,
+              socketPath,
+              socketOverride: options.socket,
+              probe,
+              payload,
+              background,
+            });
+            if (background) return;
+            if (!recovery.restored) {
+              // Say exactly why delivery is down, through the route the
+              // agent reads. A hook emits at most this one envelope.
+              const additionalContext = `AgentMon: ${recovery.notice}`;
+              await writeStreamChunk(
+                process.stdout,
+                options.format === 'text' && options.host === 'claude'
+                  ? additionalContext
+                  : serializeHookOutput(
+                      {
+                        continue: true,
+                        hookSpecificOutput: {
+                          hookEventName: hookEventName ?? '',
+                          additionalContext,
+                        },
+                      },
+                      options.host,
+                    ),
+              );
+              diagnostic(`${additionalContext}\n`);
+              return;
+            }
+            recovered = true;
+            if (recovery.started)
+              diagnostic(
+                `AgentMon: restarted the workspace daemon at ${socketPath}\n`,
+              );
           }
 
           // Resolve the host session id to an AgentMon session record. Unlike
@@ -836,9 +892,24 @@ Diagnosis:
           // diagnostic, regardless of --debug (issue #329). STDOUT is
           // untouched either way.
           const sessions = await deadlineWait(listSessionsClient(socketPath));
-          const match = sessions.find((s) =>
+          let match = sessions.find((s) =>
             matchesHookSession(s, hostSessionId, options.host),
           );
+          if (!match && recovered) {
+            // A start that this hook restored may follow a SessionStart that
+            // could not register. Attach as a resume: an open without a
+            // registration time never reopens an ended session (002 §6.1).
+            const attached = await deadlineWait(
+              openSessionClient(
+                (options.host === 'codex'
+                  ? codexAdapter
+                  : claudeCodeAdapter
+                ).createSessionInput({ hostSessionId, workspacePath }),
+                socketPath,
+              ),
+            );
+            if (attached.endedAt === undefined) match = attached;
+          }
           if (!match) {
             diagnostic(`${describeUnknownHostSessionWarning(hostSessionId)}\n`);
             debug(describeNoSessionMatch(hostSessionId, sessions));
@@ -1017,7 +1088,7 @@ Diagnosis:
           for (const line of debugLines) diagnostic(`${line}\n`);
         }
       };
-      if (options.host === 'codex') await runCodexHook(execute);
+      if (options.host === 'codex' && !background) await runCodexHook(execute);
       else await execute();
     },
   );
