@@ -34,7 +34,7 @@ regression rejects confirmation after the deadline result to exercise handled la
   `/tmp/541-direct-exit-red.log`.
 - Focused completion/group suites: 17 tests pass; direct/no-exit and exited/held-pipe
   cases return around 403ms on the unchanged 400ms bound.
-- Exact copied root proof with final repaired helper (only spawn-provider import changed)
+- The direct-exit deadline probe, run with the final repaired helper (only spawn-provider import changed)
   returns a visible deadline error at 403ms before forced cleanup, while the actual
   direct child is still present and no exit has occurred. The original direct diagnostic
   is retained. `/tmp/541-direct-exit-root-green.log`; copied proof directory recorded in

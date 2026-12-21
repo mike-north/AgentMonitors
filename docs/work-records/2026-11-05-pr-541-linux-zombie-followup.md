@@ -1,8 +1,7 @@
 # PR 541 Linux zombie fixture follow-up
 
 Starting checkout: clean `1f6ba5b07f856a8d1c7cf3744faf681ca6a0e408`.
-Read current cloud finding 4488800624 without writing review threads. t137 was notified
-before HEAD changed. The existing jq optional-local/required-CI behavior, process-group
+Addresses review finding 4488800624. The existing jq optional-local/required-CI behavior, process-group
 cleanup, deadlines, CI parity/prerequisite guards, and audit boundary are unchanged.
 
 ## Red proof and narrow repair

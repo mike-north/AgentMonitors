@@ -67,7 +67,7 @@ Retained independent directory: the path is recorded in
   canonical PR-review reducer to invalid jq and then valid-but-wrong `[]` makes the
   corresponding real-jq controls fail. Restoring the canonical reducer passes.
 
-The exact copied root query proof, with only the provider import changed, returns its
+The jq query-bounds probe, with only the provider import changed, returns its
 200ms deadline error at about 203ms while the actual query is still present and its
 handle is unreferenced. All owned streams are destroyed before fixture cleanup. That
 standalone fixture explicitly refs its child only inside finally to await close after

@@ -3,7 +3,7 @@
 Start: clean `d6bedc61ed86df45482a33f617a6ba9d5a7235fd`. This repair restores the
 existing optional-local-jq contract; it does not change the specification's intent,
 aggregate sequence, mandatory-job scheduling guard, fixture repairs, audit exclusion,
-source behavior, or dependencies. t137 was notified before HEAD changed.
+source behavior, or dependencies.
 
 ## Failure and repair
 
