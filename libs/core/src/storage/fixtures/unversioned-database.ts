@@ -19,6 +19,9 @@ export function restoreVersionFourDatabase(client: Database): void {
 export function restoreVersionThreeDatabase(client: Database): void {
   restoreVersionFourDatabase(client);
   client.exec(`
+    ALTER TABLE agent_sessions DROP COLUMN registered_at;
+    ALTER TABLE agent_sessions DROP COLUMN closed_at;
+    DELETE FROM agentmonitors_migrations WHERE version = 5;
     DROP TABLE external_event_receipts;
     DROP TABLE external_object_sequences;
     DELETE FROM agentmonitors_migrations WHERE version = 4;

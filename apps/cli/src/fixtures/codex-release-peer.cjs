@@ -78,7 +78,7 @@ net.Socket = class extends EventEmitter {
     )
       return true;
     const result = {
-      ping: true,
+      ping: { ok: true, protocol: 1 },
       'session.list': [
         {
           id: 'runtime-session',

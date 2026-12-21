@@ -908,7 +908,8 @@ the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
    If `!enabled` or no socket → exit 0, print nothing.
 5. Resolve the socket path via `resolveSocketPath` (flag → `.local.md` socket). Require an explicit
    per-workspace socket — do **not** fall back to the global default (that could cross workspaces).
-   If the daemon is unreachable → exit 0, print nothing.
+   Ping the daemon once. If it answers with this CLI's protocol, continue at step 6 with **no**
+   recovery work. Otherwise restore delivery or say exactly why not (issue #536, below).
 6. Call `listSessionsClient(socket)`, find the session whose `hostSessionId` matches `sessionId`. If
    not found → exit 0, print nothing **on stdout**; ALSO write one line to **stderr**,
    unconditionally (regardless of `--debug`), naming the unresolved id (issue #329) — see the exact
@@ -967,7 +968,40 @@ use the separate durable permission step in §4.5.1.
 
 **Any internal error MUST be swallowed.** The command is invoked by a Claude Code hook; an
 unhandled error would interrupt the user's session. The wrapping try/catch ensures the command
-always exits 0 regardless of IPC failures, missing state, or unexpected errors.
+always exits 0 regardless of IPC failures, missing state, or unexpected errors. Exit 0 is also
+enforced once at the CLI entry for every host hook command, so no path — an uncaught exception, an
+unhandled rejection or a stray `process.exitCode = 1` — can fail the host
+([005 §10.4](./005-cli-reference.md)).
+
+**Liveness: the next hook restores delivery or says why (_current_, issue #536).** When step 5's
+ping finds no compatible daemon, `hook deliver` runs the shared start-or-join path of
+[002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server) and the
+outcome is exactly one of:
+
+| Outcome     | When                                                                                                      | What the hook does                                                                                  |
+| ----------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| ready       | A daemon answered after a start or join                                                                   | Delivers as usual in the same hook; a restart is noted on stderr only                               |
+| `pending`   | Another starter holds the spawn lock, or a Codex hook handed the start to a detached child                | Context line: delivery is restarting; pending events arrive on a later turn                         |
+| `backoff`   | Consecutive starts failed and the start-attempt backoff is in force                                       | Context line: failure count, when automatic starts resume, and `agentmonitors doctor --workspace …` |
+| `refused`   | A custom endpoint (non-default socket or database, `--socket`, `AGENTMONITORS_SOCKET`/`AGENTMONITORS_DB`) | Context line: no automatic restart, and the exact quoted `daemon run --detach … --socket …` to run  |
+| `refused`   | The daemon answers with another protocol version                                                          | Context line: no write was made, and the exact `agentmonitors daemon stop --socket …` to run        |
+| `failed`    | The started daemon exited before it was ready                                                             | Context line: the exit code or signal and `agentmonitors doctor --workspace …`                      |
+| `uncertain` | The socket accepts but does not answer, a started daemon did not answer within 8 s, or a check failed     | Context line: what could not be confirmed and `agentmonitors doctor --workspace …`                  |
+
+The context line is the hook's single `additionalContext` envelope (`AgentMon: …`), written in the
+host's wire format, and repeated on stderr. The envelope reaches the agent once per outage and
+session: a marker beside the socket ([002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server))
+records what the session was told, a refusal or incompatible daemon is not repeated until the
+notice changes, `pending`, `backoff`, `failed` and `uncertain` are announced again only when the
+state changes, and the marker clears when the daemon answers again. A restart reuses the workspace database, so unread
+events and source state survive, and the same hook then delivers them. Proven through real
+processes by `apps/cli/src/commands/delivery-liveness.integration.test.ts`; that a hook with a
+reachable daemon does no recovery work, and the once-per-outage notice, are proven by
+`apps/cli/src/hook-reachable-no-recovery.test.ts`.
+
+**The channel does not start a daemon.** A `channel serve` poll that loses its daemon writes one
+stderr line per outage and keeps retrying; the next delivery hook restarts the daemon or reports why
+it cannot. Pending work stays durable meanwhile.
 
 ### 5.2.1 `--debug` diagnosis (issue #334) and the always-on unknown-session warning (issue #329)
 

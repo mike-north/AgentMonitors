@@ -239,6 +239,7 @@ function rowToSession(
     ...(row.suspensionExpiresAt
       ? { suspensionExpiresAt: row.suspensionExpiresAt }
       : {}),
+    ...(row.closedAt ? { endedAt: row.closedAt } : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -772,6 +773,18 @@ export class RuntimeStore {
       );
     }
     const db = asInternalDb(this.db);
+    // Registration and end are ordered here, in one write transaction, so no
+    // client-side record or race between hook processes decides it (002 §6.1).
+    return db.$client
+      .transaction(() => this.openSessionInTransaction(input))
+      .immediate();
+  }
+
+  private openSessionInTransaction(
+    input: OpenSessionInput,
+  ): AgentSessionRecord {
+    const binding = input.transportBinding;
+    const db = asInternalDb(this.db);
     const existing = db
       .select()
       .from(agentSessions)
@@ -784,6 +797,17 @@ export class RuntimeStore {
       .get();
 
     const now = new Date();
+    const registeredAt = input.registeredAt;
+    if (existing?.closedAt) {
+      // An explicitly ended session reopens only for a registration that the
+      // host made after that end. Every other open, including one from a
+      // client that predates these fields, leaves the end in force.
+      if (
+        registeredAt === undefined ||
+        registeredAt.getTime() <= existing.closedAt.getTime()
+      )
+        return rowToSession(existing);
+    }
     if (existing) {
       // Preservation is evaluated against the row at update time, so another
       // connection's invalidation or replacement cannot be overwritten by a
@@ -813,6 +837,12 @@ export class RuntimeStore {
             ? hostProcessColumns(input.hostProcess, now)
             : {}),
           status: 'active',
+          closedAt: null,
+          ...(registeredAt !== undefined &&
+          (existing.registeredAt === null ||
+            registeredAt.getTime() > existing.registeredAt.getTime())
+            ? { registeredAt }
+            : {}),
           lastActiveAt: now,
           dormantAt: null,
           // A resume ends a suspension (002 §6.3); the ephemeral monitors the
@@ -827,34 +857,31 @@ export class RuntimeStore {
     }
 
     const id = ulid();
-    db.$client
-      .transaction(() => {
-        db.insert(agentSessions)
-          .values({
-            id,
-            adapter: input.adapter,
-            hostSessionId: input.hostSessionId,
-            agentIdentity: input.agentIdentity,
-            role: input.role ?? 'lead',
-            workspacePath: input.workspacePath ?? null,
-            hookStatePath: input.hookStatePath,
-            controlSocketPath: binding?.controlSocketPath ?? null,
-            threadId: binding?.threadId ?? null,
-            ...(input.hostProcess
-              ? hostProcessColumns(input.hostProcess, now)
-              : {}),
-            status: 'active',
-            baselineAt: now,
-            lastActiveAt: now,
-            createdAt: now,
-            updatedAt: now,
-            // Ordered against retry admissions without relying on whole-second
-            // timestamps (002 §2.7); a resumed session keeps this position.
-            registrationSequence: this.reserveAdmissionSequence(),
-          })
-          .run();
+    db.insert(agentSessions)
+      .values({
+        id,
+        adapter: input.adapter,
+        hostSessionId: input.hostSessionId,
+        agentIdentity: input.agentIdentity,
+        role: input.role ?? 'lead',
+        workspacePath: input.workspacePath ?? null,
+        hookStatePath: input.hookStatePath,
+        controlSocketPath: binding?.controlSocketPath ?? null,
+        threadId: binding?.threadId ?? null,
+        ...(input.hostProcess
+          ? hostProcessColumns(input.hostProcess, now)
+          : {}),
+        status: 'active',
+        registeredAt: registeredAt ?? null,
+        baselineAt: now,
+        lastActiveAt: now,
+        createdAt: now,
+        updatedAt: now,
+        // Ordered against retry admissions without relying on whole-second
+        // timestamps (002 §2.7); a resumed session keeps this position.
+        registrationSequence: this.reserveAdmissionSequence(),
       })
-      .immediate();
+      .run();
 
     return this.getSessionById(id);
   }
@@ -915,6 +942,52 @@ export class RuntimeStore {
       .map(rowToSession);
   }
 
+  /**
+   * Close a session explicitly. `endedAt` is the host's end time; an end older
+   * than the session's latest registration is stale and changes nothing.
+   * Without it the end is the current time. Returns whether the end applied.
+   */
+  endSession(
+    sessionId: string,
+    endedAt?: Date,
+  ): { session: AgentSessionRecord; ended: boolean } {
+    const db = asInternalDb(this.db);
+    return db.$client
+      .transaction(() => {
+        const row = db
+          .select()
+          .from(agentSessions)
+          .where(eq(agentSessions.id, sessionId))
+          .get();
+        if (!row) throw new Error(`Session not found: ${sessionId}`);
+        const now = new Date();
+        const end = endedAt ?? now;
+        if (
+          row.registeredAt !== null &&
+          end.getTime() < row.registeredAt.getTime()
+        )
+          return { session: rowToSession(row), ended: false };
+        db.update(agentSessions)
+          .set({
+            status: 'dormant',
+            closedAt:
+              row.closedAt !== null && row.closedAt.getTime() > end.getTime()
+                ? row.closedAt
+                : end,
+            dormantAt: now,
+            suspendedAt: null,
+            suspensionExpiresAt: null,
+            lastActiveAt: now,
+            updatedAt: now,
+          })
+          .where(eq(agentSessions.id, sessionId))
+          .run();
+        return { session: this.getSessionById(sessionId), ended: true };
+      })
+      .immediate();
+  }
+
+  /** Mark a session dormant without ending it; activity can resume it. */
   closeSession(sessionId: string): AgentSessionRecord {
     const now = new Date();
     asInternalDb(this.db)
@@ -1022,12 +1095,24 @@ export class RuntimeStore {
       .map(rowToSession);
   }
 
+  /**
+   * Record foreground activity. A dormant session that is still being used
+   * becomes active again; an explicitly ended session never does. A suspended
+   * session stays suspended: only a registration ends a suspension (002 §6.3).
+   */
   touchSession(sessionId: string): void {
     const now = new Date();
     asInternalDb(this.db)
       .update(agentSessions)
-      .set({ lastActiveAt: now, updatedAt: now })
-      .where(eq(agentSessions.id, sessionId))
+      .set({
+        status: sql`CASE ${agentSessions.status} WHEN 'suspended' THEN 'suspended' ELSE 'active' END`,
+        dormantAt: null,
+        lastActiveAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(eq(agentSessions.id, sessionId), isNull(agentSessions.closedAt)),
+      )
       .run();
   }
 

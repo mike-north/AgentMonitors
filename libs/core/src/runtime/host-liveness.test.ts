@@ -425,6 +425,44 @@ describe('suspension expiry and explicit end', () => {
   });
 });
 
+describe('suspension and the ended/dormant ordering of 002 §6.1', () => {
+  it('keeps a suspended session suspended on activity, and clears the suspension on an explicit end', async () => {
+    const w = world();
+    const { runtime, store } = w.open();
+    const session = openLead(runtime, w, { pid: 100, startTime: 'start-100' });
+    await runtime.tick(w.dir, w.root);
+    expect(store.getSessionById(session.id).status).toBe('suspended');
+
+    store.touchSession(session.id);
+    expect(store.getSessionById(session.id)).toMatchObject({
+      status: 'suspended',
+      suspensionExpiresAt: new Date(
+        START.getTime() + DEFAULT_SUSPENSION_RETENTION_MS,
+      ),
+    });
+
+    const ended = runtime.closeSession(session.id);
+    expect(ended.status).toBe('dormant');
+    expect(ended.suspendedAt).toBeUndefined();
+    expect(ended.suspensionExpiresAt).toBeUndefined();
+  });
+
+  it('records no end when a suspension expires, so activity can resume the session', async () => {
+    const w = world();
+    const { runtime, store } = w.open();
+    const session = openLead(runtime, w, { pid: 100, startTime: 'start-100' });
+    await runtime.tick(w.dir, w.root);
+    advance(DEFAULT_SUSPENSION_RETENTION_MS);
+    await runtime.tick(w.dir, w.root);
+
+    const retired = store.getSessionById(session.id);
+    expect(retired.status).toBe('dormant');
+    expect(retired.endedAt).toBeUndefined();
+    store.touchSession(session.id);
+    expect(store.getSessionById(session.id).status).toBe('active');
+  });
+});
+
 describe('unknown liveness is never suspended or retired', () => {
   const longAfter = 90 * DAY_MS;
 

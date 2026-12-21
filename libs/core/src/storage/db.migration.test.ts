@@ -615,6 +615,14 @@ describe('workspace schema ledger (002 §3.2)', () => {
       expect(actual.schema).toEqual(fresh.schema);
       expect(withoutHostProcessColumns(actual).data).toEqual({
         ...runtimeRows,
+        agent_sessions: runtimeRows['agent_sessions']?.map((row) => ({
+          ...row,
+          registered_at: null,
+          closed_at:
+            row['status'] === 'dormant'
+              ? (row['dormant_at'] ?? row['updated_at'])
+              : null,
+        })),
         agentmonitors_migrations: [
           { version: 1 },
           { version: 2 },
@@ -1119,17 +1127,21 @@ describe('external receipt storage migration (002 §3.2, §15)', () => {
     expect(after.data['external_event_receipts']).toEqual([]);
     expect(after.data['external_object_sequences']).toEqual([]);
     for (const [table, rows] of Object.entries(before.data)) {
-      if (table !== 'agentmonitors_migrations')
+      if (table !== 'agentmonitors_migrations' && table !== 'agent_sessions')
         expect(after.data[table]).toEqual(rows);
     }
     expect(
       after.schema.filter(
         ({ tbl_name }) =>
-          !['external_event_receipts', 'external_object_sequences'].includes(
-            tbl_name,
-          ),
+          ![
+            'agent_sessions',
+            'external_event_receipts',
+            'external_object_sequences',
+          ].includes(tbl_name),
       ),
-    ).toEqual(before.schema);
+    ).toEqual(
+      before.schema.filter(({ tbl_name }) => tbl_name !== 'agent_sessions'),
+    );
     expect(migrated.pragma('user_version', { simple: true })).toBe(41);
   });
 
@@ -1558,6 +1570,15 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
           }),
         ).toEqual(
           rows.map((row) => {
+            if (table === 'agent_sessions')
+              return {
+                ...row,
+                registered_at: null,
+                closed_at:
+                  row['status'] === 'dormant'
+                    ? (row['dormant_at'] ?? row['updated_at'])
+                    : null,
+              };
             if (table !== 'monitor_events' && table !== 'monitor_snapshots')
               return row;
             const {

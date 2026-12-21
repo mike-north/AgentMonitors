@@ -24,4 +24,6 @@ export const serialTestFiles = [
   'src/commands/source-command-lifetime.test.ts',
   'src/commands/daemon-reaper-lease.integration.test.ts',
   'src/commands/daemon-filesystem.integration.test.ts',
+  // Kills and restarts real daemons through installed hook commands.
+  'src/commands/delivery-liveness.integration.test.ts',
 ];

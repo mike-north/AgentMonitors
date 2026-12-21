@@ -1508,7 +1508,7 @@ agentmonitors session open --host-session-id <id> [options]
 | `--role <role>`            | choices           | `lead`                    | `lead`, `subagent`                                                                                                                                                                                                                                               |
 | `--format <format>`        | choices           | `text`                    | `text`, `json`, `id`                                                                                                                                                                                                                                             |
 
-Calls `claudeCodeAdapter.createSessionInput()` before sending to the daemon (`session.open` IPC method). With no daemon accepting the connection, the same input opens (or resumes) the session in the workspace's persisted store, so the next `daemon once` projects into it.
+Calls `claudeCodeAdapter.createSessionInput()` before sending to the daemon (`session.open` IPC method). With no daemon accepting the connection, the same input opens (or resumes) the session in the workspace's persisted store, so the next `daemon once` projects into it. The open is an explicit registration at the current time, so it reopens a session whose recorded end is earlier ([002 §6.1](./002-runtime-delivery.md#61-session-identity)); the JSON record carries `endedAt` while a session is ended.
 
 **Text output:**
 
@@ -1583,9 +1583,9 @@ Code hook payload on stdin** (a JSON object — there is **no `CLAUDE_CODE_SESSI
 0. Reads the hook payload from stdin. `hostSessionId = session_id`; if absent, exits silently (not a Claude session).
 1. Reads `.claude/agentmonitors.local.md` in the workspace. If absent or `enabled: false`, exits silently (quick-exit).
 2. Derives per-workspace socket/db paths via `workspacePaths()` (overridden by `socket`/`db` fields in the local state file if present).
-3. If no daemon is listening at the socket, spawns `daemon run` as a **detached background process** (`stdio: 'ignore'`, `.unref()`), passing the derived socket/db paths, the monitors dir, and `reap-after-ms` from the local state. Waits up to 8 seconds for the socket to appear.
+3. Pings the socket once. A daemon on another protocol version gets no write: the command reports it on stderr and stops ([002 §10.4](./002-runtime-delivery.md#104-ipc-wire-protocol)). With no daemon, it starts or joins one through the shared start-or-join path ([002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)): a detached `daemon run` with the derived socket/db paths, the monitors dir and `reap-after-ms` from the local state, at most one start per backoff interval, waiting up to 8 seconds. If that does not end ready, it writes `lastBootFailureAt` and one stderr line naming the reason (pending, backoff, failed or uncertain) and `agentmonitors doctor`, and does not open the session.
 4. Persists the resolved socket/db paths back to `.claude/agentmonitors.local.md` (so sibling hooks can use them without re-deriving).
-5. Opens a session via the `session.open` IPC method (`claudeCodeAdapter.createSessionInput()` with `hostSessionId` and `workspacePath`).
+5. Opens a session via the `session.open` IPC method (`claudeCodeAdapter.createSessionInput()` with `hostSessionId` and `workspacePath`) and the hook's start time as `registeredAt`. If the daemon reports the session ended after that time, it is not reopened and stderr says so ([002 §6.1](./002-runtime-delivery.md#61-session-identity)).
 6. **Surfaces the post-compact recap in the same process.** `session start` reads the hook payload
    once and uses it to reserve, render, and write the `SessionStart` hook JSON for that session when
    there are recap candidates. It awaits the stdout write before committing, using the same flow
@@ -1611,8 +1611,8 @@ daemon at <socket>` (issue #420 P3). Silent success was a dead end that forced a
 
 **Exit code (two layers):**
 
-- The **CLI command** exits **0** on a quick-exit (no `session_id`, or monitoring not enabled) and on success (with or without recap output). A genuine failure — the daemon not starting within the boot timeout, or a `session.open`/reserve/commit/write error — is reported to **stderr** and exits **non-zero** (`reportError(…, false)` sets `process.exitCode = 1`).
-- The **plugin hook wrapper** (`agent-plugins/agentmonitors/hooks/hooks.json`) runs the command as `agentmonitors session start || true`, so the **hook invocation** is best-effort from Claude Code's perspective — a CLI failure never disrupts the session. The best-effort property is the wrapper's, not the command's.
+- The command **always exits 0** (issue #536). A failure — no daemon after start-or-join, or a `session.open`/reserve/commit/write error — is reported on **stderr** only. Every host hook entry point (`session start`, `session end`, `hook deliver`, `hook session-start`, `hook session-end`, `hook pre-compact`, `hook post-compact`) enforces exit 0 once, at the CLI entry, including after an uncaught exception or an unhandled rejection.
+- The **plugin hook wrapper** (`agent-plugins/agentmonitors/hooks/hooks.json`) still runs the command as `agentmonitors session start || true`; hand-wired hooks without the wrapper get the same guarantee from the command itself.
 
 **Transcript location (issue #535).** When the hook payload carries `transcript_path`, `session start` records
 that path, and only the path, as the evidence source the channel confirms its pushes against
@@ -1636,8 +1636,8 @@ vars).
 
 0. Reads the hook payload from stdin. `hostSessionId = session_id`; if absent, exits silently.
 1. Reads `.claude/agentmonitors.local.md`. If absent, `enabled: false`, or no `socket` field, exits silently.
-2. If the daemon is unreachable, exits silently.
-3. Calls `session.list` to find the runtime session whose `hostSessionId` matches the payload's `session_id`, then calls `session.close` on it.
+2. If the daemon is unreachable or on another protocol version, exits silently.
+3. Calls `session.list` to find the runtime session whose `hostSessionId` matches the payload's `session_id`, then calls `session.close` on it with the hook's start time as `endedAt`. The daemon ignores an end older than the session's latest registration ([002 §6.1](./002-runtime-delivery.md#61-session-identity)); stderr then reports that the session was kept open.
 
 **Output:** stdout is always empty (this command has no wire output). On a successful close, a
 one-line ack `AgentMon: session <id> ended` is written to **stderr** (issue #420 P3), symmetric with

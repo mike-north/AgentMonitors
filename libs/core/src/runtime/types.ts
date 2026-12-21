@@ -55,6 +55,12 @@ export interface OpenSessionInput {
    * `session open` has no host process and never records one.
    */
   hostProcess?: HostProcessEvidence;
+  /**
+   * Host time of an explicit registration, such as a SessionStart hook. Only a
+   * registration later than the session's recorded end reopens an ended
+   * session; an open without it never does (002 §6.1).
+   */
+  registeredAt?: Date;
 }
 
 /**
@@ -89,6 +95,8 @@ export interface AgentSessionRecord {
   suspendedAt?: Date;
   /** When the suspension expires and retires the session, fixed at suspension (002 §6.3). */
   suspensionExpiresAt?: Date;
+  /** Host time of the explicit end that closed this session (002 §6.1). */
+  endedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }

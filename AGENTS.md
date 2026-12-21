@@ -3,7 +3,10 @@
 Guidance for AI coding agents working in this repository. Agents that read `CLAUDE.md` load it
 through that file; others read it directly. It holds only what every session needs. Full build,
 test, release and dependency-audit detail, plus the TypeScript and test conventions, is in
-[CONTRIBUTING.md](CONTRIBUTING.md).
+[CONTRIBUTING.md](CONTRIBUTING.md). Task-specific routing (what a storage, source, adapter or
+daemon change must also touch, and which checks prove it) is in the project skill at
+[`.claude/skills/agentmonitors/`](.claude/skills/agentmonitors/SKILL.md); agents that do not
+load skills can read its `SKILL.md` and the reference it points to.
 
 ## What this is
 

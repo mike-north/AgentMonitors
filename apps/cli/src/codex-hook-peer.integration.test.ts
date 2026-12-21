@@ -21,7 +21,7 @@ it('exits after a peer replies but keeps its socket open', async () => {
         method: string;
       };
       client.write(
-        `${JSON.stringify({ id: request.id, result: request.method === 'ping' ? true : [] })}\n`,
+        `${JSON.stringify({ id: request.id, result: request.method === 'ping' ? { ok: true, protocol: 1 } : [] })}\n`,
       );
     });
   });
