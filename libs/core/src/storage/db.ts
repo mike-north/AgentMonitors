@@ -236,6 +236,15 @@ const migrations = [
       `);
     },
   },
+  {
+    version: 5,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Registration and explicit end times let the daemon order session
+      // lifecycle writes itself (002 §6.1). Existing rows have neither.
+      addColumnIfMissing(sqlite, 'agent_sessions', 'registered_at', 'INTEGER');
+      addColumnIfMissing(sqlite, 'agent_sessions', 'closed_at', 'INTEGER');
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';

@@ -33,16 +33,24 @@ it.each([
     transportBinding: { controlSocketPath: '/old', threadId: 'old' },
   });
   const NativeDate = Date;
-  let interleaved = false;
-  // The refresh reads the row before taking its timestamp. Commit the other
-  // connection's write at that boundary, then let the refresh continue.
+  let interleaved: unknown;
+  const secondClient = (secondDb as unknown as { $client: Database }).$client;
+  // The refresh reads and writes the row in one write transaction, so the
+  // other connection's write cannot land between them: attempted at that
+  // boundary it waits (here: fails busy at once), and then applies after.
   vi.stubGlobal(
     'Date',
     new Proxy(NativeDate, {
       construct(target, args, newTarget) {
-        if (!interleaved) {
-          interleaved = true;
-          second.openSession({ ...input, transportBinding: binding });
+        if (interleaved === undefined) {
+          interleaved = 'pending';
+          secondClient.pragma('busy_timeout = 0');
+          try {
+            second.openSession({ ...input, transportBinding: binding });
+            interleaved = 'applied';
+          } catch (error) {
+            interleaved = error;
+          }
         }
         return Reflect.construct(target, args, newTarget);
       },
@@ -50,7 +58,9 @@ it.each([
   );
   try {
     first.openSession(input);
-    expect(interleaved).toBe(true);
+    expect(interleaved).toMatchObject({ code: 'SQLITE_BUSY' });
+    vi.unstubAllGlobals();
+    second.openSession({ ...input, transportBinding: binding });
     expect(first.getSessionById(session.id).transportBinding).toEqual(
       binding ?? undefined,
     );
