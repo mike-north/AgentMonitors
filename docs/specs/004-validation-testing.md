@@ -386,7 +386,7 @@ The packed Windows install check invokes package-manager JavaScript entrypoints 
 
 The shared packing helper MUST echo both captured output streams on failure and identify the invoked entrypoint in its error when present. `scripts/lib/pack-helpers.test.ts` covers an error reported only on stdout and a failure with both streams.
 
-pnpm 11.29.1 rejects packing a bin with a CRLF shebang, as seen in the Windows install check. Git applies `text eol=lf` to `.cjs`, `.mjs`, and `.js` launchers under `bin/`. Tracked bins declared by publishable workspace packages MUST have effective Git attributes `text: set` and `eol: lf`, and their indexed first line MUST contain no carriage return. `scripts/lib/bin-line-endings.test.ts` also checks the first line of each generated bin present on disk and reports a named skip for each missing build output.
+pnpm 11.29.1 rejects packing a bin with a CRLF shebang, as seen in the Windows install check. Each tracked bin declared by a publishable workspace package MUST have its own exact-path `text eol=lf` rule in `.gitattributes`, as `apps/agentmonitors/bin/agentmonitors.cjs` does. `scripts/lib/bin-line-endings.test.ts` checks the rule and the effective Git attributes, checks the entire indexed file and each generated bin present on disk for carriage returns, and reports a named skip for each missing build output. The release collateral pack check fails when any declared entry point is absent from the package archive.
 
 ### 2.8 Suite-discovery integrity (zero-test guard)
 

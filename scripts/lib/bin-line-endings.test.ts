@@ -22,6 +22,18 @@ describe('published bin line endings', async () => {
       .split('\0')
       .filter(Boolean),
   );
+  const lfPatterns = new Set<string>();
+  for (const line of readFileSync(
+    path.join(root, '.gitattributes'),
+    'utf8',
+  ).split(/\r?\n/)) {
+    const [, pattern, attributes] =
+      /^\s*("(?:\\.|[^"\\])*"|\S+)\s+(.+)$/.exec(line) ?? [];
+    const values = attributes?.split(/\s+/);
+    if (pattern && values?.includes('text') && values.includes('eol=lf')) {
+      lfPatterns.add(pattern);
+    }
+  }
   const bins = new Set<string>();
   for (const pattern of workspace.packages) {
     for (const manifestPath of globSync(`${pattern}/package.json`, {
@@ -55,8 +67,16 @@ describe('published bin line endings', async () => {
   ).toBe(true);
   for (const file of bins) {
     it(file, async ({ skip }) => {
-      let contents: string;
+      let contents: Buffer;
       if (tracked.has(file)) {
+        const literalPath = file.replaceAll(/[[\]*?]/g, '\\$&');
+        const exactPatterns = [literalPath, `/${literalPath}`].flatMap(
+          (pattern) => [pattern, JSON.stringify(pattern)],
+        );
+        expect(
+          exactPatterns.some((pattern) => lfPatterns.has(pattern)),
+          `Add an exact text eol=lf rule to .gitattributes for ${file}`,
+        ).toBe(true);
         const { stdout: attrs } = await git(
           'git',
           ['check-attr', '-z', 'text', 'eol', '--', file],
@@ -70,15 +90,22 @@ describe('published bin line endings', async () => {
           'eol',
           'lf',
         ]);
-        contents = (await git('git', ['show', `:${file}`], gitOptions)).stdout;
+        contents = (
+          await git('git', ['cat-file', 'blob', `:${file}`], {
+            cwd: root,
+            encoding: 'buffer',
+            maxBuffer: Infinity,
+          })
+        ).stdout;
       } else {
         const binPath = path.join(root, file);
         skip(!existsSync(binPath), `Build output is missing: ${file}`);
-        contents = readFileSync(binPath, 'utf8');
+        contents = readFileSync(binPath);
       }
-      expect(contents.split('\n', 1)[0], `First line of ${file}`).not.toContain(
-        '\r',
-      );
+      expect(
+        contents.includes(0x0d),
+        `${file} contains a carriage return`,
+      ).toBe(false);
     });
   }
 });
