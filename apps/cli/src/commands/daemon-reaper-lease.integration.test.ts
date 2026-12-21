@@ -3,8 +3,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
+  appendFileSync,
   chmodSync,
   readdirSync,
   statSync,
@@ -12,7 +14,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHANNEL_DELIVERY_ID_META_KEY } from '@agentmonitors/core';
+import { channelTranscriptLine } from '../claude-channel-transcript.test-support.js';
+import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import { writeLocalState } from '../local-state.js';
 
 /**
@@ -216,6 +223,11 @@ function runCli(args: string[]): { stdout: string; exitCode: number } {
  * waiting out the real session-dormancy threshold.
  */
 function openThenCloseSession(hostSessionId: string): void {
+  closeSession(openSession(hostSessionId));
+}
+
+/** Open a session and return its id. An open session blocks reaping. */
+function openSession(hostSessionId: string): string {
   const opened = runCli([
     'session',
     'open',
@@ -227,7 +239,10 @@ function openThenCloseSession(hostSessionId: string): void {
     'json',
   ]);
   expect(opened.exitCode).toBe(0);
-  const sessionId = (JSON.parse(opened.stdout) as { id: string }).id;
+  return (JSON.parse(opened.stdout) as { id: string }).id;
+}
+
+function closeSession(sessionId: string): void {
   // `session close` takes the id positionally (marks the session dormant).
   const closed = runCli(['session', 'close', sessionId]);
   expect(closed.exitCode).toBe(0);
@@ -268,6 +283,29 @@ function seedChannelHeartbeat(
     JSON.stringify(record, null, 2),
     'utf-8',
   );
+}
+
+/** The session a running channel server reports in its heartbeat, if any. */
+function channelBoundSessionId(hostSessionId: string): string | undefined {
+  const registry = path.join(dataHome, 'agentmonitors', 'transports');
+  if (!existsSync(registry)) return undefined;
+  // The server's filename carries a hash suffix, so match on the content.
+  return readdirSync(registry)
+    .filter((name) => name.startsWith('channel-') && name.endsWith('.json'))
+    .map(
+      (name) =>
+        JSON.parse(readFileSync(path.join(registry, name), 'utf-8')) as {
+          hostSessionId?: string;
+          sessionId?: string;
+        },
+    )
+    .find((record) => record.hostSessionId === hostSessionId)?.sessionId;
+}
+
+function sessionStatus(sessionId: string): string | undefined {
+  const list = runCli(['session', 'list', '--format', 'json']);
+  const sessions = JSON.parse(list.stdout) as { id: string; status: string }[];
+  return sessions.find((s) => s.id === sessionId)?.status;
 }
 
 function unreadEventCount(hostSessionId: string): number {
@@ -337,6 +375,98 @@ describe('daemon reaper heartbeat lease (issue #435 Option A)', () => {
       await daemon.waitForExit(5_000);
     }
   }, 30_000);
+
+  it('a REAL idle channel server keeps the daemon alive past the reap window, then pushes the next event (issue #435 end-to-end)', async () => {
+    const daemon = await startDaemon();
+    let client: Client | undefined;
+    let channelStderr = '';
+    try {
+      const hostSessionId = 'real-idle-listener';
+      // Held open until the channel server is attached: on a slow runner the
+      // idle clock would otherwise reap the daemon before the channel starts.
+      const sessionId = openSession(hostSessionId);
+      // The host's transcript is the push-confirmation evidence: the channel
+      // only pushes once it can confirm a delivery there, as Claude Code does.
+      vi.stubEnv('XDG_DATA_HOME', dataHome);
+      const transcript = path.join(workspace, `${hostSessionId}.jsonl`);
+      writeFileSync(transcript, '');
+      recordHostTranscriptPath(hostSessionId, transcript);
+      const messages: string[] = [];
+      client = new Client({ name: 'reap-lease-host', version: '1.0.0' });
+      client.fallbackNotificationHandler = async ({ method, params }) => {
+        if (method !== 'notifications/claude/channel') return;
+        const { content, meta } = params as {
+          content: string;
+          meta: Record<string, string>;
+        };
+        messages.push(content);
+        const id = meta[CHANNEL_DELIVERY_ID_META_KEY];
+        if (id) {
+          appendFileSync(transcript, channelTranscriptLine(hostSessionId, id));
+        }
+      };
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [
+          CLI_PATH,
+          'channel',
+          'serve',
+          '--host-session-id',
+          hostSessionId,
+          '--workspace',
+          workspace,
+          '--socket',
+          socketPath,
+          '--poll-ms',
+          '200',
+        ],
+        env: { ...(process.env as Record<string, string>), ...env },
+        stderr: 'pipe',
+      });
+      transport.stderr?.on('data', (chunk: Buffer) => {
+        channelStderr += chunk.toString('utf-8');
+      });
+      await client.connect(transport);
+      // Wait until the server has bound the session. A server that binds after
+      // the close would reopen it, and the open session, not the channel's
+      // lease, would then keep the daemon alive.
+      await expect
+        .poll(() => channelBoundSessionId(hostSessionId), {
+          timeout: 15_000,
+          interval: 100,
+        })
+        .toBe(sessionId);
+      // The session goes idle: no hooks fire, so only the channel server's own
+      // heartbeat can protect the daemon.
+      closeSession(sessionId);
+
+      // 5x the reap window with no hook activity at all. Without the lease
+      // the daemon exits here and nothing can ever be pushed.
+      const exit = await daemon.waitForExit(5_000);
+      expect(
+        exit,
+        'daemon must outlive the reap window while a real channel server is attached',
+      ).toBeNull();
+      expect(sessionStatus(sessionId)).toBe('dormant');
+
+      expect(messages).toEqual([]);
+      writeFileSync(path.join(workspace, 'watched.txt'), 'changed', 'utf-8');
+      await expect
+        .poll(() => messages.length, { timeout: 15_000, interval: 200 })
+        .toBeGreaterThanOrEqual(1);
+      expect(messages.join('\n')).toContain('Monitored changes are pending');
+    } catch (error) {
+      if (error instanceof Error) {
+        error.message += `\nchannel serve stderr:\n${channelStderr}`;
+      }
+      throw error;
+    } finally {
+      vi.unstubAllEnvs();
+      await client?.close().catch(() => undefined);
+      daemon.stop();
+      await daemon.waitForExit(5_000);
+    }
+  }, 60_000);
 
   it('a STALE channel heartbeat does not suppress reaping — the lease has expired', async () => {
     const daemon = await startDaemon();
