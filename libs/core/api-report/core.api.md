@@ -24,8 +24,7 @@ export class AgentMonitorRuntime {
     adapter(name: string): AgentRuntimeAdapter;
     cancelEphemeralMonitor(sessionId: string, ephemeralId: string): EphemeralMonitorRecord;
     claimDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number): DeliveryClaim | null;
-    // (undocumented)
-    closeSession(sessionId: string, now?: Date): AgentSessionRecord;
+    closeSession(sessionId: string, now?: Date, endedAt?: Date): AgentSessionRecord;
     commitDelivery(reservationId: string, presentedEventIds?: readonly string[]): DeliveryClaim | null;
     declareEphemeralMonitor(input: DeclareEphemeralMonitorInput): EphemeralMonitorRecord;
     diagnoseHookDelivery(sessionId: string, lifecycle: DeliveryLifecycle, workspacePath?: string): HookDeliveryDiagnosis;
@@ -125,6 +124,7 @@ export interface AgentSessionRecord {
     createdAt: Date;
     // (undocumented)
     dormantAt?: Date;
+    endedAt?: Date;
     // (undocumented)
     hookStatePath: string;
     hostProcess?: HostProcessRecord;
@@ -1496,6 +1496,7 @@ export interface OpenSessionInput {
     hostProcess?: HostProcessEvidence;
     // (undocumented)
     hostSessionId: string;
+    registeredAt?: Date;
     // (undocumented)
     role?: AgentSessionRole;
     transportBinding?: TransportBinding | null;
@@ -1667,6 +1668,9 @@ export function readHostAncestryEntry(pid: number, platform?: NodeJS.Platform): 
 export function readMonitorFileSync(filePath: string): string | undefined;
 
 // @public
+export function readProcessStartIdentity(pid: number, platform?: NodeJS.Platform): string | null | undefined;
+
+// @public
 export function readProcessTable(platform?: NodeJS.Platform): Promise<ProcessTableReading>;
 
 // @public
@@ -1772,7 +1776,6 @@ export class RuntimeStore {
     }): void;
     // @internal
     claimPostOffers(sessionId: string, eventIds: string[], lifecycle: string, reservedAtMs: number): boolean;
-    // (undocumented)
     closeSession(sessionId: string): AgentSessionRecord;
     collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[]): MonitorEventRecord[];
     // @internal
@@ -1785,6 +1788,10 @@ export class RuntimeStore {
     discardRetiredVerifyArtifactRetry(id: string): boolean;
     // @internal
     endPostResurfacing(sessionId: string, eventId: string): void;
+    endSession(sessionId: string, endedAt?: Date): {
+        session: AgentSessionRecord;
+        ended: boolean;
+    };
     enqueueMaterializationRetries(inputs: EnqueueMaterializationRetryInput[], now?: Date): MaterializationRetryRecord[];
     externalEventReceiptStatus(workspaceIdentity: string, receiptId: string): ExternalEventReceiptRecord | null;
     externalObjectSequence(workspaceIdentity: string, monitorId: string, source: string, objectId: string): ExternalObjectSequenceRecord | null;
@@ -1973,7 +1980,6 @@ export class RuntimeStore {
     staleActiveSessions(workspacePath: string | null, staleBefore: Date): AgentSessionRecord[];
     // (undocumented)
     status(): RuntimeStatus;
-    // (undocumented)
     touchSession(sessionId: string): void;
     // @internal
     unreadEventIdsForSession(sessionId: string): string[];

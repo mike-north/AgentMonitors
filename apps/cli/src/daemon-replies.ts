@@ -88,6 +88,7 @@ export const sessionReply: z.ZodType<AgentSessionRecord> = z.looseObject({
   lastActiveAt: timestamp,
   lastRecapAt: timestamp.exactOptional(),
   dormantAt: timestamp.exactOptional(),
+  endedAt: timestamp.exactOptional(),
   createdAt: timestamp,
   updatedAt: timestamp,
 });

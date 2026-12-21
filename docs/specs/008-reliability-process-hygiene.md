@@ -405,6 +405,27 @@ and SIGINT cases in `apps/cli/src/commands/daemon-restart-sweep.integration.test
 both parent and descendant termination at daemon exit. A late ownership admission cannot
 spawn after cancellation (`plugins/source-command-poll/src/self-bound.test.ts`).
 
+### 4.1.1 A dead daemon is restarted or reported by the next hook (current — #536)
+
+A daemon that dies mid-session — a crash, `SIGKILL`, an out-of-memory kill — does not stall
+delivery silently. The next delivery hook (`hook deliver`) for the workspace pings the daemon once
+and, finding none, starts or joins a replacement through the shared start-or-join path
+([002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)) and
+delivers in the same hook, or tells the agent exactly why it cannot: `pending`, `backoff`,
+`refused`, `failed` or `uncertain` ([006 §5.2](./006-agent-integration.md#52-behavior)). The bound
+is one hook: there is no supervisor, so a session that fires no hooks (an idle channel-only
+session) stays without a daemon until its next prompt; its channel reports the loss on stderr.
+
+Automatic restart applies only to a workspace on its derived default socket and database, and is
+rate-limited by the start-attempt record's backoff (5 s doubling to 10 min), so a daemon that
+keeps failing produces at most one spawn per backoff interval. A replacement reuses the workspace
+database: unread events, cursors and source state survive (§4.2 sweeps the dead life's commands at
+its start). An explicitly ended session is never reopened by a restart
+([002 §6.1](./002-runtime-delivery.md#61-session-identity)). With a reachable daemon, a hook does no
+recovery work.
+
+Proven through real processes by `apps/cli/src/commands/delivery-liveness.integration.test.ts`.
+
 ### 4.2 The restart sweep (current Linux and macOS cleanup for command-poll; adjacent hygiene remains target — #426)
 
 Before its first tick, the daemon reconciles command work from dead previous lives in its
@@ -860,6 +881,19 @@ deterministically.
 **Test implication (per #479's acceptance criteria):** a recycled-identifier fixture MUST
 produce abstention, not a signal; every live signal path (not only the sweep) MUST route
 through the same verification.
+
+### 5.3 Lock and launch owners carry the same identity (current — #536)
+
+The daemon's bind lock (`<socket>.lock.d`) and the start-or-join spawn lock
+(`<socket>.spawn.lock.d`) name their owner by PID **and** process start identity
+(`readProcessStartIdentity`: boot id and start time on Linux, `ps` start time on macOS), never by
+PID alone. An owner whose PID is gone, or now names a process with a different start identity, is
+stale, so a recycled PID never holds a lock. The lock directory appears atomically with one
+uniquely named owner entry; a stale owner is displaced by removing that entry and renaming a new,
+populated directory over the emptied one, so two contenders cannot both take it over. Where the
+start identity cannot be read, and for a bare `pid` file left by an older release, liveness falls
+back to the PID. The spawn lock is also stale after 30 seconds, whatever its owner. Proven by
+`apps/cli/src/owner-lock.test.ts`.
 
 ## 6. The Two Leak Classes
 

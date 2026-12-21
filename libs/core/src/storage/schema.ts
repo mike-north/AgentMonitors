@@ -29,6 +29,10 @@ export const agentSessions = sqliteTable('agent_sessions', {
   controlSocketPath: text('control_socket_path'),
   threadId: text('thread_id'),
   status: text('status', { enum: agentSessionStatus }).notNull(),
+  /** Host time of the latest explicit registration, if any (002 §6.1). */
+  registeredAt: integer('registered_at', { mode: 'timestamp_ms' }),
+  /** Host time of the explicit end that closed this session, if any. */
+  closedAt: integer('closed_at', { mode: 'timestamp_ms' }),
   baselineAt: integer('baseline_at', { mode: 'timestamp' }).notNull(),
   lastActiveAt: integer('last_active_at', { mode: 'timestamp' }).notNull(),
   lastRecapAt: integer('last_recap_at', { mode: 'timestamp' }),
@@ -48,8 +52,8 @@ export const agentSessions = sqliteTable('agent_sessions', {
   registrationSequence: integer('registration_sequence'),
   /**
    * Host-process evidence a hook recorded for this session (002 §6.3, schema
-   * version 5). `host_process_kind` is NULL when no hook recorded any (a
-   * headless `session open`, or a session registered before version 5).
+   * version 6). `host_process_kind` is NULL when no hook recorded any (a
+   * headless `session open`, or a session registered before version 6).
    * `identified` rows carry the pid and its start identity; `unknown` rows
    * carry the reason in `host_process_detail`.
    */

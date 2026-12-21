@@ -78,7 +78,10 @@ export type {
   SpawnedProcessTarget,
   VerifiedSignalOptions,
 } from './process/process-identity.js';
-export { readProcessTable } from './process/process-table.js';
+export {
+  readProcessStartIdentity,
+  readProcessTable,
+} from './process/process-table.js';
 // Host-process evidence for session liveness (002 §6.3, Refs #396).
 export {
   detectHostProcess,

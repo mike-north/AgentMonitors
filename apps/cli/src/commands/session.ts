@@ -24,15 +24,16 @@ import {
   listSessionsClient,
   openSessionClient,
 } from '../runtime-client.js';
+import { probeDaemon, resolveSocketPath } from '../daemon-ipc.js';
 import {
-  daemonAvailable,
-  resolveSocketPath,
-  waitForDaemonAvailable,
-} from '../daemon-ipc.js';
+  DAEMON_START_WAIT_MS,
+  describeIncompatibleDaemon,
+  resolveStartTarget,
+  startOrJoinDaemon,
+} from '../daemon-start.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
-import { cliEntry, spawnDetachedDaemon } from '../detached-spawn.js';
-import { MAX_TIMER_DELAY_MS, parseIntegerOption } from '../integer-option.js';
+import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
@@ -172,17 +173,22 @@ sessionCommand
         // it is the same directory.
         const workspace = path.resolve(options.workspace ?? process.cwd());
         const socket = resolveManualDaemonSocketPath(options.socket, workspace);
-        const input = claudeCodeAdapter.createSessionInput({
-          hostSessionId: options.hostSessionId,
-          workspacePath: workspace,
-          ...(options.agentIdentity
-            ? { agentIdentity: options.agentIdentity }
-            : {}),
-          role: options.role,
-          ...(options.hookStatePath
-            ? { hookStatePath: options.hookStatePath }
-            : {}),
-        });
+        const input = {
+          ...claudeCodeAdapter.createSessionInput({
+            hostSessionId: options.hostSessionId,
+            workspacePath: workspace,
+            ...(options.agentIdentity
+              ? { agentIdentity: options.agentIdentity }
+              : {}),
+            role: options.role,
+            ...(options.hookStatePath
+              ? { hookStatePath: options.hookStatePath }
+              : {}),
+          }),
+          // A person's explicit open is a registration: it may reopen a
+          // session that an earlier end closed (002 §6.1).
+          registeredAt: new Date(),
+        };
         // With no daemon running, register the session in the workspace's
         // persisted store (issue #802): the next `daemon once` (or a daemon
         // started later) projects into it like any other lead session.
@@ -315,6 +321,34 @@ sessionCommand
     },
   );
 
+/** Start a detached Codex registration that may outlive the host's hook deadline. */
+function spawnBackgroundRegistration(
+  payload: unknown,
+  startedAt: number,
+): void {
+  const child = spawn(
+    process.execPath,
+    [cliEntry(), 'hook', 'session-start', '--host', 'codex'],
+    {
+      detached: true,
+      stdio: ['pipe', 'ignore', 'ignore'],
+      env: {
+        ...process.env,
+        AGENTMONITORS_CODEX_REGISTER_BACKGROUND: '1',
+        AGENTMONITORS_CODEX_STARTED_AT: String(startedAt),
+      },
+    },
+  );
+  child.on('error', () => {
+    /* Registration is best effort. */
+  });
+  child.stdin.on('error', () => {
+    /* A failed child may close its input. */
+  });
+  child.stdin.end(JSON.stringify(payload));
+  child.unref();
+}
+
 /**
  * `session start`'s actual Commander action handler, extracted and exported
  * (issue #442, PR #442 round-18 review) so a test can drive the REAL command
@@ -425,80 +459,58 @@ export async function runSessionStartAction(
   // Resolve the socket up-front through the SAME transform `daemon run` applies
   // when it binds (resolveSocketPath falls back to a short /tmp socket when the
   // derived path exceeds the ~100-char Unix limit). Resolving here keeps the
-  // spawner, the daemonAvailable poll, openSessionClient, and the persisted
+  // spawner, the readiness poll, openSessionClient, and the persisted
   // `.local.md` socket all pointing at the actual bound socket — and stores the
   // REAL path so sibling hooks (end, deliver) read a socket that exists.
   const socket = resolveSocketPath(state.socket ?? paths.socket);
   const db = state.db ?? paths.db;
-  const monitorsDir = path.join(workspacePath, '.claude', 'monitors');
+  const diagnostic = (message: string): void => {
+    if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
+    else console.error(message);
+  };
 
-  const BOOT_TIMEOUT_MS = 8_000;
-  if (!(await deadlineWait(daemonAvailable(socket)))) {
+  const probe = await deadlineWait(probeDaemon(socket));
+  if (probe.state === 'incompatible') {
+    // No lifecycle write crosses daemon and CLI versions (002 §10.4).
+    if (!background)
+      diagnostic(
+        `AgentMon: ${describeIncompatibleDaemon(socket, probe.protocol)}`,
+      );
+    return;
+  }
+  if (probe.state === 'absent') {
     // Persisted values predate CLI bounds; omit unsupported values so the
     // daemon can boot with its default while leaving the saved setting intact.
     const reap = state.reapAfterMs;
-    const validReap =
-      reap !== undefined &&
-      parseIntegerOption('--reap-after-ms', String(reap), {
-        min: 0,
-        max: MAX_TIMER_DELAY_MS,
-      }).ok;
-    if (reap !== undefined && !validReap && !background) {
-      const message = `AgentMon: ignoring persisted reap-after-ms ${String(reap)}; daemon will use its default.`;
-      if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
-      else console.error(message);
-    }
-    if (host === 'codex' && !background) {
-      spawnDetachedDaemon({
-        monitorsDir,
-        workspacePath,
-        socket,
-        db,
-        pollMs: 1000,
-        onSpawnError: (error) => {
-          writeCodexDiagnostic(`Failed to spawn daemon: ${error.message}\n`);
-        },
-        ...(validReap ? { reapAfterMs: reap } : {}),
-      });
-      // Registration may outlive the hook, but cannot surface or claim a recap.
-      const child = spawn(
-        process.execPath,
-        [cliEntry(), 'hook', 'session-start', '--host', 'codex'],
-        {
-          detached: true,
-          stdio: ['pipe', 'ignore', 'ignore'],
-          env: {
-            ...process.env,
-            AGENTMONITORS_CODEX_REGISTER_BACKGROUND: '1',
-            AGENTMONITORS_CODEX_STARTED_AT: String(startedAt ?? entryTime),
-          },
-        },
+    const target = resolveStartTarget(
+      workspacePath,
+      state,
+      socket,
+      'session-start',
+    );
+    if (!('workspacePath' in target)) return;
+    if (reap !== undefined && target.reapAfterMs === undefined && !background)
+      diagnostic(
+        `AgentMon: ignoring persisted reap-after-ms ${String(reap)}; daemon will use its default.`,
       );
-      child.on('error', () => {
-        /* Registration is best effort. */
+    if (host === 'codex' && !background) {
+      // The host deadline cannot cover a daemon start. A detached child starts
+      // or joins the daemon and registers; it cannot surface or claim a recap.
+      const result = await startOrJoinDaemon(target, {
+        detach: () => {
+          spawnBackgroundRegistration(payload, startedAt ?? entryTime);
+        },
       });
-      child.stdin.on('error', () => {
-        /* A failed child may close its input. */
-      });
-      child.stdin.end(JSON.stringify(payload));
-      child.unref();
+      if (result.status !== 'pending' && result.status !== 'ready')
+        diagnostic(`AgentMon: ${result.message}`);
       return;
     }
-    if (!background)
-      spawnDetachedDaemon({
-        monitorsDir,
-        workspacePath,
-        socket,
-        db,
-        pollMs: 1000,
-        ...(validReap ? { reapAfterMs: reap } : {}),
-      });
-    // wait for the socket to come up (shared with `daemon run --detach` and
-    // `verify --use-workspace-daemon` — issue #389 review finding 7).
-    // Guard: if the daemon never came up, report and bail — don't fall through
-    // to writeLocalState/openSessionClient pointing at a non-existent socket.
-    const ready = await waitForDaemonAvailable(socket, BOOT_TIMEOUT_MS);
-    if (!ready) {
+    // The detached Codex registration may wait as long as a starter would.
+    const result = await startOrJoinDaemon(
+      target,
+      background ? { joinWaitMs: DAEMON_START_WAIT_MS } : {},
+    );
+    if (result.status !== 'ready') {
       if (host === 'codex') return;
       // Record that THIS lazy boot failed (issue #389 review finding 6) —
       // `hook deliver`'s always-on no-socket warning reads this back to tell
@@ -506,16 +518,12 @@ export async function runSessionStartAction(
       // "no session has ever started here at all" (see
       // `describeBootFailedNoSocketWarning` in `hook-deliver-warnings.ts`).
       // `socket`/`db` are NOT persisted here — only a successful boot earns
-      // that (see the success path below) — so `hook deliver` still sees the
-      // same "enabled, no socket" shape it always has, plus this marker.
+      // that (see the success path below).
       writeLocalState(workspacePath, {
         ...state,
         lastBootFailureAt: new Date().toISOString(),
       });
-      reportError(
-        `Daemon failed to start within ${String(BOOT_TIMEOUT_MS / 1000)}s`,
-        false,
-      );
+      diagnostic(`AgentMon: ${result.message}`);
       return;
     }
   }
@@ -563,6 +571,9 @@ export async function runSessionStartAction(
                 workspacePath,
               }),
               ...(hostProcess ? { hostProcess } : {}),
+              // The daemon reopens an ended session only for a registration
+              // later than its end (002 §6.1).
+              registeredAt: new Date(startedAt ?? entryTime),
             },
             socket,
           ),
@@ -574,6 +585,13 @@ export async function runSessionStartAction(
     // Detached children have their own bounded lock and IPC budget after readiness.
     const opened = background ? await runCodexHook(open) : await open();
     if (!opened) return;
+    if (opened.endedAt !== undefined) {
+      if (!background)
+        diagnostic(
+          `AgentMon: session ${opened.id} ended at ${opened.endedAt.toISOString()}, after this start; it was not reopened.`,
+        );
+      return;
+    }
 
     if (background) return;
 
@@ -583,9 +601,9 @@ export async function runSessionStartAction(
     // needs to confirm the session registered gets it on stderr, which the
     // Claude Code host never reads. Silent success was a dead end that forced
     // a second `session list` just to tell it worked.
-    const registrationMessage = `AgentMon: session ${opened.id} registered; daemon at ${socket}`;
-    if (host === 'codex') writeCodexDiagnostic(`${registrationMessage}\n`);
-    else console.error(registrationMessage);
+    diagnostic(
+      `AgentMon: session ${opened.id} registered; daemon at ${socket}`,
+    );
 
     // SessionStart is a context event, so this command ALSO surfaces the
     // post-compact recap — from the SAME stdin payload we already read.
@@ -663,7 +681,9 @@ export async function runSessionEndAction(
     const state = readLocalState(workspacePath);
     if (!state.enabled || !state.socket) return;
     const socket = resolveSocketPath(state.socket);
-    if (!(await deadlineWait(daemonAvailable(socket)))) return;
+    // No lifecycle write crosses daemon and CLI versions (002 §10.4).
+    if ((await deadlineWait(probeDaemon(socket))).state !== 'compatible')
+      return;
     // `session end` runs from a SessionEnd hook and must be a quiet no-op even if
     // the daemon disappears between the availability check and the list/close
     // (a TOCTOU race, or a self-reap firing concurrently). Wrap the whole
@@ -675,12 +695,19 @@ export async function runSessionEndAction(
         matchesHookSession(s, hostSessionId, host),
       );
       if (match) {
-        await deadlineWait(closeSessionClient(match.id, socket));
+        // The daemon ignores an end older than the session's latest
+        // registration, so a late end cannot close a resumed session.
+        const closed = await deadlineWait(
+          closeSessionClient(match.id, socket, new Date(endedAt)),
+        );
         // One-line success ack on STDERR (issue #420 P3). This command has no
         // stdout wire output, but stderr keeps the symmetry with `session
         // start` and gives a hand-wiring user a durable signal that the session
         // deregistered. The Claude Code host never reads hook stderr.
-        const message = `AgentMon: session ${match.id} ended`;
+        const message =
+          closed.endedAt === undefined
+            ? `AgentMon: session ${match.id} kept open: a later start registered it`
+            : `AgentMon: session ${match.id} ended`;
         if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
         else console.error(message);
       }

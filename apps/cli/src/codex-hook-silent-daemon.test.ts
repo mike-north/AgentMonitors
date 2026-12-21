@@ -43,7 +43,7 @@ vi.mock('node:net', async (importOriginal) => {
       if (request.method === 'ping' || request.method === 'session.list') {
         const result =
           request.method === 'ping'
-            ? true
+            ? { ok: true, protocol: 1 }
             : [
                 {
                   id: 's',
@@ -95,7 +95,7 @@ describe('Codex hook with a silent daemon socket', () => {
       () => callDaemonAtSocket('/owned/fake.sock', 'ping', {}),
       100,
     );
-    expect(response).toBe(true);
+    expect(response).toEqual({ ok: true, protocol: 1 });
     expect(state.destroyed).toBe(true);
   });
   it('does not connect an RPC once the monotonic cutoff has passed', async () => {

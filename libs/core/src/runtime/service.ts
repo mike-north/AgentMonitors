@@ -1625,12 +1625,38 @@ export class AgentMonitorRuntime {
     return session;
   }
 
-  closeSession(sessionId: string, now = new Date()): AgentSessionRecord {
+  /**
+   * End a session explicitly (002 §6.1). `endedAt` is the host's end time: an
+   * end older than the session's latest registration changes nothing, and an
+   * ended session is reopened only by a later registration.
+   */
+  closeSession(
+    sessionId: string,
+    now = new Date(),
+    endedAt?: Date,
+  ): AgentSessionRecord {
+    return this.retireSession(sessionId, now, { endedAt });
+  }
+
+  private retireSession(
+    sessionId: string,
+    now: Date,
+    end: { endedAt: Date | undefined } | undefined,
+  ): AgentSessionRecord {
     // Commit owner liveness, declaration retirement and accepted-work accounting
     // together. Failure leaves the owner and every held envelope recoverable.
-    const { session, ephemerals } = runRuntimeTransaction(this.store, () => {
+    const retired = runRuntimeTransaction(this.store, () => {
       const ephemerals = this.store.listEphemeralMonitorsForSession(sessionId);
-      const session = this.store.closeSession(sessionId);
+      let session: AgentSessionRecord;
+      if (end) {
+        const result = this.store.endSession(sessionId, end.endedAt);
+        // A stale end leaves the newer registration and its watches alone.
+        if (!result.ended)
+          return { session: result.session, ephemerals, applied: false };
+        session = result.session;
+      } else {
+        session = this.store.closeSession(sessionId);
+      }
       for (const record of ephemerals) {
         this.discardRetiringNotifyWork(
           record.id,
@@ -1639,8 +1665,10 @@ export class AgentMonitorRuntime {
         );
       }
       this.store.reapEphemeralMonitorsForSession(sessionId);
-      return { session, ephemerals };
+      return { session, ephemerals, applied: true };
     });
+    const { session, ephemerals, applied } = retired;
+    if (!applied) return session;
     // An ended owner no longer needs verify's proof delivery: its registered
     // artifacts gain cleanup authority now (002 §2.8, issue #562). A crash
     // between the close above and this record is repaired by the next tick's
@@ -1928,11 +1956,12 @@ export class AgentMonitorRuntime {
   ): Map<string, InvalidNotifyStateError> {
     const blockedOwners = new Map<string, InvalidNotifyStateError>();
     for (const session of this.sessionsDueForDormancy(now, workspacePath)) {
-      // Reuse closeSession so the dormancy transition and an explicit close
-      // share ONE path (status → dormant, ephemeral monitors reaped, verify
-      // artifacts handed cleanup authority, hook state refreshed).
+      // The dormancy transition and an explicit close share ONE path (status →
+      // dormant, ephemeral monitors reaped, verify artifacts handed cleanup
+      // authority, hook state refreshed). Only an explicit close records an
+      // end, so later activity can resume a session that merely went quiet.
       try {
-        this.closeSession(session.id, now);
+        this.retireSession(session.id, now, undefined);
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
         // The close transaction rolled back for this owner. Its watches must

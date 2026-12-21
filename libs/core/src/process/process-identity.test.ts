@@ -25,6 +25,7 @@ import {
   parseProcStat,
   parsePsIdentityOutput,
   readLinuxProcessTable,
+  readProcessStartIdentity,
   readProcessTable,
   type ProcFileHandle,
   type ProcFs,
@@ -979,6 +980,15 @@ describe('process-table parsing', () => {
       supported: false,
     });
   });
+
+  it.runIf(process.platform === 'linux' || process.platform === 'darwin')(
+    'identifies this live process consistently for startup claims',
+    () => {
+      const start = readProcessStartIdentity(process.pid);
+      expect(start).toEqual(expect.any(String));
+      expect(readProcessStartIdentity(process.pid)).toBe(start);
+    },
+  );
 
   it.runIf(process.platform === 'linux' || process.platform === 'darwin')(
     'reads this process with its own group from the real table',
