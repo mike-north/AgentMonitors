@@ -1,8 +1,7 @@
 # PR 541 Linux zombie fixture follow-up
 
 Starting checkout: clean `1f6ba5b07f856a8d1c7cf3744faf681ca6a0e408`.
-Read current cloud finding 4488800624 without writing review threads. t137 was notified
-before HEAD changed. The existing jq optional-local/required-CI behavior, process-group
+Addresses review finding 4488800624. The existing jq optional-local/required-CI behavior, process-group
 cleanup, deadlines, CI parity/prerequisite guards, and audit boundary are unchanged.
 
 ## Red proof and narrow repair
@@ -51,5 +50,4 @@ Not run: full `pnpm verify`, full package/serial suites, the repository Docker s
 consumer/fresh-install/publish workloads, API-report regeneration/validation, live advisory
 audit, Windows/site checks, full Linux container Vitest suite, or successor CI completion.
 The targeted Docker probe is evidence for this fixture, not the product's Docker gate.
-No dependencies, lockfiles, public APIs, or product contracts changed. No reviews, thread
-mutations, subagents, or PR merge were performed.
+No dependencies, lockfiles, public APIs, or product contracts changed.

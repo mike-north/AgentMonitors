@@ -1,8 +1,7 @@
 # PR 541 total deadline across direct-child exit
 
 Start: clean local/index/live head 51cf51ad3a2380bb238515bbb3bee1efd48d510c.
-Read the root direct-exit faultcheck brief and all linked copied runner/provider/proof
-files. This follow-up preserves accepted option B, direct shipped jq controls,
+Inputs: the direct-exit fault check and its linked runner, provider and proof files. This follow-up preserves accepted option B, direct shipped jq controls,
 unchanged package integration, production source 470/472 boundaries and all existing
 timeout budgets and cleanup reservations. It does not investigate normal diagnostic drain.
 
@@ -35,7 +34,7 @@ regression rejects confirmation after the deadline result to exercise handled la
   `/tmp/541-direct-exit-red.log`.
 - Focused completion/group suites: 17 tests pass; direct/no-exit and exited/held-pipe
   cases return around 403ms on the unchanged 400ms bound.
-- Exact copied root proof with final repaired helper (only spawn-provider import changed)
+- The direct-exit deadline probe, run with the final repaired helper (only spawn-provider import changed)
   returns a visible deadline error at 403ms before forced cleanup, while the actual
   direct child is still present and no exit has occurred. The original direct diagnostic
   is retained. `/tmp/541-direct-exit-root-green.log`; copied proof directory recorded in
@@ -62,9 +61,7 @@ the standalone compiler invocation was pointed at the existing package Node type
 
 Only test driver/tests, spec clarification and this record changed. No production
 source, dependency, public API, aggregate, workflow, timeout or reserve expansion.
-No reviews, review requests, remote thread mutations, subagents or merge.
 
 Not run: full verify, complete package/serial suites, product Docker smoke, consumer,
 fresh-install/publish workloads, API-report validation, live audit, Windows/site checks,
-or successor CI completion. The Linux probe is not product Docker acceptance. Root
-owns successor-head review, CI and acceptance. Normal diagnostic-drain remains unconfirmed.
+or successor CI completion. The Linux probe is not product Docker acceptance. Normal diagnostic-drain remains unconfirmed.

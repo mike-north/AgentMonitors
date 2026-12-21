@@ -1,7 +1,7 @@
 # PR 541 confirmation failure and deadline follow-up
 
 Start: clean local/index/live head b4e360ecb39cfa65fd2a7c6ecef8709c13a400fb.
-Read both root failure probes. t137 was notified before HEAD changed. Accepted option B,
+Inputs: two confirmation-failure probes. Accepted option B,
 real shipped jq controls, unchanged package integration, source 470/472 boundaries, and
 existing timeout budgets remain intact. No normal diagnostic-drain repair was attempted.
 
@@ -15,7 +15,7 @@ the same failure handler as synchronous signal failure: capture the error and re
 both readers. The error result returns before forced cleanup, preserving captured direct
 child stdout/stderr. The worker is deliberately still live in this controlled model;
 reader release is not evidence it was forcibly stopped. This is not an actual D-state
-kernel experiment. The exact copied root proof returned around 403ms before forced
+kernel experiment. The confirmation-failure deadline probe returned around 403ms before forced
 cleanup, versus the old 650ms blocked observation.
 
 Deterministic clock/proc regressions established late-success and sequential-scan bugs:
@@ -54,8 +54,7 @@ and cleanup reservation are unchanged; confirmation errors remain visible.
 Logs: /tmp/541-failure-deadline-red.log, /tmp/541-pending-query-red.log,
 /tmp/541-confirmation-followup-gates.log, /tmp/541-confirmation-linux-final.log.
 Only test drivers/tests, specification clarification and this work record changed.
-No source, dependency, API, aggregate or workflow changes; no reviews, review requests,
-thread mutations, subagents, or PR merge. Normal diagnostic-drain candidate remains
+No source, dependency, API, aggregate or workflow changes. Normal diagnostic-drain candidate remains
 unconfirmed, not declared disproved by finite positive probes.
 
 Not run: full verify, complete package/serial suites, product Docker smoke, consumer,

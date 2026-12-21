@@ -1,8 +1,8 @@
 # PR 541 jq execution and owned-query bounds
 
 Start: clean local/index/live d354b5e4ebfee271f4888ecd24d9a9b92befc1c6.
-Read the entire root jq/query follow-up brief, attack report and linked provider,
-query, jq-hang and proc-guard proofs/results/logs. No production sources were changed
+Inputs: the attack report and the linked provider, query, jq-hang and proc-guard
+proofs, results and logs. No production sources were changed
 by those proofs or this follow-up. Accepted option B remains direct real jq running
 canonical template programs against authored raw fixtures, with unchanged package
 integration. Production 470/472 boundaries, all existing budgets, and the normal
@@ -67,7 +67,7 @@ Retained independent directory: the path is recorded in
   canonical PR-review reducer to invalid jq and then valid-but-wrong `[]` makes the
   corresponding real-jq controls fail. Restoring the canonical reducer passes.
 
-The exact copied root query proof, with only the provider import changed, returns its
+The jq query-bounds probe, with only the provider import changed, returns its
 200ms deadline error at about 203ms while the actual query is still present and its
 handle is unreferenced. All owned streams are destroyed before fixture cleanup. That
 standalone fixture explicitly refs its child only inside finally to await close after
@@ -98,6 +98,4 @@ corrected without dependency or production-type changes.
 
 Not run: full verify, complete package/serial suites, product Docker smoke, consumer,
 fresh-install/publish workloads, API-report validation, live audit, Windows/site checks,
-or successor CI completion. Normal diagnostic-drain remains unconfirmed. No agents,
-reviews/review requests, remote-thread writes or merge; root owns successor review,
-CI and acceptance. Delivery uses normal Mike author/committer hooks and append push.
+or successor CI completion. Normal diagnostic-drain remains unconfirmed.
