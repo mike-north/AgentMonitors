@@ -133,7 +133,7 @@ jobs:
             "Serial Daemon Tests: $SERIAL_RESULT" "Build Script Tests: $SCRIPT_RESULT"
           [[ "$WORKSPACE_RESULT" == success && "$SERIAL_RESULT" == success && "$SCRIPT_RESULT" == success ]]
 
-  # Guards the failure class in ENG_TEAM_INSTRUCTIONS.md rule 8: a package
+  # Guards a known release failure class: a package
   # missing CHANGELOG.md, publishConfig, or a built entry point has broken
   # the release pipeline at release time (crashing the changesets action)
   # rather than at PR time. This detects "should this PR even run the

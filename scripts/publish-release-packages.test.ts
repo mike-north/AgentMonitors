@@ -3,8 +3,8 @@
  * (`validateReleaseCollateral` / `main({ dryRun: true })` in
  * publish-release-packages.mjs).
  *
- * This guards the failure class described in ENG_TEAM_INSTRUCTIONS.md rule 8
- * (and the "new publishable package checklist" it documents): a package
+ * This guards a known release failure class (see the new publishable package
+ * checklist in CONTRIBUTING.md): a package
  * missing CHANGELOG.md, publishConfig, or a built entry point previously
  * reached release time undetected and crashed the changesets action. These
  * tests exercise the exact validation the real `--dry-run` invocation runs,

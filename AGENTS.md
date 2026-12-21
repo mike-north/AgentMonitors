@@ -2,7 +2,8 @@
 
 Guidance for AI coding agents working in this repository. Agents that read `CLAUDE.md` load it
 through that file; others read it directly. It holds only what every session needs. Full build,
-test, release and dependency-audit detail is in [CONTRIBUTING.md](CONTRIBUTING.md).
+test, release and dependency-audit detail, plus the TypeScript and test conventions, is in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## What this is
 
@@ -39,7 +40,7 @@ contents and the Nx cache contract are in [CONTRIBUTING.md](CONTRIBUTING.md#comm
 ```bash
 pnpm nx test @agentmonitors/core          # focused: the package you are editing (builds its deps first)
 pnpm --filter @agentmonitors/core exec vitest run src/runtime/service.test.ts   # one file (run pnpm build first)
-pnpm affected           # build/check, test, check:api-report for projects changed since origin/main
+pnpm affected           # build/check, test, check:api-report for projects changed since origin/main and their dependents
 pnpm test:serial        # also run for daemon, process, IPC, preset or command-lifetime changes
 pnpm test:scripts       # also run for scripts/ changes (run pnpm build first)
 pnpm check:workspace    # root lint, format, test-extension and spec-changelog checks (pnpm affected skips them)
@@ -63,7 +64,7 @@ pnpm fix:api-report     # regenerate reports in api-report/*.api.md locally (--l
 
 - `libs/core` (`@agentmonitors/core`) — host-agnostic engine. Owns parsing, schema, the source
   registry, the runtime tick loop, persistence, notify policy, session projection, hook-state, and
-  adapters. This is where nearly all behavior lives. Each published TypeScript package (core and
+  adapters. This is where nearly all behavior lives. Each published TypeScript library (core and
   `plugins/source-*`) has a curated public API with a checked-in API Extractor report.
 - `apps/cli` (`@agentmonitors/cli`, bin `agentmonitors`) — command surface + the daemon and its
   Unix-socket IPC layer. Thin wrapper over core (per AP6: CLI must not invent behavior the core
@@ -74,14 +75,17 @@ pnpm fix:api-report     # regenerate reports in api-report/*.api.md locally (--l
 
 ### The core pipeline (read `libs/core/src/runtime/service.ts`)
 
-A monitor definition (folder `<id>/MONITOR.md`, flat `<id>.md`, or an ephemeral monitor; see
-[001](docs/specs/001-monitor-definition.md) and [007](docs/specs/007-agent-facing-interaction.md)) → `parseMonitor` → runtime tick scans + resolves
-the `source` against the `SourceRegistry` → the source's `observe()` (or `watch()`, where it
-offers one; see [003](docs/specs/003-source-plugins.md)) returns observations → **notify
+Monitor files (folder `<id>/MONITOR.md` or flat `<id>.md`; see
+[001](docs/specs/001-monitor-definition.md)) → `parseMonitor` → runtime tick scans + resolves the
+`source` against the `SourceRegistry` → `source.observe()` returns observations → **notify
 dispatch** (debounce/throttle/immediate, runtime-owned timing) → materialized into durable
 `monitor_events` rows → **projected** into matching _lead_ sessions via `session_event_state` →
 hook-state refreshed → **adapter** surfaces pending work at a delivery lifecycle
 (`turn-interruptible` / `turn-idle` / `post-compact`).
+
+Two paths differ from the file scan: ephemeral monitors are rebuilt from their stored declarations
+([007](docs/specs/007-agent-facing-interaction.md)), and sources that offer `watch()` run through
+`watchMonitors()` as an async iterator ([003](docs/specs/003-source-plugins.md)).
 
 Key invariants this enforces (from `docs/specs/`):
 

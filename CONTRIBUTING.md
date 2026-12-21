@@ -60,8 +60,8 @@ fails or exceeds its five-second deadline, which terminates the client with SIGK
 Report the skip as unverified Docker coverage. `apps/website` stays excluded from root
 build/check/format/lint. Its existing CI link check does not prove copy-paste commands or
 semantic documentation correctness. For a website change, build it with
-`pnpm --filter @agentmonitors/website build` and check the changed pages by hand. The gate contract is
-[004 §2.10](docs/specs/004-validation-testing.md#210-repository-pre-push-gate).
+`pnpm --filter @agentmonitors/website build`, run `pnpm --filter @agentmonitors/website run check:links`
+(see [apps/website/README.md](apps/website/README.md)), and check the changed pages by hand.
 
 The independent live advisory audit remains separate: run `pnpm check:dependency-audit`.
 Script-suite audit fixtures/version floors do not replace that live query. Preset jq
@@ -71,8 +71,8 @@ Per-package / single-test:
 
 ```bash
 pnpm nx test @agentmonitors/core          # one project's full suite
-pnpm --filter @agentmonitors/core exec vitest run src/runtime/service.test.ts   # one file
-pnpm --filter @agentmonitors/core exec vitest run -t "high urgency"             # one test by name
+pnpm --filter @agentmonitors/core exec vitest run src/runtime/service.test.ts   # one file (pnpm build first)
+pnpm --filter @agentmonitors/core exec vitest run -t "high urgency"             # every test whose name matches (pnpm build first)
 pnpm nx build @agentmonitors/core         # build a single project (and its deps)
 ```
 
@@ -91,7 +91,7 @@ contract (which root configs, cross-project files and host facilities each targe
 [`004`](docs/specs/004-validation-testing.md) §2.14 and guarded by `scripts/nx-cache-contract.test.ts`.
 `pnpm affected` does not run `test:serial`, `test:docker-smoke`, `test:scripts`, lint/format or packaging checks. Run
 `pnpm test:serial` too when you touch daemon, process, IPC, preset or command-lifetime code (see the
-include list in `apps/cli/vitest.serial.config.ts`), and `pnpm test:scripts` when you touch `scripts/`.
+include list in `apps/cli/vitest.serial.config.ts`), and `pnpm test:scripts` (after `pnpm build`) when you touch `scripts/`.
 The Nx daemon is disabled (`nx.json`) so host-facility fingerprints are re-checked on every run. Escalate to `pnpm verify` when you change shared compiler, test, lint, dependency, generator or
 package-export configuration (`tsconfig.base.json`, `api-extractor.*.json`, `nx.json`, `project.json`,
 `vitest*.config.ts`, `scripts/test-isolation/`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`),
@@ -141,7 +141,8 @@ the build prerequisites automatically.
   validates the published packages work for external consumers. Its `plugins/source-*` coverage is
   validated against `PACKAGE_DIRS` in `scripts/publish-release-packages.mjs` (`pnpm test:scripts`
   proves the check fails loudly on drift), so a new bundled source can't ship silently untested.
-  CI's `publish-dry-run` job (path-filtered; see `.github/workflows/ci.yml` for the exact filter) runs `pnpm publish:packages:dry-run` after a build to catch release-collateral defects —
+  CI's `publish-dry-run` job runs on every push to `main` and manual run, and on a PR when it touches
+  release collateral (`.github/workflows/ci.yml` holds the filter). It runs `pnpm publish:packages:dry-run` after a build to catch release-collateral defects —
   missing `CHANGELOG.md`, missing `publishConfig`, a built entry point `npm pack` wouldn't include,
   missing `engines.node`/`repository`/`bugs`/`homepage` metadata, or a missing `README.md`/`LICENSE`
   — on the PR that introduces them, not at release time. Every published package declares
@@ -152,6 +153,17 @@ the build prerequisites automatically.
   current workspace version is still unpublished, deriving from the same `PACKAGE_DIRS` inventory as
   the publisher so the two can't drift. Because the publisher is idempotent, a partial publish
   reconciles on the next successful main CI run.
+
+  New publishable package checklist: it must ship a `CHANGELOG.md` (minimal: `# <name>` /
+  `## 0.0.0` / `- Initial release.`), because the changesets action fails without one; an entry in
+  `PACKAGE_DIRS` in `scripts/publish-release-packages.mjs`; and the standard `publishConfig`. A new
+  `plugins/source-*` package also goes in `SOURCE_PLUGINS` in `scripts/test-standalone-consumer.mjs`
+  with a smoke assertion.
+
+  Versioning: while changesets are pending, the Release workflow opens or updates a "Release
+  packages" version PR that bumps versions and consumes the changeset files. Once that PR is
+  merged, the next successful main CI run publishes the new versions from `main`.
+
 - **Dependency audit**: production dependencies and code bundled into published builds must stay clean. Fix by upgrading a
   direct dependency (`libs/core`, `apps/cli`, `plugins/*` package.json) or, for a transitive
   advisory, a `pnpm-workspace.yaml` `overrides` pin — never a major bump without an issue explicitly
