@@ -27,6 +27,8 @@ import {
   DAEMON_START_WAIT_MS,
   describeIncompatibleDaemon,
   resolveStartTarget,
+  recordDaemonServing,
+  START_LAUNCH_ENV,
   startOrJoinDaemon,
 } from '../daemon-start.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
@@ -313,6 +315,7 @@ sessionCommand
 function spawnBackgroundRegistration(
   payload: unknown,
   startedAt: number,
+  launchId: string,
 ): void {
   const child = spawn(
     process.execPath,
@@ -324,6 +327,7 @@ function spawnBackgroundRegistration(
         ...process.env,
         AGENTMONITORS_CODEX_REGISTER_BACKGROUND: '1',
         AGENTMONITORS_CODEX_STARTED_AT: String(startedAt),
+        [START_LAUNCH_ENV]: launchId,
       },
     },
   );
@@ -466,6 +470,8 @@ export async function runSessionStartAction(
       );
     return;
   }
+  // A detached starter that finds its daemon already up settles its launch.
+  if (probe.state === 'compatible' && background) recordDaemonServing(socket);
   if (probe.state === 'absent') {
     // Persisted values predate CLI bounds; omit unsupported values so the
     // daemon can boot with its default while leaving the saved setting intact.
@@ -485,8 +491,12 @@ export async function runSessionStartAction(
       // The host deadline cannot cover a daemon start. A detached child starts
       // or joins the daemon and registers; it cannot surface or claim a recap.
       const result = await startOrJoinDaemon(target, {
-        detach: () => {
-          spawnBackgroundRegistration(payload, startedAt ?? entryTime);
+        detach: (launchId) => {
+          spawnBackgroundRegistration(
+            payload,
+            startedAt ?? entryTime,
+            launchId,
+          );
         },
       });
       if (result.status !== 'pending' && result.status !== 'ready')
@@ -496,7 +506,12 @@ export async function runSessionStartAction(
     // The detached Codex registration may wait as long as a starter would.
     const result = await startOrJoinDaemon(
       target,
-      background ? { joinWaitMs: DAEMON_START_WAIT_MS } : {},
+      background
+        ? {
+            joinWaitMs: DAEMON_START_WAIT_MS,
+            launchId: process.env[START_LAUNCH_ENV],
+          }
+        : {},
     );
     if (result.status !== 'ready') {
       if (host === 'codex') return;

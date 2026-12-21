@@ -9,6 +9,7 @@ import {
   DAEMON_START_WAIT_MS,
   describeIncompatibleDaemon,
   resolveStartTarget,
+  START_LAUNCH_ENV,
   startOrJoinDaemon,
   type DaemonStartReason,
 } from './daemon-start.js';
@@ -38,14 +39,18 @@ export interface HookRecoveryRequest {
   background: boolean;
 }
 
-function spawnCodexStarter(payload: unknown): void {
+function spawnCodexStarter(payload: unknown, launchId: string): void {
   const child = spawn(
     process.execPath,
     [cliEntry(), 'hook', 'deliver', '--host', 'codex'],
     {
       detached: true,
       stdio: ['pipe', 'ignore', 'ignore'],
-      env: { ...process.env, [CODEX_START_BACKGROUND_ENV]: '1' },
+      env: {
+        ...process.env,
+        [CODEX_START_BACKGROUND_ENV]: '1',
+        [START_LAUNCH_ENV]: launchId,
+      },
     },
   );
   child.on('error', () => {
@@ -88,12 +93,15 @@ export async function restoreHookDelivery(
     request.host === 'codex' && !request.background
       ? // The host deadline cannot cover a start; a detached child does it.
         {
-          detach: () => {
-            spawnCodexStarter(request.payload);
+          detach: (launchId) => {
+            spawnCodexStarter(request.payload, launchId);
           },
         }
       : request.background
-        ? { joinWaitMs: DAEMON_START_WAIT_MS }
+        ? {
+            joinWaitMs: DAEMON_START_WAIT_MS,
+            launchId: process.env[START_LAUNCH_ENV],
+          }
         : {},
   );
   if (result.status === 'ready')

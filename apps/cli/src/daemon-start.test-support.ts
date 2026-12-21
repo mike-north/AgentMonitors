@@ -17,7 +17,7 @@ export async function fakeStartOrJoin(
   options: StartOrJoinOptions = {},
 ): Promise<DaemonStartResult> {
   if (options.detach) {
-    options.detach();
+    options.detach('fake-launch');
     return { status: 'pending', message: 'starting' };
   }
   spawnDetachedDaemon({ ...target, pollMs: 1_000 });

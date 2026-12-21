@@ -8,6 +8,7 @@
  */
 import path from 'node:path';
 import net from 'node:net';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { shellSingleQuote, writePrivateFileAtomic } from '@agentmonitors/core';
 import { z } from 'zod';
@@ -40,6 +41,8 @@ export const START_RECORD_LIMIT = 10;
  * @internal
  */
 export const LAUNCH_READY_MS = DAEMON_START_WAIT_MS;
+/** Names the launch a detached starter answers (002 §10.8). @internal */
+export const START_LAUNCH_ENV = 'AGENTMONITORS_START_LAUNCH_ID';
 const BACKOFF_BASE_MS = 5_000;
 const BACKOFF_MAX_MS = 10 * 60_000;
 
@@ -75,8 +78,16 @@ const attemptSchema = z.object({
   signal: z.string().nullable().optional(),
   /** The stored retry deadline after this attempt; absent on a success. */
   nextAttemptAt: z.number().optional(),
+  /** The launch this attempt gave up on. */
+  launchId: z.string().optional(),
+  /** A daemon was confirmed serving after this failure: the count restarts. */
+  served: z.boolean().optional(),
 });
-const launchSchema = z.object({ at: z.number(), pid: z.number() });
+const launchSchema = z.object({
+  at: z.number(),
+  pid: z.number(),
+  id: z.string().optional(),
+});
 const recordSchema = z.object({
   version: z.literal(1),
   attempts: z.array(attemptSchema),
@@ -145,7 +156,8 @@ function backoffDelay(failures: number): number {
 function consecutiveFailures(attempts: readonly StartAttempt[]): number {
   let failures = 0;
   for (let index = attempts.length - 1; index >= 0; index--) {
-    if (attempts[index]?.outcome === 'started') break;
+    const attempt = attempts[index];
+    if (attempt?.outcome === 'started' || attempt?.served) break;
     failures++;
   }
   return failures;
@@ -232,13 +244,10 @@ export function resolveStartTarget(
     Boolean(process.env['AGENTMONITORS_DB']);
   if (!overridden && isDefaultEndpoint(workspacePath, socket, db))
     return target;
-  const q = shellSingleQuote;
-  const envDb = process.env['AGENTMONITORS_DB'];
-  const restartDb = envDb === undefined || envDb === '' ? db : envDb;
   return {
     refused:
       `Monitor delivery is down: no daemon answers at ${socket}. This workspace uses a custom daemon endpoint, so it is not restarted automatically. ` +
-      `Run \`AGENTMONITORS_DB=${q(restartDb)} agentmonitors daemon run --detach --workspace ${q(workspacePath)} --socket ${q(socket)} ${q(target.monitorsDir)}\` to restart it.`,
+      `Run \`${restartCommand(target)}\` to restart it.`,
   };
 }
 
@@ -299,7 +308,9 @@ export interface StartOrJoinOptions {
    * Hand a needed start to a detached starter instead of spawning here, for
    * a hook whose host deadline cannot cover the wait. The result is pending.
    */
-  detach?: () => void;
+  detach?: (launchId: string) => void;
+  /** This caller is the detached starter for that launch. */
+  launchId?: string | undefined;
   /** How long to wait for another starter's daemon. */
   joinWaitMs?: number;
   deps?: Partial<DaemonStartDeps>;
@@ -326,6 +337,17 @@ export function describeIncompatibleDaemon(
 
 function doctorCommand(target: DaemonStartTarget): string {
   return `agentmonitors doctor --workspace ${shellSingleQuote(target.workspacePath)}`;
+}
+
+/**
+ * The command a person runs to restart the daemon now; a manual `daemon run`
+ * ignores the backoff. An `AGENTMONITORS_DB` override wins, as for the hook.
+ */
+function restartCommand(target: DaemonStartTarget): string {
+  const q = shellSingleQuote;
+  const envDb = process.env['AGENTMONITORS_DB'];
+  const db = envDb === undefined || envDb === '' ? target.db : envDb;
+  return `AGENTMONITORS_DB=${q(db)} agentmonitors daemon run --detach --workspace ${q(target.workspacePath)} --socket ${q(target.socket)} ${q(target.monitorsDir)}`;
 }
 
 function describeExit(attempt: StartAttempt): string {
@@ -366,7 +388,8 @@ export async function startOrJoinDaemon(
       status: 'backoff',
       message:
         `Monitor delivery is down: the daemon failed to start ${String(backoff.failures)} time(s) in a row, ` +
-        `so automatic starts are paused until ${new Date(backoff.until).toISOString()}. Run \`${doctor}\` to see why.`,
+        `so automatic starts are paused until ${new Date(backoff.until).toISOString()}. ` +
+        `To restart it now, run \`${restartCommand(target)}\`. Run \`${doctor}\` to see why.`,
     };
   };
 
@@ -378,7 +401,7 @@ export async function startOrJoinDaemon(
       // A daemon another hook just started accepts before it answers; ask
       // once more before calling it wedged.
       if (await deps.ping(socket)) {
-        if (!options.detach) clearLaunch(socket);
+        recordDaemonServing(socket);
         return { status: 'ready', started: false };
       }
       return {
@@ -386,21 +409,32 @@ export async function startOrJoinDaemon(
         message: `Monitor delivery is uncertain: a process holds the daemon socket ${socket} but did not answer. Run \`${doctor}\`.`,
       };
     }
-    const backoff = backoffResult();
-    if (backoff) return backoff;
+    // A launched starter decides under the lock: the backoff in force may be
+    // the one its own lateness caused.
+    const { launchId } = options;
+    if (launchId === undefined) {
+      const backoff = backoffResult();
+      if (backoff) return backoff;
+    }
 
     const { lock } = startRecordPaths(socket);
     if (options.detach) {
       // A starter holding the lock is already starting the daemon.
       if (!acquireLock(lock, { maxAgeMs: SPAWN_LOCK_STALE_MS }))
         return pendingResult();
+      const id = randomUUID();
       try {
-        if (await deps.ping(socket)) return { status: 'ready', started: false };
+        if (await deps.ping(socket)) {
+          recordDaemonServing(socket, true);
+          return { status: 'ready', started: false };
+        }
         const now = deps.now();
         const record = readStartRecord(socket);
         // A launch in flight is not launched again. One that never reached
         // the lock in time failed to start: it counts toward the backoff.
-        if (record.launch && now - record.launch.at < LAUNCH_READY_MS)
+        // A launch dated in the future means the clock stepped back: expired.
+        const age = record.launch ? now - record.launch.at : undefined;
+        if (age !== undefined && age >= 0 && age < LAUNCH_READY_MS)
           return pendingResult();
         if (record.launch) {
           const { launch, ...rest } = record;
@@ -411,31 +445,50 @@ export async function startOrJoinDaemon(
             cliVersion: getCliVersion(),
             origin: 'hook',
             outcome: 'timed-out',
+            ...(launch.id === undefined ? {} : { launchId: launch.id }),
           });
           const stalled = backoffResult(true);
           if (stalled) return stalled;
         }
         writeStartRecord(socket, {
           ...readStartRecord(socket),
-          launch: { at: now, pid: process.pid },
+          launch: { at: now, pid: process.pid, id },
         });
       } finally {
         releaseLock(lock);
       }
       // The detached child starts the daemon, or joins a start under way.
-      options.detach();
+      options.detach(id);
       return pendingResult();
     }
     if (!acquireLock(lock, { maxAgeMs: SPAWN_LOCK_STALE_MS })) {
-      // Another hook is starting this daemon. Wait briefly, never spawn.
-      if (await waitForDaemon(options.joinWaitMs ?? DAEMON_JOIN_WAIT_MS))
-        return { status: 'ready', started: false };
-      return pendingResult();
+      // Another hook holds the lock. Wait for its daemon and never spawn
+      // beside it. A launched starter has no host deadline and may be the
+      // only one left to start the daemon, so it also waits for the lock.
+      const deadline =
+        deps.now() +
+        (launchId === undefined
+          ? (options.joinWaitMs ?? DAEMON_JOIN_WAIT_MS)
+          : SPAWN_LOCK_STALE_MS);
+      for (;;) {
+        if (await deps.ping(socket)) return { status: 'ready', started: false };
+        if (
+          launchId !== undefined &&
+          acquireLock(lock, { maxAgeMs: SPAWN_LOCK_STALE_MS })
+        )
+          break;
+        if (deps.now() >= deadline) return pendingResult();
+        await deps.sleep(150);
+      }
     }
     try {
       // This starter reached the lock: any launch it answers is claimed.
       clearLaunch(socket);
-      if (await deps.ping(socket)) return { status: 'ready', started: false };
+      if (launchId !== undefined) retractLateLaunch(socket, launchId);
+      if (await deps.ping(socket)) {
+        recordDaemonServing(socket, true);
+        return { status: 'ready', started: false };
+      }
       const heldOff = backoffResult(true);
       if (heldOff) return heldOff;
       return await spawnAndWait(target, waitMs, deps, waitForDaemon, doctor);
@@ -482,7 +535,58 @@ function saveClampedDeadline(
   }
 }
 
-/** Drop the launch marker: a starter reached the lock or a daemon answered. */
+/**
+ * Note that a daemon is confirmed serving though this caller did not record a
+ * start of it: earlier failures are no longer consecutive, and no launch is
+ * outstanding. Writes only under the spawn lock; when another holds it, that
+ * starter records its own outcome.
+ * @internal
+ */
+export function recordDaemonServing(socket: string, locked = false): void {
+  const stale = (record: StartRecord): boolean =>
+    record.launch !== undefined || consecutiveFailures(record.attempts) > 0;
+  const { lock } = startRecordPaths(socket);
+  try {
+    if (!stale(readStartRecord(socket))) return;
+    if (!locked && !acquireLock(lock, { maxAgeMs: SPAWN_LOCK_STALE_MS }))
+      return;
+    try {
+      const record = readStartRecord(socket);
+      if (!stale(record)) return;
+      const { launch: _launch, attempts, ...rest } = record;
+      const latest = attempts.at(-1);
+      writeStartRecord(socket, {
+        ...rest,
+        attempts:
+          latest && consecutiveFailures(attempts) > 0
+            ? [
+                ...attempts.slice(0, -1),
+                { ...latest, nextAttemptAt: undefined, served: true },
+              ]
+            : attempts,
+      });
+    } finally {
+      if (!locked) releaseLock(lock);
+    }
+  } catch {
+    /* A serving daemon is still a success; the next starter records it. */
+  }
+}
+
+/**
+ * Remove the timeout recorded against this starter's own launch: it arrived,
+ * so it was slow, not failed. The spawn-lock holder calls this.
+ */
+function retractLateLaunch(socket: string, launchId: string): void {
+  const record = readStartRecord(socket);
+  const attempts = record.attempts.filter(
+    (attempt) => attempt.launchId !== launchId,
+  );
+  if (attempts.length === record.attempts.length) return;
+  writeStartRecord(socket, { ...record, attempts });
+}
+
+/** Drop the launch marker. The spawn-lock holder calls this. */
 function clearLaunch(socket: string): void {
   const record = readStartRecord(socket);
   if (record.launch === undefined) return;
@@ -536,31 +640,33 @@ async function spawnAndWait(
     exited ??= { exitCode, signal };
   });
 
-  // A daemon answering is ours only if our child is still running and, when
-  // the daemon names its pid, it is that child's.
+  // A daemon answering is ours only if our child is still running and the
+  // daemon reports that child's pid.
   const answeredByOurChild = async (): Promise<boolean> => {
-    if (exited) return false;
-    const pid = spawned.pid;
-    if (pid === undefined) return true;
-    const serving = await deps.servingPid(socket);
-    return serving === undefined || serving === pid;
+    if (exited || spawned.pid === undefined) return false;
+    return (await deps.servingPid(socket)) === spawned.pid;
+  };
+  // A daemon that is not provably ours still ends the run of failures.
+  const served = async (): Promise<DaemonStartResult> => {
+    if (!(await answeredByOurChild())) {
+      recordDaemonServing(socket, true);
+      return { status: 'ready', started: false };
+    }
+    appendStartAttempt(socket, attempt('started'));
+    return { status: 'ready', started: true };
   };
 
   const deadline = deps.now() + waitMs;
   for (;;) {
-    if (await deps.ping(socket)) {
-      // Our child already exited, so this daemon is another starter's: that
-      // is contention, not a start of ours, and records nothing.
-      if (!(await answeredByOurChild()))
-        return { status: 'ready', started: false };
-      appendStartAttempt(socket, attempt('started'));
-      return { status: 'ready', started: true };
-    }
+    // A daemon that is another starter's is contention, not a start of ours.
+    if (await deps.ping(socket)) return served();
     if (exited) {
       // Losing the bind to a daemon that is still coming up is contention.
       if (await deps.socketAccepts(socket)) {
-        if (await waitForDaemon(DAEMON_JOIN_WAIT_MS))
+        if (await waitForDaemon(DAEMON_JOIN_WAIT_MS)) {
+          recordDaemonServing(socket, true);
           return { status: 'ready', started: false };
+        }
         return {
           status: 'uncertain',
           message: `Monitor delivery is uncertain: another daemon holds ${socket} and has not answered yet. Run \`${doctor}\` if this persists.`,
@@ -577,12 +683,7 @@ async function spawnAndWait(
     await deps.sleep(150);
   }
   // A last look covers a daemon that answered as the budget ran out.
-  if (await waitForDaemon(0)) {
-    if (!(await answeredByOurChild()))
-      return { status: 'ready', started: false };
-    appendStartAttempt(socket, attempt('started'));
-    return { status: 'ready', started: true };
-  }
+  if (await waitForDaemon(0)) return served();
   appendStartAttempt(socket, attempt('timed-out'));
   return {
     status: 'uncertain',

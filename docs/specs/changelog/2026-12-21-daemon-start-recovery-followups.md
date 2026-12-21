@@ -7,3 +7,8 @@ bind to another daemon, or a manual `daemon run --detach`, records no failure. T
 stored with each failed attempt, a clock step back stores the capped deadline once, and the lock and
 record are keyed by the endpoint's resolved socket directory so data roots and path aliases that share
 an endpoint share one history. Covered by `apps/cli/src/daemon-start.test.ts`.
+
+Review follow-ups (002 §10.8, 006 §5.2): a launch dated in the future has expired; a launched child
+removes the timeout recorded for its own lateness and waits for a held lock; a confirmed serving
+daemon restarts the failure count (`served`); a daemon is the starter's own only when it reports the
+child's pid (the code now matches the spec); and the backoff notice carries the restart command.

@@ -3269,7 +3269,8 @@ per-user socket lands (only the key then changes):
 1. If something accepts connections at the socket but did not answer the ping, ping once more (a
    daemon another hook just started accepts before it answers; the result is then ready). If it
    still does not answer, do not spawn; the result is **uncertain**.
-2. If the start-attempt record is in backoff, do not spawn or wait; the result is **backoff**.
+2. If the start-attempt record is in backoff, do not spawn or wait; the result is **backoff**. A
+   launched starter (step 5) makes this check only under the lock.
 3. Take the spawn lock `<socket>.spawn.lock.d` (owner PID and start identity, [008 §5](./008-reliability-process-hygiene.md);
    stale when its owner is gone or after 30 s). A hook that finds it held waits up to 2 seconds for
    the socket and never spawns; the result is ready or **pending**.
@@ -3278,14 +3279,25 @@ per-user socket lands (only the key then changes):
    code or signal) or `timed-out` (result **uncertain**).
    **Contention is not a failure.** If the child exits and a daemon answers (another starter's, or a
    manual `daemon run --detach` that bound first) or is still binding the socket, the starter records
-   nothing and reports ready or **uncertain**. A daemon that answers is the starter's own only if it
-   reports the spawned child's pid.
+   no attempt and reports ready or **uncertain**. A daemon that answers is the starter's own only if
+   it reports the spawned child's pid; one that reports another pid, or none, is not.
 5. A host that cannot wait out a start (Codex) hands it to a detached child. Under the spawn lock the
-   hook first records a **launch** (`launch: {at, pid}` in the record) and releases the lock; a hook
-   that finds the lock held, or a launch younger than 8 seconds, reports **pending** and launches
-   nothing. A starter that reaches the lock clears the launch. A launch still present after 8 seconds
-   never reached the lock: the next hook records it as a `timed-out` attempt, so repeated stalled
-   launches back off and then report **backoff**, which the hook surfaces as the outage notice.
+   hook first records a **launch** (`launch: {at, pid, id}` in the record) and releases the lock; a
+   hook that finds the lock held, or a launch younger than 8 seconds, reports **pending** and
+   launches nothing. A starter that reaches the lock clears the launch. A launch still present after
+   8 seconds, or dated in the future (the clock stepped back), has expired: the next hook records it
+   as a `timed-out` attempt naming its `launchId`, so repeated stalled launches back off and then
+   report **backoff**, which the hook surfaces as the outage notice.
+   The child gets its launch id in `AGENTMONITORS_START_LAUNCH_ID`. A child that arrives late was
+   slow, not failed: under the lock it removes the `timed-out` attempt for its own launch before it
+   checks the backoff. If another holds the lock, the child waits up to 30 seconds for the daemon or
+   the lock.
+
+**A serving daemon ends the run.** When start-or-join confirms a daemon it did not record a start
+of, or a launched child finds one already serving, the latest failure is marked `served`, the
+consecutive count restarts after it, and any outstanding launch is cleared. This is skipped while
+another holds the lock, whose holder records its own outcome. Waiters write nothing. A hook whose own
+ping succeeds does no recovery work, so a daemon started by hand is noticed only here.
 
 The record is `<socket>.starts.json` (owner-only, written with write-then-rename by the spawn-lock
 holder only): schema version 1, the 10 most recent attempts with time, starter PID, CLI version,
@@ -3295,7 +3307,11 @@ origin and outcome. After `n` consecutive `failed` or `timed-out` attempts, hook
 more than 10 minutes ahead, as after a clock step back, is capped at 10 minutes from now and the
 capped end is stored (by the spawn-lock holder), so every later hook sees one fixed end. The lock and
 record are keyed by the socket's directory resolved through symlinks, so every data root or path alias
-reaching one endpoint shares one history. A `started` attempt resets the count. Manual commands (`daemon run`, the #805
+reaching one endpoint shares one history. An older CLI does not resolve symlinks, so beside a newer
+one it can use a separate lock and record; daemon bind admission still allows only one to serve. A
+`started` attempt resets the count. The **backoff** message carries the command that restarts the
+daemon now (`AGENTMONITORS_DB=… agentmonitors daemon run --detach …`), which ignores the backoff.
+Manual commands (`daemon run`, the #805
 in-process fallbacks) neither read nor write the record. The record does not yet hold a daemon log
 tail; `doctor` and `daemon status` do not yet show it (target, §10.8).
 

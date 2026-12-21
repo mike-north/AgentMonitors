@@ -229,6 +229,7 @@ describe('startOrJoinDaemon', () => {
     let ready = false;
     const deps: Partial<DaemonStartDeps> = {
       socketAccepts: () => Promise.resolve(false),
+      servingPid: () => Promise.resolve(1),
       ping: () => Promise.resolve(ready),
       spawn: () => {
         spawned++;
@@ -361,6 +362,7 @@ function spawnWith(
 function detachedHook() {
   let clock = 1_000_000;
   let launches = 0;
+  let latest = '';
   const deps: Partial<DaemonStartDeps> = {
     socketAccepts: () => Promise.resolve(false),
     ping: () => Promise.resolve(false),
@@ -370,11 +372,14 @@ function detachedHook() {
     run: (t: DaemonStartTarget) =>
       startOrJoinDaemon(t, {
         deps,
-        detach: () => {
+        detach: (launchId) => {
           launches++;
+          latest = launchId;
         },
       }),
     launches: () => launches,
+    launchId: () => latest,
+    now: () => clock,
     advance: (ms: number) => {
       clock += ms;
     },
@@ -427,6 +432,118 @@ describe('launches that never reach the spawn lock (#794)', () => {
     expect(readStartAttempts(t.socket).map((a) => a.outcome)).toEqual([
       'started',
     ]);
+  });
+});
+
+describe('clock steps and slow launches', () => {
+  it('expires a launch dated in the future by a backward clock step', async () => {
+    const t = target();
+    const hook = detachedHook();
+    await hook.run(t);
+    hook.advance(-3_600_000);
+    await expect(hook.run(t)).resolves.toMatchObject({ status: 'backoff' });
+    expect(readStartAttempts(t.socket)).toMatchObject([
+      { outcome: 'timed-out' },
+    ]);
+  });
+
+  it('lets a slow launched starter spawn despite its own lateness', async () => {
+    const t = target();
+    const hook = detachedHook();
+    await hook.run(t);
+    const launchId = hook.launchId();
+    hook.advance(LAUNCH_READY_MS + 1);
+    await expect(hook.run(t)).resolves.toMatchObject({ status: 'backoff' });
+    const daemon = fakeDaemon({ readyAfter: 1 });
+    daemon.setClock(hook.now());
+    await expect(
+      startOrJoinDaemon(t, { deps: daemon.deps, launchId }),
+    ).resolves.toEqual({ status: 'ready', started: true });
+    expect(readStartAttempts(t.socket).map((a) => a.outcome)).toEqual([
+      'started',
+    ]);
+  });
+
+  it('keeps the backoff for a starter whose launch did not cause it', async () => {
+    const t = target();
+    const daemon = fakeDaemon({ exitCode: 1 });
+    await startOrJoinDaemon(t, { deps: daemon.deps });
+    await expect(
+      startOrJoinDaemon(t, { deps: daemon.deps, launchId: 'another' }),
+    ).resolves.toMatchObject({ status: 'backoff' });
+    expect(daemon.spawned()).toBe(1);
+  });
+
+  it('waits for the lock when the launched starter loses it to a hook', async () => {
+    const t = target();
+    const { lock } = startRecordPaths(t.socket);
+    mkdirSync(lock);
+    writeFileSync(
+      path.join(lock, 'owner-live'),
+      JSON.stringify({ pid: process.pid, start: null, acquiredAt: Date.now() }),
+    );
+    const daemon = fakeDaemon({ readyAfter: 2 });
+    let sleeps = 0;
+    const result = await startOrJoinDaemon(t, {
+      launchId: 'mine',
+      deps: {
+        ...daemon.deps,
+        sleep: (ms) => {
+          // The hook releases the lock while the starter waits.
+          if (++sleeps === 1) rmSync(lock, { recursive: true, force: true });
+          return daemon.deps.sleep?.(ms) ?? Promise.resolve();
+        },
+      },
+    });
+    expect(result).toEqual({ status: 'ready', started: true });
+    expect(daemon.spawned()).toBe(1);
+  });
+});
+
+describe('a serving daemon ends the run of failures', () => {
+  it('restarts the count when another starter serves', async () => {
+    const t = target();
+    const daemon = fakeDaemon({ exitCode: 1 });
+    await startOrJoinDaemon(t, { deps: daemon.deps });
+    await expect(
+      startOrJoinDaemon(t, {
+        deps: {
+          ...daemon.deps,
+          socketAccepts: () => Promise.resolve(true),
+          ping: () => Promise.resolve(true),
+        },
+      }),
+    ).resolves.toEqual({ status: 'ready', started: false });
+    expect(
+      startBackoff(readStartAttempts(t.socket), 1_000_000),
+    ).toBeUndefined();
+    expect(readStartAttempts(t.socket)).toMatchObject([
+      { outcome: 'failed', served: true },
+    ]);
+  });
+
+  it('does not claim a daemon that does not report the child pid', async () => {
+    const t = target();
+    const daemon = fakeDaemon({ readyAfter: 0 });
+    await expect(
+      startOrJoinDaemon(t, {
+        deps: {
+          ...daemon.deps,
+          servingPid: () => Promise.resolve(undefined),
+        },
+      }),
+    ).resolves.toEqual({ status: 'ready', started: false });
+    expect(readStartAttempts(t.socket)).toEqual([]);
+  });
+
+  it('names the restart command in the backoff notice', async () => {
+    const t = target();
+    const daemon = fakeDaemon({ exitCode: 1 });
+    await startOrJoinDaemon(t, { deps: daemon.deps });
+    const result = await startOrJoinDaemon(t, { deps: daemon.deps });
+    expect(result.status !== 'ready' && result.message).toContain(
+      `agentmonitors daemon run --detach --workspace '${t.workspacePath}' --socket '${t.socket}'`,
+    );
   });
 });
 
