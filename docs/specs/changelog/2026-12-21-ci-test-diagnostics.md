@@ -7,3 +7,8 @@ from reports and console logs along with available memory and kernel diagnostics
 The wrapper preserves numeric exits and returns 128 plus the immediate child's
 signal number on signal exits. Report uploads are best effort. Local reporting and
 caching remain available.
+
+Because Vitest reports a dead worker only as an unexpected exit and omits the
+worker's signal, the job records the top-level command's exit code or signal and
+any available kernel OOM or kill lines. Per-test JSON reporting assumes the fresh,
+writable report directory that CI creates.

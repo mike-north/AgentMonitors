@@ -501,10 +501,12 @@ tests running, and a worker exit can appear in the console log even when the
 JSON lists zero failed tests. A process killed before writing a report may
 leave only console or kernel evidence. Kernel output depends on runner access.
 The wrapper prints the immediate child's exit code or signal and returns that
-exit code, or 128 plus the signal number. Vitest can report an unexpected worker
-exit without exposing the worker's signal. The fixtures in
-`scripts/ci-test-summary.test.ts` cover report failures, console errors,
-malformed JSON, and command exit codes.
+exit code, or 128 plus the signal number. Because Vitest reports a dead worker
+only as an unexpected exit and omits the worker's signal, the job records the
+top-level command's exit code or signal and any available kernel OOM or kill lines.
+Per-test JSON reporting assumes the fresh, writable report directory that CI creates.
+The fixtures in `scripts/ci-test-summary.test.ts` cover report failures, console
+errors, malformed JSON, and command exit codes.
 
 Nx still schedules dependency builds and caches eligible package targets, including
 `test:serial`. Use `NX_SKIP_NX_CACHE=true pnpm verify` for fresh execution evidence.
