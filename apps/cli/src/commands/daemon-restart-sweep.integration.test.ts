@@ -560,22 +560,17 @@ describe.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')(
       it(`reconciles a killed daemon's ${mode} command and descendant with honest identity diagnostics`, async () => {
         const pids = await orphan(mode);
         await start();
-        await expect
-          .poll(
-            () =>
-              diagnostics()?.outcomes.filter((o) => o.status === 'reaped')
-                .length,
-            // The restart sweep runs on the daemon's schedule, not at once; a
-            // loaded host can take several seconds to reap all three (#791).
-            { timeout: 10_000 },
-          )
-          .toBe(3);
+        // The sweep finishes before the daemon reports it is listening, so
+        // the receipt is final here; on a wrong count, show every outcome.
+        const receipt = diagnostics();
+        expect(
+          receipt?.outcomes.filter((o) => o.status === 'reaped').length,
+          JSON.stringify({ pids, receipt }),
+        ).toBe(3);
         // Command, descendant and watchdog are three independently identified
         // processes. The watchdog's inherited mark uses the unchanged gate.
         for (const pid of [pids.parent, pids.child, pids.watchdog]) {
-          await expect
-            .poll(() => ownedWorkerTerminated(pid), { timeout: 5000 })
-            .toBe(true);
+          await expect.poll(() => ownedWorkerTerminated(pid)).toBe(true);
           expect(diagnostics()?.outcomes).toContainEqual(
             expect.objectContaining({
               pid,

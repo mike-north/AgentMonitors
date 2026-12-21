@@ -1779,6 +1779,32 @@ for (const terminal of ['running', 'unavailable'] as const) {
   });
 }
 
+it('confirms a reap once a SIGKILLed target that still read as running is scheduled to exit (#791)', async () => {
+  const f = await fixture();
+  const victim = { pid: firstPid, pgid: firstPid, startTime: 'victim' };
+  vi.mocked(readProcessTable).mockResolvedValue({
+    supported: true,
+    processes: [victim],
+  });
+  vi.mocked(readCommandMarks).mockResolvedValue({
+    supported: true,
+    marks: new Map([[victim.pid, f.token]]),
+  });
+  // kill(2) only queues SIGKILL; a loaded host can run the first status read
+  // before the target is scheduled to act on it.
+  vi.mocked(readCommandTerminal)
+    .mockResolvedValueOnce('running')
+    .mockResolvedValueOnce('running')
+    .mockResolvedValue('terminated');
+  const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+  const result = await f.journal.sweep();
+  expect(kill).toHaveBeenCalledExactlyOnceWith(victim.pid, 'SIGKILL');
+  expect(result.outcomes).toContainEqual(
+    expect.objectContaining({ pid: victim.pid, status: 'reaped' }),
+  );
+  expect(result.outcomes.some((o) => o.status === 'failed')).toBe(false);
+});
+
 it('does not transfer a recycled marked PID onto an unrelated group from an older snapshot', async () => {
   const f = await fixture();
   const old = {
