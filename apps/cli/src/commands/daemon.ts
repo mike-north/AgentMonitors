@@ -426,6 +426,7 @@ async function runOwnedLoop(
     shutdown.signal,
     workspacePath,
     filesystem,
+    filesystem,
   );
   // Capture the opened database's identity at startup. Later reports must
   // describe this connection even if workspace state or a path alias changes.

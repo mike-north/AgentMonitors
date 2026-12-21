@@ -6,7 +6,11 @@ import path from 'node:path';
 import timers from 'node:timers';
 import type { MonitorFileAccess } from '@agentmonitors/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DaemonFilesystem } from './daemon-filesystem.js';
+import {
+  DaemonFilesystem,
+  SOURCE_OBSERVE_INACTIVITY_MS,
+} from './daemon-filesystem.js';
+import { isolatedFileFingerprint } from './sources.js';
 
 vi.mock('node:child_process', () => ({ fork: vi.fn() }));
 vi.mock('node:fs', async (importOriginal) => ({
@@ -202,5 +206,146 @@ describe('daemon filesystem lookup pool', () => {
     await vi.advanceTimersByTimeAsync(1);
     await assertion;
     expect(children[0]?.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('runs file-fingerprint observation in a helper and returns its result', async () => {
+    const workspace = directory('observe-workspace');
+    const source = isolatedFileFingerprint(boundary);
+    const now = new Date('2026-12-21T00:00:00.000Z');
+    const previousState = { fingerprints: {} };
+    const result = source.observe(
+      { globs: ['*.md'] },
+      { now, previousState, workspacePath: workspace },
+    );
+    expect(children).toHaveLength(1);
+    expect(children[0]?.send.mock.calls[0]?.[0]).toEqual({
+      kind: 'observe',
+      source: 'file-fingerprint',
+      config: { globs: ['*.md'] },
+      context: { previousState, now, workspacePath: workspace },
+    });
+    const value = { observations: [], nextState: { fingerprints: {} } };
+    children[0]?.emit('message', { ok: true, value });
+    await expect(result).resolves.toEqual(value);
+    expect(source).toMatchObject({
+      name: 'file-fingerprint',
+      defaultPollMs: 30_000,
+      stateful: true,
+    });
+  });
+
+  it('fails an observation that stops reporting progress and keeps other directories running', async () => {
+    const source = isolatedFileFingerprint(boundary);
+    const stalled = source.observe(
+      { globs: ['stall.fifo'] },
+      { now: new Date(), workspacePath: directory('blocked') },
+    );
+    const failure = expect(stalled).rejects.toThrow(
+      `file-fingerprint observation timed out after ${String(SOURCE_OBSERVE_INACTIVITY_MS)} ms`,
+    );
+    const healthy = source.observe(
+      { globs: ['*.md'], cwd: 'docs' },
+      { now: new Date(), workspacePath: directory('healthy') },
+    );
+    expect(children).toHaveLength(2);
+    const value = { observations: [], nextState: { fingerprints: {} } };
+    children[1]?.emit('message', { ok: true, value });
+    await expect(healthy).resolves.toEqual(value);
+
+    await vi.advanceTimersByTimeAsync(SOURCE_OBSERVE_INACTIVITY_MS - 1);
+    expect(children[0]?.kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
+    expect(children[0]?.kill).toHaveBeenCalledWith('SIGKILL');
+    // Until the killed helper exits, its glob root admits no new observation.
+    await expect(
+      source.observe(
+        { globs: ['other.md'] },
+        { now: new Date(), workspacePath: directory('blocked') },
+      ),
+    ).rejects.toThrow('waiting for a stalled child');
+  });
+
+  it('reports a source error from the helper as a failed observation', async () => {
+    const result = boundary.observe(
+      'file-fingerprint',
+      { globs: ['a.txt'] },
+      { now: new Date(), workspacePath: directory('racing') },
+    );
+    children[0]?.emit('message', {
+      ok: false,
+      error: 'File changed while reading: a.txt',
+    });
+    await expect(result).rejects.toThrow('File changed while reading: a.txt');
+    expect(children[0]?.kill).not.toHaveBeenCalled();
+  });
+
+  it('keys admission by glob base so a stalled absolute path spares its workspace', async () => {
+    const source = isolatedFileFingerprint(boundary);
+    const workspace = directory('shared-workspace');
+    const hung = directory('hung-mount');
+    const stalled = source.observe(
+      { globs: [`${hung}/**/*.log`] },
+      { now: new Date(), workspacePath: workspace },
+    );
+    const failure = expect(stalled).rejects.toThrow('timed out');
+    const sibling = () =>
+      source.observe(
+        { globs: ['docs/*.md'] },
+        { now: new Date(), workspacePath: workspace },
+      );
+    const value = { observations: [], nextState: { fingerprints: {} } };
+    const first = sibling();
+    expect(children).toHaveLength(2);
+    children[1]?.emit('message', { ok: true, value });
+    await expect(first).resolves.toEqual(value);
+
+    // Kill the stalled helper; it stays unreaped (uninterruptible wait).
+    await vi.advanceTimersByTimeAsync(60_000);
+    await failure;
+    expect(children[0]?.kill).toHaveBeenCalledWith('SIGKILL');
+    const second = sibling();
+    children[1]?.emit('message', { ok: true, value });
+    await expect(second).resolves.toEqual(value);
+    // The hung base itself stays refused until its helper exits.
+    await expect(
+      source.observe(
+        { globs: ['*.log'], cwd: hung },
+        { now: new Date(), workspacePath: workspace },
+      ),
+    ).rejects.toThrow('waiting for a stalled child');
+  });
+
+  it('lets a slow observation run past the inactivity window while it reports progress', async () => {
+    const result = boundary.observe(
+      'file-fingerprint',
+      { globs: ['**/*'] },
+      { now: new Date(), workspacePath: directory('large-tree') },
+    );
+    for (let elapsed = 0; elapsed < 60_000; elapsed += 5_000) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      children[0]?.emit('message', { progress: true });
+    }
+    expect(children[0]?.kill).not.toHaveBeenCalled();
+    const value = { observations: [], nextState: { fingerprints: {} } };
+    children[0]?.emit('message', { ok: true, value });
+    await expect(result).resolves.toEqual(value);
+  });
+
+  it('forwards the helper error code across IPC', async () => {
+    const result = boundary.observe(
+      'file-fingerprint',
+      { globs: ['secret.txt'] },
+      { now: new Date(), workspacePath: directory('denied') },
+    );
+    children[0]?.emit('message', {
+      ok: false,
+      error: 'EACCES: permission denied',
+      code: 'EACCES',
+    });
+    await expect(result).rejects.toMatchObject({
+      message: 'EACCES: permission denied',
+      code: 'EACCES',
+    });
   });
 });

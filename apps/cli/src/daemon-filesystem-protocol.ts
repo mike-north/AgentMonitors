@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { MonitorFileAccess } from '@agentmonitors/core';
+import type { MonitorFileAccess, ObservationResult } from '@agentmonitors/core';
 
 const channelBindingSchema = z.object({
   workspacePath: z.string(),
@@ -22,6 +22,18 @@ export const filesystemRequest = z.discriminatedUnion('kind', [
     records: z.array(channelBindingSchema).max(MAX_CHANNEL_ALIAS_RECORDS),
     binding: channelBindingSchema,
   }),
+  // Bundled filesystem source observation (008 §3.4). The helper runs the
+  // same source package the daemon would otherwise run in process.
+  z.object({
+    kind: z.literal('observe'),
+    source: z.literal('file-fingerprint'),
+    config: z.record(z.string(), z.unknown()),
+    context: z.object({
+      previousState: z.unknown().optional(),
+      now: z.date(),
+      workspacePath: z.string().optional(),
+    }),
+  }),
 ]);
 
 export type FilesystemRequest = z.infer<typeof filesystemRequest>;
@@ -31,10 +43,12 @@ export interface FilesystemResults {
   parse: Awaited<ReturnType<MonitorFileAccess['parse']>>;
   stat: Awaited<ReturnType<MonitorFileAccess['stat']>>;
   'channel-bindings': ChannelAliasResult;
+  observe: ObservationResult;
 }
 
 // Only the packaged helper can send results. Validate the envelope here;
-// parser data is produced by the same core version on both ends.
+// parser data is produced by the same core version on both ends. Any job may
+// report progress; only a scan's progress carries an outcome.
 export const filesystemProgress = z.object({
   progress: z.literal(true),
   outcome: z.unknown().optional(),
@@ -45,5 +59,11 @@ export const filesystemReply = z.discriminatedUnion('ok', [
     value: z.unknown().refine((value) => value !== undefined),
     abandon: z.boolean().optional(),
   }),
-  z.object({ ok: z.literal(false), error: z.string() }),
+  // `code` and `stack` keep a source error diagnosable after it crosses IPC.
+  z.object({
+    ok: z.literal(false),
+    error: z.string(),
+    code: z.string().optional(),
+    stack: z.string().optional(),
+  }),
 ]);

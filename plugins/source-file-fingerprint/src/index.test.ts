@@ -16,7 +16,7 @@ import {
   createDb,
   validateScope,
 } from '@agentmonitors/core';
-import source, { isNotFoundError } from './index.js';
+import source, { isNotFoundError, observeFileFingerprint } from './index.js';
 
 const dirs: string[] = [];
 
@@ -34,6 +34,34 @@ afterEach(() => {
 });
 
 describe('source-file-fingerprint', () => {
+  it('reports progress after each glob, ignore expansion, sample and departure check', async () => {
+    const dir = makeTempDir();
+    writeFileSync(path.join(dir, 'a.md'), 'a');
+    writeFileSync(path.join(dir, 'b.md'), 'b');
+    writeFileSync(path.join(dir, 'skip.md'), 'skip');
+    const onProgress = vi.fn();
+    const config = { globs: ['*.md', 'missing/*.md'], ignore: 'skip.md' };
+    const first = await observeFileFingerprint(
+      config,
+      { now: new Date(), workspacePath: dir },
+      onProgress,
+    );
+    // One ignore expansion, two glob expansions, two samples.
+    expect(onProgress).toHaveBeenCalledTimes(5);
+    expect(first).toEqual(
+      await source.observe(config, { now: new Date(), workspacePath: dir }),
+    );
+    rmSync(path.join(dir, 'b.md'));
+    onProgress.mockClear();
+    await observeFileFingerprint(
+      config,
+      { now: new Date(), workspacePath: dir, previousState: first.nextState },
+      onProgress,
+    );
+    // One ignore expansion, two glob expansions, one sample, one departure.
+    expect(onProgress).toHaveBeenCalledTimes(5);
+  });
+
   it('has correct name and scopeSchema', () => {
     expect(source.name).toBe('file-fingerprint');
     expect(source.scopeSchema).toHaveProperty('properties');
