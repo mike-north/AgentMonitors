@@ -386,7 +386,7 @@ The packed Windows install check invokes package-manager JavaScript entrypoints 
 
 The shared packing helper MUST echo both captured output streams on failure and identify the invoked entrypoint in its error when present. `scripts/lib/pack-helpers.test.ts` covers an error reported only on stdout and a failure with both streams.
 
-Committed executable files declared by publishable workspace packages MUST have the Git `eol=lf` attribute so checkouts preserve LF shebangs. pnpm 11.29.1 rejects packing a bin with a CRLF shebang, as seen in the Windows install check. `scripts/lib/bin-line-endings.test.ts` discovers declared bins and checks the attribute on each tracked file; untracked build outputs are excluded.
+pnpm 11.29.1 rejects packing a bin with a CRLF shebang, as seen in the Windows install check. Each tracked bin declared by a publishable workspace package MUST have its own exact-path `text eol=lf` rule in `.gitattributes`, as `apps/agentmonitors/bin/agentmonitors.cjs` does. `scripts/lib/bin-line-endings.test.ts` checks the rule and the effective Git attributes, checks the entire indexed file and each generated bin present on disk for carriage returns, and reports a named skip for each missing build output. The release collateral pack check fails when any declared entry point is absent from the package archive.
 
 ### 2.8 Suite-discovery integrity (zero-test guard)
 
@@ -484,6 +484,29 @@ sequential because the commands share a checkout. The publish dry-run runs local
 of CI's release-collateral path filter, and the duplicated CI `test:scripts` step runs once.
 The dry-run reads the registry and packs artifacts without publishing; packaging tests
 perform fresh installs and require network access.
+
+CI Vitest runs use the default console reporter plus a JSON reporter, with one
+process-specific result under `test-results/` for each completed invocation.
+The CI command wrapper uses `NX_DEFAULT_OUTPUT_STYLE=stream` and gives each
+invocation a unique input to Nx test task hashes. Tests execute fresh while
+dependency builds can reuse the job's Nx cache. Local runs retain their normal
+reporters and cache behavior.
+
+The workspace, serial, script, and publish dry-run Vitest jobs attempt to upload
+the JSON reports even after a failure. Upload errors leave the test verdict
+unchanged. On a failed step, the diagnostics print test names and messages, suite
+errors, unhandled errors from that command's console log, available memory, and
+available kernel OOM/kill messages. A suite-load error can appear without any
+tests running, and a worker exit can appear in the console log even when the
+JSON lists zero failed tests. A process killed before writing a report may
+leave only console or kernel evidence. Kernel output depends on runner access.
+The wrapper prints the immediate child's exit code or signal and returns that
+exit code, or 128 plus the signal number. Because Vitest reports a dead worker
+only as an unexpected exit and omits the worker's signal, the job records the
+top-level command's exit code or signal and any available kernel OOM or kill lines.
+Per-test JSON reporting assumes the fresh, writable report directory that CI creates.
+The fixtures in `scripts/ci-test-summary.test.ts` cover report failures, console
+errors, malformed JSON, and command exit codes.
 
 Nx still schedules dependency builds and caches eligible package targets, including
 `test:serial`. Use `NX_SKIP_NX_CACHE=true pnpm verify` for fresh execution evidence.

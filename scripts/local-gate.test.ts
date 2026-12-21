@@ -97,11 +97,78 @@ const localOrder = [
   'pnpm publish:packages:dry-run',
 ];
 
+/** Validate and normalize the CI-only reporting envelope before auditing commands. */
+function normalizeReporting(candidate: IWorkflow): IWorkflow {
+  const result = structuredClone(candidate);
+  const reports: Record<string, Record<string, string>> = {
+    test: { test: 'test' },
+    'serial-tests': { serial: 'test:serial', docker: 'test:docker-smoke' },
+    'script-tests': { scripts: 'test:scripts' },
+    'publish-dry-run': { collateral: 'test:scripts' },
+  };
+  for (const [jobId, steps] of Object.entries(reports)) {
+    const job = result.jobs[jobId];
+    const raw = job as typeof job & { env?: unknown };
+    expect(raw.env).toEqual({
+      VITEST_REPORT_DIR: '${{ github.workspace }}/test-results',
+    });
+    const { env: _env, ...rest } = raw;
+    const normalized: IStep[] = [];
+    const remainingCommands = new Set(Object.keys(steps));
+    const remainingDiagnostics = new Set(Object.keys(steps));
+    let uploads = 0;
+    for (const step of job.steps) {
+      const entry = Object.entries(steps).find(
+        ([, command]) => step.run === `bash scripts/ci-test-step.sh ${command}`,
+      );
+      if (entry) {
+        expect(remainingCommands.delete(entry[0])).toBe(true);
+        expect(Object.keys(step).sort()).toEqual(['id', 'name', 'run']);
+        expect((step as IStep & { id: string }).id).toBe(entry[0]);
+        normalized.push({ run: `pnpm ${entry[1]}` });
+      } else if (step.name?.startsWith('Diagnose ')) {
+        const diagnostic = Object.entries(steps).find(
+          ([id]) =>
+            step.if === `\${{ failure() && steps.${id}.outcome == 'failure' }}`,
+        );
+        if (!diagnostic) throw new Error(`Unexpected diagnostic in ${jobId}`);
+        const [id, command] = diagnostic;
+        expect(remainingCommands.has(id)).toBe(false);
+        expect(remainingDiagnostics.delete(id)).toBe(true);
+        expect(Object.keys(step).sort()).toEqual(['if', 'name', 'run']);
+        expect(step.run).toBe(
+          `node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/${command.replaceAll(':', '-')}.log"\n` +
+            'free -m || true\n' +
+            "sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true\n",
+        );
+      } else if (step.uses === 'actions/upload-artifact@v4') {
+        expect(remainingDiagnostics.size, jobId).toBe(0);
+        uploads++;
+        expect(step).toEqual({
+          name: 'Upload Vitest results',
+          if: '${{ always() }}',
+          'continue-on-error': true,
+          uses: 'actions/upload-artifact@v4',
+          with: {
+            name: `vitest-results-${jobId}`,
+            path: 'test-results/*.json',
+            'if-no-files-found': 'warn',
+          },
+        });
+      } else normalized.push(step);
+    }
+    expect(uploads, jobId).toBe(1);
+    result.jobs[jobId] = { ...rest, steps: normalized };
+  }
+  return result;
+}
+
 /** Compare fail-closed command chains, preserving the serial suite's isolation. */
 function assertLocalGate(
   candidate: IWorkflow,
   scripts: IPackage['scripts'],
 ): void {
+  candidate = normalizeReporting(candidate);
   // Inherited defaults and environment can change every command's meaning.
   // Unrecognized workflow fields require a coverage decision, rather than
   // assuming that identical command text implies identical execution.
@@ -337,7 +404,9 @@ describe('local verification gate (issue #458)', () => {
       changed.jobs['serial-tests'] = {
         ...changed.jobs['serial-tests'],
         steps: changed.jobs['serial-tests'].steps.map((step) =>
-          step.run === 'pnpm test:serial' ? { ...step, ...weakening } : step,
+          step.name === 'Test (serial daemon-spawn)'
+            ? { ...step, ...weakening }
+            : step,
         ),
       };
       expect(() => assertLocalGate(changed, completeScripts)).toThrow();

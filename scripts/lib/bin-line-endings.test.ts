@@ -1,29 +1,40 @@
 import { execFile } from 'node:child_process';
-import { globSync, readFileSync } from 'node:fs';
+import { existsSync, globSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const git = promisify(execFile);
+const gitOptions = { cwd: root, encoding: 'utf8' } as const;
 
-it('forces LF checkouts for every committed published bin', async () => {
+describe('published bin line endings', async () => {
   const workspace = parse(
     readFileSync(path.join(root, 'pnpm-workspace.yaml'), 'utf8'),
   ) as {
     packages: string[];
   };
   const tracked = new Set(
-    (
-      await git('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
-    ).stdout
+    (await git('git', ['ls-files', '-z'], gitOptions)).stdout
       .split('\0')
       .filter(Boolean),
   );
-  const bins: string[] = [];
+  const lfPatterns = new Set<string>();
+  for (const line of readFileSync(
+    path.join(root, '.gitattributes'),
+    'utf8',
+  ).split(/\r?\n/)) {
+    const [, pattern, attributes] =
+      /^\s*("(?:\\.|[^"\\])*"|\S+)\s+(.+)$/.exec(line) ?? [];
+    const values = attributes?.split(/\s+/);
+    if (pattern && values?.includes('text') && values.includes('eol=lf')) {
+      lfPatterns.add(pattern);
+    }
+  }
+  const bins = new Set<string>();
   for (const pattern of workspace.packages) {
     for (const manifestPath of globSync(`${pattern}/package.json`, {
       cwd: root,
@@ -46,18 +57,55 @@ it('forces LF checkouts for every committed published bin', async () => {
             entry.replaceAll('\\', '/'),
           ),
         );
-        if (tracked.has(file)) bins.push(file);
+        bins.add(file);
       }
     }
   }
-  expect(bins.length).toBeGreaterThan(0);
+  expect(
+    [...bins].some((file) => tracked.has(file)),
+    'Expected at least one tracked published bin',
+  ).toBe(true);
   for (const file of bins) {
-    const result = (
-      await git('git', ['check-attr', '-z', 'eol', '--', file], {
-        cwd: root,
-        encoding: 'utf8',
-      })
-    ).stdout.split('\0');
-    expect(result.slice(0, 3), file).toEqual([file, 'eol', 'lf']);
+    it(file, async ({ skip }) => {
+      let contents: Buffer;
+      if (tracked.has(file)) {
+        const literalPath = file.replaceAll(/[[\]*?]/g, '\\$&');
+        const exactPatterns = [literalPath, `/${literalPath}`].flatMap(
+          (pattern) => [pattern, JSON.stringify(pattern)],
+        );
+        expect(
+          exactPatterns.some((pattern) => lfPatterns.has(pattern)),
+          `Add an exact text eol=lf rule to .gitattributes for ${file}`,
+        ).toBe(true);
+        const { stdout: attrs } = await git(
+          'git',
+          ['check-attr', '-z', 'text', 'eol', '--', file],
+          gitOptions,
+        );
+        expect(attrs.split('\0').slice(0, 6), file).toEqual([
+          file,
+          'text',
+          'set',
+          file,
+          'eol',
+          'lf',
+        ]);
+        contents = (
+          await git('git', ['cat-file', 'blob', `:${file}`], {
+            cwd: root,
+            encoding: 'buffer',
+            maxBuffer: Infinity,
+          })
+        ).stdout;
+      } else {
+        const binPath = path.join(root, file);
+        skip(!existsSync(binPath), `Build output is missing: ${file}`);
+        contents = readFileSync(binPath);
+      }
+      expect(
+        contents.includes(0x0d),
+        `${file} contains a carriage return`,
+      ).toBe(false);
+    });
   }
 });
