@@ -8,7 +8,6 @@ import {
 } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import type { DetachedWorkspaceBoot } from './workspace-daemon-boot.js';
 import {
   ensurePrivateDir,
   isErrnoException,
@@ -24,8 +23,6 @@ export interface SpawnDaemonOptions {
   db: string;
   pollMs?: number;
   reapAfterMs?: number;
-  workspaceBoot?: DetachedWorkspaceBoot;
-  defaultEndpoint?: boolean;
   /** Route asynchronous spawn errors through the caller's diagnostic policy. */
   onSpawnError?: (error: Error) => void;
   /**
@@ -150,10 +147,6 @@ export function spawnDetachedDaemon(
         ...process.env,
         AGENTMONITORS_DB: options.db,
         AGENTMONITORS_SOCKET: options.socket,
-        AGENTMONITORS_DEFAULT_ENDPOINT: options.defaultEndpoint ? '1' : '',
-        AGENTMONITORS_WORKSPACE_BOOT: options.workspaceBoot
-          ? JSON.stringify(options.workspaceBoot)
-          : '',
       },
     });
     // Attach the error listener BEFORE unref so that an async OS-level spawn

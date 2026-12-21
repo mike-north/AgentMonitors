@@ -37,7 +37,7 @@ export class AgentMonitorRuntime {
     // (undocumented)
     listObservationHistory(query?: ObservationHistoryQuery): ObservationHistoryRecord[];
     // (undocumented)
-    listSessions(session?: Pick<OpenSessionInput, 'adapter' | 'hostSessionId'>): AgentSessionRecord[];
+    listSessions(): AgentSessionRecord[];
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     openSession(input: OpenSessionInput): AgentSessionRecord;
@@ -1390,7 +1390,6 @@ export interface OpenSessionInput {
     hookStatePath: string;
     // (undocumented)
     hostSessionId: string;
-    reopenClosed?: boolean;
     // (undocumented)
     role?: AgentSessionRole;
     transportBinding?: TransportBinding | null;
@@ -1681,8 +1680,6 @@ export class RuntimeStore {
     // @internal
     endPostResurfacing(sessionId: string, eventId: string): void;
     enqueueMaterializationRetries(inputs: EnqueueMaterializationRetryInput[], now?: Date): MaterializationRetryRecord[];
-    // @internal (undocumented)
-    expireSession(sessionId: string): AgentSessionRecord;
     externalEventReceiptStatus(workspaceIdentity: string, receiptId: string): ExternalEventReceiptRecord | null;
     externalObjectSequence(workspaceIdentity: string, monitorId: string, source: string, objectId: string): ExternalObjectSequenceRecord | null;
     findEphemeralMonitorById(id: string): EphemeralMonitorRecord | null;
@@ -1719,8 +1716,6 @@ export class RuntimeStore {
         created: boolean;
     };
     interpretDigestsForSession(sessionId: string, eventIds: string[]): Map<string, string>;
-    // @internal (undocumented)
-    isSessionClosed(sessionId: string): boolean;
     isVerifyArtifactCleanupEffective(input: {
         workspacePath: string;
         monitorId: string;
@@ -1739,7 +1734,7 @@ export class RuntimeStore {
     listMaterializationRetries(query?: MaterializationRetryQuery): MaterializationRetryRecord[];
     listObservationHistory(query?: ObservationHistoryQuery): ObservationHistoryRecord[];
     // (undocumented)
-    listSessions(session?: Pick<OpenSessionInput, 'adapter' | 'hostSessionId'>): AgentSessionRecord[];
+    listSessions(): AgentSessionRecord[];
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     markClaimed(sessionId: string, eventIds: string[], lifecycle: string): void;
@@ -1872,6 +1867,7 @@ export class RuntimeStore {
     staleActiveSessions(workspacePath: string | null, staleBefore: Date): AgentSessionRecord[];
     // (undocumented)
     status(): RuntimeStatus;
+    // (undocumented)
     touchSession(sessionId: string): void;
     // @internal
     unreadEventIdsForSession(sessionId: string): string[];

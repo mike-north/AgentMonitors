@@ -12,7 +12,6 @@ import {
 import { expect, it, vi } from 'vitest';
 import { daemonMethods } from './daemon-methods.js';
 import { getCliVersion } from './cli-version.js';
-import { writeCodexSessionEndMarker } from './codex-session-end-marker.js';
 
 it('includes the serving daemon version and startup database and accepts an older reply without them', async ({
   onTestFinished,
@@ -119,54 +118,6 @@ it('preserves workspace, binding and projection on a reopen with a legacy empty 
   expect(
     runtime.listEvents({ sessionId: lead.id, unreadOnly: true }),
   ).toMatchObject([{ id: event.id }]);
-});
-
-it('refuses a delayed attachment and only a newer SessionStart reopens the row', async ({
-  onTestFinished,
-}) => {
-  const workspacePath = mkdtempSync(path.join(tmpdir(), 'am-ended-'));
-  const db = createDb(':memory:');
-  onTestFinished(() => {
-    db.$client.close();
-    rmSync(workspacePath, { force: true, recursive: true });
-  });
-  const runtime = new AgentMonitorRuntime(
-    new RuntimeStore(db),
-    new SourceRegistry(),
-    [codexAdapter],
-  );
-  const context = {
-    runtime,
-    stop: vi.fn(),
-    reapAfterMs: 0,
-    observationLoop: undefined,
-    codexDeliveryStatus: undefined,
-  };
-  const params = codexAdapter.createSessionInput({
-    hostSessionId: 'lead',
-    workspacePath,
-  });
-  const open = daemonMethods['session.open'].dispatch;
-  const session = await open({ ...params, startedAt: 10 }, context);
-  const delayedAttachment = { ...params, includeEndpoint: true };
-  writeCodexSessionEndMarker(workspacePath, params.hostSessionId, 20);
-  await daemonMethods['session.close'].dispatch(
-    { sessionId: session.id },
-    context,
-  );
-
-  expect(() => open(delayedAttachment, context)).toThrow('explicitly ended');
-  expect(() => open({ ...params, startedAt: 15 }, context)).toThrow(
-    'explicitly ended',
-  );
-  expect(runtime.listSessions()).toMatchObject([
-    { id: session.id, status: 'dormant' },
-  ]);
-
-  expect(await open({ ...params, startedAt: 21 }, context)).toMatchObject({
-    id: session.id,
-    status: 'active',
-  });
 });
 
 it.each([

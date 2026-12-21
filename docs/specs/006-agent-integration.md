@@ -201,8 +201,6 @@ The AgentMon channel server:
   not-enabled workspace falls back to `AGENTMONITORS_SOCKET`, then the global default. This mirrors
   the isolation guarantee `hook deliver` already enforces (§5.0/[005 §12](./005-cli-reference.md))
   by refusing to fall back past an enabled workspace's own socket;
-- compares session workspace paths using absolute lexical normalization, matching socket derivation,
-  for both polling and acknowledgement;
 - pushes each settled `DeliveryClaim` for its bound session as a `notifications/claude/channel`
   event.
 
@@ -778,8 +776,8 @@ shape:
 
 - **No `permissionDecision` field** — advisory; the agent decides what to do.
 
-With a healthy daemon and nothing pending, the command **MUST** print nothing and exit 0 in every
-format. An empty stdout is the signal to Claude Code to proceed silently.
+When there is nothing pending, the command **MUST** print nothing and exit 0 in every format — an
+empty stdout is the signal to Claude Code to proceed silently.
 
 ### 5.1.1 Attribution is transport-owned; delivered text is self-sufficient (issues #438, #434)
 
@@ -910,10 +908,7 @@ the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
    If `!enabled` or no socket → exit 0, print nothing.
 5. Resolve the socket path via `resolveSocketPath` (flag → `.local.md` socket). Require an explicit
    per-workspace socket — do **not** fall back to the global default (that could cross workspaces).
-   If the daemon is unreachable, attempt workspace recovery as defined in
-   [002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server).
-   If recovery cannot establish readiness, write the delivery outage advisory (§5.2.1) when due
-   and exit 0.
+   If the daemon is unreachable → exit 0, print nothing.
 6. Call `listSessionsClient(socket)`, find the session whose `hostSessionId` matches `sessionId`. If
    not found → exit 0, print nothing **on stdout**; ALSO write one line to **stderr**,
    unconditionally (regardless of `--debug`), naming the unresolved id (issue #329) — see the exact
@@ -976,30 +971,21 @@ always exits 0 regardless of IPC failures, missing state, or unexpected errors.
 
 ### 5.2.1 `--debug` diagnosis (issue #334) and the always-on unknown-session warning (issue #329)
 
-**Delivery outage advisory (#536).** If the daemon remains unavailable, a context hook can
-surface status in `additionalContext` (or plain text with Claude's `--format text`). A channel
-with a previously confirmed route can send the advisory after MCP initialization and records
-delivery when the transcript confirms it. An unproven channel leaves the advisory to hook context
-and `agentmonitors doctor`.
+Every quiet-return step in §5.2 (steps 2–8) is, by design, indistinguishable **on stdout** from the
+outside: an unknown `session_id`, a disabled workspace, an unreachable daemon, and genuinely "nothing
+pending" all produce identical empty stdout + exit 0. That silence is the correct **stdout** contract
+(§5.1) — a real hook invocation must never inject diagnostic noise into the agent's context — but
+without a diagnostic it leaves the operator with no way to tell "correctly idle" from "misconfigured"
+(blind DX study S3 F3).
 
-Automatic recovery requires the derived per-workspace socket and database and a serving reply
-that contains the session's row. If recovery cannot start the daemon, the notice gives
-`agentmonitors doctor --workspace <path>` and, when the settings are known, the shell-quoted
-daemon start command with the session's workspace and monitor directory. Custom endpoints use
-the recorded socket and database, including after a configuration change. Default restarts use
-the notice's data root and clear inherited socket and database overrides. If the original
-database is unknown, the notice directs the reader to use the original launch settings after
-diagnosis.
-
-Hook context carries the `AgentMon: ` prefix. Channel metadata identifies the notification for
-confirmation. The status carries no event or acknowledgment. A shared workspace, socket, host, and
-session marker distinguishes a pending claim from confirmed output. A dead claim owner releases
-eligibility for another route. Advisory delivery is at least once. A crash after the host shows
-the notice and before local confirmation can produce a repeat. A healthy attempt clears only the
-marker generation it observed before checking the daemon. Failed output releases its own
-generation. Output is best effort if marker storage is unavailable.
-
-**Unresolved `session_id` (issue #329).** Step 6 writes one line to stderr regardless of `--debug`:
+**One branch is the exception (issue #329): step 6's unresolved `session_id`.** Every other
+quiet-return branch is diagnosable only via `--debug`, opt-in, because each one either resolves
+itself (the ~15s high-urgency claim-settle window, §9.1 of [002](./002-runtime-delivery.md)) or
+reflects a genuinely idle state that is not worth warning about by default. An unresolvable
+`session_id` is different: it can **never** resolve on its own, and its silent empty output was
+reported as indistinguishable from the legitimate settle window — an operator would poll forever
+against a session that will never deliver. So step 6 ALWAYS writes one line to stderr, regardless of
+`--debug`:
 
 ```text
 hook deliver: no session registered for host session id "<id>"
@@ -1012,7 +998,7 @@ sequences, never raw — including DEL, the C1 controls U+0080–U+009F, and the
 line/paragraph separators, which plain `JSON.stringify` would pass through) and truncated at 128
 characters — cut at a Unicode code-point boundary — with a trailing `…`, so the warning is always
 exactly one line of bounded length. Every other
-quiet-return branch (disabled workspace, settle-window hold, nothing pending,
+quiet-return branch (disabled workspace, unreachable daemon, settle-window hold, nothing pending,
 …) remains silent by default; diagnose those with `--debug` below.
 
 `--debug` writes a parallel diagnosis to **stderr only**, one line per step of §5.2, naming which

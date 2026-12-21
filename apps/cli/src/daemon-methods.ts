@@ -8,7 +8,6 @@ import {
   type VerifyArtifactCleanupResult,
 } from '@agentmonitors/core';
 import { z } from 'zod';
-import { readCodexSessionEndMarker } from './codex-session-end-marker.js';
 import type { CodexSessionDeliveryStatus } from './codex-delivery.js';
 import { getCliVersion, loadedCliPath } from './cli-version.js';
 import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
@@ -30,7 +29,6 @@ import {
   tickReply,
   verifyArtifactReply,
 } from './daemon-replies.js';
-import type { DaemonEndpoint } from './workspace-daemon-record.js';
 
 const sessionRoleValues = ['lead', 'subagent'] as const;
 const urgencyValues = ['low', 'normal', 'high'] as const;
@@ -46,22 +44,13 @@ const urgencySchema = z.enum(urgencyValues satisfies readonly Urgency[]);
 const deliveryLifecycleSchema = z.enum(
   deliveryLifecycleValues satisfies readonly DeliveryLifecycle[],
 );
-const endpointRequestSchema = z.object({
-  includeEndpoint: z.boolean().optional(),
-});
-const sessionListParamsSchema = endpointRequestSchema.extend({
-  session: z
-    .object({ adapter: z.string(), hostSessionId: z.string() })
-    .optional(),
-});
-const openSessionParamsSchema = endpointRequestSchema.extend({
+const openSessionParamsSchema = z.object({
   adapter: z.string(),
   hostSessionId: z.string(),
   workspacePath: z.string().optional(),
   role: sessionRoleSchema.optional(),
   agentIdentity: z.string(),
   hookStatePath: z.string(),
-  startedAt: z.number().int().positive().optional(),
 });
 const sessionCloseParamsSchema = z.object({
   sessionId: z.string(),
@@ -253,7 +242,6 @@ interface DispatchContext {
   runtime: AgentMonitorRuntime;
   /** Database identity captured when composing the serving runtime. */
   dbPath?: string | undefined;
-  endpoint?: DaemonEndpoint | undefined;
   /** Data root identity captured when the serving process starts. */
   dataRoot?: string;
   startupCliPathForTest?: string | undefined;
@@ -370,53 +358,26 @@ export const daemonMethods = {
   'session.open': method(
     openSessionParamsSchema,
     sessionReply,
-    (params, { runtime, endpoint }) => {
-      const { startedAt, workspacePath } = params;
-      const host =
-        params.adapter === 'claude-code'
-          ? 'claude'
-          : params.adapter === 'codex'
-            ? 'codex'
-            : undefined;
-      const reopenClosed = startedAt !== undefined && !!workspacePath && !!host;
-      if (reopenClosed) {
-        const endedAt = readCodexSessionEndMarker(
-          workspacePath,
-          params.hostSessionId,
-          host,
-        );
-        if (endedAt !== undefined && endedAt >= startedAt)
-          throw new Error('Session has explicitly ended.');
-      }
-      return {
-        ...runtime.openSession({
-          adapter: params.adapter,
-          hostSessionId: params.hostSessionId,
-          agentIdentity: params.agentIdentity,
-          hookStatePath: params.hookStatePath,
-          // An empty legacy workspace leaves the lead's existing scope intact.
-          ...(workspacePath ? { workspacePath } : {}),
-          ...(params.role ? { role: params.role } : {}),
-          reopenClosed,
-        }),
-        ...(params.includeEndpoint && endpoint ? { endpoint } : {}),
-      };
-    },
+    (params, { runtime }) =>
+      runtime.openSession({
+        adapter: params.adapter,
+        hostSessionId: params.hostSessionId,
+        agentIdentity: params.agentIdentity,
+        hookStatePath: params.hookStatePath,
+        // An empty legacy workspace leaves the lead's existing scope intact.
+        ...(params.workspacePath
+          ? { workspacePath: params.workspacePath }
+          : {}),
+        ...(params.role ? { role: params.role } : {}),
+      }),
   ),
   'session.close': method(
     sessionCloseParamsSchema,
     sessionReply,
     ({ sessionId }, { runtime }) => runtime.closeSession(sessionId),
   ),
-  'session.list': method(
-    sessionListParamsSchema,
-    z.array(sessionReply),
-    ({ includeEndpoint, session }, { runtime, endpoint }) => {
-      const sessions = runtime.listSessions(session);
-      return includeEndpoint && endpoint
-        ? sessions.map((session) => ({ ...session, endpoint }))
-        : sessions;
-    },
+  'session.list': method(noParams, z.array(sessionReply), (_, { runtime }) =>
+    runtime.listSessions(),
   ),
   'events.list': method(
     eventsListParamsSchema,

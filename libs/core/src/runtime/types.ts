@@ -42,8 +42,6 @@ export interface TransportBinding {
 export interface OpenSessionInput {
   /** Set a verified binding, clear it with null, or omit it to preserve an unchanged workspace binding. */
   transportBinding?: TransportBinding | null;
-  /** Set false for attachment that must preserve an explicit close. Defaults to true for registration. */
-  reopenClosed?: boolean;
   adapter: string;
   hostSessionId: string;
   workspacePath?: string;

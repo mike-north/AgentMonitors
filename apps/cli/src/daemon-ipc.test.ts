@@ -4,7 +4,6 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   lstatSync,
-  linkSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -30,7 +29,6 @@ import {
   lockPath,
   releaseStartupLock,
   resolveSocketPath,
-  waitForDaemonAvailable,
 } from './daemon-ipc.js';
 import type { DaemonMethod, DaemonParams } from './daemon-methods.js';
 import {
@@ -56,21 +54,6 @@ function tempSocketPath(name: string): string {
 afterEach(() => {
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
-  }
-});
-
-it('does not probe for boot readiness after the consumer has disconnected', async () => {
-  const socketPath = tempSocketPath('cancelled-boot');
-  const connect = vi.spyOn(net.Socket.prototype, 'connect');
-  const disconnected = vi.fn(() => false);
-  try {
-    expect(await waitForDaemonAvailable(socketPath, 0, 150, disconnected)).toBe(
-      false,
-    );
-    expect(disconnected).toHaveBeenCalledOnce();
-    expect(connect).not.toHaveBeenCalled();
-  } finally {
-    connect.mockRestore();
   }
 });
 
@@ -1076,7 +1059,7 @@ describe('createDaemonServer listen() — startup lock', () => {
     rmSync(lockDir, { recursive: true, force: true });
   });
 
-  it('holds the startup lock from bind through close', async () => {
+  it('releases the startup lock after a successful bind', async () => {
     const socketPath = tempSocketPath('lock-released');
     const lockDir = startupLockDir(socketPath);
 
@@ -1087,41 +1070,10 @@ describe('createDaemonServer listen() — startup lock', () => {
 
     try {
       await server.listen();
-      expect(existsSync(lockDir)).toBe(true);
+      // After listen() completes the lock directory must be gone.
+      expect(existsSync(lockDir)).toBe(false);
     } finally {
       await server.close().catch(() => undefined);
-    }
-    expect(existsSync(lockDir)).toBe(false);
-  });
-
-  it('abandons a bound private listener when authorization changes before publication', async () => {
-    const socketPath = tempSocketPath('revoked-before-publish');
-    let allowed = true;
-    const listener = net.Server.prototype.listen;
-    const revokeDuringListen = vi
-      .spyOn(net.Server.prototype, 'listen')
-      .mockImplementationOnce(function (this: net.Server, ...args: unknown[]) {
-        allowed = false;
-        return Reflect.apply(listener, this, args);
-      });
-    try {
-      const server = createDaemonServer({
-        runtime: createRuntime(':memory:'),
-        socketPath,
-        beforePublish: () => {
-          expect(existsSync(lockPath(socketPath))).toBe(true);
-          if (!allowed) throw new Error('startup revoked');
-        },
-      });
-      try {
-        await expect(server.listen()).rejects.toThrow('startup revoked');
-        expect(existsSync(socketPath)).toBe(false);
-        expect(existsSync(lockPath(socketPath))).toBe(false);
-      } finally {
-        await server.close();
-      }
-    } finally {
-      revokeDuringListen.mockRestore();
     }
   });
 
@@ -1129,11 +1081,12 @@ describe('createDaemonServer listen() — startup lock', () => {
     const socketPath = tempSocketPath('lock-released-on-fail');
     const lockDir = startupLockDir(socketPath);
 
-    const liveServer = net.createServer();
-    await new Promise<void>((resolve, reject) => {
-      liveServer.once('error', reject);
-      liveServer.listen(socketPath, resolve);
+    // Stand up a live daemon to force EADDRINUSE.
+    const liveServer = createDaemonServer({
+      runtime: createRuntime(':memory:'),
+      socketPath,
     });
+    await liveServer.listen();
 
     const challenger = createDaemonServer({
       runtime: createRuntime(':memory:'),
@@ -1142,9 +1095,10 @@ describe('createDaemonServer listen() — startup lock', () => {
 
     try {
       await expect(challenger.listen()).rejects.toThrow();
+      // Lock must be gone even though listen() failed.
       expect(existsSync(lockDir)).toBe(false);
     } finally {
-      await new Promise<void>((resolve) => liveServer.close(() => resolve()));
+      await liveServer.close().catch(() => undefined);
     }
   });
 });
@@ -1153,71 +1107,10 @@ describe('createDaemonServer listen() — startup lock', () => {
 // createDaemonServer: stale socket recovery (#63)
 // ---------------------------------------------------------------------------
 describe('createDaemonServer listen() — stale socket recovery', () => {
-  it.each([false, true])(
-    'replaces an empty socket placeholder only when it stays empty (written before publication: %s)',
-    async (changed) => {
-      const socketPath = tempSocketPath('placeholder');
-      writeFileSync(socketPath, '');
-      const connect = vi
-        .spyOn(net.Socket.prototype, 'connect')
-        .mockImplementationOnce(function (this: net.Socket) {
-          this.emit(
-            'error',
-            Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }),
-          );
-          return this;
-        });
-      const listen = vi
-        .spyOn(net.Server.prototype, 'listen')
-        .mockImplementationOnce(function (
-          this: net.Server,
-          ...args: unknown[]
-        ) {
-          const [privatePath, ready] = args as [string, () => void];
-          writeFileSync(privatePath, '');
-          ready();
-          return this;
-        });
-      const server = createDaemonServer({
-        runtime: createRuntime(':memory:'),
-        socketPath,
-        beforePublish() {
-          if (changed) writeFileSync(socketPath, 'other data');
-        },
-      });
-      try {
-        if (changed) {
-          await expect(server.listen()).rejects.toThrow(
-            'Socket path changed before publication',
-          );
-          expect(statSync(socketPath).size).toBe('other data'.length);
-          expect(existsSync(lockPath(socketPath))).toBe(false);
-        } else {
-          await server.listen();
-          expect(statSync(socketPath).nlink).toBe(2);
-          expect(acquireStartupLock(socketPath)).toBe(false);
-          await server.close();
-          expect(existsSync(socketPath)).toBe(false);
-        }
-      } finally {
-        connect.mockRestore();
-        listen.mockRestore();
-        await server.close();
-      }
-    },
-  );
-
   it('succeeds when a stale socket file is present but nothing is listening', async () => {
     const socketPath = tempSocketPath('stale-recovery');
-    // Retain an alias for a real socket after its listener closes.
-    const original = `${socketPath}.old`;
-    const listener = net.createServer();
-    await new Promise<void>((resolve, reject) => {
-      listener.once('error', reject);
-      listener.listen(original, resolve);
-    });
-    linkSync(original, socketPath);
-    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    // Plant a stale socket file (no listener).
+    writeFileSync(socketPath, '');
 
     const server = createDaemonServer({
       runtime: createRuntime(':memory:'),

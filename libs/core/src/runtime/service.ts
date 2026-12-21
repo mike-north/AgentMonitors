@@ -1578,21 +1578,11 @@ export class AgentMonitorRuntime {
   }
 
   closeSession(sessionId: string, now = new Date()): AgentSessionRecord {
-    return this.makeSessionDormant(sessionId, now, true);
-  }
-
-  private makeSessionDormant(
-    sessionId: string,
-    now: Date,
-    explicitlyClosed: boolean,
-  ): AgentSessionRecord {
     // Commit owner liveness, declaration retirement and accepted-work accounting
     // together. Failure leaves the owner and every held envelope recoverable.
     const { session, ephemerals } = runRuntimeTransaction(this.store, () => {
       const ephemerals = this.store.listEphemeralMonitorsForSession(sessionId);
-      const session = explicitlyClosed
-        ? this.store.closeSession(sessionId)
-        : this.store.expireSession(sessionId);
+      const session = this.store.closeSession(sessionId);
       for (const record of ephemerals) {
         this.discardRetiringNotifyWork(
           record.id,
@@ -1894,7 +1884,7 @@ export class AgentMonitorRuntime {
       // share ONE path (status → dormant, ephemeral monitors reaped, verify
       // artifacts handed cleanup authority, hook state refreshed).
       try {
-        this.makeSessionDormant(session.id, now, false);
+        this.closeSession(session.id, now);
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
         // The close transaction rolled back for this owner. Its watches must
@@ -2067,10 +2057,8 @@ export class AgentMonitorRuntime {
     return this.store.listVerifyArtifacts(workspacePath);
   }
 
-  listSessions(
-    session?: Pick<OpenSessionInput, 'adapter' | 'hostSessionId'>,
-  ): AgentSessionRecord[] {
-    return this.store.listSessions(session);
+  listSessions(): AgentSessionRecord[] {
+    return this.store.listSessions();
   }
 
   /**
@@ -3454,7 +3442,6 @@ export class AgentMonitorRuntime {
     lifecycle: DeliveryLifecycle,
     maxEvents?: number,
   ): DeliveryClaim | null {
-    if (this.store.isSessionClosed(sessionId)) return null;
     this.store.touchSession(sessionId);
     const decision = this.decideDelivery(
       sessionId,
@@ -3473,8 +3460,7 @@ export class AgentMonitorRuntime {
    * a {@link claimDelivery} would (rendered from the identical decision) plus an
    * opaque `reservationId`, and LEASES the underlying rows so the hook transport
    * will not double-surface them (the cross-transport dedup boundary of 006 §4.5,
-   * now enforced from reserve time). A foreground attempt records session
-   * activity, while the reservation itself leaves delivery rows unchanged:
+   * now enforced from reserve time). Crucially it performs **no** store mutation:
    * `first_notified_at` ("was surfaced") is stamped only when the caller
    * {@link commitDelivery} after a successful surface. On a failed/disconnected
    * push the caller {@link releaseDelivery}, returning the rows to the hook path.
@@ -3503,22 +3489,16 @@ export class AgentMonitorRuntime {
         'Selecting reservation events requires turn-interruptible delivery',
       );
     }
+    if (!options?.passive) this.store.touchSession(sessionId);
     const now = new Date();
-    const decide = () => {
-      if (this.store.isSessionClosed(sessionId)) return null;
-      if (!options?.passive) this.store.touchSession(sessionId);
-      return this.decideDelivery(
-        sessionId,
-        lifecycle,
-        maxEvents,
-        this.deliveryDecisionNow(),
-        options?.eventIds,
-        options?.includeDirectPosts,
-      );
-    };
-    const decision = options?.passive
-      ? decide()
-      : runRuntimeTransaction(this.store, decide);
+    const decision = this.decideDelivery(
+      sessionId,
+      lifecycle,
+      maxEvents,
+      this.deliveryDecisionNow(),
+      options?.eventIds,
+      options?.includeDirectPosts,
+    );
     if (!decision) return null;
     const expectedReminder = options?.expectedReminder;
     if (
@@ -4002,7 +3982,6 @@ export class AgentMonitorRuntime {
     includeDirectPosts = true,
     options?: { touchSessionWhenIdle?: boolean },
   ): DeliveryClaim | null {
-    if (this.store.isSessionClosed(sessionId)) return null;
     const claim =
       this.decideDelivery(
         sessionId,

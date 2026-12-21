@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto';
-import path from 'node:path';
 import { Command } from 'commander';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -20,27 +19,11 @@ import {
   previewSelectedDeliveryClient,
 } from '../runtime-client.js';
 import {
-  callDaemon,
   DaemonUnsupportedRequestError,
   resolveSocketPath,
 } from '../daemon-ipc.js';
 import { readLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
-import {
-  deliveryOutageMessage,
-  hookDeliveryOutage,
-  isDeliveryConnectionFailure,
-} from '../delivery-outage.js';
-import {
-  bootWorkspaceDaemon,
-  hasWorkspaceEndpointOverride,
-  workspaceSessionEnded,
-} from '../workspace-daemon-boot.js';
-import {
-  readWorkspaceSession,
-  recordWorkspaceSession,
-  type WorkspaceSession,
-} from '../workspace-daemon-record.js';
 import {
   MAX_CHANNEL_CONTENT,
   packChannelEventsUnderCap,
@@ -405,58 +388,6 @@ export function registerChannelToolHandlers(
   });
 }
 
-/** Resolve an existing registration or make the initial channel attachment. @internal */
-export async function attachChannelSession(
-  workspace: string | undefined,
-  socketPath: string,
-  request: WorkspaceSession & { overridden: boolean },
-  previouslyAttached: boolean,
-): Promise<string> {
-  const workspacePath = path.resolve(workspace ?? process.cwd());
-  if (workspaceSessionEnded(workspacePath, request))
-    throw new Error('Host session has ended.');
-  const binding = readWorkspaceSession(workspacePath, request);
-  const input = claudeCodeAdapter.createSessionInput({
-    hostSessionId: request.hostSessionId,
-    ...(workspace ? { workspacePath } : {}),
-  });
-  const session =
-    previouslyAttached || binding
-      ? (
-          await callDaemon(
-            'session.list',
-            {
-              includeEndpoint: true,
-              session: {
-                adapter: input.adapter,
-                hostSessionId: input.hostSessionId,
-              },
-            },
-            { socketPath, timeoutMs: 500 },
-          )
-        ).find(
-          (row) =>
-            row.adapter === input.adapter &&
-            row.hostSessionId === input.hostSessionId &&
-            (!workspace ||
-              (row.workspacePath != null &&
-                path.resolve(row.workspacePath) === workspacePath)),
-        )
-      : await openSessionClient(input, socketPath, { includeEndpoint: true });
-  if (!session) throw new Error('Host session is missing from the daemon.');
-  if (workspaceSessionEnded(workspacePath, request))
-    throw new Error('Host session has ended.');
-  recordWorkspaceSession(
-    workspacePath,
-    socketPath,
-    request,
-    binding?.openedAt ?? session.createdAt.getTime(),
-    request.overridden,
-    session,
-  );
-  return session.id;
-}
-
 /**
  * Run the channel as a two-way MCP server. Outbound: poll the daemon for settled
  * `turn-interruptible` deliveries and push each into the session as a `<channel>`
@@ -489,15 +420,6 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
     options.hostSessionId ?? process.env['CLAUDE_CODE_SESSION_ID'];
   const workspace = options.workspace ?? process.env['CLAUDE_PROJECT_DIR'];
   const socketPath = resolveChannelSocketPath(options.socket, workspace);
-  const workspacePath = workspace ?? process.cwd();
-  const request = hostSessionId
-    ? {
-        host: 'claude' as const,
-        hostSessionId,
-        overridden: hasWorkspaceEndpointOverride(options.socket),
-      }
-    : undefined;
-  let attached = false;
 
   // The low-level Server is the correct API for a channel: it exposes the custom
   // `notification()` and the `experimental['claude/channel']` capability that the
@@ -517,31 +439,33 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   );
 
   let sessionId: string | undefined;
+  // session.open is idempotent: it resumes the session a SessionStart hook already
+  // opened for this (adapter, hostSessionId), or opens a new one. Shared by the
+  // poll loop and the ack tool.
   const resolveSession = async (): Promise<string> => {
-    if (!request) throw new Error('No host session available.');
-    sessionId = await attachChannelSession(
-      workspace,
-      socketPath,
-      request,
-      attached,
-    );
-    attached = true;
+    if (!hostSessionId) {
+      throw new Error('no host session id available');
+    }
+    sessionId ??= (
+      await openSessionClient(
+        claudeCodeAdapter.createSessionInput({
+          hostSessionId,
+          ...(workspace ? { workspacePath: workspace } : {}),
+        }),
+        socketPath,
+      )
+    ).id;
     return sessionId;
   };
 
   // Inbound: advertise the agentmon_ack tool and route it through events.ack.
   registerChannelToolHandlers(mcp, { resolveSession, socketPath });
 
-  // The host can consume an outage advisory once it has initialized MCP.
-  let initialized = false;
-  mcp.oninitialized = () => {
-    initialized = true;
-  };
   await mcp.connect(new StdioServerTransport());
 
   // Without a host session id we cannot bind to a session. Stay connected (the
   // ack tool reports an error if called), but do not poll.
-  if (!hostSessionId || !request) {
+  if (!hostSessionId) {
     process.stderr.write(
       'agentmonitors channel: no CLAUDE_CODE_SESSION_ID available; not binding to a session.\n',
     );
@@ -567,8 +491,12 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // Track the last delivery across refreshes: each write is a whole record, so
   // omitting this would erase a previously-reported delivery on the next poll.
   let lastDeliveryAt: Date | undefined;
-  // Track host confirmation independently of daemon availability.
+  // Whether this process's pushes are proven to reach the session (006
+  // §4.5.2). Reported in every heartbeat so `doctor`/`verify` can say
+  // confirmed / unproven from evidence rather than from "connected".
   const route = new ChannelRoute();
+  // The Claude adapter's evidence source: the session transcript a hook
+  // recorded for this host session.
   const confirmer = createTranscriptConfirmer(
     hostSessionId,
     options.hostServerName,
@@ -581,11 +509,8 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // shut-down server would then read as "still listening" for the rest of the
   // TTL (issue #425 review, round 3).
   let shuttingDown = false;
-  const isConnected = (): boolean => !shuttingDown;
   const heartbeat = (): void => {
-    if (shuttingDown) return;
-    if (workspaceSessionEnded(workspacePath, request)) {
-      removeTransportHeartbeat('channel', heartbeatInput);
+    if (shuttingDown) {
       return;
     }
     writeTransportHeartbeat({
@@ -643,16 +568,8 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
 
   let reservations = channelReservationClient(socketPath);
   const poll = async (): Promise<void> => {
-    if (workspaceSessionEnded(workspacePath, request)) return;
-    const outage = hookDeliveryOutage(
-      workspacePath,
-      socketPath,
-      request.host,
-      request.hostSessionId,
-    );
     try {
       const boundSession = await resolveSession();
-
       // An unconfirmed push stops further reservations by this process.
       // Installed hooks can still claim pending monitor work (006 §4.5.2).
       if (route.canPush) {
@@ -676,70 +593,18 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
         );
         recordOutcome(outcome);
       }
-      outage.clear();
     } catch (error) {
       if (error instanceof DeliveryCommitUncertainError) {
         process.stderr.write(
           'agentmonitors channel: push confirmed but the commit outcome is uncertain; monitor claims may be retried.\n',
         );
       }
+      // Reserve/commit/release IPC failed → daemon unreachable / socket missing:
+      // the hook-state transport still delivers durably (006 §7), and any
+      // reservation we couldn't release self-expires. Drop the cached session id
+      // and retry.
       sessionId = undefined;
       reservations = channelReservationClient(socketPath);
-      // Rebind after a failure. The replacement reads the durable workspace DB;
-      // reservations that could not be released remain eligible after expiry.
-      if (
-        isDeliveryConnectionFailure(
-          error instanceof DeliveryCommitUncertainError ? error.cause : error,
-        ) &&
-        isConnected() &&
-        attached
-      ) {
-        const boot = await bootWorkspaceDaemon(
-          workspacePath,
-          socketPath,
-          request,
-          (message) => {
-            process.stderr.write(`${message}\n`);
-          },
-          isConnected,
-        );
-        if (
-          boot === 'unavailable' &&
-          initialized &&
-          isConnected() &&
-          readLocalState(workspacePath).enabled &&
-          route.snapshot().state === 'confirmed'
-        ) {
-          const deliveryId = mintChannelDeliveryId();
-          const evidence = confirmer.begin(deliveryId);
-          if (evidence) {
-            try {
-              await outage.report(async () => {
-                const result = await evidence.wait(() =>
-                  mcp.notification({
-                    method: 'notifications/claude/channel',
-                    params: {
-                      content: deliveryOutageMessage(
-                        workspacePath,
-                        socketPath,
-                        request,
-                      ),
-                      meta: { [CHANNEL_DELIVERY_ID_META_KEY]: deliveryId },
-                    },
-                  }),
-                );
-                if (result === 'confirmed') return true;
-                route.unconfirmed(
-                  result === 'push-failed' ? 'push-failed' : 'unconfirmed-push',
-                );
-                return false;
-              });
-            } finally {
-              evidence.close();
-            }
-          } else route.noEvidenceSource();
-        }
-      }
     }
     // Refresh AFTER the poll settles, on the success and failure paths alike: a
     // server that cannot reach its daemon is still alive and still bound, and

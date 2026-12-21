@@ -62,49 +62,6 @@ it.each([
   }
 });
 
-it('preserves a close committed after the attaching connection read the session', () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'attach-close-'));
-  const file = path.join(root, 'state.db');
-  const attachingDb = createDb(file);
-  const endingDb = createDb(file);
-  const attaching = new RuntimeStore(attachingDb);
-  const ending = new RuntimeStore(endingDb);
-  const input = {
-    adapter: 'test',
-    hostSessionId: 's',
-    agentIdentity: 's',
-    hookStatePath: '/state',
-    workspacePath: '/workspace',
-  };
-  const session = attaching.openSession(input);
-  const NativeDate = Date;
-  let interleaved = false;
-  vi.stubGlobal(
-    'Date',
-    new Proxy(NativeDate, {
-      construct(target, args, newTarget) {
-        if (!interleaved) {
-          interleaved = true;
-          ending.closeSession(session.id);
-        }
-        return Reflect.construct(target, args, newTarget);
-      },
-    }),
-  );
-  try {
-    expect(() =>
-      attaching.openSession({ ...input, reopenClosed: false }),
-    ).toThrow('explicitly ended');
-    expect(interleaved).toBe(true);
-    expect(attaching.getSessionById(session.id).status).toBe('dormant');
-  } finally {
-    vi.unstubAllGlobals();
-    (attachingDb as unknown as { $client: Database }).$client.close();
-    (endingDb as unknown as { $client: Database }).$client.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 it('retains a session endpoint and event permission across reopening', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'binding-'));
   const file = path.join(root, 'state.db');

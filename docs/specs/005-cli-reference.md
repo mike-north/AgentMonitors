@@ -1344,9 +1344,10 @@ which left them to discover `& disown` and their own log redirection. With `--de
    readiness timeout, the child (whose pid is now known) is sent `SIGTERM` before the command exits
    non-zero — a slow bind must not leave a live background daemon the user was told failed.
 4. Once something answers, verifies the daemon that actually bound the socket IS the child THIS
-   invocation spawned. Concurrent manual invocations can launch contenders. The socket lifetime
-   lock admits one child before journal reconciliation and SQLite open. A losing child exits while
-   the owner can answer. `daemon status`'s response
+   invocation spawned (issue #389 review finding 1): concurrent lazy-boot elsewhere (`session start`
+   has no cross-process pre-spawn lock; only the bind-time startup lock,
+   [§9.2](#92-daemon-run--continuous-loop) internals, serializes the actual bind) can make the
+   spawned child lose the race and exit while a DIFFERENT daemon answers. `daemon status`'s response
    now carries the answering process's `pid` and `reapAfterMs` (see [§9.3](#93-daemon-status)) so
    `--detach` can compare it against its own spawned pid: on a match it reports success as before; on
    a mismatch it reports the OTHER daemon's pid and its actual reap setting (not the
@@ -1482,8 +1483,6 @@ agentmonitors session open --host-session-id <id> [options]
 | `--format <format>`        | choices           | `text`                    | `text`, `json`, `id`                                                                                                                                                                                                                                             |
 
 Calls `claudeCodeAdapter.createSessionInput()` before sending to the daemon (`session.open` IPC method).
-An explicit `session open` can register a closed session again and retain its ID and history.
-A SessionEnd at or after the registration began takes precedence.
 
 **Text output:**
 
@@ -1879,7 +1878,7 @@ deliveries for that session, and emits them as **advisory, non-blocking `additio
 turn boundary. The lifecycle is derived from `hook_event_name`; the same command line works on every
 event.
 
-Event delivery requires an enabled project, an explicit per-workspace `socket:` in
+Emission requires an enabled project, an explicit per-workspace `socket:` in
 `.claude/agentmonitors.local.md` (or `--socket`), a reachable daemon, and a tracked AgentMon session
 whose `hostSessionId` matches the hook payload's `session_id`. Empty output means nothing is pending
 or the workspace/session is not configured.
@@ -1889,10 +1888,7 @@ or the workspace/session is not configured.
 1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; Codex also bounds incomplete input). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr** (see §12.2.1).
 2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). Claude treats `PreToolUse` and `Stop` as unmapped and warns on stderr. Codex silently returns on any event outside its four measured context events, even with an override.
 3. Read `.claude/agentmonitors.local.md` from payload `cwd`, then `CLAUDE_PROJECT_DIR` for Claude only, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
-4. Check daemon availability. Recovery requires the session's verified derived socket and
-   database. If recovery is refused or fails, the outage advisory gives the diagnostic and
-   restart commands when the endpoint is known. A Codex hook returns quietly while a
-   detached start is pending (002 §10.2, 006 §5.2.1).
+4. Check daemon availability. If unreachable → exit 0, print nothing.
 5. List sessions, find the one matching `session_id` and the selected adapter. If not found → exit 0, print nothing on
    stdout; ALSO write `hook deliver: no session registered for host session id "<id>"` to
    **stderr**, unconditionally — not gated behind `--debug` (issue #329; see §12.2.1).
@@ -1934,7 +1930,7 @@ The `AgentMon: ` prefix is added by **this transport**, not by the runtime: the 
 and the channel transport renders that same body with no prefix at all
 ([006 §5](./006-agent-integration.md)).
 
-**No output** when the daemon is healthy and nothing is pending (empty stdout + exit 0).
+**No output** when nothing is pending (empty stdout + exit 0).
 
 **Text output (`--format text`):** prints only the rendered
 `hookSpecificOutput.additionalContext` string, with no JSON wrapper. This format is for manual
@@ -2133,9 +2129,8 @@ channel plugin, not run by hand.
 - `--workspace` — workspace path (default: `$CLAUDE_PROJECT_DIR`).
 
 **Behavior:** declares the `claude/channel` capability **and `tools`**, and connects over stdio. If a
-host session id is available, it can use `session.open` for the initial attachment.
-Each subsequent poll verifies the existing session row. Every `--poll-ms`, it attempts a
-`turn-interruptible` delivery; each reserved `DeliveryClaim` is
+host session id is available, it resolves the AgentMon session via `session.open` (idempotent) and,
+every `--poll-ms`, attempts a `turn-interruptible` delivery; each reserved `DeliveryClaim` is
 rendered into a `<channel>` event (006 §4.2). It also exposes the **`agentmon_ack`** tool: the agent
 calls it with `event_ids` (or none, to ack all unread except any rows leased by in-flight delivery
 reservations — see §11.2's exception) and it routes through `events.ack` for the
@@ -2149,16 +2144,12 @@ entry share a 5-second deadline (006 §4.5.2). An unconfirmed push, including a 
 settle by that deadline, releases the monitor reservation to the hook path. Direct-post offers
 already prepared stay consumed (§18). The channel stops pushing for the rest of its process with
 one stderr note on an unconfirmed push. The heartbeat reports the resulting route (`confirmed` or
-`unproven`), which `doctor` (§15) and `verify` (§16) show. A channel that has attached to an
-eligible session attempts recovery when it loses the daemon. Eligibility requires the verified
-workspace defaults. A confirmed channel can surface the outage advisory, including manual restart
-instructions for a custom endpoint. An unproven channel leaves the advisory to hook context
-and the outage remains visible in `doctor` (002 §10.2, 006 §5.2.1).
-The server shuts down when stdin closes (MCP disconnect). Without a host session ID it stays
-connected and skips polling.
+`unproven`), which `doctor` (§15) and `verify` (§16) show. A missing/unreachable daemon is handled quietly (the hook-state
+path still delivers durably); the server shuts down when stdin closes (MCP disconnect). With no host
+session id it stays connected (the ack tool reports an error if called) but does not poll.
 
-**Output:** stdout carries MCP messages only. An invalid `--poll-ms` is reported on stderr before
-startup.
+**Output:** none on stdout (the stdio channel is the MCP transport). Runtime errors are quiet by
+design; the only exception is an invalid `--poll-ms`, which is reported on stderr before startup.
 
 ---
 

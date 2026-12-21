@@ -8,7 +8,6 @@ export const serialTestFiles = [
   'src/detached-spawn.test.ts',
   'src/commands/daemon-detach.integration.test.ts',
   'src/commands/daemon-crash-recovery.integration.test.ts',
-  'src/commands/delivery-liveness.integration.test.ts',
   'src/commands/daemon-restart-sweep.integration.test.ts',
   'src/commands/daemon-ingress-kill-fault.integration.test.ts',
   'src/commands/daemon-retry-kill-fault.integration.test.ts',

@@ -406,13 +406,6 @@ buckets of §5.1 for a session in one read.
   window opening) — so the agent learns "a change is coming and roughly when" **without polling**.
 - It **MUST** cover ephemeral monitors (§4) and persistent monitors identically (AP7).
 
-### 5.4 Delivery availability (_current_)
-
-When delivery recovery cannot reach the workspace daemon, the transport tells the agent that
-monitor delivery is unavailable and points to `agentmonitors doctor` in the workspace.
-The status advisory carries no work to acknowledge. It appears once per observed outage in
-hook context or the channel ([006 §5.2.1](./006-agent-integration.md)).
-
 ## 6. Validation Implications (_target_)
 
 Per [004 §6](./004-validation-testing.md), each rule above carries at least one testable obligation.
