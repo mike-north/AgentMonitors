@@ -102,9 +102,15 @@ function fifoWaiters(daemonPid: number): number[] {
 function processGone(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return false;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  // An exited helper reparented to a non-reaping init stays a zombie.
+  try {
+    const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z');
+  } catch {
+    return true;
   }
 }
 
@@ -451,6 +457,118 @@ describe.skipIf(process.platform === 'win32')(
           }
           await exit.catch(() => undefined);
           await otherTick;
+        }
+      },
+    );
+    // A daemon that dies without cleanup (SIGKILL, OOM) cannot retire its
+    // helpers. The helper must notice the lost IPC channel and exit even while
+    // a threadpool thread is blocked in open(), which keeps process.exit() from
+    // completing.
+    it.skipIf(process.platform !== 'linux')(
+      'stops a helper blocked in a FIFO open when its daemon is SIGKILLed',
+      async () => {
+        const root = mkdtempSync(path.join(tmpdir(), 'am-fs-'));
+        onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+        const workspace = path.join(root, 'blocked');
+        const monitorsDir = path.join(workspace, 'monitors');
+        const socketPath = path.join(root, 'daemon.sock');
+        const dbPath = path.join(root, 'daemon.db');
+        const fifo = path.join(workspace, 'stall.fifo');
+        mkdirSync(monitorsDir, { recursive: true });
+        execFileSync('mkfifo', [fifo]);
+        writeFileSync(
+          path.join(monitorsDir, 'sample.md'),
+          [
+            '---',
+            'watch:',
+            '  type: file-fingerprint',
+            '  globs: [stall.fifo]',
+            '  interval: 0s',
+            'urgency: normal',
+            '---',
+            'Read the change.',
+            '',
+          ].join('\n'),
+        );
+        writeLocalState(workspace, {
+          enabled: true,
+          socket: socketPath,
+          db: dbPath,
+        });
+        const child = spawn(
+          process.execPath,
+          [
+            cli,
+            'daemon',
+            'run',
+            monitorsDir,
+            '--workspace',
+            workspace,
+            '--socket',
+            socketPath,
+            '--poll-ms',
+            '50',
+            '--reap-after-ms',
+            '0',
+          ],
+          {
+            cwd: workspace,
+            env: {
+              ...process.env,
+              XDG_DATA_HOME: path.join(root, 'data'),
+              AGENTMONITORS_DB: dbPath,
+              AGENTMONITORS_SOCKET: socketPath,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        let output = '';
+        child.stdout.on('data', (value: Buffer) => {
+          output += String(value);
+        });
+        child.stderr.on('data', (value: Buffer) => {
+          output += String(value);
+        });
+        const exit = new Promise<unknown>((resolve, reject) => {
+          child.once('error', reject);
+          child.once('exit', resolve);
+        });
+        void exit.catch(() => undefined);
+        let readers: number[] = [];
+        try {
+          await waitFor(
+            () => (readers = fifoWaiters(child.pid ?? -1)).length > 0,
+            'blocked observation',
+            5_000,
+          );
+          expect(readers).not.toContain(child.pid);
+          child.kill('SIGKILL');
+          await exit;
+          await waitFor(
+            () => readers.every(processGone),
+            'orphaned helper exit',
+            3_000,
+          );
+        } catch (error) {
+          throw new Error(`${String(error)}\n${output}`, { cause: error });
+        } finally {
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill('SIGKILL');
+          await exit.catch(() => undefined);
+          // Release and stop a helper left blocked if cleanup regresses.
+          for (const pid of readers)
+            try {
+              process.kill(pid, 'SIGKILL');
+            } catch {
+              // Already gone.
+            }
+          try {
+            closeSync(
+              openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK),
+            );
+          } catch {
+            // No reader left to unblock.
+          }
         }
       },
     );

@@ -54,6 +54,9 @@ export interface ObservationSource {
     readonly watchMode?: 'pull' | 'push';
 }
 
+// @public
+export function observeFileFingerprint(config: Record<string, unknown>, context: ObservationContext, onProgress: () => void): Promise<ObservationResult>;
+
 // @public (undocumented)
 const source: ObservationSource;
 export default source;

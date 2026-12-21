@@ -2,13 +2,14 @@
  * Filesystem calls on monitor, heartbeat and bundled-source paths can hang
  * indefinitely. The daemon delegates them to bounded pools of child processes.
  * A completed scan publishes results only after its last chunk. A timed-out
- * child leaves live capacity immediately, and its directory stays isolated
+ * child leaves live capacity immediately, and its admission keys stay isolated
  * until exit.
  */
 import { fork, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import timers from 'node:timers';
 import { fileURLToPath } from 'node:url';
+import { hasMagic } from 'glob';
 import {
   sendVerifiedSignal,
   type MonitorFileAccess,
@@ -27,18 +28,20 @@ import {
 
 const LOOKUP_INACTIVITY_MS = 1_000;
 /**
- * Elapsed budget for one isolated source observation. The helper reports no
- * progress while it observes, so this bounds the whole call. It is far above
- * a healthy glob, stat and hash pass and exists to bound stalls, not to pace
- * hashing throughput.
+ * Inactivity budget for one isolated source observation. The helper reports
+ * progress after each glob expansion and each file it samples, so a large but
+ * healthy tree keeps its observation alive; this bounds a stall, not the
+ * whole pass. There is no total elapsed bound: each progress report is a
+ * completed filesystem step over a finite match set.
  * @internal
  */
-export const SOURCE_OBSERVE_DEADLINE_MS = 10_000;
+export const SOURCE_OBSERVE_INACTIVITY_MS = 10_000;
 const MAX_PER_DIRECTORY = 32;
 const MAX_PENDING = 128;
 
 interface Lookup {
-  directory: string | undefined;
+  /** Admission keys; a job conflicts with any job sharing one. */
+  directories: readonly string[];
   request: FilesystemRequest;
   timeoutMs: number;
   deadline: number;
@@ -55,7 +58,7 @@ interface Helper {
 
 class FilesystemPool {
   private readonly live = new Set<Helper>();
-  private readonly retired = new Map<Helper, string | undefined>();
+  private readonly retired = new Map<Helper, readonly string[]>();
   private readonly pending = new Set<Lookup>();
   private closed = false;
 
@@ -65,23 +68,31 @@ class FilesystemPool {
   ) {}
 
   request<T extends FilesystemRequest>(
-    directory: string | undefined,
+    directory: string | readonly string[] | undefined,
     request: T,
     timeoutMs = LOOKUP_INACTIVITY_MS,
   ): Promise<FilesystemResults[T['kind']]> {
     if (this.closed)
       return Promise.reject(new Error('Filesystem lookup stopped'));
+    const directories =
+      directory === undefined
+        ? []
+        : typeof directory === 'string'
+          ? [directory]
+          : [...new Set(directory)];
     if (
       this.pending.size >= MAX_PENDING ||
-      (directory !== undefined &&
-        [...this.pending].filter((lookup) => lookup.directory === directory)
-          .length >= MAX_PER_DIRECTORY)
+      directories.some(
+        (key) =>
+          [...this.pending].filter((lookup) => lookup.directories.includes(key))
+            .length >= MAX_PER_DIRECTORY,
+      )
     ) {
       return Promise.reject(new Error('Filesystem lookup capacity exceeded'));
     }
     return new Promise<unknown>((resolve, reject) => {
       this.pending.add({
-        directory,
+        directories,
         request,
         timeoutMs,
         deadline: 0,
@@ -98,7 +109,7 @@ class FilesystemPool {
   private touch(helper: Helper, lookup: Lookup): void {
     timers.clearTimeout(lookup.timer);
     lookup.deadline = performance.now() + lookup.timeoutMs;
-    // The elapsed I/O budget is independent of the monitor scheduling clock.
+    // The inactivity budget is independent of the monitor scheduling clock.
     lookup.timer = timers.setTimeout(() => {
       this.expire(helper, lookup);
     }, lookup.timeoutMs);
@@ -110,7 +121,7 @@ class FilesystemPool {
       lookup,
       new Error(
         lookup.request.kind === 'observe'
-          ? `${lookup.request.source} observation timed out after ${String(lookup.timeoutMs)} ms; its helper was stopped`
+          ? `${lookup.request.source} observation timed out after ${String(lookup.timeoutMs)} ms without progress; its helper was stopped`
           : `Filesystem ${lookup.request.kind} lookup timed out`,
       ),
     );
@@ -130,7 +141,7 @@ class FilesystemPool {
     if (!this.live.delete(helper)) return;
     const { child, lookup } = helper;
     if (child.pid !== undefined && lookup)
-      this.retired.set(helper, lookup.directory);
+      this.retired.set(helper, lookup.directories);
     delete helper.lookup;
     if (child.connected) child.disconnect();
     void sendVerifiedSignal(
@@ -178,15 +189,15 @@ class FilesystemPool {
         this.expire(helper, lookup);
         return;
       }
-      if (lookup.scan) {
-        const progress = filesystemProgress.safeParse(message);
-        if (progress.success) {
-          const outcome = progress.data.outcome as ParseOutcome | undefined;
+      const progress = filesystemProgress.safeParse(message);
+      if (progress.success) {
+        const outcome = progress.data.outcome as ParseOutcome | undefined;
+        if (lookup.scan) {
           if (outcome?.ok) lookup.scan.monitors.push(outcome);
           else if (outcome) lookup.scan.errors.push(outcome);
-          this.touch(helper, lookup);
-          return;
         }
+        this.touch(helper, lookup);
+        return;
       }
 
       const parsed = filesystemReply.safeParse(message);
@@ -198,7 +209,14 @@ class FilesystemPool {
       if (!parsed.success) {
         lookup.reject(new Error('Invalid filesystem lookup reply'));
       } else if (!parsed.data.ok) {
-        lookup.reject(new Error(parsed.data.error));
+        const { error, code, stack } = parsed.data;
+        lookup.reject(
+          Object.assign(
+            new Error(error),
+            code === undefined ? {} : { code },
+            stack === undefined ? {} : { stack },
+          ),
+        );
       } else if (lookup.scan) {
         if (!Array.isArray(parsed.data.value)) {
           lookup.reject(new Error('Invalid filesystem scan reply'));
@@ -222,11 +240,11 @@ class FilesystemPool {
     );
     for (const lookup of this.pending) {
       if (busy.includes(lookup)) continue;
-      const { directory } = lookup;
+      const shares = (keys: readonly string[]) =>
+        keys.some((key) => lookup.directories.includes(key));
       if (
         this.retired.size >= this.unreapedLimit ||
-        (directory !== undefined &&
-          [...this.retired.values()].includes(directory))
+        [...this.retired.values()].some(shares)
       ) {
         this.reject(
           lookup,
@@ -234,11 +252,7 @@ class FilesystemPool {
         );
         continue;
       }
-      if (
-        directory !== undefined &&
-        busy.some((running) => running.directory === directory)
-      )
-        continue;
+      if (busy.some((running) => shares(running.directories))) continue;
       // Reserve room for every running child to retire, if they all get stuck.
       if (this.retired.size + busy.length >= this.unreapedLimit) continue;
       let helper = [...this.live].find((entry) => !entry.lookup);
@@ -290,20 +304,59 @@ export interface IsolatedSourceObservation {
   ): Promise<ObservationResult>;
 }
 
+function patterns(value: unknown): string[] | undefined {
+  if (typeof value === 'string') return [value];
+  return Array.isArray(value) &&
+    value.every((entry): entry is string => typeof entry === 'string')
+    ? value
+    : undefined;
+}
+
 /**
- * Admission key for a file-fingerprint observation: the directory its
- * relative globs resolve against, as the source itself resolves it.
+ * The directory a glob starts walking: its longest prefix of non-magic
+ * segments, resolved against `cwd`. A pattern with no magic names one file
+ * and is keyed by that file's parent directory.
  */
-function observeDirectory(
+function globBase(
+  pattern: string,
+  cwd: string | undefined,
+): string | undefined {
+  const segments = pattern.split('/');
+  const fixed: string[] = [];
+  for (const segment of segments) {
+    if (hasMagic(segment, { magicalBraces: true })) break;
+    fixed.push(segment);
+  }
+  if (fixed.length === segments.length) fixed.pop();
+  const prefix = fixed.join('/');
+  if (path.isAbsolute(pattern))
+    return path.resolve(prefix === '' ? path.parse(pattern).root : prefix);
+  return cwd === undefined ? undefined : path.resolve(cwd, prefix);
+}
+
+/**
+ * Admission keys for a file-fingerprint observation: the static base
+ * directory of every glob and ignore pattern, resolved as the source resolves
+ * them. An absolute pattern into another mount is keyed by that mount's path,
+ * not by the workspace, so a stall there does not hold sibling monitors.
+ */
+function observeDirectories(
   config: Record<string, unknown>,
   workspacePath: string | undefined,
-): string | undefined {
+): string[] {
   const cwd = config['cwd'];
-  if (typeof cwd !== 'string') return workspacePath;
-  if (path.isAbsolute(cwd)) return cwd;
-  return workspacePath === undefined
-    ? undefined
-    : path.resolve(workspacePath, cwd);
+  const globCwd =
+    typeof cwd !== 'string'
+      ? workspacePath
+      : path.isAbsolute(cwd) || workspacePath === undefined
+        ? cwd
+        : path.resolve(workspacePath, cwd);
+  const globs = patterns(config['globs']);
+  // An invalid scope fails in the helper before touching the filesystem.
+  if (!globs) return globCwd === undefined ? [] : [path.resolve(globCwd)];
+  return [...globs, ...(patterns(config['ignore']) ?? [])].flatMap(
+    (pattern) => globBase(pattern, globCwd) ?? [],
+  );
 }
 
 /** Filesystem boundary for a single daemon lifetime. @internal */
@@ -374,7 +427,7 @@ export class DaemonFilesystem
     { previousState, now, workspacePath }: ObservationContext,
   ): Promise<ObservationResult> {
     return this.sources.request(
-      observeDirectory(config, workspacePath),
+      observeDirectories(config, workspacePath),
       {
         kind: 'observe',
         source,
@@ -385,7 +438,7 @@ export class DaemonFilesystem
           ...(workspacePath === undefined ? {} : { workspacePath }),
         },
       },
-      SOURCE_OBSERVE_DEADLINE_MS,
+      SOURCE_OBSERVE_INACTIVITY_MS,
     );
   }
 

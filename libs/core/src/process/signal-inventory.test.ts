@@ -38,6 +38,7 @@ it('routes every shipped raw cleanup signal through the gate and inventories its
   const violations: string[] = [];
   const callers = new Set<string>();
   let selfGroupSites = 0;
+  const selfProcessSites: string[] = [];
   for (const file of ['libs', 'apps/cli/src', 'plugins'].flatMap(
     shippedFiles,
   )) {
@@ -110,8 +111,26 @@ it('routes every shipped raw cleanup signal through the gate and inventories its
               signal !== undefined &&
               ts.isStringLiteral(signal) &&
               ['SIGTERM', 'SIGKILL'].includes(signal.text);
+            // A process ending itself names its own live pid: no stored target.
+            const currentProcess =
+              !ownGroup &&
+              ts.isIdentifier(node.expression.expression) &&
+              node.expression.expression.text === 'process' &&
+              node.arguments[0] !== undefined &&
+              ts.isPropertyAccessExpression(node.arguments[0]) &&
+              ts.isIdentifier(node.arguments[0].expression) &&
+              node.arguments[0].expression.text === 'process' &&
+              node.arguments[0].name.text === 'pid' &&
+              signal !== undefined &&
+              ts.isStringLiteral(signal) &&
+              signal.text === 'SIGKILL';
             if (currentGroup) selfGroupSites++;
-            if (!liveness && !currentGroup && file !== GATE)
+            if (currentProcess) {
+              selfProcessSites.push(file);
+              if (!inventory.includes(file))
+                violations.push(`Undocumented self-termination: ${file}`);
+            }
+            if (!liveness && !currentGroup && !currentProcess && file !== GATE)
               violations.push(`Raw cleanup signal outside gate: ${file}`);
           }
         }
@@ -121,6 +140,9 @@ it('routes every shipped raw cleanup signal through the gate and inventories its
     }
   }
   expect(selfGroupSites).toBe(3);
+  expect(selfProcessSites).toEqual([
+    'apps/cli/src/daemon-filesystem-worker.ts',
+  ]);
   expect(inventory).toContain(WATCHDOG);
   expect(inventory).toContain('kill(0');
   expect(callers).toContain('libs/core/src/process/command-process-journal.ts');

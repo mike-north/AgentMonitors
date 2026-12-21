@@ -497,11 +497,17 @@ infer a writer's future intent, and does not promise atomicity against undetecta
 writes. Verified: `plugins/source-file-fingerprint/src/read-consistency.test.ts`.
 
 **Where the daemon runs it (current — #790).** Configured globs can reach a hung mount or a FIFO
-with no writer. The daemon therefore runs this source's `observe()` in a killable child with a
-10-second deadline ([008 §3.4](./008-reliability-process-hygiene.md)). The source code and its
-contract are unchanged. A timed-out observation fails like any other source error: the previous
-checkpoint is kept and no event is produced. In-process callers such as `daemon once` and
-`monitor test` call the source directly.
+with no writer. The daemon therefore runs this source's observation in a killable child
+([008 §3.4](./008-reliability-process-hygiene.md)). The child calls the package's exported
+`observeFileFingerprint()`, which is the source's `observe()` plus a progress callback after each
+glob or ignore expansion, each matched file's sample and each departed file's existence check. The
+daemon fails an observation that makes no progress for 10 seconds; a large tree that keeps making
+progress may take longer. The source's results and its contract are unchanged. A timed-out
+observation fails like any other source error: the previous checkpoint is kept and no event is
+produced. The result, including each observation's snapshot text (the sampled file content),
+crosses the child's IPC channel in full; there is no separate size cap beyond the source's own
+whole-file reads. In-process callers such as `daemon once` and `monitor test` call the source
+directly.
 
 ### 3.3 Change kinds
 

@@ -348,84 +348,110 @@ function expandGlob(pattern: string, cwd: string | undefined): string[] {
   });
 }
 
+/**
+ * The source's observation with a liveness callback. `onProgress` runs after
+ * each glob expansion, each matched file's sample and each departed file's
+ * existence check, so a runtime that runs observation out of process can bound
+ * inactivity instead of total elapsed time. The callback receives no data and
+ * cannot change the result.
+ * @param config - The monitor's `watch` scope, as for `observe()`.
+ * @param context - The observation context, as for `observe()`.
+ * @param onProgress - Called after each completed filesystem step.
+ * @public
+ */
+export async function observeFileFingerprint(
+  config: Record<string, unknown>,
+  context: ObservationContext,
+  onProgress: () => void,
+): Promise<ObservationResult> {
+  const { globs, ignore, cwd } = parseScopeConfig(config);
+  const globCwd = resolveGlobCwd(cwd, context.workspacePath);
+  // A first run (no valid prior state) only establishes the baseline; it must
+  // not report every matched file as `created`.
+  const isBaseline = !isFingerprintState(context.previousState);
+  const previous = parsePreviousState(context.previousState);
+  const observations: Observation[] = [];
+  const nextFingerprints: Record<string, string> = {};
+
+  // Collect the current matches once (a path matched by multiple globs is
+  // hashed and reported a single time).
+  // Excluded paths never enter the baseline. That prevents a monitor action
+  // that writes generated files back into a watched glob from retriggering itself.
+  const ignoredFiles = new Set<string>();
+  for (const pattern of ignore) {
+    for (const filePath of expandGlob(pattern, globCwd)) {
+      ignoredFiles.add(filePath);
+    }
+    onProgress();
+  }
+
+  const currentHashes = new Map<string, string>();
+  for (const pattern of globs) {
+    const files = expandGlob(pattern, globCwd);
+    onProgress();
+    for (const filePath of files) {
+      if (ignoredFiles.has(filePath)) continue;
+      if (currentHashes.has(filePath)) continue;
+      if (await isDirectory(filePath)) {
+        onProgress();
+        continue;
+      }
+      const { hash, content } = await sampleFile(filePath);
+      onProgress();
+      currentHashes.set(filePath, hash);
+      nextFingerprints[filePath] = hash;
+      if (isBaseline) continue;
+      const previousHash = previous.fingerprints[filePath];
+      if (previousHash === hash) continue;
+      observations.push(
+        buildPresentObservation(
+          filePath,
+          previousHash === undefined ? 'created' : 'modified',
+          hash,
+          content,
+          previousHash,
+        ),
+      );
+    }
+  }
+
+  // Previously-tracked files no longer matched: deleted (gone from disk) vs
+  // descoped (still on disk, but the globs no longer match it).
+  if (!isBaseline) {
+    for (const [filePath, previousHash] of Object.entries(
+      previous.fingerprints,
+    )) {
+      if (currentHashes.has(filePath)) continue;
+      const changeKind: 'deleted' | 'descoped' = (await fileExists(filePath))
+        ? 'descoped'
+        : 'deleted';
+      onProgress();
+      observations.push(
+        buildAbsentObservation(filePath, changeKind, previousHash),
+      );
+    }
+  }
+
+  return {
+    observations,
+    nextState: { fingerprints: nextFingerprints },
+    ...(currentHashes.size === 0 && observations.length === 0
+      ? { outcome: 'no-files-matched' }
+      : {}),
+  };
+}
+
 const source: ObservationSource = {
   name: 'file-fingerprint',
   defaultPollMs: 30_000,
   stateful: true,
   scopeSchema,
 
-  async observe(
+  observe(
     config: Record<string, unknown>,
     context: ObservationContext = { now: new Date() },
   ): Promise<ObservationResult> {
-    const { globs, ignore, cwd } = parseScopeConfig(config);
-    const globCwd = resolveGlobCwd(cwd, context.workspacePath);
-    // A first run (no valid prior state) only establishes the baseline; it must
-    // not report every matched file as `created`.
-    const isBaseline = !isFingerprintState(context.previousState);
-    const previous = parsePreviousState(context.previousState);
-    const observations: Observation[] = [];
-    const nextFingerprints: Record<string, string> = {};
-
-    // Collect the current matches once (a path matched by multiple globs is
-    // hashed and reported a single time).
-    // Excluded paths never enter the baseline. That prevents a monitor action
-    // that writes generated files back into a watched glob from retriggering itself.
-    const ignoredFiles = new Set<string>();
-    for (const pattern of ignore) {
-      for (const filePath of expandGlob(pattern, globCwd)) {
-        ignoredFiles.add(filePath);
-      }
-    }
-
-    const currentHashes = new Map<string, string>();
-    for (const pattern of globs) {
-      const files = expandGlob(pattern, globCwd);
-      for (const filePath of files) {
-        if (ignoredFiles.has(filePath)) continue;
-        if (currentHashes.has(filePath)) continue;
-        if (await isDirectory(filePath)) continue;
-        const { hash, content } = await sampleFile(filePath);
-        currentHashes.set(filePath, hash);
-        nextFingerprints[filePath] = hash;
-        if (isBaseline) continue;
-        const previousHash = previous.fingerprints[filePath];
-        if (previousHash === hash) continue;
-        observations.push(
-          buildPresentObservation(
-            filePath,
-            previousHash === undefined ? 'created' : 'modified',
-            hash,
-            content,
-            previousHash,
-          ),
-        );
-      }
-    }
-
-    // Previously-tracked files no longer matched: deleted (gone from disk) vs
-    // descoped (still on disk, but the globs no longer match it).
-    if (!isBaseline) {
-      for (const [filePath, previousHash] of Object.entries(
-        previous.fingerprints,
-      )) {
-        if (currentHashes.has(filePath)) continue;
-        const changeKind: 'deleted' | 'descoped' = (await fileExists(filePath))
-          ? 'descoped'
-          : 'deleted';
-        observations.push(
-          buildAbsentObservation(filePath, changeKind, previousHash),
-        );
-      }
-    }
-
-    return {
-      observations,
-      nextState: { fingerprints: nextFingerprints },
-      ...(currentHashes.size === 0 && observations.length === 0
-        ? { outcome: 'no-files-matched' }
-        : {}),
-    };
+    return observeFileFingerprint(config, context, () => undefined);
   },
 };
 

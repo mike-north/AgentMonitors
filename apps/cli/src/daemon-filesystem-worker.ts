@@ -4,7 +4,7 @@ import {
   parseMonitorFile,
   scanMonitorsWithProgress,
 } from '@agentmonitors/core';
-import fileFingerprint from '@agentmonitors/source-file-fingerprint';
+import { observeFileFingerprint } from '@agentmonitors/source-file-fingerprint';
 import { resolveChannelBindingAliases } from './transport-heartbeat.js';
 import {
   filesystemRequest,
@@ -36,8 +36,28 @@ function send(message: object): Promise<void> {
   });
 }
 
+/**
+ * A lost channel means the daemon retired this helper or died without cleanup.
+ * process.exit() waits for libuv threadpool work, so a thread blocked in open()
+ * on a FIFO or hung mount would keep an orphan alive. SIGKILL does not wait.
+ */
+function stop(): void {
+  process.kill(process.pid, 'SIGKILL');
+}
+
+/** Liveness reports for the parent's inactivity deadline, at most every 100 ms. */
+function progress(): () => void {
+  let nextProgressAt = 0;
+  return () => {
+    const now = performance.now();
+    if (now < nextProgressAt) return;
+    nextProgressAt = now + 100;
+    void send({ progress: true }).catch(stop);
+  };
+}
+
 if (process.send) {
-  process.on('disconnect', () => process.exit());
+  process.on('disconnect', stop);
   process.on('message', (message: unknown) => {
     void (async () => {
       try {
@@ -50,23 +70,21 @@ if (process.send) {
           await send({ ok: true, value, abandon });
         } else if (request.kind === 'observe') {
           const { previousState, now, workspacePath } = request.context;
-          const value = await fileFingerprint.observe(request.config, {
-            previousState,
-            now,
-            ...(workspacePath === undefined ? {} : { workspacePath }),
-          });
+          const value = await observeFileFingerprint(
+            request.config,
+            {
+              previousState,
+              now,
+              ...(workspacePath === undefined ? {} : { workspacePath }),
+            },
+            progress(),
+          );
           await send({ ok: true, value });
         } else if (request.kind === 'scan') {
-          let nextProgressAt = 0;
           const { duplicateIds } = await scanMonitorsWithProgress(
             request.path,
             {
-              onProgress() {
-                const now = performance.now();
-                if (now < nextProgressAt) return;
-                nextProgressAt = now + 100;
-                void send({ progress: true }).catch(() => process.exit(1));
-              },
+              onProgress: progress(),
               onOutcome: (outcome) => send({ progress: true, outcome }),
             },
           );
@@ -79,10 +97,15 @@ if (process.send) {
           await send({ ok: true, value });
         }
       } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
         await send({
           ok: false,
           error: error instanceof Error ? error.message : String(error),
-        }).catch(() => process.exit(1));
+          ...(typeof code === 'string' ? { code } : {}),
+          ...(error instanceof Error && error.stack !== undefined
+            ? { stack: error.stack }
+            : {}),
+        }).catch(stop);
       }
     })();
   });

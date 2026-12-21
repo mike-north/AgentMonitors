@@ -47,7 +47,8 @@ export interface FilesystemResults {
 }
 
 // Only the packaged helper can send results. Validate the envelope here;
-// parser data is produced by the same core version on both ends.
+// parser data is produced by the same core version on both ends. Any job may
+// report progress; only a scan's progress carries an outcome.
 export const filesystemProgress = z.object({
   progress: z.literal(true),
   outcome: z.unknown().optional(),
@@ -58,5 +59,11 @@ export const filesystemReply = z.discriminatedUnion('ok', [
     value: z.unknown().refine((value) => value !== undefined),
     abandon: z.boolean().optional(),
   }),
-  z.object({ ok: z.literal(false), error: z.string() }),
+  // `code` and `stack` keep a source error diagnosable after it crosses IPC.
+  z.object({
+    ok: z.literal(false),
+    error: z.string(),
+    code: z.string().optional(),
+    stack: z.string().optional(),
+  }),
 ]);
