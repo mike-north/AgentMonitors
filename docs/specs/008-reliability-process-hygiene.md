@@ -593,7 +593,14 @@ there is no per-gone-PID rewrite of the growing receipt. This keeps empty-hint r
 close to linear without extending startup deadlines. The most recent 20 receipts per workspace
 are retained. `reaped` additionally requires
 terminal evidence (absence, a different start-time incarnation, or a zombie/dead state), not just
-an accepted signal. A sent signal with unconfirmed termination is `failed` with a reason.
+an accepted signal. kill(2) only queues SIGKILL, so a target can still read as running until the
+kernel schedules it; the sweep re-reads only such running targets, sending no further signal,
+within one confirmation budget per sweep: a single 2-second deadline, set by the sweep's first
+confirmation and shared by every later signal batch, PID and discovery pass. A pending SIGKILL (for
+example on an uninterruptible process) can stay pending, and the sweep runs before the daemon socket
+opens, so the shared deadline keeps the sweep well inside SessionStart's boot wait however many
+targets are stuck. After the deadline, each later target gets a single terminal read. A sent signal
+whose termination is still unconfirmed at that point is `failed` with a reason.
 Later discovery omits ownership reads for the exact PID/group/start-time incarnation already
 confirmed terminal; a reused PID with a different identity remains subject to discovery.
 Abstained lives remain for later reconciliation. This is the input for #507; no new active warning surface ships here.
