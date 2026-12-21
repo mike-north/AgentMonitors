@@ -184,7 +184,7 @@ Setup, commands, the pre-push gate and release steps are in [CONTRIBUTING.md](CO
 | `agent-plugins/agentmonitors`     | —                                        | The Claude Code plugin (hooks + skill)           |
 | `apps/website`                    | —                                        | Public docs site (agentmonitors.io)              |
 
-Changes affecting a published package's behavior or public types should include a
+Changes affecting a published package's behavior or public types need a
 [Changeset](https://github.com/changesets/changesets) (`pnpm changeset`).
 
 ## License

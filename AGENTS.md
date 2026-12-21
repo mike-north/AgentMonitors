@@ -1,10 +1,8 @@
 # AGENTS.md
 
-Guidance for AI coding agents working in this repository. Claude Code loads it through
-[CLAUDE.md](CLAUDE.md); Codex and other agents read it directly. It holds only what every session
-needs. Full build, test, release and dependency-audit detail is in [CONTRIBUTING.md](CONTRIBUTING.md);
-how the agent team claims issues and lands PRs is in
-[ENG_TEAM_INSTRUCTIONS.md](ENG_TEAM_INSTRUCTIONS.md).
+Guidance for AI coding agents working in this repository. Agents that read `CLAUDE.md` load it
+through that file; others read it directly. It holds only what every session needs. Full build,
+test, release and dependency-audit detail is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## What this is
 
@@ -40,11 +38,11 @@ contents and the Nx cache contract are in [CONTRIBUTING.md](CONTRIBUTING.md#comm
 
 ```bash
 pnpm nx test @agentmonitors/core          # focused: the package you are editing (builds its deps first)
-pnpm --filter @agentmonitors/core exec vitest run src/runtime/service.test.ts   # one file
+pnpm --filter @agentmonitors/core exec vitest run src/runtime/service.test.ts   # one file (run pnpm build first)
 pnpm affected           # build/check, test, check:api-report for projects changed since origin/main
 pnpm test:serial        # also run for daemon, process, IPC, preset or command-lifetime changes
-pnpm test:scripts       # also run for scripts/ changes
-pnpm check:workspace    # root eslint/prettier (pnpm affected does not run it)
+pnpm test:scripts       # also run for scripts/ changes (run pnpm build first)
+pnpm check:workspace    # root lint, format, test-extension and spec-changelog checks (pnpm affected skips them)
 pnpm verify             # pre-push gate; required for shared config changes or unclear impact
 pnpm fix:api-report     # regenerate reports in api-report/*.api.md locally (--local; commit the diff)
 ```
@@ -56,8 +54,8 @@ pnpm fix:api-report     # regenerate reports in api-report/*.api.md locally (--l
   does not, and tests must never rebuild it ([004 §2.9](docs/specs/004-validation-testing.md)).
 - If a test reads a file outside its project, add that file to the target's Nx inputs, or the cache
   can replay a stale green.
-- Behavior or public-type changes to a published package need a Changeset; never a `major` bump
-  without an issue authorizing it.
+- Behavior or public-type changes to a published package need a Changeset. The pre-commit hook
+  rejects every `major` changeset; a major bump needs an issue authorizing it and a maintainer.
 
 ## Architecture
 
@@ -65,8 +63,8 @@ pnpm fix:api-report     # regenerate reports in api-report/*.api.md locally (--l
 
 - `libs/core` (`@agentmonitors/core`) — host-agnostic engine. Owns parsing, schema, the source
   registry, the runtime tick loop, persistence, notify policy, session projection, hook-state, and
-  adapters. This is where nearly all behavior lives; it is the only published library with a curated
-  public API (api-extractor rollup).
+  adapters. This is where nearly all behavior lives. Each published TypeScript package (core and
+  `plugins/source-*`) has a curated public API with a checked-in API Extractor report.
 - `apps/cli` (`@agentmonitors/cli`, bin `agentmonitors`) — command surface + the daemon and its
   Unix-socket IPC layer. Thin wrapper over core (per AP6: CLI must not invent behavior the core
   doesn't define). See [`docs/specs/005-cli-reference.md`](docs/specs/005-cli-reference.md).
@@ -76,14 +74,16 @@ pnpm fix:api-report     # regenerate reports in api-report/*.api.md locally (--l
 
 ### The core pipeline (read `libs/core/src/runtime/service.ts`)
 
-`MONITOR.md` (folder-scoped, ID = parent dir name) → `parseMonitor` → runtime tick scans + resolves
-the `source` against the `SourceRegistry` → `source.observe()` returns observations → **notify
+A monitor definition (folder `<id>/MONITOR.md`, flat `<id>.md`, or an ephemeral monitor; see
+[001](docs/specs/001-monitor-definition.md) and [007](docs/specs/007-agent-facing-interaction.md)) → `parseMonitor` → runtime tick scans + resolves
+the `source` against the `SourceRegistry` → the source's `observe()` (or `watch()`, where it
+offers one; see [003](docs/specs/003-source-plugins.md)) returns observations → **notify
 dispatch** (debounce/throttle/immediate, runtime-owned timing) → materialized into durable
 `monitor_events` rows → **projected** into matching _lead_ sessions via `session_event_state` →
 hook-state refreshed → **adapter** surfaces pending work at a delivery lifecycle
 (`turn-interruptible` / `turn-idle` / `post-compact`).
 
-Key invariants this enforces (from `docs/specs/`, and the copilot rules):
+Key invariants this enforces (from `docs/specs/`):
 
 - **Source vs runtime split**: sources own _how_ to observe and their own change-detection state
   (`nextState`); the runtime owns _when_ to run, notify timing, persistence, diffing, projection,
@@ -116,6 +116,6 @@ tick) and a couple of fallbacks run **in-process without the socket** — see
 ## Review priority
 
 Durable-state bugs, session-isolation errors, and event loss during debounce, compaction, batching
-or restart come before style (see `.github/copilot-instructions.md`). Prefer integration tests for
+or restart come before style. Prefer integration tests for
 daemon, CLI and adapter behavior, and test the real input contract (stdin payloads, hooks.json
 command strings), not a hand-built approximation.

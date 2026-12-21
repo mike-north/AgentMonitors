@@ -2,7 +2,10 @@
 
 This guide is for anyone who clones the repo to develop on it. For what Agent Monitors is and how
 to use it, start with the [README](README.md). The intended behavior lives in the specification set
-under [`docs/specs/`](docs/specs/README.md); read the one doc that matches your change.
+under [`docs/specs/`](docs/specs/README.md); read the one doc that matches your change. When you
+change behavior, update that doc in the same PR and add one new entry file under
+[`docs/specs/changelog/`](docs/specs/spec-changelog.md) (process:
+[004 §5–6](docs/specs/004-validation-testing.md)).
 
 ## Setup
 
@@ -38,7 +41,7 @@ pnpm audit:prod             # pnpm audit --prod --audit-level high (raw report)
 pnpm check:dependency-audit # production + resolved bundled code, gated by scripts/audit-allowlist.json (CI: .github/workflows/dependency-audit.yml)
 pnpm fix:lint-ts    # eslint --fix
 pnpm fix:format     # prettier --write
-pnpm clean          # remove dist/ + api-extractor temp/ dirs and reset the nx cache
+pnpm clean          # run each project's clean target (dist/, API Extractor temp/, the website's build output) and reset the Nx cache
 ```
 
 Use `pnpm verify` before pushing from macOS/Linux (POSIX shell), after `pnpm install --frozen-lockfile` with Node 24 and
@@ -49,14 +52,15 @@ does not publish. Nx caching still applies; `NX_SKIP_NX_CACHE=true pnpm verify` 
 fresh execution evidence. Sequential execution keeps daemon suites isolated and prevents
 concurrent packaging/API-report builds from writing the same outputs.
 
-CI-only coverage consists of GitHub checkout/toolchain setup and change filters, Windows
-native installation, and the separately filtered website build/link job. Docker smoke is
+CI-only coverage consists of GitHub checkout/toolchain setup and change filters, an install check
+on a Windows runner (native Windows is not a supported platform; Windows users run under WSL 2, see
+the README), and the separately filtered website build/link job. Docker smoke is
 run by the uncached `pnpm test:docker-smoke` and records a skip if the Docker reachability probe
 fails or exceeds its five-second deadline, which terminates the client with SIGKILL.
 Report the skip as unverified Docker coverage. `apps/website` stays excluded from root
 build/check/format/lint. Its existing CI link check does not prove copy-paste commands or
-semantic documentation correctness; verify website changes separately. The human decision
-on adding website coverage to the root gate remains open; see
+semantic documentation correctness. For a website change, build it with
+`pnpm --filter @agentmonitors/website build` and check the changed pages by hand. The gate contract is
 [004 §2.10](docs/specs/004-validation-testing.md#210-repository-pre-push-gate).
 
 The independent live advisory audit remains separate: run `pnpm check:dependency-audit`.
@@ -130,14 +134,14 @@ the build prerequisites automatically.
 - **Tests**: vitest. Prefer integration coverage for daemon, CLI, and adapter behavior; some CLI
   tests are Docker-backed (`*.docker.test.ts`) and must stay deterministic. Prioritize tests for
   persistence/restart-safety, session isolation, diffing, and delivery timing.
-- **Releases**: Changesets. Changes affecting published package behavior or public types should
-  include a changeset. `scripts/check-no-major-changesets.mjs` blocks accidental major bumps; a
+- **Releases**: Changesets. Changes affecting published package behavior or public types need a
+  changeset. The pre-commit hook (`scripts/check-no-major-changesets.mjs`) rejects every major
+  changeset, so a major bump needs an issue authorizing it and a maintainer to land it; a
   standalone-consumer check (`pnpm test:standalone-consumer`, run in CI on every PR and pre-publish)
   validates the published packages work for external consumers. Its `plugins/source-*` coverage is
   validated against `PACKAGE_DIRS` in `scripts/publish-release-packages.mjs` (`pnpm test:scripts`
   proves the check fails loudly on drift), so a new bundled source can't ship silently untested.
-  CI's `publish-dry-run` job (path-filtered to publishable package dirs, `scripts/`, and the release
-  workflow) runs `pnpm publish:packages:dry-run` after a build to catch release-collateral defects —
+  CI's `publish-dry-run` job (path-filtered; see `.github/workflows/ci.yml` for the exact filter) runs `pnpm publish:packages:dry-run` after a build to catch release-collateral defects —
   missing `CHANGELOG.md`, missing `publishConfig`, a built entry point `npm pack` wouldn't include,
   missing `engines.node`/`repository`/`bugs`/`homepage` metadata, or a missing `README.md`/`LICENSE`
   — on the PR that introduces them, not at release time. Every published package declares
@@ -147,7 +151,7 @@ the build prerequisites automatically.
   tested by `scripts/release-gate.test.ts`): it runs when there are pending changesets **or** any
   current workspace version is still unpublished, deriving from the same `PACKAGE_DIRS` inventory as
   the publisher so the two can't drift. Because the publisher is idempotent, a partial publish
-  reconciles on the next successful main CI run. See [`docs/release-process.md`](docs/release-process.md).
+  reconciles on the next successful main CI run.
 - **Dependency audit**: production dependencies and code bundled into published builds must stay clean. Fix by upgrading a
   direct dependency (`libs/core`, `apps/cli`, `plugins/*` package.json) or, for a transitive
   advisory, a `pnpm-workspace.yaml` `overrides` pin — never a major bump without an issue explicitly
@@ -159,9 +163,9 @@ the build prerequisites automatically.
   fixes _this repo's own_ audit/build — it isn't carried into a published package's own dependency
   tree, so it doesn't protect an external `npm install` of an unbundled (non-`noExternal`) dependency
   path; only a direct package.json bump (or an upstream fix) does that.
-  `@agentmonitors/core` therefore bundles its CEL stack (`cel-js`, `chevrotain`, `@chevrotain/*`,
-  `lodash-es`, `ramda`) into its build (`noExternal` in `libs/core/tsup.config.ts`) and lists them
-  as `devDependencies`, so consumers receive the patched versions this workspace resolves; their
+  `@agentmonitors/core` therefore bundles its CEL stack (`cel-js` and its dependencies `chevrotain`,
+  `@chevrotain/*`, `lodash-es`, `ramda`) into its build (`noExternal` in `libs/core/tsup.config.ts`)
+  and lists `cel-js` as a `devDependency`, so consumers receive the patched versions this workspace resolves; their
   licenses ship in `libs/core/THIRD_PARTY_NOTICES.md`. Adding a bundled dependency means adding its
   notice there. The live gate rebuilds every published tsup package sequentially into fresh temporary
   output with `--metafile`, then audits the third-party inputs that contribute bytes to
@@ -180,5 +184,5 @@ the build prerequisites automatically.
   closed.
   `pnpm test:standalone-consumer` installs the packed packages outside the workspace
   and fails on any high/critical `npm audit --omit=dev` advisory (or if the audit cannot run).
-- **Review priority** (per `.github/copilot-instructions.md`): durable-state bugs, session-isolation
+- **Review priority**: durable-state bugs, session-isolation
   errors, and event loss during debounce/compaction/batching/restart come before style.
