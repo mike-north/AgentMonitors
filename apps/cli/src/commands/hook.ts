@@ -27,6 +27,7 @@ import {
   preparePostDeliveryClient,
 } from '../runtime-client.js';
 import { probeDaemon } from '../daemon-ipc.js';
+import { recordDaemonServing } from '../daemon-start.js';
 import { claimOutageNotice, clearOutageNotice } from '../hook-outage-notice.js';
 import {
   CODEX_START_BACKGROUND_ENV,
@@ -841,7 +842,11 @@ Diagnosis:
           // One ping, as before. Only when it finds no compatible daemon does
           // the hook do any recovery work (002 §10.8, issue #536).
           const probe = await deadlineWait(probeDaemon(socketPath));
-          if (background && probe.state === 'compatible') return;
+          if (background && probe.state === 'compatible') {
+            // The detached starter found its daemon up: settle its launch.
+            recordDaemonServing(socketPath);
+            return;
+          }
           let recovered = false;
           if (probe.state !== 'compatible') {
             debug(describeDaemonUnreachable(socketPath));

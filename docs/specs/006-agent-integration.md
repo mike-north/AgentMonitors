@@ -978,15 +978,15 @@ ping finds no compatible daemon, `hook deliver` runs the shared start-or-join pa
 [002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server) and the
 outcome is exactly one of:
 
-| Outcome     | When                                                                                                      | What the hook does                                                                                  |
-| ----------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| ready       | A daemon answered after a start or join                                                                   | Delivers as usual in the same hook; a restart is noted on stderr only                               |
-| `pending`   | Another starter holds the spawn lock, or a Codex hook handed the start to a detached child                | Context line: delivery is restarting; pending events arrive on a later turn                         |
-| `backoff`   | Consecutive starts failed and the start-attempt backoff is in force                                       | Context line: failure count, when automatic starts resume, and `agentmonitors doctor --workspace …` |
-| `refused`   | A custom endpoint (non-default socket or database, `--socket`, `AGENTMONITORS_SOCKET`/`AGENTMONITORS_DB`) | Context line: no automatic restart, and the exact quoted `daemon run --detach … --socket …` to run  |
-| `refused`   | The daemon answers with another protocol version                                                          | Context line: no write was made, and the exact `agentmonitors daemon stop --socket …` to run        |
-| `failed`    | The started daemon exited before it was ready                                                             | Context line: the exit code or signal and `agentmonitors doctor --workspace …`                      |
-| `uncertain` | The socket accepts but does not answer, a started daemon did not answer within 8 s, or a check failed     | Context line: what could not be confirmed and `agentmonitors doctor --workspace …`                  |
+| Outcome     | When                                                                                                      | What the hook does                                                                                 |
+| ----------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| ready       | A daemon answered after a start or join                                                                   | Delivers as usual in the same hook; a restart is noted on stderr only                              |
+| `pending`   | Another starter holds the spawn lock, or a Codex hook handed the start to a detached child                | Context line: delivery is restarting; pending events arrive on a later turn                        |
+| `backoff`   | Consecutive starts failed and the start-attempt backoff is in force                                       | Context line: failure count, when automatic starts resume, the restart command, and `doctor`       |
+| `refused`   | A custom endpoint (non-default socket or database, `--socket`, `AGENTMONITORS_SOCKET`/`AGENTMONITORS_DB`) | Context line: no automatic restart, and the exact quoted `daemon run --detach … --socket …` to run |
+| `refused`   | The daemon answers with another protocol version                                                          | Context line: no write was made, and the exact `agentmonitors daemon stop --socket …` to run       |
+| `failed`    | The started daemon exited before it was ready                                                             | Context line: the exit code or signal and `agentmonitors doctor --workspace …`                     |
+| `uncertain` | The socket accepts but does not answer, a started daemon did not answer within 8 s, or a check failed     | Context line: what could not be confirmed and `agentmonitors doctor --workspace …`                 |
 
 The context line is the hook's single `additionalContext` envelope (`AgentMon: …`), written in the
 host's wire format, and repeated on stderr. The envelope reaches the agent once per outage and

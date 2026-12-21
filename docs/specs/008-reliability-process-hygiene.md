@@ -895,6 +895,11 @@ start identity cannot be read, and for a bare `pid` file left by an older releas
 back to the PID. The spawn lock is also stale after 30 seconds, whatever its owner. Proven by
 `apps/cli/src/owner-lock.test.ts`.
 
+A launched starter that never reaches the spawn lock holds no lock to go stale. The launching hook
+records the launch in the start-attempt record, and a launch unclaimed after 8 seconds counts as a
+failed start, so stalled starters back off instead of being relaunched on every prompt (002 §10.8;
+#794). Losing a bind to another daemon is contention and never counts as a failed start (#813).
+
 ## 6. The Two Leak Classes
 
 ### 6.1 Abstention — visible, warned about (target — #507)
