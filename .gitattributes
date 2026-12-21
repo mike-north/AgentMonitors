@@ -1,2 +1,4 @@
 **/api-report/*.api.md linguist-generated=true
-**/bin/** text eol=lf
+**/bin/*.cjs text eol=lf
+**/bin/*.mjs text eol=lf
+**/bin/*.js text eol=lf
