@@ -1,15 +1,14 @@
 # PR 541 fixture scheduling and startup allowance
 
 Start: clean local/index/live 54c7503297a386ed069c50c634e6640020ddfbd1.
-Read the entire root scheduling brief, current version-driver record, exact CI
-42231914563 failed log and run readback. Main succeeds; collateral fails one negative
+Inputs: the current version-driver record and the failed log for CI 42231914563. Main succeeds; collateral fails one negative
 version fixture while 422 tests pass. Unlike b5's diagnostic, this failure has no
 complete report or inner deadline output: only RUN, elapsed 4,000ms and version PID 3858. Its command verdict, terminal state and exact internal delay are unknown from
 that log. No same-cause assumption, blind rerun or flake classification was used.
 
-Root explicitly superseded the private fixture's former absolute 4-second assumption,
-authorizing evidence-based scheduling/startup changes while retaining strict command,
-query, ownership, complete-phase and cleanup requirements. Production code is unchanged.
+The fixture's former absolute 4-second assumption was dropped in favor of evidence-based
+scheduling and startup allowances, keeping strict command, query, ownership,
+complete-phase and cleanup requirements. Production code is unchanged.
 
 ## Actual scheduling and tests-first behavior
 
@@ -140,6 +139,4 @@ drain remains unconfirmed. No retry, blanket skip or ignored cleanup failure was
 
 Not run: full verify, complete package/daemon serial suites, product Docker smoke,
 consumer/fresh-install/publish workloads, API-report validation, live audit, Windows/site
-checks, or successor GitHub CI completion. Root owns reviews, CI and acceptance. No
-agents, review requests, remote-thread writes or merge. Delivery uses normal author/
-committer hooks, tested-file/tree verification and ordinary append push/readback.
+checks, or successor GitHub CI completion.

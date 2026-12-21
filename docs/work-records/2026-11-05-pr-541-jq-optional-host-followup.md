@@ -47,7 +47,6 @@ Host harness: `/tmp/541-optional-host-proof.mjs`; red and green results:
 `541-host-mutant-final-*` in the OS temporary directory. Gate log:
 `/tmp/541-jq-host-gates-final.log`.
 
-No reviews, review requests, thread writes, PR merge, subagents, or other branches were
-used. No full `pnpm verify` success is claimed. Full package/serial suites, Docker,
+No full `pnpm verify` success is claimed. Full package/serial suites, Docker,
 standalone consumer, fresh-install E2E, publish dry-run, live advisory audit, Windows,
 website build/link/examples, and new-head CI completion were not verified here.

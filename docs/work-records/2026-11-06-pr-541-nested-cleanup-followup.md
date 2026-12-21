@@ -2,7 +2,7 @@
 
 Start: clean `379d94ad12e9218d6158dffb4c45c0e4c3b48513`. Read the current standard
 review and the operator's exact-helper nested leak probe. t137 was notified before HEAD
-changed. No reviews, review requests, thread mutations, subagents, or PR merge occurred.
+changed.
 
 ## Failure and repair
 

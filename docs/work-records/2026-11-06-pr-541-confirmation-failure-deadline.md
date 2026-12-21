@@ -54,8 +54,7 @@ and cleanup reservation are unchanged; confirmation errors remain visible.
 Logs: /tmp/541-failure-deadline-red.log, /tmp/541-pending-query-red.log,
 /tmp/541-confirmation-followup-gates.log, /tmp/541-confirmation-linux-final.log.
 Only test drivers/tests, specification clarification and this work record changed.
-No source, dependency, API, aggregate or workflow changes; no reviews, review requests,
-thread mutations, subagents, or PR merge. Normal diagnostic-drain candidate remains
+No source, dependency, API, aggregate or workflow changes. Normal diagnostic-drain candidate remains
 unconfirmed, not declared disproved by finite positive probes.
 
 Not run: full verify, complete package/serial suites, product Docker smoke, consumer,

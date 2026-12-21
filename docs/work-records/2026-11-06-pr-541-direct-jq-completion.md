@@ -4,7 +4,7 @@ Start: clean local/index/live PR head `58667e1fc1369c3ce389f4facaec264ca7ea1eca`
 The operator explicitly accepted option B: facility controls execute actual shipped jq
 programs directly; unchanged package tests retain real command-poll/preset integration.
 t137 was notified before the successor commit changed HEAD. No supervisor A, production
-470/472, API, dependency, review/thread, subagent, or PR merge work was performed.
+470/472, API or dependency work was performed.
 
 ## Confirmed failures before repair
 

@@ -132,8 +132,10 @@ the build prerequisites automatically.
 - A bug fix ships a regression test that fails before the fix. Daemon, CLI-surface and plugin-wiring
   changes get integration coverage; `apps/cli/src/commands/cli.integration.test.ts` shows the
   pattern, including making sure no daemon is left running.
-- Before opening a PR, run `pnpm check`, the affected test suites, and `pnpm check:api-report`;
-  run `pnpm check:aipm` too if you touched `agent-plugins/`.
+- Before pushing, run the full `pnpm verify` gate described under [Commands](#commands) (it
+  includes the serial daemon and script tests that `pnpm affected` leaves out); run `pnpm check:aipm`
+  too if you touched `agent-plugins/`. CI's required **Check And Test** check passes only when the
+  workspace, serial daemon and script-test jobs all pass.
 - Answer every review comment before merge, with what you changed or why you didn't, and reply on a
   thread before resolving it.
 - Never flip repo visibility, publish packages locally, or change repo secrets. Releases happen only

@@ -1,8 +1,7 @@
 # PR 541 complete jq phase evidence and separate driver cleanup
 
 Start: clean local/index/live b5b086571fd74fb3334a0383f64ac146130462b1.
-Read the full root version-driver brief, exact CI 42222998954 failed log/readback and
-current filter-watchdog work record. The main job fails one version-negative case,
+Inputs: the failed log for CI 42222998954 and the current filter-watchdog work record. The main job fails one version-negative case,
 421 tests pass, and collateral succeeds. Captured inner output already contains its
 1,000ms jq deadline failure before the parent rejects natural driver close at 4,007ms.
 That CI log does not prove whether PID 18248 was terminal or why the driver had not
@@ -123,6 +122,4 @@ blanket skip/error suppression was added.
 Not run: full verify, complete package/serial suites, product Docker smoke, consumer,
 fresh-install/publish workloads, API-report validation, live audit, Windows/site checks,
 or successor GitHub CI completion. Targeted Linux proof is not successor/all-platform
-acceptance. Root owns reviews, CI and acceptance. No agents, reviews/review requests,
-remote-thread writes or merge. Normal author/committer hooks, exact tested-file/
-committed-tree verification and ordinary append push/readback are used for delivery.
+acceptance.

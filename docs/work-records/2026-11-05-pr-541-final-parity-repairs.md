@@ -3,8 +3,8 @@
 Starting checkout: clean `0c383f697012af3d5fc01f048e6487890f28e1a1`.
 The operator's four confirmed findings were handled narrowly. t76 was notified before
 editing the shared preset test's jq registration block; its branch was not edited.
-t137 was notified before the repair commit changed HEAD. No reviews, review requests,
-thread writes, PR merge, subagents, or dependency changes were performed.
+t137 was notified before the repair commit changed HEAD. No dependency changes
+were made.
 
 ## Repairs and red evidence
 

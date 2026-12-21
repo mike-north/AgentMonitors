@@ -1,8 +1,8 @@
 # PR 541 jq execution and owned-query bounds
 
 Start: clean local/index/live d354b5e4ebfee271f4888ecd24d9a9b92befc1c6.
-Read the entire root jq/query follow-up brief, attack report and linked provider,
-query, jq-hang and proc-guard proofs/results/logs. No production sources were changed
+Inputs: the attack report and the linked provider, query, jq-hang and proc-guard
+proofs, results and logs. No production sources were changed
 by those proofs or this follow-up. Accepted option B remains direct real jq running
 canonical template programs against authored raw fixtures, with unchanged package
 integration. Production 470/472 boundaries, all existing budgets, and the normal
@@ -98,6 +98,4 @@ corrected without dependency or production-type changes.
 
 Not run: full verify, complete package/serial suites, product Docker smoke, consumer,
 fresh-install/publish workloads, API-report validation, live audit, Windows/site checks,
-or successor CI completion. Normal diagnostic-drain remains unconfirmed. No agents,
-reviews/review requests, remote-thread writes or merge; root owns successor review,
-CI and acceptance. Delivery uses normal author/committer hooks and append push.
+or successor CI completion. Normal diagnostic-drain remains unconfirmed.

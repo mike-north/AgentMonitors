@@ -51,5 +51,4 @@ Not run: full `pnpm verify`, full package/serial suites, the repository Docker s
 consumer/fresh-install/publish workloads, API-report regeneration/validation, live advisory
 audit, Windows/site checks, full Linux container Vitest suite, or successor CI completion.
 The targeted Docker probe is evidence for this fixture, not the product's Docker gate.
-No dependencies, lockfiles, public APIs, or product contracts changed. No reviews, thread
-mutations, subagents, or PR merge were performed.
+No dependencies, lockfiles, public APIs, or product contracts changed.
