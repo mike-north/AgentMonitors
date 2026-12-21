@@ -6,6 +6,7 @@ import type {
 } from '../schema/types.js';
 import type { ephemeralMonitorStatus } from '../storage/schema.js';
 import type { Observation } from '../observation/types.js';
+import type { HostProcessEvidence } from '../process/host-process.js';
 import type { ExternalEventEnvelope } from '../external-ingress/contract.js';
 import type { DuplicateMonitorId } from '../parser/scan-monitors.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
@@ -48,7 +49,24 @@ export interface OpenSessionInput {
   role?: AgentSessionRole;
   agentIdentity: string;
   hookStatePath: string;
+  /**
+   * The host process a hook identified for this session, or why it could not
+   * (002 §6.3). Omit it to keep what the session already recorded: a headless
+   * `session open` has no host process and never records one.
+   */
+  hostProcess?: HostProcessEvidence;
 }
+
+/**
+ * A session's recorded host-process evidence and when a hook recorded it
+ * (002 §6.3). Absent on sessions no hook has registered, such as a headless
+ * `session open`, and on sessions registered before it was recorded.
+ *
+ * @public
+ */
+export type HostProcessRecord = HostProcessEvidence & {
+  readonly observedAt: Date;
+};
 
 export interface AgentSessionRecord {
   /** Verified endpoint and target; absence leaves delivery to other surfaces. */
@@ -60,6 +78,8 @@ export interface AgentSessionRecord {
   role: AgentSessionRole;
   workspacePath?: string;
   hookStatePath: string;
+  /** The session's host-process evidence, when a hook recorded it (002 §6.3). */
+  hostProcess?: HostProcessRecord;
   status: AgentSessionStatus;
   baselineAt: Date;
   lastActiveAt: Date;

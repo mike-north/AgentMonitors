@@ -1,7 +1,20 @@
 import type { Database } from 'better-sqlite3';
 
+/** Undo the host-process columns while retaining receipt storage (002 §6.3). @internal */
+export function restoreVersionFourDatabase(client: Database): void {
+  client.exec(`
+    ALTER TABLE agent_sessions DROP COLUMN host_process_kind;
+    ALTER TABLE agent_sessions DROP COLUMN host_process_pid;
+    ALTER TABLE agent_sessions DROP COLUMN host_process_start_time;
+    ALTER TABLE agent_sessions DROP COLUMN host_process_detail;
+    ALTER TABLE agent_sessions DROP COLUMN host_process_observed_at;
+    DELETE FROM agentmonitors_migrations WHERE version = 5;
+  `);
+}
+
 /** Undo receipt storage while retaining the command journal (004 §2.15). @internal */
 export function restoreVersionThreeDatabase(client: Database): void {
+  restoreVersionFourDatabase(client);
   client.exec(`
     DROP TABLE external_event_receipts;
     DROP TABLE external_object_sequences;

@@ -363,7 +363,7 @@ describe('opening a database written by a released version (#569)', () => {
     original.close();
 
     const migrated = openWithCurrentCode(dbPath);
-    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4]);
+    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4, 5]);
 
     // Every seeded value survives in its own column; the only additions are the
     // private order key (rowid order, 002 §5.2) and columns added after it.
@@ -407,7 +407,7 @@ describe('opening a database written by a released version (#569)', () => {
 
     // Reopening is a no-op: nothing is rebuilt twice.
     const reopened = openWithCurrentCode(dbPath);
-    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3, 4]);
+    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3, 4, 5]);
     expect(rowsByRowid(reopened, 'monitor_events')).toHaveLength(
       shape.events.length + 1,
     );
@@ -436,7 +436,7 @@ describe('opening a database written by a released version (#569)', () => {
         ),
       );
       const persisted = rawClient(dbPath);
-      expect(recordedMigrationVersions(persisted)).toEqual([1, 2, 3, 4]);
+      expect(recordedMigrationVersions(persisted)).toEqual([1, 2, 3, 4, 5]);
       expect(persisted.pragma('user_version', { simple: true })).toBe(
         headerVersion,
       );
@@ -931,6 +931,12 @@ describe('opening agent_sessions written by a released version (002 §2.7)', () 
           registration_sequence: null,
           control_socket_path: null,
           thread_id: null,
+          // Schema version 5 (002 §6.3): no hook recorded host evidence.
+          host_process_kind: null,
+          host_process_pid: null,
+          host_process_start_time: null,
+          host_process_detail: null,
+          host_process_observed_at: null,
         });
       });
       migrated.close();

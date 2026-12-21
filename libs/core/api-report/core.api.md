@@ -127,6 +127,7 @@ export interface AgentSessionRecord {
     dormantAt?: Date;
     // (undocumented)
     hookStatePath: string;
+    hostProcess?: HostProcessRecord;
     // (undocumented)
     hostSessionId: string;
     // (undocumented)
@@ -216,6 +217,12 @@ export function classifySettleWindowHold(pendingHighCreatedAt: readonly Date[], 
 export const claudeCodeAdapter: AgentRuntimeAdapter & {
     readonly hookEventMap: Record<AgentLifecycleEvent, string>;
 };
+
+// @public
+export type ClaudeCodeSurface = 'claude-code-cli' | `claude-code:${string}`;
+
+// @public
+export function claudeCodeSurface(env: Readonly<Record<string, string | undefined>>): ClaudeCodeSurface;
 
 // @public
 export interface ClaudeInterpretAdapterOptions {
@@ -356,6 +363,21 @@ export interface DerivedFactRule {
 
 // @public
 export function describeSignalAbstention(abstention: SignalAbstention): string;
+
+// @public
+export function detectClaudeCodeHostProcess(options: {
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly selfPid: number;
+    readonly read?: HostAncestryReader;
+}): Promise<HostProcessEvidence>;
+
+// @public
+export function detectHostProcess(options: {
+    readonly selfPid: number;
+    readonly signature: HostProcessSignature;
+    readonly read?: HostAncestryReader;
+    readonly maxDepth?: number;
+}): Promise<HostProcessEvidence>;
 
 // @public
 export function diffKeyedCollection(parsedOutput: unknown, config: KeyedCollectionConfig, monitorObjectKey: string, previousSnapshot: KeyedSnapshot | undefined, observationFields?: {
@@ -718,6 +740,63 @@ export interface HookDeliveryHold {
 
 // @public
 export type HookDeliveryHoldReason = 'settle-window' | 'no-new-work' | 'already-claimed' | 'coalesced-until-ack' | 'reserved-in-flight';
+
+// @public
+export interface HostAncestryEntry {
+    // (undocumented)
+    readonly command: string;
+    // (undocumented)
+    readonly pid: number;
+    // (undocumented)
+    readonly ppid: number;
+    // (undocumented)
+    readonly startTime: string;
+}
+
+// @public
+export type HostAncestryLookup = {
+    readonly status: 'found';
+    readonly entry: HostAncestryEntry;
+} | {
+    readonly status: 'absent';
+} | {
+    readonly status: 'unreadable';
+    readonly reason: string;
+};
+
+// @public
+export type HostAncestryReader = (pid: number) => Promise<HostAncestryLookup>;
+
+// @public
+export type HostProcessEvidence = {
+    readonly kind: 'identified';
+    readonly pid: number;
+    readonly startTime: string;
+} | {
+    readonly kind: 'unknown';
+    readonly reason: string;
+};
+
+// @public
+export type HostProcessLiveness = 'alive' | 'gone' | 'unknown';
+
+// @public
+export function hostProcessLiveness(recorded: {
+    readonly pid: number;
+    readonly startTime: string;
+}, reading: ProcessTableReading): HostProcessLiveness;
+
+// @public
+export type HostProcessRecord = HostProcessEvidence & {
+    readonly observedAt: Date;
+};
+
+// @public
+export interface HostProcessSignature {
+    readonly hostLabel: string;
+    isHost(entry: HostAncestryEntry): boolean;
+    isIntermediary(entry: HostAncestryEntry): boolean;
+}
 
 // @public
 export type IdentityEvidence = 'live-child-handle' | 'recorded-identity';
@@ -1405,6 +1484,7 @@ export interface OpenSessionInput {
     agentIdentity: string;
     // (undocumented)
     hookStatePath: string;
+    hostProcess?: HostProcessEvidence;
     // (undocumented)
     hostSessionId: string;
     // (undocumented)
@@ -1570,6 +1650,9 @@ export type ProcessTableReading = {
     readonly supported: false;
     readonly reason: string;
 };
+
+// @public
+export function readHostAncestryEntry(pid: number, platform?: NodeJS.Platform): Promise<HostAncestryLookup>;
 
 // @public
 export function readMonitorFileSync(filePath: string): string | undefined;

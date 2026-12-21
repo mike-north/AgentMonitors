@@ -13,7 +13,9 @@ import { spawn } from 'node:child_process';
 import {
   claudeCodeAdapter,
   codexAdapter,
+  detectClaudeCodeHostProcess,
   scanMonitors,
+  type AgentSessionRecord,
   type DeliveryClaim,
 } from '@agentmonitors/core';
 import { reportError } from '../output.js';
@@ -108,6 +110,15 @@ async function acquireLifecycleLock(
   } catch {
     return undefined;
   }
+}
+
+/** The `session list` suffix for a session's host-process evidence (002 §6.3). */
+function describeHostProcess(session: AgentSessionRecord): string {
+  const host = session.hostProcess;
+  if (host === undefined) return '';
+  return host.kind === 'identified'
+    ? `  host pid ${String(host.pid)}`
+    : '  host unknown';
 }
 
 export const sessionCommand = new Command('session').description(
@@ -294,7 +305,7 @@ sessionCommand
         }
         for (const session of sessions) {
           console.log(
-            `${session.id}  ${session.status}  ${session.agentIdentity}  ${session.workspacePath ?? '(global)'}`,
+            `${session.id}  ${session.status}  ${session.agentIdentity}  ${session.workspacePath ?? '(global)'}${describeHostProcess(session)}`,
           );
         }
       } catch (error) {
@@ -529,15 +540,29 @@ export async function runSessionStartAction(
           );
           if (endedAt !== undefined && endedAt >= startedAt) return undefined;
         }
+        // Claude records which process hosts the session (002 §6.3). The
+        // detector abstains to `unknown` unless the surface is verified.
+        const hostProcess =
+          host === 'claude'
+            ? await deadlineWait(
+                detectClaudeCodeHostProcess({
+                  env: process.env,
+                  selfPid: process.pid,
+                }),
+              )
+            : undefined;
         return await deadlineWait(
           openSessionClient(
-            (host === 'codex'
-              ? codexAdapter
-              : claudeCodeAdapter
-            ).createSessionInput({
-              hostSessionId,
-              workspacePath,
-            }),
+            {
+              ...(host === 'codex'
+                ? codexAdapter
+                : claudeCodeAdapter
+              ).createSessionInput({
+                hostSessionId,
+                workspacePath,
+              }),
+              ...(hostProcess ? { hostProcess } : {}),
+            },
             socket,
           ),
         );

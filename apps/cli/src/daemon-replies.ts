@@ -68,6 +68,21 @@ export const sessionReply: z.ZodType<AgentSessionRecord> = z.looseObject({
   role: sessionRole,
   workspacePath: z.string().exactOptional(),
   hookStatePath: z.string(),
+  hostProcess: z
+    .discriminatedUnion('kind', [
+      z.looseObject({
+        kind: z.literal('identified'),
+        pid: z.number(),
+        startTime: z.string(),
+        observedAt: timestamp,
+      }),
+      z.looseObject({
+        kind: z.literal('unknown'),
+        reason: z.string(),
+        observedAt: timestamp,
+      }),
+    ])
+    .exactOptional(),
   status: sessionStatus,
   baselineAt: timestamp,
   lastActiveAt: timestamp,

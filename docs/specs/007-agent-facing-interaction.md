@@ -272,6 +272,9 @@ An ephemeral monitor's lifetime is **bound to its declaring session's lifetime**
   re-arms when the session resumes. This narrows the "reaping is terminal" rule to ends,
   cancellations and retention; suspension is not a reap. Held notify work follows
   [002 §6.4](./002-runtime-delivery.md).
+  **Current (step 1):** a Claude Code `SessionStart` hook records the session's host-process
+  evidence (002 §6.3). Detection is gated off for every surface until a live trace verifies it, so
+  every session records `unknown` and the inactivity trigger above still applies.
 - an agent **MAY** cancel it earlier (`agentmonitors watch cancel <id>`), which reaps it immediately;
 - while the session lives, the ephemeral monitor and its durable state (source state, snapshots,
   per-recipient cursors, unread/claimed/acknowledged rows) **MUST survive a daemon restart and a
