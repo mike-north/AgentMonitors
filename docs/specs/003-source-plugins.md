@@ -993,13 +993,22 @@ For example, `{"items":[{"b":2,"a":1}]}` and `{"items":[{"a":1,"b":2}]}` compare
 Changing `[1,2]` to `[2,1]` counts as a change. Core verifies these ordering rules in
 `libs/core/src/observation/json-comparison.test.ts`.
 
-**Reading the body** (_current_, issue #892). `api-poll` decodes the response with the charset its
-`Content-Type` declares, UTF-8 when it declares none or an unknown one, and drops a byte-order mark.
+**Reading the body** (_current_, issue #892). `api-poll` chooses the encoding in this order, and drops
+a byte-order mark:
+
+1. A UTF-8 or UTF-16 byte-order mark decides.
+2. A body that is valid UTF-8 is read as UTF-8, even when its label says otherwise, because a wrong
+   label can map different text to the same characters. Bodies labelled UTF-16 or ISO-2022-JP that
+   contain NUL or escape bytes, respectively, keep their label.
+3. Otherwise the charset in `Content-Type` decides, and UTF-8 when it is missing or unknown.
+
 `json-diff`, keyed collections (§12) and the runtime's structural `diffText` compare an integer
 literal that a number cannot hold by its digits, so `9007199254740992` and `9007199254740993`
 differ and are distinct collection keys. Other numbers compare by value, so `1`, `1.0` and `1e0`
-are equal; non-integer literals keep double precision. State saved by an earlier version, which read
-every body as UTF-8 and rounded large keys, is not reported as changed for that reason alone.
+are equal; non-integer literals keep double precision. A body equal to the saved one is not parsed for
+comparison, and only a body with a run of 16 or more digits takes the slower exact parse. State saved
+by an earlier version, which read every body as UTF-8 and rounded large keys, is compared with the
+new body read the same way, so only a difference in content is reported.
 `command-poll` change detection still rounds large integers (_target_: the same rule). Verified:
 `plugins/source-api-poll/src/index.test.ts`, "reading response bodies".
 

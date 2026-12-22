@@ -17,6 +17,9 @@ const EXACT_INTEGER = '\uE000int\uE000';
  * @public
  */
 export function parseJsonExactIntegers(text: string): unknown {
+  // The smallest unsafe integer has 16 digits, and a reviver is many times
+  // slower than a plain parse.
+  if (!/\d{16}/.test(text)) return JSON.parse(text) as unknown;
   return JSON.parse(
     text,
     (_key, value: unknown, context?: { source?: string }): unknown => {

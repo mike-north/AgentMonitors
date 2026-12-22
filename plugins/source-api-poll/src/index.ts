@@ -1,8 +1,10 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import type {
   JsonSchema,
   KeyedCollectionConfig,
   KeyedSnapshot,
+  Observation,
   ObservationContext,
   ObservationResult,
   ObservationSource,
@@ -259,23 +261,55 @@ interface CachedResponse {
  */
 const STATE_FORMAT = 2;
 
+/** The encoding a byte-order mark names; it outranks the header. */
+function markedEncoding(bytes: Buffer): string | undefined {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    return 'utf-8';
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+  return undefined;
+}
+
 /**
- * Decode a response body with its declared charset, dropping a byte-order mark.
- * A UTF-8 mark outranks the header, and an unknown label reads as UTF-8.
+ * Whether bytes that are also valid UTF-8 really use the declared encoding.
+ * UTF-16 and ISO-2022-JP spell their text in ASCII-range bytes, so validity
+ * alone cannot tell them apart; their NUL and escape bytes can.
+ */
+function usesAsciiRangeEncoding(bytes: Buffer, encoding: string): boolean {
+  if (encoding.startsWith('utf-16')) return bytes.includes(0x00);
+  return encoding === 'iso-2022-jp' && bytes.includes(0x1b);
+}
+
+/**
+ * Decode a response body, dropping a byte-order mark. Bytes that are valid
+ * UTF-8 are read as UTF-8 whatever the header says: text in another encoding
+ * is almost never valid UTF-8, while a wrong label is common and can map
+ * different text to the same characters. The declared charset decides the rest,
+ * and an unknown label reads as UTF-8.
  */
 function decodeBody(bytes: Buffer, contentType: string | undefined): string {
-  const declared = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(
-    contentType ?? '',
-  )?.[1];
-  const hasUtf8Mark =
-    bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
-  let decoder: InstanceType<typeof TextDecoder>;
+  const marked = markedEncoding(bytes);
+  if (marked !== undefined) return new TextDecoder(marked).decode(bytes);
+  const label = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(contentType ?? '')?.[1];
+  let declared: InstanceType<typeof TextDecoder>;
   try {
-    decoder = new TextDecoder(hasUtf8Mark ? 'utf-8' : (declared ?? 'utf-8'));
+    declared = new TextDecoder(label ?? 'utf-8');
   } catch {
-    decoder = new TextDecoder();
+    declared = new TextDecoder();
   }
-  return decoder.decode(bytes);
+  if (
+    declared.encoding !== 'utf-8' &&
+    isUtf8(bytes) &&
+    !usesAsciiRangeEncoding(bytes, declared.encoding)
+  ) {
+    return new TextDecoder().decode(bytes);
+  }
+  return declared.decode(bytes);
+}
+
+/** Text read from older state or as older versions read it, without its mark. */
+function withoutMark(text: string): string {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
 }
 
 /** A response body as text. */
@@ -306,6 +340,9 @@ function hasChanged(
     case 'status-code':
       return prev.status !== curr.status;
     case 'json-diff':
+      // The usual poll finds nothing new, and parsing a large body twice would
+      // hold up every other monitor.
+      if (prev.body === curr.body) return false;
       try {
         const prevJson = canonicalizeJson(parseJsonExactIntegers(prev.body));
         const currJson = canonicalizeJson(parseJsonExactIntegers(curr.body));
@@ -1123,10 +1160,12 @@ const source: ObservationSource = {
       stored?.target === undefined || stored.target === target
         ? stored
         : undefined;
-    // Older state holds these same bytes read as UTF-8: compare them as read now.
+    // Older state holds a body read as UTF-8 with its mark. Compare it with this
+    // body read the same way, so that only the content can differ.
     const older = prev !== undefined && prev.format === undefined;
-    if (prev !== undefined && older && prev.body === asUtf8()) {
-      prev = { ...prev, body };
+    const comparedBody = older ? withoutMark(asUtf8()) : body;
+    if (prev !== undefined && older && typeof prev.body === 'string') {
+      prev = { ...prev, body: withoutMark(prev.body) };
     }
 
     // ---- json-diff on a non-JSON body → warning (issue #219, #230) --------------
@@ -1147,32 +1186,59 @@ const source: ObservationSource = {
     // Parse the body as JSON and diff per keyed object, instead of treating the
     // whole body as one blob. Per-object observations carry `<url>#<key>` ids.
     if (collection) {
-      const result = diffKeyedCollection(
-        parseJsonExactIntegers(body),
-        collection,
-        // The exact URL is kept as identity: `objectKey`/`queryScope.objectKey`
-        // must stay stable and precise for dedup/querying (issue #449 review).
-        url,
-        // Older snapshots rounded large integers, so rebuild from the body.
-        older && prev?.keyedSnapshot
-          ? rebuildKeyedSnapshot(prev, collection, url)
-          : prev?.keyedSnapshot,
-        { payload: { url }, queryScope: { url } },
-        // Display-safe override (userinfo/query/fragment stripped): without
-        // this, `diffKeyedCollection` interpolates the raw `url` above into
-        // every per-object observation's human-facing `title`/`summary`
-        // (`<scope>#<key>`), leaking credentials into durable, delivered text
-        // the same way the non-collection branch below was fixed to avoid.
-        redactUrlForWarning(url),
-      );
-      const curr: CachedResponse = {
+      const save = (keyedSnapshot: KeyedSnapshot): CachedResponse => ({
         body,
         status: status,
-        keyedSnapshot: result.snapshot,
+        keyedSnapshot,
         target,
         format: STATE_FORMAT,
-      };
-      return { observations: result.observations, nextState: curr };
+      });
+      // The target covers the collection config, so equal bodies key equally.
+      if (
+        prev?.keyedSnapshot !== undefined &&
+        prev.target === target &&
+        !older &&
+        prev.body === body
+      ) {
+        return { observations: [], nextState: save(prev.keyedSnapshot) };
+      }
+      const compare = (
+        text: string,
+        previousSnapshot: KeyedSnapshot | undefined,
+      ) =>
+        diffKeyedCollection(
+          parseJsonExactIntegers(text),
+          collection,
+          // The exact URL is kept as identity: `objectKey`/`queryScope.objectKey`
+          // must stay stable and precise for dedup/querying (issue #449 review).
+          url,
+          previousSnapshot,
+          { payload: { url }, queryScope: { url } },
+          // Display-safe override (userinfo/query/fragment stripped): without
+          // this, `diffKeyedCollection` interpolates the raw `url` above into
+          // every per-object observation's human-facing `title`/`summary`
+          // (`<scope>#<key>`), leaking credentials into durable, delivered text
+          // the same way the non-collection branch below was fixed to avoid.
+          redactUrlForWarning(url),
+        );
+      if (!older || !prev?.keyedSnapshot) {
+        const result = compare(body, prev?.keyedSnapshot);
+        return {
+          observations: result.observations,
+          nextState: save(result.snapshot),
+        };
+      }
+      // Older snapshots rounded large integers, so rebuild from the body.
+      const previous = rebuildKeyedSnapshot(prev, collection, url);
+      const { snapshot } = compare(body, undefined);
+      let changes: Observation[];
+      try {
+        changes = compare(comparedBody, previous).observations;
+      } catch {
+        // Read as UTF-8, distinct keys in another charset can become the same.
+        changes = compare(body, previous).observations;
+      }
+      return { observations: changes, nextState: save(snapshot) };
     }
 
     const curr: CachedResponse = {
@@ -1183,7 +1249,10 @@ const source: ObservationSource = {
     };
     const warningFields = warnings.length > 0 ? { warnings } : {};
 
-    if (prev !== undefined && hasChanged(changeDetection, prev, curr)) {
+    if (
+      prev !== undefined &&
+      hasChanged(changeDetection, prev, { ...curr, body: comparedBody })
+    ) {
       return {
         observations: [
           {

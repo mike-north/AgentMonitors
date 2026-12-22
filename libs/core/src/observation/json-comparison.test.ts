@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { canonicalizeJson, parseJsonExactIntegers } from '../index.js';
 
 describe('canonicalizeJson', () => {
@@ -34,6 +34,20 @@ describe('parseJsonExactIntegers', () => {
 
   it('separates integers that a number would round together', () => {
     expect(same('[9007199254740992]', '[9007199254740993]')).toBe(false);
+  });
+
+  it('uses the slower exact parse only for text that can hold an unsafe integer', () => {
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(parseJsonExactIntegers('{"id":999999999999999}')).toEqual({
+        id: 999999999999999,
+      });
+      expect(parse.mock.lastCall).toHaveLength(1);
+      parseJsonExactIntegers('{"id":9007199254740993}');
+      expect(parse.mock.lastCall).toHaveLength(2);
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   it('does not equate a large integer with a string of its digits', () => {

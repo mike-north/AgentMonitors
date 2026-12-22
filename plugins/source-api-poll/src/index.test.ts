@@ -2549,6 +2549,154 @@ describe('source-api-poll: reading response bodies (003 §4.2, issue #892)', () 
     },
   );
 
+  const latin1 = (text: string) => new Uint8Array(Buffer.from(text, 'latin1'));
+
+  it.each([
+    ['utf-16le', [0xff, 0xfe], (text: string) => Buffer.from(text, 'utf16le')],
+    [
+      'utf-16be',
+      [0xfe, 0xff],
+      (text: string) => Buffer.from(text, 'utf16le').swap16(),
+    ],
+  ])('honours a %s byte-order mark', async (_label, mark, encode) => {
+    const bytes = (text: string) => new Uint8Array([...mark, ...encode(text)]);
+    serve('text/plain; charset=utf-8', bytes('café 1'), bytes('café 2'));
+
+    const result = await twice({ url });
+
+    expect(result.observations.map((o) => o.snapshotText)).toEqual(['café 2']);
+  });
+
+  it.each(['shift_jis', 'iso-8859-1', 'utf-16'])(
+    'reads valid UTF-8 labelled %s as UTF-8',
+    async (charset) => {
+      serve(`text/plain; charset=${charset}`, 'é', 'è');
+
+      const result = await twice({ url });
+
+      expect(result.observations.map((o) => o.snapshotText)).toEqual(['è']);
+    },
+  );
+
+  it.each([
+    ['utf-16le', new Uint8Array(Buffer.from('hé', 'utf16le')), 'hé'],
+    [
+      'iso-2022-jp',
+      new Uint8Array([0x1b, 0x24, 0x42, 0x24, 0x22, 0x1b, 0x28, 0x42]),
+      'あ',
+    ],
+  ])(
+    'keeps a %s label whose text is spelled in ASCII-range bytes',
+    async (charset, bytes, text) => {
+      serve(`text/plain; charset=${charset}`, 'before', bytes);
+
+      const result = await twice({ url });
+
+      expect(result.observations.map((o) => o.snapshotText)).toEqual([text]);
+    },
+  );
+
+  it.each([
+    [
+      'a charset',
+      'application/json; charset=iso-8859-1',
+      latin1('{"n":"é","v":1}'),
+      latin1('{"v":1,"n":"é"}'),
+    ],
+    [
+      'a byte-order mark',
+      'application/json',
+      Buffer.from(`${BOM}{"n":1,"v":1}`),
+      Buffer.from(`${BOM}{"v":1,"n":1}`),
+    ],
+  ])(
+    'ignores key order in older state read without %s',
+    async (_label, contentType, saved, served) => {
+      serve(contentType, new Uint8Array(served));
+
+      const result = await source.observe(
+        { url },
+        {
+          now,
+          previousState: {
+            body: Buffer.from(saved).toString('utf8'),
+            status: 200,
+          },
+        },
+      );
+
+      expect(result.observations).toEqual([]);
+    },
+  );
+
+  it('reports only the changed item of an older collection in another charset', async () => {
+    const items = (last: string) =>
+      `{"items":[{"id":1,"n":"é"},{"id":2,"n":"${last}"}]}`;
+    const saved = Buffer.from(latin1(items('a'))).toString('utf8');
+    const next = latin1(items('b'));
+    serve('application/json; charset=iso-8859-1', next, next);
+
+    const upgraded = await source.observe(collection, {
+      now,
+      previousState: {
+        body: saved,
+        status: 200,
+        keyedSnapshot: {
+          '1': { id: 1, n: '\uFFFD' },
+          '2': { id: 2, n: 'a' },
+        },
+      },
+    });
+    const later = await source.observe(collection, {
+      now,
+      previousState: upgraded.nextState,
+    });
+
+    expect(upgraded.observations.map((o) => o.objectKey)).toEqual([`${url}#2`]);
+    expect(later.observations).toEqual([]);
+  });
+
+  it('still reads an older collection whose new keys differ only in its charset', async () => {
+    serve(
+      'application/json; charset=iso-8859-1',
+      latin1('{"items":[{"id":"é"},{"id":"è"}]}'),
+    );
+
+    const result = await source.observe(collection, {
+      now,
+      previousState: {
+        body: '{"items":[]}',
+        status: 200,
+        keyedSnapshot: {},
+      },
+    });
+
+    expect(result.observations.map((o) => o.objectKey)).toEqual([
+      `${url}#é`,
+      `${url}#è`,
+    ]);
+  });
+
+  it.each([
+    ['json-diff', { url }],
+    ['a keyed collection', collection],
+  ])('does not parse an unchanged body for %s', async (_label, config) => {
+    const body = '{"items":[{"id":9007199254740993}]}';
+    serve('application/json', body, body);
+    const first = await source.observe(config, { now });
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      const second = await source.observe(config, {
+        now,
+        previousState: first.nextState,
+      });
+      expect(second).toEqual({ observations: [], nextState: first.nextState });
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it('does not report older rounded large ids as removed and added', async () => {
     const body = '{"items":[{"id":1234567890123456789,"v":1}]}';
     serve('application/json', body);
