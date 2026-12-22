@@ -576,4 +576,42 @@ describe('an event retracted while its delivery is reserved (002 §2.8)', () => 
       { id: kept.id, deliveryState: 'claimed' },
     ]);
   });
+
+  it('delivers the older net event again when the rendered endpoint is gone', () => {
+    const h = makeHarness();
+    const [other] = h.runtime.listEvents({ sessionId: h.sessionId });
+    if (!other) throw new Error('expected an event');
+    const [real, scratch] = ['real', 'scratch'].map((state, index) => {
+      const { id: _id, ...event } = other;
+      return h.store.insertEvent({
+        ...event,
+        title: state,
+        snapshotText: state,
+        objectKey: 'ci/net',
+        baselineStrategy: 'net',
+        createdAt: new Date(Date.now() - 30_000 + index * 1_000),
+      });
+    });
+    const reservation = h.runtime.reserveDelivery(
+      h.sessionId,
+      'turn-interruptible',
+    );
+    expect(reservation?.claim.events.map(({ title }) => title)).toEqual([
+      'scratch',
+      'CI failed',
+    ]);
+    h.runtime.retractObjectEvents({
+      workspacePath: h.workspacePath,
+      monitorId: other.monitorId,
+      objectKey: 'ci/net',
+      eventIds: [scratch?.id ?? ''],
+    });
+    h.runtime.commitDelivery(reservation?.reservationId ?? '');
+
+    expect(
+      h.runtime
+        .claimDelivery(h.sessionId, 'turn-interruptible')
+        ?.events.map(({ eventId }) => eventId),
+    ).toEqual([real?.id]);
+  });
 });

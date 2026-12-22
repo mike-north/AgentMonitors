@@ -4442,7 +4442,20 @@ export class AgentMonitorRuntime {
       const retained = this.store.retainedEventIds(
         candidates.map((event) => event.id),
       );
-      const stored = candidates.filter((event) => retained.has(event.id));
+      // Without the endpoint that was rendered, the older events of its `net`
+      // group were never shown, so the whole group stays pending.
+      const lostGroups = new Set(
+        candidates
+          .filter(
+            (event) =>
+              decision.renderedDiffs.has(event.id) && !retained.has(event.id),
+          )
+          .map(netCollapseGroupKey),
+      );
+      const stored = candidates.filter(
+        (event) =>
+          retained.has(event.id) && !lostGroups.has(netCollapseGroupKey(event)),
+      );
       this.store.collapseNetForClaim(sessionId, stored, decision.renderedDiffs);
       this.store.markClaimed(
         sessionId,

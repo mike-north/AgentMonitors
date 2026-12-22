@@ -2,4 +2,5 @@
 
 Committing a reserved delivery failed with `Event not found` if one of its events had been retracted
 in the meantime, so the other events stayed unclaimed and were delivered again. The commit now claims
-the events that remain. A reservation test retracts one of two events before committing.
+the events that remain, except a `net` group whose rendered endpoint was retracted: its older events
+were not shown, so they stay pending.
