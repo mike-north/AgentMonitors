@@ -105,12 +105,12 @@ configuration, enable it.
 
 For a linked worktree, run `agentmonitors init --host codex` in the main checkout first. In the worktree, create `.codex`, then run `agentmonitors init --enable-only` there. Accept folder trust and approve the hooks in Codex for the worktree.
 
-Use `init --host codex` rather than writing the hooks by hand. If you must wire them by hand, run
-`agentmonitors init --enable-only` in the checkout that holds the hooks, then merge the following
-into its `.codex/hooks.json`, preserving any existing groups. This is the form `init` writes:
-replace both paths with the absolute paths of your `node` binary and the CLI's `dist/index.cjs`,
-and keep the trailing comment, which marks the hook as AgentMon's. For a linked worktree, put the
-hooks in the main checkout and follow the worktree steps above.
+Use `init --host codex` rather than writing the hooks by hand, where you can.
+For manual wiring in an ordinary checkout, run `agentmonitors init --enable-only` there, then merge
+the following into `.codex/hooks.json`, preserving any existing groups. This is the form `init`
+writes: replace both paths with the absolute paths of your `node` binary and the CLI's
+`dist/index.cjs`, and keep the trailing comment, which marks the hook as AgentMon's. For a linked
+worktree, put the hooks in the main checkout and follow the worktree steps above.
 
 ```json
 {
