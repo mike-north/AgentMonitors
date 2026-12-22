@@ -1744,7 +1744,7 @@ to treat plugin-owned `sourceState` as opaque JSON.
 Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and
 `libs/core/src/runtime/persisted-json-isolation.test.ts`.
 
-Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/storage/schema.ts` — `monitorState` table (lines 98–105).
+Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState`; `libs/core/src/storage/schema.ts` — `monitorState`.
 
 ### 3.1 Local data permission model — the local trust boundary (_current_)
 
@@ -1978,19 +1978,19 @@ Verified: `libs/core/src/runtime/types.ts` — `defaultNotifyConfigForUrgency()`
 
 For `throttle`: the first observation after any suppression window emits immediately; further observations inside the suppression window are dropped; `suppressedUntil` is updated from the emitted observation time.
 
-Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle branch (lines 523–536).
+Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle branch.
 
 ### 4.3 Debounce semantics
 
 For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation (§4.1) and policy edits (§4.6) may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
 
-Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush path (lines 499–508) and accumulation paths (lines 540–561).
+Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush and accumulation paths.
 
 For example, a source returning at 12:00:05.123 with a 15-second debounce has a natural deadline of 12:00:20.123, regardless of when its tick began. `poll-admission.test.ts` checks delayed acquisition, the deadline, and reopening the store.
 
 The pending debounce state uses the `PendingDebounceState` shape: `{ observations: StoredObservationEnvelope[]; dueAt: string }`.
 
-Verified: `libs/core/src/runtime/types.ts` — `PendingDebounceState` (lines 137–140).
+Verified: `libs/core/src/runtime/types.ts` — `PendingDebounceState`.
 
 ### 4.4 Scheduled-rollup Pace mode (_current_)
 
