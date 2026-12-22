@@ -1,5 +1,6 @@
 /** Execute finite, self-bounding command observations with optional durable ownership and shutdown cancellation. */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { Socket } from 'node:net';
 import path from 'node:path';
 import { Duplex } from 'node:stream';
@@ -129,6 +130,28 @@ interface CommandState {
    * pre-failure keyed baseline.
    */
   keyedSnapshot?: KeyedSnapshot;
+  /**
+   * {@link targetIdentity} of the command that produced the baseline. Absent in
+   * state written before it was recorded, which is compared as it stands.
+   */
+  target?: string;
+}
+
+/**
+ * A digest of what a monitor runs, so that one command's output is never
+ * compared with another's (003 §11.4). Hashed because argv can carry secrets.
+ * `env` is left out: its values are never persisted (003 §11.1).
+ */
+function targetIdentity(scope: ScopeConfig): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        scope.command,
+        scope.cwd ?? null,
+        scope.collection ?? null,
+      ]),
+    )
+    .digest('hex');
 }
 
 interface ExecResult {
@@ -1271,6 +1294,8 @@ async function observeCommand(
       truncated: prev?.truncated ?? false,
       health: 'failing',
       baselined: prev?.baselined ?? false,
+      // The kept baseline still belongs to the command that produced it.
+      ...(prev?.target ? { target: prev.target } : {}),
       // Carry the keyed baseline forward untouched so recovery diffs against it.
       ...(prev?.keyedSnapshot ? { keyedSnapshot: prev.keyedSnapshot } : {}),
     };
@@ -1290,13 +1315,17 @@ async function observeCommand(
   // ---- Successful execution path ----------------------------------------------
   const result = outcome.result;
   const recovered = prev?.health === 'failing';
-  const hadBaseline = prev?.baselined ?? false;
   const execution: ObservationExecution = {
     failed: isFailingExit(scope.strategy, result.exitCode),
     exitCode: result.exitCode,
     stdoutExcerpt: result.stdout.slice(0, EXCERPT_CHARS),
     stderrExcerpt: result.stderrTail.slice(-EXCERPT_CHARS),
   };
+  const target = targetIdentity(scope);
+  // A baseline taken for a different command is not one for this command.
+  const hadBaseline =
+    (prev?.baselined ?? false) &&
+    (prev?.target === undefined || prev.target === target);
 
   const observations: Observation[] = [];
   // A failing → ok edge always emits the recovery health observation (003 §11.5).
@@ -1339,6 +1368,7 @@ async function observeCommand(
       health: 'ok',
       baselined: true,
       keyedSnapshot: result2.snapshot,
+      target,
     };
     return { observations, nextState, execution };
   }
@@ -1349,6 +1379,7 @@ async function observeCommand(
     truncated: result.truncated,
     health: 'ok',
     baselined: true,
+    target,
   };
 
   // The output-changed observation requires a real pre-failure/prior baseline to
@@ -1383,6 +1414,7 @@ function failingObservation(
     objectKey: scope.objectKey,
     queryScope: { command: scope.objectKey },
     changeKind: 'modified',
+    health: 'failing',
   };
 }
 
@@ -1395,6 +1427,7 @@ function recoveredObservation(scope: ScopeConfig): Observation {
     objectKey: scope.objectKey,
     queryScope: { command: scope.objectKey },
     changeKind: 'modified',
+    health: 'recovered',
   };
 }
 

@@ -83,8 +83,8 @@ agentmonitors init my-first-monitor
 # creates .claude/monitors/my-first-monitor/MONITOR.md
 ```
 
-Edit it. The frontmatter says **what to watch**; the Markdown body is the instruction your agent
-receives when it fires:
+Edit it. The frontmatter says **what to watch**; the Markdown body says what your agent should do
+when it fires:
 
 ```yaml
 ---
@@ -101,8 +101,15 @@ or dependencies, and update any documentation that references the changed config
 
 The monitor's **ID is its folder name** (`my-first-monitor`) — or the filename for a flat monitor. A
 monitor needs only a `watch:` block
-and a body — everything else is optional. Add `urgency: high` when you want a change to **interrupt**
-the agent mid-session; the default (`normal`) surfaces it at the next natural turn boundary.
+and a body — everything else is optional. `urgency` decides what the agent gets on an ordinary turn:
+
+| `urgency`          | On an ordinary turn                                                       |
+| ------------------ | ------------------------------------------------------------------------- |
+| `high`             | The change and your body text, after a 15 s settle                        |
+| `normal` (default) | A generic reminder that changes are pending, without your body text       |
+| `low`              | Nothing; it appears in the recap when the session is compacted or resumed |
+
+Set `urgency: high` when the agent should act on the body as soon as the change is seen.
 
 That's it. With the project enabled and the plugin installed, the agent gets told when your config
 files change. For a complete, copy-pasteable walkthrough that proves delivery end to end, see
@@ -149,10 +156,14 @@ You don't need an agent to use the watcher. The daemon and query commands work o
 for scripts, CI, or just seeing what changed:
 
 ```bash
-agentmonitors daemon run      # long-running: tick on an interval and serve queries
+agentmonitors daemon run --reap-after-ms 0   # long-running: tick on an interval and serve queries
 agentmonitors daemon once     # single tick (good for CI / cron)
 agentmonitors events list --session <session-id> --unread   # inspect a session's pending events
 ```
+
+By default the daemon stops itself after 5 minutes with no agent session or channel attached (the
+_idle reap_), so standalone use needs `--reap-after-ms 0` to keep it up. It also polls every 30
+seconds: for a monitor with a shorter `interval`, pass a matching `--poll-ms`.
 
 To keep a daemon running under systemd or launchd, see
 [Run a persistent daemon](https://agentmonitors.io/docs/persistent-daemon).

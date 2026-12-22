@@ -11,6 +11,18 @@ export interface AdmissionScope {
 /** @internal */
 export type AdmissionIdentity = symbol;
 
+/**
+ * What a monitor had admitted at one moment, such as the start of a poll. Each
+ * part precedes anything observed later, whatever the clock says (002 §1.1.7).
+ * @internal
+ */
+export interface PrecedingWork {
+  /** The last committed event's sequence. */
+  readonly eventSequence: number;
+  /** The latest observation time held for each object. */
+  readonly heldMs: ReadonlyMap<string, number>;
+}
+
 /** @internal */
 export interface DeferredPoll {
   readonly monitor: MonitorDefinition;
@@ -18,6 +30,7 @@ export interface DeferredPoll {
   readonly acquiredAtMs: number;
   /** The serialized baseline captured before calling the source. */
   readonly expectedSourceState: string;
+  readonly precedingWork: PrecedingWork | undefined;
   readonly result: ObservationResult;
   readonly ephemeralSessionId?: string;
 }

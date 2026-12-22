@@ -65,6 +65,10 @@ files, as verified on the opened descriptor. A FIFO without a writer is rejected
 without waiting for a writer. This does not bound filesystem operations on a
 stalled mount. Verified: `libs/core/src/parser/scan-monitors.test.ts`.
 
+Frontmatter is YAML only (**current**). The opening line MUST be `---`, optionally
+followed by `yaml` or `yml`. Any other language marker is rejected without
+evaluating the block, because definitions are read before a workspace opts in.
+
 Before YAML parsing, monitor content (frontmatter and body together) MUST be at
 most **1,048,576 UTF-8 bytes**. File reads are bounded to that limit plus one byte,
 so file growth cannot bypass admission. Direct `parseMonitorFile` calls and asynchronous
@@ -132,6 +136,13 @@ Each monitor frontmatter object **MUST** contain:
 
 > Verified: `libs/core/src/schema/monitor-schema.ts` — the `monitorFrontmatterSchema` Zod object requires only `watch`; `urgency`, `name`, `notify`, `tags`, `shape`, and `payload` are optional. An omitted `urgency` flattens to the degenerate band `normal..normal` (i.e. `urgency: 'normal'`, `urgencyMax: 'normal'`) in the frontmatter transform, so the minimal valid monitor is a `watch:` block plus a body (`libs/core/src/schema/monitor-schema.test.ts` — "defaults a missing urgency to normal"). The `shape` and `payload` fields are **current** (G15): `shapeSchema`/`payloadSchema` accept the §5.1/§5.2 authoring surface and reject malformed CEL/jq transforms (`libs/core/src/schema/monitor-schema.test.ts`). `baseline-strategy` is also **current** (G13) — an optional `z.enum(['incremental', 'net'])` defaulting to `net` (see [§3.7](#37-baseline-strategy-current)).
 
+**Unknown keys (_current_).** A top-level key outside this table, or a `watch` key that the
+source's `scopeSchema` does not declare, **SHOULD** be reported as a warning naming the key, with
+a suggestion when a known key is close. It is a warning, not an error: nothing reads the key, and
+existing definitions that carry one keep running. `watch.type` and `watch.interval` are always
+known, as are `watch.cron` and `watch.timezone` for `schedule`. Watch keys are not judged when the
+schema declares no properties or sets `additionalProperties`, which then decides.
+
 ### 3.1 `watch`
 
 The `watch` block is the authoring surface for _what to observe_. It **MUST** be an object with a `type` key; source configuration is carried flat alongside `type`.
@@ -161,8 +172,15 @@ Each field accepts values, inclusive ranges, wildcards, and comma-separated list
 apply to a wildcard or range and start at the bottom of that wildcard or range. All five fields
 must match. The parser rejects invalid field bounds, steps, and time zones.
 
+A cron that can never fire **MUST** be rejected, in `cadence.cron`, legacy `watch.cron`, and a
+rollup `window` alike: a field that matches no value, or day-of-month and month fields that name
+no calendar date (`0 0 30 2 *`). February 29 counts as a date.
+
 When `cadence` is absent, the runtime accepts the legacy `watch.interval` duration. The
-`schedule` source's legacy `watch.cron` and optional `watch.timezone` still work. Legacy cron
+`schedule` source's legacy `watch.cron` and optional `watch.timezone` still work. A `schedule`
+monitor **MUST** have a cron in `cadence.cron` or `watch.cron`, or an explicit interval in
+`cadence.interval` or `watch.interval`; a bare schedule is rejected with a message showing where the
+cron goes. Legacy cron
 takes precedence over a coexisting `watch.interval` and preserves its original matching rules.
 Other sources keep their own `watch.cron` and `watch.timezone` scope attributes. A string
 `watch.timezone` must be a recognized IANA zone when the source schema declares that property.

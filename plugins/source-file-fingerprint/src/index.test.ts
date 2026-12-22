@@ -1,10 +1,13 @@
+import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -15,6 +18,7 @@ import {
   claudeCodeAdapter,
   createDb,
   validateScope,
+  type Observation,
 } from '@agentmonitors/core';
 import source, {
   hasFileFingerprintMatches,
@@ -312,6 +316,134 @@ describe('source-file-fingerprint', () => {
 
   // Ergonomic shorthand: a single pattern may be written as a bare string
   // (003 §3 — `globs` accepts a string or an array of strings).
+  describe('entries that cannot be read as a file (issue #870)', () => {
+    async function baseline(dir: string) {
+      const config = { globs: ['**/*'], cwd: dir };
+      const first = await source.observe(config, { now: new Date() });
+      return async (previousState: unknown = first.nextState) =>
+        source.observe(config, { now: new Date(), previousState });
+    }
+
+    function kinds(result: { observations: Observation[] }, dir: string) {
+      return result.observations
+        .map((o) => [
+          path.relative(dir, o.objectKey ?? ''),
+          (o as { changeKind?: unknown }).changeKind,
+        ])
+        .sort();
+    }
+
+    it('reports a tracked dangling symlink as deleted and keeps watching', async () => {
+      const dir = makeTempDir();
+      const target = path.join(makeTempDir(), 'target.md');
+      writeFileSync(target, 'linked');
+      writeFileSync(path.join(dir, 'a.md'), 'one');
+      symlinkSync(target, path.join(dir, 'link.md'));
+      const observe = await baseline(dir);
+
+      rmSync(target);
+      writeFileSync(path.join(dir, 'a.md'), 'two');
+      const result = await observe();
+
+      expect(kinds(result, dir)).toEqual([
+        ['a.md', 'modified'],
+        ['link.md', 'deleted'],
+      ]);
+      expect((await observe(result.nextState)).observations).toEqual([]);
+    });
+
+    it('skips a symlink loop', async () => {
+      const dir = makeTempDir();
+      writeFileSync(path.join(dir, 'a.md'), 'one');
+      symlinkSync('loop.md', path.join(dir, 'loop.md'));
+      const observe = await baseline(dir);
+
+      writeFileSync(path.join(dir, 'a.md'), 'two');
+
+      expect(kinds(await observe(), dir)).toEqual([['a.md', 'modified']]);
+    });
+
+    it('reports a tracked file replaced by a socket as deleted', async () => {
+      const dir = makeTempDir();
+      writeFileSync(path.join(dir, 'a.md'), 'one');
+      writeFileSync(path.join(dir, 's'), 'file');
+      const observe = await baseline(dir);
+
+      rmSync(path.join(dir, 's'));
+      writeFileSync(path.join(dir, 'a.md'), 'two');
+      const server = createServer();
+      await new Promise<void>((resolve) => {
+        server.listen(path.join(dir, 's'), resolve);
+      });
+      try {
+        expect(kinds(await observe(), dir)).toEqual([
+          ['a.md', 'modified'],
+          ['s', 'deleted'],
+        ]);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('skips a FIFO instead of blocking on it', async () => {
+      const dir = makeTempDir();
+      writeFileSync(path.join(dir, 'a.md'), 'one');
+      execFileSync('mkfifo', [path.join(dir, 'pipe')]);
+
+      const result = await source.observe(
+        { globs: ['**/*'], cwd: dir },
+        { now: new Date() },
+      );
+
+      expect(
+        Object.keys(
+          (result.nextState as { fingerprints: object }).fingerprints,
+        ),
+      ).toEqual([path.join(dir, 'a.md')]);
+    });
+
+    // Linux file systems accept arbitrary bytes in a name; macOS rejects them.
+    it.runIf(process.platform === 'linux')(
+      'skips a name that is not valid UTF-8',
+      async () => {
+        const dir = makeTempDir();
+        writeFileSync(path.join(dir, 'a.md'), 'one');
+        writeFileSync(
+          Buffer.concat([Buffer.from(`${dir}/bad-`), Buffer.from([0xff])]),
+          'x',
+        );
+        const observe = await baseline(dir);
+
+        writeFileSync(path.join(dir, 'a.md'), 'two');
+
+        expect(kinds(await observe(), dir)).toEqual([['a.md', 'modified']]);
+      },
+    );
+
+    // Root reads a mode-000 file, so the permission error cannot be provoked.
+    it.skipIf(process.getuid?.() === 0)(
+      'fails the observation on a permission error rather than reporting deleted',
+      async () => {
+        const dir = makeTempDir();
+        writeFileSync(path.join(dir, 'a.md'), 'one');
+        const observe = await baseline(dir);
+
+        chmodSync(path.join(dir, 'a.md'), 0o000);
+
+        await expect(observe()).rejects.toThrow('EACCES');
+      },
+    );
+
+    it('does not count a dangling symlink as a match', async () => {
+      const dir = makeTempDir();
+      symlinkSync('nowhere', path.join(dir, 'link.md'));
+
+      expect(await hasFileFingerprintMatches({ globs: ['*.md'] }, dir)).toBe(
+        false,
+      );
+    });
+  });
+
   describe('globs string shorthand (003 §3)', () => {
     it('accepts a single glob written as a bare string and detects changes', async () => {
       const dir = makeTempDir();

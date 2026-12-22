@@ -633,14 +633,15 @@ describe('which spans supersede a debounce refusal (#575)', () => {
     await expectCleared(f);
   });
 
-  it('a newer sibling materialized directly, ahead of a later escalation flush, supersedes a refusal made with nothing held', async () => {
+  it('a newer sibling materialized directly, after flushing the held batch, supersedes a refusal made with nothing held', async () => {
     const f = fixture(
       '',
       [
         () => [],
         // With no authored notify, an escalated Bad is held by the default
         // high debounce and refused with nothing held. E2 is held, N (normal)
-        // materializes directly, and E3 flushes [E2, E3]. N is newer than Bad.
+        // flushes it and materializes directly after it (issue #883), and E3
+        // is held anew. N is newer than Bad.
         () => [
           {
             ...obs('Bad', { key: 'K', payload: bigint() }),
@@ -658,7 +659,7 @@ describe('which spans supersede a debounce refusal (#575)', () => {
     expect(span.erroredObservations).toEqual([
       { monitorId: MONITOR_ID, message: refusalText('Bad', 'debounce') },
     ]);
-    expect(f.eventSummaries()).toEqual(['N', 'E2', 'E3']);
+    expect(f.eventSummaries()).toEqual(['E2', 'N']);
     await expectCleared(f);
   });
 });

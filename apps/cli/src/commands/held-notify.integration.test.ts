@@ -36,8 +36,9 @@ async function fixture(strategy: 'debounce' | 'rollup') {
   const db = path.join(workspace, 'db.sqlite');
   mkdirSync(path.dirname(definition), { recursive: true });
   writeFileSync(path.join(workspace, 'watched.txt'), 'baseline');
-  // February 31 never opens a rollup window; debounce stays settled far beyond
-  // the test lifetime. Both let diagnosis observe a stable accepted batch.
+  // A February 29 rollup window will not open during a test run (the cron must
+  // name a real date to be accepted); debounce stays settled far beyond the
+  // test lifetime. Both let diagnosis observe a stable accepted batch.
   const valid = `---
 name: Held files
 watch:
@@ -48,7 +49,7 @@ watch:
 urgency: normal
 notify:
   strategy: ${strategy}
-${strategy === 'debounce' ? '  settle-for: 1h' : "  window: '0 0 31 2 *'"}
+${strategy === 'debounce' ? '  settle-for: 1h' : "  window: '0 0 29 2 *'"}
 ---
 Inspect the changed file.
 `;
@@ -165,7 +166,7 @@ Inspect the changed file.
         definition,
         valid
           .replace('settle-for: 1h', 'settle-for: 1s')
-          .replace("window: '0 0 31 2 *'", "window: '* * * * *'"),
+          .replace("window: '0 0 29 2 *'", "window: '* * * * *'"),
       ),
     stop,
   };

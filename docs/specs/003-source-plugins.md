@@ -109,6 +109,7 @@ Each `Observation` **MAY** include the following fields (verified: `libs/core/sr
 | `queryScope`   | `Record<string, string \| string[]>?` | Source-defined query metadata used for read-time scoping.                                                                                                                                                                                                                 |
 | `changeKind`   | `ChangeKind?`                         | The lifecycle transition this observation reports (see below).                                                                                                                                                                                                            |
 | `salience`     | `Urgency?`                            | Source-classified per-observation salience (`low` \| `normal` \| `high`).                                                                                                                                                                                                 |
+| `health`       | `'failing' \| 'recovered'?`           | Set when the observation reports the source's own health instead of content (§11.5). The runtime does not shape or gate it ([002 §1.1.6](./002-runtime-delivery.md)).                                                                                                     |
 | `snapshot`     | `unknown?`                            | Point-in-time snapshot metadata captured at fire time.                                                                                                                                                                                                                    |
 
 `ChangeKind` is a **source-agnostic** vocabulary so consumers reason about change uniformly across
@@ -482,14 +483,21 @@ would attempt to `fs.readFile` that directory entry and crash with `EISDIR`. The
 This applies identically to `ignore` patterns. However, `nodir` is `lstat`-based: a symlink whose
 target is a directory (e.g. `docs/generated -> ../build/docs`) reports as a symlink, not a
 directory, so it survives `nodir` and would still reach `fs.readFile` and crash with the same
-`EISDIR`. The second layer, a `stat`-based (i.e. symlink-following) directory check, runs
-immediately before hashing each surviving path and skips it if the real target is a directory. Only
+`EISDIR`. The second layer, a `stat`-based (i.e. symlink-following) regular-file check, runs
+immediately before hashing each surviving path and skips it if the real target is not a regular file. Only
 with both layers does the source never crash with `EISDIR` on a directory-shaped glob match.
 Verified: `plugins/source-file-fingerprint/src/index.ts` (`expandGlob` for the `nodir` layer;
-`isDirectory` for the follow-symlink layer) and `plugins/source-file-fingerprint/src/index.test.ts`,
+`entryKind` for the follow-symlink layer) and `plugins/source-file-fingerprint/src/index.test.ts`,
 describe block "directory entries in glob matches (issue #377)" — tests "fingerprints only files
 under docs/\*\*, never the directory itself", "ignores directory entries matched by an ignore glob
 the same way", and "skips a symlink whose target is a directory, without crashing".
+
+**Only regular files are sampled** (_current_, issue #870). A matched entry that cannot be read as
+a file is skipped, and the other files are still observed: a dangling or looping symlink, a socket,
+a FIFO or device, and a name that is not valid UTF-8. A permission error (`EACCES`, `EPERM`) is not
+a skip: it still fails the whole observation, so the prior fingerprints are kept and nothing is
+reported `deleted`. Verified: `plugins/source-file-fingerprint/src/index.test.ts`, "entries that
+cannot be read as a file".
 
 If a run matches zero files — including a glob that matches **only** directory entries, e.g.
 `empty-dir/**` on a directory with no files in it — the source returns no observations and sets
@@ -523,8 +531,8 @@ retry or settling timer. A stable empty or partial file is legitimate input: thi
 infer a writer's future intent, and does not promise atomicity against undetectable concurrent
 writes. Verified: `plugins/source-file-fingerprint/src/read-consistency.test.ts`.
 
-**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount or a FIFO
-with no writer. The daemon therefore runs this source's observation in a killable child
+**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount, and a
+matched file can be replaced by a FIFO between its type check and its read. The daemon therefore runs this source's observation in a killable child
 ([008 §3.4](./008-reliability-process-hygiene.md)). The child calls the package's exported
 `observeFileFingerprint()`, which is the source's `observe()` plus a progress callback after each
 glob or ignore expansion, each matched file's sample and each departed file's existence check. The
@@ -544,9 +552,10 @@ After the baseline run, the source classifies every observed transition and sets
 
 - **`created`** — a glob-matched path with no prior fingerprint (a new file after baseline).
 - **`modified`** — a matched path whose hash changed (the original behavior).
-- **`deleted`** — a previously-tracked path that is **gone from disk** (a `stat` of the absolute
-  path fails). Information is lost.
-- **`descoped`** — a previously-tracked path that **still exists on disk** but is no longer matched
+- **`deleted`** — a previously-tracked path that can no longer be read as a file: it is **gone from
+  disk** (a `stat` of the absolute path reports it missing), or it is now a dangling or looping
+  symlink, a directory, a socket or another non-regular entry (§3.2). Information is lost.
+- **`descoped`** — a previously-tracked path that **is still a file on disk** but is no longer matched
   by the globs (only reachable when the monitor's `globs` are edited). No information is lost; the
   file is simply no longer observed.
 
@@ -995,6 +1004,25 @@ For example, `{"items":[{"b":2,"a":1}]}` and `{"items":[{"a":1,"b":2}]}` compare
 Changing `[1,2]` to `[2,1]` counts as a change. Core verifies these ordering rules in
 `libs/core/src/observation/json-comparison.test.ts`.
 
+**Reading the body** (_current_, issue #892). `api-poll` chooses the encoding in this order, and drops
+a byte-order mark:
+
+1. A UTF-8 or UTF-16 byte-order mark decides.
+2. A body that is valid UTF-8 is read as UTF-8, even when its label says otherwise, because a wrong
+   label can map different text to the same characters. Bodies labelled UTF-16 or ISO-2022-JP that
+   contain NUL or escape bytes, respectively, keep their label.
+3. Otherwise the charset in `Content-Type` decides, and UTF-8 when it is missing or unknown.
+
+`json-diff`, keyed collections (§12) and the runtime's structural `diffText` compare an integer
+literal that a number cannot hold by its digits, so `9007199254740992` and `9007199254740993`
+differ and are distinct collection keys. Other numbers compare by value, so `1`, `1.0` and `1e0`
+are equal; non-integer literals keep double precision. A body equal to the saved one is not parsed for
+comparison, and only a body with a run of 16 or more digits takes the slower exact parse. State saved
+by an earlier version, which read every body as UTF-8 and rounded large keys, is compared with the
+new body read the same way, so only a difference in content is reported.
+`command-poll` change detection still rounds large integers (_target_: the same rule). Verified:
+`plugins/source-api-poll/src/index.test.ts`, "reading response bodies".
+
 **`json-diff` renders a structural `diffText`, not a text line diff (issue #437).** This `strategy`
 value is read by the runtime's diff renderer (the source-agnostic `change-detection.strategy` this
 row and §11.3 describe) to choose how `diffText` is rendered, not only whether a change occurred:
@@ -1075,6 +1103,13 @@ When a change is detected, the source emits one observation (verified: `plugins/
 
 This treats the polled URL as the source-defined object identity (SP3).
 
+At `high` urgency, a change with no diff yet (the first one after the source baseline) delivers the
+response body as the new value ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)).
+
+> **Warning:** at `high` urgency the start of the response body is shown verbatim to the agent and
+> recorded in the host transcript, including fields that never change. Do not point a `high` monitor
+> at an endpoint that returns credentials.
+
 **Note:** Unlike `file-fingerprint`, `api-poll` always sets `snapshotText` to the response body without a binary check. The `snapshot` field records `bodyLength` and `strategy` rather than full body content.
 
 ### 4.5 Stateful behavior
@@ -1084,6 +1119,14 @@ This treats the polled URL as the source-defined object identity (SP3).
 against `context.previousState` and emit an observation only when `hasChanged` returns `true`.
 
 A **non-2xx** response is not a valid baseline for body-diffing strategies — see §4.8.
+
+**A baseline belongs to one target** (_current_, issue #890). `nextState` also records a digest of
+what is watched: `url`, `method`, whether the strategy is `status-code` (which stores no body), and
+the `collection` block; in composite mode (§2.6), `method` and the parts' ids and URLs. When it
+differs, the next successful call takes a new baseline and emits nothing. `auth`, `headers` and
+`timeout` are not part of it, so rotating a credential does not discard a change; a token carried in
+the URL itself is part of the URL. State saved before the digest was recorded is compared as before,
+and records it. Verified: `plugins/source-api-poll/src/index.test.ts`, "editing what is watched".
 
 ### 4.8 Non-2xx responses → errored observation
 
@@ -1324,10 +1367,11 @@ cadence:
 ```
 
 Optional source field: `label` (string). The source emits a tick when called. Its monitor
-can set an interval or cron through `cadence`, and defaults to a five-minute interval. Legacy
-`watch.cron` and `watch.timezone` remain supported by the runtime and carry through to
-the historical observation metadata. A `cadence` block takes precedence over them. `init
---type schedule` scaffolds the `cadence` form.
+**MUST** set a cron, through `cadence.cron` or the legacy `watch.cron`, or an explicit interval,
+through `cadence.interval` or the legacy `watch.interval`
+([001 §3.1](./001-monitor-definition.md#31-watch)). Legacy `watch.cron` and `watch.timezone`
+remain supported by the runtime and carry through to the historical observation metadata. A
+`cadence` block takes precedence over them. `init --type schedule` scaffolds the `cadence` form.
 
 ### 5.2 Behavior
 
@@ -1397,8 +1441,16 @@ On subsequent calls, the source:
 3. Emits one `Observation` per changed file:
    - `objectKey`: the file path (relative, as reported by git)
    - `changeKind`: `created` (status `A` or `C`), `modified` (status `M`, `R`, `T`), or `deleted` (status `D`)
-   - `title`/`summary`: `"Incoming change: <path> (<changeKind>)"`
-   - `payload`: `{ path, status, fromRef, toRef }`
+   - `title`: `"Git ref change: <path> (<changeKind>)"`. The wording MUST NOT say or imply that
+     someone else made the change (§6.4).
+   - `summary`: `"<title> in latest step <from7>..<to7>: <sha> <subject> (<author>); ..."`, listing the commits
+     in `<previousRef>..<currentRef>` that touch the file, newest first, at most 3, followed by
+     `; and N more` when there are more. When there are none (for example after a reset backwards),
+     or `git log` fails, the text after the range is `no new commits for this file`.
+   - `payload`: `{ path, status, fromRef, toRef, commits }`, where `commits` is the listed
+     `{ sha, author, subject }` entries. Author and subject are repository-authored text: control
+     and format characters are replaced by spaces and each is cut at 72 characters. Both are
+     unverified: `author` is whatever name the commit records, not a checked identity.
    - `queryScope`: `{ path: <file-path> }`
    - `snapshotText`: new file content (via `git show <toRef>:<path>`) for `created`/`modified` when the file is text (not binary); absent for `deleted` and binary files
 4. Returns `nextState: { ref: currentRef }`.
@@ -1407,9 +1459,23 @@ On subsequent calls, the source:
 
 The resumption token is the last-seen commit SHA. If the daemon is offline across multiple commits, the next `observe()` call diffs from the stored SHA to the current HEAD — the net diff across all missed commits is reported in a single batch. This is deliberate (PP6).
 
+**Commit context after catch-up.** The range and commit list in `summary` and `payload` describe the
+most recent observed step for that file, which is why `summary` says `latest step`. When a session
+has several unread events for one file, default `net` delivery
+([002 §9.2.1](./002-runtime-delivery.md#921-per-monitor-diff-delivery-granularity)) delivers the
+newest event, and its `Changes:` diff can span several steps (from what the session last saw), while
+its `summary` and `payload` still cover only the latest step. Earlier steps' commits are not listed
+there.
+
+`author` and `subject` are unverified repository text (§6.2).
+
 ### 6.4 v1 scope boundary
 
-`incoming-changes` v1 fires on **any** ref advance touching `paths` — a pull, merge, fast-forward, or a local commit. Filtering to "only others' changes / only on fetch-merge" is a planned later refinement, not v1. A non-fast-forward advance (rebase, force-push) yields a meaningful net `git diff <prev>..<current>` and will not crash.
+`incoming-changes` v1 fires on **any** movement of the tracked ref that changes the content under
+`paths`: a pull, merge or fast-forward, your own local commit, and a reset backwards. With `branch`
+omitted the tracked ref is `HEAD`, so checking out a different commit or branch also fires. With
+`branch` naming a branch, a checkout does not move it and does not fire. The source compares the two
+commits' content and does not determine who made a change. Filtering to "only others' changes / only on fetch-merge" is a planned later refinement, not v1. A non-fast-forward advance (rebase, force-push) yields a meaningful net `git diff <prev>..<current>` and will not crash.
 
 `incoming-changes` is a local commit-graph source, not a remote-ahead detector. It observes the ref
 as resolved in the workspace; it does not contact remotes and therefore does not notice upstream
@@ -1436,9 +1502,11 @@ with `git ls-remote origin refs/heads/<branch>` (§11.8).
 
 - The exact error message is:
 
-  > incoming-changes: could not resolve the configured ref to a commit. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.
+  > incoming-changes: could not resolve the configured ref "<ref>" to a commit in "<repository>". Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.
 
-  This static single-line message contains no raw child stderr or interpolated configuration.
+  `<ref>` is the configured `branch` (`HEAD` when omitted) and `<repository>` is the absolute form
+  of `cwd`. Each is cut at 160 characters and JSON-quoted, with remaining control, format and line
+  separator characters escaped, so the message stays on one line. It contains no raw child stderr.
   The runtime isolates it as `errored`, keeps the last-good source and notify state, and retries
   automatically. It emits no synthetic source event. On recovery, diff from the last-good SHA;
   if no baseline ever succeeded, establish the first baseline without emitting the existing tree.
@@ -1573,6 +1641,11 @@ Source-level tests SHOULD verify:
 managers) can be monitored purely through `MONITOR.md` config, with **zero domain-specific source
 code in this repo** (non-goal reaffirmed from #81). The driving example is a local productivity CLI
 (`ofocus today --json`), but nothing below is specific to it.
+
+> **Warning:** at `high` urgency the start of the command's stdout is shown verbatim to the agent
+> and recorded in the host transcript
+> ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)). Do not use a `high` monitor on a command
+> that prints credentials.
 
 ### 11.1 Scope
 
@@ -1944,6 +2017,16 @@ Mirrors `api-poll` (§4.4–4.5):
 `{ stdout, exitCode }` as `nextState` and emits nothing; subsequent executions diff against
 `context.previousState` under the configured strategy.
 
+At `high` urgency, a change with no diff yet (the first one after the source baseline) delivers the
+observed stdout as the new value ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)).
+
+**A baseline belongs to one command** (_current_, issue #890). The state also records a digest of
+`command`, `cwd` as configured and the `collection` block. When it differs, the next successful run
+takes a new baseline and reports no output change; the health edges of §11.5 are unaffected. `env` is
+not part of it, because its values are never persisted (§11.1). State saved before the digest was
+recorded is compared as before, and records it. Verified:
+`plugins/source-command-poll/src/index.test.ts`, "editing what is watched".
+
 ### 11.5 Failure semantics (fail-open as a health signal)
 
 An **execution failure** is: spawn failure (`ENOENT`, `EACCES`, …), lifetime-bound arming failure, shutdown cancellation, or `timeout` expiry. Per #81's
@@ -1958,6 +2041,8 @@ framing, a failure is information, not something to silently swallow — but it 
   - `failing → ok`: one observation, `title: "Command recovered: <objectKey>"`. If the recovery
     result also differs from the pre-failure baseline under the configured strategy, the ordinary
     output-changed observation is emitted **as well** (two observations on that tick).
+- Both observations **MUST** set `health` (`'failing'` or `'recovered'`), so the monitor's `shape` and
+  `payload` transform, which are written for the command's output, do not apply to them.
 - A failing first run establishes **no baseline**; the first successful run after it baselines
   silently as usual.
 
