@@ -3491,6 +3491,18 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 5. Handles `SIGINT` and `SIGTERM` to stop cleanly
 6. Refuses to start if the socket is already in use (another daemon is running)
 
+**Socket ownership and shutdown (_current_, issue #871).** A stopping daemon removes its socket once,
+in the same step that closes the server, and only while the path still names the file it bound
+(device and inode). It never unlinks the path again, so a successor that binds while the old
+process finishes its last tick keeps its socket. Because Node unlinks the path it bound when a server
+closes, whatever is there by then, the daemon binds a short temporary name in the socket's directory
+and renames it to the socket path, under the startup lock. An IPC `stop` closes the server at once; a
+signal closes it when the run loop ends. From that step, connections have 1 second to receive
+replies in flight (the reply to `stop` included) and are then destroyed, so a silent client cannot
+keep the process alive. A request still unanswered at that point ends without a reply. Verified by
+`apps/cli/src/commands/daemon-socket-ownership.integration.test.ts` and the socket-ownership cases
+in `apps/cli/src/daemon-ipc.test.ts`.
+
 **Tick logging:** after each tick the loop logs a line when the tick emitted events **or** had one or more errored observations (§2.5); a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
 
 **Idle reaping:** after each tick the daemon counts sessions with `status === 'active'` in its

@@ -1,6 +1,7 @@
 /** Local daemon transport: bounded request admission, dispatch, and connection lifecycle. */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -47,6 +48,9 @@ import {
 import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
 
 export type { DaemonStatusResult } from './daemon-replies.js';
+
+/** How long a stopping daemon lets replies in flight reach their clients. */
+const SHUTDOWN_REPLY_GRACE_MS = 1_000;
 
 /** Socket arguments above this length are redirected to a shorter path. @internal */
 export const MAX_UNIX_SOCKET_PATH_LENGTH = 100;
@@ -310,6 +314,29 @@ function cleanupSocket(socketPath: string): void {
     const code = isErrnoException(error) ? String(error.code) : '';
     if (code !== 'ENOENT') throw error;
   }
+}
+
+/** The identity of the file at `socketPath`, or undefined when it is gone. */
+function socketFileIdentity(socketPath: string): string | undefined {
+  const stat = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false });
+  return stat && `${String(stat.dev)}:${String(stat.ino)}`;
+}
+
+/**
+ * A short sibling of `socketPath` to bind before renaming into place. Node
+ * unlinks the path it bound when a server closes, whatever is there by then, so
+ * the daemon binds a name nothing else uses and removes `socketPath` itself.
+ * The name is at most three bytes, so it fits whenever `socketPath` nearly does.
+ * The directory is kept as spelled, preserving the kernel's path traversal.
+ */
+function stagingSocketPath(socketPath: string): string {
+  const base = path.basename(socketPath);
+  const directory = socketPath.slice(0, socketPath.length - base.length);
+  let staged: string;
+  do {
+    staged = `${directory}~${randomBytes(2).toString('base64url').slice(0, 2)}`;
+  } while (staged === socketPath || existsSync(staged));
+  return staged;
 }
 
 /**
@@ -637,8 +664,15 @@ export function createDaemonServer({
     ? resolvePathIdentity(startupCliPathForTest)
     : undefined;
 
-  let serverClosed = false;
+  // The file this server published at `socketPath`, while it is listening.
+  let publishedIdentity: string | undefined;
+  let closing: Promise<void> | undefined;
+  const connections = new Set<net.Socket>();
   const server = net.createServer((socket) => {
+    connections.add(socket);
+    socket.once('close', () => {
+      connections.delete(socket);
+    });
     let buffer = Buffer.alloc(0);
     let byteLength = 0;
     // One connection admits one request, even when more frames arrive while
@@ -721,13 +755,12 @@ export function createDaemonServer({
 
       const stop = () => {
         onStop?.();
-        if (!serverClosed) {
-          serverClosed = true;
-          setImmediate(() => {
-            server.close();
-            cleanupSocket(socketPath);
+        // After the reply to this request has been written.
+        setImmediate(() => {
+          void shutdown().catch(() => {
+            // close() reports the same failure to the daemon's owner.
           });
-        }
+        });
       };
 
       // Dispatch validates params synchronously (Zod `.parse()` can
@@ -761,10 +794,60 @@ export function createDaemonServer({
     });
   });
 
-  server.on('close', () => {
-    serverClosed = true;
-    cleanupSocket(socketPath);
-  });
+  /**
+   * Remove the socket, stop accepting and end every connection, once. A
+   * successor may bind `socketPath` as soon as this starts, so the path is
+   * unlinked only here, and only while it still names this server's file.
+   * Replies in flight get a short grace; a silent client cannot hold shutdown.
+   */
+  function shutdown(): Promise<void> {
+    closing ??= new Promise((resolve, reject) => {
+      let unlinkError: Error | undefined;
+      try {
+        // The bound server still holds its inode, so no other file can have
+        // the same identity.
+        if (
+          publishedIdentity !== undefined &&
+          socketFileIdentity(socketPath) === publishedIdentity
+        )
+          cleanupSocket(socketPath);
+      } catch (error) {
+        unlinkError = error instanceof Error ? error : new Error(String(error));
+      }
+      publishedIdentity = undefined;
+      const grace = setTimeout(() => {
+        for (const socket of connections) socket.destroy();
+      }, SHUTDOWN_REPLY_GRACE_MS);
+      server.close((error) => {
+        clearTimeout(grace);
+        const failure = error ?? unlinkError;
+        if (failure) reject(failure);
+        else resolve();
+      });
+    });
+    return closing;
+  }
+
+  const bind = (target: string): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      // Bind under a restrictive (`0o077`) umask so the socket file is born
+      // `0600` instead of at the umask-default mode — closing the
+      // bind→chmod window in which the socket briefly sat world-connectable
+      // (issue #292 review). Node binds a Unix domain socket synchronously
+      // inside `listen()`, so the umask is still restricted when the socket
+      // file is created and is restored before the async 'listening'
+      // callback runs. The owner-only parent directory (§3.1) remains the
+      // load-bearing guard; `chmodSync` follows symlinks, so the umask +
+      // private directory — not the post-bind chmod — is what actually
+      // closes the race.
+      withRestrictedUmask(() => {
+        server.listen(target, () => {
+          server.off('error', reject);
+          resolve();
+        });
+      });
+    });
 
   return {
     async listen() {
@@ -792,40 +875,34 @@ export function createDaemonServer({
       }
 
       try {
-        // Probe the socket: a live daemon answers → keep it (no-clobber).
-        // A stale file (no listener) → safe to unlink so our bind succeeds.
-        const live = await probeSocket(socketPath);
-        if (!live) {
-          try {
-            unlinkSync(socketPath);
-          } catch (unlinkErr) {
-            const code = isErrnoException(unlinkErr)
-              ? String(unlinkErr.code)
-              : '';
-            if (code !== 'ENOENT') throw unlinkErr;
-          }
+        // Probe the socket: a live daemon answers → keep it (no-clobber) and
+        // report "already running". A stale file (no listener) is unlinked.
+        if (await probeSocket(socketPath)) {
+          throw Object.assign(
+            new Error(
+              `listen EADDRINUSE: address already in use ${socketPath}`,
+            ),
+            { code: 'EADDRINUSE' },
+          );
         }
-        // Attempt the actual bind.  If `live` is true we leave the socket alone
-        // and let bind fail with EADDRINUSE so the caller detects "already running".
-        await new Promise<void>((resolve, reject) => {
-          server.once('error', reject);
-          // Bind under a restrictive (`0o077`) umask so the socket file is born
-          // `0600` instead of at the umask-default mode — closing the
-          // bind→chmod window in which the socket briefly sat world-connectable
-          // (issue #292 review). Node binds a Unix domain socket synchronously
-          // inside `listen()`, so the umask is still restricted when the socket
-          // file is created and is restored before the async 'listening'
-          // callback runs. The owner-only parent directory (§3.1) remains the
-          // load-bearing guard; `chmodSync` follows symlinks, so the umask +
-          // private directory — not the post-bind chmod — is what actually
-          // closes the race.
-          withRestrictedUmask(() => {
-            server.listen(socketPath, () => {
-              server.off('error', reject);
-              resolve();
-            });
-          });
-        });
+        try {
+          unlinkSync(socketPath);
+        } catch (unlinkErr) {
+          const code = isErrnoException(unlinkErr)
+            ? String(unlinkErr.code)
+            : '';
+          if (code !== 'ENOENT') throw unlinkErr;
+        }
+        const staged = stagingSocketPath(socketPath);
+        await bind(staged);
+        try {
+          publishedIdentity = socketFileIdentity(staged);
+          renameSync(staged, socketPath);
+        } catch (error) {
+          publishedIdentity = undefined;
+          server.close();
+          throw error;
+        }
         // Re-assert owner-only on the just-bound socket (defense-in-depth on top
         // of the restricted-umask bind above), so other local users cannot
         // connect to the unauthenticated daemon even where the platform enforces
@@ -836,23 +913,7 @@ export function createDaemonServer({
         releaseStartupLock(socketPath);
       }
     },
-    close() {
-      return new Promise((resolve, reject) => {
-        if (serverClosed) {
-          cleanupSocket(socketPath);
-          resolve();
-          return;
-        }
-        server.close((error) => {
-          cleanupSocket(socketPath);
-          if (error) {
-            reject(error);
-            return;
-          }
-          resolve();
-        });
-      });
-    },
+    close: shutdown,
   };
 }
 

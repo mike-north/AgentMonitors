@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -927,6 +928,41 @@ describe('resolveSocketPath — explicit substitution warning (issue #337)', () 
     expect(writeSpy).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+describe.skipIf(process.platform === 'win32')(
+  'createDaemonServer close() — socket ownership',
+  () => {
+    it('leaves a file that replaced its socket', async () => {
+      const socketPath = tempSocketPath('replaced');
+      const server = createDaemonServer({
+        runtime: createRuntime(':memory:'),
+        socketPath,
+      });
+      await server.listen();
+      rmSync(socketPath);
+      writeFileSync(socketPath, 'successor');
+
+      await server.close();
+
+      expect(existsSync(socketPath)).toBe(true);
+    });
+
+    it('removes its own socket and leaves no staging file', async () => {
+      const socketPath = tempSocketPath('owned');
+      const server = createDaemonServer({
+        runtime: createRuntime(':memory:'),
+        socketPath,
+      });
+      await server.listen();
+      expect(readdirSync(path.dirname(socketPath))).toEqual(['owned.sock']);
+
+      await server.close();
+
+      expect(readdirSync(path.dirname(socketPath))).toEqual([]);
+    });
+  },
+);
 
 // ---------------------------------------------------------------------------
 // createDaemonServer: startup lock (stale-lock recovery, live-lock rejection) (#68)
