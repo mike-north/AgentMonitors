@@ -332,7 +332,7 @@ Interpret → Deliver → [React]`:
 - **Governs:** [002](./002-runtime-delivery.md) §6.3, §6.4, §7.1; [007](./007-agent-facing-interaction.md) §4.4;
   [005](./005-cli-reference.md) doctor; PP1, SP4 ([000](./000-principles.md)).
 - **Files (anticipated):**
-  - `libs/core/src/runtime/service.ts` (`reapDormantSessions`, ephemeral cancel);
+  - `libs/core/src/runtime/service.ts` (`sweepSessionLiveness`, ephemeral cancel);
   - `libs/core/src/runtime/store.ts`;
   - `libs/core/src/storage/schema.ts`;
   - `apps/cli/src/commands/{session,hook,channel,doctor}.ts`.
@@ -366,7 +366,7 @@ All test gaps tracked from [004 §3](./004-validation-testing.md) are now closed
 - **T3** — `validate` failure paths: closed alongside G2 (unknown-source + schema-violation
   integration tests).
 - **T4** — `schema generate` / `session list|close` CLI wiring: standalone CLI integration tests (`apps/cli/src/commands/cli.integration.test.ts` › `schema generate`,
-  `session list and close`).
+  `session lifecycle`).
 
 Gap ids and the marker convention are defined in [004 §3.0](./004-validation-testing.md);
 `scripts/spec-gap-drift.test.ts` fails if a gap listed here as closed still has a spec marker.
