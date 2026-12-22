@@ -4751,8 +4751,8 @@ export class AgentMonitorRuntime {
    * baseline and is never reported. `pending` monitors are still to be
    * observed; `failed` ones were attempted and recorded an error.
    *
-   * A monitor that the runtime cannot baseline promptly is in neither list: a
-   * rejected watch scope is never observed, a cron cadence observes only in
+   * A monitor that the runtime cannot baseline promptly is in neither list: an
+   * unregistered source or rejected watch scope is never observed, a cron cadence observes only in
    * its own minute, and a push watcher yields when its source chooses.
    * Ephemeral monitors are not listed. Read-only.
    */
@@ -4766,11 +4766,9 @@ export class AgentMonitorRuntime {
     const failed: string[] = [];
     for (const { monitor } of result.monitors) {
       const source = this.registry.get(monitor.frontmatter.watch.type);
-      if (!source) {
-        failed.push(monitor.id);
-        continue;
-      }
       if (
+        // Never observed; validation reports it.
+        !source ||
         validateWatchScope(
           watchConfig(monitor.frontmatter.watch),
           source.scopeSchema,

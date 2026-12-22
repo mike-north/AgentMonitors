@@ -2,7 +2,7 @@
 
 - **What changed:** for Claude Code, `session start` returns only after the daemon has recorded a
   first baseline for each monitor, bounded at 5 seconds. Stderr names monitors still pending at the
-  bound, or whose first observation failed. A read-only `baselines.pending` socket method answers it.
+  bound, or whose first observation failed, or says why they could not be checked. A read-only `baselines.pending` socket method answers it.
 - **Why:** a change made right after registration could become the baseline and was never delivered.
 - **Affected:** 002, 005, the file-change walkthrough, `@agentmonitors/core`
   (`AgentMonitorRuntime.pendingBaselines`) and the CLI.

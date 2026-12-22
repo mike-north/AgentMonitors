@@ -63,6 +63,10 @@ it('lists only monitors that can and have not yet recorded a baseline', async ()
 
   await runtime.tick(root);
 
+  // Added after the tick, which rejects an unregistered source. It is never
+  // observed, so it is neither pending nor a failed observation.
+  monitor('unknown', 'not-registered');
+
   // A source with no observations and no state still has its baseline.
   expect(await runtime.pendingBaselines(root)).toEqual({
     pending: [],

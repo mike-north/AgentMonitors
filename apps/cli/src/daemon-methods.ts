@@ -676,13 +676,20 @@ export const daemonMethods = {
       return timing.success ? timing.data : null;
     },
   ),
-  // Null when this daemon does not observe the workspace (002 §2.9).
+  // Null when this daemon does not observe the workspace (002 §2.9). Paths are
+  // compared by identity, so a symlinked spelling still matches; monitor state
+  // is keyed by the daemon's own spelling.
   'baselines.pending': method(
     baselinesPendingParamsSchema,
     baselinesPendingReply,
     ({ workspacePath }, { runtime, observationLoop }) =>
-      observationLoop?.workspacePath === workspacePath
-        ? runtime.pendingBaselines(observationLoop.monitorsDir, workspacePath)
+      observationLoop?.workspacePath !== undefined &&
+      resolvePathIdentity(observationLoop.workspacePath) ===
+        resolvePathIdentity(workspacePath)
+        ? runtime.pendingBaselines(
+            observationLoop.monitorsDir,
+            observationLoop.workspacePath,
+          )
         : null,
   ),
   'retry.rearm': method(

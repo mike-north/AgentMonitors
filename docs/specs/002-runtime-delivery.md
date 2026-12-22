@@ -1571,9 +1571,15 @@ daemon-start wait (§10.2), and never changes the command's stdout or exit statu
   even one that returned no observations. A baseline stored by an earlier daemon counts: it
   predates this session, so the command does not wait.
 - A monitor whose latest recorded attempt is `errored` is not waited for. Stderr names it and says
-  that its first observation failed.
+  that its first observation failed. A monitor whose source is not registered is never observed and
+  is not named; validation reports it.
 - When the bound is hit, stderr names the monitors whose baselines are still being taken. A daemon
-  that cannot answer within the bound is reported the same way, without names.
+  that does not answer within the bound is reported the same way, without names.
+- Only a timed-out request is asked again. A daemon that is unreachable, or answers with an error,
+  ends the wait at once, and stderr says which.
+- A daemon that does not observe this workspace ends the wait, and stderr says so. Workspace paths
+  are compared by filesystem identity, so a symlinked spelling matches.
+- Every such notice says not to edit watched files yet.
 
 The guarantee does **not** cover:
 

@@ -177,4 +177,11 @@ it('reports a failed first observation without waiting out the bound', () => {
   expect(result.status).toBe(0);
   expect(result.stdout).toBe('');
   expect(result.stderr).toContain('no baseline for: notes');
+  expect(result.stderr).toContain('Do not edit watched files yet');
+
+  // With the daemon already up, only the wait itself could use up the bound.
+  const startedAt = Date.now();
+  const again = sessionStart(workspace);
+  expect(again.stderr).toContain('no baseline for: notes');
+  expect(Date.now() - startedAt).toBeLessThan(5_000);
 }, 60_000);

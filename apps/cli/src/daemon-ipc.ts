@@ -142,6 +142,13 @@ export class DaemonConnectionError extends Error {
 }
 
 /**
+ * A {@link DaemonConnectionError} raised because no reply arrived within the
+ * call's timeout. The daemon may only be busy, so a bounded poll can ask again;
+ * a refused or dropped connection is not this.
+ */
+export class DaemonTimeoutError extends DaemonConnectionError {}
+
+/**
  * The `id` a daemon uses when it could not parse or validate a request at all
  * (malformed JSON, or a shape `daemonRequestSchema` rejects — e.g. an unknown
  * `method`) — never a real request's id, so it never collides with a genuine
@@ -957,7 +964,7 @@ export async function callDaemonAtSocket<M extends DaemonMethod>(
       // application error. Before the request was written it means no daemon
       // accepted the connection; after, the daemon may still be handling it.
       fail(
-        new DaemonConnectionError(
+        new DaemonTimeoutError(
           `Timed out waiting for AgentMon daemon at ${socketPath}`,
           undefined,
           requestSent,
