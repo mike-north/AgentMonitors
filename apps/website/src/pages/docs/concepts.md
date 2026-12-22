@@ -37,6 +37,7 @@ Current bundled source types:
 
 | Type | Observes |
 |---|---|
+| `command-poll` | Changes in a command's output |
 | `file-fingerprint` | Local file changes via SHA-256 hashing |
 | `api-poll` | HTTP endpoint response changes |
 | `schedule` | Cron-based time triggers |
@@ -84,7 +85,7 @@ Monitors are discovered by the runtime in standard locations:
 
 | Scope | Location | When active |
 |---|---|---|
-| User | `~/.claude/monitors/` | Always, on this machine |
+| User | `~/.claude/monitors/` | Not yet: the runtime reads only the monitors directory it is run on (by default, the project's) |
 | Project | `.claude/monitors/` | When working in that project |
 
 ## The facts/judgments split

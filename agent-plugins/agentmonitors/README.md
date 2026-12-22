@@ -63,7 +63,7 @@ same daemon call, different surface:
 | Inspecting what's pending from the `<channel>` tag     | `agentmonitors events list --session <id> --unread`                |
 
 `<id>` is the AgentMon session id from `agentmonitors session list`. Both surfaces call the exact
-same daemon IPC (`events.ack`, `hook.claim`) — see 006 §6.1 for the code-level proof.
+same daemon IPC (`events.ack`, `hook.reserve`/`hook.commit`) — see 006 §6.1 for the code-level proof.
 
 If you used the retired `agentmonitors inbox` command, start the daemon and run
 `agentmonitors session list` to find the session ID. The `events list` and `events ack` commands above

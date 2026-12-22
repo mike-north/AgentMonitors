@@ -225,7 +225,7 @@ These are unresolved and invite proposals:
    (a discriminated union, not shape inference). The remaining key names — `when`, `deliver`,
    `until`, and each type's configuration keys — are still provisional. This surface _is_ the
    authoring experience and deserves careful design.
-2. **Filters over `appeared`.** Narrowing "a new member of a collection matching a predicate"
+2. **Filters over `created`.** Narrowing "a new member of a collection matching a predicate"
    can live in `when:` (a change filter) or as per-type configuration inside `watch:` (e.g.
    `touches:`). Whether richer, source-agnostic filtering belongs in the standard as a
    first-class predicate, or stays entirely inside sources, is open.

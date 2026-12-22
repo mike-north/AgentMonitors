@@ -220,8 +220,8 @@ few more seconds and re-run — do not re-trigger step 6.
 **8. Wait for the (separate, additional) high-urgency claim-settle window, then observe the
 `<channel>` push in-session.** A settled-event **claim** is gated by its own fixed ~15s window
 measured from the event's `createdAt` (`DEFAULT_HIGH_URGENCY_SETTLE_MS`,
-[006 §9.1](../specs/006-agent-integration.md#91-a-high-urgency-delivery-rendered-as-a-channel-event)
-— "After a 15 s settle window — not instant") — this is **on top of**, not the same as, the
+[002 §9.1](../specs/002-runtime-delivery.md#91-high-urgency))
+— this is **on top of**, not the same as, the
 monitor's own `notify.settle-for` from step 2. Since step 7 already confirmed materialization at
 roughly `trigger + 10s`, allow at least another **15s** (five polls at the channel's default 3s
 cadence, [005 §13](../specs/005-cli-reference.md)) — i.e. **~25–30s total from step 6** — before
@@ -237,8 +237,12 @@ identical mechanism that delivers this repo's own `agentmonitors` monitors into 
 ```text
 <channel source="plugin:agentmonitors:agentmonitors" monitor_id="watch-file" urgency="high"
          event_id="<ULID>" event_count="1" lifecycle="turn-interruptible"
-         delivery_id="<hex id>">
-1. File changed: <absolute-path-to>/watched.txt
+         delivery_id="<hex id>" mode="delivery">
+### watch-file (high)
+Watch file
+File changed: <absolute-path-to>/watched.txt
+
+watched.txt changed. Review what changed.
 </channel>
 ```
 

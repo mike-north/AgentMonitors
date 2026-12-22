@@ -98,7 +98,7 @@ watch:
 
    | Intent | Use `urgency` | When delivered |
    | --- | --- | --- |
-   | Interrupt the agent mid-turn when the change arrives ("stop me if the build breaks") | `high` | At the next prompt or tool boundary, after a ~15 s settle window |
+   | Interrupt the agent mid-turn when the change arrives ("stop me if the build breaks") | `high` | At the next prompt, after a ~15 s settle window |
    | Surface at the next quiet moment; do not interrupt a turn in progress | `normal` (default) | As a reminder only at turn boundaries; full body at session recap |
    | Surface only when idle or at session start | `low` | Session recap only |
 
@@ -107,7 +107,8 @@ watch:
    monitor text arrives only at session recap (`SessionStart`). If the user wants to be interrupted
    by the change, `urgency: high` is the right default.
 
-   Regardless of urgency, detection latency is **at least 30–45 s** — see Verify It Fires below.
+   Delivery is not instant: with the default 30 s interval, detection takes up to about 30 s, and
+   `high` adds about 30 s of settling — see Verify It Fires below.
 
 5. Ask only for fields required by the chosen source. Prefer defaults for everything else.
    Add `notify:` only when the user asks for batching/throttling behavior.
@@ -190,8 +191,8 @@ detect-and-settle cycle takes ~10–15 s instead of ~45 s.
 
 ### Reliable manual-test recipe
 
-Use an explicit socket path to guarantee all steps talk to the same daemon, regardless of whether
-the workspace has an enabled `.claude/agentmonitors.local.md`.
+Use an explicit socket path to guarantee all steps talk to the same daemon. The workspace must
+still have an enabled `.claude/agentmonitors.local.md`, or `hook deliver` prints nothing.
 
 ```bash
 CWD=$(pwd)
@@ -214,8 +215,9 @@ AGENTMON_SESSION_ID=<paste the id from above>
 # 3. Trigger the monitored condition (see per-source recipes below).
 
 # 4. Wait for detect + settle.
-#    interval + settle-for from MONITOR.md — e.g. 5s + 5s = 10s minimum, add a few seconds margin.
-sleep 15
+#    interval + settle-for from MONITOR.md, plus 15s more before a `high` event can be claimed
+#    — e.g. 5s + 5s + 15s = 25s minimum, add a few seconds margin.
+sleep 30
 
 # 5. Confirm the event reached the session:
 agentmonitors events list --socket "$SOCKET" --session "$AGENTMON_SESSION_ID" --unread
@@ -250,8 +252,8 @@ re-run steps 5–5b — do not change any files or re-open the session between r
 #### `file-fingerprint`
 
 ```bash
-# Step 3: touch any file matched by watch.globs
-touch path/to/monitored/file.txt
+# Step 3: change the content of a file matched by watch.globs (a bare `touch` is not a change)
+echo "// verify" >> path/to/monitored/file.txt
 ```
 
 #### `command-poll`
@@ -313,7 +315,7 @@ agentmonitors monitor test .claude/monitors/<id>/MONITOR.md
 touch docs/scratch-verify.txt
 git add docs/scratch-verify.txt
 git commit -m "verify incoming-changes monitor" --no-gpg-sign
-# Then trigger a fetch/merge that advances the ref (or simulate with `git pull`).
+# The commit itself advances the ref.
 ```
 
 ## Debug Loop

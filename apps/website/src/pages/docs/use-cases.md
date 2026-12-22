@@ -93,6 +93,9 @@ that needs immediate attention before the standup.
 Take Case B forward. At each step the author adds **one block** — the original lines are
 untouched:
 
+The `when:`, `deliver:`, and `until:` blocks are not implemented: the runtime does not act on
+them. Of the rows below, only urgency works today.
+
 | Friction the author hits | What is revealed | Block |
 |---|---|---|
 | "It fires on trivial whitespace churn" | Event filtering | `when:` |
