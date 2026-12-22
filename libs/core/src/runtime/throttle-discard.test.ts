@@ -87,6 +87,10 @@ function setup() {
       current.client.close();
       current = open();
     },
+    queue,
+    notifyState: () => current.store.getMonitorState('count', root).notifyState,
+    discards: (limit?: number) =>
+      current.store.throttleDiscards('count', root, '1m', limit),
     titles: () =>
       current.store
         .listEvents({ sessionId: session.id })
@@ -153,4 +157,24 @@ it('drops the count with the retired throttle policy on an edit', async () => {
   const { stage } = await t.explain();
   expect(stage('notify')?.details).toBeUndefined();
   expect(stage('notify')?.reason).not.toContain('discarded');
+});
+
+it('counts discards from the emitting tick and leaves notify state as released readers know it', async () => {
+  const t = setup();
+  for (const title of ['count 3', 'count 4']) {
+    t.queue.push({ title, snapshotText: title, objectKey: title });
+  }
+  // The pushed value is queued last: one emission, then two discards.
+  await t.at(0, 2);
+  await t.at(10, 5);
+
+  expect(Object.keys(t.notifyState()).sort()).toEqual([
+    'policyKey',
+    'suppressedUntil',
+  ]);
+  expect((await t.explain()).stage('notify')?.details).toMatchObject({
+    discardedObservations: 3,
+  });
+  // A scan that stops before the emitting row only knows a lower bound.
+  expect(t.discards(1)).toEqual({ count: 1, truncated: true });
 });

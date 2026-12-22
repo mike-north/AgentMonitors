@@ -48,13 +48,6 @@ export const validateCommand = new Command('validate')
           warning: COMMAND_POLL_SCAFFOLD_WARNING,
         });
       }
-      const { notify } = m.monitor.frontmatter;
-      if (notify?.strategy === 'throttle') {
-        warnings.push({
-          id: m.monitor.id,
-          warning: `notify.strategy throttle discards changes observed during the ${notify['suppress-for']} cooldown; they are never delivered later. Use debounce or rollup to keep them; if only the first change matters, this warning is safe to ignore.`,
-        });
-      }
       const argvWarning =
         m.monitor.frontmatter.watch.type === 'command-poll'
           ? commandPollArgvWarning(m.monitor.frontmatter.watch['command'])

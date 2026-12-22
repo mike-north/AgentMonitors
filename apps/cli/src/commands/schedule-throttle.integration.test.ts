@@ -88,6 +88,11 @@ describe('monitor test on a schedule monitor', () => {
     ) as { observations: unknown[]; schedule: { dueNow: boolean } };
     expect(json.observations).toEqual([]);
     expect(json.schedule.dueNow).toBe(false);
+
+    const preview = p.run('monitor', 'test', file, '--ignore-schedule');
+    expect(preview).toContain('Due now: no');
+    expect(preview).toContain('The daemon would not fire now.');
+    expect(preview).toContain('1 observation(s)');
   });
 
   it('reports the observation when due', () => {
@@ -129,7 +134,7 @@ describe('schedule scaffold', () => {
 });
 
 describe('throttle', () => {
-  it('warns in validate and reports the discarded count in explain', () => {
+  it('reports the discarded count in explain without a validate warning', () => {
     const p = project();
     const state = path.join(p.root, 'state.txt');
     p.add(
@@ -137,9 +142,7 @@ describe('throttle', () => {
       `watch:\n  type: command-poll\n  command: ['cat', 'state.txt']\n  interval: 1s\nnotify:\n  strategy: throttle\n  suppress-for: 1h`,
     );
 
-    expect(p.run('validate')).toContain(
-      'discards changes observed during the 1h cooldown; they are never delivered later',
-    );
+    expect(p.run('validate')).not.toContain('cooldown');
 
     // Baseline, one emitted change, then two changes inside the cooldown.
     for (const value of ['1', '2', '3', '4']) {

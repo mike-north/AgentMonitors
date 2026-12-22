@@ -378,9 +378,6 @@ there are none. Current warnings:
   watches the wrong thing for most intents. Seed the intended command with `init … --command …`, or edit
   `watch.command`; the warning is safe to ignore when the default is intentional. See
   [§2](#2-init--bootstrap-the-project-or-scaffold-a-monitor).
-- **Throttle discards changes:** every monitor with `notify.strategy: throttle` is flagged: changes
-  observed during `suppress-for` are never delivered
-  ([002 §4.2](./002-runtime-delivery.md#42-throttle-semantics)).
 - **Shell syntax in a command-poll argv:** the command runs without a shell, so `validate` flags a
   `watch.command` whose program name (first element) contains whitespace or a shell operator (`|`,
   `&&`, `;`, `>`), or whose later element is exactly an operator, and suggests
@@ -573,6 +570,8 @@ agentmonitors monitor test <path> [options]
   ([002 §2.1](./002-runtime-delivery.md)). When not due, the source is not run, no observation is
   reported and the command exits 0. JSON adds
   `schedule: { cron, timezone, dueNow, nextFireAt }` (`nextFireAt` is `null` when there is none).
+  `--ignore-schedule` runs the source even when not due, to preview its output; `Due now` and
+  `schedule.dueNow` still say `no`, and text output says the daemon would not fire now.
 - If a monitor's folder is passed (a directory that directly contains a `MONITOR.md` file), that
   file is tested, exactly as if its path had been passed — the folder name is the monitor ID, and
   `validate`/`scan` take directories, so the folder is the natural argument (issue #800). The path is resolved
@@ -823,7 +822,8 @@ notify stage: `details.observations` is their total and `details.holds` contains
 each batch's fields. Empty batches and throttle suppression contribute no held
 observations: throttle drops notifications rather than retaining accepted work.
 While a throttle cooldown is active the stage is `pending`, says that changes observed during it are
-discarded, and reports `details.discardedObservations`. After it, a nonzero count stays in the `ok`
+discarded, and reports `details.discardedObservations` (`at least N` in the reason when the history
+scan limit is reached). After it, a nonzero count stays in the `ok`
 reason and details until the next emission ([002 §4.2](./002-runtime-delivery.md#42-throttle-semantics)).
 
 When a valid monitor has held work and no materialized events, materialization

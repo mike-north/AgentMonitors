@@ -1402,7 +1402,6 @@ export interface NotifyRuntimeState {
     rollupLastFiredMinute?: number;
     // (undocumented)
     suppressedUntil?: string;
-    throttleDiscarded?: number;
 }
 
 // @public (undocumented)
@@ -2008,6 +2007,11 @@ export class RuntimeStore {
         readonly pid: number;
         readonly startTime: string;
     }, now: Date, expiresAt: Date): boolean;
+    // @internal
+    throttleDiscards(monitorId: string, workspacePath: string, suppressFor: string, limit?: number): {
+        count: number;
+        truncated: boolean;
+    };
     touchSession(sessionId: string): void;
     // @internal
     unreadEventIdsForSession(sessionId: string): string[];

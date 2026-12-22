@@ -2,10 +2,10 @@
 
 - `throttle` behavior is unchanged and now stated plainly: changes observed during the cooldown are
   discarded and no trailing event follows. Whether to add one remains open in #907.
-- The runtime counts those discards; `validate` warns about them and `monitor explain` reports the
-  count instead of saying a changed target has not changed.
+- Discards are recorded on observation history rows, with no change to persisted notify state;
+  `monitor explain` reports the count instead of saying a changed target has not changed.
 - `monitor test` on a cron-scheduled `schedule` monitor reports the cron, timezone, next fire time
-  and due state, and no observation when not due.
+  and due state, and no observation when not due, unless `--ignore-schedule` is given.
 - `init --type schedule` prints a `verify` command with `--timeout-ms` plus minute-cron advice, and
   the scaffold no longer hardcodes `watch.label`.
 

@@ -168,7 +168,8 @@ runs a second observation after 100 ms to demonstrate change detection. In-proce
 required.
 
 For a `schedule` monitor with a cron it also prints the cron, timezone, next fire time and whether
-it is due now, and reports no observation when it is not due.
+it is due now, and reports no observation when it is not due (`--ignore-schedule` runs the source
+anyway as a preview).
 
 ### `monitor history` — observation audit trail
 

@@ -546,165 +546,179 @@ monitorTestCommand
       .choices(['text', 'json'])
       .default('text'),
   )
-  .action(async (pathArg: string, options: { format: string }) => {
-    const json = options.format === 'json';
+  .option(
+    '--ignore-schedule',
+    'For a cron schedule that is not due, run the source anyway to preview its output',
+  )
+  .action(
+    async (
+      pathArg: string,
+      options: { format: string; ignoreSchedule?: boolean },
+    ) => {
+      const json = options.format === 'json';
 
-    const filePath = resolveMonitorFile(pathArg, json);
-    if (filePath === undefined) return;
+      const filePath = resolveMonitorFile(pathArg, json);
+      if (filePath === undefined) return;
 
-    let content: string;
-    try {
-      content = readFileSync(filePath, 'utf-8');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      reportError(`Cannot read monitor file: ${msg}`, json);
-      return;
-    }
+      let content: string;
+      try {
+        content = readFileSync(filePath, 'utf-8');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        reportError(`Cannot read monitor file: ${msg}`, json);
+        return;
+      }
 
-    // Resolve before deriving the monitor id from the parent folder name: a
-    // relative `.` or bare `MONITOR.md` run from inside the monitor's folder
-    // would otherwise yield the id "." (issue #800).
-    const result = parseMonitor(content, path.resolve(filePath));
+      // Resolve before deriving the monitor id from the parent folder name: a
+      // relative `.` or bare `MONITOR.md` run from inside the monitor's folder
+      // would otherwise yield the id "." (issue #800).
+      const result = parseMonitor(content, path.resolve(filePath));
 
-    if (!result.ok) {
-      reportError(`Parse error: ${result.error}`, json);
-      return;
-    }
+      if (!result.ok) {
+        reportError(`Parse error: ${result.error}`, json);
+        return;
+      }
 
-    const registry = new SourceRegistry();
-    registerCoreSources(registry);
+      const registry = new SourceRegistry();
+      registerCoreSources(registry);
 
-    const source = registry.get(result.monitor.frontmatter.watch.type);
-    if (!source) {
-      reportError(
-        `watch.type: Unknown source "${result.monitor.frontmatter.watch.type}". Available: ${registry.names().join(', ')}`,
-        json,
+      const source = registry.get(result.monitor.frontmatter.watch.type);
+      if (!source) {
+        reportError(
+          `watch.type: Unknown source "${result.monitor.frontmatter.watch.type}". Available: ${registry.names().join(', ')}`,
+          json,
+        );
+        return;
+      }
+
+      const monitorName = result.monitor.displayName;
+
+      // Extract per-source config (watch block minus `type`)
+      const { type: _type, ...monitorWatchConfig } =
+        result.monitor.frontmatter.watch;
+
+      // Reject an invalid scope (e.g. a non-IANA schedule `timezone`, issue #297)
+      // with the SAME actionable diagnosis `validate` and `watch declare` give
+      // (`validateWatchScope` is the shared core helper, 005 §14.4) instead of
+      // letting a one-shot dry-run silently echo back a bad value or crash deep
+      // inside source-specific logic.
+      const scopeErrors = validateWatchScope(
+        monitorWatchConfig,
+        source.scopeSchema,
+        source.name,
       );
-      return;
-    }
+      if (scopeErrors.length > 0) {
+        reportError(`Invalid watch config: ${scopeErrors.join('; ')}`, json);
+        return;
+      }
 
-    const monitorName = result.monitor.displayName;
+      if (!json) {
+        console.log(
+          `Testing monitor "${monitorName}" (source: ${source.name})...`,
+        );
+      }
 
-    // Extract per-source config (watch block minus `type`)
-    const { type: _type, ...monitorWatchConfig } =
-      result.monitor.frontmatter.watch;
-
-    // Reject an invalid scope (e.g. a non-IANA schedule `timezone`, issue #297)
-    // with the SAME actionable diagnosis `validate` and `watch declare` give
-    // (`validateWatchScope` is the shared core helper, 005 §14.4) instead of
-    // letting a one-shot dry-run silently echo back a bad value or crash deep
-    // inside source-specific logic.
-    const scopeErrors = validateWatchScope(
-      monitorWatchConfig,
-      source.scopeSchema,
-      source.name,
-    );
-    if (scopeErrors.length > 0) {
-      reportError(`Invalid watch config: ${scopeErrors.join('; ')}`, json);
-      return;
-    }
-
-    if (!json) {
-      console.log(
-        `Testing monitor "${monitorName}" (source: ${source.name})...`,
-      );
-    }
-
-    try {
-      const schedule = scheduleReport(result.monitor.frontmatter, source);
-      if (schedule) {
-        if (!json) printSchedule(schedule);
-        if (!schedule.dueNow) {
-          if (json) {
-            printJsonResult(
-              monitorName,
-              source.name,
-              false,
-              [],
-              [],
-              undefined,
-              undefined,
-              schedule,
-            );
-          } else {
+      try {
+        const schedule = scheduleReport(result.monitor.frontmatter, source);
+        if (schedule) {
+          if (!json) printSchedule(schedule);
+          if (!schedule.dueNow && !options.ignoreSchedule) {
+            if (json) {
+              printJsonResult(
+                monitorName,
+                source.name,
+                false,
+                [],
+                [],
+                undefined,
+                undefined,
+                schedule,
+              );
+            } else {
+              console.log(
+                'No observation: this monitor fires only in a minute that its cron matches.',
+              );
+            }
+            return;
+          }
+          if (!schedule.dueNow && !json) {
             console.log(
-              'No observation: this monitor fires only in a minute that its cron matches.',
+              '--ignore-schedule: previewing the source output. The daemon would not fire now.',
             );
           }
-          return;
         }
-      }
 
-      const workspacePath = configRootForMonitorFile(filePath);
-      let context: ObservationContext = { now: new Date(), workspacePath };
-      const firstResult = await source.observe(monitorWatchConfig, context);
-      const observations = firstResult.observations;
-      context = {
-        now: new Date(),
-        previousState: firstResult.nextState,
-        workspacePath,
-      };
-
-      if (firstResult.outcome === 'no-files-matched') {
-        // A zero-match scope is an authoring diagnostic, not a valid baseline;
-        // stop here so text and JSON output cannot imply quiet success.
-        reportNoFilesMatched(
-          monitorName,
-          source.name,
+        const workspacePath = configRootForMonitorFile(filePath);
+        let context: ObservationContext = { now: new Date(), workspacePath };
+        const firstResult = await source.observe(monitorWatchConfig, context);
+        const observations = firstResult.observations;
+        context = {
+          now: new Date(),
+          previousState: firstResult.nextState,
           workspacePath,
-          json,
-          formatGlobsForMessage(monitorWatchConfig),
-        );
-      } else if (firstResult.execution?.failed) {
-        reportExecutionFailure(
-          monitorName,
-          source.name,
-          firstResult,
-          firstResult.execution,
-          json,
-        );
-      } else if (observations.length === 0 && source.stateful) {
-        // State is source-owned and may be a primitive. Only nullish absence
-        // disproves an initial baseline; scope diagnostics take precedence above.
-        if (
-          firstResult.nextState === undefined ||
-          firstResult.nextState === null
-        ) {
-          throw new Error(
-            `Stateful source "${source.name}" returned no baseline state.`,
+        };
+
+        if (firstResult.outcome === 'no-files-matched') {
+          // A zero-match scope is an authoring diagnostic, not a valid baseline;
+          // stop here so text and JSON output cannot imply quiet success.
+          reportNoFilesMatched(
+            monitorName,
+            source.name,
+            workspacePath,
+            json,
+            formatGlobsForMessage(monitorWatchConfig),
           );
+        } else if (firstResult.execution?.failed) {
+          reportExecutionFailure(
+            monitorName,
+            source.name,
+            firstResult,
+            firstResult.execution,
+            json,
+          );
+        } else if (observations.length === 0 && source.stateful) {
+          // State is source-owned and may be a primitive. Only nullish absence
+          // disproves an initial baseline; scope diagnostics take precedence above.
+          if (
+            firstResult.nextState === undefined ||
+            firstResult.nextState === null
+          ) {
+            throw new Error(
+              `Stateful source "${source.name}" returned no baseline state.`,
+            );
+          }
+          await handleStatefulSource(
+            source,
+            monitorWatchConfig,
+            monitorName,
+            json,
+            context,
+            firstResult.execution,
+          );
+        } else if (json) {
+          printJsonResult(
+            monitorName,
+            source.name,
+            false,
+            observations,
+            firstResult.warnings ?? [],
+            undefined,
+            undefined,
+            schedule,
+          );
+        } else if (observations.length === 0) {
+          printWarnings(firstResult.warnings);
+          console.log('No observations produced.');
+        } else {
+          printWarnings(firstResult.warnings);
+          printTextObservations(observations);
         }
-        await handleStatefulSource(
-          source,
-          monitorWatchConfig,
-          monitorName,
-          json,
-          context,
-          firstResult.execution,
-        );
-      } else if (json) {
-        printJsonResult(
-          monitorName,
-          source.name,
-          false,
-          observations,
-          firstResult.warnings ?? [],
-          undefined,
-          undefined,
-          schedule,
-        );
-      } else if (observations.length === 0) {
-        printWarnings(firstResult.warnings);
-        console.log('No observations produced.');
-      } else {
-        printWarnings(firstResult.warnings);
-        printTextObservations(observations);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        reportError(`Observation failed: ${message}`, json);
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      reportError(`Observation failed: ${message}`, json);
-    }
-  });
+    },
+  );
 
 monitorTestCommand
   .command('explain')
