@@ -949,6 +949,25 @@ describe('source-api-poll', () => {
       expect(a2.nextState).toEqual(b2.nextState);
     });
 
+    it('keeps its baseline when parts whose ids a locale holds equal are reordered', async () => {
+      const url = 'https://x/a';
+      const parts = ['\u00e9', 'e\u0301'].map((id) => ({ id, url }));
+      const config = (ordered: typeof parts) => ({
+        'change-detection': {
+          composite: { 'object-key': 'k', parts: ordered },
+        },
+      });
+      mockByUrl({ [url]: 'one' });
+      const first = await source.observe(config(parts), { now: new Date() });
+      mockByUrl({ [url]: 'two' });
+      const second = await source.observe(config(parts.toReversed()), {
+        previousState: first.nextState,
+        now: new Date(),
+      });
+
+      expect(second.observations).toHaveLength(1);
+    });
+
     it('an unchanged composite emits nothing on re-poll', async () => {
       mockByUrl({
         'https://api.example.com/orders/42': '{"status":"open"}',

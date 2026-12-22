@@ -1024,9 +1024,9 @@ async function observeComposite(
 
   const target = targetIdentity([
     method ?? 'GET',
-    composite.parts
-      .map((part) => [part.id, part.url])
-      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+    // Sorted by code unit: a locale's order can differ between two daemon starts
+    // and can hold distinct ids equal, which would change the digest.
+    composite.parts.map((part) => JSON.stringify([part.id, part.url])).sort(),
   ]);
   const nextState: CompositeState = {
     composite: rendered,
