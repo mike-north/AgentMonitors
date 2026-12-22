@@ -145,7 +145,7 @@ it(
       const validation = run('validate', monitorsDir, '--format', 'json');
       expect(validation.status).toBe(1);
       const diagnostic: string = JSON.parse(validation.stdout).errors[0].error;
-      expect(diagnostic).toContain('scope/interval');
+      expect(diagnostic).toContain('watch.interval');
       const tick = run(
         'daemon',
         'once',

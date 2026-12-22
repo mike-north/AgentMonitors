@@ -79,6 +79,7 @@ beforeEach(() => {
   writeLocalState(root, { enabled: true });
 });
 afterEach(async () => {
+  vi.useRealTimers();
   if (server) {
     await new Promise<void>((resolve, reject) =>
       server?.close((error) => (error ? reject(error) : resolve())),

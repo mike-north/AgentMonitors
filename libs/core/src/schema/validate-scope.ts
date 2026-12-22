@@ -3,9 +3,15 @@
  * validator failure is a rejection diagnostic; it must not authorize observation
  * or let one source prevent other monitors from progressing.
  */
-import { Validator, type Schema } from '@cfworker/json-schema';
+import { Validator, type OutputUnit, type Schema } from '@cfworker/json-schema';
 import type { JsonSchema } from '../observation/types.js';
 import { isValidLegacyCron } from '../runtime/cron.js';
+import {
+  typeMismatchMessage,
+  valueAt,
+  withValue,
+  yamlPath,
+} from './diagnostics.js';
 
 /**
  * Validate a monitor's `scope` object against a source's `scopeSchema` fragment
@@ -41,13 +47,9 @@ export function validateScope(
     const result = validator.validate(scope);
     if (result.valid) return [];
 
-    const messages = result.errors.map((unit) => {
-      const location =
-        unit.instanceLocation && unit.instanceLocation !== '#'
-          ? unit.instanceLocation.replace(/^#/, 'scope')
-          : 'scope';
-      return `${location}: ${unit.error}`;
-    });
+    const messages = explanatoryUnits(result.errors).map((unit) =>
+      describeUnit(unit, scope),
+    );
 
     // cfworker can emit several units for one underlying failure (a leaf error plus
     // its parent keyword); collapse exact duplicates for a cleaner report.
@@ -56,6 +58,136 @@ export function validateScope(
     const message = error instanceof Error ? error.message : String(error);
     return [`Source schema validation failed: ${message}`];
   }
+}
+
+/** The `type` names a validator unit says it expected. */
+function expectedTypes(unit: OutputUnit): string[] {
+  const expected = /Expected (.*)\.$/.exec(unit.error)?.[1] ?? '';
+  return [...expected.matchAll(/"([a-z]+)"/g)].map((match) => match[1] ?? '');
+}
+
+/**
+ * Drop units that only restate a failure explained elsewhere: parent
+ * `properties`/`items` units, and `oneOf`/`anyOf` alternatives. A list with a
+ * bad element must not also be reported as "expected string"; a value matching
+ * no alternative's type is reported once, naming every accepted type.
+ */
+function explanatoryUnits(all: OutputUnit[]): OutputUnit[] {
+  const dropped = new Set<OutputUnit>();
+  const merged = new Map<OutputUnit, OutputUnit>();
+  for (const [index, unit] of all.entries()) {
+    if (unit.keyword === 'additionalProperties') {
+      dropRestatedAdditional(all, index, dropped);
+      continue;
+    }
+    const deeper = all.some((other) =>
+      other.instanceLocation.startsWith(`${unit.instanceLocation}/`),
+    );
+    if (unit.keyword === 'properties' || unit.keyword === 'items') {
+      if (deeper) dropped.add(unit);
+      continue;
+    }
+    if (unit.keyword !== 'oneOf' && unit.keyword !== 'anyOf') continue;
+    const branches = all.filter(
+      (other) =>
+        other.instanceLocation === unit.instanceLocation &&
+        other.keywordLocation.startsWith(`${unit.keywordLocation}/`),
+    );
+    const wrongType = branches.filter((other) => other.keyword === 'type');
+    if (deeper) {
+      for (const other of [unit, ...wrongType]) dropped.add(other);
+    } else if (wrongType.length > 1 && wrongType.length === branches.length) {
+      const types = [...new Set(wrongType.flatMap(expectedTypes))];
+      merged.set(unit, {
+        ...unit,
+        keyword: 'type',
+        error: `Expected ${types.map((type) => `"${type}"`).join(', ')}.`,
+      });
+      for (const other of wrongType) dropped.add(other);
+    }
+  }
+  return all
+    .filter((unit) => !dropped.has(unit))
+    .map((unit) => merged.get(unit) ?? unit);
+}
+
+/**
+ * An `additionalProperties` unit is followed by the errors of its subschema.
+ * For a `false` subschema the unit says it all ("unknown field"); otherwise the
+ * following errors explain it. The validator also raises it for a declared
+ * property that failed its own schema, which is not an unknown field.
+ */
+function dropRestatedAdditional(
+  all: OutputUnit[],
+  index: number,
+  dropped: Set<OutputUnit>,
+): void {
+  const unit = all[index];
+  if (!unit) return;
+  const leaf = all[index + 1];
+  const property = /^Property "(.*)" does not match additional/.exec(
+    unit.error,
+  )?.[1];
+  const declared = all.some(
+    (other) =>
+      other.keyword === 'properties' &&
+      other.instanceLocation === unit.instanceLocation &&
+      other.error === `Property "${String(property)}" does not match schema.`,
+  );
+  if (leaf?.keyword === 'false') dropped.add(leaf);
+  if (declared || leaf?.keyword !== 'false') dropped.add(unit);
+}
+
+/** The authored path of a validator location, with list indexes as numbers. */
+function watchSegments(
+  location: string,
+  scope: Record<string, unknown>,
+): PropertyKey[] {
+  const segments: PropertyKey[] = ['watch'];
+  let value: unknown = scope;
+  for (const raw of location.split('/').slice(1)) {
+    const key = decodeURI(raw).replace(/~1/g, '/').replace(/~0/g, '~');
+    const segment = Array.isArray(value) ? Number(key) : key;
+    segments.push(segment);
+    value = valueAt(value, [segment]);
+  }
+  return segments;
+}
+
+/** Reword one validator unit in terms of what the author wrote under `watch:`. */
+function describeUnit(
+  unit: OutputUnit,
+  scope: Record<string, unknown>,
+): string {
+  const segments = watchSegments(unit.instanceLocation, scope);
+  const value = valueAt({ watch: scope }, segments);
+  const path = yamlPath(segments);
+  if (unit.keyword === 'type') {
+    const types = expectedTypes(unit);
+    if (types.length > 0) return typeMismatchMessage(segments, types, value);
+  }
+  if (unit.keyword === 'required') {
+    const property = /required property "(.*)"\.$/.exec(unit.error)?.[1];
+    if (property !== undefined) {
+      return `${yamlPath([...segments, property])}: required field is missing.`;
+    }
+  }
+  if (unit.keyword === 'additionalProperties') {
+    const property = /^Property "(.*)" does not match additional/.exec(
+      unit.error,
+    )?.[1];
+    if (property !== undefined) {
+      return `${yamlPath([...segments, property])}: unknown field.`;
+    }
+  }
+  const allowed = /^Instance does not match any of \[(.*)\]\.$/.exec(
+    unit.error,
+  )?.[1];
+  const error =
+    unit.keyword === 'enum' && allowed !== undefined
+      ? `must be one of ${allowed.replaceAll(',', ', ')}.`
+      : unit.error;
+  return `${path}: ${withValue(error, segments, value)}`;
 }
 
 /**
@@ -76,7 +208,7 @@ export function changeDetectionCollectionError(
   if (cdObj['collection'] === undefined) return undefined;
   const strategy = cdObj['strategy'];
   if (strategy === 'json-diff') return undefined;
-  return 'change-detection.collection requires strategy: json-diff';
+  return 'watch.change-detection.collection requires strategy: json-diff';
 }
 
 /**
@@ -147,7 +279,7 @@ function legacyScheduleTimezoneError(
   // "string"` check in validateScope(); avoid a redundant/confusing second error.
   if (typeof timezone !== 'string') return undefined;
   if (isValidIanaTimeZone(timezone)) return undefined;
-  return `scope.timezone: "${timezone}" is not a valid IANA time zone name (e.g. "America/New_York", "UTC").`;
+  return `watch.timezone: "${timezone}" is not a valid IANA time zone name (e.g. "America/New_York", "UTC").`;
 }
 
 /** Detect source ownership of the legacy interval spelling (001 §3.1). @internal */
@@ -220,7 +352,13 @@ export function validateWatchScope(
     interval !== undefined &&
     (typeof interval !== 'string' || !/^\d+[smhd]$/.test(interval))
   )
-    errors.push('scope/interval: must be a duration string (e.g., 5m).');
+    errors.push(
+      withValue(
+        'watch.interval: must be a duration string (e.g., 5m).',
+        ['watch', 'interval'],
+        interval,
+      ),
+    );
 
   const collectionError = changeDetectionCollectionError(scope);
   const timezoneError =
@@ -234,13 +372,23 @@ export function validateWatchScope(
       (typeof cron !== 'string' || !isValidLegacyCron(cron))
     )
       errors.push(
-        'scope.cron: must be a five-field cron expression with a matching value in each field.',
+        withValue(
+          'watch.cron: must be a five-field cron expression with a matching value in each field.',
+          ['watch', 'cron'],
+          cron,
+        ),
       );
     if (
       scope['timezone'] !== undefined &&
       typeof scope['timezone'] !== 'string'
     )
-      errors.push('scope.timezone: must be a string.');
+      errors.push(
+        typeMismatchMessage(
+          ['watch', 'timezone'],
+          ['string'],
+          scope['timezone'],
+        ),
+      );
   }
   const supplementalErrors = [collectionError, timezoneError].filter(
     (message): message is string => message !== undefined,
@@ -248,7 +396,15 @@ export function validateWatchScope(
   return supplementalErrors.length > 0
     ? [
         ...supplementalErrors,
-        ...errors.filter((message) => !message.includes('then')),
+        // Match the validator's own wording, never an echoed authored value.
+        ...errors.filter(
+          (message) =>
+            !message.includes('"then" schema') &&
+            !(
+              collectionError !== undefined &&
+              message.includes('Instance does not match "json-diff"')
+            ),
+        ),
       ]
     : errors;
 }
