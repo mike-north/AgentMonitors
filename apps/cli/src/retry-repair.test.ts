@@ -936,7 +936,7 @@ describe('monitor retry without a daemon', () => {
       elsewhere,
     );
     expect(skipped.code).toBe(0);
-    const hint = `agentmonitors monitor explain --workspace '${workspace}' --dir '${workspaceMonitors}' -- 'it'\\''s mine'`;
+    const hint = `agentmonitors monitor explain --workspace '${workspace}' -- 'it'\\''s mine'`;
     expect(skipped.stdout).toContain(`; see \`${hint}\`.`);
 
     // Run it through `sh` exactly as printed, from the same directory.

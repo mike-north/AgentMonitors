@@ -156,7 +156,7 @@ describe('from a subdirectory of an enabled project', () => {
 });
 
 describe('two unenabled directories sharing one daemon', () => {
-  it('status, doctor and stop name the workspace it serves', async () => {
+  it('status and doctor name the workspace it serves, and stop refuses', async () => {
     const served = directory('r2');
     const other = directory('r3');
     await addMonitor(served);
@@ -176,7 +176,18 @@ describe('two unenabled directories sharing one daemon', () => {
     const doctor = await agentmonitors(other, 'doctor');
     expect(doctor.stdout).not.toContain('✓ daemon-reachable');
     expect(doctor.stdout).toContain(elsewhere);
-    expect(await succeed(other, 'daemon', 'stop')).toContain(elsewhere);
+    const refused = await agentmonitors(other, 'daemon', 'stop');
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain(
+      `it serves ${served}, not this workspace (${other})`,
+    );
+    expect(await succeed(served, 'daemon', 'status')).toContain(
+      'Daemon running: yes',
+    );
+    const socket = /--socket (\S+?)`/.exec(refused.stderr)?.[1] ?? '';
+    expect(
+      await succeed(other, 'daemon', 'stop', '--socket', socket),
+    ).toContain(elsewhere);
   }, 30_000);
 });
 
@@ -217,6 +228,10 @@ describe('events recorded before a directory was enabled', () => {
     expect(runPrinted(workspace, enabled)).toContain('f.txt');
     expect(await succeed(workspace, 'init')).toContain(NOTE);
 
+    // The project's own daemon reads another store; the command still works.
+    await startDaemon(workspace);
+    expect(runPrinted(workspace, enabled)).toContain('f.txt');
+
     // Another directory has nothing in the shared store.
     const other = directory('q');
     expect(await succeed(other, 'init', '--enable-only')).not.toContain(NOTE);
@@ -229,6 +244,8 @@ describe('events recorded before a directory was enabled', () => {
 
     const enabled = await succeed(workspace, 'init', '--enable-only');
     expect(enabled).toContain('monitor history');
+    expect(runPrinted(workspace, enabled)).toContain('triggered');
+    await startDaemon(workspace);
     expect(runPrinted(workspace, enabled)).toContain('triggered');
   }, 30_000);
 });

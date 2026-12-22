@@ -5,6 +5,7 @@
  */
 import { existsSync } from 'node:fs';
 import { shellArg } from '@agentmonitors/core';
+import { resolveSocketPath } from './daemon-ipc.js';
 import { resolveDbPath } from './db-path.js';
 import { createRuntime } from './runtime.js';
 import { resolveWorkspaceDbPath } from './workspace-db-path.js';
@@ -34,10 +35,12 @@ export function describeSharedStoreEvents(workspace: string): string[] {
       )
       .slice(0, MAX_SESSIONS);
     const prefix = `AGENTMONITORS_DB=${shellArg(shared)} agentmonitors`;
-    const scope = `--workspace ${shellArg(workspace)}`;
+    // Without `--socket`, an enabled project's command would ask the project's
+    // daemon, which reads the project's own store.
+    const scope = `--socket ${shellArg(resolveSocketPath())} --workspace ${shellArg(workspace)}`;
     return [
       `Note: ${String(count)} event(s) recorded for this directory before it was enabled are in the shared store (${shared}).`,
-      "This project now uses its own store, so they are not listed here. They are not migrated; read them while this project's daemon is not running:",
+      'This project now uses its own store, so they are not listed here. They are not migrated; read them with:',
       ...(sessions.length > 0
         ? sessions.map(
             (session) =>

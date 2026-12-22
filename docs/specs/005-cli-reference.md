@@ -63,19 +63,33 @@ The consumer acknowledges exactly the ids it handled. Unacknowledged events stay
 
 A command that would take the current directory as its workspace takes instead the nearest
 directory, from the current one upwards, that holds `.claude/agentmonitors.local.md` or a
-`.claude/monitors` directory (`findWorkspaceRoot()` in `workspace-resolution.ts`). The walk checks
-the git root (a directory holding a `.git` directory or file) or the filesystem root and goes no
-further. With no match, the workspace is the current directory. `~/.claude/monitors` holds
-user-level monitors, so it does not make the home directory the workspace of the directories below
-it; an enabled home directory does.
+`.claude/monitors` directory (`findWorkspaceRoot()` in `workspace-resolution.ts`). With no match,
+the workspace is the current directory. `~/.claude/monitors` holds user-level monitors, so it does
+not make the home directory the workspace of the directories below it; an enabled home directory
+does.
 
-- An explicit `--workspace` is used as given. A command that reads `CLAUDE_PROJECT_DIR` still
-  prefers it to the walk.
+The walk is bounded:
+
+- It checks the git root (a directory holding a `.git` directory or file), the home directory or the
+  filesystem root and goes no further, so from below home it never climbs above it.
+- A marker above the current directory counts only when the current user owns the directory, its
+  `.claude` and the marker, and neither directory is world-writable. Another user's marker (in
+  `/tmp`, say) never chooses the socket or store. The current directory itself is not checked: it
+  is the workspace either way.
+- It follows the physical path (`process.cwd()`), not `$PWD`: from a symlinked directory it walks up
+  from the link's target.
+
+- An explicit `--workspace` is used as given.
+- `CLAUDE_PROJECT_DIR`, when set, wins over the walk for `daemon status`/`stop`, `session
+list`/`close`, `events list`/`ack`, and the socket lookup of a command given no `--workspace`.
+  `daemon once`/`run`, `doctor`, `verify`, `session open` and `monitor test`/`explain`/`history`/`retry`
+  do not take their workspace from it, so in an unmarked subdirectory where it names that
+  subdirectory, the two groups can act on different workspaces.
 - The rule applies to `daemon once`/`run`/`status`/`stop`, `doctor`, `verify`, `session
 open`/`list`/`close`, `events list`/`ack`, `hook claim`, `post`, `watch`, `monitor
 test`/`explain`/`history`/`retry`, and the not-enabled notice of `validate`/`scan`.
-- With no monitors directory named and no `--workspace`, `daemon once`/`run` and `monitor explain`
-  read the found workspace's `.claude/monitors`.
+- With no monitors directory named, `daemon once`/`run` and `monitor explain` read the
+  `.claude/monitors` of the workspace, whether named with `--workspace` or found.
 - It does not apply to `init`, which sets up the current directory; to `session start`/`end` and
   `hook deliver`, which take the workspace from the hook payload's `cwd`, then
   `CLAUDE_PROJECT_DIR`, then the process cwd; or to `channel serve`, which is started like a hook
@@ -245,9 +259,12 @@ the shared store, and enabling moves the workspace to its own store
 ([Database path resolution](#database-path-resolution)). Both `init --enable-only` and bare `init`,
 including a re-run with nothing to change, say how many shared-store events carry this directory's
 workspace and name that store. They print an `AGENTMONITORS_DB=... events list --session <id>
---workspace <dir>` command for up to three sessions that hold such events or, when no session does,
-an `AGENTMONITORS_DB=... monitor history --workspace <dir>` command. Events are not migrated. The
-commands read the shared store only while the workspace's own daemon is not running.
+--socket <shared socket> --workspace <dir>` command for up to three sessions that hold such events
+or, when no session does, an `AGENTMONITORS_DB=... monitor history --socket <shared socket>
+--workspace <dir>` command. Naming the shared daemon's socket keeps the command off the project's
+own daemon, so it reads the shared store whether or not either daemon is running. The one guard it
+relaxes: with `AGENTMONITORS_DB` naming the shared store and the workspace's daemon using another,
+`events list` reads the store even while that daemon answers. Events are not migrated.
 
 **Idempotency:** re-running the bootstrap on an already-enabled project whose `.gitignore` is correct (and, for `--yes`, whose default monitor already exists) changes nothing and prints an "already set up — nothing to change" message. Exits 0.
 
@@ -1177,8 +1194,8 @@ The monitor takes newer input on its next tick unless other retained work is sti
 The suggested `monitor explain` (and, for an unknown outcome, `doctor`) runs verbatim from the
 directory the repair ran in, quoted and scoped the way `doctor` scopes its remediation commands:
 an argument that is not shell-safe is single-quoted, and when `--workspace` names another directory
-than the current one the command carries `--workspace <path>` and that workspace's own definitions
-(`--dir <workspace>/.claude/monitors` for `explain`; `doctor` reads them by default).
+than the current one the command carries `--workspace <path>`, which both commands take to mean that
+workspace's own definitions; `--dir <path>` is carried only when the definitions are elsewhere.
 
 JSON/TOON output is `{ action: "rearm"|"skip", outcome:
 "rearmed"|"skipped"|"verify-artifact-cleanup", monitorId, workspacePath, via: "daemon"|"in-process",
@@ -1196,7 +1213,7 @@ This is the current behavior. For example:
 
 ```sh
 agentmonitors monitor retry rearm --workspace /work/project -- -watcher 01K000000000000000000000000
-agentmonitors monitor explain --workspace /work/project --dir /work/project/.claude/monitors -- -watcher
+agentmonitors monitor explain --workspace /work/project -- -watcher
 agentmonitors monitor history --workspace /work/project -- -watcher
 ```
 
@@ -1584,7 +1601,7 @@ agentmonitors daemon stop [--socket <path>]
 | ----------------- | ------ | ---------------- | -------------------------------------- |
 | `--socket <path>` | string | resolved default | Unix domain socket path for the daemon |
 
-Resolves the socket the same workspace-aware way `daemon status` does (issue #335). Sends a `stop` message to the daemon over the socket. Prints `AgentMon daemon stopping.` on success, followed by the `Workspace:` line of `daemon status` (§9.3), so stopping a daemon that serves another directory names that directory (issue #903). On error, calls `reportError` to stderr and exits 1.
+Resolves the socket the same workspace-aware way `daemon status` does (issue #335). Sends a `stop` message to the daemon over the socket. Prints `AgentMon daemon stopping.` on success, followed by the `Workspace:` line of `daemon status` (§9.3), (issue #903). Without `--socket`, it refuses to stop a daemon that serves another workspace: it names that workspace and the `--socket` command that stops it, and exits 1 with the daemon still running. A daemon that reports no workspace, or that does not answer `status`, is stopped as before. On error, calls `reportError` to stderr and exits 1.
 
 ---
 

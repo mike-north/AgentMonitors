@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -8,7 +9,10 @@ import {
 import os, { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { findWorkspaceRoot } from './workspace-resolution.js';
+import {
+  defaultMonitorsDir,
+  findWorkspaceRoot,
+} from './workspace-resolution.js';
 
 let root: string;
 
@@ -57,6 +61,38 @@ describe('findWorkspaceRoot (005 §1)', () => {
     expect(findWorkspaceRoot(start)).toBe(repo);
   });
 
+  it('never climbs above the home directory', () => {
+    const home = directory('home');
+    vi.spyOn(os, 'homedir').mockReturnValue(home);
+    enable(root);
+    directory('.claude', 'monitors');
+    const start = directory('home', 'notes');
+    expect(findWorkspaceRoot(start)).toBe(start);
+    expect(findWorkspaceRoot(home)).toBe(home);
+    enable(home);
+    expect(findWorkspaceRoot(start)).toBe(home);
+  });
+
+  it("ignores another user's marker above the current directory", () => {
+    enable(root);
+    const start = directory('data');
+    const uid = process.getuid?.() ?? 0;
+    vi.spyOn(process, 'getuid').mockReturnValue(uid + 1);
+    expect(findWorkspaceRoot(start)).toBe(start);
+    // The current directory is the workspace whoever owns it.
+    expect(findWorkspaceRoot(root)).toBe(root);
+  });
+
+  it.each(['', '.claude'])(
+    'ignores a marker others could have planted (world-writable %j)',
+    (part) => {
+      enable(root);
+      const start = directory('data');
+      chmodSync(path.join(root, part), 0o1777);
+      expect(findWorkspaceRoot(start)).toBe(start);
+    },
+  );
+
   it('does not treat user-level monitors as a project for directories below home', () => {
     vi.spyOn(os, 'homedir').mockReturnValue(root);
     directory('.claude', 'monitors');
@@ -65,5 +101,12 @@ describe('findWorkspaceRoot (005 §1)', () => {
     // Enabling the home directory is an explicit choice.
     enable(root);
     expect(findWorkspaceRoot(start)).toBe(root);
+  });
+
+  it('reads the monitors of an explicitly named workspace', () => {
+    expect(defaultMonitorsDir(root)).toBe(
+      path.join(root, '.claude', 'monitors'),
+    );
+    expect(defaultMonitorsDir(process.cwd())).toBe('.claude/monitors');
   });
 });

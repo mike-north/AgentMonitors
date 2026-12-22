@@ -16,6 +16,7 @@ import {
   CommandProcessJournal,
   isChildUnreaped,
   sendVerifiedSignal,
+  shellArg,
 } from '@agentmonitors/core';
 import { createRuntime } from '../runtime.js';
 import { DaemonFilesystem } from '../daemon-filesystem.js';
@@ -1198,16 +1199,26 @@ daemonCommand
       const status = await daemonStatusClient(socketPath).catch(
         () => undefined,
       );
+      const current = path.resolve(
+        process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot(),
+      );
+      // Unenabled directories share a daemon. Only `--socket` says the caller
+      // means that daemon whatever it serves.
+      if (
+        !options.socket &&
+        status?.workspacePath !== undefined &&
+        !servesWorkspace(status.workspacePath, current)
+      ) {
+        const endpoint = resolveSocketPath(socketPath);
+        reportError(
+          `Not stopping the daemon: it serves ${status.workspacePath}, not this workspace (${current}). To stop it anyway, run \`agentmonitors daemon stop --socket ${shellArg(endpoint)}\`.`,
+          false,
+        );
+        return;
+      }
       await callDaemon('stop', {}, socketPath ? { socketPath } : {});
       console.log('AgentMon daemon stopping.');
-      console.log(
-        describeServedWorkspace(
-          status?.workspacePath,
-          path.resolve(
-            process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot(),
-          ),
-        ),
-      );
+      console.log(describeServedWorkspace(status?.workspacePath, current));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       reportError(message, false);
