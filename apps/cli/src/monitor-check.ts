@@ -30,7 +30,7 @@ export const PLACEHOLDER_PATHS_WARNING = `watch.paths is still the scaffold plac
 
 /** Advisory for an incoming-changes monitor matching no tracked file. */
 export const ZERO_MATCH_PATHS_WARNING =
-  'watch.paths match no tracked file, so there is nothing to report changes in. Paths are Git pathspecs relative to watch.cwd (when omitted, the directory the daemon runs in). Check watch.paths, watch.branch and watch.cwd.';
+  'watch.paths match no tracked file, so there is nothing to report changes in. Check watch.paths and watch.branch. This check assumed the project root for an omitted or relative watch.cwd, but the daemon resolves it from its own directory; if they differ, set watch.cwd to an absolute path.';
 
 type ParsedMonitor = ScanResult['monitors'][number];
 type ParseError = ScanResult['errors'][number];

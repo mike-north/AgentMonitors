@@ -1381,8 +1381,8 @@ Required field: `paths` (array of strings — path prefixes or globs passed to `
   resolves against that directory.
 - **Authoring check** (_current_, issue #909): `hasIncomingChangesMatches(config, workspacePath)`
   reports whether `paths` match a file in the index or in the commit `branch` resolves to, resolving
-  an omitted or relative `cwd` against `workspacePath`. It returns `undefined` when Git cannot
-  answer. The CLI warnings built on it are in [005 §3](./005-cli-reference.md#3-validate--validate-monitor-files).
+  an omitted or relative `cwd` against `workspacePath`. It returns `undefined` when the scope is
+  invalid or Git cannot answer. The CLI warnings built on it are in [005 §3](./005-cli-reference.md#3-validate--validate-monitor-files).
 
 `incoming-changes` defaults to a 30-second observation interval (001 §3.1).
 

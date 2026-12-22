@@ -333,8 +333,9 @@ function buildObservation(
  * in the commit that `watch.branch` (default `HEAD`) resolves to. Lets
  * authoring checks flag pathspecs that can never report anything.
  *
- * Returns `undefined` when Git cannot answer (not a repository, unresolvable
- * ref, Git unavailable); `observe()` reports those failures itself.
+ * Returns `undefined` when the question cannot be answered (invalid scope, not
+ * a repository, unresolvable ref, Git unavailable); `observe()` reports those
+ * failures itself.
  *
  * @param config - The monitor's `watch` scope, as for `observe()`.
  * @param workspacePath - The base for a relative or omitted `cwd`.
@@ -344,7 +345,13 @@ export function hasIncomingChangesMatches(
   config: Record<string, unknown>,
   workspacePath: string = process.cwd(),
 ): boolean | undefined {
-  const { paths, branch } = parseScopeConfig(config);
+  let scope: ReturnType<typeof parseScopeConfig>;
+  try {
+    scope = parseScopeConfig(config);
+  } catch {
+    return undefined;
+  }
+  const { paths, branch } = scope;
   const cwd = resolve(
     workspacePath,
     typeof config['cwd'] === 'string' ? config['cwd'] : '.',

@@ -216,7 +216,7 @@ Runs against the current working directory. Performs, in order:
 
 **Idempotency:** re-running the bootstrap on an already-enabled project whose `.gitignore` is correct (and, for `--yes`, whose default monitor already exists) changes nothing and prints an "already set up — nothing to change" message. Exits 0.
 
-For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed. It ends with numbered next steps, also on a re-run: start `codex` and accept folder trust, review and approve the hooks with `/hooks`, run `agentmonitors doctor`, and follow the [check without Codex](https://agentmonitors.io/docs/agent-integration#check-your-setup-without-codex). When this run created `.codex/hooks.json`, init adds it to `.gitignore`, because its commands hold machine-specific paths. For a file that already existed, it leaves `.gitignore` alone and, unless the file is already listed there, warns not to commit the AgentMon hooks. Bare `init` without `--host` ends by naming `agentmonitors init --host codex`. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
+For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed. It ends with numbered next steps, also on a re-run: start `codex` and accept folder trust, review and approve the hooks with `/hooks`, run `agentmonitors doctor`, and follow the [check without Codex](https://agentmonitors.io/docs/agent-integration#check-your-setup-without-codex). When this run created `.codex/hooks.json`, init adds it to `.gitignore`, because its commands hold machine-specific paths, unless Git already ignores it or a `!` rule un-ignores it. For a file that already existed, it leaves `.gitignore` alone. In every case, unless Git already ignores the file (`git check-ignore`; a tracked file is not ignored), init warns not to commit the AgentMon hooks. Outside a Git repository, both checks fall back to the exact `.codex/hooks.json` line in `.gitignore`. Bare `init` without `--host` ends by naming `agentmonitors init --host codex`. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
 
 **Exit codes:** exits 0 on success (including a no-op re-run). A linked worktree refusal exits non-zero. Scaffold-form duplicate errors still exit 1.
 
@@ -373,8 +373,8 @@ there are none. Current warnings:
   described under "Not-enabled notice". The files may simply not exist yet, so the monitor stays valid.
 - **Incoming-changes paths (issue #909):** an `incoming-changes` monitor whose `watch.paths` still
   holds the placeholder `path/to/watch/**`, or matches no tracked file
-  ([003 §6.1](./003-source-plugins.md#61-scope)). An omitted `watch.cwd` is checked against the same
-  project. The match check stays quiet when Git cannot answer, and is skipped for user-level
+  ([003 §6.1](./003-source-plugins.md#61-scope)). An omitted or relative `watch.cwd` is checked against the same
+  project, and the zero-match warning says so, because the daemon resolves it from its own directory. The match check stays quiet when Git cannot answer, and is skipped for user-level
   monitors. `monitor test` prints the same warning (stderr in text output, `warnings` in JSON), and
   `doctor` shows it on the monitor's line.
 

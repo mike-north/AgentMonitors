@@ -147,6 +147,31 @@ describe('incoming-changes paths that cannot report anything', SPAWNS, () => {
     expect(checks.doctor).not.toContain('Warning:');
   });
 
+  it('says which directory the zero-match check assumed', () => {
+    const p = incomingProject("paths: ['untracked/**']");
+    expectWarning(check(p), 'assumed the project root');
+  });
+
+  it('keeps the warning in JSON when the observation fails', () => {
+    const p = incomingProject(`paths: ['${PLACEHOLDER}']\n  branch: nope`);
+
+    const result = p.run(
+      'monitor',
+      'test',
+      '.claude/monitors/incoming',
+      '--format',
+      'json',
+    );
+
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      error: expect.stringContaining('Observation failed') as string,
+      warnings: [
+        expect.stringContaining('still the scaffold placeholder') as string,
+      ],
+    });
+  });
+
   it('counts files tracked only on the watched branch', () => {
     const p = incomingProject("paths: ['docs/**']\n  branch: feature");
     p.git('checkout', '-b', 'feature');
@@ -196,6 +221,55 @@ describe('init next steps', SPAWNS, () => {
       "Warning: .codex/hooks.json holds this machine's Node and CLI paths.",
     );
     expect(p.read('.gitignore')).not.toContain('.codex');
+  });
+
+  const WARNING = 'Warning: .codex/hooks.json holds';
+
+  it('keeps a `!` rule that un-ignores the hooks file, and warns', () => {
+    const p = project();
+    p.git('init', '-b', 'main');
+    p.file('.gitignore', '.codex/*\n!.codex/hooks.json');
+
+    const result = p.run('init', '--host', 'codex');
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(WARNING);
+    expect(p.read('.gitignore').split('\n')).not.toContain('.codex/hooks.json');
+  });
+
+  it.each([
+    ['.gitignore', '.codex/\n'],
+    ['.git/info/exclude', '.codex/hooks.json\n'],
+  ])(
+    'adds nothing and stays quiet when %s already ignores it',
+    (name, rule) => {
+      const p = project();
+      p.git('init', '-b', 'main');
+      p.file(name, rule);
+
+      for (const result of [
+        p.run('init', '--host', 'codex'),
+        p.run('init', '--host', 'codex'),
+      ]) {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).not.toContain('Warning:');
+      }
+      const lines = p.read('.gitignore').split('\n');
+      expect(lines).not.toContain('.codex/hooks.json');
+    },
+  );
+
+  it('warns about a tracked hooks file even when a rule lists it', () => {
+    const p = project();
+    p.git('init', '-b', 'main');
+    p.file('.codex/hooks.json', '{"hooks":{}}\n');
+    p.git('add', '.codex');
+    p.file('.gitignore', '.codex/hooks.json\n');
+
+    const result = p.run('init', '--host', 'codex');
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(WARNING);
   });
 
   it('mentions --host codex from bare init, including a re-run', () => {

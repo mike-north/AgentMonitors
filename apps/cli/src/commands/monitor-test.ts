@@ -250,6 +250,7 @@ function reportExecutionFailure(
   result: ObservationResult,
   execution: ObservationExecution,
   json: boolean,
+  targetWarnings: string[],
 ): void {
   const reason =
     execution.exitCode === undefined
@@ -262,7 +263,7 @@ function reportExecutionFailure(
       sourceName,
       false,
       result.observations,
-      result.warnings ?? [],
+      [...targetWarnings, ...(result.warnings ?? [])],
       execution,
       message,
     );
@@ -370,6 +371,7 @@ function reportNoFilesMatched(
   workspacePath: string,
   json: boolean,
   globsDescription: string | undefined,
+  targetWarnings: string[],
 ): void {
   const globsPart =
     globsDescription !== undefined ? ` (globs: ${globsDescription})` : '';
@@ -383,6 +385,7 @@ function reportNoFilesMatched(
           baseline: false,
           outcome: 'no-files-matched' satisfies ObservationResult['outcome'],
           observations: [],
+          ...(targetWarnings.length > 0 ? { warnings: targetWarnings } : {}),
           error: message,
         },
         null,
@@ -463,6 +466,7 @@ async function handleStatefulSource(
       secondResult,
       secondResult.execution,
       json,
+      targetWarnings,
     );
     return;
   }
@@ -570,6 +574,8 @@ monitorTestCommand
       );
     }
 
+    // Outside the `try` so a failed observation still reports them in JSON.
+    let targetWarnings: string[] = [];
     try {
       const workspacePath = configRootForMonitorFile(filePath);
       let context: ObservationContext = { now: new Date(), workspacePath };
@@ -582,7 +588,7 @@ monitorTestCommand
               workspacePath,
             )
           : undefined;
-      const targetWarnings = pathsWarning === undefined ? [] : [pathsWarning];
+      targetWarnings = pathsWarning === undefined ? [] : [pathsWarning];
       if (!json) printWarnings(targetWarnings);
       const firstResult = await source.observe(monitorWatchConfig, context);
       const observations = firstResult.observations;
@@ -601,6 +607,7 @@ monitorTestCommand
           workspacePath,
           json,
           formatGlobsForMessage(monitorWatchConfig),
+          targetWarnings,
         );
       } else if (firstResult.execution?.failed) {
         reportExecutionFailure(
@@ -609,6 +616,7 @@ monitorTestCommand
           firstResult,
           firstResult.execution,
           json,
+          targetWarnings,
         );
       } else if (observations.length === 0 && source.stateful) {
         // State is source-owned and may be a primitive. Only nullish absence
@@ -631,13 +639,10 @@ monitorTestCommand
           targetWarnings,
         );
       } else if (json) {
-        printJsonResult(
-          monitorName,
-          source.name,
-          false,
-          observations,
-          firstResult.warnings ?? [],
-        );
+        printJsonResult(monitorName, source.name, false, observations, [
+          ...targetWarnings,
+          ...(firstResult.warnings ?? []),
+        ]);
       } else if (observations.length === 0) {
         printWarnings(firstResult.warnings);
         console.log('No observations produced.');
@@ -647,7 +652,7 @@ monitorTestCommand
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      reportError(`Observation failed: ${message}`, json);
+      reportError(`Observation failed: ${message}`, json, targetWarnings);
     }
   });
 

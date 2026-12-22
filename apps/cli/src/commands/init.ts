@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import * as readline from 'node:readline/promises';
@@ -1275,6 +1276,32 @@ function ensureGitignore(
 }
 
 /**
+ * What Git's ignore rules say about the Codex hooks file: `negated` when a `!`
+ * rule un-ignores it, `undefined` when Git cannot answer (no repository, no
+ * Git). `noIndex` judges the rules alone; without it a tracked file is
+ * `unmatched`, because ignoring it would not keep it out of a commit.
+ */
+function codexHooksIgnoreState(
+  cwd: string,
+  { noIndex = false }: { noIndex?: boolean } = {},
+): 'ignored' | 'negated' | 'unmatched' | undefined {
+  const { status, stdout } = spawnSync(
+    'git',
+    [
+      'check-ignore',
+      '--verbose',
+      ...(noIndex ? ['--no-index'] : []),
+      CODEX_HOOKS_GITIGNORE_LINE,
+    ],
+    { cwd, encoding: 'utf-8' },
+  );
+  if (status === 1) return 'unmatched';
+  if (status !== 0) return undefined;
+  // `--verbose` prints `<source>:<line>:<pattern>` and also exits 0 for `!`.
+  return /:\d+:!/.test(stdout) ? 'negated' : 'ignored';
+}
+
+/**
  * Interactively ask whether to scaffold a starter monitor and, if so, for its
  * source type and name. Returns `null` when the author declines. Only ever
  * called on a TTY (see {@link runBootstrap}); non-interactive callers use flags.
@@ -1360,7 +1387,15 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     );
   }
   const enableStatus = ensureEnabled(cwd);
-  const gitignoreLines = createdCodexHooks
+  // Leave the rules alone when they already decide: ignored needs no line, and
+  // a `!` rule is the user's choice to commit the file.
+  const hooksIgnore = createdCodexHooks
+    ? codexHooksIgnoreState(cwd, { noIndex: true })
+    : undefined;
+  const addHooksLine =
+    createdCodexHooks &&
+    (hooksIgnore === undefined || hooksIgnore === 'unmatched');
+  const gitignoreLines = addHooksLine
     ? [...GITIGNORE_LINES, CODEX_HOOKS_GITIGNORE_LINE]
     : GITIGNORE_LINES;
   const gitignoreStatus = ensureGitignore(cwd, gitignoreLines);
@@ -1513,9 +1548,14 @@ function printHostGuidance(cwd: string, host: string | undefined): void {
     );
     return;
   }
-  const ignored = readFileSync(path.join(cwd, '.gitignore'), 'utf-8')
-    .split('\n')
-    .some((line) => line.trim() === CODEX_HOOKS_GITIGNORE_LINE);
+  const state = codexHooksIgnoreState(cwd);
+  // Outside a repository, fall back to looking for the exact line.
+  const ignored =
+    state === undefined
+      ? readFileSync(path.join(cwd, '.gitignore'), 'utf-8')
+          .split('\n')
+          .some((line) => line.trim() === CODEX_HOOKS_GITIGNORE_LINE)
+      : state === 'ignored';
   if (!ignored) {
     console.log(
       "\nWarning: .codex/hooks.json holds this machine's Node and CLI paths. Do not commit the AgentMon hooks in it.",
