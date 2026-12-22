@@ -144,7 +144,10 @@ describe('enabling a project with a running daemon (issue #857)', () => {
     });
 
     const stop = run(project, ['daemon', 'stop']);
-    expect(stop.stdout).toContain('No daemon running.');
+    expect(stop.stdout).toContain(
+      `No daemon running at ${project.workspaceSocket}.\n`,
+    );
+    expect(stop.stdout).not.toContain('No daemon running.\n');
     expect(stop.stdout).toContain(stopCommand);
     expect(stop.exitCode).toBe(1);
     expect(await daemonAvailable(project.globalSocket)).toBe(true);
@@ -166,6 +169,25 @@ describe('enabling a project with a running daemon (issue #857)', () => {
     expect(byName.exitCode).toBe(0);
     expect(await until(() => !isAlive(pids[0] ?? 0))).toBe(true);
     expect(run(project, ['daemon', 'status']).stdout).not.toContain('Warning');
+  }, 90_000);
+
+  it('refuses to start a second daemon on the database the first has open', async () => {
+    const project = makeProject();
+    const data = path.join(project.root, 'db');
+    project.env['AGENTMONITORS_DB'] = path.join(data, 'shared.db');
+    project.globalSocket = path.join(data, 'agentmonitors.sock');
+    expect(run(project, ['daemon', 'run', '--detach']).exitCode).toBe(0);
+    expect(run(project, ['init', '--enable-only']).exitCode).toBe(0);
+
+    for (const args of [[], ['--detach']]) {
+      const second = run(project, ['daemon', 'run', ...args]);
+      expect(second.exitCode).toBe(1);
+      expect(second.stderr).toContain('already has this database open');
+      expect(second.stderr).toContain(
+        `agentmonitors daemon stop --socket '${project.globalSocket}'`,
+      );
+    }
+    expect(await daemonAvailable(project.workspaceSocket)).toBe(false);
   }, 90_000);
 
   it('says nothing about a global daemon that serves another workspace', () => {
@@ -207,6 +229,7 @@ describe('an interval shorter than the daemon poll (issue #857)', () => {
     const project = makeProject();
     for (const [id, interval] of [
       ['fast', '5s'],
+      ['mid', '45s'],
       ['slow', '10m'],
     ]) {
       writeFileSync(
@@ -216,12 +239,25 @@ describe('an interval shorter than the daemon poll (issue #857)', () => {
     }
     expect(run(project, ['init', '--enable-only']).exitCode).toBe(0);
 
-    const started = run(project, ['daemon', 'run', '--detach']);
+    const started = run(project, [
+      'daemon',
+      'run',
+      '--detach',
+      '--reap-after-ms',
+      '0',
+    ]);
     expect(started.exitCode).toBe(0);
     expect(started.stdout).toContain(
-      'monitor "fast" has an interval of 5s, but this daemon polls every 30s',
+      'monitor "fast" has an interval of 5s, but this daemon polls every 30s, so it is observed every 30s',
     );
-    expect(started.stdout).toContain('--poll-ms 5000');
+    expect(started.stdout).toContain(
+      'monitor "mid" has an interval of 45s, but this daemon polls every 30s, so it is observed every 60s',
+    );
+    // One restart command for both, at the shortest interval.
+    expect(started.stdout.match(/--poll-ms \d+/g)).toEqual(['--poll-ms 5000']);
+    expect(started.stdout).toContain(
+      '`agentmonitors daemon run --detach --poll-ms 5000 --reap-after-ms 0`',
+    );
     expect(started.stdout).not.toContain('"slow"');
     // The daemon's own output says it too, for a foreground run.
     const log = /log:\s+(\S+)/.exec(started.stdout)?.[1] ?? '';
@@ -248,7 +284,9 @@ describe('an interval shorter than the daemon poll (issue #857)', () => {
       }),
     ).toBe(true);
     expect(fast?.cadence).toContain('effective every 30s');
-    expect(fast?.cadence).toContain('--poll-ms 5000');
+    expect(fast?.cadence).toContain(
+      'agentmonitors daemon run --detach --poll-ms 5000 --reap-after-ms 0',
+    );
     const wait =
       Date.parse(fast?.nextDueAt ?? '') -
       Date.parse(fast?.lastObservedAt ?? '');

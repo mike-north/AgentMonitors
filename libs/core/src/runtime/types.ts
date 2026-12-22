@@ -660,11 +660,12 @@ export interface DoctorMonitorRollup {
    */
   cadence: string;
   /**
-   * Present only when {@link DoctorReportInput.pollMs} is longer than this
-   * monitor's interval, so the poll loop sets the effective cadence.
-   * `nextDueAt` and `due` then follow `pollMs`.
+   * Present only when the poll loop makes this monitor's effective cadence
+   * longer than its interval: {@link DoctorReportInput.pollMs} is longer than
+   * the interval, or does not divide it. `effectiveMs` is the interval rounded
+   * up to a whole number of polls, and `nextDueAt` and `due` follow it.
    */
-  pollLimit?: { intervalMs: number; pollMs: number };
+  pollLimit?: { intervalMs: number; pollMs: number; effectiveMs: number };
   /**
    * Timestamp of the most recent materialized event for this monitor in the
    * report's workspace; `undefined` when nothing has materialized.

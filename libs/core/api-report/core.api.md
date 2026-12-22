@@ -425,6 +425,7 @@ export interface DoctorMonitorRollup {
     pollLimit?: {
         intervalMs: number;
         pollMs: number;
+        effectiveMs: number;
     };
     // (undocumented)
     sourceName: string;

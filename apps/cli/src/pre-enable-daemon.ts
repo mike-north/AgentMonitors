@@ -3,15 +3,20 @@
  * socket, where the enabled workspace's commands no longer look (002 §10.3).
  */
 import { shellSingleQuote } from '@agentmonitors/core';
-import { daemonAvailable, resolveSocketPath } from './daemon-ipc.js';
+import {
+  callDaemon,
+  daemonAvailable,
+  resolveSocketPath,
+} from './daemon-ipc.js';
 import { readLocalState } from './local-state.js';
-import { daemonStatusClient } from './runtime-client.js';
 import { resolvePathIdentity } from './workspace-paths.js';
 
 /** A live daemon for this workspace that its commands no longer reach. @internal */
 export interface PreEnableDaemon {
   socketPath: string;
   pid?: number;
+  /** Database it has open; older daemons do not say. */
+  dbPath?: string;
 }
 
 /**
@@ -32,7 +37,12 @@ export async function findPreEnableDaemon(
   }
   if (!(await daemonAvailable(socketPath))) return undefined;
   try {
-    const status = await daemonStatusClient(socketPath);
+    // Bounded like the ping: a wedged daemon must not stall the caller.
+    const status = await callDaemon(
+      'status',
+      {},
+      { socketPath, timeoutMs: 500 },
+    );
     if (
       status.workspacePath === undefined ||
       resolvePathIdentity(status.workspacePath) !==
@@ -43,10 +53,23 @@ export async function findPreEnableDaemon(
     return {
       socketPath,
       ...(status.pid === undefined ? {} : { pid: status.pid }),
+      ...(status.dbPath === undefined ? {} : { dbPath: status.dbPath }),
     };
   } catch {
     return undefined;
   }
+}
+
+/** Whether `dbPath` is the database the stray daemon already has open. @internal */
+export function sharesDatabase(
+  daemon: PreEnableDaemon,
+  dbPath: string,
+): boolean {
+  return (
+    dbPath !== ':memory:' &&
+    daemon.dbPath !== undefined &&
+    resolvePathIdentity(daemon.dbPath) === resolvePathIdentity(dbPath)
+  );
 }
 
 /** Name the stray daemon and the exact command that stops it. @internal */

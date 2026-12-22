@@ -42,6 +42,8 @@ export interface DaemonStatusResult extends RuntimeStatus {
   reapAfterMs?: number;
   /** Workspace the daemon's observation loop serves. */
   workspacePath?: string;
+  /** Database the daemon opened at startup. */
+  dbPath?: string;
 }
 
 /** @internal */
@@ -56,6 +58,7 @@ export const statusReply: z.ZodType<DaemonStatusResult> = z.looseObject({
   pid: z.number().exactOptional(),
   reapAfterMs: z.number().exactOptional(),
   workspacePath: z.string().exactOptional(),
+  dbPath: z.string().exactOptional(),
 });
 
 /** @internal */
@@ -497,7 +500,11 @@ export const doctorReply: z.ZodType<DoctorWireReport> = z.looseObject({
         nextDueAt: timestamp.exactOptional(),
         cadence: z.string(),
         pollLimit: z
-          .looseObject({ intervalMs: z.number(), pollMs: z.number() })
+          .looseObject({
+            intervalMs: z.number(),
+            pollMs: z.number(),
+            effectiveMs: z.number(),
+          })
           .exactOptional(),
         lastEventAt: timestamp.exactOptional(),
         delivery: deliveryCounts,

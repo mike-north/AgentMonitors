@@ -3275,20 +3275,27 @@ export class AgentMonitorRuntime {
       let pollLimit: DoctorMonitorRollup['pollLimit'];
       if (schedule && input.pollMs !== undefined && !source?.watch) {
         const cadence = this.cadenceForMonitor(monitor);
-        if (cadence.kind === 'interval' && cadence.intervalMs < input.pollMs) {
-          pollLimit = {
-            intervalMs: cadence.intervalMs,
-            pollMs: input.pollMs,
-          };
-          const nextMs =
-            lastAttemptMs === undefined
-              ? now.getTime()
-              : lastAttemptMs + input.pollMs;
-          schedule = {
-            ...schedule,
-            due: now.getTime() >= nextMs,
-            nextDueAt: new Date(Math.min(nextMs, 8.64e15)),
-          };
+        if (cadence.kind === 'interval') {
+          // A monitor is acquired on the first tick at or after it is due.
+          const effectiveMs =
+            Math.max(1, Math.ceil(cadence.intervalMs / input.pollMs)) *
+            input.pollMs;
+          if (effectiveMs > cadence.intervalMs) {
+            pollLimit = {
+              intervalMs: cadence.intervalMs,
+              pollMs: input.pollMs,
+              effectiveMs,
+            };
+            const nextMs =
+              lastAttemptMs === undefined
+                ? now.getTime()
+                : lastAttemptMs + effectiveMs;
+            schedule = {
+              ...schedule,
+              due: now.getTime() >= nextMs,
+              nextDueAt: new Date(Math.min(nextMs, 8.64e15)),
+            };
+          }
         }
       }
       const validationErrors = scopeErrors;

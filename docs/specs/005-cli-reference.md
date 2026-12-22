@@ -1389,17 +1389,20 @@ uses) rather than the bare global default. This is what makes a directly-invoked
 Getting Started guide's own documented usage, with no flags beyond `[monitorsDir]` — agree with
 `doctor`, `session open`/`list`, and `daemon status` about the workspace's durable state.
 
-**Short intervals:** a pull monitor cannot be observed more often than `--poll-ms`. After its first tick with
-monitors, the daemon prints one warning per monitor whose interval is shorter, naming the effective cadence
-and the `--poll-ms` value that honors it (002 §2.1). `--detach` prints the same warnings in the
-calling terminal.
+**Short intervals:** a pull monitor is observed every `ceil(interval / poll) * poll`. After its first
+tick with monitors, the daemon prints one warning per monitor for which that is longer than its
+interval, then one line with `agentmonitors daemon stop` and
+`agentmonitors daemon run --detach --poll-ms N`, where `N` is the shortest such interval, plus
+`--reap-after-ms 0` when this daemon has reaping disabled (002 §2.1). `--detach` prints the same
+lines in the calling terminal.
 
 **Idle reap:** a hand-started daemon with no session and no attached channel stops itself after
 `--reap-after-ms` (default 300000, 5 minutes). For standalone use without agent sessions, pass
 `--reap-after-ms 0`.
 
 **Pre-enable daemon:** if a daemon for this enabled workspace still answers on the global socket,
-`daemon run` warns on stderr with the command that stops it, then starts (002 §10.3).
+`daemon run` warns on stderr with the command that stops it, then starts. If that daemon has the same
+database open, `daemon run` instead exits 1 without starting (002 §10.3).
 
 **Startup check:** refuses to start if another daemon is already listening at the resolved socket path (exits with error message and code 1). This check runs before `--detach` backgrounds anything, so `--detach` can never spawn a second daemon onto a bound socket.
 
@@ -1490,8 +1493,9 @@ database `doctor` would read.
 
 In an enabled workspace, a daemon for the same workspace still answering on the global socket
 (started before the workspace was enabled) is reported: a warning line with the stop command in text
-output, and `preEnableDaemon: { socketPath, pid }` in JSON. The live daemon's reply also carries
-`workspacePath`, the workspace it observes, which this match uses.
+output, and `preEnableDaemon: { socketPath, pid, dbPath }` in JSON. The live daemon's reply also carries
+`workspacePath`, the workspace it observes, which this match uses, and `dbPath`, the database it has
+open.
 
 **Text output** (when a daemon is actually running — `pid`/`Reaping` are omitted from the in-process
 fallback, which has no OS process or reap window of its own to report):
@@ -1545,7 +1549,8 @@ Resolves the socket the same workspace-aware way `daemon status` does (issue #33
 When nothing listens there (no socket file, or one left by a dead daemon) it prints
 `No daemon running.` and exits 0. Without `--socket`, in an enabled workspace it also warns about a
 daemon for the workspace still on the global socket (§9.3); if that is the only daemon found, it
-exits 1 because one is still running. Any other error goes to stderr with exit 1.
+prints `No daemon running at <workspace socket>.` with that warning and exits 1 because one is still
+running. Any other error goes to stderr with exit 1.
 
 ---
 
@@ -2858,10 +2863,11 @@ carrying `--workspace` before `--` when it differs from the invoking directory; 
 See `monitor retry` (§6). Explain lists bounded safe retry metadata (record id, status, attempts,
 next/update times, and the control-stripped error) but never the captured envelope or payload.
 
-When the daemon that answers polls less often than a pull monitor's interval, that monitor's
-**cadence** reads `every 5s (effective every 30s: daemon poll interval; fix with daemon run
---poll-ms 5000)`, **next-due** follows the poll interval, and JSON adds
-`pollLimit: { intervalMs, pollMs }`. With no daemon running there is no poll interval to report.
+When the poll interval of the daemon that answers makes a pull monitor run less often than its
+interval, that monitor's **cadence** reads `every 5s (effective every 30s: daemon poll interval; fix
+with daemon stop, then agentmonitors daemon run --detach --poll-ms 5000)` (the same command on every
+such monitor), **next-due** follows the effective cadence, and JSON adds
+`pollLimit: { intervalMs, pollMs, effectiveMs }`. With no daemon running there is no poll interval to report.
 
 A monitor with an outstanding dropped observation (002 §2, "Admission outcomes when the outbox
 cannot retain a suffix": its retry suffix could not be retained, a debounce or rollup hold

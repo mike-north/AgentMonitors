@@ -996,10 +996,12 @@ fractional defaults in acquisition and explain output. `apps/cli/src/source-cade
 checks that consumers can pass `resolveMonitorCadence` directly to `Array.map`.
 
 The daemon checks for due monitors once per poll interval (`daemon run --poll-ms`, default 30
-seconds), so it cannot acquire a pull monitor more often than that. It does not shorten its tick for
-a shorter monitor interval. Instead it **MUST** report the effective cadence: in its start output,
-naming the `--poll-ms` value that honors the interval, and in the doctor report it serves, where
-`nextDueAt` is the last acquisition plus the poll interval. Sources with `watch()` pace their own
+seconds), so a pull monitor's effective cadence is its interval rounded up to a whole number of
+polls: `ceil(interval / poll) * poll`. A 45-second interval under a 30-second poll runs every 60
+seconds. The daemon does not shorten its tick for a monitor. Instead, whenever the effective cadence
+is longer than the interval, it **MUST** report it: in its start output, with one restart command
+polling at the shortest such interval, and in the doctor report it serves, where `nextDueAt` is the
+last acquisition plus the effective cadence. Sources with `watch()` pace their own
 pulls (§2.3) and are not limited. Covered by `monitor-cadence.test.ts` and
 `apps/cli/src/commands/daemon-lifecycle.integration.test.ts`.
 
@@ -3536,6 +3538,14 @@ to. The `status` reply names the observed workspace, and `init`, `daemon run`, `
 `daemon stop` report a live global-socket daemon for this workspace with the command that stops it.
 Nothing is stopped or migrated automatically. An `AGENTMONITORS_SOCKET` override skips the check.
 A daemon from a release without `workspacePath` in its reply is not matched.
+
+The `status` reply also names the database the daemon opened (`dbPath`). When the pre-enable daemon
+has the database a new `daemon run` would open (`AGENTMONITORS_DB` set, no `AGENTMONITORS_SOCKET`),
+`daemon run` **MUST** refuse with exit 1: two daemons would tick one database. When the two databases
+differ, which is the usual case, `daemon run` warns and starts. **Both daemons then run the
+workspace's monitors, so `command-poll` commands execute twice** until the old daemon is stopped or
+idle-reaps. A session hook's daemon boot sets `AGENTMONITORS_SOCKET` and so skips this check; it
+opens the per-workspace database. The check's IPC requests time out after 500ms each.
 
 ### 10.4 IPC wire protocol
 

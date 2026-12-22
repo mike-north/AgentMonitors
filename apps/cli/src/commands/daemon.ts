@@ -50,6 +50,7 @@ import { describePollLimits } from '../effective-cadence.js';
 import {
   describePreEnableDaemon,
   findPreEnableDaemon,
+  sharesDatabase,
 } from '../pre-enable-daemon.js';
 import { ChannelReapLease } from '../channel-reap-lease.js';
 import {
@@ -676,7 +677,7 @@ async function runOwnedLoop(
             workspacePath,
             pollMs,
           });
-          for (const warning of describePollLimits(report))
+          for (const warning of describePollLimits(report, reapAfterMs))
             console.log(warning);
         }
         // Log events, observation failures, and validation skips: a silent
@@ -945,6 +946,14 @@ Foreground vs background:
         return;
       }
       const stray = await findPreEnableDaemon(workspace, socketPath);
+      if (stray && sharesDatabase(stray, dbPath)) {
+        // Two daemons ticking one database is split-brain (002 §10.3).
+        reportError(
+          `${describePreEnableDaemon(stray)}\nNot starting: that daemon already has this database open (${dbPath}).`,
+          false,
+        );
+        return;
+      }
       if (stray) console.error(describePreEnableDaemon(stray));
       // Background mode (issue #389 P1): `init` tells manual users to "start
       // the daemon yourself: agentmonitors daemon run", which then occupies
@@ -1098,7 +1107,7 @@ Foreground vs background:
             { monitorsDir, workspacePath: workspace },
             socketPath,
           );
-          for (const warning of describePollLimits(report))
+          for (const warning of describePollLimits(report, reapAfterMs))
             console.log(warning);
         } catch {
           // The daemon is up; `doctor` reports the same limits.
@@ -1238,13 +1247,18 @@ daemonCommand
         if (!isNoDaemon(error)) throw error;
         stopped = false;
       }
-      console.log(stopped ? 'AgentMon daemon stopping.' : 'No daemon running.');
       // An explicit `--socket` names one daemon; say nothing about others.
-      if (options.socket !== undefined) return;
-      const stray = await findPreEnableDaemon(
-        process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
-        socketPath,
-      );
+      const stray =
+        options.socket === undefined
+          ? await findPreEnableDaemon(
+              process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+              socketPath,
+            )
+          : undefined;
+      if (stopped) console.log('AgentMon daemon stopping.');
+      // Another daemon is still up, so say which socket had none.
+      else if (stray) console.log(`No daemon running at ${socketPath}.`);
+      else console.log('No daemon running.');
       if (!stray) return;
       console.log(describePreEnableDaemon(stray));
       // A daemon for this workspace is still up, so "stopped" is not true.

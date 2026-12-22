@@ -370,10 +370,11 @@ export const daemonMethods = {
   status: method(
     noParams,
     statusReply,
-    (_, { runtime, reapAfterMs, observationLoop }) => ({
+    (_, { runtime, reapAfterMs, observationLoop, dbPath }) => ({
       ...runtime.status(),
       pid: process.pid,
       reapAfterMs,
+      ...(dbPath ? { dbPath } : {}),
       ...(observationLoop
         ? { workspacePath: observationLoop.workspacePath }
         : {}),
@@ -736,6 +737,7 @@ export const daemonMethods = {
         dataRoot = resolvePathIdentity(resolveDataRoot()),
         startupCliPathForTest,
         observationLoop,
+        reapAfterMs,
       },
     ) => {
       const report = withEffectiveCadence(
@@ -747,6 +749,7 @@ export const daemonMethods = {
             ? { pollMs: observationLoop.pollMs }
             : {}),
         }),
+        reapAfterMs,
       );
       const invoked = process.argv[1];
       // The built CLI always reports its own loaded entry.
