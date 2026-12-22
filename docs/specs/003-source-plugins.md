@@ -472,14 +472,21 @@ would attempt to `fs.readFile` that directory entry and crash with `EISDIR`. The
 This applies identically to `ignore` patterns. However, `nodir` is `lstat`-based: a symlink whose
 target is a directory (e.g. `docs/generated -> ../build/docs`) reports as a symlink, not a
 directory, so it survives `nodir` and would still reach `fs.readFile` and crash with the same
-`EISDIR`. The second layer, a `stat`-based (i.e. symlink-following) directory check, runs
-immediately before hashing each surviving path and skips it if the real target is a directory. Only
+`EISDIR`. The second layer, a `stat`-based (i.e. symlink-following) regular-file check, runs
+immediately before hashing each surviving path and skips it if the real target is not a regular file. Only
 with both layers does the source never crash with `EISDIR` on a directory-shaped glob match.
 Verified: `plugins/source-file-fingerprint/src/index.ts` (`expandGlob` for the `nodir` layer;
-`isDirectory` for the follow-symlink layer) and `plugins/source-file-fingerprint/src/index.test.ts`,
+`entryKind` for the follow-symlink layer) and `plugins/source-file-fingerprint/src/index.test.ts`,
 describe block "directory entries in glob matches (issue #377)" — tests "fingerprints only files
 under docs/\*\*, never the directory itself", "ignores directory entries matched by an ignore glob
 the same way", and "skips a symlink whose target is a directory, without crashing".
+
+**Only regular files are sampled** (_current_, issue #870). A matched entry that cannot be read as
+a file is skipped, and the other files are still observed: a dangling or looping symlink, a socket,
+a FIFO or device, and a name that is not valid UTF-8. A permission error (`EACCES`, `EPERM`) is not
+a skip: it still fails the whole observation, so the prior fingerprints are kept and nothing is
+reported `deleted`. Verified: `plugins/source-file-fingerprint/src/index.test.ts`, "entries that
+cannot be read as a file".
 
 If a run matches zero files — including a glob that matches **only** directory entries, e.g.
 `empty-dir/**` on a directory with no files in it — the source returns no observations and sets
@@ -533,9 +540,10 @@ After the baseline run, the source classifies every observed transition and sets
 
 - **`created`** — a glob-matched path with no prior fingerprint (a new file after baseline).
 - **`modified`** — a matched path whose hash changed (the original behavior).
-- **`deleted`** — a previously-tracked path that is **gone from disk** (a `stat` of the absolute
-  path fails). Information is lost.
-- **`descoped`** — a previously-tracked path that **still exists on disk** but is no longer matched
+- **`deleted`** — a previously-tracked path that can no longer be read as a file: it is **gone from
+  disk** (a `stat` of the absolute path reports it missing), or it is now a dangling or looping
+  symlink, a directory, a socket or another non-regular entry (§3.2). Information is lost.
+- **`descoped`** — a previously-tracked path that **is still a file on disk** but is no longer matched
   by the globs (only reachable when the monitor's `globs` are edited). No information is lost; the
   file is simply no longer observed.
 
