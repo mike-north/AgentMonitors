@@ -831,6 +831,42 @@ describe('init', () => {
     expect(parsed.monitors[0]?.source).toBe('incoming-changes');
   });
 
+  // Issue #855: the scaffold must work as generated in a repo without `main`.
+  it('scaffolds an incoming-changes monitor that observes a master repo', () => {
+    const dir = path.join(tempDir, 'init-incoming-master');
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'master'], { cwd: dir });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '-q',
+        '--allow-empty',
+        '--no-gpg-sign',
+        '-m',
+        'init',
+      ],
+      { cwd: dir },
+    );
+    const created = run(
+      ['init', 'repo-watch', '--dir', 'monitors', '--type', 'incoming-changes'],
+      dir,
+    );
+    expect(created.exitCode).toBe(0);
+    const file = path.join(dir, 'monitors', 'repo-watch', 'MONITOR.md');
+    const scaffold = readFileSync(file, 'utf-8');
+    expect(scaffold).toContain("    - 'path/to/watch/**'");
+    expect(scaffold).not.toMatch(/^\s*branch:/m);
+
+    const tested = run(['monitor', 'test', file, '--format', 'json'], dir);
+    expect(tested.exitCode).toBe(0);
+    expect(JSON.parse(tested.stdout)).toMatchObject({ baseline: true });
+  });
+
   // AC7 — the scaffolded command-poll template validates against the registered
   // source's scopeSchema (`command` required), proving registration + the template.
   it('scaffolds a command-poll monitor that passes validate', () => {
@@ -1098,7 +1134,7 @@ describe('init', () => {
       'utf-8',
     );
     expect(monitor).toContain("    - 'docs/**'");
-    expect(monitor).not.toContain("    - 'docs/specs/**'");
+    expect(monitor).not.toContain('path/to/watch');
 
     const validated = run(['validate', monitorsDir, '--format', 'json'], dir);
     expect(validated.exitCode).toBe(0);
@@ -8247,7 +8283,7 @@ Summarize what changed in the spec/standard docs and whether it affects current 
       // Acceptance: the delivered signal must be concrete and actionable —
       // it names the changed spec file and the nature of the change, not just
       // "something changed". incoming-changes emits a per-path observation
-      // titled `Incoming change: <path> (<changeKind>)`.
+      // titled `Git ref change: <path> (<changeKind>) in <range>: ...`.
       const [event] = unreadEvents;
       expect(event?.monitorId).toBe('spec-changes');
       // The headline is the monitor's authored name (002 §5.4, issue #449); the
@@ -8343,7 +8379,7 @@ Summarize what changed in the spec/standard docs and whether it affects current 
       }[];
       expect(nestedEvents).toHaveLength(1);
       // The event must name the deeply-nested path, not just a top-level file.
-      // incoming-changes summaries: `Incoming change: <path> (<changeKind>)`
+      // incoming-changes summaries: `Git ref change: <path> (<changeKind>) in <range>: ...`
       // (the title is the monitor's authored name, 002 §5.4).
       expect(nestedEvents[0]?.summary).toContain('docs/specs/design/nested.md');
       expect(nestedEvents[0]?.summary).toContain('created');

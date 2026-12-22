@@ -829,17 +829,17 @@ This monitor fires on a schedule. Review and take appropriate action.
 
   'incoming-changes': yaml`
 ---
-name: Spec changes from upstream
+name: Committed file changes
 watch:
   type: incoming-changes
   paths:
-    - 'docs/specs/**'
-  branch: main
+    - 'path/to/watch/**' # replace with the paths you depend on
+  # branch: <name>  # optional; omit to follow whatever is checked out (HEAD)
 urgency: normal
 ---
 
-The spec documents changed in the latest pull. Summarize what changed and
-whether it affects what I'm currently working on.
+Watched files changed in git (a pull, merge, commit, reset or checkout).
+Summarize what changed and whether it affects what I'm currently working on.
 `.trimStart(),
 };
 

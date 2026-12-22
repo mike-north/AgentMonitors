@@ -35,21 +35,23 @@ no formatting — this is the complete monitor.
 
 ## Case B — incoming changes (the dogfood case)
 
-_"When a `git pull` changes files I depend on, tell me what changed."_
+_"When files I depend on change in git, tell me what changed."_
 
 ```yaml
 ---
 name: Spec changes from upstream
 watch:
   type: incoming-changes
-  paths: 'docs/specs/**'
+  paths:
+    - 'docs/specs/**'
 ---
-The spec documents changed in the latest pull. Summarize what changed and
+The spec documents changed in git. Summarize what changed and
 whether it affects what I'm currently working on.
 ```
 
-This keys off the **commit graph advancing** — so the signal carries provenance (someone
-else's change) rather than being ambiguous with your own edits.
+This keys off **committed** changes: uncommitted edits do not fire it. It does fire for your own
+commits, resets and checkouts as well as pulls, so the event lists commit subjects and authors to
+show whose change it was.
 
 ## Case C — file change watcher
 
@@ -107,7 +109,8 @@ The power user version of Case B, fully annotated:
 name: Spec changes from upstream
 watch:
   type: incoming-changes
-  paths: 'docs/specs/**'
+  paths:
+    - 'docs/specs/**'
 urgency: high
 when:
   changed: [content]       # ignore formatting-only churn
@@ -117,7 +120,7 @@ deliver:
 until:
   satisfied-when: 'my notes reconciled with the new spec'
 ---
-The spec documents changed in the latest pull. Summarize what changed and
+The spec documents changed in git. Summarize what changed and
 whether it affects what I'm currently working on.
 ```
 
@@ -132,7 +135,8 @@ The same `watch:` + body model stretches all the way to supervising parallel age
 name: Catch dissonant parallel edits
 watch:
   type: incoming-changes
-  paths: 'src/**'
+  paths:
+    - 'src/**'
 ---
 Two agents have both modified overlapping code. Compare their diffs and
 decide whether they are in tension. If so, alert me with a concise summary;

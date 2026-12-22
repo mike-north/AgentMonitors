@@ -1,23 +1,25 @@
 /**
  * Incoming-changes observation source for Agent Monitors.
  *
- * Reports per-file diffs when a `git pull` / ref-advance brings in changes
- * touching configured git pathspecs.
+ * Reports per-file diffs when the tracked ref moves to a commit whose tree
+ * differs under the configured git pathspecs.
  *
  * **Resumption token**: the last-seen commit SHA, persisted as `nextState`
  * (`{ ref: '<sha>' }`). The runtime hands it back as `context.previousState`.
  * On wake after downtime the diff spans however many pulls happened while the
  * daemon was offline — the net change is still correct.
  *
- * **v1 scope boundary**: this source fires on *any* ref advance touching the
- * configured `paths` — a pull, merge, fast-forward, or your own commit.
- * Filtering to "only others' changes / only on fetch-merge" is a deliberate
+ * **v1 scope boundary**: this source fires on *any* movement of the tracked ref
+ * that changes the configured `paths` — a pull, merge, your own commit, a reset
+ * backwards, or (when tracking HEAD) a checkout. It does not claim that someone
+ * else made the change. Filtering to "only others' changes / only on fetch-merge" is a deliberate
  * later refinement. A non-fast-forward advance (rebase/force-push) yields a
  * meaningful net `git diff <prev>..<current>` and will not crash; the diff may
  * include unexpected files in that case.
  */
 
 import { execFileSync } from 'node:child_process';
+import path from 'node:path';
 import type {
   JsonSchema,
   Observation,
@@ -85,9 +87,31 @@ function isIncomingChangesState(value: unknown): value is IncomingChangesState {
 // Git helpers — all use execFileSync with an args array (no shell injection)
 // ---------------------------------------------------------------------------
 
-/** Static guidance avoids forwarding raw Git stderr or authored secret/control text. */
-const REF_UNAVAILABLE_MESSAGE =
-  'incoming-changes: could not resolve the configured ref to a commit. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.';
+/** Bound on each authored value echoed into a diagnostic. */
+const MAX_DIAGNOSTIC_VALUE = 160;
+
+/**
+ * Render an authored value as one quoted, control-free token. JSON escaping
+ * covers C0 controls; the replacement covers C1, bidi and line separators.
+ */
+function quoteForDiagnostic(value: string): string {
+  const bounded =
+    value.length > MAX_DIAGNOSTIC_VALUE
+      ? `${value.slice(0, MAX_DIAGNOSTIC_VALUE)}...`
+      : value;
+  return JSON.stringify(bounded).replace(
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+    (char) => `\\u{${(char.codePointAt(0) ?? 0).toString(16)}}`,
+  );
+}
+
+/** Names the ref and repository; never forwards raw Git stderr. */
+function refUnavailableMessage(
+  cwd: string,
+  branch: string | undefined,
+): string {
+  return `incoming-changes: could not resolve the configured ref ${quoteForDiagnostic(branch ?? 'HEAD')} to a commit in ${quoteForDiagnostic(path.resolve(cwd))}. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.`;
+}
 
 /** 64 MiB — large enough for monorepo diffs and large text files. */
 const MAX_BUFFER = 64 * 1024 * 1024;
@@ -261,6 +285,111 @@ function getFileContent(
   }
 }
 
+/** Most commits listed for one file; older ones are only counted. */
+const MAX_COMMITS = 3;
+const MAX_COMMIT_FIELD = 72;
+
+interface CommitSummary {
+  sha: string;
+  author: string;
+  subject: string;
+}
+
+/** Commit metadata is repository-authored text: keep it one short plain line. */
+function cleanCommitField(value: string): string {
+  const line = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim();
+  const chars = Array.from(line);
+  return chars.length > MAX_COMMIT_FIELD
+    ? `${chars.slice(0, MAX_COMMIT_FIELD).join('')}...`
+    : line;
+}
+
+interface FileHistory {
+  commits: CommitSummary[];
+  total: number;
+}
+
+/**
+ * Commits reachable from `toRef` but not `fromRef`, grouped by the file they
+ * touch (repo-root paths, as `git diff` reports them), newest first. One git
+ * call covers every changed file. Empty after a reset backwards, and on any git
+ * error: the commit list is context, so it never blocks the observations.
+ * `--diff-merges=c` names a merge only for files it changed against all parents.
+ */
+function getFileHistories(
+  cwd: string,
+  fromRef: string,
+  toRef: string,
+  paths: string[],
+): Map<string, FileHistory> {
+  const histories = new Map<string, FileHistory>();
+  let output: string;
+  try {
+    output = execFileSync(
+      'git',
+      [
+        'log',
+        '-z',
+        '--no-show-signature',
+        '--no-renames',
+        '--diff-merges=c',
+        '--name-only',
+        '--format=%x01%h%x00%an%x00%s',
+        '--end-of-options',
+        `${fromRef}..${toRef}`,
+        '--',
+        ...paths,
+      ],
+      {
+        cwd,
+        encoding: 'utf-8',
+        maxBuffer: MAX_BUFFER,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+  } catch {
+    return histories;
+  }
+
+  // Tokens: `\x01<sha>`, author, subject, then that commit's file names.
+  const tokens = output.split('\0');
+  let commit: CommitSummary | undefined;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i] ?? '';
+    if (token.startsWith('\x01')) {
+      commit = {
+        sha: token.slice(1),
+        author: cleanCommitField(tokens[i + 1] ?? ''),
+        subject: cleanCommitField(tokens[i + 2] ?? ''),
+      };
+      i += 2;
+      continue;
+    }
+    // A newline separates the header from the first file name.
+    const file = token.replace(/^\n/, '');
+    if (file === '' || commit === undefined) continue;
+    const history = histories.get(file) ?? { commits: [], total: 0 };
+    history.total++;
+    if (history.commits.length < MAX_COMMITS) history.commits.push(commit);
+    histories.set(file, history);
+  }
+  return histories;
+}
+
+function describeRange(
+  fromRef: string,
+  toRef: string,
+  { commits, total }: FileHistory,
+): string {
+  const range = `${fromRef.slice(0, 7)}..${toRef.slice(0, 7)}`;
+  if (total === 0) return `${range}: no new commits for this file`;
+  const listed = commits
+    .map((c) => `${c.sha} ${c.subject} (${c.author})`)
+    .join('; ');
+  const more = total - commits.length;
+  return `${range}: ${listed}${more > 0 ? `; and ${String(more)} more` : ''}`;
+}
+
 // ---------------------------------------------------------------------------
 // changeKind mapping
 // ---------------------------------------------------------------------------
@@ -292,10 +421,11 @@ function buildObservation(
   fromRef: string,
   toRef: string,
   cwd: string,
+  history: FileHistory,
 ): Observation {
   const changeKind = mapStatusToChangeKind(entry.status);
-  const title = `Incoming change: ${entry.path} (${changeKind})`;
-  const summary = title;
+  const title = `Git ref change: ${entry.path} (${changeKind})`;
+  const summary = `${title} in ${describeRange(fromRef, toRef, history)}`;
 
   const observation: Observation = {
     title,
@@ -308,6 +438,7 @@ function buildObservation(
       status: entry.status,
       fromRef,
       toRef,
+      commits: history.commits,
     },
   };
 
@@ -371,7 +502,7 @@ const source: ObservationSource = {
       // good source and notify state; diagnostics are never emitted as source events.
       const currentRef = tryResolveCurrentRef(cwd, branch);
       if (currentRef === undefined) {
-        throw new Error(REF_UNAVAILABLE_MESSAGE);
+        throw new Error(refUnavailableMessage(cwd, branch));
       }
 
       // Baseline run: no valid prior state — record the current SHA and return
@@ -406,8 +537,18 @@ const source: ObservationSource = {
         });
       }
 
+      const histories =
+        entries.length === 0
+          ? new Map<string, FileHistory>()
+          : getFileHistories(cwd, previousRef, currentRef, paths);
       const observations: Observation[] = entries.map((entry) =>
-        buildObservation(entry, previousRef, currentRef, cwd),
+        buildObservation(
+          entry,
+          previousRef,
+          currentRef,
+          cwd,
+          histories.get(entry.path) ?? { commits: [], total: 0 },
+        ),
       );
 
       return Promise.resolve({

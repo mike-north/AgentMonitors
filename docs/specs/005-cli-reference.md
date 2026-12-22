@@ -230,7 +230,7 @@ Each source produces a distinct starter frontmatter block:
 | `api-poll`         | `url`, `method: GET`, `interval: 5m`; `change-detection.strategy` omitted so the source infers from `Content-Type`       |
 | `command-poll`     | `command: [git, ls-remote, origin, refs/heads/main]`, `interval: 5m`, `change-detection.strategy: text-diff`             |
 | `schedule`         | `cron: '0 9 * * 1-5'`, `timezone: UTC`                                                                                   |
-| `incoming-changes` | `paths: ['docs/specs/**']`, `branch: main`                                                                               |
+| `incoming-changes` | `paths: ['path/to/watch/**']` (a placeholder to replace); no `branch`, so it follows `HEAD`                              |
 | `pr-review`        | `command-poll` over `gh pr list` (no `--repo`), `key: pr-review`, `interval: 5m`, `json-diff`, `urgency: high`           |
 | `my-prs`           | `command-poll` over `gh pr list --author @me` (no `--repo`), `key: my-prs`, `interval: 5m`, `json-diff`, `urgency: high` |
 

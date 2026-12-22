@@ -295,16 +295,17 @@ watch:
 
 ### `incoming-changes`
 
-Fires when a `git pull` or merge advances the commit graph and touches the specified paths.
-Unlike `file-fingerprint`, this keys off **commit provenance** — you know the change came
-from someone else's push, not your own edit.
+Fires when the tracked git ref moves and the content under the specified paths differs: a pull,
+merge or fast-forward, your own commit, a `git reset`, or (when `branch` is omitted) a checkout.
+Unlike `file-fingerprint`, uncommitted edits do not fire it. It does not filter out your own
+changes; each event lists the commit range with subjects and authors.
 
 ```yaml
 watch:
   type: incoming-changes
   paths:
     - 'docs/specs/**'
-  branch: main                  # optional — defaults to current branch
+  branch: main                  # optional — defaults to HEAD (whatever is checked out)
 ```
 
 `incoming-changes` is not a remote-ahead detector. It observes the local git graph after the branch

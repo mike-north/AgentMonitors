@@ -60,15 +60,16 @@ dogfood on this repo (tracking issue #43).
 name: Spec changes from upstream
 watch:
   type: incoming-changes
-  paths: 'docs/specs/**'
+  paths:
+    - 'docs/specs/**'
 ---
-The spec documents changed in the latest pull. Summarize what changed and
+The spec documents changed in git. Summarize what changed and
 whether it affects what I'm currently working on.
 ```
 
 What makes this its own case (not "watch files"): it keys off the **commit graph advancing**,
-not file mtime — so it can attribute the change to a pull/merge (someone else) rather than
-your own edit. _Provenance is the point._
+not file mtime, so uncommitted edits do not fire it. It also fires for your own commits, resets
+and checkouts; the commit subjects and authors on the event show whose change it was.
 
 ## The journey: simple stays simple, power reveals on friction
 

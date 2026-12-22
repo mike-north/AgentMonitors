@@ -335,6 +335,109 @@ describe('source-incoming-changes', () => {
   // Path filtering
   // -------------------------------------------------------------------------
 
+  // Issue #855 / 003 §6.4: any movement of the tracked ref that changes a
+  // watched path emits, and the wording never attributes it to someone else.
+  describe('which ref movements emit', () => {
+    async function movement(move: (dir: string) => void) {
+      const dir = makeTempRepo();
+      writeAndCommit(dir, { 'a.txt': 'v0' }, 'init');
+      writeAndCommit(dir, { 'a.txt': 'v1' }, 'second');
+      const scope = { paths: ['a.txt'], cwd: dir };
+      const baseline = await source.observe(scope, { now: NOW });
+      move(dir);
+      return source.observe(scope, {
+        previousState: baseline.nextState,
+        now: NOW,
+      });
+    }
+
+    it('emits for your own commit, with its subject and author', async () => {
+      const result = await movement((dir) => {
+        writeAndCommit(dir, { 'a.txt': 'v2' }, 'my own edit');
+      });
+      const [obs] = result.observations;
+      expect(obs?.title).toBe('Git ref change: a.txt (modified)');
+      expect(obs?.summary).toMatch(
+        /^Git ref change: a\.txt \(modified\) in [0-9a-f]{7}\.\.[0-9a-f]{7}: [0-9a-f]+ my own edit \(.+\)$/,
+      );
+    });
+
+    it('emits for a reset backwards, listing no new commits', async () => {
+      const result = await movement((dir) => {
+        git(dir, ['reset', '--hard', 'HEAD~1']);
+      });
+      const [obs] = result.observations;
+      expect(obs?.title).toBe('Git ref change: a.txt (modified)');
+      expect(obs?.summary).toContain(': no new commits for this file');
+      expect(obs?.payload).toMatchObject({ commits: [] });
+    });
+
+    it('emits for a checkout when tracking HEAD', async () => {
+      const result = await movement((dir) => {
+        git(dir, ['checkout', '-q', '-b', 'other', 'HEAD~1']);
+      });
+      expect(result.observations.map((o) => o.objectKey)).toEqual(['a.txt']);
+    });
+
+    it('lists at most three commits and counts the rest', async () => {
+      const result = await movement((dir) => {
+        for (const n of [2, 3, 4, 5, 6]) {
+          writeAndCommit(
+            dir,
+            { 'a.txt': `v${String(n)}` },
+            `edit ${String(n)}`,
+          );
+        }
+      });
+      const summary = result.observations[0]?.summary ?? '';
+      expect(summary).toMatch(/edit 6 .*edit 5 .*edit 4 .*; and 2 more$/);
+      expect(summary).not.toContain('edit 3');
+    });
+
+    it('lists for each file only the commits that touched it, across a merge', async () => {
+      const dir = makeTempRepo();
+      writeAndCommit(dir, { 'a.txt': 'v0', 'b.txt': 'v0' }, 'init');
+      const scope = { paths: ['.'], cwd: dir };
+      const baseline = await source.observe(scope, { now: NOW });
+      git(dir, ['checkout', '-q', '-b', 'side']);
+      writeAndCommit(dir, { 'a.txt': 'v1' }, 'side edit');
+      git(dir, ['checkout', '-q', '-']);
+      writeAndCommit(dir, { 'b.txt': 'v1' }, 'mainline edit');
+      git(dir, ['merge', '-q', '--no-ff', '--no-edit', 'side']);
+      const result = await source.observe(scope, {
+        previousState: baseline.nextState,
+        now: NOW,
+      });
+      const subjects = result.observations.map((o) => [
+        o.objectKey,
+        (o.payload?.['commits'] as { subject: string }[]).map((c) => c.subject),
+      ]);
+      expect(subjects).toEqual([
+        ['a.txt', ['side edit']],
+        ['b.txt', ['mainline edit']],
+      ]);
+    });
+
+    it('lists commits for a repo-root path when cwd is a subdirectory', async () => {
+      const dir = makeTempRepo();
+      writeAndCommit(dir, { 'sub/a[1].txt': 'v0' }, 'init');
+      const scope = { paths: ['.'], cwd: path.join(dir, 'sub') };
+      const baseline = await source.observe(scope, { now: NOW });
+      writeAndCommit(
+        dir,
+        { 'sub/a[1].txt': 'v1' },
+        `long\u001b${'y'.repeat(100)}`,
+      );
+      const result = await source.observe(scope, {
+        previousState: baseline.nextState,
+        now: NOW,
+      });
+      const summary = result.observations[0]?.summary ?? '';
+      expect(summary).toContain(`long ${'y'.repeat(67)}... (`);
+      expect(summary).not.toContain('\u001b');
+    });
+  });
+
   describe('path filtering', () => {
     it('ignores changes outside configured paths', async () => {
       const dir = makeTempRepo();
@@ -672,7 +775,7 @@ describe('source-incoming-changes', () => {
         await expect(
           source.observe({ paths: ['.'], cwd: dir, branch }, { now: NOW }),
         ).rejects.toThrow(
-          'incoming-changes: could not resolve the configured ref to a commit.',
+          'incoming-changes: could not resolve the configured ref ',
         );
       },
     );
@@ -777,7 +880,7 @@ describe('source-incoming-changes', () => {
       await expect(
         source.observe({ paths: ['.'], cwd: nonGitDir }, { now: NOW }),
       ).rejects.toThrow(
-        'incoming-changes: could not resolve the configured ref to a commit.',
+        'incoming-changes: could not resolve the configured ref ',
       );
     });
   });
