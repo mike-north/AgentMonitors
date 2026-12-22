@@ -13,6 +13,7 @@ import {
   diffKeyedCollection,
   displayObjectKey,
   parseKeyedCollectionConfig,
+  parseJsonExactIntegers,
   parseOperationTimeoutMs,
 } from '@agentmonitors/core';
 
@@ -248,6 +249,43 @@ interface CachedResponse {
    * state written before it was recorded, which is compared as it stands.
    */
   target?: string;
+  /** {@link STATE_FORMAT}; absent when the body was always read as UTF-8. */
+  format?: number;
+}
+
+/**
+ * Marks state whose bodies were decoded with the response's charset and whose
+ * keyed snapshot keeps large integers exact.
+ */
+const STATE_FORMAT = 2;
+
+/**
+ * Decode a response body with its declared charset, dropping a byte-order mark.
+ * A UTF-8 mark outranks the header, and an unknown label reads as UTF-8.
+ */
+function decodeBody(bytes: Buffer, contentType: string | undefined): string {
+  const declared = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(
+    contentType ?? '',
+  )?.[1];
+  const hasUtf8Mark =
+    bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  let decoder: InstanceType<typeof TextDecoder>;
+  try {
+    decoder = new TextDecoder(hasUtf8Mark ? 'utf-8' : (declared ?? 'utf-8'));
+  } catch {
+    decoder = new TextDecoder();
+  }
+  return decoder.decode(bytes);
+}
+
+/** A response body as text. */
+interface DecodedBody {
+  body: string;
+  /**
+   * The same bytes as state written before {@link STATE_FORMAT} held them, so
+   * that reading them correctly is not itself reported as a change.
+   */
+  asUtf8: () => string;
 }
 
 /**
@@ -269,8 +307,8 @@ function hasChanged(
       return prev.status !== curr.status;
     case 'json-diff':
       try {
-        const prevJson = canonicalizeJson(JSON.parse(prev.body));
-        const currJson = canonicalizeJson(JSON.parse(curr.body));
+        const prevJson = canonicalizeJson(parseJsonExactIntegers(prev.body));
+        const currJson = canonicalizeJson(parseJsonExactIntegers(curr.body));
         return prevJson !== currJson;
       } catch {
         // Fall back to text comparison if JSON parsing fails
@@ -278,6 +316,27 @@ function hasChanged(
       }
     case 'text-diff':
       return prev.body !== curr.body;
+  }
+}
+
+/**
+ * The keyed snapshot of a saved body, or the saved snapshot when the body no
+ * longer fits the collection config.
+ */
+function rebuildKeyedSnapshot(
+  prev: CachedResponse,
+  collection: KeyedCollectionConfig,
+  url: string,
+): KeyedSnapshot | undefined {
+  try {
+    return diffKeyedCollection(
+      parseJsonExactIntegers(prev.body),
+      collection,
+      url,
+      undefined,
+    ).snapshot;
+  } catch {
+    return prev.keyedSnapshot;
   }
 }
 
@@ -476,7 +535,7 @@ async function readBoundedBody(
   controller: AbortController,
   url: string,
   timeoutMs: number,
-): Promise<string> {
+): Promise<DecodedBody> {
   const declaredBytes = readContentLength(response);
   if (declaredBytes !== undefined && declaredBytes > MAX_RESPONSE_BYTES) {
     await abortAndReleaseBody(controller, response);
@@ -490,7 +549,8 @@ async function readBoundedBody(
 
   const body = response.body;
   if (!body) {
-    return response.text();
+    const text = await response.text();
+    return { body: text, asUtf8: () => text };
   }
 
   // Node's global `ReadableStream` typings (no DOM lib in this project, see
@@ -551,9 +611,11 @@ async function readBoundedBody(
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString(
-    'utf8',
-  );
+  const bytes = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+  return {
+    body: decodeBody(bytes, readContentType(response)),
+    asUtf8: () => bytes.toString('utf8'),
+  };
 }
 
 /** Options controlling one bounded `fetchBody` call (issue #304 review). */
@@ -589,7 +651,7 @@ async function fetchBody(
   combinedHeaders: Record<string, string>,
   timeoutMs: number,
   options: FetchBodyOptions = {},
-): Promise<{ body: string; status: number; contentType: string | undefined }> {
+): Promise<DecodedBody & { status: number; contentType: string | undefined }> {
   const { readBody = true, externalSignal } = options;
   const controller = new AbortController();
   const timer = setTimeout(() => {
@@ -644,12 +706,17 @@ async function fetchBody(
         // Best-effort: cancelling an already-closed/errored stream is not
         // itself an error worth surfacing here.
       }
-      return { body: '', status: response.status, contentType: undefined };
+      return {
+        body: '',
+        asUtf8: () => '',
+        status: response.status,
+        contentType: undefined,
+      };
     }
 
-    const body = await readBoundedBody(response, controller, url, timeoutMs);
+    const decoded = await readBoundedBody(response, controller, url, timeoutMs);
     return {
-      body,
+      ...decoded,
       status: response.status,
       contentType: readContentType(response),
     };
@@ -793,6 +860,8 @@ interface CompositeState {
   composite: string;
   /** {@link targetIdentity} of the parts; absent in older state. */
   target?: string;
+  /** {@link STATE_FORMAT}; absent in older state. */
+  format?: number;
 }
 
 function isCompositeState(value: unknown): value is CompositeState {
@@ -847,7 +916,7 @@ async function observeComposite(
     composite.parts,
     MAX_COMPOSITE_CONCURRENCY,
     async (part, signal) => {
-      const { body, status } = await fetchBody(
+      const { body, asUtf8, status } = await fetchBody(
         part.url,
         method,
         combinedHeaders,
@@ -881,8 +950,8 @@ async function observeComposite(
       // whole batch exactly like the non-2xx case above: `mapWithConcurrency`
       // aborts every other in-flight part via the shared signal instead of
       // letting them run to completion, and `nextState` never advances.
-      const fetchedPart: FetchedPart = { id: part.id, body };
-      totalBytes += framedPartByteLength(fetchedPart);
+      const fetchedPart = { id: part.id, body, asUtf8 };
+      totalBytes += framedPartByteLength(fetchedPart satisfies FetchedPart);
       if (totalBytes > MAX_COMPOSITE_BYTES) {
         throw new Error(
           `api-poll composite "${composite.objectKey}" exceeded the ${String(MAX_COMPOSITE_BYTES)}-byte cumulative rendered-artifact budget after part "${part.id}" (${String(totalBytes)} bytes across the composite's framed parts fetched so far) — reduce the number/size of parts or split into multiple monitors`,
@@ -922,7 +991,11 @@ async function observeComposite(
       .map((part) => [part.id, part.url])
       .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
   ]);
-  const nextState: CompositeState = { composite: rendered, target };
+  const nextState: CompositeState = {
+    composite: rendered,
+    target,
+    format: STATE_FORMAT,
+  };
 
   const prev =
     isCompositeState(previousState) &&
@@ -931,7 +1004,15 @@ async function observeComposite(
       : undefined;
   // Baseline (first run) or unchanged composite: advance the cursor, emit
   // nothing. A change emits the current composite snapshot — never a diff.
-  if (prev === undefined || prev.composite === rendered) {
+  if (
+    prev === undefined ||
+    prev.composite === rendered ||
+    (prev.format === undefined &&
+      prev.composite ===
+        renderCompositeSnapshot(
+          results.map(({ id, asUtf8 }) => ({ id, body: asUtf8() })),
+        ))
+  ) {
     return { observations: [], nextState };
   }
 
@@ -991,7 +1072,7 @@ const source: ObservationSource = {
     // `status-code` value: an omitted strategy is inferred from the response
     // Content-Type below, and inference never produces `status-code`.
     const readBody = explicitStrategy !== 'status-code';
-    const { body, status, contentType } = await fetchBody(
+    const { body, asUtf8, status, contentType } = await fetchBody(
       url,
       method,
       combinedHeaders,
@@ -1038,10 +1119,15 @@ const source: ObservationSource = {
         ? (context.previousState as CachedResponse)
         : undefined;
     // State saved for a different target is not a baseline for this one.
-    const prev =
+    let prev =
       stored?.target === undefined || stored.target === target
         ? stored
         : undefined;
+    // Older state holds these same bytes read as UTF-8: compare them as read now.
+    const older = prev !== undefined && prev.format === undefined;
+    if (prev !== undefined && older && prev.body === asUtf8()) {
+      prev = { ...prev, body };
+    }
 
     // ---- json-diff on a non-JSON body → warning (issue #219, #230) --------------
     // `json-diff` silently degrades to text comparison when a body does not parse
@@ -1062,12 +1148,15 @@ const source: ObservationSource = {
     // whole body as one blob. Per-object observations carry `<url>#<key>` ids.
     if (collection) {
       const result = diffKeyedCollection(
-        JSON.parse(body),
+        parseJsonExactIntegers(body),
         collection,
         // The exact URL is kept as identity: `objectKey`/`queryScope.objectKey`
         // must stay stable and precise for dedup/querying (issue #449 review).
         url,
-        prev?.keyedSnapshot,
+        // Older snapshots rounded large integers, so rebuild from the body.
+        older && prev?.keyedSnapshot
+          ? rebuildKeyedSnapshot(prev, collection, url)
+          : prev?.keyedSnapshot,
         { payload: { url }, queryScope: { url } },
         // Display-safe override (userinfo/query/fragment stripped): without
         // this, `diffKeyedCollection` interpolates the raw `url` above into
@@ -1081,11 +1170,17 @@ const source: ObservationSource = {
         status: status,
         keyedSnapshot: result.snapshot,
         target,
+        format: STATE_FORMAT,
       };
       return { observations: result.observations, nextState: curr };
     }
 
-    const curr: CachedResponse = { body, status: status, target };
+    const curr: CachedResponse = {
+      body,
+      status: status,
+      target,
+      format: STATE_FORMAT,
+    };
     const warningFields = warnings.length > 0 ? { warnings } : {};
 
     if (prev !== undefined && hasChanged(changeDetection, prev, curr)) {

@@ -1537,6 +1537,9 @@ export interface ParseError {
 }
 
 // @public
+export function parseJsonExactIntegers(text: string): unknown;
+
+// @public
 export function parseKeyedCollectionConfig(changeDetection: unknown): KeyedCollectionConfig | undefined;
 
 // @public

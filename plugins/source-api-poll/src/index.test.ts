@@ -2436,3 +2436,154 @@ describe('source-api-poll: editing what is watched (003 §4.5, issue #890)', () 
     },
   );
 });
+
+describe('source-api-poll: reading response bodies (003 §4.2, issue #892)', () => {
+  const now = new Date('2026-01-01T00:00:00Z');
+  const url = 'https://x.test/data';
+  const BOM = '\uFEFF';
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Serve these bodies in turn as real `Response`s, so bytes are decoded. */
+  function serve(
+    contentType: string,
+    ...bodies: (string | Uint8Array)[]
+  ): void {
+    const queue = [...bodies];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(queue.shift() ?? '', {
+            headers: { 'content-type': contentType },
+          }),
+        ),
+      ),
+    );
+  }
+
+  const collection = {
+    url,
+    'change-detection': {
+      strategy: 'json-diff',
+      collection: { path: 'items', key: 'id' },
+    },
+  };
+
+  async function twice(config: Record<string, unknown>) {
+    const first = await source.observe(config, { now });
+    return source.observe(config, { now, previousState: first.nextState });
+  }
+
+  it('reports a change between neighbouring integers above 2^53', async () => {
+    serve(
+      'application/json',
+      '{"id":9007199254740992}',
+      '{"id":9007199254740993}',
+    );
+
+    expect((await twice({ url })).observations).toHaveLength(1);
+  });
+
+  it('still treats 1, 1.0 and 1e0 as equal', async () => {
+    serve('application/json', '{"a":1,"b":1}', '{"a":1.0,"b":1e0}');
+
+    expect((await twice({ url })).observations).toEqual([]);
+  });
+
+  it('keys distinct large ids apart, by their digits', async () => {
+    serve(
+      'application/json',
+      '{"items":[{"id":9007199254740992,"v":1},{"id":9007199254740993,"v":1}]}',
+      '{"items":[{"id":9007199254740992,"v":1},{"id":9007199254740993,"v":2}]}',
+    );
+
+    expect(
+      (await twice(collection)).observations.map((o) => o.objectKey),
+    ).toEqual([`${url}#9007199254740993`]);
+  });
+
+  it('reads a collection that starts with a byte-order mark', async () => {
+    serve(
+      'application/json',
+      `${BOM}{"items":[{"id":1,"v":1}]}`,
+      `${BOM}{"items":[{"id":1,"v":2}]}`,
+    );
+
+    expect((await twice(collection)).observations).toHaveLength(1);
+  });
+
+  it('decodes with the declared charset', async () => {
+    serve(
+      'text/plain; charset=iso-8859-1',
+      new Uint8Array([0xe9]),
+      new Uint8Array([0xe8]),
+    );
+
+    const result = await twice({ url });
+
+    expect(result.observations.map((o) => o.snapshotText)).toEqual(['è']);
+  });
+
+  it.each([
+    [
+      'a charset',
+      'text/plain; charset=iso-8859-1',
+      new Uint8Array([0xe9]),
+      '\uFFFD',
+    ],
+    ['a byte-order mark', 'text/plain', `${BOM}same`, `${BOM}same`],
+  ])(
+    'does not report older state read without %s as a change',
+    async (_label, contentType, served, saved) => {
+      serve(contentType, served);
+
+      const result = await source.observe(
+        { url },
+        { now, previousState: { body: saved, status: 200 } },
+      );
+
+      expect(result.observations).toEqual([]);
+    },
+  );
+
+  it('does not report older rounded large ids as removed and added', async () => {
+    const body = '{"items":[{"id":1234567890123456789,"v":1}]}';
+    serve('application/json', body);
+
+    const result = await source.observe(collection, {
+      now,
+      previousState: {
+        body,
+        status: 200,
+        keyedSnapshot: {
+          '1234567890123456800': { id: 1234567890123456800, v: 1 },
+        },
+      },
+    });
+
+    expect(result.observations).toEqual([]);
+  });
+
+  it('does not report an older composite with a byte-order mark as changed', async () => {
+    serve('text/plain', `${BOM}same`);
+
+    const result = await source.observe(
+      {
+        'change-detection': {
+          composite: { 'object-key': 'all', parts: [{ id: 'p', url }] },
+        },
+      },
+      {
+        now,
+        previousState: {
+          composite: renderCompositeSnapshot([{ id: 'p', body: `${BOM}same` }]),
+        },
+      },
+    );
+
+    expect(result.observations).toEqual([]);
+  });
+});

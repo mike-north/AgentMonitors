@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canonicalizeJson } from '../index.js';
+import { canonicalizeJson, parseJsonExactIntegers } from '../index.js';
 
 describe('canonicalizeJson', () => {
   it('ignores nested object key order, including inside arrays', () => {
@@ -24,5 +24,25 @@ describe('canonicalizeJson', () => {
     ['42', '"42"'],
   ])('serializes the primitive %j as %s', (value, expected) => {
     expect(canonicalizeJson(value)).toBe(expected);
+  });
+});
+
+describe('parseJsonExactIntegers', () => {
+  const same = (a: string, b: string): boolean =>
+    canonicalizeJson(parseJsonExactIntegers(a)) ===
+    canonicalizeJson(parseJsonExactIntegers(b));
+
+  it('separates integers that a number would round together', () => {
+    expect(same('[9007199254740992]', '[9007199254740993]')).toBe(false);
+  });
+
+  it('does not equate a large integer with a string of its digits', () => {
+    expect(same('[9007199254740993]', '["9007199254740993"]')).toBe(false);
+  });
+
+  it('keeps equal the spellings of a number that JSON.parse keeps equal', () => {
+    expect(same('[1,100,9007199254740992]', '[1.0,1e2,9007199254740992]')).toBe(
+      true,
+    );
   });
 });

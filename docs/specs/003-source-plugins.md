@@ -992,6 +992,16 @@ For example, `{"items":[{"b":2,"a":1}]}` and `{"items":[{"a":1,"b":2}]}` compare
 Changing `[1,2]` to `[2,1]` counts as a change. Core verifies these ordering rules in
 `libs/core/src/observation/json-comparison.test.ts`.
 
+**Reading the body** (_current_, issue #892). `api-poll` decodes the response with the charset its
+`Content-Type` declares, UTF-8 when it declares none or an unknown one, and drops a byte-order mark.
+`json-diff`, keyed collections (§12) and the runtime's structural `diffText` compare an integer
+literal that a number cannot hold by its digits, so `9007199254740992` and `9007199254740993`
+differ and are distinct collection keys. Other numbers compare by value, so `1`, `1.0` and `1e0`
+are equal; non-integer literals keep double precision. State saved by an earlier version, which read
+every body as UTF-8 and rounded large keys, is not reported as changed for that reason alone.
+`command-poll` change detection still rounds large integers (_target_: the same rule). Verified:
+`plugins/source-api-poll/src/index.test.ts`, "reading response bodies".
+
 **`json-diff` renders a structural `diffText`, not a text line diff (issue #437).** This `strategy`
 value is read by the runtime's diff renderer (the source-agnostic `change-detection.strategy` this
 row and §11.3 describe) to choose how `diffText` is rendered, not only whether a change occurred:

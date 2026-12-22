@@ -675,3 +675,26 @@ describe('buildTextDiff — unchanged baseline behavior', () => {
     expect(diff.split('\n')).toHaveLength(20);
   });
 });
+
+describe('buildJsonDiff with integers above 2^53', () => {
+  it('shows both values with all their digits', () => {
+    const diff = buildJsonDiff(
+      '{"id":9007199254740992}',
+      '{"id":9007199254740993}',
+    );
+
+    expect(diff).toContain('9007199254740992');
+    expect(diff).toContain('9007199254740993');
+    expect(diff).not.toContain('\uE000');
+    expect(diff).not.toContain('"9007199254740993"');
+  });
+
+  it('keys array elements by their exact ids', () => {
+    const diff = buildJsonDiff(
+      '[{"id":9007199254740993,"v":1}]',
+      '[{"id":9007199254740993,"v":2}]',
+    );
+
+    expect(diff).toContain('[id=9007199254740993]');
+  });
+});
