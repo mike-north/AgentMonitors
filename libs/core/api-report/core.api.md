@@ -1416,6 +1416,7 @@ export type NotifyStrategy = 'debounce' | 'throttle' | 'rollup';
 export interface Observation {
     body?: string;
     changeKind?: ChangeKind;
+    health?: 'failing' | 'recovered';
     objectKey?: string;
     payload?: unknown;
     queryScope?: Record<string, string | string[]>;
@@ -1538,6 +1539,9 @@ export interface ParseError {
     // (undocumented)
     ok: false;
 }
+
+// @public
+export function parseJsonExactIntegers(text: string): unknown;
 
 // @public
 export function parseKeyedCollectionConfig(changeDetection: unknown): KeyedCollectionConfig | undefined;
@@ -1791,13 +1795,15 @@ export class RuntimeStore {
     closeSession(sessionId: string, options?: {
         expired?: boolean;
     }): AgentSessionRecord;
-    collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[]): MonitorEventRecord[];
+    collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[], renderedDiffs?: ReadonlyMap<string, string | null>): MonitorEventRecord[];
     // @internal
     completeMaterializationRetry(id: string, input: Omit<MonitorEventRecord, 'id'>, baseline?: {
         previousContent: string | null;
     }, options?: {
         restrictToSessionId?: string;
     }): MonitorEventRecord;
+    // @internal
+    deliveryDiffs(sessionId: string, candidates: MonitorEventRecord[]): Map<string, string | null>;
     // @internal
     discardRetiredVerifyArtifactRetry(id: string): boolean;
     // @internal
@@ -1932,6 +1938,8 @@ export class RuntimeStore {
         objectKey: string;
         registeredAt: Date;
     }): VerifyArtifactRecord;
+    // @internal
+    retainedEventIds(eventIds: string[]): Set<string>;
     retractObjectEvents(input: {
         workspacePath?: string | null;
         monitorId: string;

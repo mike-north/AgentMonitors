@@ -32,6 +32,8 @@ export interface DeliveryReservationPlan {
    * committed set is precisely the set the push surfaced.
    */
   candidates: MonitorEventRecord[];
+  /** The deltas rendered at reserve time, which a commit persists unchanged. */
+  renderedDiffs: ReadonlyMap<string, string | null>;
   /** True for the post-compact recap branch, whose commit also advances the recap cursor. */
   isRecap: boolean;
   /** The rendered claim returned to the transport at reserve time. */

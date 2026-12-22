@@ -114,6 +114,16 @@ export interface Observation {
    * @see docs/specs/002-runtime-delivery.md §4.1
    */
   salience?: Urgency;
+  /**
+   * Set when this observation reports the source's own health instead of the
+   * watched content: it started `failing`, or it `recovered`. The runtime
+   * delivers it as it stands, without the monitor's `shape` or `payload`
+   * transform, which are written for the content.
+   *
+   * @see docs/specs/002-runtime-delivery.md §1.1.6
+   * @see docs/specs/003-source-plugins.md §11.5
+   */
+  health?: 'failing' | 'recovered';
   /** Point-in-time snapshot metadata captured at fire time */
   snapshot?: unknown;
 }
