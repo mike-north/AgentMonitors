@@ -2,6 +2,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import * as readline from 'node:readline/promises';
 import { Command, Option } from 'commander';
+import {
+  noteIfMonitoringDisabled,
+  workspaceForMonitorsPath,
+} from '../enable-notice.js';
 import { readLocalState } from '../local-state.js';
 import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
@@ -820,6 +824,8 @@ monitor again.
 name: My scheduled monitor
 watch:
   type: schedule
+  label: Weekdays at 09:00 UTC # event title; update it with the schedule
+cadence:
   cron: '0 9 * * 1-5'
   timezone: UTC
 urgency: normal
@@ -1616,6 +1622,7 @@ export const initCommand = new Command('init')
         console.log(
           `\nProve it delivers end-to-end:  agentmonitors verify ${name} --dir ${options.dir}${manualFlag}`,
         );
+        noteIfMonitoringDisabled(workspaceForMonitorsPath(options.dir));
         return;
       }
 

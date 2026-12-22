@@ -20,7 +20,7 @@ export class AgentMonitorRuntime {
         deliveryDecisionNow?: () => Date;
         monitorFiles?: MonitorFileAccess;
     });
-    acknowledgeSession(sessionId: string, eventIds?: string[]): void;
+    acknowledgeSession(sessionId: string, eventIds?: string[]): number;
     // (undocumented)
     adapter(name: string): AgentRuntimeAdapter;
     cancelEphemeralMonitor(sessionId: string, ephemeralId: string): EphemeralMonitorRecord;
@@ -33,7 +33,6 @@ export class AgentMonitorRuntime {
     // (undocumented)
     explainMonitor(input: MonitorExplainInput): Promise<MonitorExplainReport>;
     listEphemeralMonitors(sessionId: string): EphemeralMonitorRecord[];
-    // (undocumented)
     listEvents(query?: EventQuery): MonitorEventRecord[];
     // (undocumented)
     listObservationHistory(query?: ObservationHistoryQuery): ObservationHistoryRecord[];
@@ -1792,8 +1791,7 @@ export class RuntimeStore {
     constructor(db: RuntimeDb, options?: {
         claimTtlMs?: number;
     });
-    // (undocumented)
-    acknowledgeEvents(sessionId: string, eventIds: string[]): void;
+    acknowledgeEvents(sessionId: string, eventIds: string[]): number;
     activeObjectSuppressions(workspacePath: string | undefined, now: Date): {
         monitorId: string;
         objectKey: string;

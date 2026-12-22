@@ -13,14 +13,18 @@ on Windows, install and run it inside [WSL 2](https://learn.microsoft.com/window
 Install the CLI globally from npm:
 
 ```bash
-npm install -g @agentmonitors/cli
+npm install -g agentmonitors
 ```
 
 Or use it without a global install:
 
 ```bash
-npx @agentmonitors/cli --help
+npx agentmonitors --help
 ```
+
+`agentmonitors` is the package to install; it launches `@agentmonitors/cli`, the library package
+behind it. Install only `agentmonitors`: both provide the same `agentmonitors` binary, so installing
+the second globally fails with `EEXIST`.
 
 ### From source (development)
 
@@ -61,9 +65,8 @@ When changes are detected, review and take appropriate action.
 >
 > - `high` surfaces **mid-session**, at the next turn boundary, after a **15 s** settle window (deliberate — not instant) — with
 >   the full event content (title, summary, and body).
-> - `normal` (the default above) also surfaces mid-session, but only as a single generic reminder
->   covering the whole unread batch, then stays quiet until you acknowledge it — no per-event
->   detail.
+> - `normal` (the default above) also surfaces mid-session, at the next turn boundary, but only as
+>   one generic reminder per batch of new changes — no per-event detail.
 > - `low` surfaces that same generic reminder, but only once the agent goes idle.
 >
 > Use `high` to be interrupted with the specifics.
@@ -181,7 +184,7 @@ agentmonitors verify my-first-monitor
 
 `verify` boots an isolated daemon on a throwaway socket and database, registers a throwaway
 session, triggers a real change (for `file-fingerprint`, by writing a scratch file that matches
-the monitor's `watch.globs`), waits for the event to materialize, and claims it through the same
+the monitor's `watch.globs`; it says up front where it will write), waits for the event to materialize, and claims it through the same
 delivery path a live hook would use — then tears everything down. There's no socket to pick, no
 database to scratch-isolate, no `trap` cleanup, and no poll loop to size by hand: `verify` derives
 its own wait budget from the monitor's own `watch.interval` and `notify.settle-for` and prints
@@ -218,7 +221,7 @@ A few flags worth knowing:
 
 - **`--manual`** — today only `file-fingerprint` gets a fabricated trigger, and only when its
   glob has a derivable matching path. For any other source (or a `file-fingerprint` glob whose
-  filename segment is itself a wildcard, e.g. `file-?.md`), pass `--manual` and `verify` prompts
+  filename segment has no `*`, e.g. `file-?.md`), pass `--manual` and `verify` prompts
   you to make the change yourself, then watches for it. **`--manual` blocks for the wait window and
   does _not_ read stdin** — it is not an interactive prompt. A human switches windows and edits a
   file; an agent with a persistent shell backgrounds the run and makes the change in a separate

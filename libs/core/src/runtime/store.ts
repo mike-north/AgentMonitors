@@ -3577,19 +3577,43 @@ export class RuntimeStore {
     });
   }
 
-  acknowledgeEvents(sessionId: string, eventIds: string[]): void {
-    if (eventIds.length === 0) return;
+  /**
+   * Returns how many of the named events were unread until now. Throws, and
+   * changes nothing, when any id is not projected to the session.
+   */
+  acknowledgeEvents(sessionId: string, eventIds: string[]): number {
+    if (eventIds.length === 0) return 0;
     const now = new Date();
-    asInternalDb(this.db)
-      .update(sessionEventState)
-      .set({ acknowledgedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
-        ),
-      )
-      .run();
+    const db = asInternalDb(this.db);
+    const named = and(
+      eq(sessionEventState.sessionId, sessionId),
+      inArray(sessionEventState.eventId, eventIds),
+    );
+    return db.$client
+      .transaction(() => {
+        const rows = db
+          .select({
+            eventId: sessionEventState.eventId,
+            acknowledgedAt: sessionEventState.acknowledgedAt,
+          })
+          .from(sessionEventState)
+          .where(named)
+          .all();
+        const known = new Set(rows.map((row) => row.eventId));
+        const unknown = [...new Set(eventIds)].filter((id) => !known.has(id));
+        if (unknown.length > 0) {
+          throw new Error(
+            `Events not found in session ${sessionId}: ${unknown.join(', ')}. Nothing was acknowledged; retry with the remaining ids.`,
+          );
+        }
+        db.update(sessionEventState)
+          .set({ acknowledgedAt: now, updatedAt: now })
+          // An earlier acknowledgement keeps its timestamp.
+          .where(and(named, isNull(sessionEventState.acknowledgedAt)))
+          .run();
+        return rows.filter((row) => row.acknowledgedAt === null).length;
+      })
+      .immediate();
   }
 
   /**
