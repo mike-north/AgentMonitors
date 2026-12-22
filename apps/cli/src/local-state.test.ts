@@ -8,6 +8,7 @@ import {
   openSync,
   readdirSync,
   renameSync,
+  cpSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -18,6 +19,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readLocalState, writeLocalState } from './local-state.js';
+import { workspacePaths } from './workspace-paths.js';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -330,5 +332,89 @@ describe('state file replacement', () => {
       expect(readLocalState(ws).socket).toBe('/x/a.sock');
       expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
     });
+  });
+});
+
+/** A copied directory must not reach the original's daemon (002 §10.2). */
+describe('copied state file', () => {
+  const withCopy = (
+    write: (original: string) => void,
+    run: (original: string, copy: string, root: string) => void,
+  ): void => {
+    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-ls-'));
+    try {
+      const original = path.join(root, 'a');
+      const copy = path.join(root, 'b');
+      mkdirSync(original);
+      write(original);
+      cpSync(original, copy, { recursive: true });
+      run(original, copy, root);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const writeDerived = (ws: string): void => {
+    const { socket, db } = workspacePaths(ws);
+    writeLocalState(ws, { enabled: true, socket, db });
+  };
+
+  it('ignores derived paths recorded for another directory', () => {
+    withCopy(writeDerived, (original, copy) => {
+      expect(readLocalState(original).db).toBe(workspacePaths(original).db);
+      const copied = readLocalState(copy);
+      expect(copied.enabled).toBe(true);
+      expect(copied.socket).toBeUndefined();
+      expect(copied.db).toBeUndefined();
+      writeDerived(copy);
+      expect(readLocalState(copy).db).toBe(workspacePaths(copy).db);
+    });
+  });
+
+  it('keeps them when the same directory is reached through a symlink', () => {
+    withCopy(writeDerived, (original, _copy, root) => {
+      const link = path.join(root, 'link');
+      symlinkSync(original, link);
+      const state = readLocalState(link);
+      expect(state.db).toBe(workspacePaths(original).db);
+      writeLocalState(link, state);
+      expect(readLocalState(original)).toEqual(state);
+    });
+  });
+
+  it('keeps hand-written paths, in a copy too', () => {
+    const custom = { socket: '/x/a.sock', db: '/x/i.db' };
+    withCopy(
+      (ws) => {
+        writeLocalState(ws, { enabled: true, ...custom });
+      },
+      (original, copy) => {
+        expect(readLocalState(original)).toMatchObject(custom);
+        expect(readLocalState(copy)).toMatchObject(custom);
+      },
+    );
+  });
+
+  it('trusts a file without the marker and adds it on the next write', () => {
+    withCopy(
+      (ws) => {
+        const { socket, db } = workspacePaths(ws);
+        const file = path.join(ws, '.claude', 'agentmonitors.local.md');
+        mkdirSync(path.dirname(file));
+        writeFileSync(
+          file,
+          `---\nenabled: true\nsocket: ${socket}\ndb: ${db}\n---\n`,
+        );
+      },
+      (original, copy) => {
+        const state = readLocalState(original);
+        expect(state.db).toBe(workspacePaths(original).db);
+        writeLocalState(original, state);
+        expect(readLocalState(original).workspace).toBe(original);
+        // A copy taken before the marker existed cannot be told apart, and a
+        // write from it must not claim the original's paths as its own.
+        writeLocalState(copy, readLocalState(copy));
+        expect(readLocalState(copy).workspace).toBeUndefined();
+      },
+    );
   });
 });

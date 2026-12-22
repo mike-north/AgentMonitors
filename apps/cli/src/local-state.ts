@@ -7,6 +7,7 @@ import {
   readlinkSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -14,11 +15,17 @@ import {
   PRIVATE_FILE_MODE,
   restrictExistingPathMode,
 } from '@agentmonitors/core';
+import { workspaceHash } from './workspace-paths.js';
 
 export interface LocalState {
   enabled: boolean;
   socket?: string;
   db?: string;
+  /**
+   * The workspace `socket`/`db` were derived for, recorded only with derived
+   * paths. A copy of the file in another directory reads without them.
+   */
+  workspace?: string;
   reapAfterMs?: number;
   /** Complete unapplied claim-ttl-ms field line, including whitespace; only runtime construction interprets it. */
   claimTtlMs?: string;
@@ -81,6 +88,33 @@ function parseFrontmatter(raw: string): Record<string, unknown> | null {
   return data;
 }
 
+/** Whether two spellings name one directory, symlinked spellings included. */
+function isSameDirectory(recorded: string, workspacePath: string): boolean {
+  if (path.resolve(recorded) === path.resolve(workspacePath)) return true;
+  try {
+    const a = statSync(recorded);
+    const b = statSync(workspacePath);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `db` is the default derived from this workspace's path. */
+function isDerivedDb(workspacePath: string, db: string): boolean {
+  return path
+    .resolve(db)
+    .endsWith(
+      path.join(
+        path.sep,
+        'agentmonitors',
+        'workspaces',
+        workspaceHash(workspacePath),
+        'inbox.db',
+      ),
+    );
+}
+
 /** Read coordination only. Absent/unparseable → disabled; claim policy remains unapplied raw text. */
 export function readLocalState(workspacePath: string): LocalState {
   let raw: string;
@@ -97,13 +131,25 @@ export function readLocalState(workspacePath: string): LocalState {
   }
   if (data === null) return { enabled: false };
   const reap = data['reap-after-ms'];
+  const recorded = data['workspace'];
+  const owner = typeof recorded === 'string' ? recorded : undefined;
+  // Paths recorded for another directory came with a copy of this file.
+  const copied = owner !== undefined && !isSameDirectory(owner, workspacePath);
+  const endpoint = copied
+    ? {}
+    : {
+        ...(typeof data['socket'] === 'string'
+          ? { socket: data['socket'] }
+          : {}),
+        ...(typeof data['db'] === 'string' ? { db: data['db'] } : {}),
+        ...(owner !== undefined ? { workspace: owner } : {}),
+      };
   return {
     enabled: data['enabled'] === true,
     ...(typeof data['claim-ttl-ms'] === 'string'
       ? { claimTtlMs: data['claim-ttl-ms'] }
       : {}),
-    ...(typeof data['socket'] === 'string' ? { socket: data['socket'] } : {}),
-    ...(typeof data['db'] === 'string' ? { db: data['db'] } : {}),
+    ...endpoint,
     reapAfterMs: typeof reap === 'number' ? reap : DEFAULT_REAP_AFTER_MS,
     ...(typeof data['last-boot-failure-at'] === 'string'
       ? { lastBootFailureAt: data['last-boot-failure-at'] }
@@ -174,12 +220,20 @@ export function writeLocalState(
   // per-workspace socket/db paths — not a secret, but part of the local trust
   // boundary.
   mkdirSync(path.dirname(target), { recursive: true });
+  // Only derived paths belong to one directory; hand-written ones stay valid
+  // wherever the file is.
+  const owner =
+    state.workspace ??
+    (state.db && isDerivedDb(workspacePath, state.db)
+      ? path.resolve(workspacePath)
+      : undefined);
   const lines = [
     '---',
     `enabled: ${String(state.enabled)}`,
     ...(claimTtlMs !== undefined ? [claimTtlMs] : []),
     ...(state.socket ? [`socket: ${state.socket}`] : []),
     ...(state.db ? [`db: ${state.db}`] : []),
+    ...(owner !== undefined ? [`workspace: ${owner}`] : []),
     `reap-after-ms: ${String(state.reapAfterMs ?? DEFAULT_REAP_AFTER_MS)}`,
     ...(state.lastBootFailureAt
       ? [`last-boot-failure-at: ${state.lastBootFailureAt}`]
