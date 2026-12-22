@@ -4238,7 +4238,9 @@ When the file changes, review it.
     expect(forced.stdout).toContain(
       'Evaluated 1 monitor(s), emitted 1 event(s).',
     );
-  });
+    // Three `daemon once` spawns, each a full runtime tick: ~2 s median and up
+    // to 4 s on a GitHub runner, too close to the 5 s default.
+  }, 15_000);
 });
 
 describe('runtime flow', () => {
@@ -4325,15 +4327,17 @@ When files change, review them.
           dir,
         );
       const deadline = Date.now() + 10_000;
-      while (Date.now() < deadline) {
-        const result = unread();
-        if (result.exitCode === 0 && JSON.parse(result.stdout).length === 1) {
-          break;
-        }
+      let polled = unread();
+      while (
+        Date.now() < deadline &&
+        !(polled.exitCode === 0 && JSON.parse(polled.stdout).length === 1)
+      ) {
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+        polled = unread();
       }
-      expect(unread().exitCode).toBe(0);
-      const unreadEvents = JSON.parse(unread().stdout) as {
+      // Assert on the poll's own answer rather than spawning the same query again.
+      expect(polled.exitCode).toBe(0);
+      const unreadEvents = JSON.parse(polled.stdout) as {
         id: string;
         deliveryState?: string;
       }[];
@@ -4440,7 +4444,10 @@ When files change, review them.
       daemon.stop();
       await daemon.waitForExit();
     }
-  }, 15_000);
+    // A live daemon, a 1.1 s baseline wait, a 1 s monitor interval and 11 or
+    // more sequential CLI spawns (about 0.7 s each on a loaded GitHub runner):
+    // ~10 s median, and it has timed out at 15 s.
+  }, 30_000);
 
   it('projects events only to the lead session when a subagent session exists', async () => {
     const dir = path.join(tempDir, 'lead-only-projection');
@@ -5086,7 +5093,9 @@ describe('manual daemon socket commands', () => {
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
-  });
+    // Eight sequential CLI spawns: ~3 s median on a GitHub runner, and it has
+    // timed out at the 5 s default (5.4 s).
+  }, 15_000);
 });
 
 describe('monitor history', () => {
