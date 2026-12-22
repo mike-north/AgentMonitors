@@ -2741,6 +2741,19 @@ For those sessions:
 - `lastActiveAt` advances whenever the session is opened/resumed ([§6.1](#61-session-identity)),
   touched by a delivery claim or reservation, or declares a watch. The channel also requests
   activity updates on idle sizing previews ([§10.5](#105-exposed-socket-commands)).
+- **A consumer's reads are activity (issue #808).** A session-scoped event listing (`events list`)
+  and a successful acknowledgement (`events ack`) advance `lastActiveAt`, on the daemon socket and
+  on the no-daemon store path alike, and return a session that inactivity retired to `active`. A
+  headless consumer has no hooks, so polling its own session is its proof of life. A read never
+  changes an explicitly ended or a suspended session, nor one retired with an expired suspension
+  (§6.3): it is no evidence that a lost host process is back. A consumer that polls less often than
+  the threshold, or never polls, is still retired; its next read revives it, but the watches reaped
+  meanwhile stay reaped.
+- The activity write of a read is best effort. An `active` session stamped within the last minute
+  (or a tenth of a shorter in-process threshold) is not rewritten, so frequent polls take no writer
+  lock. The write never waits for that lock, and a store that is busy, locked, full, read-only or
+  failing I/O leaves the stamp for the next read. The listing still returns, and an applied
+  acknowledgement is still reported as applied.
 - On each tick, **before** evaluating monitors, the runtime transitions every unverifiable `active`
   session in the ticked workspace whose `lastActiveAt` is at or before
   `now − DEFAULT_SESSION_DORMANCY_MS` (default **30 minutes**), and which declared no still-active
@@ -2761,8 +2774,11 @@ The threshold is overridable in-process (the `AgentMonitorRuntime` constructor's
 `sessionDormancyMs` option) for deterministic tests.
 
 Verified: `libs/core/src/runtime/service.ts` (`sweepSessionLiveness()`, `sessionsDueForDormancy()`);
-`libs/core/src/runtime/store.ts` (`staleActiveSessions()`). Proven by the dormancy cases in
-`libs/core/src/runtime/ephemeral-monitors.test.ts` and `host-liveness.test.ts`.
+`libs/core/src/runtime/store.ts` (`staleActiveSessions()`, `touchSessionOnRead()`). Proven by the
+dormancy cases in `libs/core/src/runtime/ephemeral-monitors.test.ts` and `host-liveness.test.ts`,
+and for consumer reads by `libs/core/src/runtime/session-read-activity.test.ts`,
+`apps/cli/src/commands/headless-consumer.integration.test.ts` (store path) and
+`headless-liveness.integration.test.ts` (real daemon).
 
 ### 6.3 Session liveness by host process, and suspension (_current/target_)
 
@@ -3357,6 +3373,8 @@ workspace. The first check with zero active sessions and no attached channel sta
 interval. The daemon stops cleanly once the idle interval and any channel protection deadline
 have elapsed. `--reap-after-ms` configures the idle interval (default `300000`; `0` disables idle
 reaping). This is the primary self-termination mechanism for daemons booted by `session start`.
+A headless session stays `active`, and so keeps the daemon up, while its consumer keeps reading its
+events (§6.2); once the reads stop, the session goes dormant and the daemon reaps as usual.
 
 **Exit logging (issue #808):** the first stop request logs
 `AgentMon daemon stopping at <ISO time>: <reason>.` and the daemon logs
@@ -3765,7 +3783,8 @@ The next tick still refuses the ambiguity and retains its held work. Other error
 from reading the current definition propagate normally.
 A tick can overlap either report in the daemon. The report **MUST NOT** hold a query open while it
 waits for a definition, since that fails the tick's writes, and a tick that takes over the monitor's
-admission meanwhile does not make its definition `definition-rejected`.
+admission meanwhile does not by itself make its definition `definition-rejected`. A definition that
+moves during the read can still be reported that way once.
 Both report methods expose the first known prerequisite as `releaseBarrier`:
 
 | Value                 | Derivation and remedy                                                                                                                                                                                                                         |
