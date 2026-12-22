@@ -93,7 +93,9 @@ it('surfaces unacknowledged posts on schedule and stops after needs-attention', 
     );
     expect(runtime.listEvents()).toEqual([]);
     expect(await claim(sibling)).toBeNull();
-    runtime.acknowledgeSession(sibling, [unanswered]);
+    expect(() => runtime.acknowledgeSession(sibling, [unanswered])).toThrow(
+      `Events not found in session ${sibling}: ${unanswered}`,
+    );
     expect(await claim()).toMatchObject({
       events: [
         { eventId: unanswered, body: 'Check the release.' },

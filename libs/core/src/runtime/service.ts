@@ -2288,7 +2288,11 @@ export class AgentMonitorRuntime {
     );
   }
 
+  /** Throws `Session not found` when `query.sessionId` names no session. */
   listEvents(query: EventQuery = {}) {
+    if (query.sessionId !== undefined) {
+      this.store.getSessionById(query.sessionId);
+    }
     return this.store.listEvents(query);
   }
 
@@ -3487,8 +3491,13 @@ export class AgentMonitorRuntime {
    * so more than one row can be excluded at once. Those rows are left unread
    * so they can still be redelivered if a reservation is released rather
    * than committed.
+   *
+   * Returns how many events went from unread to acknowledged. Throws, and
+   * acknowledges nothing, when the session does not exist or any of `eventIds`
+   * is not one of its events.
    */
-  acknowledgeSession(sessionId: string, eventIds?: string[]): void {
+  acknowledgeSession(sessionId: string, eventIds?: string[]): number {
+    this.store.getSessionById(sessionId);
     let ids = eventIds;
     if (!ids) {
       // Exclude rows currently LEASED by an in-flight channel-push reservation
@@ -3504,8 +3513,9 @@ export class AgentMonitorRuntime {
         .unreadEventIdsForSession(sessionId)
         .filter((id) => !reserved.has(id));
     }
-    this.store.acknowledgeEvents(sessionId, ids);
+    const acknowledged = this.store.acknowledgeEvents(sessionId, ids);
     this.refreshHookState(sessionId);
+    return acknowledged;
   }
 
   /**

@@ -1345,6 +1345,52 @@ Handle it.
     expect(unscoped[0]?.deliveryState).toBeUndefined();
   });
 
+  it('keeps the first acknowledgement time when an event is acknowledged again', () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'agentmon-runtime-'));
+    tempDirs.push(rootDir);
+    const store = new RuntimeStore(createDb(':memory:'));
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry(), [
+      claudeCodeAdapter,
+    ]);
+    const session = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'claude-session-reack',
+        workspacePath: rootDir,
+      }),
+    );
+    const event = store.insertEvent({
+      workspacePath: rootDir,
+      monitorId: 'doc-monitor',
+      sourceName: 'manual',
+      urgency: 'normal',
+      title: 'Doc comments',
+      body: 'New comments landed',
+      summary: 'New comments landed',
+      payload: {},
+      snapshotMetadata: {},
+      snapshotText: null,
+      diffText: null,
+      objectKey: 'doc-1',
+      queryScope: {},
+      tags: [],
+      createdAt: new Date(),
+    });
+    const acknowledgedAt = () =>
+      store.listDeliveryProjectionsForMonitor('doc-monitor', rootDir)[0]
+        ?.acknowledgedAt;
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.UTC(2026, 0, 1));
+      expect(runtime.acknowledgeSession(session.id, [event.id])).toBe(1);
+      vi.setSystemTime(Date.UTC(2026, 0, 2));
+      expect(runtime.acknowledgeSession(session.id, [event.id])).toBe(0);
+      expect(acknowledgedAt()).toEqual(new Date(Date.UTC(2026, 0, 1)));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('returns recap deliveries after post-compact with recap messaging', () => {
     const rootDir = mkdtempSync(path.join(tmpdir(), 'agentmon-runtime-'));
     tempDirs.push(rootDir);

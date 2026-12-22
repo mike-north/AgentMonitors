@@ -58,15 +58,19 @@ describe('buildAckResultText', () => {
     );
   });
 
-  it('frames explicit event ids as a request, not a blanket acknowledgement', () => {
+  it('frames explicit event ids without a count as a request (older daemon)', () => {
     expect(buildAckResultText(['a', 'b'])).toBe(
-      'Requested acknowledgement of 2 event(s); ids not projected to this session are ignored.',
+      'Requested acknowledgement of 2 event(s).',
     );
+  });
+
+  it('reports how many events the daemon acknowledged', () => {
+    expect(buildAckResultText(['a', 'b'], 1)).toBe('Acknowledged 1 event(s).');
   });
 
   it('reports a singular count for a single explicit event id', () => {
     expect(buildAckResultText(['only-one'])).toBe(
-      'Requested acknowledgement of 1 event(s); ids not projected to this session are ignored.',
+      'Requested acknowledgement of 1 event(s).',
     );
   });
 
@@ -75,7 +79,7 @@ describe('buildAckResultText', () => {
     // still take the "requested" branch, not silently fall back to the
     // all-unread wording.
     expect(buildAckResultText([])).toBe(
-      'Requested acknowledgement of 0 event(s); ids not projected to this session are ignored.',
+      'Requested acknowledgement of 0 event(s).',
     );
   });
 

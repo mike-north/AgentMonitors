@@ -39,16 +39,47 @@ unless noted otherwise below.
 Some commands run entirely in-process against the filesystem and/or local SQLite database
 (`init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`,
 `daemon once`, `doctor`). Others round-trip the daemon over a Unix domain socket
-(`daemon run/status/stop`, `session *`, `events *`, `hook *`). `monitor history` and
+(`daemon run/status/stop`, `session *`, `events *`, `hook *`, `post`, `watch *`). `monitor history` and
 `monitor explain` are socket-first but fall back to reading persisted state in-process when no
-daemon is reachable. Socket resolution for every `--socket`-accepting command is:
-`--socket` flag → `AGENTMONITORS_SOCKET` env var → the global default
-(`~/.local/share/agentmonitors/agentmonitors.sock`). The session-lifecycle commands
-(`session start`/`end`) additionally use the enabled workspace's persisted socket from
-`.claude/agentmonitors.local.md` as their effective override, so hook-driven sessions and manual
-commands can target the same daemon. See
-[Troubleshooting](/docs/troubleshooting) ("Which session ID do I use") for the related
+daemon is reachable. See
+[Where the socket and database live](#where-the-socket-and-database-live) for how a command finds
+the daemon, and [Troubleshooting](/docs/troubleshooting) ("Which session ID do I use") for the
 session-id distinction.
+
+## Where the socket and database live
+
+In a workspace with monitoring enabled (`.claude/agentmonitors.local.md` has `enabled: true`), each
+workspace has its own daemon:
+
+| File     | Default location                                                  |
+| -------- | ----------------------------------------------------------------- |
+| Socket   | `~/.local/share/agentmonitors/workspaces/<hash>/agentmonitors.sock` |
+| Database | `~/.local/share/agentmonitors/workspaces/<hash>/inbox.db`           |
+
+`<hash>` is derived from the workspace path. `agentmonitors doctor` prints the socket and database
+it selected, and `agentmonitors daemon status` prints the socket.
+
+Outside an enabled workspace, the defaults are `~/.local/share/agentmonitors/agentmonitors.sock` and
+`~/.local/share/agentmonitors/inbox.db`. With `AGENTMONITORS_DB` set, this default socket sits in
+the database's directory.
+
+**Long socket paths.** Unix sockets limit path length. A socket path longer than 100 characters is
+replaced by `/tmp/agentmonitors-<uid>/agentmonitors-<hash>.sock`, in a directory only your user can
+open. A path given with `--socket` prints a warning when it is replaced.
+
+**Overrides**, highest priority first:
+
+| What     | Overrides                                                                                             |
+| -------- | ----------------------------------------------------------------------------------------------------- |
+| Socket   | `--socket <path>`, then `AGENTMONITORS_SOCKET`, then `socket:` in `.claude/agentmonitors.local.md`      |
+| Database | `AGENTMONITORS_DB`, then `db:` in `.claude/agentmonitors.local.md` (enabled workspaces only)            |
+
+`XDG_DATA_HOME` replaces `~/.local/share` in the per-workspace locations. It does not move the
+default database used outside an enabled workspace.
+
+Two commands order the socket differently. `session start`/`end` prefer the workspace's `socket:`
+value, so hook-driven sessions and manual commands reach the same daemon. `channel serve` uses an
+enabled workspace's socket ahead of `AGENTMONITORS_SOCKET`.
 
 ---
 
@@ -344,6 +375,37 @@ the reachability ping). Exits `0` only when every check passes.
 
 ---
 
+## `verify` — prove a monitor delivers end-to-end
+
+```bash
+agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
+                     [--manual | --trigger-cmd <shell>]
+                     [--use-workspace-daemon] [--timeout-ms <ms>] [--format <text|json>]
+```
+
+| Flag                     | Default                        | Description                                                       |
+| ------------------------ | ------------------------------ | ----------------------------------------------------------------- |
+| `[monitor]`              | the only monitor, if exactly 1 | Monitor id to verify                                              |
+| `--dir <path>`           | `<workspace>/.claude/monitors` | Directory containing monitor definitions                          |
+| `--workspace <path>`     | current working dir            | Workspace path                                                    |
+| `--manual`               | off                            | Wait while you make the change yourself (does not read stdin)     |
+| `--trigger-cmd <shell>`  | off                            | Run this command to cause the change; its effects are not undone  |
+| `--use-workspace-daemon` | off                            | Use the workspace daemon and leave it running                     |
+| `--timeout-ms <ms>`      | derived from the monitor       | Detection budget after the trigger                                |
+| `--format <format>`      | `text`                         | `text`, `json`                                                    |
+
+```bash
+agentmonitors verify config-watch
+```
+
+Boots a temporary daemon, registers a throwaway session, causes a change, and confirms that it is
+delivered. Only `file-fingerprint` monitors can be triggered automatically; for other sources use
+`--trigger-cmd` or `--manual`. Because the daemon is isolated by default, your workspace's own
+history is unchanged. Prints **PASS** with the delivered text, or **FAIL** naming the stage that
+failed, and exits non-zero on failure.
+
+---
+
 ## `session` — manage agent sessions
 
 All subcommands route through the daemon socket except `start`/`end`, which lazy-boot the daemon.
@@ -522,7 +584,7 @@ for how to interpret its output.
 means either nothing is pending or the invocation is misconfigured — indistinguishable without
 `--debug`, which writes the difference to stderr (session resolution, workspace/socket state,
 pending-event counts by urgency, and *why* anything isn't deliverable yet: `settle-window`,
-`already-claimed`, `coalesced-until-ack`, or `deferred-by-cap`). Stdout never changes:
+`no-new-work`, `reserved-in-flight`, or `deferred-by-cap`). Stdout never changes:
 
 ```bash
 printf '{"session_id":"claude-abc123","cwd":"%s","hook_event_name":"UserPromptSubmit"}' "$PWD" \
@@ -558,16 +620,87 @@ plugin, not run by hand. See
 
 ---
 
+## `post` — send a message to a session
+
+```bash
+agentmonitors post --session <id> [options] <body>
+```
+
+| Flag                        | Default                 | Description                                                                 |
+| --------------------------- | ----------------------- | --------------------------------------------------------------------------- |
+| `--session <id>`            | required                | Recipient's AgentMon session id (see `session list`)                        |
+| `--key <string>`            | generated               | Request key; reusing it in the same workspace returns the original event id |
+| `--socket <path>`           | resolved default        | Daemon Unix domain socket path                                              |
+| `--workspace <path>`        | recipient's workspace   | Registered workspace that scopes the key (`''` for global scope)            |
+| `--require-ack`             | off                     | Offer the message again until acknowledged or the budget is spent           |
+| `--resurface-after-ms <ms>` | `300000`                | Time between a delivery and the next offer (needs `--require-ack`)          |
+| `--max-resurfaces <count>`  | `2`                     | Re-offers (0–100) before `needs-attention` (needs `--require-ack`)          |
+
+```bash
+agentmonitors post --session <session-id> 'Check the release notes before tagging.'
+```
+
+Prints the event id. The daemon must be running and the recipient must be an active lead session.
+The message is delivered at the next turn boundary or in a post-compaction recap. Inspect it with
+`events list` and acknowledge it with `events ack`.
+
+---
+
+## `watch` — declare a session-scoped monitor
+
+An ephemeral monitor runs on the same pipeline as a `MONITOR.md` monitor, delivers only to the
+declaring session, and is removed when that session ends.
+
+### `watch declare`
+
+```bash
+agentmonitors watch declare <source> --session <id> --scope <spec> [options]
+```
+
+`declare` is the default, so `agentmonitors watch <source> ...` is equivalent.
+
+| Flag                    | Default          | Description                                                        |
+| ----------------------- | ---------------- | ------------------------------------------------------------------ |
+| `--session <id>`        | required         | Declaring AgentMon session id (a lead session)                     |
+| `--scope <spec>`        | required         | The source's `watch` config: `key=value,...` or a JSON object      |
+| `--urgency <band>`      | `normal`         | Urgency level or band, e.g. `high` or `normal..high`               |
+| `--instruction <text>`  | —                | Handling guidance delivered when the monitor fires                 |
+| `--display-name <name>` | —                | Human-readable name                                                |
+| `--socket <path>`       | resolved default | Daemon Unix domain socket path                                     |
+| `--format <format>`     | `text`           | `text` or `json`                                                   |
+
+```bash
+agentmonitors watch declare file-fingerprint --session <session-id> \
+  --scope '{"globs":["docs/**/*.md"]}' --instruction 'Tell me when the docs change.'
+```
+
+Use the JSON form for lists and nested values. There is no separate cadence flag.
+
+### `watch list`
+
+```bash
+agentmonitors watch list --session <id> [--socket <path>] [--format text|json]
+```
+
+Lists the session's active ephemeral monitors.
+
+### `watch cancel`
+
+```bash
+agentmonitors watch cancel <ephemeralId> --session <id> [--socket <path>] [--format text|json]
+```
+
+Removes an ephemeral monitor immediately. Only the declaring session can cancel it.
+
+---
+
 ## Planned: agent-facing verbs (not yet shipped)
 
-Spec 005 §14 defines five read-only/declaration-only verbs — `snapshot`, `diff`, `summary`,
-`watch`, `inspect` — that let an agent pull a stored snapshot, diff two points in time, get a
-cheap orientation summary, declare an ephemeral session-scoped monitor, or inspect
-received/pending/armed signal state, all without an extra source observation. **None of these
-exist in the CLI today** — the commands above are the complete, currently-installed surface. See
+Spec 005 §14 also defines `snapshot`, `diff`, `summary`, and `inspect`, which would let an agent
+read stored snapshots, diffs, and signal state. **These four do not exist in the CLI today.** See
 [005-cli-reference.md](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/005-cli-reference.md)
 §14 and [spec 007](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/007-agent-facing-interaction.md)
-for the full target contract.
+for the target contract.
 
 ---
 

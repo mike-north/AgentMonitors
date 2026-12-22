@@ -372,12 +372,12 @@ export function registerChannelToolHandlers(
       const boundSession = await deps.resolveSession();
       // events.ack only touches rows projected to this session, so passing the
       // bound session id is the "outbound gate" that re-authorizes the ids (006 §4.3).
-      await acknowledgeEventsClient(
+      const acknowledged = await acknowledgeEventsClient(
         boundSession,
         parsed.args.eventIds,
         deps.socketPath,
       );
-      const text = buildAckResultText(parsed.args.eventIds);
+      const text = buildAckResultText(parsed.args.eventIds, acknowledged);
       return { content: [{ type: 'text', text }] };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

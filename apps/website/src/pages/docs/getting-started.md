@@ -13,14 +13,18 @@ on Windows, install and run it inside [WSL 2](https://learn.microsoft.com/window
 Install the CLI globally from npm:
 
 ```bash
-npm install -g @agentmonitors/cli
+npm install -g agentmonitors
 ```
 
 Or use it without a global install:
 
 ```bash
-npx @agentmonitors/cli --help
+npx agentmonitors --help
 ```
+
+`agentmonitors` is the package to install; it launches `@agentmonitors/cli`, the library package
+behind it. Install only `agentmonitors`: both provide the same `agentmonitors` binary, so installing
+the second globally fails with `EEXIST`.
 
 ### From source (development)
 
@@ -61,9 +65,8 @@ When changes are detected, review and take appropriate action.
 >
 > - `high` surfaces **mid-session**, at the next turn boundary, after a **15 s** settle window (deliberate — not instant) — with
 >   the full event content (title, summary, and body).
-> - `normal` (the default above) also surfaces mid-session, but only as a single generic reminder
->   covering the whole unread batch, then stays quiet until you acknowledge it — no per-event
->   detail.
+> - `normal` (the default above) also surfaces mid-session, at the next turn boundary, but only as
+>   one generic reminder per batch of new changes — no per-event detail.
 > - `low` surfaces that same generic reminder, but only once the agent goes idle.
 >
 > Use `high` to be interrupted with the specifics.

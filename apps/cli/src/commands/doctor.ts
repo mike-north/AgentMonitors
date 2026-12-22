@@ -72,6 +72,11 @@ import {
   type TransportStatus,
   channelRouteLabel,
 } from '../transport-health.js';
+import {
+  checkMonitors,
+  findZeroMatchGlobMonitors,
+  ZERO_MATCH_GLOB_WARNING,
+} from '../monitor-check.js';
 
 /**
  * A single named health check with an actionable remediation on failure.
@@ -147,6 +152,15 @@ const NEVER_OBSERVED_REMEDIATION =
   'The daemon has not observed this monitor yet. Start it with `agentmonitors daemon run` (or wait for the next tick), then check `agentmonitors monitor history <id>`; `agentmonitors monitor test <path>` dry-runs it now.';
 
 /**
+ * With no daemon to observe it and no agent session waiting on one, a monitor
+ * without history is pending, not broken. A running daemon that has not
+ * observed it, or an open session with no daemon, stays a failure.
+ */
+function pendingObservationRemediation(monitorId: string): string {
+  return `Nothing is wrong yet. Start the daemon with \`agentmonitors daemon run\` (or open a Claude Code session), then check \`agentmonitors monitor history ${monitorId}\`; \`agentmonitors monitor test <path>\` dry-runs it now.`;
+}
+
+/**
  * Older daemon reports omit retry metadata entirely (no per-monitor summaries
  * and no orphan groups); for those the empty-summary default is preserved.
  * On a current report, a monitor row without `materializationRetries` whose id
@@ -212,6 +226,37 @@ const STATUS_GLYPH: Record<DoctorCheckStatus, string> = {
   // (issue #373).
   idle: '◇',
 };
+
+/** Printed once, beside the verdict. `!` marks delivery transport problems. */
+const LEGEND =
+  'Legend: ✓ passed  ✗ failed  ◇ idle or pending (not a failure)  ○ skipped  ! delivery problem';
+
+/** The one-line answer to "is anything wrong?", agreeing with the exit code. */
+function verdictLine(
+  checks: readonly DoctorCheck[],
+  daemonRunning: boolean,
+  hasLeadSession: boolean,
+  health: DeliveryTransportHealth,
+  environment: EnvironmentReport,
+): string {
+  const failed = checks.filter((check) => check.status === 'fail');
+  if (failed.length > 0) {
+    return `Verdict: ✗ Problems found: ${String(failed.length)} check(s) failed (${failed.map((check) => check.name).join(', ')}). Follow the ↳ steps above.`;
+  }
+  const state = !daemonRunning
+    ? 'No problems found, but nothing is being monitored yet: no daemon is running.'
+    : !hasLeadSession
+      ? 'No problems found, but nothing is being delivered: no agent session is open.'
+      : !health.deliverable
+        ? 'No problems found, but delivery is not active yet (see delivery-verdict).'
+        : 'Healthy: no checks failed.';
+  const warned =
+    environment.findings.length > 0 ||
+    health.pipelineProblems.length > 0 ||
+    health.transports.some((transport) => transport.problems.length > 0) ||
+    checks.some((check) => check.detail.startsWith('Warning:'));
+  return `Verdict: ✓ ${state}${warned ? ' Review the warnings above.' : ''}`;
+}
 
 /**
  * Normalize counts for display. Without a separate suppressed count, any
@@ -282,6 +327,7 @@ function buildChecks(
   enabled: boolean,
   daemonRunning: boolean,
   socketPath: string,
+  zeroMatchIds: ReadonlySet<string>,
   daemonErrorMessage?: string,
 ): DoctorCheck[] {
   const hasActiveLeadSession = activeLeadSessions.length > 0;
@@ -516,12 +562,31 @@ function buildChecks(
         detail: `materialization retry pending  ${rollup}`,
         remediation: `Inspect this monitor with \`${explainCommand(report, monitor.id)}\` and investigate the retained work before advancing source state. This command diagnoses retained work; it does not retry it.`,
       });
+    } else if (
+      monitor.neverObserved &&
+      !daemonRunning &&
+      !hasActiveLeadSession
+    ) {
+      checks.push({
+        name,
+        status: 'idle',
+        detail: `pending first observation (no daemon is running)  ${rollup}`,
+        remediation: pendingObservationRemediation(monitor.id),
+      });
     } else if (monitor.neverObserved) {
       checks.push({
         name,
         status: 'fail',
         detail: `never observed  ${rollup}`,
         remediation: NEVER_OBSERVED_REMEDIATION,
+      });
+    } else if (zeroMatchIds.has(monitor.id)) {
+      // Advisory like the other `Warning:` checks: the files may not exist
+      // yet, so it is not green but does not fail the run (005 §15).
+      checks.push({
+        name,
+        status: 'idle',
+        detail: `Warning: ${ZERO_MATCH_GLOB_WARNING}  ${rollup}`,
       });
     } else {
       checks.push({ name, status: 'pass', detail: rollup });
@@ -968,7 +1033,7 @@ function renderTransportSection(health: DeliveryTransportHealth): string[] {
     lines.push(`  ! [${problem.code}] ${problem.detail}`);
     lines.push(`    ↳ ${problem.remediation}`);
   }
-  lines.push(`  verdict: ${health.verdict}`);
+  lines.push(`  status: ${health.verdict}`);
   return lines;
 }
 
@@ -1028,6 +1093,7 @@ function renderText(
   socketPath: string,
   health: DeliveryTransportHealth,
   environment: EnvironmentReport,
+  hasLeadSession: boolean,
 ): string {
   const lines: string[] = [];
   // The banner names the real invocation ("agentmonitors doctor"), not the
@@ -1104,8 +1170,12 @@ function renderText(
   const skipped = checks.filter((check) => check.status === 'skip').length;
   const idle = checks.filter((check) => check.status === 'idle').length;
   lines.push('');
+  lines.push(LEGEND);
   lines.push(
     `Summary: ${String(passed)} passed, ${String(failed)} failed, ${String(skipped)} skipped, ${String(idle)} idle.`,
+  );
+  lines.push(
+    verdictLine(checks, daemonRunning, hasLeadSession, health, environment),
   );
   return lines.join('\n');
 }
@@ -1579,6 +1649,12 @@ export const doctorCommand = new Command('doctor')
           state.enabled,
           daemonRunning,
           socketPath,
+          new Set(
+            await findZeroMatchGlobMonitors(
+              (await checkMonitors(monitorsDir)).monitors,
+              workspace,
+            ),
+          ),
           daemonErrorMessage,
         );
         const codexHome = process.env['CODEX_HOME'];
@@ -1734,6 +1810,7 @@ export const doctorCommand = new Command('doctor')
                 socketPath,
                 health,
                 environment,
+                hasActiveLeadSession,
               ),
         );
 
