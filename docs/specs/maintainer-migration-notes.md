@@ -9,7 +9,7 @@ the previous public-page structure.
 ## 1. Source-of-Truth Move
 
 The previous implementation effort started from a detailed public website page
-(`apps/website/src/pages/docs/specification.md`). That page is transitional. The canonical
+(`apps/website/src/pages/docs/specification.md`), which the site no longer carries. The canonical
 implementation contract is now the numbered internal doc set in this directory:
 
 - [000-principles.md](./000-principles.md)
@@ -18,13 +18,16 @@ implementation contract is now the numbered internal doc set in this directory:
 - [003-source-plugins.md](./003-source-plugins.md)
 - [004-validation-testing.md](./004-validation-testing.md)
 - [005-cli-reference.md](./005-cli-reference.md)
+- [006-agent-integration.md](./006-agent-integration.md)
+- [007-agent-facing-interaction.md](./007-agent-facing-interaction.md)
+- [008-reliability-process-hygiene.md](./008-reliability-process-hygiene.md)
 
 plus the supporting [README.md](./README.md), [glossary.md](./glossary.md),
 [roadmap.md](./roadmap.md), and [spec-changelog.md](./spec-changelog.md).
 
 The public website pages should remain short summaries that point readers here as the
 implementation source of truth. (Reconciling the website was intentionally deferred during
-the authoring pass — see [roadmap.md](./roadmap.md).)
+the authoring pass.)
 
 ## 2. Old Single-Page Sections to New Docs
 
@@ -43,7 +46,8 @@ Approximate mapping from the prior single-page draft:
 ## 3. Runtime delivery storage
 
 `monitor_events` and `session_event_state` hold event history and per-session delivery state.
-The replacement CLI commands `events list` and `events ack` require a running daemon.
+The replacement CLI commands `events list` and `events ack` go through the daemon, or use the
+persisted store when none is running (`events ack` then needs `--event-ids`).
 
 Migration 2 renames the retired `inbox_items` table to `legacy_inbox_items` in either database
 location, even when empty. Rows written through the removed `InboxService` API stay in that table,
@@ -66,12 +70,10 @@ Do not smooth over these in explanatory docs. Each is tracked with a proof oblig
 [roadmap.md](./roadmap.md):
 
 - `low` urgency is implemented even though some older public docs under-emphasize it.
-- Duplicate monitor IDs are hazardous even though explicit rejection is not yet implemented (G1).
-- `validate` does not yet do full per-source JSON Schema validation (G2).
-- `file-fingerprint` does not yet emit file-created/file-deleted events (G3).
 - Third-party source-management commands remain placeholders (G4).
-- `watch()` is defined but unused by the runtime (G5).
-- `observation_history` is defined in the schema but never written (G6).
+- The runtime drives `watch()` for sources that offer it, but no bundled source does yet.
+
+Gaps G1–G3, G5 and G6 have shipped (see [roadmap.md](./roadmap.md)).
 
 ## 5. How To Update This Spec Set
 

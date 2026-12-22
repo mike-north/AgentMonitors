@@ -48,7 +48,7 @@ Priority is a suggestion (P1 = highest). Re-rank freely — that is the point of
 > and [spec-changelog.md](./spec-changelog.md).
 
 > G6 (`observation_history`) **shipped** — the runtime now writes a per-tick audit row for each due
-> monitor (`triggered` / `suppressed` / `no-change`) via `RuntimeStore.recordObservationHistory`, read
+> monitor (`triggered` / `suppressed` / `no-change` / `no-files-matched` / `errored` / `rebaselined`) via `RuntimeStore.recordObservationHistory`, read
 > back through `agentmonitors monitor history` ([002 §"Persistence Schema"](./002-runtime-delivery.md),
 > [005 §6](./005-cli-reference.md)).
 
@@ -295,14 +295,17 @@ Interpret → Deliver → [React]`:
 
 ### G21 — Reliability & process hygiene target set (P1)
 
-- **Current:** timeout escalation of the original process group (POSIX) / `taskkill` tree
-  (Windows) is enforced ([008 §3.1](./008-reliability-process-hygiene.md)) — descendants that
-  leave the original group are not yet covered; every live cleanup signal is identity-verified
-  through one shared gate, abstaining with a daemon-log warning when identity cannot be
-  confirmed ([008 §5](./008-reliability-process-hygiene.md), #479); the rest of the reliability
-  contract is target — lifetime bounds die with the daemon, there is no restart sweep, durable
-  abstention warnings and the capability probe/report do not exist, and the daemon has no
-  coherent power posture.
+- **Current:** on POSIX, timeout escalation of the original process group is enforced and survives
+  daemon death on macOS/Linux ([008 §3.1, §3.3](./008-reliability-process-hygiene.md), #470);
+  descendants that leave the original group are outside that deadline, and Windows command
+  admission is unsupported. Every live cleanup signal is identity-verified through one shared
+  gate, abstaining with a daemon-log warning when identity cannot be confirmed
+  ([008 §5](./008-reliability-process-hygiene.md), #479). A restart sweep reconciles
+  `command-poll` work left by dead daemon lives and records abstention diagnostics durably on
+  macOS/Linux ([008 §4.2](./008-reliability-process-hygiene.md)), and the next hook restarts or
+  reports a dead daemon (§4.1.1). The rest of the reliability contract is target — full-boundary
+  deadline bounds, the active abstention warning surface, the capability probe/report and
+  adjacent hygiene (`gc`, #426) do not exist, and the daemon has no coherent power posture.
 - **Target:** the full contract of [008](./008-reliability-process-hygiene.md): full-boundary
   bounds with the reported deferred-reconciliation state (§3.2), daemon-death-independent
   bounds (§3.3), the restart sweep and process hygiene (§4), identity-verified cleanup (§5),
@@ -319,16 +322,20 @@ Interpret → Deliver → [React]`:
 ### G22 — Honest session lifetime and claim lifecycle (P1)
 
 - **Current:**
-  - A session goes dormant after 30 minutes without a hook or claim, and its ephemeral monitors are
+  - A session whose liveness cannot be verified — today every session, because no host surface is
+    verified — goes dormant after 30 minutes without a hook or claim, and its ephemeral monitors are
     reaped for good, even while the agent is alive and waiting for a delivery
-    ([002 §6.2](./002-runtime-delivery.md)).
-  - Held notify work of a cancelled or reaped ephemeral monitor stays held forever.
+    ([002 §6.2](./002-runtime-delivery.md)). Suspension and resume by host process are implemented
+    but inert until a surface is verified ([002 §6.3](./002-runtime-delivery.md)).
+  - Held notify work of a cancelled or retired ephemeral monitor is recorded with a terminal
+    disposition ([002 §6.4](./002-runtime-delivery.md)).
   - An unacknowledged claim returns to pending after its configurable TTL (default 30 minutes),
     remaining unread until acknowledged ([002 §7.1](./002-runtime-delivery.md)).
 - **Target:**
   - Session liveness by host process, with suspension and resume
-    ([002 §6.3](./002-runtime-delivery.md), [007 §4.4](./007-agent-facing-interaction.md)).
-  - An explicit disposition for held work ([002 §6.4](./002-runtime-delivery.md)).
+    ([002 §6.3](./002-runtime-delivery.md), [007 §4.4](./007-agent-facing-interaction.md)), in effect
+    on verified host surfaces.
+  - An explicit disposition for held work ([002 §6.4](./002-runtime-delivery.md)) — shipped.
 - **Governs:** [002](./002-runtime-delivery.md) §6.3, §6.4, §7.1; [007](./007-agent-facing-interaction.md) §4.4;
   [005](./005-cli-reference.md) doctor; PP1, SP4 ([000](./000-principles.md)).
 - **Files (anticipated):**

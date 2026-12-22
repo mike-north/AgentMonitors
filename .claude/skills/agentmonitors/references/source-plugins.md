@@ -31,7 +31,7 @@ same thing; renaming the identifiers would break plugin authors, so leave them.
 
 ## Adding a bundled source
 
-Every one of these is checked somewhere, so missing one fails CI rather than shipping quietly:
+CI catches some omissions but not all of them, so go through the whole list:
 
 - A new `plugins/source-<name>/` package, modeled on an existing one (`package.json` with the
   standard `publishConfig`, `engines`, `repository`, `bugs` and `homepage`; `README.md`; `LICENSE`;
@@ -39,6 +39,7 @@ Every one of these is checked somewhere, so missing one fails CI rather than shi
   configs and an `api-report/`).
 - A path mapping in `tsconfig.base.json`.
 - An entry in `PACKAGE_DIRS` in `scripts/publish-release-packages.mjs`.
+- The release-collateral path filter in `.github/workflows/ci.yml`.
 - An entry in `SOURCE_PLUGINS` in `scripts/test-standalone-consumer.mjs`, with a smoke assertion.
 - Registration in `apps/cli/src/sources.ts` and a dependency in `apps/cli/package.json`.
 - The project in the host-facility list in `scripts/nx-cache-contract.test.ts`, so its test cache
