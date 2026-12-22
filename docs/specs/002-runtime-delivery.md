@@ -1439,7 +1439,9 @@ same single row after a restart, for each fault in the admission matrix.
 
 `agentmonitors verify --use-workspace-daemon` (005 §16) proves a file-fingerprint monitor against
 the user's persistent workspace daemon by creating a synthetic scratch file,
-`agentmonitors-verify-<token><ext>`, whose 12-hex-digit `<token>` is the run's random identity. The
+`<prefix>agentmonitors-verify-<token><suffix>`, whose 12-hex-digit `<token>` is the run's random
+identity. A **verify scratch path** is one whose basename contains `agentmonitors-verify-<token>`;
+the prefix and suffix are literal text from the monitor's glob, possibly empty (005 §16). The
 runtime keeps the verified monitor's observations of that exact file out of every later lead session
 once the run is finished with it, through **durable exact ownership** rather than a time-limited
 suppression (sibling monitors are not covered; see "Guarantee and its limits" below).

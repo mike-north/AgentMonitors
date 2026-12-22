@@ -13,6 +13,7 @@ import {
   execFile,
   execFileSync,
   spawn,
+  spawnSync,
   type ChildProcess,
   type ExecFileSyncOptions,
 } from 'node:child_process';
@@ -201,23 +202,109 @@ describe('agentmonitors verify', () => {
     expect(scratchFiles(ws)).toHaveLength(0);
   }, 60_000);
 
+  it('writes a scratch file that matches the globs of the documented config-file monitor (#839)', () => {
+    const ws = path.join(tempDir, 'config-glob');
+    mkdirSync(ws, { recursive: true });
+    // The reported repro, scaffolded by the real `init` commands.
+    expect(run(['init', '--enable-only'], ws).exitCode).toBe(0);
+    const init = run(
+      [
+        'init',
+        'config-watcher',
+        '--glob',
+        '*.config.ts',
+        '--glob',
+        'tsconfig.json',
+      ],
+      ws,
+    );
+    expect(init.exitCode, init.stderr).toBe(0);
+    writeFileSync(path.join(ws, 'tsconfig.json'), '{}\n', 'utf-8');
+    writeFileSync(path.join(ws, 'vite.config.ts'), 'export default {}\n');
+
+    // `spawnSync` keeps stderr, where the up-front statement goes, on success.
+    const result = spawnSync(
+      'node',
+      [
+        CLI_PATH,
+        'verify',
+        'config-watcher',
+        '--dir',
+        '.claude/monitors',
+        '--format',
+        'json',
+      ],
+      { cwd: ws, encoding: 'utf-8' },
+    );
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const report = JSON.parse(result.stdout) as {
+      stages: { name: string; status: string; detail: string }[];
+    };
+    expect(report.stages.find((s) => s.name === 'trigger')?.detail).toMatch(
+      /^wrote scratch file agentmonitors-verify-[0-9a-f]{12}\.config\.ts$/,
+    );
+    // Stated before anything runs: what is written, removed, and where.
+    expect(result.stderr).toMatch(
+      /^\[verify\] will write and then remove a scratch file: .*config-glob[/\\]agentmonitors-verify-[0-9a-f]{12}\.config\.ts\n/,
+    );
+    expect(scratchFiles(ws)).toHaveLength(0);
+  }, 90_000);
+
+  it.each([
+    ['a glob no scratch name can match', "globs:\n    - 'data-*/report.md'"],
+    [
+      'an ignore list covering every match',
+      "globs:\n    - '*.md'\n  ignore:\n    - 'agentmonitors-*'",
+    ],
+  ])(
+    'FAILs at once, without booting a daemon, for %s (#839)',
+    (_, watch) => {
+      const ws = mkdtempSync(path.join(tempDir, 'underivable-'));
+      writeMonitor(
+        ws,
+        'nc',
+        `name: NC\nwatch:\n  type: file-fingerprint\n  ${watch}\n  interval: '10m'\nurgency: normal`,
+      );
+
+      const result = run(
+        ['verify', 'nc', '--workspace', ws, '--format', 'json'],
+        ws,
+      );
+      expect(result.exitCode).toBe(1);
+      const report = JSON.parse(result.stdout) as {
+        failure: { kind: string; message: string } | null;
+        stages: { name: string; status: string }[];
+      };
+      expect(report.failure?.kind).toBe('setup');
+      expect(report.failure?.message).toContain('--trigger-cmd');
+      expect(report.failure?.message).toContain('--manual');
+      expect(report.stages.map((s) => s.name)).toEqual(['trigger']);
+      expect(scratchFiles(ws)).toHaveLength(0);
+    },
+    30_000,
+  );
+
   it('FAILs with the observe stage when the trigger changes nothing observable (no-change)', () => {
     const ws = path.join(tempDir, 'nochange');
-    mkdirSync(path.join(ws, 'data-1'), { recursive: true });
-    // Glob requires a `data-*/` prefix; the auto-trigger scratch lands at the
-    // workspace root, so it never matches — a deterministic no-change. An
-    // existing matched file (data-1/report.md) means the post-trigger
-    // observation is `no-change` (matched set unchanged), not
-    // `no-files-matched`.
+    mkdirSync(ws, { recursive: true });
     writeMonitor(
       ws,
       'nc',
-      `name: NC\nwatch:\n  type: file-fingerprint\n  globs:\n    - 'data-*/report.md'\n  cwd: ${JSON.stringify(ws)}\n  interval: '1s'\nurgency: normal`,
+      `name: NC\nwatch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  cwd: ${JSON.stringify(ws)}\n  interval: '1s'\nurgency: normal`,
     );
-    writeFileSync(path.join(ws, 'data-1', 'report.md'), 'orig', 'utf-8');
+    writeFileSync(path.join(ws, 'readme.md'), 'orig', 'utf-8');
 
     const result = run(
-      ['verify', 'nc', '--workspace', ws, '--format', 'json'],
+      [
+        'verify',
+        'nc',
+        '--workspace',
+        ws,
+        '--trigger-cmd',
+        'true',
+        '--format',
+        'json',
+      ],
       ws,
     );
     expect(result.exitCode).toBe(1);
@@ -230,8 +317,6 @@ describe('agentmonitors verify', () => {
     expect(report.failure?.kind).toBe('no-change');
     const observe = report.stages.find((s) => s.name === 'observe');
     expect(observe?.status).toBe('fail');
-    // The workspace-root scratch file was still cleaned up.
-    expect(scratchFiles(ws)).toHaveLength(0);
   }, 60_000);
 
   it('FAILs with a budget-exceeded verdict when a manual run gets no change in time', () => {

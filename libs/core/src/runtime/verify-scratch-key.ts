@@ -1,7 +1,9 @@
 /**
  * What a verify scratch key is: the object key of a synthetic file that
- * `agentmonitors verify` creates and deletes (`agentmonitors-verify-<token>[.ext]`),
- * which no real monitored object ever carries.
+ * `agentmonitors verify` creates and deletes. Its basename carries the marker
+ * `agentmonitors-verify-<token>`, which no real monitored object ever carries.
+ * Literal text may surround the marker (`<prefix>agentmonitors-verify-<token><suffix>`)
+ * so the file can match a glob such as `foo-*.md` or `*.config.ts`.
  *
  * Verify artifact ownership (002 §2.8, issue #562) is defined only over such
  * keys. The incoming-observation filter, the retained-retry drain filter, the
@@ -13,8 +15,8 @@
  */
 
 /**
- * True when `objectKey`'s basename is a `verify` scratch file
- * (`agentmonitors-verify-<token>[.ext]`) — a synthetic path verify created and
+ * True when `objectKey`'s basename is a `verify` scratch file (it carries
+ * `agentmonitors-verify-<token>`) — a synthetic path verify created and
  * deleted, which no real monitored object ever carries (issue #414). It is the
  * canonical predicate gating every by-KEY object-event sweep (the reap backstop
  * AND `AgentMonitorRuntime.suppressObjectEvents`) so a by-key deletion can
@@ -38,5 +40,5 @@ export function isVerifyScratchObjectKey(objectKey: string): boolean {
  */
 export function verifyScratchRunId(objectKey: string): string | undefined {
   const basename = objectKey.split(/[\\/]/).pop() ?? objectKey;
-  return /^agentmonitors-verify-([0-9a-f]{12})(\..*)?$/.exec(basename)?.[1];
+  return /agentmonitors-verify-([0-9a-f]{12})/.exec(basename)?.[1];
 }

@@ -3082,21 +3082,33 @@ agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
    detaches-boots) the workspace daemon instead and never tears it down.
 3. **Register** a throwaway lead session (closed on exit).
 4. **Baseline.** Wait for the monitor's first observation to land (no event on the first tick).
-5. **Trigger.** For file-fingerprint, auto-trigger by creating a **scratch file** that _attempts_ to
-   match the first pattern glob — reusing its static directory prefix (segments before the first
-   glob-magic segment) and its extension — or, for a literal single-file glob, the watched file
-   itself: **created** if it did not exist (removed on exit), or a brief, restored-on-exit **edit**
-   of its bytes if it already existed. The synthetic scratch file and the literal-created file differ
-   only at cleanup (step 9): the scratch path is a synthetic key no real object shares, while the
-   literal-created file is a **real** watched path. This best-effort placement cannot fabricate a
-   match for every pattern: a glob whose **filename segment itself is a wildcard** (`file-?.md`,
-   `data-[0-9].json`) or whose only variability is a **wildcard directory with a literal filename**
-   has no derivable sibling the scratch file would match, so the trigger produces no observable
-   change and `verify` fails fast (`no-change` / `no-files-matched`) pointing at `--manual`. For a
-   source `verify` can't fabricate a change for, `--trigger-cmd '<shell>'` has `verify` run the
-   change itself (the **command** trigger mode above), and `--manual` blocks and watches for an
+5. **Trigger.** For file-fingerprint, the auto-trigger writes either a **scratch file** matching a
+   pattern glob or, when every glob is a literal single file, the watched file itself: **created** if
+   it did not exist (removed on exit), or a brief, restored-on-exit **edit** of its bytes if it
+   already existed. The synthetic scratch file and the literal-created file differ only at cleanup
+   (step 9): the scratch path is a synthetic key no real object shares, while the literal-created
+   file is a **real** watched path.
+   - **Choosing the path (issue #839).** Before anything is booted, `verify` **MUST** check the path
+     it will write against `watch.globs` and `watch.ignore`, with the matcher `file-fingerprint`
+     uses: it must match some glob and no ignore pattern. A scratch candidate takes a pattern's
+     static directory prefix (segments before the first wildcard segment) and its filename segment,
+     with the first `*` replaced by `agentmonitors-verify-<token>` and the other literal text kept
+     (`*.config.ts` → `agentmonitors-verify-<token>.config.ts`, `foo-*.md` →
+     `foo-agentmonitors-verify-<token>.md`, `src/**` → `src/agentmonitors-verify-<token>`). Brace
+     alternatives are each tried, and so is each pattern glob in turn.
+   - **No derivable path.** If no candidate passes (a filename segment with no `*`, such as
+     `file-?.md` or `data-*/report.md`; a wildcard directory the static prefix cannot satisfy; or an
+     ignore list covering every candidate), `verify` **MUST** fail at once with a `setup` failure on
+     the `trigger` stage, without booting a daemon or waiting, and point to `--trigger-cmd` and
+     `--manual`. A monitor with no `watch.globs` fails the same way.
+   - **Stated up front.** Before booting, `verify` prints to stderr the absolute path it will write
+     and remove (or, for an existing literal file, edit and restore).
+
+   For a source `verify` can't fabricate a change for, `--trigger-cmd '<shell>'` has `verify` run
+   the change itself (the **command** trigger mode above), and `--manual` blocks and watches for an
    out-of-band change instead. The scratch file / edit is reverted on exit **and** on SIGINT/SIGTERM;
    a `--trigger-cmd`'s effects are not (an arbitrary command has no known inverse).
+
 6. **Observe.** Correlate observation recording with two history identity boundaries from the
    same live daemon. The newest baseline record is captured **before** starting the trigger (or
    prompting in manual mode). A newly recorded `triggered` row beyond that identity is success,
@@ -3153,8 +3165,8 @@ observe's actual resolution time + postObserveBudgetMs)` — the same settle + h
    non-overlapping safe domains** (issue #418), chosen by whether the trigger's object key is
    synthetic or a real watched path:
    - **Synthetic scratch key → durable exact ownership (the non-blocking path, issues #414/#562).**
-     For a scratch sibling (`…/agentmonitors-verify-<token><ext>`, a path no real monitored object
-     ever shares, whose `<token>` is the run's random identity), verify **registers ownership of that
+     For a scratch file (basename `<prefix>agentmonitors-verify-<token><suffix>`, a path no real
+     monitored object ever shares, whose `<token>` is the run's random identity), verify **registers ownership of that
      exact key with the daemon before creating the file** (`verifyArtifacts.register`, 002 §2.8).
      The registration names the run, its throwaway verify session, the workspace and the monitor
      being verified. A registration the daemon refuses aborts the run with a `setup` failure before
