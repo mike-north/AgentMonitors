@@ -33,7 +33,7 @@ export const validateCommand = new Command('validate')
 
     // Soft warnings: advisory notes on a *valid* monitor (they never mark it
     // invalid or change the exit code).
-    const warnings: { id: string; warning: string }[] = [];
+    const warnings = [...result.warnings];
     for (const m of validMonitors) {
       // A command-poll scaffold whose `command:` is still the untouched `init`
       // default watches the wrong thing for any intent other than upstream-tip
@@ -48,10 +48,12 @@ export const validateCommand = new Command('validate')
         });
       }
     }
-    for (const id of await findZeroMatchGlobMonitors(
-      validMonitors,
-      workspace,
-    )) {
+    // User-level monitors have no one project to resolve globs against.
+    const zeroMatchIds =
+      workspace === undefined
+        ? []
+        : await findZeroMatchGlobMonitors(validMonitors, workspace);
+    for (const id of zeroMatchIds) {
       warnings.push({ id, warning: ZERO_MATCH_GLOB_WARNING });
     }
 

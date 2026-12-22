@@ -33,7 +33,11 @@ export interface MonitorCheckResult {
   /** Parsed monitors rejected for their source name or scope. */
   scopeErrors: { id: string; filePath: string; error: string }[];
   duplicateIds: ScanResult['duplicateIds'];
+  /** Non-fatal notes about files that were found but not checked. */
+  warnings: { id: string; warning: string }[];
 }
+
+type Discovery = ScanResult & Pick<MonitorCheckResult, 'warnings'>;
 
 function isFile(filePath: string): boolean {
   try {
@@ -59,33 +63,84 @@ function parseSingleMonitor(filePath: string): ScanResult {
 }
 
 /**
+ * Whether a markdown file opens a frontmatter block, and so was meant to be a
+ * monitor. An unreadable or oversized file counts, so that it gets reported.
+ */
+function looksLikeMonitor(filePath: string): boolean {
+  try {
+    const content = readMonitorFileSync(filePath);
+    return content === undefined || /^\uFEFF?---\r?\n/.test(content);
+  } catch {
+    return true;
+  }
+}
+
+/** A folder monitor whose id is `monitors` sits inside a `monitors` directory. */
+function isNamedAsMonitorsRoot(root: string): boolean {
+  return (
+    path.basename(root) === 'monitors' &&
+    path.basename(path.dirname(root)) !== 'monitors'
+  );
+}
+
+/**
  * Discover monitors under a monitors directory, or the one monitor in a single
  * monitor folder. Discovery ignores a depth-0 `MONITOR.md` (001), which on its
  * own would let a monitor folder pass as "no monitors".
  */
-async function discover(monitorsPath: string): Promise<ScanResult> {
+async function discover(monitorsPath: string): Promise<Discovery> {
   const result = await scanMonitors(monitorsPath);
   const root = path.resolve(monitorsPath);
   const own = path.join(root, MONITOR_FILE_NAME);
-  const hasFolderMonitors = [
-    ...result.monitors.map((m) => m.monitor),
-    ...result.errors,
-  ].some((entry) => path.basename(entry.filePath) === MONITOR_FILE_NAME);
-  if (!isFile(own) || hasFolderMonitors || result.monitors.length > 0) {
-    return result;
+  if (!isFile(own)) return { ...result, warnings: [] };
+
+  const asDirectory: Discovery = {
+    ...result,
+    warnings: [
+      {
+        id: MONITOR_FILE_NAME,
+        warning: `${own} is ignored: a ${MONITOR_FILE_NAME} directly in the monitors directory is not a monitor. Move it to <id>/${MONITOR_FILE_NAME} inside that directory.`,
+      },
+    ],
+  };
+  const hasFolderMonitors = result.errors.some(
+    (entry) => path.basename(entry.filePath) === MONITOR_FILE_NAME,
+  );
+  if (hasFolderMonitors || result.monitors.length > 0) return asDirectory;
+
+  if (!isNamedAsMonitorsRoot(root)) {
+    // Only flat files failed to parse here. One with frontmatter is a broken
+    // monitor, which makes this a monitors directory.
+    if (result.errors.some((entry) => looksLikeMonitor(entry.filePath))) {
+      return asDirectory;
+    }
+    const single = parseSingleMonitor(own);
+    const skipped = result.errors.map((e) => path.basename(e.filePath));
+    return {
+      ...single,
+      warnings:
+        skipped.length === 0
+          ? []
+          : [
+              {
+                id: path.basename(root),
+                warning: `Checked as a single monitor folder, so these files were not checked: ${skipped.join(', ')}. If this is a monitors directory, move ${MONITOR_FILE_NAME} to <id>/${MONITOR_FILE_NAME}.`,
+              },
+            ],
+    };
   }
-  if (path.basename(root) !== 'monitors') return parseSingleMonitor(own);
-  if (result.errors.length > 0) return result;
+  if (result.errors.length > 0) return asDirectory;
   return {
     monitors: [],
     errors: [
       {
         ok: false,
         filePath: own,
-        error: `A ${MONITOR_FILE_NAME} directly in the monitors directory is not a monitor. Move it to <id>/${MONITOR_FILE_NAME} inside that directory.`,
+        error: `A ${MONITOR_FILE_NAME} directly in the monitors directory is not a monitor. Move it to <id>/${MONITOR_FILE_NAME} inside that directory. (A directory named \`monitors\` is read as a monitors directory.)`,
       },
     ],
     duplicateIds: [],
+    warnings: [],
   };
 }
 
@@ -123,6 +178,7 @@ export async function checkMonitors(
     parseErrors: result.errors,
     scopeErrors,
     duplicateIds: result.duplicateIds,
+    warnings: result.warnings,
   };
 }
 

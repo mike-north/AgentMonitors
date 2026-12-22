@@ -48,6 +48,7 @@ export const scanCommand = new Command('scan')
           error: e.error,
         })),
         duplicateIds: result.duplicateIds,
+        warnings: result.warnings,
       };
       if (format === 'json') {
         console.log(JSON.stringify(output, null, 2));
@@ -95,6 +96,13 @@ export const scanCommand = new Command('scan')
       );
       for (const dup of result.duplicateIds) {
         console.log(`  ${dup.id}: ${dup.filePaths.join(', ')}`);
+      }
+    }
+
+    if (result.warnings.length > 0) {
+      console.log('\nWarnings:');
+      for (const w of result.warnings) {
+        console.log(`  ${w.id}: ${w.warning}`);
       }
     }
   });

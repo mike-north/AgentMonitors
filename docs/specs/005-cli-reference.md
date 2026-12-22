@@ -323,10 +323,16 @@ are invalid and produce a bounded diagnostic naming `INPUT_LIMIT_EXCEEDED`.
 `validate` rejects.
 
 - A **monitors directory** is scanned as [001](./001-monitor-definition.md) describes.
-- A **single monitor folder** (it holds its own `MONITOR.md`, is not named `monitors`, and no monitor
-  is discovered beneath it) checks that one monitor. Other markdown files beside it are ignored.
-- A bare `MONITOR.md` in a directory named `monitors` with no monitor discovered in it is an error
-  that says to move it to `<id>/MONITOR.md`.
+- A **single monitor folder** holds its own `MONITOR.md`, has no monitor discovered beneath it, and
+  is not a monitors directory by name or content. It is checked as that one monitor.
+- A path is a monitors directory **by name** when it is called `monitors` and its parent is not, so a
+  monitor whose id is `monitors` can still be checked on its own.
+- It is a monitors directory **by content** when a markdown file beside `MONITOR.md` opens a
+  frontmatter block and fails to parse. That failure is reported.
+- Other markdown files beside a single monitor folder's `MONITOR.md` that do not parse are not
+  checked; a warning names them.
+- In a monitors directory, a bare `MONITOR.md` is reported: as a warning when other files were found,
+  and otherwise as an error. Both say to move it to `<id>/MONITOR.md`.
 
 ### Not-enabled notice (_current_, issue #837)
 
@@ -334,7 +340,8 @@ are invalid and produce a bounded diagnostic naming `INPUT_LIMIT_EXCEEDED`.
 not enabled (no `enabled: true` in `.claude/agentmonitors.local.md`), naming
 `agentmonitors init --enable-only`. It changes neither stdout nor the exit code. The project is the
 one holding the `.claude`/`.codex` directory of the path given (`--workspace` for `daemon once`),
-otherwise the current directory.
+otherwise the current directory. When that project is the home directory (user-level monitors), no
+notice is printed and `validate` skips the zero-match glob check.
 
 ### Output
 
@@ -465,9 +472,14 @@ If no monitors and no errors: prints `No monitors found.`
     }
   ],
   "errors": [{ "filePath": "<string>", "error": "<string>" }],
-  "duplicateIds": [{ "id": "<string>", "filePaths": ["<string>"] }]
+  "duplicateIds": [{ "id": "<string>", "filePaths": ["<string>"] }],
+  "warnings": [{ "id": "<string>", "warning": "<string>" }]
 }
 ```
+
+`warnings` lists the files that were found but not checked
+([§3](#3-validate--validate-monitor-files)); text format prints them under `Warnings:`. They do not
+change the exit code.
 
 Note: `tags` defaults to `[]` when absent; `notify` defaults to `null` when absent; `duplicateIds` is `[]` when no collisions exist. Each entry carries the colliding monitor `id` (derived from the folder name) and the `filePaths` of all `MONITOR.md` files that derive that id (at least two).
 

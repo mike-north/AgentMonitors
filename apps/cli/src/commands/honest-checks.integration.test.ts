@@ -37,12 +37,13 @@ function project({ enabled = true } = {}) {
   }
   const env = {
     ...process.env,
-    HOME: root,
+    HOME: path.join(root, 'home'),
     XDG_DATA_HOME: path.join(root, 'data'),
     AGENTMONITORS_DB: path.join(root, 'test.db'),
   };
   return {
     root,
+    home: env.HOME,
     monitors,
     add(id: string, watch: string) {
       const dir = path.join(monitors, id);
@@ -121,6 +122,105 @@ describe('validate on a single monitor folder', () => {
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain('Move it to <id>/MONITOR.md');
+  });
+});
+
+describe('a root MONITOR.md beside flat files', () => {
+  interface Checked {
+    errors: { filePath: string; error: string }[];
+    warnings: { id: string; warning: string }[];
+  }
+  const valid = `---\nname: x\nwatch:\n  ${globs('*.txt')}\n---\nHandle it.\n`;
+
+  function mons(sibling: string) {
+    const p = project();
+    const dir = path.join(p.root, 'mons');
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, 'MONITOR.md'), valid);
+    writeFileSync(path.join(dir, 'broken.md'), sibling);
+    writeFileSync(path.join(p.root, 'real.txt'), 'x');
+    const check = (command: string) => {
+      const result = p.run(command, dir, '--format', 'json');
+      return {
+        status: result.status,
+        ...(JSON.parse(result.stdout) as Checked),
+      };
+    };
+    return { check };
+  }
+
+  it('does not hide a broken flat monitor', () => {
+    const { check } = mons('---\nname: broken\n---\nNo watch.\n');
+
+    const validate = check('validate');
+    const scan = check('scan');
+
+    expect(validate.status).toBe(1);
+    expect(validate.errors.map((e) => e.filePath)).toEqual(['broken']);
+    expect(scan.status).toBe(1);
+    expect(scan.errors.map((e) => path.basename(e.filePath))).toEqual([
+      'broken.md',
+    ]);
+    for (const result of [validate, scan]) {
+      expect(result.warnings.map((w) => w.id)).toEqual(['MONITOR.md']);
+    }
+  });
+
+  it('names a file without frontmatter that it did not check', () => {
+    const { check } = mons('No frontmatter.\n');
+
+    for (const command of ['validate', 'scan']) {
+      const result = check(command);
+      expect(result.status).toBe(0);
+      expect(result.warnings).toEqual([
+        {
+          id: 'mons',
+          warning: expect.stringContaining('broken.md') as string,
+        },
+      ]);
+    }
+  });
+
+  it('is warned about when other monitors are present', () => {
+    const p = project();
+    p.add('ok', globs('*.txt'));
+    writeFileSync(path.join(p.monitors, 'MONITOR.md'), valid);
+
+    const result = p.run('scan', p.monitors, '--format', 'text');
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('MONITOR.md is ignored');
+  });
+});
+
+describe('a monitor folder whose id is monitors', () => {
+  it('is validated as one monitor', () => {
+    const p = project();
+    const dir = p.add('monitors', globs('*.txt'));
+
+    const result = p.run('validate', dir);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('monitors: monitors');
+  });
+});
+
+describe('user-level monitors', () => {
+  it('get no not-enabled notice or zero-match warning', () => {
+    const p = project();
+    const dir = path.join(p.home, '.claude', 'monitors', 'mine');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path.join(dir, 'MONITOR.md'),
+      `---\nname: mine\nwatch:\n  ${globs('nothing/**')}\n---\nHandle it.\n`,
+    );
+
+    const result = p.run('validate', path.dirname(dir));
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('mine: mine');
+    expect(result.stdout).not.toContain('Warnings');
+    expect(result.stderr).not.toContain('--enable-only');
   });
 });
 
