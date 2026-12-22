@@ -4635,8 +4635,9 @@ Handle it.
       );
 
       // Tick 1: establish the baseline snapshot (one observation, no prior
-      // snapshot → no diff). This is the recipient's baseline.
+      // snapshot → no diff). Claiming it makes it the recipient's baseline.
       await runtime.tick(monitorsDir, rootDir);
+      runtime.claimDelivery(session.id, 'turn-interruptible');
       // The interval is 1s; advance past it so tick 2 is due.
       await new Promise((resolve) => setTimeout(resolve, 1_100));
       // Tick 2: deliver the 3-observation catch-up span in one shot.

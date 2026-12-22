@@ -1,19 +1,21 @@
 /**
  * The delta each event is delivered with spans from what the recipient was
  * last shown, not from where its cursor stood when the event was stored
- * (issue #881), and the stored delta is the rendered one.
+ * (issue #881), and the stored delta is the rendered one. A span that would
+ * start from content the recipient never saw claims no delta (issue #882).
  *
  * Expected deltas are written by hand from the 002 §5.2 line-diff format.
  *
  * @see ../../../../docs/specs/002-runtime-delivery.md §1.1.2 (cursor, delivery-time spans)
  * @see ../../../../docs/specs/002-runtime-delivery.md §1.1.7 (baseline strategies)
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type Database from 'better-sqlite3';
 import { SourceRegistry } from '../observation/registry.js';
+import type { ObservationSource } from '../observation/types.js';
 import type { Urgency } from '../schema/types.js';
 import { createDb } from '../storage/db.js';
 import { buildTextDiff } from './diff.js';
@@ -115,6 +117,7 @@ function setup(strategy: Strategy) {
     }
   };
   return {
+    workspace,
     client: (db as unknown as { $client: Database.Database }).$client,
     store,
     runtime,
@@ -124,6 +127,33 @@ function setup(strategy: Strategy) {
     claim,
     catchUp,
     persisted,
+  };
+}
+
+/** A source that, like the bundled polls, records its first state silently. */
+function pollSource(read: () => string): ObservationSource {
+  return {
+    name: 'silent-baseline',
+    stateful: true,
+    scopeSchema: { type: 'object', properties: {}, additionalProperties: true },
+    observe: (_config, context) => {
+      const content = read();
+      const before = context.previousState;
+      const changed = before !== undefined && before !== content;
+      return Promise.resolve({
+        observations: changed
+          ? [
+              {
+                objectKey: OBJECT,
+                snapshotText: content,
+                title: content,
+                summary: content,
+              },
+            ]
+          : [],
+        nextState: content,
+      });
+    },
   };
 }
 
@@ -346,5 +376,149 @@ describe('delivered deltas span from what the recipient was shown (issue #881)',
       shown(h.runtime.previewDelivery(session, 'turn-interruptible')),
     ).toEqual([['v1', step('base', 'v1')]]);
     expect(shown(h.claim(session))).toEqual([['v1', step('base', 'v1')]]);
+  });
+});
+
+describe('a delta never starts from content the recipient was not shown (issue #882)', () => {
+  it('does not present the second change to a polled object as the whole change', async () => {
+    const h = setup('net');
+    const session = h.open('s');
+    let content = 'tests: pass\nlint: pass';
+    const registry = new SourceRegistry();
+    registry.register(pollSource(() => content));
+    const runtime = new AgentMonitorRuntime(h.store, registry);
+    const monitors = path.join(h.workspace, 'monitors');
+    mkdirSync(path.join(monitors, 'ci'), { recursive: true });
+    writeFileSync(
+      path.join(monitors, 'ci', 'MONITOR.md'),
+      '---\nname: ci\nwatch:\n  type: silent-baseline\n  interval: 1s\nurgency: high\n---\nCheck CI.\n',
+    );
+    const observe = async (next: string) => {
+      content = next;
+      // The second tick flushes the default debounce.
+      for (let tick = 0; tick < 2; tick += 1) {
+        h.wait();
+        const result = await runtime.tick(monitors, h.workspace);
+        expect(result.erroredObservations).toEqual([]);
+      }
+    };
+    await observe('tests: pass\nlint: pass');
+    await observe('tests: FAIL\nlint: pass');
+    await observe('tests: FAIL\nlint: FAIL');
+    h.wait();
+
+    expect(runtime.previewSettledHighDelivery(session)).toHaveLength(1);
+    const claim = runtime.claimDelivery(session, 'turn-interruptible');
+    expect(claim?.events.map((event) => event.summary)).toEqual([
+      'tests: FAIL\nlint: FAIL',
+    ]);
+    // Only the lint change can be computed, and it is not the net change.
+    expect(claim?.events[0]).not.toHaveProperty('diffText');
+
+    // The recipient has now been shown this state, so the next span is known.
+    await observe('tests: pass\nlint: FAIL');
+    h.wait();
+    const next = runtime.claimDelivery(session, 'turn-interruptible');
+    expect(next?.events[0]?.diffText).toBe(
+      '- 1: tests: FAIL\n+ 1: tests: pass',
+    );
+  });
+
+  it('stores the absent delta, so a recap does not fall back to the shared one', () => {
+    const h = setup('net');
+    const session = h.open('s');
+    h.emit('first');
+    const last = h.emit('second');
+    h.wait();
+    expect(shown(h.claim(session))).toEqual([['second', undefined]]);
+    expect(h.persisted(session, last)).toBe('');
+    expect(shown(h.claim(session, undefined, 'post-compact'))).toEqual([
+      ['second', undefined],
+    ]);
+  });
+
+  it('incremental steps continue from a first change shown in the same delivery', () => {
+    const h = setup('incremental');
+    const session = h.open('s');
+    h.emit('first');
+    h.emit('second');
+    h.wait();
+    expect(shown(h.claim(session))).toEqual([
+      ['first', undefined],
+      ['second', step('first', 'second')],
+    ]);
+  });
+
+  it.each(['net', 'incremental'] as const)(
+    '%s: no delta while the first change is pending outside the delivery',
+    (strategy) => {
+      const h = setup(strategy);
+      const session = h.open('s');
+      h.emit('first', 'low');
+      h.emit('second');
+      h.wait();
+      expect(shown(h.claim(session))).toEqual([['second', undefined]]);
+    },
+  );
+
+  it('a reservation in flight for the first change does not count as shown', () => {
+    const h = setup('net');
+    const session = h.open('s');
+    h.emit('first');
+    h.wait();
+    const reserved = h.runtime.reserveDelivery(session, 'turn-interruptible');
+    h.emit('second');
+    h.wait();
+    expect(shown(h.claim(session))).toEqual([['second', undefined]]);
+    h.runtime.commitDelivery(reserved?.reservationId ?? '');
+    h.emit('third');
+    h.wait();
+    expect(shown(h.claim(session))).toEqual([
+      ['third', step('second', 'third')],
+    ]);
+  });
+
+  it.each(['claimed', 'acknowledged'] as const)(
+    'a first change that was %s is a known starting point',
+    (how) => {
+      const h = setup('net');
+      const session = h.open('s');
+      const first = h.emit('first');
+      h.wait();
+      if (how === 'claimed') h.claim(session);
+      else h.runtime.acknowledgeSession(session, [first]);
+      h.emit('second');
+      h.wait();
+      expect(shown(h.claim(session))).toEqual([
+        ['second', step('first', 'second')],
+      ]);
+    },
+  );
+
+  it('one session seeing the first change does not make it seen for another', () => {
+    const h = setup('net');
+    const live = h.open('live');
+    const away = h.open('away');
+    h.emit('first');
+    h.wait();
+    h.claim(live);
+    h.emit('second');
+    h.wait();
+    expect(shown(h.claim(live))).toEqual([['second', step('first', 'second')]]);
+    expect(shown(h.claim(away))).toEqual([['second', undefined]]);
+  });
+
+  it('a collapse over rows without recipient deltas or cursors claims no delta', () => {
+    const h = setup('net');
+    const session = h.open('s');
+    h.emit('first');
+    h.emit('second');
+    h.wait();
+    h.client.exec(`
+      UPDATE session_event_state SET diff_text = NULL;
+      DELETE FROM session_object_cursor;
+    `);
+    // The shared delta covers only the last step.
+    expect(shown(h.claim(session))).toEqual([['second', undefined]]);
   });
 });

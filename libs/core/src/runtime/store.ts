@@ -4305,6 +4305,12 @@ export class RuntimeStore {
    * has already passed spans from the nearest earlier event in the delivery, or
    * keeps its materialized delta: the cursor holds newer content than it does.
    * Events an earlier claim surfaced always keep their delta.
+   *
+   * A span that would start from content the recipient was never shown has the
+   * delta `''`: no change is claimed, and the shared delta is not a fallback
+   * (issue #882). That content is a cursor seeded from an object's first event,
+   * until that event is surfaced, or a first change folded away before
+   * recipient deltas were recorded.
    */
   private planDiffs(
     sessionId: string,
@@ -4346,6 +4352,8 @@ export class RuntimeStore {
     interface ObjectSpan {
       cursor: SessionObjectCursorRecord | null;
       position: EventOrderPosition | null;
+      /** True while the span would start from content never shown. */
+      unseen: boolean;
       /** Content of the latest event surfaced so far. */
       previous?: { content: string; afterCursor: boolean };
     }
@@ -4378,15 +4386,17 @@ export class RuntimeStore {
         !claimed &&
         cursor !== null &&
         (position === null || isLaterEvent(row, position));
+      const isBaseline = event.id === cursor?.baselineSnapshotId;
       if (surfaced.has(event.id)) {
-        const base =
-          afterCursor && !previous?.afterCursor
-            ? cursor.baselineContent
-            : previous?.content;
+        const fromCursor = afterCursor && !previous?.afterCursor;
+        const base = fromCursor ? cursor.baselineContent : previous?.content;
+        const unseen =
+          span.unseen && !isBaseline && (fromCursor || base === undefined);
         const fixed = rendered.get(event.id);
         let diff = stored;
         if (!claimed) {
           if (fixed !== undefined) diff = fixed;
+          else if (unseen) diff = '';
           else if (base !== undefined)
             diff = buildDiff(
               base,
@@ -4395,6 +4405,9 @@ export class RuntimeStore {
             );
         }
         plans.push({ eventId: event.id, diff, stored, claimed });
+        if (isBaseline) span.unseen = false;
+      } else if (!claimed && stored === null) {
+        span.unseen = true;
       }
       if (claimed || surfaced.has(event.id)) {
         span.previous = { content: snapshotText, afterCursor };
@@ -4406,7 +4419,8 @@ export class RuntimeStore {
   /**
    * A recipient's cursor with its place in the stable event order. The position
    * is re-read from the baseline event while that event is retained, as
-   * {@link advanceSessionObjectCursor} does.
+   * {@link advanceSessionObjectCursor} does. `unseen` is true when the baseline
+   * event was projected to this recipient but neither claimed nor acknowledged.
    */
   private cursorWithPosition(
     sessionId: string,
@@ -4416,6 +4430,7 @@ export class RuntimeStore {
   ): {
     cursor: SessionObjectCursorRecord | null;
     position: EventOrderPosition | null;
+    unseen: boolean;
   } {
     const row = this.sessionObjectCursorRow(
       sessionId,
@@ -4423,8 +4438,22 @@ export class RuntimeStore {
       objectKey,
       workspacePath,
     );
-    if (!row) return { cursor: null, position: null };
+    if (!row) return { cursor: null, position: null, unseen: false };
     const { baselineEventCreatedAt, baselineEventSequence } = row;
+    const unseen =
+      row.baselineSnapshotId !== null &&
+      asInternalDb(this.db)
+        .select({ id: sessionEventState.id })
+        .from(sessionEventState)
+        .where(
+          and(
+            eq(sessionEventState.sessionId, sessionId),
+            eq(sessionEventState.eventId, row.baselineSnapshotId),
+            isNull(sessionEventState.firstNotifiedAt),
+            isNull(sessionEventState.acknowledgedAt),
+          ),
+        )
+        .get() !== undefined;
     const recorded =
       baselineEventCreatedAt !== null && baselineEventSequence !== null
         ? { createdAt: baselineEventCreatedAt, sequence: baselineEventSequence }
@@ -4432,6 +4461,7 @@ export class RuntimeStore {
     return {
       cursor: rowToCursor(row),
       position: this.eventOrderPosition(row.baselineSnapshotId) ?? recorded,
+      unseen,
     };
   }
 

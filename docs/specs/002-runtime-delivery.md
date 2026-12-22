@@ -141,6 +141,19 @@ are computed when the claim is applied, for a later recap to show.
 For example, with the cursor at `base` and `v1` claimed while `v2` is still settling, the next
 delivery shows `v1 → v2`, not `base → v2`. If `v2` restores `base`, it shows `v1 → base`.
 
+**A delta never starts from content the recipient was not shown (_current_, issue #882).** A polling
+source records its first state without emitting it, so nothing precedes an object's first event and
+the cursor is seeded with that event's own content. Until that event is surfaced to the recipient or
+acknowledged, the content is unseen. A span that would start from it, including a `net` collapse that
+folds the first event away, **MUST** carry no delta: the runtime stores an empty `diff_text` and does
+not fall back to the shared one. The event itself is still delivered. For example, when the first
+state is `tests: pass, lint: pass` and two changes make first the tests and then the lint fail before
+a delivery, a diff could only show the lint change, so none is shown. An `incremental` step may start
+from the first event when both are surfaced in the same delivery. The next delivery spans from the
+state just shown. The same rule covers a collapse over rows that predate recipient deltas. Carrying
+the source's own baseline content into the cursor, so that the full change can be shown, is
+_target_.
+
 > Verified: `RuntimeStore.deliveryDiffs` and `collapseNetForClaim` (`libs/core/src/runtime/store.ts`);
 > `libs/core/src/runtime/delivery-diff-span.test.ts`.
 
