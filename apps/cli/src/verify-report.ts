@@ -62,7 +62,10 @@ export interface VerifyResult {
   additionalContext?: string;
   /** On a pass: the delivery lifecycle `additionalContext` proves. */
   provenLifecycle?: 'turn-interruptible' | 'post-compact';
-  /** On a pass: what an ordinary turn was delivered; `null` for nothing. */
+  /**
+   * On a pass: what an ordinary turn was delivered; `null` for nothing, absent
+   * when the sample was not captured.
+   */
   ordinaryTurnContext?: string | null;
   daemonStderr?: string;
   elapsedMs: number;
@@ -128,8 +131,12 @@ export function renderVerifyText(result: VerifyResult): string {
         if (result.ordinaryTurnContext) {
           lines.push('An ordinary turn (UserPromptSubmit) delivers only:');
           lines.push(...indent(result.ordinaryTurnContext));
-        } else {
+        } else if (result.ordinaryTurnContext === null) {
           lines.push('An ordinary turn (UserPromptSubmit) delivered nothing.');
+        } else {
+          lines.push(
+            'What an ordinary turn (UserPromptSubmit) delivers was not captured.',
+          );
         }
       }
       lines.push('');

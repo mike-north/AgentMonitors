@@ -1557,6 +1557,121 @@ globalThis.setTimeout = (callback, ms, ...args) =>
     90_000,
   );
 
+  it('keeps the session directory when closing it fails, and passes without the ordinary-turn sample (#852)', async () => {
+    const ws = mkdtempSync(path.join(tempDir, 'close-fails-'));
+    const socketDir = mkdtempSync(path.join(tmpdir(), 'amc-'));
+    const daemonSocket = path.join(socketDir, 'd.sock');
+    const daemonEnv: Record<string, string> = {
+      ...(Object.fromEntries(
+        Object.entries(process.env).filter(([, value]) => value !== undefined),
+      ) as Record<string, string>),
+      AGENTMONITORS_SOCKET: daemonSocket,
+      AGENTMONITORS_DB: path.join(socketDir, 'verify.db'),
+    };
+    const env = {
+      ...daemonEnv,
+      AGENTMONITORS_SOCKET: path.join(socketDir, 'r.sock'),
+    };
+    const failed: string[] = [];
+    const relay = net.createServer((client) => {
+      let pending = '';
+      client.on('error', () => undefined);
+      client.on('data', (chunk) => {
+        pending += chunk.toString('utf-8');
+        const newline = pending.indexOf('\n');
+        if (newline === -1) return;
+        const line = pending.slice(0, newline + 1);
+        client.removeAllListeners('data');
+        const request = JSON.parse(line) as {
+          id: string;
+          method: string;
+          params?: { lifecycle?: string };
+        };
+        if (
+          request.method === 'session.close' ||
+          (request.method === 'hook.reserve' &&
+            request.params?.lifecycle === 'turn-interruptible')
+        ) {
+          failed.push(request.method);
+          client.end(
+            `${JSON.stringify({ id: request.id, error: 'injected failure' })}\n`,
+          );
+          return;
+        }
+        const upstream = net.createConnection(daemonSocket);
+        upstream.on('error', () => client.destroy());
+        upstream.on('connect', () => upstream.write(line));
+        upstream.pipe(client);
+      });
+    });
+    await new Promise<void>((resolve) =>
+      relay.listen(env.AGENTMONITORS_SOCKET, resolve),
+    );
+    writeMonitor(
+      ws,
+      'm',
+      `name: M\nwatch:\n  type: file-fingerprint\n  globs:\n    - '*.txt'\n  interval: '1s'\nurgency: normal`,
+    );
+    const daemon = spawn(
+      CLI[0],
+      [
+        CLI[1],
+        'daemon',
+        'run',
+        path.join(ws, '.claude', 'monitors'),
+        '--workspace',
+        ws,
+        '--poll-ms',
+        '500',
+        '--reap-after-ms',
+        '0',
+      ],
+      { cwd: ws, env: daemonEnv, stdio: 'ignore' },
+    );
+    try {
+      const bootDeadline = Date.now() + 15_000;
+      while (
+        runWs(['daemon', 'status'], ws, daemonEnv).exitCode !== 0 &&
+        Date.now() < bootDeadline
+      ) {
+        await delay(100);
+      }
+
+      const result = await runWsAsync(
+        [
+          'verify',
+          'm',
+          '--use-workspace-daemon',
+          '--workspace',
+          ws,
+          '--format',
+          'json',
+        ],
+        ws,
+        env,
+      );
+
+      expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
+      expect(failed).toEqual(['hook.reserve', 'session.close']);
+      const report = JSON.parse(result.stdout) as {
+        ordinaryTurnContext: string | null;
+        stages: { name: string; detail: string }[];
+      };
+      expect(report.ordinaryTurnContext).toBeNull();
+      expect(report.stages.at(-1)?.detail).toContain(
+        'ordinary-turn sample not captured',
+      );
+      expect(
+        readdirSync(path.join(ws, '.agentmonitors', 'sessions')),
+      ).toHaveLength(1);
+    } finally {
+      runWs(['daemon', 'stop'], ws, daemonEnv);
+      if (daemon.exitCode === null) daemon.kill('SIGKILL');
+      await new Promise<void>((resolve) => relay.close(() => resolve()));
+      rmSync(socketDir, { recursive: true, force: true });
+    }
+  }, 90_000);
+
   it('keeps a real daemon observation recorded before the trigger command finishes', async () => {
     const ws = mkdtempSync(path.join(tempDir, 'boundary-'));
     const socketDir = mkdtempSync(path.join(tmpdir(), 'amb-'));

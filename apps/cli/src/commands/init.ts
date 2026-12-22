@@ -1463,6 +1463,11 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     console.log(
       `  • Dry-run its source:  agentmonitors monitor test ${monitor.monitorDir}/MONITOR.md`,
     );
+    if (!readLocalState(process.cwd()).enabled) {
+      console.log(
+        '  • First enable this workspace:  agentmonitors init --enable-only',
+      );
+    }
     console.log(
       `  • Prove it delivers end-to-end:  agentmonitors verify ${monitor.name} --dir ${options.dir}${manualFlag}`,
     );
@@ -1618,8 +1623,13 @@ export const initCommand = new Command('init')
         // needs `--manual`.
         const manualFlag =
           options.type === 'file-fingerprint' ? '' : ' --manual';
+        // `verify` checks the current directory's workspace, and fails there
+        // until it is enabled.
+        const enableFirst = readLocalState(process.cwd()).enabled
+          ? ''
+          : 'Enable this workspace first:   agentmonitors init --enable-only\n';
         console.log(
-          `\nProve it delivers end-to-end:  agentmonitors verify ${name} --dir ${options.dir}${manualFlag}`,
+          `\n${enableFirst}Prove it delivers end-to-end:  agentmonitors verify ${name} --dir ${options.dir}${manualFlag}`,
         );
         noteIfMonitoringDisabled(workspaceForMonitorsPath(options.dir));
         return;

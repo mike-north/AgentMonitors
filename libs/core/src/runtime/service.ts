@@ -1572,6 +1572,9 @@ function localMonitorStat(filePath: string): 'directory' | 'absent' | 'other' {
 }
 
 export class AgentMonitorRuntime {
+  /** Sessions whose last hook-state refresh failed and was already reported. */
+  private readonly failedHookStateRefreshes = new Set<string>();
+
   private readonly admission = sourceAdmissionFor(this);
   private readonly monitorFiles: MonitorFileAccess | undefined;
   private readonly watchControllers = new Map<
@@ -2207,9 +2210,7 @@ export class AgentMonitorRuntime {
       });
       return { artifact, ...retracted };
     });
-    for (const sessionId of result.affectedSessionIds) {
-      this.refreshHookState(sessionId);
-    }
+    this.refreshHookStates(result.affectedSessionIds);
     return {
       artifact: result.artifact,
       retractedEventCount: result.removedEventIds.length,
@@ -3542,9 +3543,7 @@ export class AgentMonitorRuntime {
   }): number {
     const { removedEventIds, affectedSessionIds } =
       this.store.retractObjectEvents(input);
-    for (const sessionId of affectedSessionIds) {
-      this.refreshHookState(sessionId);
-    }
+    this.refreshHookStates(affectedSessionIds);
     return removedEventIds.length;
   }
 
@@ -3608,9 +3607,7 @@ export class AgentMonitorRuntime {
         objectKey: input.objectKey,
         workspacePath,
       });
-    for (const sessionId of affectedSessionIds) {
-      this.refreshHookState(sessionId);
-    }
+    this.refreshHookStates(affectedSessionIds);
     return removedEventIds.length;
   }
 
@@ -3633,9 +3630,7 @@ export class AgentMonitorRuntime {
         objectKey: suppression.objectKey,
         workspacePath: suppression.workspacePath,
       });
-      for (const sessionId of affectedSessionIds) {
-        this.refreshHookState(sessionId);
-      }
+      this.refreshHookStates(affectedSessionIds);
     }
     this.store.purgeExpiredObjectSuppressions(now);
   }
@@ -6771,8 +6766,27 @@ export class AgentMonitorRuntime {
 
   /** Refresh projections only after the workspace's deterministic admission has settled. */
   private refreshWorkspaceSessions(workspacePath: string): void {
-    for (const session of this.store.sessionsForWorkspace(workspacePath)) {
-      this.refreshHookState(session.id);
+    this.refreshHookStates(
+      this.store.sessionsForWorkspace(workspacePath).map(({ id }) => id),
+    );
+  }
+
+  /**
+   * Refresh several sessions' derived hook state. One session's failure is
+   * reported on stderr (once until it next succeeds) and never stops the rest.
+   */
+  private refreshHookStates(sessionIds: readonly string[]): void {
+    for (const sessionId of sessionIds) {
+      try {
+        this.refreshHookState(sessionId);
+        this.failedHookStateRefreshes.delete(sessionId);
+      } catch (error) {
+        if (this.failedHookStateRefreshes.has(sessionId)) continue;
+        this.failedHookStateRefreshes.add(sessionId);
+        process.stderr.write(
+          `Hook state refresh failed for session "${sessionId}": ${safeDiagnosticText(errorMessage(error))}\n`,
+        );
+      }
     }
   }
 
@@ -7275,8 +7289,9 @@ export class AgentMonitorRuntime {
       titles: highUnread.slice(-5).map((event) => event.title),
     });
     const session = this.store.getSessionById(sessionId);
-    // An ended session's removed directory stays removed (002 §8). Writing into
-    // it would also fail: the directory is verified only once per process.
+    // A dormant session's removed directory stays removed (002 §8): `verify`
+    // deletes its throwaway session's directory, which the write would recreate.
+    // Activity makes the session active again, and the next write restores it.
     if (
       session.status === 'dormant' &&
       !existsSync(path.dirname(session.hookStatePath))

@@ -158,6 +158,18 @@ describe.skipIf(isWindows)('local-permissions', () => {
       expect(() => statSync(`${file}.tmp`)).toThrow();
     });
 
+    it('recreates a directory removed after it was verified (#852)', () => {
+      const dir = path.join(tmpDir, 'sessions', 's1');
+      const file = path.join(dir, 'hook-state.json');
+      writePrivateFileAtomic(file, 'a');
+      rmSync(path.join(tmpDir, 'sessions'), { recursive: true });
+
+      writePrivateFileAtomic(file, 'b');
+
+      expect(readFileSync(file, 'utf-8')).toBe('b');
+      expect(modeOf(dir)).toBe(PRIVATE_DIR_MODE);
+    });
+
     it('re-tightens the file when overwriting an existing looser one', () => {
       const file = path.join(tmpDir, 'state.json');
       writePrivateFileAtomic(file, 'a');

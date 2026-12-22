@@ -75,7 +75,7 @@ afterEach(() => {
 });
 
 describe('AgentMonitorRuntime', () => {
-  it("does not recreate an ended session's removed hook state on a later tick (#852)", async () => {
+  it("does not recreate a dormant session's removed hook state on a later tick (#852)", async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'ended-hook-state-'));
     tempDirs.push(root);
     const monitors = createMonitorFile(root, 'quiet-source');
@@ -97,6 +97,68 @@ describe('AgentMonitorRuntime', () => {
 
     expect(existsSync(ended.hookStatePath)).toBe(false);
   });
+
+  it.each([
+    { damage: 'removed', recovers: true },
+    { damage: 'replaced by a file', recovers: false },
+  ])(
+    "keeps updating other sessions' hook state when one session's directory is $damage (#852)",
+    async ({ recovers }) => {
+      const root = mkdtempSync(path.join(tmpdir(), 'broken-hook-state-'));
+      tempDirs.push(root);
+      const monitors = createMonitorFile(
+        root,
+        'event-source',
+        'normal',
+        'Handle it.',
+        "  interval: '1s'\n",
+      );
+      let fire = false;
+      const runtime = createRuntime(path.join(root, 'agentmonitors.db'), {
+        name: 'event-source',
+        scopeSchema: { type: 'object' },
+        observe: () =>
+          Promise.resolve({
+            observations: fire ? [{ title: 'changed', objectKey: 'o' }] : [],
+          }),
+      });
+      const [sa, sb] = ['sa', 'sb'].map((hostSessionId) =>
+        runtime.openSession(
+          claudeCodeAdapter.createSessionInput({
+            hostSessionId,
+            workspacePath: root,
+          }),
+        ),
+      );
+      if (!sa || !sb) throw new Error('expected two sessions');
+      const saDir = path.dirname(sa.hookStatePath);
+      rmSync(saDir, { recursive: true });
+      if (!recovers) writeFileSync(saDir, 'in the way');
+      const stderr = vi
+        .spyOn(process.stderr, 'write')
+        .mockImplementation(() => true);
+      fire = true;
+
+      await runtime.tick(monitors, root);
+
+      const unread = (file: string): number =>
+        (
+          JSON.parse(readFileSync(file, 'utf8')) as {
+            unread: { total: number };
+          }
+        ).unread.total;
+      expect(unread(sb.hookStatePath)).toBe(1);
+      if (recovers) expect(unread(sa.hookStatePath)).toBe(1);
+      else {
+        expect(stderr).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `Hook state refresh failed for session "${sa.id}"`,
+          ),
+        );
+      }
+      stderr.mockRestore();
+    },
+  );
 
   it('freezes wake permission on each materialized monitor event', async () => {
     vi.useFakeTimers();

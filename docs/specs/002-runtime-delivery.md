@@ -3091,7 +3091,14 @@ The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unr
 `latestHighTitles` contains the titles of up to the 5 most recent eligible high-urgency events.
 
 Closing or ending a session writes its file a last time. After that, the runtime **MUST NOT**
-recreate the removed directory of a dormant session (issue #852). A daemon that guarantees this reports `keepsRemovedHookState: true` in its `ping` reply.
+recreate the removed directory of a dormant session (issue #852). Dormant covers both an ended and
+an inactive session; once activity makes it active again, the next write recreates the file. A daemon
+that guarantees this reports `keepsRemovedHookState: true` in its `ping` reply.
+
+The directory of a session that is not dormant, removed while the writer is running, **MUST** be
+recreated on the next write. When the runtime refreshes several sessions' files together, one
+session's failure **MUST NOT** stop the others; it is reported on stderr, once until that session
+next refreshes successfully.
 
 Verified: `libs/core/src/runtime/service.ts` — `refreshHookState()` (lines 426–447): settle window check at line 430–432; `highUnread.slice(-5)` at line 441. `libs/core/src/runtime/types.ts` — `SessionHookState` (lines 121–129).
 

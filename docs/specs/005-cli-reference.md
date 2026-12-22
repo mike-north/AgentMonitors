@@ -192,6 +192,9 @@ Human-readable only (no `--format` flag). Byte-for-byte unchanged by the bootstr
 - **Failure (duplicate):** prints to stderr `Monitor already exists: <dir>/<name>/MONITOR.md`; exits with code 1.
 - **Failure (unsupported seed):** `--glob` on a `--type` with no path-pattern list in its template (`api-poll`, `command-poll`, `schedule`, `pr-review`, `my-prs`) prints to stderr `--glob is not supported for --type <type> (only file-fingerprint and incoming-changes have a path-pattern list)`; exits with code 1. No directory is created. `--command` on any `--type` other than `command-poll` prints to stderr `--command is not supported for --type <type> (only command-poll has a seedable command: argv array; the pr-review and my-prs presets ship a fixed gh query)`; exits with code 1. No directory is created. The presets deliberately reject `--command`: their `gh` query and its `--jq` reduction are the preset (see [003 §11.9](./003-source-plugins.md)), and replacing the argv would leave the monitor body describing transitions the new command cannot produce.
 
+When the current directory's workspace is not enabled, the next steps name
+`agentmonitors init --enable-only` before the `verify` command, which would otherwise fail there.
+
 #### Seed flags (`--glob`, `--command`, `--name`, `--urgency`)
 
 Each seed flag, when passed, replaces the corresponding field in the chosen `--type`'s template with the value given — value-preserving, not byte-for-byte: `--name`/`--glob`/`--command` values are re-emitted as single-quoted YAML scalars. The rest of the template (comments, other fields, body) is unchanged. `--glob` is repeatable (`--glob a --glob b` seeds a two-entry list) and is only meaningful for the two source types whose template has a path-pattern list: it writes `watch.globs` for `file-fingerprint` and `watch.paths` for `incoming-changes` (the field name differs per source; see [001 §2](./001-monitor-definition.md)). Values are re-emitted as single-quoted YAML scalars (`'` doubles to `''`), so arbitrary text — including embedded quotes, colons, or `#` — round-trips safely through `validate`. A scaffold with seed flags applied still passes `agentmonitors validate` (same as the zero-flag template).
@@ -3242,11 +3245,16 @@ observe's actual resolution time + postObserveBudgetMs)` — the same settle + h
    - **What an ordinary turn delivers (issue #852).** When the proof is the `post-compact` recap
      (`normal`/`low`), `verify` **MUST** first make one `turn-interruptible` claim
      (`UserPromptSubmit`) for its session and report the result: for `normal`, the generic
-     pending-changes reminder; for `low`, nothing. An empty result is reported, not a failure.
+     pending-changes reminder; for `low`, nothing. An empty result is reported, not a failure. The
+     claim may use at most half of the deliver stage's remaining time; if it times out or errors,
+     the run continues, the `deliver` detail says the sample was not captured and
+     `ordinaryTurnContext` is `null`.
 9. **Clean up.** In every mode `verify` **MUST** remove its throwaway session's hook-state directory
    (`.agentmonitors/sessions/agentmonitors-verify-<token>/`) after ending the session, plus
    `.agentmonitors/sessions/` and `.agentmonitors/` if this run created them and they are empty. It
-   also removes, if empty, any directory it created for the scratch file. Under
+   also removes, if empty, any directory it created for the scratch file. It **MUST** keep the
+   session's hook-state directory unless ending the session succeeded and the reply's status is
+   `dormant`. Under
    `--use-workspace-daemon`, a daemon that does not report `keepsRemovedHookState` on `ping` (002 §8)
    predates that guarantee and its ticks would fail on a missing directory, so `verify` **MUST**
    leave the session's hook-state directory in place.
@@ -3422,7 +3430,7 @@ own delivery session.
 `failure` is `null` on success; `additionalContext` is the delivered proof on success and `null` on
 failure. `provenLifecycle` names the lifecycle that proof was claimed at. `ordinaryTurnContext` is
 what `UserPromptSubmit` delivered (equal to `additionalContext` for a `turn-interruptible` proof;
-`null` if nothing). `sampleNotice` accompanies a non-null `additionalContext` and says not to run
+`null` if nothing or if the sample was not captured). `sampleNotice` accompanies a non-null `additionalContext` and says not to run
 the commands in either delivered field. All three are `null` on failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
 code.
 

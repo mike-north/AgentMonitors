@@ -10,5 +10,9 @@ delivers for `normal`/`low`, and labels the delivered text as a sample whose com
 run. JSON gains `provenLifecycle`, `ordinaryTurnContext` and `sampleNotice`. The run removes what it
 created, and the runtime no longer recreates a dormant session's removed hook-state file.
 
-Validated by `apps/cli/src/commands/verify.integration.test.ts`,
+`verify` keeps the session directory unless the close succeeded. A removed hook-state directory of a
+session that is not dormant is recreated, one session's refresh failure no longer stops the others,
+and `init <name>` names `init --enable-only` first in a workspace that is not enabled.
+
+Validated by `libs/core/src/security/local-permissions.test.ts`, `apps/cli/src/commands/verify.integration.test.ts`,
 `apps/cli/src/verify-report.test.ts` and `libs/core/src/runtime/service.test.ts`.

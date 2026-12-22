@@ -964,6 +964,7 @@ describe('init', () => {
   it('init <name> --type output matches the spec-documented next-steps text (AC4 regression)', () => {
     const dir = path.join(tempDir, 'init-byte-for-byte');
     mkdirSync(dir, { recursive: true });
+    run(['init', '--enable-only'], dir);
     const monitorsDir = path.join(dir, 'monitors');
     const result = run(
       ['init', 'my-mon', '--dir', monitorsDir, '--type', 'file-fingerprint'],
@@ -981,6 +982,17 @@ describe('init', () => {
       `Prove it delivers end-to-end:  agentmonitors verify my-mon --dir ${monitorsDir}\n`;
     expect(result.stdout).toBe(expected);
     expect(result.stderr).toBe('');
+  });
+
+  it('init <name> names `init --enable-only` before `verify` only until the workspace is enabled (#852)', () => {
+    const dir = mkdtempSync(path.join(tempDir, 'init-enable-first-'));
+    const first = run(['init', 'one', '--type', 'file-fingerprint'], dir);
+    expect(first.stdout).toMatch(
+      /agentmonitors init --enable-only\nProve it delivers end-to-end/,
+    );
+    expect(run(['init', '--enable-only'], dir).exitCode).toBe(0);
+    const second = run(['init', 'two', '--type', 'file-fingerprint'], dir);
+    expect(second.stdout).not.toContain('--enable-only');
   });
 
   // Issue #836: the scaffold uses the documented cadence placement

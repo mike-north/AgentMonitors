@@ -250,6 +250,9 @@ function removeEmptyDirs(from: string, outermost: string): void {
   const stop = path.resolve(outermost);
   let dir = path.resolve(from);
   for (;;) {
+    // Never climb above `outermost`, even if `from` is not beneath it.
+    const below = path.relative(stop, dir);
+    if (below.startsWith('..') || path.isAbsolute(below)) return;
     try {
       rmdirSync(dir);
     } catch {
@@ -746,6 +749,26 @@ async function pollUntil<T>(
   return null;
 }
 
+/** `work`, or a rejection once `ms` elapses first. */
+async function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => {
+            reject(new Error('timed out'));
+          },
+          Math.max(0, ms),
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Resolve the target monitor: an explicit id, or the sole monitor when the
  * workspace has exactly one. Ambiguity (0 or >1 with no id) is a setup error
@@ -887,11 +910,16 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       }
     }
     if (session) {
+      let dormant = false;
       try {
-        await closeSessionClient(session.id, daemon.socketPath);
+        const closed = await closeSessionClient(session.id, daemon.socketPath);
+        dormant = closed.status === 'dormant';
       } catch {
         /* daemon may already be gone; best-effort cleanup */
       }
+      // A session not known to be closed keeps its directory: the daemon still
+      // writes there.
+      if (!dormant) return;
       // #852: the throwaway session's hook-state directory is verify's own.
       try {
         // A workspace daemon without this guarantee would fail its ticks on the
@@ -1227,14 +1255,24 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     // #852: a `normal`/`low` monitor is proved through the post-compact recap,
     // which carries far more than an ordinary turn does. Claim the turn first,
     // through the same hook path, so the report can show what it really gets.
-    let ordinaryTurnContext: string | null = null;
+    // `undefined` means the sample was not captured; `null`, nothing delivered.
+    let ordinaryTurnContext: string | null | undefined;
+    let sampleFailure = '';
     if (lifecycle === 'post-compact') {
-      ordinaryTurnContext = await claimAndRender(
-        session.id,
-        'turn-interruptible',
-        daemon.socketPath,
-        'UserPromptSubmit',
-      );
+      try {
+        // Half of what is left, so a slow sample cannot starve the proof claim.
+        ordinaryTurnContext = await within(
+          (postObserveDeadline - Date.now()) / 2,
+          claimAndRender(
+            session.id,
+            'turn-interruptible',
+            daemon.socketPath,
+            'UserPromptSubmit',
+          ),
+        );
+      } catch (error) {
+        sampleFailure = `; ordinary-turn sample not captured (${error instanceof Error ? error.message : String(error)})`;
+      }
     }
     // Same carried deadline as materialize above (#442 round 20) — deliver is
     // the second half of the remainder budget re-granted from observe's
@@ -1277,7 +1315,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     stages.push({
       name: 'deliver',
       status: 'pass',
-      detail: `claimed at ${lifecycle}`,
+      detail: `claimed at ${lifecycle}${sampleFailure}`,
     });
 
     // #407/#414: the workspace daemon outlives this run, so verify's own trigger
@@ -1303,10 +1341,11 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       stages,
       additionalContext,
       provenLifecycle: lifecycle,
-      ordinaryTurnContext:
-        lifecycle === 'turn-interruptible'
-          ? additionalContext
-          : ordinaryTurnContext,
+      ...(lifecycle === 'turn-interruptible'
+        ? { ordinaryTurnContext: additionalContext }
+        : ordinaryTurnContext !== undefined
+          ? { ordinaryTurnContext }
+          : {}),
     });
   } catch (error) {
     if (error instanceof DaemonDied) {
