@@ -409,7 +409,7 @@ describe('frontmatter language', () => {
     'accepts YAML that opens with %j',
     (fence) => {
       const outcome = parseMonitor(
-        `${fence}\nwatch:\n  type: schedule\n---\nBody\n`,
+        `${fence}\nwatch:\n  type: schedule\ncadence:\n  interval: 1h\n---\nBody\n`,
         '/repo/.claude/monitors/probe.md',
       );
       expect(outcome.ok).toBe(true);
