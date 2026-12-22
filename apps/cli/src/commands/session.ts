@@ -104,13 +104,20 @@ export async function deliverSessionStartRecap(
   return writeAndCommitHookDelivery(flow, write);
 }
 
+/**
+ * How long the advisory host observation waits for the lifecycle lock. Kept
+ * short so an orphaned lock does not spend the time registration needs.
+ */
+const HOST_OBSERVATION_LOCK_WAIT_MS = 100;
+
 /** Lock errors leave lifecycle actions on their existing best-effort path. */
 async function acquireLifecycleLock(
   workspacePath: string,
   hostSessionId: string,
+  waitMs?: number,
 ): Promise<(() => void) | undefined> {
   try {
-    return await acquireCodexSessionLock(workspacePath, hostSessionId);
+    return await acquireCodexSessionLock(workspacePath, hostSessionId, waitMs);
   } catch {
     return undefined;
   }
@@ -443,7 +450,11 @@ export async function runSessionStartAction(
   if (host === 'codex' && !background && startedAt !== undefined) {
     try {
       const observation = await deadlineWait(observeCodexHost(process.ppid));
-      const release = await acquireLifecycleLock(workspacePath, hostSessionId);
+      const release = await acquireLifecycleLock(
+        workspacePath,
+        hostSessionId,
+        HOST_OBSERVATION_LOCK_WAIT_MS,
+      );
       if (release) {
         try {
           const endedAt = readCodexSessionEndMarker(

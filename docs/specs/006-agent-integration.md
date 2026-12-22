@@ -1828,6 +1828,11 @@ after an already recorded end is skipped. Readiness waits occur outside the
 lock. Acquisition and detached registration IPC are bounded. An orphaned lock
 is never removed automatically and degrades that session to best-effort ordering;
 lock or marker failures likewise fall back to best-effort hook behavior.
+_Current:_ a lock wait inside a hook deadline ends at least 500 ms before the
+work cutoff, so registration and deregistration still run behind an orphaned
+lock. The advisory host observation that precedes a foreground start waits at
+most 100 ms and is skipped if the lock is still held
+([#879](https://github.com/mike-north/agentmonitors/issues/879)).
 
 The daemon-side Codex transport, outside the host-agnostic runtime, consumes `DeliveryClaim`s
 through §2 and §4.5.1. At session open it records a binding only for a Codex lead session whose

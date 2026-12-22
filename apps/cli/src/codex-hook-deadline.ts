@@ -39,6 +39,12 @@ export function hookDeadlineSignal(): AbortSignal | undefined {
   return context?.releasing ? context.cleanup : context?.work;
 }
 
+/** Time left for hook work, or `undefined` outside a hook deadline. */
+export function hookWorkRemainingMs(): number | undefined {
+  const context = storage.getStore();
+  return context ? context.workCutoff - context.now() : undefined;
+}
+
 /** Await an operation only while the current phase of the hook remains live. */
 export async function deadlineWait<T>(operation: Promise<T>): Promise<T> {
   const signal = hookDeadlineSignal();
