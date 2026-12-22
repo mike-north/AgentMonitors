@@ -21,7 +21,7 @@ for (const [index, filename] of process.argv.slice(2).entries()) {
   try {
     assert.deepEqual(
       recordedMigrationVersions(client),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     );
     assert.deepEqual(
       client

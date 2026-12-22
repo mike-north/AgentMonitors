@@ -321,7 +321,8 @@ The daemon MUST run monitor discovery, file reads and revalidation, and native
 workspace and socket lookups for channel heartbeat matching in child processes.
 A stalled lookup for one workspace leaves other workspace ticks runnable and
 cannot keep the daemon process open on shutdown. The daemon also runs the bundled
-`file-fingerprint` source's whole `observe()` in a child (#790), as described below.
+`file-fingerprint` source's whole `observe()` in a child (#790), as described below; so does
+`daemon once` ([002 §10.1](./002-runtime-delivery.md)).
 
 Monitor work uses up to four reusable children. Admission groups jobs by the requested scan
 directory or the parent directory of a file or metadata lookup. It accepts at most 32 pending

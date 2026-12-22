@@ -1930,7 +1930,12 @@ artifacts on startup** (BP4, [000 §5](./000-principles.md)).
   process opens its first connection to that database. Newly created artifacts remain
   protected by the restricted umask. Permission migration MUST NOT open and close
   independent descriptors on artifacts owned by a live SQLite connection: on POSIX,
-  closing those descriptors releases SQLite's locks. Equivalent relative, absolute,
+  closing those descriptors releases SQLite's locks. An artifact that is already `0600` is
+  not opened, so a second copy of core loaded in the process, with its own empty cache, leaves
+  the first copy's locks alone. The CLI also MUST NOT read monitored files in a process that
+  holds the database open, because a glob can match the database: `daemon run` and `daemon once`
+  both observe `file-fingerprint` in a child process ([008 §3.4](./008-reliability-process-hygiene.md)).
+  Equivalent relative, absolute,
   and symlinked paths resolve to one actual database path for both SQLite and
   permission migration, including the target directory and sidecars. The canonical
   path shares the once-per-process permission cache; generic filesystem tightening
@@ -2006,14 +2011,19 @@ to `agent_sessions` (`host_process_surface`, `suspended_at`, `suspension_expires
 sessions keep `NULL` in all three: none is suspended. Verified by the migration cases in
 `libs/core/src/storage/db.migration.test.ts` and `db.released-shapes.test.ts`.
 
-Migration 8 (_current_) repairs session end times. Migration 5 copied the dormancy time of each
+Migration 8 adds `fence_<table>_insert`, `_update` and `_delete` triggers to the nine current tables
+a lock-unsafe release writes, and to `inbox_items`, which it creates empty if absent. If an index or
+view already has that name, the migration leaves it and adds no inbox table. Verified by
+`libs/core/src/storage/db-mixed-version.test.ts`.
+
+Migration 9 (_current_) repairs session end times. Migration 5 copied the dormancy time of each
 `dormant` session, stored in seconds, into `closed_at`, which holds milliseconds
-([§6.1](#61-session-identity)). Migration 8 multiplies by 1000 every `closed_at` below `1e11`, which
+([§6.1](#61-session-identity)). Migration 9 multiplies by 1000 every `closed_at` below `1e11`, which
 is too small to be a millisecond time, and leaves every other value alone. It therefore heals both a
 database that already recorded migration 5 and one that runs both in the same open. Verified by the
 `session end time repair` case in `libs/core/src/storage/db.migration.test.ts`.
 
-Migration 9 (_current_) indexes `session_event_state` by `(event_id, session_id)`, so that the
+Migration 10 (_current_) indexes `session_event_state` by `(event_id, session_id)`, so that the
 per-event projection lookups of delivery and acknowledgement do not scan the table
 ([§9](#9-delivery-lifecycle)). Rows are unchanged.
 
@@ -2024,11 +2034,45 @@ SELECT * FROM legacy_inbox_items;
 The archive is outside the runtime delivery pipeline. The replacement session and event commands
 require a running daemon and work with runtime deliveries (§12).
 
-**Mixed-version limitation.** A pre-ledger release can open a migrated database and recreate
-an empty `inbox_items` table. That release's `InboxService` API can write rows to the recreated
-table. Current code ignores it on subsequent opens. SQLite assigns the recreated table its own
-primary-key index. Named indexes carried by the archive keep their names, so repeating
-`CREATE INDEX IF NOT EXISTS` with one of those names leaves it attached to the archive.
+**Mixed-version limitation.** A pre-ledger release can open a migrated database. Migration 8
+provides the empty `inbox_items` table it expects, so its startup statements change nothing.
+Core 0.15 and 0.16 can still write rows to that table through their `InboxService` API; current code
+ignores them. The table has its own primary-key index. Named indexes carried by the archive keep
+their names, so repeating `CREATE INDEX IF NOT EXISTS` with one of those names leaves it attached to
+the archive.
+
+**Lock-unsafe releases.** Core 0.11 through 0.13 (CLI 0.9 through 0.11) tightened file modes after
+opening SQLite, which released its POSIX locks (§3.1). When another process then closes its
+connection, it believes it is the last one and removes the WAL the older process still uses. Later
+commits from the two processes overwrite each other and can corrupt the database. The migration 8
+triggers make every row insert, update and delete from such a process fail with a message to
+restart it on the newer release, so it never reports a write that is then lost. The triggers
+recognize those releases by the SQLite version they bundle, 3.49 or older. Releases from core 0.15
+on tighten modes before opening SQLite, bundle a newer SQLite and can still write. A migration that
+rebuilds a fenced table MUST recreate its triggers.
+
+The version test also refuses row writes from core 0.10 and earlier, and from any other tool
+linked against SQLite 3.49 or older. Reads are not refused, but a running lock-unsafe process may
+read stale data or fail with `database disk image is malformed` until it is restarted. The database
+file itself is intact.
+
+These cases are not covered:
+
+- The older process already lost the shared WAL before migration 8 committed, for example because
+  a lock-safe release or another lock-unsafe process opened and closed the database first.
+- A current process is killed while its commits are only in the WAL, and the older process then
+  exits before any other process opens the database. The older process deletes that WAL.
+- Migration 8 commits while an older process is recording a batch of observations. That process
+  saves the source checkpoint first and writes the events in later commits, so the remaining events
+  are refused after the checkpoint has advanced, and they are lost.
+- An older process that is reading while a current process opens the database can crash with
+  `SIGBUS`, because the opener resets the shared-memory file. Committed events survive.
+- CLI 0.13 (core 0.15 and 0.16) reads files for `file-fingerprint` in the process that holds the
+  database open. If a monitor's glob matches the database or its `-shm` file, that process loses
+  its locks too, and the triggers do not refuse its writes.
+
+Stopping every process of an affected release before upgrading, and starting none afterwards,
+avoids the last four. The first can already have happened before the upgrade.
 
 Migration 3 adds the workspace command journal tables and preserves compatible tables and rows
 already created through a sidecar alias
@@ -3518,7 +3562,7 @@ The CLI exposes two operational modes for the runtime:
 
 ### 10.1 `daemon once` — single tick
 
-`agentmonitors daemon once [monitorsDir]` creates a local `AgentMonitorRuntime` in-process and calls `runtime.tick()` once without starting a socket server. It does not go through the daemon IPC socket.
+`agentmonitors daemon once [monitorsDir]` creates a local `AgentMonitorRuntime` in-process and calls `runtime.tick()` once without starting a socket server. It does not go through the daemon IPC socket. `file-fingerprint` observations run in the same killable child as under `daemon run` ([008 §3.4](./008-reliability-process-hygiene.md)), so a glob that matches the open database cannot release its locks (§3.1). Verified: `apps/cli/src/commands/daemon-once-database-lock.integration.test.ts`.
 
 In `text` format the command prints `Evaluated N monitor(s), emitted M event(s).`. When the tick has one or more errored observations (§2.5), the trailing period is replaced by `, K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — so a broken source is visible without any verbose flag. When `K` is zero the output is unchanged (the genuine no-change case stays clean — the command must not "cry wolf"). In `json` format the full `RuntimeTickResult`, including `erroredObservations`, is printed verbatim.
 

@@ -5,6 +5,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDb } from '../storage/db.js';
+import { restoreVersionSevenDatabase } from '../storage/fixtures/unversioned-database.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
@@ -148,6 +149,7 @@ describe('session registration and end are judged by the daemon', () => {
     const session = first.openSession(input);
     first.closeSession(session.id, new Date(5_000));
     const raw = new Database(file);
+    restoreVersionSevenDatabase(raw);
     raw.exec(`
       UPDATE agent_sessions SET dormant_at = 5;
       ALTER TABLE agent_sessions DROP COLUMN registered_at;
