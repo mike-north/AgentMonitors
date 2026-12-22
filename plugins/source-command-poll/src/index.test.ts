@@ -8,8 +8,9 @@
  * The tests spawn tiny real subprocesses (`node -e …`) so the no-shell spawn path is
  * genuinely exercised — not a hand-built approximation. Dates are fixed; no network.
  */
-import { execFile } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   mkdirSync,
   mkdtempSync,
@@ -1232,6 +1233,44 @@ describe.skipIf(process.platform === 'win32')(
   },
 );
 
+describe.skipIf(process.platform === 'win32')(
+  'the process-table helper (issue #773)',
+  () => {
+    it('finds its target in more than 1 MiB of ps output', async () => {
+      const token = `large-table-${randomUUID()}`;
+      // Each argument stays under the Linux per-argument limit; together the
+      // rows exceed execFile's 1 MiB default.
+      const filler = 'x'.repeat(100_000);
+      const children: ChildProcess[] = [];
+      try {
+        for (let index = 0; index < 12; index += 1) {
+          // `read` is a shell builtin, so each row is exactly one process.
+          const child = spawn('/bin/sh', ['-c', 'read line', token, filler], {
+            stdio: ['pipe', 'ignore', 'ignore'],
+          });
+          children.push(child);
+          await once(child, 'spawn');
+        }
+        const rows = await processesWithToken(token);
+        expect(rows.join('\n').length).toBeGreaterThan(1024 * 1024);
+        const pids = rows.map((row) => Number(row.trim().split(/\s+/, 1)[0]));
+        expect(pids).toEqual(
+          expect.arrayContaining(children.map((child) => child.pid)),
+        );
+      } finally {
+        for (const child of children) {
+          const exited =
+            child.exitCode === null && child.signalCode === null
+              ? once(child, 'exit')
+              : undefined;
+          child.kill('SIGKILL');
+          await exited;
+        }
+      }
+    });
+  },
+);
+
 /**
  * Regression test for issue #303: `command-poll` timeout previously signaled only
  * the direct child (`child.kill()`), so a command that backgrounds a worker via a
@@ -1429,12 +1468,21 @@ async function pollUntil(
  */
 async function processesWithToken(token: string): Promise<string[]> {
   return new Promise((resolve, reject) => {
-    execFile('/bin/ps', ['-A', '-ww', '-o', 'pid=,args='], (error, stdout) => {
-      if (error) {
-        reject(error);
+    // Streamed: `-ww` prints whole command lines, so the table has no useful
+    // size bound, and execFile would fail once it outgrew maxBuffer.
+    const ps = spawn('/bin/ps', ['-A', '-ww', '-o', 'pid=,args='], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const chunks: Buffer[] = [];
+    ps.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    ps.once('error', reject);
+    ps.once('close', (code, signal) => {
+      if (code !== 0) {
+        reject(new Error(`ps failed (${String(signal ?? code)})`));
         return;
       }
-      resolve(stdout.split('\n').filter((row) => row.includes(token)));
+      const table = Buffer.concat(chunks).toString('utf8');
+      resolve(table.split('\n').filter((row) => row.includes(token)));
     });
   });
 }
@@ -1458,3 +1506,90 @@ async function killFixtureProcesses(token: string): Promise<void> {
     }
   }
 }
+
+describe('execution reports and source health (003 §2.9)', () => {
+  const describeHealth = (config: Record<string, unknown>, state: unknown) =>
+    source.describeHealth?.(config, state);
+  const state = (exitCode: number, health: 'ok' | 'failing') => ({
+    stdout: '',
+    exitCode,
+    truncated: false,
+    health,
+    baselined: true,
+  });
+  const config = (strategy: string) => ({
+    command: ['true'],
+    'change-detection': { strategy },
+  });
+
+  it('reports a failing command as a failure', () => {
+    expect(
+      describeHealth(config('text-diff'), state(0, 'failing')),
+    ).toMatchObject({ severity: 'failure' });
+  });
+
+  it.each(['text-diff', 'json-diff'])(
+    'warns on a nonzero exit under %s',
+    (strategy) => {
+      expect(describeHealth(config(strategy), state(3, 'ok'))).toEqual({
+        severity: 'warning',
+        message: 'command exited with status 3 on its last run',
+      });
+    },
+  );
+
+  it('says nothing for a nonzero exit under exit-code', () => {
+    expect(describeHealth(config('exit-code'), state(3, 'ok'))).toBeUndefined();
+  });
+
+  it.each([undefined, null, {}, 'text', { stdout: 'x', exitCode: 1 }])(
+    'says nothing for malformed or legacy state %j',
+    (stored) => {
+      expect(describeHealth(config('text-diff'), stored)).toBeUndefined();
+    },
+  );
+
+  it('bounds the excerpts to the stdout head and stderr tail', async () => {
+    const { execution } = await source.observe(
+      {
+        command: nodeArgv(
+          "process.stdout.write('H' + 'o'.repeat(900)); process.stderr.write('e'.repeat(900) + 'T'); process.exitCode = 3",
+        ),
+      },
+      ctx(),
+    );
+    expect(execution).toEqual({
+      failed: true,
+      exitCode: 3,
+      stdoutExcerpt: `H${'o'.repeat(499)}`,
+      stderrExcerpt: `${'e'.repeat(499)}T`,
+    });
+  });
+
+  it('reports a spawn failure without an exit status', async () => {
+    const { execution } = await source.observe(
+      { command: ['this-binary-does-not-exist-agentmonitors-xyz'] },
+      ctx(),
+    );
+    expect(execution).toMatchObject({ failed: true, stdoutExcerpt: '' });
+    expect(execution?.error).toContain('ENOENT');
+    expect(execution).not.toHaveProperty('exitCode');
+  });
+
+  it('names the exit status when a keyed-collection run prints no JSON', async () => {
+    await expect(
+      source.observe(
+        {
+          command: nodeArgv(
+            "process.stdout.write('nope'); process.exitCode = 2",
+          ),
+          'change-detection': {
+            strategy: 'json-diff',
+            collection: { path: '$.tasks', key: 'id' },
+          },
+        },
+        ctx(),
+      ),
+    ).rejects.toThrow('Command exited with status 2 and stdout is not JSON');
+  });
+});

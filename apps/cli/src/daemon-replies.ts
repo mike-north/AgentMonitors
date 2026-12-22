@@ -505,6 +505,14 @@ export const doctorReply: z.ZodType<DoctorWireReport> = z.looseObject({
         cadence: z.string(),
         lastEventAt: timestamp.exactOptional(),
         delivery: deliveryCounts,
+        filePath: z.string().exactOptional(),
+        sourceHealth: z
+          .object({
+            // A newer daemon's severity must not reject the whole report.
+            severity: z.enum(['failure', 'warning']).catch('warning'),
+            message: z.string(),
+          })
+          .exactOptional(),
       })
       .transform(({ unretainedObservationLoss, ...monitor }) => {
         const loss = normalizeUnretainedObservationLoss(

@@ -119,6 +119,35 @@ async function agentmonitors(args: string[]): Promise<CliResult> {
   }
 }
 
+/** Age a session past the inactivity threshold without waiting for it. */
+function ageSession(sessionId: string, status: 'active' | 'dormant'): void {
+  const db = new Database(dbPath);
+  try {
+    db.prepare(
+      'UPDATE agent_sessions SET status = ?, last_active_at = last_active_at - 3600 WHERE id = ?',
+    ).run(status, sessionId);
+  } finally {
+    db.close();
+  }
+}
+
+/** The stored status and whole-second activity time of a session. */
+function liveness(sessionId: string): {
+  status: string;
+  lastActiveAt: number;
+} {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    return db
+      .prepare(
+        'SELECT status, last_active_at AS lastActiveAt FROM agent_sessions WHERE id = ?',
+      )
+      .get(sessionId) as { status: string; lastActiveAt: number };
+  } finally {
+    db.close();
+  }
+}
+
 /** One `daemon once` tick for this workspace. */
 async function tick(): Promise<void> {
   const result = await agentmonitors([
@@ -470,5 +499,71 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
     expect(storedSessions()).toEqual([
       { id: viaFlag.stdout.trim(), status: 'active' },
     ]);
+  });
+
+  it.each(['list', 'ack'])(
+    'counts a store-path `events %s` as activity (issue #808)',
+    async (command) => {
+      const session = await openSession();
+      ageSession(session, 'dormant');
+      const before = liveness(session);
+
+      const result = await agentmonitors(
+        command === 'list'
+          ? ['events', 'list', '--session', session]
+          : ['events', 'ack', '--session', session, '--event-ids', 'none'],
+      );
+      // An unknown id is refused and is not a successful acknowledgement.
+      if (command === 'ack') {
+        expect(result.exitCode).toBe(1);
+        expect(liveness(session)).toEqual(before);
+        writeFileSync(watched, 'one');
+        await tick();
+        await change('two');
+        await tick();
+        const [event] = await unread(session);
+        ageSession(session, 'dormant');
+        const ack = await agentmonitors([
+          'events',
+          'ack',
+          '--session',
+          session,
+          '--event-ids',
+          event?.id ?? '',
+        ]);
+        expect(ack.exitCode, ack.stderr).toBe(0);
+      } else {
+        expect(result.exitCode, result.stderr).toBe(0);
+      }
+
+      expect(liveness(session).status).toBe('active');
+      expect(liveness(session).lastActiveAt).toBeGreaterThan(
+        before.lastActiveAt,
+      );
+    },
+    30_000,
+  );
+
+  it('notes the inactivity bound on stderr, never in JSON output', async () => {
+    const open = (format: string) =>
+      agentmonitors([
+        'session',
+        'open',
+        '--host-session-id',
+        'ci-watcher',
+        '--format',
+        format,
+      ]);
+
+    const text = await open('text');
+    expect(text.stderr).toContain('goes dormant after 30 minutes');
+    expect(text.stderr).toContain(
+      'agentmonitors daemon run --detach --reap-after-ms 0',
+    );
+    expect(text.stdout).not.toContain('dormant');
+
+    const json = await open('json');
+    expect(json.stderr).not.toContain('dormant after');
+    expect(() => JSON.parse(json.stdout) as unknown).not.toThrow();
   });
 });

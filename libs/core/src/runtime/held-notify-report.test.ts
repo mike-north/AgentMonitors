@@ -13,7 +13,8 @@ import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
-import { parseMonitor } from '../parser/parse-monitor.js';
+import { parseMonitor, parseMonitorFile } from '../parser/parse-monitor.js';
+import { scanMonitors } from '../parser/scan-monitors.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
@@ -131,6 +132,82 @@ Inspect the change.
       }),
     ]);
     expect(store.getMonitorState('held', workspace)).toEqual(accepted);
+  });
+}
+
+/** The daemon reads definitions asynchronously, so a tick can overlap a report. */
+for (const method of ['doctorReport', 'explainMonitor'] as const) {
+  it(`does not call a valid definition rejected when a tick overlaps ${method}`, async () => {
+    const workspace = path.join(process.env.HOME ?? '', 'overlap');
+    const dir = path.join(workspace, 'monitors');
+    const file = path.join(dir, 'held/MONITOR.md');
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      '---\nwatch:\n  type: test-held\nurgency: normal\nnotify:\n  strategy: debounce\n  settle-for: 1h\n---\nInspect.\n',
+    );
+    const observing = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    let observed = 0;
+    const registry = new SourceRegistry();
+    registry.register({
+      name: 'test-held',
+      scopeSchema: { type: 'object' },
+      async observe() {
+        observed += 1;
+        if (observed === 1) {
+          return { observations: [{ title: 'Accepted', summary: 'One' }] };
+        }
+        observing.resolve(undefined);
+        await release.promise;
+        return { observations: [] };
+      },
+    });
+    let overlap = false;
+    let tick: Promise<unknown> = Promise.resolve();
+    const runtime = new AgentMonitorRuntime(
+      new RuntimeStore(createDb(':memory:')),
+      registry,
+      [],
+      undefined,
+      {
+        monitorFiles: {
+          scan: (monitorsDir) => scanMonitors(monitorsDir),
+          stat: () => Promise.resolve('other'),
+          async parse(filePath) {
+            if (overlap) {
+              // The report is mid-read: start a tick that takes over admission
+              // and stays in its observation until the report is done.
+              overlap = false;
+              tick = runtime.tick(dir, workspace, { force: true });
+              await observing.promise;
+            }
+            return parseMonitorFile(filePath);
+          },
+        },
+      },
+    );
+    await runtime.tick(dir, workspace);
+
+    overlap = true;
+    const input = { monitorsDir: dir, workspacePath: workspace, now };
+    try {
+      const held =
+        method === 'doctorReport'
+          ? (await runtime.doctorReport(input)).heldNotifyWork[0]
+          : (
+              await runtime.explainMonitor({ ...input, monitorId: 'held' })
+            ).stages.find((stage) => stage.id === 'notify')?.details;
+      expect(observed).toBe(2);
+      expect(held).toMatchObject({
+        observations: 1,
+        blockedByDefinition: false,
+        releaseBarrier: 'none',
+      });
+    } finally {
+      release.resolve(undefined);
+      await tick;
+    }
   });
 }
 

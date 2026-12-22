@@ -265,7 +265,8 @@ it('keeps receipt and sequence rows independent of source and notify checkpoints
       client
         .prepare(
           `SELECT name FROM sqlite_schema WHERE type = 'trigger'
-      AND tbl_name IN ('monitor_state', 'external_event_receipts', 'external_object_sequences')`,
+      AND tbl_name IN ('monitor_state', 'external_event_receipts', 'external_object_sequences')
+      AND name NOT GLOB 'fence_*'`,
         )
         .all(),
     ).toEqual([]);

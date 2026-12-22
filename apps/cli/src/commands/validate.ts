@@ -15,6 +15,7 @@ import {
   COMMAND_POLL_SCAFFOLD_WARNING,
   isUntouchedCommandPollDefault,
 } from './scaffold-defaults.js';
+import { commandPollArgvWarning } from './command-argv-warning.js';
 
 export const validateCommand = new Command('validate')
   .description('Validate MONITOR.md files in a directory')
@@ -46,6 +47,13 @@ export const validateCommand = new Command('validate')
           id: m.monitor.id,
           warning: COMMAND_POLL_SCAFFOLD_WARNING,
         });
+      }
+      const argvWarning =
+        m.monitor.frontmatter.watch.type === 'command-poll'
+          ? commandPollArgvWarning(m.monitor.frontmatter.watch['command'])
+          : undefined;
+      if (argvWarning) {
+        warnings.push({ id: m.monitor.id, warning: argvWarning });
       }
     }
     // User-level monitors have no one project to resolve globs against.

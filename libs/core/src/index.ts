@@ -154,6 +154,8 @@ export type {
   Observation,
   ObservationContext,
   ObservationResult,
+  ObservationExecution,
+  SourceHealthProblem,
   ObservationSource,
 } from './observation/types.js';
 export {
@@ -179,6 +181,7 @@ export {
 // Runtime
 export {
   AgentMonitorRuntime,
+  DEFAULT_SESSION_DORMANCY_MS,
   DEFAULT_SUSPENSION_RETENTION_MS,
   isVerifyScratchObjectKey,
 } from './runtime/service.js';

@@ -33,6 +33,7 @@ import type {
   DaemonDeliveryReservation,
 } from './daemon-replies.js';
 import type { DaemonParams } from './daemon-methods.js';
+import { DaemonFilesystem } from './daemon-filesystem.js';
 import { createRuntime } from './runtime.js';
 import {
   callDaemon,
@@ -643,8 +644,22 @@ export async function daemonTickClient(
   dbPath?: string,
   options: RuntimeTickOptions = {},
 ): Promise<RuntimeTickResult> {
-  const runtime = createRuntime(dbPath, undefined, undefined, workspacePath);
-  return await runtime.tick(monitorsDir, workspacePath, options);
+  // A matched file can be the open database. Reading it in this process would
+  // release SQLite's locks when the read closes its descriptor (002 §3.1).
+  const filesystem = new DaemonFilesystem();
+  try {
+    const runtime = createRuntime(
+      dbPath,
+      undefined,
+      undefined,
+      workspacePath,
+      undefined,
+      filesystem,
+    );
+    return await runtime.tick(monitorsDir, workspacePath, options);
+  } finally {
+    filesystem.close();
+  }
 }
 
 /**

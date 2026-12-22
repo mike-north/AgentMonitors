@@ -14,7 +14,9 @@ export type {
   JsonSchema,
   Observation,
   ObservationContext,
+  ObservationExecution,
   ObservationResult,
+  SourceHealthProblem,
   ObservationSource,
   Urgency,
 } from '@agentmonitors/core';
