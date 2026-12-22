@@ -45,8 +45,7 @@
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "cel-js": "0.8.2",
-    "@types/node": "^22.15.0",
-    "drizzle-kit": "^0.31.3"
+    "@types/node": "^22.15.0"
   },
   "repository": {
     "type": "git",

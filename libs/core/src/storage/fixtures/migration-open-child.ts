@@ -19,7 +19,10 @@ for (const [index, filename] of process.argv.slice(2).entries()) {
   const client = (createDb(filename) as unknown as { $client: Database })
     .$client;
   try {
-    assert.deepEqual(recordedMigrationVersions(client), [1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual(
+      recordedMigrationVersions(client),
+      [1, 2, 3, 4, 5, 6, 7, 8],
+    );
     assert.deepEqual(
       client
         .prepare(

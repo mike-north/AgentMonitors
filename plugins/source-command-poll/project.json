@@ -11,9 +11,13 @@
         "default",
         "^production",
         "testIsolation",
-        "dockerEnvironment",
+        "testEnvironment",
         "ownedProcessHelpers"
       ]
+    },
+    "test:docker-smoke": {
+      "cache": false,
+      "dependsOn": ["^build", "build"]
     }
   }
 }
