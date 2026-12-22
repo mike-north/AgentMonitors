@@ -75,18 +75,14 @@ function expectedTypes(unit: OutputUnit): string[] {
 function explanatoryUnits(all: OutputUnit[]): OutputUnit[] {
   const dropped = new Set<OutputUnit>();
   const merged = new Map<OutputUnit, OutputUnit>();
-  for (const unit of all) {
+  for (const [index, unit] of all.entries()) {
+    if (unit.keyword === 'additionalProperties') {
+      dropRestatedAdditional(all, index, dropped);
+      continue;
+    }
     const deeper = all.some((other) =>
       other.instanceLocation.startsWith(`${unit.instanceLocation}/`),
     );
-    // The `false` leaf only restates the `additionalProperties` unit above it.
-    if (
-      unit.keyword === 'false' &&
-      all.some((other) => other.keyword === 'additionalProperties')
-    ) {
-      dropped.add(unit);
-      continue;
-    }
     if (unit.keyword === 'properties' || unit.keyword === 'items') {
       if (deeper) dropped.add(unit);
       continue;
@@ -113,6 +109,33 @@ function explanatoryUnits(all: OutputUnit[]): OutputUnit[] {
   return all
     .filter((unit) => !dropped.has(unit))
     .map((unit) => merged.get(unit) ?? unit);
+}
+
+/**
+ * An `additionalProperties` unit is followed by the errors of its subschema.
+ * For a `false` subschema the unit says it all ("unknown field"); otherwise the
+ * following errors explain it. The validator also raises it for a declared
+ * property that failed its own schema, which is not an unknown field.
+ */
+function dropRestatedAdditional(
+  all: OutputUnit[],
+  index: number,
+  dropped: Set<OutputUnit>,
+): void {
+  const unit = all[index];
+  if (!unit) return;
+  const leaf = all[index + 1];
+  const property = /^Property "(.*)" does not match additional/.exec(
+    unit.error,
+  )?.[1];
+  const declared = all.some(
+    (other) =>
+      other.keyword === 'properties' &&
+      other.instanceLocation === unit.instanceLocation &&
+      other.error === `Property "${String(property)}" does not match schema.`,
+  );
+  if (leaf?.keyword === 'false') dropped.add(leaf);
+  if (declared || leaf?.keyword !== 'false') dropped.add(unit);
 }
 
 /** The authored path of a validator location, with list indexes as numbers. */

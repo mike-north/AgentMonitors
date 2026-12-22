@@ -14127,9 +14127,10 @@ Bad schedule scope.
         dir,
       );
       expect(declare.exitCode).toBe(1);
-      // The SAME validateScope diagnosis surfaces in both paths.
+      // The SAME validateScope diagnosis surfaces in both paths; `watch
+      // declare` roots the field at the `--scope` the caller typed.
       expect(`${declare.stdout}${declare.stderr}`).toContain(
-        scopeError as string,
+        (scopeError as string).replace('watch.timezone:', 'scope.timezone:'),
       );
     } finally {
       daemon.stop();

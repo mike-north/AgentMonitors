@@ -2260,7 +2260,8 @@ scopes, e.g. `--scope '{"globs":["src/**"]}'`). The scope is validated by the **
 helper (`validateWatchScope` — the `validateScope` schema check plus the BP3
 `change-detection.collection` friendly wrapper) as `agentmonitors validate` (§3), so an ephemeral
 monitor cannot express a config a persistent one could not, and an invalid scope is rejected with the
-identical diagnosis (including the keyed-collection case). `--session` is the declaring AgentMon
+identical diagnosis (including the keyed-collection case), except that fields are rooted at `scope.`
+(what `--scope` supplies) rather than `watch.`. `--session` is the declaring AgentMon
 session id and **MUST** name a **lead** session; an unbindable or non-lead declaration is
 **rejected**, never silently made global (its events would never deliver — [007 §4.6](./007-agent-facing-interaction.md)).
 The declaration **performs no watching**: it registers intent and returns; the daemon does all

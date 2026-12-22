@@ -9,6 +9,24 @@ const MAX_ECHO_LENGTH = 60;
 const SENSITIVE_FIELD =
   /auth|token|secret|passw|cookie|header|credential|api[-_]?key/i;
 const SENSITIVE_VALUE = /bearer |token|secret|passw|api[-_]?key|:\/\/[^/\s]*@/i;
+/** Well-known credential shapes that carry no telltale word. */
+const TOKEN_PREFIX =
+  /gh[pousr]_|github_pat_|glpat-|(?<![A-Za-z0-9])(?:sk|rk|npm)[-_]|xox[abeoprs]-|A[KS]IA[0-9A-Z]{16}|AIza|eyJ[\w-]+\./;
+/** Long opaque runs: URL-safe (20+) or base64 with `+` and `/` (32+). */
+const OPAQUE_RUNS = [/[\w-]{20,}/g, /[A-Za-z0-9+/]{32,}/g];
+
+/** Whether text could hold a credential. Errs towards not echoing. */
+function looksSecret(text: string): boolean {
+  return (
+    SENSITIVE_VALUE.test(text) ||
+    TOKEN_PREFIX.test(text) ||
+    OPAQUE_RUNS.some((pattern) =>
+      (text.match(pattern) ?? []).some(
+        (run) => /\d/.test(run) && /[A-Za-z]/.test(run),
+      ),
+    )
+  );
+}
 
 /** Render a path as an author would read it in YAML: `watch.command[0]`. @internal */
 export function yamlPath(segments: readonly PropertyKey[]): string {
@@ -57,9 +75,7 @@ export function echoValue(
     return undefined;
   }
   const text = JSON.stringify(value);
-  return text.length > MAX_ECHO_LENGTH || SENSITIVE_VALUE.test(text)
-    ? undefined
-    : text;
+  return text.length > MAX_ECHO_LENGTH || looksSecret(text) ? undefined : text;
 }
 
 function typeName(value: unknown): string {

@@ -72,6 +72,10 @@ function describeIssue(
       return `${path}: required field is missing.`;
   }
   if (issue.code === 'invalid_type') {
+    if (segments.length === 0) {
+      const got = Array.isArray(value) ? 'list' : typeof value;
+      return `${path}: expected a mapping of "key: value" lines, got a ${got}.`;
+    }
     const message = typeMismatchMessage(segments, [issue.expected], value);
     return path === 'watch' ? `${message} Example: ${WATCH_EXAMPLE}` : message;
   }

@@ -39,7 +39,10 @@ When parse-time validation sees the old top-level `source:` + `scope:` shape, `v
 - name each field by its YAML path (`watch.command`, `cadence.interval`,
   `shape.derive[0].when`), never an internal name such as `scope`;
 - echo the offending value when it is short (at most 60 characters as JSON, a scalar or list of
-  scalars), and MUST NOT echo a value whose field or content looks like a credential;
+  scalars), and MUST NOT echo a value whose field or content looks like a credential,
+  including bare tokens (well-known prefixes, or long runs mixing letters and digits);
+- root field names at `scope.` instead of `watch.` for `watch declare`, and ask for a mapping of
+  `key: value` lines when the whole frontmatter is a list or scalar;
 - give a one-line fix for a type mismatch, e.g. for `watch.command: "git status"`:
   `watch.command: expected array, got string "git status". Use an argv array, e.g. ["git", "status"], or ["sh", "-c", "…"] for a pipeline.`;
 - report a YAML syntax error with the file path, line, column and parser reason, the same way

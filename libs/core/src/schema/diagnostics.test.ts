@@ -73,13 +73,71 @@ describe('watch config messages', () => {
     ['a credential field', { token: 'abc123' }],
     ['a credential-like value', { command: 'curl -H "Bearer abc123"' }],
     ['a long value', { command: `echo ${'abc123'.repeat(20)}` }],
+    ['a GitHub token', { command: 'curl ghp_abc123' }],
+    ['a fine-grained GitHub token', { command: 'github_pat_abc123' }],
+    ['a GitLab token', { command: 'glpat-abc123' }],
+    ['an sk- key', { command: 'run sk-abc123' }],
+    ['a Slack token', { command: 'xoxb-abc123' }],
+    ['an AWS access key id', { command: 'AKIAABCDEFGHIJabc123'.toUpperCase() }],
+    ['a JWT', { command: 'eyJabc123.eyJabc123' }],
+    ['an opaque bare token', { command: 'curl abc123abc123abc123abc123' }],
+    ['a base64 secret', { command: 'abc123Ab/abc123Cd+abc123Ef/abc123Gh' }],
   ])('does not echo %s', (_name, scope) => {
     const errors = validateWatchScope(
       { command: ['a'], ...scope },
       scopeSchema,
     ).join('; ');
     expect(errors).toContain('expected array, got string.');
-    expect(errors).not.toContain('abc123');
+    expect(errors.toLowerCase()).not.toContain('abc123');
+  });
+
+  it('still echoes ordinary hyphenated words and paths', () => {
+    for (const command of ['task-runner --watch', 'ls src/components/v2']) {
+      expect(validateWatchScope({ command }, scopeSchema).join()).toContain(
+        `got string "${command}".`,
+      );
+    }
+  });
+
+  it('keeps a false-subschema failure next to an unknown field', () => {
+    expect(
+      validateWatchScope(
+        { legacy: 1, nested: { typo: 2 } },
+        {
+          type: 'object',
+          properties: {
+            legacy: false,
+            nested: { type: 'object', additionalProperties: false },
+          },
+        },
+      ),
+    ).toStrictEqual([
+      'watch.legacy: False boolean schema (got 1)',
+      'watch.nested.typo: unknown field.',
+    ]);
+  });
+
+  it('does not call a declared or schema-checked field unknown', () => {
+    expect(
+      validateWatchScope(
+        { port: '80' },
+        {
+          type: 'object',
+          properties: { port: { type: 'integer' } },
+          additionalProperties: false,
+        },
+      ),
+    ).toStrictEqual([
+      'watch.port: expected integer, got string "80". Write a number without quotes.',
+    ]);
+    expect(
+      validateWatchScope(
+        { extra: 5 },
+        { type: 'object', additionalProperties: { type: 'string' } },
+      ),
+    ).toStrictEqual([
+      'watch.extra: expected string, got number 5. Quote the value to make it a string.',
+    ]);
   });
 });
 
@@ -87,6 +145,15 @@ describe('frontmatter messages', () => {
   it('says a watch block is required and shows an example', () => {
     expect(parseError('name: Example')).toBe(
       'watch: a watch block is required, e.g. watch: { type: file-fingerprint, globs: ["src/**"] }',
+    );
+  });
+
+  it.each([
+    ['- a\n- b', 'a list'],
+    ['just text', 'a string'],
+  ])('asks for a mapping when the frontmatter is %j', (yaml, got) => {
+    expect(parseError(yaml)).toBe(
+      `frontmatter: expected a mapping of "key: value" lines, got ${got}.`,
     );
   });
 
