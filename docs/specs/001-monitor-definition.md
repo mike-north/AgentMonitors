@@ -101,7 +101,8 @@ The scanner discovers monitors using two glob passes relative to the supplied ba
 
 1. **Folder monitors**: `**/MONITOR.md`, then excluding any match at depth-0 — a folder monitor is
    `<id>/MONITOR.md` (at least one directory deep, the folder name being the id). A bare
-   `<monitors-root>/MONITOR.md` is **not** a valid monitor and is ignored.
+   `<monitors-root>/MONITOR.md` is **not** a valid monitor and is ignored by the runtime;
+   `validate` and `scan` diagnose it ([005 §3](./005-cli-reference.md#3-validate--validate-monitor-files)).
 2. **Flat monitors**: `*.md` at depth-1 only, excluding any file named `MONITOR.md` — resolves to
    flat-form monitors. Markdown assets nested inside a folder monitor's directory are intentionally
    **not** treated as monitors.
@@ -173,8 +174,9 @@ no calendar date (`0 0 30 2 *`). February 29 counts as a date.
 
 When `cadence` is absent, the runtime accepts the legacy `watch.interval` duration. The
 `schedule` source's legacy `watch.cron` and optional `watch.timezone` still work. A `schedule`
-monitor **MUST** have a cron in `cadence.cron` or `watch.cron`; an interval, or no cadence, is
-rejected with a message showing where the cron goes. Legacy cron
+monitor **MUST** have a cron in `cadence.cron` or `watch.cron`, or an explicit interval in
+`cadence.interval` or `watch.interval`; a bare schedule is rejected with a message showing where the
+cron goes. Legacy cron
 takes precedence over a coexisting `watch.interval` and preserves its original matching rules.
 Other sources keep their own `watch.cron` and `watch.timezone` scope attributes. A string
 `watch.timezone` must be a recognized IANA zone when the source schema declares that property.
@@ -700,9 +702,10 @@ When these files change, determine whether build behavior, dependency state, or 
 name: Weekly Maintenance Reminder
 watch:
   type: schedule
+  label: Weekly maintenance review
+cadence:
   cron: '0 9 * * 1'
   timezone: America/Los_Angeles
-  label: Weekly maintenance review
 urgency: low
 tags: [maintenance]
 ---
@@ -713,7 +716,7 @@ Review stale monitors, old failed items, and event volume trends.
 **What this example proves:**
 
 - `low` urgency is a valid authoring value
-- the schedule source uses per-source config (`cron`, `timezone`, `label`) flat inside `watch:`
+- `cron` and `timezone` live in the top-level `cadence` block (§3.1), while source config such as `label` is flat inside `watch:`
 - human-readable labels belong in source-specific config where appropriate
 
 ### 7.3 Daily digest rollup monitor (_current_)

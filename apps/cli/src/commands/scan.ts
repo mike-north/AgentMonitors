@@ -1,10 +1,9 @@
 import { Command, Option } from 'commander';
 import {
-  monitorKeyWarnings,
-  scanMonitors,
-  SourceRegistry,
-} from '@agentmonitors/core';
-import { registerCoreSources } from '../sources.js';
+  noteIfMonitoringDisabled,
+  workspaceForMonitorsPath,
+} from '../enable-notice.js';
+import { checkMonitors } from '../monitor-check.js';
 import { requireDirectory } from '../validation.js';
 import { renderToon, resolveFormat } from '../toon-format.js';
 
@@ -21,25 +20,18 @@ export const scanCommand = new Command('scan')
     const format = resolveFormat(options.format);
     if (!requireDirectory(dir, format === 'json')) return;
 
-    const result = await scanMonitors(dir);
+    const result = await checkMonitors(dir);
+    const errors = [...result.parseErrors, ...result.scopeErrors];
+    noteIfMonitoringDisabled(workspaceForMonitorsPath(dir));
 
     // Make the exit code meaningful for `scan && next-step` scripts (issue #420
-    // P4): non-zero ONLY for a genuine scan problem — a file that failed to
-    // parse or a duplicate monitor id. A clean scan (any number of valid
-    // monitors, or none) exits 0, regardless of output format. Missing/invalid
-    // scan directories are already handled above by `requireDirectory`.
-    if (result.errors.length > 0 || result.duplicateIds.length > 0) {
+    // P4): non-zero ONLY for a genuine problem — anything `validate` rejects. A
+    // clean scan (any number of valid monitors, or none) exits 0, regardless of
+    // output format. Missing/invalid scan directories are already handled above
+    // by `requireDirectory`.
+    if (errors.length > 0 || result.duplicateIds.length > 0) {
       process.exitCode = 1;
     }
-
-    const registry = new SourceRegistry();
-    registerCoreSources(registry);
-    const warnings = result.monitors.flatMap(({ monitor }) =>
-      monitorKeyWarnings(
-        monitor,
-        registry.get(monitor.frontmatter.watch.type),
-      ).map((warning) => ({ id: monitor.id, warning })),
-    );
 
     if (format === 'json' || format === 'toon') {
       const output = {
@@ -51,12 +43,12 @@ export const scanCommand = new Command('scan')
           tags: m.monitor.frontmatter.tags ?? [],
           notify: m.monitor.frontmatter.notify ?? null,
         })),
-        errors: result.errors.map((e) => ({
+        errors: errors.map((e) => ({
           filePath: e.filePath,
           error: e.error,
         })),
         duplicateIds: result.duplicateIds,
-        warnings,
+        warnings: result.warnings,
       };
       if (format === 'json') {
         console.log(JSON.stringify(output, null, 2));
@@ -66,7 +58,7 @@ export const scanCommand = new Command('scan')
       return;
     }
 
-    if (result.monitors.length === 0 && result.errors.length === 0) {
+    if (result.monitors.length === 0 && errors.length === 0) {
       console.log('No monitors found.');
       return;
     }
@@ -91,15 +83,11 @@ export const scanCommand = new Command('scan')
       );
     }
 
-    if (warnings.length > 0) {
-      console.log(`\nWarnings: ${String(warnings.length)}`);
-      for (const w of warnings) {
-        console.log(`  ${w.id}: ${w.warning}`);
+    if (errors.length > 0) {
+      console.log(`\n${String(errors.length)} file(s) failed validation:`);
+      for (const e of errors) {
+        console.log(`  ${e.filePath}: ${e.error}`);
       }
-    }
-
-    if (result.errors.length > 0) {
-      console.log(`\n${String(result.errors.length)} file(s) failed to parse.`);
     }
 
     if (result.duplicateIds.length > 0) {
@@ -108,6 +96,13 @@ export const scanCommand = new Command('scan')
       );
       for (const dup of result.duplicateIds) {
         console.log(`  ${dup.id}: ${dup.filePaths.join(', ')}`);
+      }
+    }
+
+    if (result.warnings.length > 0) {
+      console.log('\nWarnings:');
+      for (const w of result.warnings) {
+        console.log(`  ${w.id}: ${w.warning}`);
       }
     }
   });

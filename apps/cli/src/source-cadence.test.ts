@@ -51,22 +51,34 @@ describe.each([
   { name: 'api-poll', scope: '  url: https://example.com\n', seconds: 300 },
   { name: 'command-poll', scope: '  command: [echo, ready]\n', seconds: 30 },
   { name: 'incoming-changes', scope: '  paths: [src/]\n', seconds: 30 },
+  // A schedule has no source-default mode: a bare one is rejected.
+  { name: 'schedule', scope: '', seconds: undefined },
 ])('$name cadence', ({ name, scope, seconds }) => {
-  it.each([
-    { mode: 'source default', frontmatter: '', intervalSeconds: seconds },
-    {
-      mode: 'monitor override',
-      frontmatter: 'cadence:\n  interval: 90s\n',
-      intervalSeconds: 90,
-    },
-  ])(
+  it.each(
+    [
+      { mode: 'source default', frontmatter: '', intervalSeconds: seconds },
+      {
+        mode: 'monitor override',
+        frontmatter: 'cadence:\n  interval: 90s\n',
+        intervalSeconds: 90,
+      },
+      {
+        mode: 'legacy watch.interval',
+        frontmatter: '  interval: 45s\n',
+        intervalSeconds: 45,
+      },
+    ].filter(
+      (row): row is typeof row & { intervalSeconds: number } =>
+        row.intervalSeconds !== undefined,
+    ),
+  )(
     'paces acquisitions at the $mode',
     async ({ frontmatter, intervalSeconds }) => {
       const registry = new SourceRegistry();
       registerCoreSources(registry);
       const source = registry.get(name);
       if (!source) throw new Error(`Expected bundled source ${name}`);
-      expect(source.defaultPollMs).toBe(seconds * 1000);
+      expect(source.defaultPollMs).toBe((seconds ?? 300) * 1000);
       const observe = vi
         .spyOn(source, 'observe')
         .mockResolvedValue({ observations: [] });
@@ -155,7 +167,7 @@ it('reports a schedule without a cron as skipped instead of firing it', async ()
     {
       monitorId: 'cadence',
       validationError: expect.stringContaining(
-        'cadence.cron: a schedule monitor needs a cron expression',
+        'a schedule monitor needs cadence.cron/watch.cron or an explicit interval',
       ) as string,
     },
   ]);

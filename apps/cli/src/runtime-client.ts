@@ -110,8 +110,8 @@ export async function acknowledgeEventsClient(
   sessionId: string,
   eventIds?: string[],
   socketPath?: string,
-): Promise<void> {
-  await callDaemon(
+): Promise<number | undefined> {
+  const reply = await callDaemon(
     'events.ack',
     {
       sessionId,
@@ -119,6 +119,7 @@ export async function acknowledgeEventsClient(
     },
     socketPath ? { socketPath } : {},
   );
+  return reply?.acknowledged;
 }
 
 /**

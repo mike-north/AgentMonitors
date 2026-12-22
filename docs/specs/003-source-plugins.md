@@ -1289,15 +1289,18 @@ Source name: `"schedule"` (verified: `plugins/source-schedule/src/index.ts` line
 ```yaml
 watch:
   type: schedule
+  label: Daily review
+cadence:
   cron: '0 9 * * 1-5'
   timezone: America/Los_Angeles
-  label: Daily review
 ```
 
 Optional source field: `label` (string). The source emits a tick when called. Its monitor
-**MUST** set a cron, through `cadence.cron` or the legacy `watch.cron`
+**MUST** set a cron, through `cadence.cron` or the legacy `watch.cron`, or an explicit interval,
+through `cadence.interval` or the legacy `watch.interval`
 ([001 §3.1](./001-monitor-definition.md#31-watch)). Legacy `watch.cron` and `watch.timezone`
-remain supported by the runtime and carry through to the historical observation metadata.
+remain supported by the runtime and carry through to the historical observation metadata. A
+`cadence` block takes precedence over them. `init --type schedule` scaffolds the `cadence` form.
 
 ### 5.2 Behavior
 
@@ -1503,7 +1506,7 @@ watch:
 
 **What this example proves:** Body changes alone do not trigger this monitor when `strategy: status-code` is set. Object identity is still the URL even when change detection narrows what counts as a change.
 
-### 9.3 Schedule source with label
+### 9.3 Schedule source with label (legacy `watch.cron` form)
 
 ```yaml
 watch:

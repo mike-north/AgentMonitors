@@ -4,51 +4,9 @@
  * definitions with extra keys keep running.
  */
 import type { JsonSchema, ObservationSource } from '../observation/types.js';
+import { closestKey } from './diagnostics.js';
 import { FRONTMATTER_KEYS } from './monitor-schema.js';
 import type { MonitorDefinition } from './types.js';
-
-/** Edit distance counting an adjacent transposition as one edit. */
-function distance(a: string, b: string): number {
-  let previous: number[] = [];
-  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= a.length; i++) {
-    const next = [i];
-    for (let j = 1; j <= b.length; j++) {
-      let best = Math.min(
-        (row[j] ?? 0) + 1,
-        (next[j - 1] ?? 0) + 1,
-        (row[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1),
-      );
-      if (a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        best = Math.min(best, (previous[j - 2] ?? 0) + 1);
-      }
-      next.push(best);
-    }
-    previous = row;
-    row = next;
-  }
-  return row[b.length] ?? 0;
-}
-
-/** The candidate that `key` is evidently a misspelling of, if any. @internal */
-export function closestKey(
-  candidates: readonly string[],
-  key: string,
-): string | undefined {
-  // Short keys tolerate one edit; two would relate unrelated words.
-  const limit = key.length <= 4 ? 1 : 2;
-  let best: string | undefined;
-  let bestDistance = limit + 1;
-  for (const candidate of candidates) {
-    if (Math.abs(candidate.length - key.length) >= bestDistance) continue;
-    const found = distance(key.toLowerCase(), candidate.toLowerCase());
-    if (found < bestDistance) {
-      best = candidate;
-      bestDistance = found;
-    }
-  }
-  return best;
-}
 
 function suggestion(candidate: string | undefined): string {
   return candidate === undefined ? '' : ` Did you mean "${candidate}"?`;
@@ -127,8 +85,10 @@ function watchKeyWarnings(
     )
     .map((key) => {
       let hint = suggestion(closestKey(known, key));
-      if (key === 'cron' || key === 'timezone')
-        hint = ' Put it under "cadence".';
+      if (key === 'cron') hint = ' Put it under "cadence".';
+      // `cadence` accepts a timezone only alongside a cron.
+      else if (key === 'timezone')
+        hint = ' It belongs under "cadence", next to a "cron".';
       else if (hint === '') {
         const top = closestKey(FRONTMATTER_KEYS, key);
         if (top !== undefined)

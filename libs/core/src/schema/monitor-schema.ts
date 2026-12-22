@@ -20,7 +20,7 @@ import {
   isValidLegacyCron,
   legacyCronHasDate,
 } from '../runtime/cron.js';
-import { closestKey } from './unknown-keys.js';
+import { closestKey, NEVER_MATCHING_CRON } from './diagnostics.js';
 import { isValidIanaTimeZone } from './validate-scope.js';
 
 const durationPattern = /^\d+[smhd]$/;
@@ -51,10 +51,6 @@ const throttleNotifySchema = z.object({
 // at runtime by `cronMatchesDate` (a malformed field simply never matches),
 // matching how the schedule source treats `scope.cron`. See 001 §3.6.
 const cronPattern = /^\s*\S+(?:\s+\S+){4}\s*$/;
-
-/** Wording shared by every authored cron expression (001 §3.1). @internal */
-export const NEVER_MATCHING_CRON =
-  'Can never match, so it would never fire: check each field, e.g. February has no day 30.';
 
 /**
  * The third Pace mode (G12 / 001 §3.6, 002 §4.4): the runtime accumulates
@@ -417,47 +413,62 @@ export const FRONTMATTER_KEYS: readonly string[] = Object.keys(
   frontmatterMappingSchema.shape,
 );
 
+/** Flatten an admitted mapping into the shape every consumer reads. */
+function flattenFrontmatter({
+  urgency,
+  'baseline-strategy': baselineStrategy,
+  'wake-on-delivery': wakeOnDelivery,
+  ...rest
+}: z.output<typeof frontmatterMappingSchema>) {
+  return {
+    ...rest,
+    wakeOnDelivery,
+    // Surface the defaulted, validated baseline strategy under a camelCase key
+    // (002 §1.1.7). `net` when the author omitted the field (default since
+    // 2026-06-19, Refs #110).
+    baselineStrategy,
+    // Flatten the parsed band: `urgency` is the band's low bound — the base /
+    // default effective urgency used when no source `salience` is present (kept
+    // under this key for backward compatibility with every existing consumer) —
+    // and `urgencyMax` is the band's high bound (equal to `urgency` for a
+    // scalar). Source salience may escalate the effective urgency between these
+    // two, clamping outside the band. See 002 §4.1 / 003 §2.3.
+    //
+    // An omitted `urgency` defaults to the degenerate band `normal..normal`, so
+    // the minimal monitor (`watch:` + body) is valid and delivers at `normal`.
+    urgency: (urgency ?? DEFAULT_URGENCY_BAND).lo,
+    urgencyMax: (urgency ?? DEFAULT_URGENCY_BAND).hi,
+  };
+}
+
 export const monitorFrontmatterSchema = frontmatterMappingSchema
   .superRefine(({ watch, cadence }, ctx) => {
-    // Without a cron a schedule would silently fire on the default interval.
-    if (watch.type !== 'schedule' || watch['cron'] !== undefined) return;
-    if (cadence !== undefined && 'cron' in cadence) return;
+    // A bare schedule would silently fire on the source's default interval.
+    // Invalid interval values are rejected by `validateWatchScope`.
+    if (watch.type !== 'schedule' || cadence !== undefined) return;
+    if (watch['cron'] !== undefined || watch['interval'] !== undefined) return;
     const typo = closestKey(
       Object.keys(watch).filter((key) => key !== 'type'),
       'cron',
     );
     ctx.addIssue({
       code: 'custom',
-      path: ['cadence', 'cron'],
-      message: `a schedule monitor needs a cron expression. Add it as a top-level block, cadence: { cron: "0 9 * * 1-5" }, or as watch.cron${typo === undefined ? '' : ` (found watch.${typo}: did you mean "cron"?)`}.`,
+      path: ['cadence'],
+      params: { scheduleTiming: true },
+      message: `a schedule monitor needs cadence.cron/watch.cron or an explicit interval. Add a top-level block, e.g. cadence: { cron: "0 9 * * 1-5" }${typo === undefined ? '' : ` (found watch.${typo}: did you mean "cron"?)`}`,
     });
   })
-  .transform(
-    ({
-      urgency,
-      'baseline-strategy': baselineStrategy,
-      'wake-on-delivery': wakeOnDelivery,
-      ...rest
-    }) => ({
-      ...rest,
-      wakeOnDelivery,
-      // Surface the defaulted, validated baseline strategy under a camelCase key
-      // (002 §1.1.7). `net` when the author omitted the field (default since
-      // 2026-06-19, Refs #110).
-      baselineStrategy,
-      // Flatten the parsed band: `urgency` is the band's low bound — the base /
-      // default effective urgency used when no source `salience` is present (kept
-      // under this key for backward compatibility with every existing consumer) —
-      // and `urgencyMax` is the band's high bound (equal to `urgency` for a
-      // scalar). Source salience may escalate the effective urgency between these
-      // two, clamping outside the band. See 002 §4.1 / 003 §2.3.
-      //
-      // An omitted `urgency` defaults to the degenerate band `normal..normal`, so
-      // the minimal monitor (`watch:` + body) is valid and delivers at `normal`.
-      urgency: (urgency ?? DEFAULT_URGENCY_BAND).lo,
-      urgencyMax: (urgency ?? DEFAULT_URGENCY_BAND).hi,
-    }),
-  );
+  .transform(flattenFrontmatter);
+
+/**
+ * For rebuilding stored ephemeral declarations (007 §4.6). The schedule timing
+ * requirement applies only when declaring: a record accepted without it cannot
+ * be edited, so it keeps running.
+ *
+ * @internal
+ */
+export const storedFrontmatterSchema =
+  frontmatterMappingSchema.transform(flattenFrontmatter);
 
 export type MonitorFrontmatter = z.infer<typeof monitorFrontmatterSchema>;
 export type NotifyConfig = z.infer<typeof notifySchema>;

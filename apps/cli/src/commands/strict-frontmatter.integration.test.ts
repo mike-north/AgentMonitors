@@ -80,6 +80,16 @@ describe('unknown keys, schedule cron and init --enable-only', () => {
       'interval',
       'watch:\n  type: schedule\ncadence:\n  interval: 5m',
     );
+    monitor(
+      'interval',
+      'legacy-interval',
+      'watch:\n  type: schedule\n  interval: 10m',
+    );
+    monitor(
+      'zone',
+      'zone',
+      'watch:\n  type: file-fingerprint\n  globs: [x]\n  timezone: UTC',
+    );
     for (const [id, block] of [
       ['cadence', 'watch:\n  type: schedule\ncadence:\n  cron: "0 0 30 2 *"'],
       ['legacy', 'watch:\n  type: schedule\n  cron: "0 0 31 4,6 *"'],
@@ -143,23 +153,34 @@ describe('unknown keys, schedule cron and init --enable-only', () => {
     expect(check?.detail).toContain(`typo: ${String(typos[0])}`);
   });
 
-  it.each(['bare', 'interval'])(
-    'rejects a schedule without a cron (%s)',
-    (tree) => {
-      const { stdout, status } = run('validate', tree);
-      expect(status).toBe(1);
-      expect(stdout).toContain(
-        'cadence.cron: a schedule monitor needs a cron expression',
-      );
-      expect(stdout).toContain('cadence: { cron: "0 9 * * 1-5" }');
-      expect(stdout).toContain('watch.cron');
-    },
-  );
+  it('rejects a schedule with neither a cron nor an interval', () => {
+    const { stdout, status } = run('validate', 'bare');
+    expect(status).toBe(1);
+    expect(stdout).toContain(
+      'a schedule monitor needs cadence.cron/watch.cron or an explicit interval',
+    );
+    expect(stdout).toContain('cadence: { cron: "0 9 * * 1-5" }');
+  });
+
+  it('accepts schedules that set only an explicit interval', () => {
+    const { stdout, status } = run('validate', 'interval');
+    expect(status).toBe(0);
+    expect(stdout).toContain('Valid monitors: 2');
+    expect(stdout).not.toContain('Warnings');
+  });
+
+  it('says a timezone needs a cron beside it', () => {
+    expect(run('validate', 'zone').stdout).toContain(
+      'watch.timezone: unknown key for source "file-fingerprint", ignored. It belongs under "cadence", next to a "cron".',
+    );
+  });
 
   it('names the misspelling behind a missing cron', () => {
     const { stdout, status } = run('validate', 'misspelled');
     expect(status).toBe(1);
     expect(stdout).toContain('found watch.crn: did you mean "cron"?');
+    expect(stdout).toContain('found cadance: did you mean "cadence"?');
+    expect(stdout).not.toContain('.;');
     expect(stdout).toContain(
       'cadance: unknown key, ignored. Did you mean "cadence"?',
     );

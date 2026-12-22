@@ -3,6 +3,7 @@ import path from 'node:path';
 import matter from 'gray-matter';
 import type { z } from 'zod';
 import {
+  closestKey,
   typeMismatchMessage,
   valueAt,
   withValue,
@@ -135,10 +136,22 @@ export function parseMonitor(content: string, filePath: string): ParseOutcome {
       : [];
   if (!result.success) {
     // A misspelled key often explains the failure, so name it alongside.
-    const messages = [
-      ...result.error.issues.map((issue) => describeIssue(issue, parsed.data)),
+    const cadenceTypo = closestKey(unknownKeys, 'cadence');
+    const parts = [
+      ...result.error.issues.map((issue) => {
+        const message = describeIssue(issue, parsed.data);
+        return cadenceTypo !== undefined &&
+          issue.code === 'custom' &&
+          issue.params?.['scheduleTiming'] === true
+          ? `${message} (found ${cadenceTypo}: did you mean "cadence"?)`
+          : message;
+      }),
       ...unknownKeys.map((key) => topLevelKeyWarning(key)),
-    ].join('; ');
+    ];
+    // Sentence periods would double up with the separator.
+    const messages = parts
+      .map((part, i) => (i < parts.length - 1 ? part.replace(/\.$/, '') : part))
+      .join('; ');
     return {
       ok: false,
       filePath,

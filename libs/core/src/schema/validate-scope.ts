@@ -6,8 +6,8 @@
 import { Validator, type OutputUnit, type Schema } from '@cfworker/json-schema';
 import type { JsonSchema } from '../observation/types.js';
 import { isValidLegacyCron, legacyCronHasDate } from '../runtime/cron.js';
-import { NEVER_MATCHING_CRON } from './monitor-schema.js';
 import {
+  NEVER_MATCHING_CRON,
   typeMismatchMessage,
   valueAt,
   withValue,

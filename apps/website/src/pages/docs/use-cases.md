@@ -79,6 +79,7 @@ _"Every weekday morning, remind me to review the overnight queue."_
 name: Daily backlog review
 watch:
   type: schedule
+cadence:
   cron: '0 9 * * 1-5'
   timezone: America/New_York
 urgency: low
