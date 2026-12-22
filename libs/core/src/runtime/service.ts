@@ -1574,6 +1574,8 @@ function localMonitorStat(filePath: string): 'directory' | 'absent' | 'other' {
 
 export class AgentMonitorRuntime {
   private readonly admission = sourceAdmissionFor(this);
+  /** Sessions whose hook-state failure has been reported, by failure kind. */
+  private readonly hookStateFailures = new Map<string, string>();
   private readonly monitorFiles: MonitorFileAccess | undefined;
   private readonly watchControllers = new Map<
     AbortController,
@@ -1663,7 +1665,7 @@ export class AgentMonitorRuntime {
 
   openSession(input: OpenSessionInput): AgentSessionRecord {
     const session = this.store.openSession(input);
-    this.refreshHookState(session.id);
+    this.refreshHookStateAfterCommit(session.id);
     return session;
   }
 
@@ -1737,7 +1739,7 @@ export class AgentMonitorRuntime {
     // (the session record goes dormant, not deleted) so a late delivery is never
     // silently dropped (007 §4.4 default retention, PP1).
     for (const record of ephemerals) this.retirePollAdmissions(record.id);
-    this.refreshHookState(session.id);
+    this.refreshHookStateAfterCommit(session.id);
     return session;
   }
 
@@ -2117,7 +2119,7 @@ export class AgentMonitorRuntime {
     )) {
       this.retirePollAdmissions(record.id);
     }
-    this.refreshHookState(sessionId);
+    this.refreshHookStateAfterCommit(sessionId);
     return true;
   }
 
@@ -2212,7 +2214,7 @@ export class AgentMonitorRuntime {
       return { artifact, ...retracted };
     });
     for (const sessionId of result.affectedSessionIds) {
-      this.refreshHookState(sessionId);
+      this.refreshHookStateAfterCommit(sessionId);
     }
     return {
       artifact: result.artifact,
@@ -3542,7 +3544,7 @@ export class AgentMonitorRuntime {
         .filter((id) => !reserved.has(id));
     }
     const acknowledged = this.store.acknowledgeEvents(sessionId, ids);
-    this.refreshHookState(sessionId);
+    this.refreshHookStateAfterCommit(sessionId);
     return acknowledged;
   }
 
@@ -3571,7 +3573,7 @@ export class AgentMonitorRuntime {
     const { removedEventIds, affectedSessionIds } =
       this.store.retractObjectEvents(input);
     for (const sessionId of affectedSessionIds) {
-      this.refreshHookState(sessionId);
+      this.refreshHookStateAfterCommit(sessionId);
     }
     return removedEventIds.length;
   }
@@ -3637,7 +3639,7 @@ export class AgentMonitorRuntime {
         workspacePath,
       });
     for (const sessionId of affectedSessionIds) {
-      this.refreshHookState(sessionId);
+      this.refreshHookStateAfterCommit(sessionId);
     }
     return removedEventIds.length;
   }
@@ -3662,7 +3664,7 @@ export class AgentMonitorRuntime {
         workspacePath: suppression.workspacePath,
       });
       for (const sessionId of affectedSessionIds) {
-        this.refreshHookState(sessionId);
+        this.refreshHookStateAfterCommit(sessionId);
       }
     }
     this.store.purgeExpiredObjectSuppressions(now);
@@ -3875,7 +3877,7 @@ export class AgentMonitorRuntime {
     // Refresh the hook-state projection so the released rows are advertised as
     // pending again immediately (they returned to the hook path) — the mirror of
     // the refresh `reserveDelivery` does when the lease is taken (issue #300).
-    if (plan) this.refreshHookState(plan.sessionId);
+    if (plan) this.refreshHookStateAfterCommit(plan.sessionId);
   }
 
   /**
@@ -4282,7 +4284,7 @@ export class AgentMonitorRuntime {
       if (decision.isRecap) this.store.updateSessionRecap(sessionId);
     });
     // Hook state is a derived file and cannot participate in the database transaction.
-    this.refreshHookState(sessionId);
+    this.refreshHookStateAfterCommit(sessionId);
   }
 
   /**
@@ -6800,7 +6802,7 @@ export class AgentMonitorRuntime {
   /** Refresh projections only after the workspace's deterministic admission has settled. */
   private refreshWorkspaceSessions(workspacePath: string): void {
     for (const session of this.store.sessionsForWorkspace(workspacePath)) {
-      this.refreshHookState(session.id);
+      this.refreshHookStateAfterCommit(session.id);
     }
   }
 
@@ -7282,6 +7284,28 @@ export class AgentMonitorRuntime {
 
   status() {
     return this.store.status();
+  }
+
+  /**
+   * Refresh hook state once the durable change it reflects has committed (002
+   * §8). The file is a projection a later refresh rebuilds, so a failure must
+   * not fail the operation or reach another session. It is reported as a
+   * process warning, once per session until the kind of failure changes.
+   */
+  private refreshHookStateAfterCommit(sessionId: string): void {
+    try {
+      this.refreshHookState(sessionId);
+      this.hookStateFailures.delete(sessionId);
+    } catch (error) {
+      // Messages can carry a different temporary file name on each attempt.
+      const kind = (error as NodeJS.ErrnoException).code ?? errorMessage(error);
+      if (this.hookStateFailures.get(sessionId) === kind) return;
+      this.hookStateFailures.set(sessionId, kind);
+      process.emitWarning(
+        `Hook state for session ${sessionId} was not refreshed: ${errorMessage(error)}`,
+        'AgentMonitorsHookStateWarning',
+      );
+    }
   }
 
   refreshHookState(sessionId: string): SessionHookState {

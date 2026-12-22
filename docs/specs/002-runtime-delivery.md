@@ -3101,6 +3101,16 @@ The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unr
 
 `latestHighTitles` contains the titles of up to the 5 most recent eligible high-urgency events.
 
+**Refresh failures (current).** Hook state is a projection that a later refresh rebuilds. A failure
+to refresh it after the durable change has committed **MUST NOT** fail that operation: a claim is
+still returned to its caller, and a session open, close or acknowledgement still succeeds. A tick
+**MUST** continue to refresh the other sessions. The runtime reports the failure as a process
+warning named `AgentMonitorsHookStateWarning`, once per session until the failure changes or a
+refresh succeeds. Two paths report it differently: a direct post returns it as
+`hookStateRefreshError` ([§7.2](#72-direct-posts-and-required-acknowledgement-current)), and reserving a delivery, which has
+committed nothing, releases the lease and fails. Verified by
+`libs/core/src/runtime/hook-state-failure.test.ts`.
+
 Verified: `libs/core/src/runtime/service.ts` — `refreshHookState()` (lines 426–447): settle window check at line 430–432; `highUnread.slice(-5)` at line 441. `libs/core/src/runtime/types.ts` — `SessionHookState` (lines 121–129).
 
 ## 9. Delivery Lifecycles
