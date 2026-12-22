@@ -1929,6 +1929,8 @@ export class RuntimeStore {
         objectKey: string;
         registeredAt: Date;
     }): VerifyArtifactRecord;
+    // @internal
+    retainedEventIds(eventIds: string[]): Set<string>;
     retractObjectEvents(input: {
         workspacePath?: string | null;
         monitorId: string;

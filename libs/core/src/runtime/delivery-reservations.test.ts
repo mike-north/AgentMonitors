@@ -555,3 +555,25 @@ describe('a reminder is never delivered for a session with no unread rows (issue
     expect(next?.unreadCounts.total).toBe(1);
   });
 });
+
+describe('an event retracted while its delivery is reserved (002 §2.8)', () => {
+  it('commits and claims the events that remain', () => {
+    const h = makeHarness({ includeNormalVeto: true });
+    const [kept, retracted] = h.runtime.listEvents({ sessionId: h.sessionId });
+    if (!kept || !retracted) throw new Error('expected two events');
+    const reservation = h.runtime.reserveDelivery(h.sessionId, 'post-compact');
+    if (!reservation) throw new Error('expected a reservation');
+    h.runtime.retractObjectEvents({
+      workspacePath: h.workspacePath,
+      monitorId: retracted.monitorId,
+      objectKey: retracted.objectKey ?? '',
+      eventIds: [retracted.id],
+    });
+
+    expect(h.runtime.commitDelivery(reservation.reservationId)).not.toBeNull();
+
+    expect(h.runtime.listEvents({ sessionId: h.sessionId })).toMatchObject([
+      { id: kept.id, deliveryState: 'claimed' },
+    ]);
+  });
+});

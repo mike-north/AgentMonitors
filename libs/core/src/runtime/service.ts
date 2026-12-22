@@ -4275,10 +4275,16 @@ export class AgentMonitorRuntime {
       if (truncatedPostId !== undefined) {
         this.store.endPostResurfacing(sessionId, truncatedPostId);
       }
-      this.store.collapseNetForClaim(sessionId, candidates);
+      // A retraction can remove events while their delivery is reserved; the
+      // rest of the delivery was still surfaced.
+      const retained = this.store.retainedEventIds(
+        candidates.map((event) => event.id),
+      );
+      const stored = candidates.filter((event) => retained.has(event.id));
+      this.store.collapseNetForClaim(sessionId, stored);
       this.store.markClaimed(
         sessionId,
-        candidates.map((event) => event.id),
+        stored.map((event) => event.id),
         claim.lifecycle,
       );
       if (decision.isRecap) this.store.updateSessionRecap(sessionId);

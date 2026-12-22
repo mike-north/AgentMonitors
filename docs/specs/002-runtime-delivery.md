@@ -3127,6 +3127,11 @@ When no clock is supplied, delivery eligibility uses the current time.
 
 Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent` (lines 9–16).
 
+**Retraction during a reservation (current).** An event can be retracted
+([§2.8](#28-verify-artifact-ownership-current))
+while a delivery that selected it is reserved. Committing that delivery **MUST** claim the events that
+remain and skip the retracted ones. Verified by `libs/core/src/runtime/delivery-reservations.test.ts`.
+
 **Backlog size (current).** Claiming, reserving, committing, acknowledging and retracting **MUST
 NOT** fail because of the number of pending events. An id list of any length binds as one SQLite
 parameter, within the same transaction and ordering as before. Verified by

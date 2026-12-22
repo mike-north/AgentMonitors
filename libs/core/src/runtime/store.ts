@@ -2621,6 +2621,16 @@ export class RuntimeStore {
     return result;
   }
 
+  /** Which of `eventIds` still name a stored event. @internal */
+  retainedEventIds(eventIds: string[]): Set<string> {
+    const rows = asInternalDb(this.db)
+      .select({ id: monitorEvents.id })
+      .from(monitorEvents)
+      .where(inIdList(monitorEvents.id, eventIds))
+      .all();
+    return new Set(rows.map((row) => row.id));
+  }
+
   getEventById(id: string): MonitorEventRecord {
     const row = asInternalDb(this.db)
       .select()
