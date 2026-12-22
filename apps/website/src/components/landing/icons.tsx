@@ -88,22 +88,6 @@ export function ArrowUpRight(props: IconProps): JSX.Element {
   );
 }
 
-export function Check(props: IconProps): JSX.Element {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" {...props}>
-      <path d="m5 12.5 4.5 4.5L19 7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-export function Cross(props: IconProps): JSX.Element {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" {...props}>
-      <path d="M7 7l10 10M17 7 7 17" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-    </svg>
-  );
-}
-
 export function GitHub(props: IconProps): JSX.Element {
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" {...props}>
@@ -176,25 +160,6 @@ export function Layers(props: IconProps): JSX.Element {
   );
 }
 
-export function Target(props: IconProps): JSX.Element {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" {...props}>
-      <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.5" />
-      <circle cx="12" cy="12" r="4.2" stroke="currentColor" strokeWidth="1.5" />
-      <circle cx="12" cy="12" r="1" fill="currentColor" />
-    </svg>
-  );
-}
-
-export function Clock(props: IconProps): JSX.Element {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" {...props}>
-      <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.5" />
-      <path d="M12 7.5V12l3 2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
 export function Spark(props: IconProps): JSX.Element {
   return (
     <svg viewBox="0 0 24 24" fill="none" {...props}>
@@ -204,14 +169,6 @@ export function Spark(props: IconProps): JSX.Element {
         strokeWidth="1.5"
         strokeLinecap="round"
       />
-    </svg>
-  );
-}
-
-export function Forward(props: IconProps): JSX.Element {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" {...props}>
-      <path d="M4 12h12m0 0-4-4m4 4-4 4M18 6v12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
 }

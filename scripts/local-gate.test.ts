@@ -104,7 +104,6 @@ function normalizeReporting(candidate: IWorkflow): IWorkflow {
     test: { test: 'test' },
     'serial-tests': { serial: 'test:serial', docker: 'test:docker-smoke' },
     'script-tests': { scripts: 'test:scripts' },
-    'publish-dry-run': { collateral: 'test:scripts' },
   };
   for (const [jobId, steps] of Object.entries(reports)) {
     const job = result.jobs[jobId];
@@ -247,7 +246,7 @@ function assertLocalGate(
       commands.push(step.run ?? '');
     }
   }
-  // CI repeats test:scripts in the publish guard. One local run covers both.
+  // CI builds in more than one job. One local build covers them all.
   const verify = scripts.verify?.split(/\s*&&\s*/) ?? [];
   expect(verify).toEqual(localOrder);
   expect([...new Set(commands)].sort()).toEqual([...localOrder].sort());
