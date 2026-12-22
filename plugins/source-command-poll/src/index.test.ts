@@ -1481,14 +1481,30 @@ describe('execution reports and source health (003 §2.9)', () => {
   });
 
   it.each(['text-diff', 'json-diff'])(
-    'warns on a nonzero exit under %s',
+    'fails a nonzero exit under %s',
     (strategy) => {
       expect(describeHealth(config(strategy), state(3, 'ok'))).toEqual({
-        severity: 'warning',
+        severity: 'failure',
         message: 'command exited with status 3 on its last run',
       });
     },
   );
+
+  it.each([
+    ['text-diff', ['sh', '-c', 'exit 3'], 'Command exited with status 3'],
+    ['exit-code', ['sh', '-c', 'exit 3'], undefined],
+    ['text-diff', ['true'], undefined],
+    ['exit-code', ['no such program'], 'Command failed: '],
+  ])('sets failure under %s for %j', async (strategy, command, expected) => {
+    const run = () =>
+      source.observe({
+        command,
+        'change-detection': { strategy },
+      });
+    const { failure } = await run();
+    if (expected === undefined) expect(failure).toBeUndefined();
+    else expect(failure).toContain(expected);
+  });
 
   it('says nothing for a nonzero exit under exit-code', () => {
     expect(describeHealth(config('exit-code'), state(3, 'ok'))).toBeUndefined();

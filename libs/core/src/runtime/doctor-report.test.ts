@@ -487,3 +487,51 @@ describe('doctorReport source health (003 §2.9)', () => {
     expect(monitors.filter((m) => m.sourceHealth)).toEqual([]);
   });
 });
+
+describe('doctorReport observationError (005 doctor, 002 §15)', () => {
+  it('records a returned failure as errored, keeps its events, and clears on success', async () => {
+    const root = scratch();
+    const monitorsDir = path.join(root, '.claude', 'monitors');
+    let failure: string | undefined = 'exit 3';
+    const registry = new SourceRegistry();
+    registry.register({
+      name: 'test-failing',
+      scopeSchema: { type: 'object', properties: {} },
+      async observe(): Promise<ObservationResult> {
+        return {
+          observations: [{ title: 'changed', summary: 'changed' }],
+          ...(failure !== undefined ? { failure } : {}),
+        };
+      },
+    });
+    const runtime = new AgentMonitorRuntime(
+      new RuntimeStore(createDb(path.join(root, 'agentmon.db'))),
+      registry,
+      [claudeCodeAdapter],
+    );
+    writeMonitor(monitorsDir, 'm', [
+      'watch:',
+      '  type: test-failing',
+      'urgency: normal',
+    ]);
+    const report = () =>
+      runtime.doctorReport({ monitorsDir, workspacePath: root });
+
+    const tick = await runtime.tick(monitorsDir, root);
+    expect(tick.emittedEventIds).toHaveLength(1);
+    expect(tick.erroredObservations).toEqual([
+      { monitorId: 'm', message: 'exit 3' },
+    ]);
+    expect(runtime.listObservationHistory({ monitorId: 'm' })[0]).toMatchObject(
+      { result: 'errored', observationData: { error: 'exit 3', emitted: 1 } },
+    );
+    expect((await report()).monitors[0]).toMatchObject({
+      observationError: 'exit 3',
+      filePath: path.join(monitorsDir, 'm', 'MONITOR.md'),
+    });
+
+    failure = undefined;
+    await runtime.tick(monitorsDir, root, { force: true });
+    expect((await report()).monitors[0]).not.toHaveProperty('observationError');
+  });
+});

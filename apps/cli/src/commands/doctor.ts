@@ -330,7 +330,8 @@ function buildChecks(
       ? {
           name: 'monitors-directory',
           status: 'pass',
-          detail: `Found ${String(report.monitors.length)} monitor(s) in ${report.monitorsDir}.`,
+          // Files that fail to parse have no rollup, but were still found.
+          detail: `Found ${String(report.monitors.length + report.parseErrors.length)} monitor(s) in ${report.monitorsDir}.`,
         }
       : {
           name: 'monitors-directory',
@@ -536,6 +537,13 @@ function buildChecks(
         status: 'fail',
         detail: `materialization retry pending  ${rollup}`,
         remediation: `Inspect this monitor with \`${explainCommand(report, monitor.id)}\` and investigate the retained work before advancing source state. This command diagnoses retained work; it does not retry it.`,
+      });
+    } else if (monitor.observationError !== undefined) {
+      checks.push({
+        name,
+        status: 'fail',
+        detail: `latest observation errored: ${monitor.observationError}  ${rollup}`,
+        remediation: sourceHealthRemediation(report, monitor),
       });
     } else if (monitor.sourceHealth) {
       checks.push({

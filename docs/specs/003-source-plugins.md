@@ -90,6 +90,10 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
   `observation_history` only when the source returned zero observations and emitted nothing.
 - `execution?: ObservationExecution` — optional report of a one-shot run behind this result, shown
   by `monitor test` and never persisted ([§2.9](#29-execution-reports-and-source-health-current)).
+- `failure?: string` — set when the run failed although the source still returns a result. The
+  runtime admits the observations and `nextState` as usual and records the run as `errored` with
+  this message ([002 §15](./002-runtime-delivery.md#15-persistence-schema-appendix)). It MUST NOT
+  contain `env` values or command output.
 
 Each `Observation` **MAY** include the following fields (verified: `libs/core/src/observation/types.ts`):
 
@@ -1954,10 +1958,11 @@ output change that happened while it was down.
 
 **Diagnostics** ([§2.9](#29-execution-reports-and-source-health-current)) treat more as failing than
 delivery does. A nonzero exit is still a result for change detection, but the execution report marks
-it `failed` unless the strategy is `exit-code`. `describeHealth` answers `failure` while `health` is
-`failing`, and `warning` when the last result exited nonzero
-under another strategy, since some commands (`grep` with no match) exit nonzero on purpose. A
-keyed-collection run that exits nonzero and prints no JSON errors with the exit status.
+it `failed` unless the strategy is `exit-code`. Every failed run, including each one while `health`
+stays `failing`, sets the result's `failure`, so it is recorded `errored`. `describeHealth` answers
+`failure` while `health` is `failing` or the last result exited nonzero under another strategy. A
+command that exits nonzero on purpose (`grep` with no match) needs `exit-code`, or a wrapper that
+exits 0. A keyed-collection run that exits nonzero and prints no JSON errors with the exit status.
 
 ### 11.6 Trust model for local execution
 

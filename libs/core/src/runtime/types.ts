@@ -641,8 +641,13 @@ export interface DoctorMonitorRollup {
   /** The joined validation error(s); present only when `valid` is `false`. */
   validationError?: string;
   /**
-   * The monitor definition's path, present only alongside `sourceHealth` so a
-   * remediation can name it. Absent in reports from older daemons.
+   * The error of the latest source call when it failed; absent otherwise and in
+   * reports from older daemons.
+   */
+  observationError?: string;
+  /**
+   * The monitor definition's path, present only alongside `sourceHealth` or
+   * `observationError` so a remediation can name it. Absent in reports from older daemons.
    */
   filePath?: string;
   /**

@@ -2483,10 +2483,14 @@ monitoring is enabled, no readable transport record exists for the workspace, an
 blocking pipeline problem), the verdict stays `idle`.
 The `heartbeat-newer-schema` advisory can be present without causing a nonzero exit.
 
+**Errored observation.** A valid monitor whose latest source call errored is a `fail` check
+showing that error, for any source. It reads the same history rows as `monitor explain`'s
+Observation stage (§6). The `monitors-directory` count includes monitor files that fail to parse.
+
 **Source health.** A valid monitor whose source reports a problem with its latest observation
 ([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current)) never shows a
-pass. A `failure` (a command that could not run) is a `fail` check. A `warning` (a command that
-exited nonzero) is a `warn` check, glyph `!`, which does not affect the exit code; `summary.warned`
+pass. A `failure` (a command that could not run, or exited nonzero outside `exit-code`) is a `fail`
+check. A `warning` (no bundled source reports one) is a `warn` check, glyph `!`, which does not affect the exit code; `summary.warned`
 counts these and is omitted when zero. Retry and dropped-observation failures take precedence.
 The remediation names the `monitor test <path>` command and when the judged run happened: the
 verdict comes from the last run's state, so after an edit it can be out of date until the next run.

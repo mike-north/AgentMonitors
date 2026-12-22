@@ -1200,7 +1200,7 @@ function describeHealth(
   const { strategy } = parseScopeConfig(config);
   return isFailingExit(strategy, state.exitCode)
     ? {
-        severity: 'warning',
+        severity: 'failure',
         message: `command exited with status ${String(state.exitCode)} on its last run`,
       }
     : undefined;
@@ -1265,6 +1265,7 @@ async function observeCommand(
     return {
       observations: wasFailing ? [] : [failingObservation(scope, outcome)],
       nextState,
+      failure: `Command failed: ${outcome.error}`,
       execution: {
         failed: true,
         error: outcome.error,
@@ -1284,6 +1285,11 @@ async function observeCommand(
     stdoutExcerpt: result.stdout.slice(0, EXCERPT_CHARS),
     stderrExcerpt: result.stderrTail.slice(-EXCERPT_CHARS),
   };
+
+  // A failing exit is still a result for change detection (003 §11.5).
+  const failure = execution.failed
+    ? { failure: `Command exited with status ${String(result.exitCode)}` }
+    : {};
 
   const observations: Observation[] = [];
   // A failing → ok edge always emits the recovery health observation (003 §11.5).
@@ -1327,7 +1333,7 @@ async function observeCommand(
       baselined: true,
       keyedSnapshot: result2.snapshot,
     };
-    return { observations, nextState, execution };
+    return { observations, nextState, execution, ...failure };
   }
 
   const nextState: CommandState = {
@@ -1349,7 +1355,7 @@ async function observeCommand(
     observations.push(changedObservation(scope, result));
   }
 
-  return { observations, nextState, execution };
+  return { observations, nextState, execution, ...failure };
 }
 
 const source = createCommandPollSource();

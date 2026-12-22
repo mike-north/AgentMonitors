@@ -424,6 +424,7 @@ export interface DoctorMonitorRollup {
     materializationRetries?: MaterializationRetrySummary;
     neverObserved: boolean;
     nextDueAt?: Date;
+    observationError?: string;
     sourceHealth?: SourceHealthProblem;
     // (undocumented)
     sourceName: string;
@@ -1496,6 +1497,7 @@ export type ObservationOutcome = 'triggered' | 'suppressed' | 'no-change' | 'no-
 // @public
 export interface ObservationResult {
     execution?: ObservationExecution;
+    failure?: string;
     nextState?: unknown;
     observations: Observation[];
     outcome?: 'rebaselined' | 'no-files-matched';

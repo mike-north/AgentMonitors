@@ -3249,7 +3249,7 @@ export class RuntimeStore {
     const drop = observationHistory;
     // json_extract raises on malformed JSON; every row is written with
     // JSON.stringify, but guard so one bad legacy row cannot fail diagnosis.
-    const laterLost = (field: 'notRetainedCount' | 'notHeld') =>
+    const laterLost = (field: 'notRetainedCount' | 'notHeld' | 'emitted') =>
       sql`coalesce(CASE WHEN json_valid(superseding.observation_data) THEN json_extract(superseding.observation_data, ${`$.${field}`}) END, 0)`;
     const drops = and(
       eq(drop.monitorId, monitorId),
@@ -3270,11 +3270,13 @@ export class RuntimeStore {
         ),
         and(
           isNull(drop.unretainedObjectKey),
+          // A failed run that still emitted records `errored` (002 §15).
           sql`NOT EXISTS (
             SELECT 1 FROM ${observationHistory} AS superseding
             WHERE superseding.monitor_id = ${drop.monitorId}
               AND superseding.workspace_path = ${drop.workspacePath}
-              AND superseding.result = 'triggered'
+              AND (superseding.result = 'triggered'
+                OR (superseding.result = 'errored' AND ${laterLost('emitted')} > 0))
               AND (superseding.created_at, superseding.id) > (${drop.createdAt}, ${drop.id})
               AND ${laterLost('notRetainedCount')} <= 0
               AND ${laterLost('notHeld')} <= 0
