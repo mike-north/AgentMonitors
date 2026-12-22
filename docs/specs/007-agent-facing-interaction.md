@@ -279,7 +279,10 @@ An ephemeral monitor's lifetime is **bound to its declaring session's lifetime**
   record's status `active` → `reaped` (stamping `reaped_at`) but never deletes it or its events, and
   the declaring session goes _dormant_ (not deleted), so an event materialized just before reap stays
   unread/deliverable and inspectable (PP1). Retention also makes resurrection structurally
-  impossible: a reaped record is never re-armed on a later restart.
+  impossible: a reaped record is never re-armed on a later restart. Observations accepted before the
+  reap but still awaiting a materialization retry are still attempted, and the resulting events are
+  retained and projected to nobody
+  ([002 §2.7](./002-runtime-delivery.md#27-retained-work-drains-before-newer-source-input-current)).
 
 ### 4.5 Deterministic work stays daemon-owned
 

@@ -705,10 +705,13 @@ function retainedWorkRemediation(
   monitorId: string,
   summary: MaterializationRetrySummary,
   inspect: string,
+  owner: WorkOwner,
 ): string {
   const repairs = retryRepairCommands(report, monitorId, summary);
   const drains =
-    'Retained work drains only while this monitor is ticked with a valid definition.';
+    owner.kind === 'retired-ephemeral'
+      ? 'Each tick still attempts its pending retries; the events they produce are recorded but delivered to no session. A terminal retry stops the drain until it is re-armed or skipped.'
+      : 'Retained work drains only while this monitor is ticked with a valid definition.';
   return repairs
     ? `${inspect} ${drains} Re-arm the terminal retry with \`${repairs.rearm}\`, or give it up as a recorded loss with \`${repairs.skip}\`.`
     : `${inspect} ${drains}`;
@@ -746,6 +749,7 @@ function addRetainedWorkCheck(
       monitorId,
       summary,
       remediation,
+      owner,
     ),
   });
 }

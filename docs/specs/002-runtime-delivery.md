@@ -816,7 +816,7 @@ explain` reports that drop as a `failure` materialization stage after the defini
   and retained work stay reported under its retired id, as below. The field is absent while the
   scope is accepted. Once it is cancelled or reaped it is _retired_: its outstanding loss and
   retained work stay visible in `orphanedMonitorWork` with `monitorKind: "ephemeral"`, as a
-  removed definition's do. A retired
+  removed definition's do, the retained work until it completes or is skipped (§2.7). A retired
   ephemeral monitor never observes again, so nothing supersedes its drop; it stays outstanding.
 - `doctor` fails a `dropped-observation:<id>` check for each of these cases, so the loss never
   disappears with its definition or its declaration.
@@ -1300,6 +1300,20 @@ Each tick that leaves retained work in place reports it:
 - a row backing off: a `skippedMonitors` entry whose `nextDueAt` is the row's next attempt time.
 
 Other monitors are unaffected: each monitor drains and pauses on its own outbox.
+
+**Retired ephemeral monitors (current).** A cancelled or reaped ephemeral monitor
+([007 §4.4](./007-agent-facing-interaction.md)) is never evaluated again, but its retained work was
+accepted and **MUST** still be attempted. After evaluating monitors, each tick drains the outbox of
+every retired ephemeral monitor that has rows in the ticked workspace, with steps 1–4, the same
+attempt budget and backoff, and the same reports as above. The stored envelope is self-contained,
+so no definition, source, source-config preflight or live session is needed, and the source is
+never called. A completed event is recorded but projected to no session, neither the declaring one
+nor a sibling ([007 §4.6](./007-agent-facing-interaction.md)), so no Interpret call runs for it. A
+terminal row is re-armed or skipped like any other; a re-armed row is attempted on a later tick. A
+suspended session's monitors are not retired, so their rows wait for a resume or for expiry to
+retire them. Retirement itself writes nothing to the outbox, and the drain reads the retirement
+from the durable declaration, so a restart between the two changes nothing. Verified by
+`libs/core/src/runtime/retry-retired-ephemeral.test.ts`.
 
 **History.** The retries a tick's drain completes are that tick's emissions, and the tick records
 them in the monitor's one outcome row in `observation_history` (§15), never in a row of their own

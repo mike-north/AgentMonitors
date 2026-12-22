@@ -2668,3 +2668,29 @@ it('keeps reporting a drop through a real daemon socket after a quiet scheduled 
     }
   }
 }, 30_000);
+
+/** A cancelled watch's retries still run (002 §2.7, #830); doctor says so. */
+it('says a retired ephemeral monitor still has its pending retries attempted', async () => {
+  const { monitorId, dbPath } = await seedRetainedEphemeralWatch(root);
+  const db = createDb(dbPath);
+  try {
+    const store = new RuntimeStore(db);
+    new AgentMonitorRuntime(store, new SourceRegistry(), [
+      claudeCodeAdapter,
+    ]).cancelEphemeralMonitor(
+      store.findEphemeralMonitorById(monitorId)?.sessionId ?? '',
+      monitorId,
+    );
+  } finally {
+    (db as unknown as { $client: Database }).$client.close();
+  }
+
+  const report = JSON.parse((await run('doctor', 'json', dbPath)).stdout);
+  const check = report.checks.find(
+    ({ name }: { name: string }) => name === `retry-outbox:${monitorId}`,
+  );
+  expect(check.remediation).toContain(
+    'Each tick still attempts its pending retries',
+  );
+  expect(check.remediation).not.toContain('with a valid definition');
+}, 30_000);

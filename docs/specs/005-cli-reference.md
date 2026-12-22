@@ -2809,6 +2809,9 @@ for both locations. Retained-work remediation names the exact `monitor explain` 
 says retained work drains only while the monitor is ticked with a valid definition and, while the
 outbox holds a terminal retry, names `monitor retry rearm` and `monitor retry skip` for the oldest
 one, scoped as above; skipping is the way to clear terminal work whose monitor will not run again.
+For a retired ephemeral monitor it instead says that each tick still attempts its pending retries,
+that their events are delivered to no session, and that a terminal retry stops the drain until it is
+re-armed or skipped ([002 §2.7](./002-runtime-delivery.md#27-retained-work-drains-before-newer-source-input-current)).
 Parse and duplicate
 errors remain visible even when no valid monitor row exists; doctor JSON includes `parseErrors`
 and `duplicateIds` as well as the health checks.

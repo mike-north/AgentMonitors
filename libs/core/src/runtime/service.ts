@@ -4623,6 +4623,8 @@ export class AgentMonitorRuntime {
       }
     }
 
+    await this.drainRetiredEphemeralWork(now, workspacePath, acc);
+
     // Object-event suppression sweep (issue #414): retract any events whose key
     // is under an active tombstone — crucially a scratch file's deletion event,
     // materialized above in THIS tick, is erased before the tick returns (so no
@@ -4638,6 +4640,64 @@ export class AgentMonitorRuntime {
       erroredObservations: acc.erroredObservations,
       skippedMonitors: acc.skippedMonitors,
     };
+  }
+
+  /**
+   * Keep attempting the retained work of retired (cancelled or reaped)
+   * ephemeral monitors, which no evaluation reaches (002 §2.7). The stored
+   * envelopes need no definition, source or live session. Completion stays
+   * restricted to the declaring session and finds the declaration retired, so
+   * the event is recorded and projected to nobody (007 §4.6).
+   */
+  private async drainRetiredEphemeralWork(
+    now: Date,
+    workspacePath: string,
+    acc: TickAccumulator,
+  ): Promise<void> {
+    for (const monitorId of this.store.materializationRetryMonitorIds(
+      workspacePath,
+    )) {
+      if (!monitorId.startsWith(EPHEMERAL_MONITOR_ID_PREFIX)) continue;
+      try {
+        const declaration = this.store.findEphemeralMonitorById(monitorId);
+        if (declaration?.status !== 'reaped') continue;
+        const { sourceName } = declaration;
+        const history = {
+          monitorId,
+          workspacePath,
+          sourceName,
+          count: 0,
+        };
+        try {
+          const drained = await this.drainMaterializationRetries(
+            monitorId,
+            workspacePath,
+            now,
+            declaration.sessionId,
+            history,
+          );
+          acc.emittedEventIds.push(...drained.emittedEventIds);
+          if (drained.attempted) acc.evaluated.push(monitorId);
+          if (drained.blocked) {
+            this.recordDrainedHistory(history);
+            this.reportBlockedDrain(
+              monitorId,
+              sourceName,
+              workspacePath,
+              drained.blocked,
+              acc,
+            );
+          }
+        } finally {
+          this.recordDrainedHistory(history);
+        }
+      } catch (error) {
+        acc.erroredObservations.push({
+          monitorId,
+          message: errorMessage(error),
+        });
+      }
+    }
   }
 
   /** Hold membership can change across source/Interpret awaits; only this scope's live state counts. */
@@ -5363,7 +5423,13 @@ export class AgentMonitorRuntime {
       if (drained.blocked) {
         // No span follows; completed retries are recorded ahead of the block.
         this.recordDrainedHistory(drainedHistory);
-        this.reportBlockedDrain(monitor, workspacePath, drained.blocked, acc);
+        this.reportBlockedDrain(
+          monitor.id,
+          sourceName,
+          workspacePath,
+          drained.blocked,
+          acc,
+        );
         return;
       }
     }
@@ -5802,28 +5868,29 @@ export class AgentMonitorRuntime {
    * time like any monitor that is not yet due.
    */
   private reportBlockedDrain(
-    monitor: MonitorDefinition,
+    monitorId: string,
+    sourceName: string,
     workspacePath: string,
     blocked: RetryDrainBlock,
     acc: TickAccumulator,
   ): void {
     if (blocked.kind === 'backoff') {
       acc.skippedMonitors.push({
-        monitorId: monitor.id,
+        monitorId,
         nextDueAt: blocked.nextAttemptAt,
       });
       return;
     }
     if (blocked.kind === 'terminal') {
       this.recordErroredHistory(
-        monitor.id,
+        monitorId,
         workspacePath,
-        monitor.frontmatter.watch.type,
+        sourceName,
         blocked.message,
       );
     }
     acc.erroredObservations.push({
-      monitorId: monitor.id,
+      monitorId,
       message: blocked.message,
     });
   }
@@ -6839,7 +6906,13 @@ export class AgentMonitorRuntime {
                 { workspacePath, monitorId: monitor.id },
                 monitor.filePath,
               );
-              this.reportBlockedDrain(monitor, workspacePath, blocked, startup);
+              this.reportBlockedDrain(
+                monitor.id,
+                monitor.frontmatter.watch.type,
+                workspacePath,
+                blocked,
+                startup,
+              );
             } else {
               await this.prepareNotifyPolicy(monitor, workspacePath, startup);
             }
