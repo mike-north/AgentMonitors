@@ -555,6 +555,10 @@ agentmonitors monitor test <path> [options]
 **Text format:**
 
 - Prints `Testing monitor "<name>" (source: <sourceName>)...`
+- A reader that closes the pipe early (`monitor test … | head`) MUST NOT crash the command: the
+  remaining output is dropped and the dry-run finishes with its usual exit status (_current_).
+- For `api-poll`, the baseline line reports the HTTP status and, except under the `status-code`
+  strategy (which never reads the body), the response size in bytes (_current_).
 - If a source reports `outcome: "no-files-matched"` (currently `file-fingerprint` when its
   scope expands to zero files), prints an error naming `watch.globs` / `watch.cwd` and does not
   establish a baseline or run the second observation.
@@ -665,7 +669,8 @@ auto-discovering the **same per-workspace socket** `doctor`/`daemon status`/`ses
 (issue #374, `resolveManualDaemonSocketPath()` — see "Socket path resolution" in §1) — no `--socket`
 flag is required to reach a daemon already running for the current workspace.
 
-Text output for daemon replies MUST render observation timestamps as ISO UTC.
+Text output MUST render observation timestamps as ISO UTC (_current_), both for daemon replies and
+for the no-daemon fallback.
 For example, `2026-01-02T03:04:05.000Z` displays the same way under
 `TZ=America/Los_Angeles`. This case is covered in
 `apps/cli/src/daemon-client-compat.integration.test.ts`.
@@ -3557,7 +3562,8 @@ with those values to recover the ID. The CLI uses `messages.postScoped`, which r
 that supports workspace-pinned posts. The compiled CLI integration tests withhold a reply past
 the IPC timeout and verify that moving the recipient to another workspace cannot duplicate the post.
 
-Both timing options require `--require-ack`. Use `events list --session <id>` to inspect a post's
+Both timing options require `--require-ack`; without it the command exits 1 with an error naming the
+option (_current_). Use `events list --session <id>` to inspect a post's
 state and `events ack --session <id> --event-ids <event-id>` to acknowledge it. Use the same
 `--socket` option for each command when targeting an explicit daemon. See
 [002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current) for the
