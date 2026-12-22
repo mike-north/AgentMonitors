@@ -1,4 +1,4 @@
-## 2026-12-22 — Commands find the project from a subdirectory and name the daemon's workspace (005 §1, §2, §9, §15; 002 §10, §12) — Closes #903
+## 2026-12-22 — Commands find the project from a subdirectory and name the daemon's workspace (005 §1, §2, §9, §15; 002 §10, §12) — Refs #903
 
 Commands that took the current directory as their workspace now take the nearest directory above it
 that is enabled or holds `.claude/monitors`, stopping at the git root. Before, `daemon stop` run in
