@@ -156,7 +156,7 @@ agentmonitors init [name] [options]
 | ------------------- | --------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[name]`            | positional (optional) | —                     | Monitor name, becomes the subdirectory name. **Omit to run the project bootstrap** instead of scaffolding one monitor.                                                                                                                             |
 | `--dir <dir>`       | option                | `.claude/monitors`    | Base directory for monitors                                                                                                                                                                                                                        |
-| `--host codex`      | option                | —                     | Bootstrap form only. Merge Codex workspace hooks and print the folder-trust step.                                                                                                                                                                  |
+| `--host codex`      | option                | —                     | Bootstrap form only. Merge Codex workspace hooks and print the next steps.                                                                                                                                                                         |
 | `--type <type>`     | option (choices)      | `file-fingerprint`    | Observation source type — `file-fingerprint`, `api-poll`, `command-poll`, `schedule`, `incoming-changes` — or a **preset**: `pr-review`, `my-prs` (see [Presets](#presets-pr-review-and-my-prs))                                                   |
 | `--enable-only`     | boolean               | —                     | Bootstrap only: enable the project and fix `.gitignore`, then stop (no monitor, no prompts)                                                                                                                                                        |
 | `--yes`             | boolean               | —                     | Bootstrap non-interactively: accept defaults and scaffold a starter monitor without prompting                                                                                                                                                      |
@@ -216,7 +216,7 @@ Runs against the current working directory. Performs, in order:
 
 **Idempotency:** re-running the bootstrap on an already-enabled project whose `.gitignore` is correct (and, for `--yes`, whose default monitor already exists) changes nothing and prints an "already set up — nothing to change" message. Exits 0.
 
-For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed, and asks the user to accept folder trust and approve workspace hooks. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
+For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed. It ends with numbered next steps, also on a re-run: start `codex` and accept folder trust, review and approve the hooks with `/hooks`, run `agentmonitors doctor`, and follow the [check without Codex](https://agentmonitors.io/docs/agent-integration#check-your-setup-without-codex). When this run created `.codex/hooks.json`, init adds it to `.gitignore`, because its commands hold machine-specific paths. For a file that already existed, it leaves `.gitignore` alone and, unless the file is already listed there, warns not to commit the AgentMon hooks. Bare `init` without `--host` ends by naming `agentmonitors init --host codex`. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
 
 **Exit codes:** exits 0 on success (including a no-op re-run). A linked worktree refusal exits non-zero. Scaffold-form duplicate errors still exit 1.
 
@@ -371,6 +371,12 @@ there are none. Current warnings:
 - **Globs match no files (issue #837):** a `file-fingerprint` monitor whose `watch.globs`, after
   `watch.ignore` and `watch.cwd`, currently match no file. Relative globs resolve against the project
   described under "Not-enabled notice". The files may simply not exist yet, so the monitor stays valid.
+- **Incoming-changes paths (issue #909):** an `incoming-changes` monitor whose `watch.paths` still
+  holds the placeholder `path/to/watch/**`, or matches no tracked file
+  ([003 §6.1](./003-source-plugins.md#61-scope)). An omitted `watch.cwd` is checked against the same
+  project. The match check stays quiet when Git cannot answer, and is skipped for user-level
+  monitors. `monitor test` prints the same warning (stderr in text output, `warnings` in JSON), and
+  `doctor` shows it on the monitor's line.
 
 - **Untouched command-poll scaffold (issue #388):** a `command-poll` monitor whose `watch.command`
   still equals the exact `init --type command-poll` default (`ls`, or the earlier
@@ -2598,7 +2604,8 @@ since opening a session is still a useful next step for a user who wants one.
 
 A `monitor:<id>` that would otherwise pass is `idle` with a `Warning:` detail when it is a
 `file-fingerprint` monitor whose globs currently match no files (issue #837, the same check as
-`validate`, resolved against the diagnosed workspace).
+`validate`, resolved against the diagnosed workspace). The `incoming-changes` paths warnings
+([§3](#3-validate--validate-monitor-files), issue #909) are shown the same way.
 
 `idle` also carries advisory warnings, whose `detail` starts with `Warning:`. They name something
 that may need attention but does not prove the diagnosed workspace's setup broken, so they never

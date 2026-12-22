@@ -73,11 +73,7 @@ import {
   type TransportStatus,
   channelRouteLabel,
 } from '../transport-health.js';
-import {
-  checkMonitors,
-  findZeroMatchGlobMonitors,
-  ZERO_MATCH_GLOB_WARNING,
-} from '../monitor-check.js';
+import { checkMonitors, findWatchTargetWarnings } from '../monitor-check.js';
 
 /**
  * A single named health check with an actionable remediation on failure.
@@ -348,7 +344,7 @@ function buildChecks(
   enabled: boolean,
   daemonRunning: boolean,
   socketPath: string,
-  zeroMatchIds: ReadonlySet<string>,
+  targetWarnings: ReadonlyMap<string, string>,
   daemonErrorMessage?: string,
 ): DoctorCheck[] {
   const hasActiveLeadSession = activeLeadSessions.length > 0;
@@ -553,6 +549,7 @@ function buildChecks(
     const name = `monitor:${monitor.id}`;
     const rollup = rollupLine(report, monitor, hasActiveLeadSession);
     const retryOutbox = retryOutboxFor(report, monitor);
+    const targetWarning = targetWarnings.get(monitor.id);
     if (!monitor.valid) {
       checks.push({
         name,
@@ -601,9 +598,7 @@ function buildChecks(
         name,
         status: 'idle',
         detail: `${
-          zeroMatchIds.has(monitor.id)
-            ? `Warning: ${ZERO_MATCH_GLOB_WARNING} `
-            : ''
+          targetWarning === undefined ? '' : `Warning: ${targetWarning} `
         }pending first observation (no daemon is running)  ${rollup}`,
         remediation: pendingObservationRemediation(monitor.id),
       });
@@ -614,13 +609,13 @@ function buildChecks(
         detail: `never observed  ${rollup}`,
         remediation: NEVER_OBSERVED_REMEDIATION,
       });
-    } else if (zeroMatchIds.has(monitor.id)) {
+    } else if (targetWarning !== undefined) {
       // Advisory like the other `Warning:` checks: the files may not exist
       // yet, so it is not green but does not fail the run (005 §15).
       checks.push({
         name,
         status: 'idle',
-        detail: `Warning: ${ZERO_MATCH_GLOB_WARNING}  ${rollup}`,
+        detail: `Warning: ${targetWarning}  ${rollup}`,
       });
     } else {
       checks.push({ name, status: 'pass', detail: rollup });
@@ -1691,11 +1686,9 @@ export const doctorCommand = new Command('doctor')
           state.enabled,
           daemonRunning,
           socketPath,
-          new Set(
-            await findZeroMatchGlobMonitors(
-              (await checkMonitors(monitorsDir)).monitors,
-              workspace,
-            ),
+          await findWatchTargetWarnings(
+            (await checkMonitors(monitorsDir)).monitors,
+            workspace,
           ),
           daemonErrorMessage,
         );

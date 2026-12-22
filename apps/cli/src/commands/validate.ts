@@ -1,10 +1,9 @@
 import { Command, Option } from 'commander';
 import {
   checkMonitors,
-  findZeroMatchGlobMonitors,
+  findWatchTargetWarnings,
   monitorIdFromPath,
   oldSourceScopeShapeHint,
-  ZERO_MATCH_GLOB_WARNING,
 } from '../monitor-check.js';
 import {
   noteIfMonitoringDisabled,
@@ -57,12 +56,11 @@ export const validateCommand = new Command('validate')
       }
     }
     // User-level monitors have no one project to resolve globs against.
-    const zeroMatchIds =
-      workspace === undefined
-        ? []
-        : await findZeroMatchGlobMonitors(validMonitors, workspace);
-    for (const id of zeroMatchIds) {
-      warnings.push({ id, warning: ZERO_MATCH_GLOB_WARNING });
+    for (const [id, warning] of await findWatchTargetWarnings(
+      validMonitors,
+      workspace,
+    )) {
+      warnings.push({ id, warning });
     }
 
     // Duplicate folder-derived ids are a tree-level correctness error (SP2),

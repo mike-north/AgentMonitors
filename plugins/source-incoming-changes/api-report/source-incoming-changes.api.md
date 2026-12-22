@@ -8,6 +8,9 @@
 export type ChangeKind = 'created' | 'modified' | 'deleted' | 'descoped';
 
 // @public
+export function hasIncomingChangesMatches(config: Record<string, unknown>, workspacePath?: string): boolean | undefined;
+
+// @public
 export type JsonSchema = Record<string, unknown>;
 
 // @public

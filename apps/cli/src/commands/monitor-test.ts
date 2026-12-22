@@ -30,6 +30,7 @@ import {
   parseIntegerOptions,
 } from '../integer-option.js';
 import { resolveMonitorFile } from '../validation.js';
+import { watchTargetWarning } from '../monitor-check.js';
 import { appendErrorHints } from '../command-hints.js';
 import { monitorRetryCommand } from './monitor-retry.js';
 import { renderToon, resolveFormat } from '../toon-format.js';
@@ -429,6 +430,7 @@ async function handleStatefulSource(
   json: boolean,
   context: ObservationContext,
   baselineExecution?: ObservationExecution,
+  targetWarnings: string[] = [],
 ): Promise<void> {
   if (!json) {
     if (baselineExecution) printExecution(baselineExecution);
@@ -471,7 +473,7 @@ async function handleStatefulSource(
       source.name,
       true,
       secondObservations,
-      secondResult.warnings ?? [],
+      [...targetWarnings, ...(secondResult.warnings ?? [])],
       baselineExecution,
     );
     return;
@@ -571,6 +573,17 @@ monitorTestCommand
     try {
       const workspacePath = configRootForMonitorFile(filePath);
       let context: ObservationContext = { now: new Date(), workspacePath };
+      // incoming-changes only: a file-fingerprint dry-run already fails on a
+      // zero-match scope. Printed first so a later failure cannot hide it.
+      const pathsWarning =
+        source.name === 'incoming-changes'
+          ? await watchTargetWarning(
+              result.monitor.frontmatter.watch,
+              workspacePath,
+            )
+          : undefined;
+      const targetWarnings = pathsWarning === undefined ? [] : [pathsWarning];
+      if (!json) printWarnings(targetWarnings);
       const firstResult = await source.observe(monitorWatchConfig, context);
       const observations = firstResult.observations;
       context = {
@@ -615,6 +628,7 @@ monitorTestCommand
           json,
           context,
           firstResult.execution,
+          targetWarnings,
         );
       } else if (json) {
         printJsonResult(

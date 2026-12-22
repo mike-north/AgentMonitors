@@ -34,7 +34,18 @@ npm install -g agentmonitors
 This puts the `agentmonitors` binary on your `PATH`. (Use `npx agentmonitors --help` to try it
 without a global install.)
 
-### 2. Add the Claude Code plugin
+### 2. Enable monitoring in your project
+
+Monitoring is **off by default** and turned on per project. In your project directory, run:
+
+```bash
+agentmonitors init --enable-only
+```
+
+This writes `.claude/agentmonitors.local.md` (per-developer, not committed) and updates
+`.gitignore`. Without it, Agent Monitors stays dormant.
+
+### 3. Add the Claude Code plugin
 
 In Claude Code, add this repo as a plugin marketplace and install the plugin:
 
@@ -52,26 +63,13 @@ for setup and shared-daemon details.
 
 ## Use it
 
-### Enable monitoring in a project
+### Or ask Claude to set it up
 
-Monitoring is **off by default** and turned on per project. The quickest way is to ask Claude:
+With the plugin installed, you can ask Claude:
 
 > "Set up Agent Monitors in this project."
 
-That runs the bundled **`setup-monitors`** skill, which walks you through it. To do it by hand,
-create a gitignored opt-in file with a small frontmatter block:
-
-```bash
-mkdir -p .claude
-cat > .claude/agentmonitors.local.md <<'EOF'
----
-enabled: true
----
-EOF
-```
-
-Make sure your `.gitignore` covers `.claude/*.local.*` (this file is per-developer, not committed).
-Without it, Agent Monitors stays dormant.
+That runs the bundled **`setup-monitors`** skill, which walks you through it.
 
 ### Author your first monitor
 
@@ -94,9 +92,17 @@ watch:
   globs:
     - '*.config.ts'
     - 'tsconfig.json'
+urgency: high # sends the text below mid-session; `normal` (the default) sends only a generic reminder
 ---
 Config files changed. Review the diff, check whether it affects build output
 or dependencies, and update any documentation that references the changed config.
+```
+
+If your project has no file matching those globs, create one, or `validate` warns that there is
+nothing to watch:
+
+```bash
+[ -f tsconfig.json ] || echo '{}' > tsconfig.json
 ```
 
 The monitor's **ID is its folder name** (`my-first-monitor`) — or the filename for a flat monitor. A

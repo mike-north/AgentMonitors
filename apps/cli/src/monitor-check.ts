@@ -13,6 +13,7 @@ import {
   type ScanResult,
 } from '@agentmonitors/core';
 import { hasFileFingerprintMatches } from '@agentmonitors/source-file-fingerprint';
+import { hasIncomingChangesMatches } from '@agentmonitors/source-incoming-changes';
 import { registerCoreSources } from './sources.js';
 
 const MONITOR_FILE_NAME = 'MONITOR.md';
@@ -20,6 +21,16 @@ const MONITOR_FILE_NAME = 'MONITOR.md';
 /** Advisory for a file-fingerprint monitor that currently matches nothing. */
 export const ZERO_MATCH_GLOB_WARNING =
   'watch.globs match no files, so there is nothing to detect changes in. Check watch.globs, watch.ignore and watch.cwd.';
+
+/** The `paths` entry an unedited incoming-changes scaffold can carry. */
+const INCOMING_PLACEHOLDER_PATH = 'path/to/watch/**';
+
+/** Advisory for an incoming-changes monitor with the placeholder path. */
+export const PLACEHOLDER_PATHS_WARNING = `watch.paths is still the scaffold placeholder '${INCOMING_PLACEHOLDER_PATH}'. Replace it with the paths you want to watch.`;
+
+/** Advisory for an incoming-changes monitor matching no tracked file. */
+export const ZERO_MATCH_PATHS_WARNING =
+  'watch.paths match no tracked file, so there is nothing to report changes in. Paths are Git pathspecs relative to watch.cwd (when omitted, the directory the daemon runs in). Check watch.paths, watch.branch and watch.cwd.';
 
 type ParsedMonitor = ScanResult['monitors'][number];
 type ParseError = ScanResult['errors'][number];
@@ -182,24 +193,52 @@ export async function checkMonitors(
   };
 }
 
-/** Ids of valid file-fingerprint monitors that currently match no files. */
-export async function findZeroMatchGlobMonitors(
+/**
+ * Warnings for valid monitors whose watch target cannot currently report
+ * anything, keyed by monitor id. Without a `workspacePath` (user-level
+ * monitors) only the checks that need no files run.
+ */
+export async function findWatchTargetWarnings(
   monitors: readonly ParsedMonitor[],
-  workspacePath: string,
-): Promise<string[]> {
-  const ids: string[] = [];
+  workspacePath: string | undefined,
+): Promise<Map<string, string>> {
+  const warnings = new Map<string, string>();
   for (const { monitor } of monitors) {
-    if (monitor.frontmatter.watch.type !== 'file-fingerprint') continue;
-    const { type: _type, ...watchConfig } = monitor.frontmatter.watch;
-    try {
-      if (!(await hasFileFingerprintMatches(watchConfig, workspacePath))) {
-        ids.push(monitor.id);
-      }
-    } catch {
-      // An unreadable match is not evidence of an empty one; the tick reports it.
-    }
+    const warning = await watchTargetWarning(
+      monitor.frontmatter.watch,
+      workspacePath,
+    );
+    if (warning !== undefined) warnings.set(monitor.id, warning);
   }
-  return ids;
+  return warnings;
+}
+
+/** The {@link findWatchTargetWarnings} check for one monitor's `watch` block. */
+export async function watchTargetWarning(
+  watch: ParsedMonitor['monitor']['frontmatter']['watch'],
+  workspacePath: string | undefined,
+): Promise<string | undefined> {
+  const { type, ...watchConfig } = watch;
+  try {
+    if (type === 'file-fingerprint') {
+      return workspacePath !== undefined &&
+        !(await hasFileFingerprintMatches(watchConfig, workspacePath))
+        ? ZERO_MATCH_GLOB_WARNING
+        : undefined;
+    }
+    if (type !== 'incoming-changes') return undefined;
+    const paths = watchConfig['paths'];
+    if (Array.isArray(paths) && paths.includes(INCOMING_PLACEHOLDER_PATH)) {
+      return PLACEHOLDER_PATHS_WARNING;
+    }
+    return workspacePath !== undefined &&
+      hasIncomingChangesMatches(watchConfig, workspacePath) === false
+      ? ZERO_MATCH_PATHS_WARNING
+      : undefined;
+  } catch {
+    // An unreadable match is not evidence of an empty one; the tick reports it.
+    return undefined;
+  }
 }
 
 /**
