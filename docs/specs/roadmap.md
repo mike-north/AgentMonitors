@@ -342,8 +342,9 @@ Interpret → Deliver → [React]`:
 ### G23 — One daemon per user (P1)
 
 - **Current:** each workspace path (every repository and worktree) gets its own daemon, which stops
-  itself after `--reap-after-ms` with no active session; a headless session that goes dormant loses
-  its monitoring (issue #808).
+  itself after `--reap-after-ms` with no active session. A headless session stays active while its
+  consumer lists or acknowledges its events; one that polls less often than the dormancy threshold,
+  or never, goes dormant and loses its monitoring once the daemon reaps (issue #808).
 - **Target:** one per-user daemon hosting many workspaces; hooks start it only when none answers,
   behind a startup lock and a backoff read from a record of the 10 latest start attempts; idle handling
   per workspace instead of per process ([002 §10.8](./002-runtime-delivery.md)).
