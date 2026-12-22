@@ -145,6 +145,12 @@ export function spawnDetachedDaemon(
         logFd === undefined ? 'ignore' : ['ignore', logFd, logFd, 'ignore'],
       env: {
         ...process.env,
+        // A monitor command can start this daemon. The command's ownership
+        // marks must stop here, or the next restart sweep of the daemon that
+        // ran the command would take this one for a leftover and kill it
+        // (008 §4.2).
+        AGENTMONITORS_COMMAND_LIFE: undefined,
+        AGENTMONITORS_COMMAND_ROLE: undefined,
         AGENTMONITORS_DB: options.db,
         AGENTMONITORS_SOCKET: options.socket,
       },
