@@ -2526,7 +2526,8 @@ Each `monitor:<id>` line embeds the per-monitor rollup (below).
 
 A valid monitor with no observation history and no other finding is `idle` when no daemon is
 running and no lead session is active: the detail starts `pending first observation (no daemon is running)` and the remediation
-says nothing is wrong yet and how to get the first observation. With a daemon running it is `fail`
+says nothing is wrong yet and how to get the first observation. A pending `file-fingerprint` monitor
+whose globs match no files keeps that state, with its detail prefixed by the `Warning:` zero-match note. With a daemon running it is `fail`
 (`never observed`), and likewise with an active lead session and no daemon. A pending monitor alone never makes `doctor` exit 1.
 
 **Verdict and legend (text output, issue #841).** The report ends with three lines: a legend
