@@ -1063,6 +1063,16 @@ emissions from a bare schedule. `libs/core/src/runtime/monitor-cadence.test.ts` 
 fractional defaults in acquisition and explain output. `apps/cli/src/source-cadence.type-test.ts`
 checks that consumers can pass `resolveMonitorCadence` directly to `Array.map`.
 
+The daemon checks for due monitors once per poll interval (`daemon run --poll-ms`, default 30
+seconds), so a pull monitor's effective cadence is its interval rounded up to a whole number of
+polls: `ceil(interval / poll) * poll`. A 45-second interval under a 30-second poll runs every 60
+seconds. The daemon does not shorten its tick for a monitor. Instead, whenever the effective cadence
+is longer than the interval, it **MUST** report it: in its start output, with one restart command
+polling at the shortest such interval, and in the doctor report it serves, where `nextDueAt` is the
+last acquisition plus the effective cadence. Sources with `watch()` pace their own
+pulls (§2.3) and are not limited. Covered by `monitor-cadence.test.ts` and
+`apps/cli/src/commands/daemon-lifecycle.integration.test.ts`.
+
 #### Clock steps back (_current_)
 
 Stored instants use the system clock, which can step back: a time server corrects a fast clock, or a
@@ -3810,6 +3820,21 @@ over-limit `--socket` should treat the substituted path as workspace-identified 
 candidate string, not by the workspace it was invoked from.
 
 Verified: `apps/cli/src/daemon-ipc.ts` — `resolveSocketPath()`, `ResolveSocketPathOptions`.
+
+**Enabling under a running daemon (_current_, issue #857):** a daemon started before its workspace
+was enabled listens on the global socket, which the enabled workspace's commands no longer resolve
+to. The `status` reply names the observed workspace, and `init`, `daemon run`, `daemon status` and
+`daemon stop` report a live global-socket daemon for this workspace with the command that stops it.
+Nothing is stopped or migrated automatically. An `AGENTMONITORS_SOCKET` override skips the check.
+A daemon from a release without `workspacePath` in its reply is not matched.
+
+The `status` reply also names the database the daemon opened (`dbPath`). When the pre-enable daemon
+has the database a new `daemon run` would open (`AGENTMONITORS_DB` set, no `AGENTMONITORS_SOCKET`),
+`daemon run` **MUST** refuse with exit 1: two daemons would tick one database. When the two databases
+differ, which is the usual case, `daemon run` warns and starts. **Both daemons then run the
+workspace's monitors, so `command-poll` commands execute twice** until the old daemon is stopped or
+idle-reaps. A session hook's daemon boot sets `AGENTMONITORS_SOCKET` and so skips this check; it
+opens the per-workspace database. The check's IPC requests time out after 500ms each.
 
 ### 10.4 IPC wire protocol
 

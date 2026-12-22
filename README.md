@@ -149,10 +149,14 @@ You don't need an agent to use the watcher. The daemon and query commands work o
 for scripts, CI, or just seeing what changed:
 
 ```bash
-agentmonitors daemon run      # long-running: tick on an interval and serve queries
+agentmonitors daemon run --reap-after-ms 0   # long-running: tick on an interval and serve queries
 agentmonitors daemon once     # single tick (good for CI / cron)
 agentmonitors events list --session <session-id> --unread   # inspect a session's pending events
 ```
+
+By default the daemon stops itself after 5 minutes with no agent session or channel attached (the
+_idle reap_), so standalone use needs `--reap-after-ms 0` to keep it up. It also polls every 30
+seconds: for a monitor with a shorter `interval`, pass a matching `--poll-ms`.
 
 To keep a daemon running under systemd or launchd, see
 [Run a persistent daemon](https://agentmonitors.io/docs/persistent-daemon).

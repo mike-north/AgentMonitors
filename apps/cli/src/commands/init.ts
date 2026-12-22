@@ -10,6 +10,10 @@ import { readLocalState } from '../local-state.js';
 import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
 import { validateCommand } from './validate.js';
+import {
+  describePreEnableDaemon,
+  findPreEnableDaemon,
+} from '../pre-enable-daemon.js';
 
 const yaml = String.raw;
 const md = String.raw;
@@ -1383,6 +1387,11 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
       scaffoldedType = choice.type;
     }
   }
+
+  // Enabling moves this workspace's commands to a per-workspace socket, so a
+  // daemon already running for it would otherwise be left behind.
+  const stray = await findPreEnableDaemon(cwd);
+  if (stray) console.log(describePreEnableDaemon(stray));
 
   const nothingChanged =
     enableStatus === 'already-enabled' &&

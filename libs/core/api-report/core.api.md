@@ -419,6 +419,11 @@ export interface DoctorMonitorRollup {
     materializationRetries?: MaterializationRetrySummary;
     neverObserved: boolean;
     nextDueAt?: Date;
+    pollLimit?: {
+        intervalMs: number;
+        pollMs: number;
+        effectiveMs: number;
+    };
     sourceHealth?: SourceHealthProblem;
     // (undocumented)
     sourceName: string;
@@ -441,6 +446,7 @@ export interface DoctorReportInput {
     historyLimit?: number;
     monitorsDir: string;
     now?: Date;
+    pollMs?: number;
     workspacePath: string;
 }
 

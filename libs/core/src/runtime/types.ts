@@ -664,6 +664,13 @@ export interface DoctorMonitorRollup {
    */
   cadence: string;
   /**
+   * Present only when the poll loop makes this monitor's effective cadence
+   * longer than its interval: {@link DoctorReportInput.pollMs} is longer than
+   * the interval, or does not divide it. `effectiveMs` is the interval rounded
+   * up to a whole number of polls, and `nextDueAt` and `due` follow it.
+   */
+  pollLimit?: { intervalMs: number; pollMs: number; effectiveMs: number };
+  /**
    * Timestamp of the most recent materialized event for this monitor in the
    * report's workspace; `undefined` when nothing has materialized.
    */
@@ -713,6 +720,11 @@ export interface DoctorReportInput {
   now?: Date;
   /** Observation-history rows to inspect per monitor when detecting activity. Default `1`. */
   historyLimit?: number;
+  /**
+   * The observing daemon's poll interval in milliseconds, when one is running.
+   * An interval monitor cannot be observed more often than this (002 §2.1).
+   */
+  pollMs?: number;
 }
 
 /**
