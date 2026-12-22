@@ -426,6 +426,13 @@ recovery work.
 
 Proven through real processes by `apps/cli/src/commands/delivery-liveness.integration.test.ts`.
 
+### 4.1.2 Visible daemons (current — #857)
+
+A daemon left on the global socket by enabling its workspace is reported with its stop command
+([002 §10.3](./002-runtime-delivery.md#103-socket-path-resolution)). `daemon stop` with nothing
+listening is a success, and a hand-started daemon still idle-reaps unless `--reap-after-ms 0`
+([005 §9](./005-cli-reference.md)).
+
 ### 4.2 The restart sweep (current Linux and macOS cleanup for command-poll; adjacent hygiene remains target — #426)
 
 Before its first tick, the daemon reconciles command work from dead previous lives in its

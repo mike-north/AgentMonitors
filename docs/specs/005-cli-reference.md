@@ -214,6 +214,10 @@ Runs against the current working directory. Performs, in order:
 4. **Validate.** When a monitor was scaffolded, runs the `validate` command in-process against the monitors directory and prints its result.
 5. **Summarize.** Prints a "what happens next + how to verify" summary: automatic startup is conditioned on the Claude Code plugin being present ("If you're using the AgentMon Claude Code plugin, monitoring starts automatically the next time you open a Claude Code session"), with the manual `agentmonitors daemon run <dir> --detach` alternative stated on the very next line for any other host or bare-terminal setup (issue #338 item 3 — the prior unconditional "starts automatically" phrasing overpromised outside Claude Code; the `--detach` form is named rather than a bare `daemon run` so a reader who follows the line literally gets a backgrounded daemon instead of an occupied terminal, issue #389 P1 — see [§9.2](#92-daemon-run--continuous-loop)); a one-shot `daemon once` check; a pointer to `agentmonitors doctor` as the health-check next step (issue #331 — `doctor` is otherwise undiscoverable outside `--help`); and — when a monitor was created — how to verify it fires: `monitor test` for a dry-run, and `agentmonitors verify <name> --dir <dir>` (with `--manual` for any non-`file-fingerprint` type) as the real, CLI-only, one-command proof that it delivers end-to-end ([§16](#16-verify--prove-a-monitor-delivers-end-to-end)). The `setup-monitors` skill's "Verify It Fires" section is still named as a plugin-only supplement, never the sole pointer — a no-plugin/no-docs CLI user must not dead-end there (issue #408). The idempotent "nothing to change" re-run summary carries the same `doctor` pointer.
 
+**Running daemon:** when a daemon started before the project was enabled still observes this
+workspace on the global socket, the bootstrap prints a warning naming its pid and the exact
+`agentmonitors daemon stop --socket <path>` command (002 §10.3). This includes a no-op re-run.
+
 **Idempotency:** re-running the bootstrap on an already-enabled project whose `.gitignore` is correct (and, for `--yes`, whose default monitor already exists) changes nothing and prints an "already set up — nothing to change" message. Exits 0.
 
 For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed, and asks the user to accept folder trust and approve workspace hooks. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
@@ -1349,6 +1353,18 @@ uses) rather than the bare global default. This is what makes a directly-invoked
 Getting Started guide's own documented usage, with no flags beyond `[monitorsDir]` — agree with
 `doctor`, `session open`/`list`, and `daemon status` about the workspace's durable state.
 
+**Short intervals:** a pull monitor cannot be observed more often than `--poll-ms`. After its first tick with
+monitors, the daemon prints one warning per monitor whose interval is shorter, naming the effective cadence
+and the `--poll-ms` value that honors it (002 §2.1). `--detach` prints the same warnings in the
+calling terminal.
+
+**Idle reap:** a hand-started daemon with no session and no attached channel stops itself after
+`--reap-after-ms` (default 300000, 5 minutes). For standalone use without agent sessions, pass
+`--reap-after-ms 0`.
+
+**Pre-enable daemon:** if a daemon for this enabled workspace still answers on the global socket,
+`daemon run` warns on stderr with the command that stops it, then starts (002 §10.3).
+
 **Startup check:** refuses to start if another daemon is already listening at the resolved socket path (exits with error message and code 1). This check runs before `--detach` backgrounds anything, so `--detach` can never spawn a second daemon onto a bound socket.
 
 **Background mode (`--detach`, issue #389 P1):** without it the daemon runs in the foreground and
@@ -1436,6 +1452,11 @@ queries status via the socket. Otherwise falls back to calling
 `createRuntime(resolveWorkspaceDbPath(...)).status()` in-process against the same per-workspace
 database `doctor` would read.
 
+In an enabled workspace, a daemon for the same workspace still answering on the global socket
+(started before the workspace was enabled) is reported: a warning line with the stop command in text
+output, and `preEnableDaemon: { socketPath, pid }` in JSON. The live daemon's reply also carries
+`workspacePath`, the workspace it observes, which this match uses.
+
 **Text output** (when a daemon is actually running — `pid`/`Reaping` are omitted from the in-process
 fallback, which has no OS process or reap window of its own to report):
 
@@ -1483,7 +1504,12 @@ agentmonitors daemon stop [--socket <path>]
 | ----------------- | ------ | ---------------- | -------------------------------------- |
 | `--socket <path>` | string | resolved default | Unix domain socket path for the daemon |
 
-Resolves the socket the same workspace-aware way `daemon status` does (issue #335). Sends a `stop` message to the daemon over the socket. Prints `AgentMon daemon stopping.` on success. On error, calls `reportError` to stderr and exits 1.
+Resolves the socket the same workspace-aware way `daemon status` does (issue #335). Sends a `stop` message to the daemon over the socket. Prints `AgentMon daemon stopping.` on success.
+
+When nothing listens there (no socket file, or one left by a dead daemon) it prints
+`No daemon running.` and exits 0. Without `--socket`, in an enabled workspace it also warns about a
+daemon for the workspace still on the global socket (§9.3); if that is the only daemon found, it
+exits 1 because one is still running. Any other error goes to stderr with exit 1.
 
 ---
 
@@ -2755,6 +2781,11 @@ carrying `--workspace` before `--` when it differs from the invoking directory; 
 `--dir`).
 See `monitor retry` (§6). Explain lists bounded safe retry metadata (record id, status, attempts,
 next/update times, and the control-stripped error) but never the captured envelope or payload.
+
+When the daemon that answers polls less often than a pull monitor's interval, that monitor's
+**cadence** reads `every 5s (effective every 30s: daemon poll interval; fix with daemon run
+--poll-ms 5000)`, **next-due** follows the poll interval, and JSON adds
+`pollLimit: { intervalMs, pollMs }`. With no daemon running there is no poll interval to report.
 
 A monitor with an outstanding dropped observation (002 §2, "Admission outcomes when the outbox
 cannot retain a suffix": its retry suffix could not be retained, a debounce or rollup hold

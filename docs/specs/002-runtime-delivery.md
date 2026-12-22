@@ -995,6 +995,14 @@ emissions from a bare schedule. `libs/core/src/runtime/monitor-cadence.test.ts` 
 fractional defaults in acquisition and explain output. `apps/cli/src/source-cadence.type-test.ts`
 checks that consumers can pass `resolveMonitorCadence` directly to `Array.map`.
 
+The daemon checks for due monitors once per poll interval (`daemon run --poll-ms`, default 30
+seconds), so it cannot acquire a pull monitor more often than that. It does not shorten its tick for
+a shorter monitor interval. Instead it **MUST** report the effective cadence: in its start output,
+naming the `--poll-ms` value that honors the interval, and in the doctor report it serves, where
+`nextDueAt` is the last acquisition plus the poll interval. Sources with `watch()` pace their own
+pulls (§2.3) and are not limited. Covered by `monitor-cadence.test.ts` and
+`apps/cli/src/commands/daemon-lifecycle.integration.test.ts`.
+
 ### 2.2 Cron scheduling
 
 On each scheduling check a cron monitor can acquire in the current matching minute. The runtime
@@ -3518,6 +3526,13 @@ over-limit `--socket` should treat the substituted path as workspace-identified 
 candidate string, not by the workspace it was invoked from.
 
 Verified: `apps/cli/src/daemon-ipc.ts` — `resolveSocketPath()`, `ResolveSocketPathOptions`.
+
+**Enabling under a running daemon (_current_, issue #857):** a daemon started before its workspace
+was enabled listens on the global socket, which the enabled workspace's commands no longer resolve
+to. The `status` reply names the observed workspace, and `init`, `daemon run`, `daemon status` and
+`daemon stop` report a live global-socket daemon for this workspace with the command that stops it.
+Nothing is stopped or migrated automatically. An `AGENTMONITORS_SOCKET` override skips the check.
+A daemon from a release without `workspacePath` in its reply is not matched.
 
 ### 10.4 IPC wire protocol
 

@@ -3254,19 +3254,39 @@ export class AgentMonitorRuntime {
       // validation diagnostic and leave its due time unknown until correction.
       // Valid scopes retain the existing scheduler and its timezone diagnostic;
       // unrelated scheduling failures are not swallowed by this boundary.
-      const schedule =
-        scopeErrors.length === 0 && !invalidNotifyIds.has(monitor.id)
-          ? this.scheduleForMonitor(
-              monitor,
-              now,
-              monitorAcquisition(
-                this.store,
-                workspacePath,
-                monitor.id,
-                this.targetAcquisitionKey(monitor),
-              )?.attempted_at_ms,
-            )
-          : undefined;
+      const schedulable =
+        scopeErrors.length === 0 && !invalidNotifyIds.has(monitor.id);
+      const lastAttemptMs = schedulable
+        ? monitorAcquisition(
+            this.store,
+            workspacePath,
+            monitor.id,
+            this.targetAcquisitionKey(monitor),
+          )?.attempted_at_ms
+        : undefined;
+      let schedule = schedulable
+        ? this.scheduleForMonitor(monitor, now, lastAttemptMs)
+        : undefined;
+      // A watcher paces its own pulls, so the poll loop does not limit it.
+      let pollLimit: DoctorMonitorRollup['pollLimit'];
+      if (schedule && input.pollMs !== undefined && !source?.watch) {
+        const cadence = this.cadenceForMonitor(monitor);
+        if (cadence.kind === 'interval' && cadence.intervalMs < input.pollMs) {
+          pollLimit = {
+            intervalMs: cadence.intervalMs,
+            pollMs: input.pollMs,
+          };
+          const nextMs =
+            lastAttemptMs === undefined
+              ? now.getTime()
+              : lastAttemptMs + input.pollMs;
+          schedule = {
+            ...schedule,
+            due: now.getTime() >= nextMs,
+            nextDueAt: new Date(Math.min(nextMs, 8.64e15)),
+          };
+        }
+      }
       const validationErrors = scopeErrors;
       const valid = validationErrors.length === 0;
       if (!valid) invalidCount += 1;
@@ -3329,6 +3349,7 @@ export class AgentMonitorRuntime {
         due: valid && (schedule?.due ?? false),
         ...(nextDueAt ? { nextDueAt } : {}),
         cadence: describeCadence(this.cadenceForMonitor(monitor)),
+        ...(pollLimit ? { pollLimit } : {}),
         ...(lastEventAt ? { lastEventAt } : {}),
         delivery,
         ...(materializationRetries ? { materializationRetries } : {}),
