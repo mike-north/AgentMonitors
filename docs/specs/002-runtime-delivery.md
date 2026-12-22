@@ -336,6 +336,10 @@ Rules for the render-then-diff step:
 > suppression end-to-end through a tick). The optional **Interpret** stage that `prose` invokes
 > remains **target** ([§1.1.8](#118-interpret-a-cheap-agentic-digest-via-the-users-own-ai-tool), G14).
 
+_Current_ (issue #868): both transform languages load and run in the built CLI and in the built ESM
+and CommonJS core, not only under a test runner's module interop. Verified:
+`apps/cli/src/commands/jq-transform.integration.test.ts`.
+
 A monitor's author **MAY** declare the **payload form** — the shape of what the Shape/Deliver pipeline
 hands the recipient. The four forms are:
 
