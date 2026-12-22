@@ -47,8 +47,8 @@ function samePath(a: string, b: string): boolean {
 }
 
 /**
- * Raw `--workspace <path>` arguments when the workspace is not the one a
- * workspace-scoped command defaults to here (005 §1). Quoting belongs
+ * Raw `--workspace <path>` arguments unless the workspace is the current
+ * directory and also what a workspace-scoped command defaults to here (005 §1). Quoting belongs
  * to the command builder so every value is escaped exactly once.
  *
  * Workspace keys are the `path.resolve()` spelling and commands default from
@@ -56,7 +56,10 @@ function samePath(a: string, b: string): boolean {
  * different workspace and must be carried.
  */
 export function workspaceFlags(workspacePath: string): string[] {
-  return path.resolve(workspacePath) === findWorkspaceRoot()
+  const cwd = path.resolve(process.cwd());
+  // Omit only when the cwd is both the workspace and what a command run here
+  // would find; an unmarked cwd below a project defaults to that project.
+  return path.resolve(workspacePath) === cwd && findWorkspaceRoot() === cwd
     ? []
     : ['--workspace', workspacePath];
 }

@@ -28,7 +28,6 @@ import {
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import {
   diagnoseHookDeliveryClient,
-  daemonStatusClient,
   doctorReportClient,
   doctorReportInProcess,
   listWatchClient,
@@ -1705,11 +1704,6 @@ export const doctorCommand = new Command('doctor')
               .map((session) => session.id),
           ]),
         ];
-        // What the answering daemon observes for. A failed lookup leaves the
-        // check silent about it rather than failing the diagnosis.
-        const daemonStatus = daemonRunning
-          ? await daemonStatusClient(socketPath).catch(() => undefined)
-          : undefined;
         const checks = buildChecks(
           report,
           activeLeadSessions,
@@ -1723,7 +1717,7 @@ export const doctorCommand = new Command('doctor')
             ),
           ),
           daemonErrorMessage,
-          daemonStatus?.workspacePath,
+          daemonRunning ? report.daemonWorkspacePath : undefined,
         );
         const codexHome = process.env['CODEX_HOME'];
         checks.push(
