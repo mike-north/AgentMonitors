@@ -58,6 +58,8 @@ export interface VerifyResult {
   monitorId: string;
   stages: Stage[];
   failure?: { kind: FailureKind; message: string };
+  /** Advisories about the monitor; they never change the verdict. */
+  warnings?: { id: string; warning: string }[];
   additionalContext?: string;
   daemonStderr?: string;
   elapsedMs: number;
@@ -93,6 +95,12 @@ export function renderVerifyText(result: VerifyResult): string {
   }
   lines.push('');
   const seconds = (result.elapsedMs / 1000).toFixed(1);
+  if (result.warnings && result.warnings.length > 0) {
+    for (const { warning } of result.warnings) {
+      lines.push(`Warning: ${warning}`);
+    }
+    lines.push('');
+  }
   if (result.ok) {
     lines.push(`PASS  ${result.monitorId} delivers end-to-end (${seconds}s)`);
     if (result.additionalContext) {
@@ -138,6 +146,7 @@ export function renderVerifyJson(result: VerifyResult): string {
       monitorId: result.monitorId,
       stages: result.stages,
       failure: result.failure ?? null,
+      warnings: result.warnings ?? [],
       channelRoute: result.channelRoute ?? null,
       additionalContext: result.additionalContext ?? null,
       daemonStderr: result.daemonStderr ?? null,

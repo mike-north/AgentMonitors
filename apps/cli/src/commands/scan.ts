@@ -3,7 +3,7 @@ import {
   noteIfMonitoringDisabled,
   workspaceForMonitorsPath,
 } from '../enable-notice.js';
-import { checkMonitors } from '../monitor-check.js';
+import { checkMonitors, collectMonitorWarnings } from '../monitor-check.js';
 import { requireDirectory } from '../validation.js';
 import { renderToon, resolveFormat } from '../toon-format.js';
 
@@ -22,7 +22,9 @@ export const scanCommand = new Command('scan')
 
     const result = await checkMonitors(dir);
     const errors = [...result.parseErrors, ...result.scopeErrors];
-    noteIfMonitoringDisabled(workspaceForMonitorsPath(dir));
+    const workspace = workspaceForMonitorsPath(dir);
+    const warnings = await collectMonitorWarnings(result, workspace);
+    noteIfMonitoringDisabled(workspace);
 
     // Make the exit code meaningful for `scan && next-step` scripts (issue #420
     // P4): non-zero ONLY for a genuine problem — anything `validate` rejects. A
@@ -48,7 +50,7 @@ export const scanCommand = new Command('scan')
           error: e.error,
         })),
         duplicateIds: result.duplicateIds,
-        warnings: result.warnings,
+        warnings,
       };
       if (format === 'json') {
         console.log(JSON.stringify(output, null, 2));
@@ -99,9 +101,9 @@ export const scanCommand = new Command('scan')
       }
     }
 
-    if (result.warnings.length > 0) {
+    if (warnings.length > 0) {
       console.log('\nWarnings:');
-      for (const w of result.warnings) {
+      for (const w of warnings) {
         console.log(`  ${w.id}: ${w.warning}`);
       }
     }

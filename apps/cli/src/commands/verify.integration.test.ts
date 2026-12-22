@@ -34,7 +34,14 @@ import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  onTestFinished,
+} from 'vitest';
 import {
   createDb,
   RuntimeStore,
@@ -1988,4 +1995,76 @@ globalThis.setTimeout = (callback, ms, ...args) =>
       rmSync(socketDir, { recursive: true, force: true });
     }
   }, 90_000);
+});
+
+describe('agentmonitors verify with globs that match no files (#905)', () => {
+  interface Report {
+    ok: boolean;
+    warnings: { id: string; warning: string }[];
+  }
+
+  function project(glob: string): string {
+    const ws = mkdtempSync(path.join(tmpdir(), 'verify-zero-match-'));
+    mkdirSync(path.join(ws, 'src'));
+    writeFileSync(path.join(ws, 'src', 'a.ts'), 'a', 'utf-8');
+    writeMonitor(
+      ws,
+      'typo',
+      `name: Typo\nwatch:\n  type: file-fingerprint\n  globs:\n    - '${glob}'\n  interval: '1s'\nurgency: normal`,
+    );
+    return ws;
+  }
+
+  it('passes with a warning before the verdict', () => {
+    const ws = project('srcc/**/*.ts');
+    onTestFinished(() => {
+      rmSync(ws, { recursive: true, force: true });
+    });
+
+    const result = run(['verify', 'typo', '--workspace', ws], ws);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toMatch(
+      /^Warning: watch\.globs matched none of the project's files.*scratch file was created only for this test.*\n\nPASS /m,
+    );
+  });
+
+  it('carries the warning in the JSON warnings array', () => {
+    const ws = project('srcc/**/*.ts');
+    onTestFinished(() => {
+      rmSync(ws, { recursive: true, force: true });
+    });
+
+    const result = run(
+      ['verify', 'typo', '--workspace', ws, '--format', 'json'],
+      ws,
+    );
+
+    const report = JSON.parse(result.stdout) as Report;
+    expect(report.ok).toBe(true);
+    expect(report.warnings).toEqual([
+      {
+        id: 'typo',
+        warning: expect.stringContaining(
+          'scratch file was created only for this test',
+        ) as string,
+      },
+    ]);
+  });
+
+  it('does not warn when the globs match a file', () => {
+    const ws = project('src/**/*.ts');
+    onTestFinished(() => {
+      rmSync(ws, { recursive: true, force: true });
+    });
+
+    const result = run(
+      ['verify', 'typo', '--workspace', ws, '--format', 'json'],
+      ws,
+    );
+
+    const report = JSON.parse(result.stdout) as Report;
+    expect(report.ok).toBe(true);
+    expect(report.warnings).toEqual([]);
+  });
 });

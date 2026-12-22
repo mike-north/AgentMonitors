@@ -33,6 +33,7 @@ import {
   parseIntegerOptions,
 } from '../integer-option.js';
 import { registerCoreSources } from '../sources.js';
+import { findZeroMatchGlobMonitors } from '../monitor-check.js';
 import { cliEntry } from '../detached-spawn.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
 import {
@@ -226,6 +227,28 @@ function resolveAutoTarget(
     };
   }
   return target;
+}
+
+/**
+ * The warning for a monitor whose globs matched no file before verify changed
+ * anything (issue #905): a PASS then rests only on the file verify made.
+ */
+function zeroMatchGlobWarning(
+  result: VerifyResult,
+  target: AutoTarget | undefined,
+): string {
+  const triggered = result.stages.some(
+    (stage) => stage.name === 'trigger' && stage.status === 'pass',
+  );
+  let testFile = '';
+  if (triggered && target?.kind === 'scratch') {
+    testFile =
+      ' The scratch file was created only for this test, so this run does not show that any of your files would be noticed.';
+  } else if (triggered && target?.kind === 'literal') {
+    testFile =
+      ' verify created the watched file only for this test, so this run does not show that the file you mean is at that path.';
+  }
+  return `watch.globs matched none of the project's files when verify started.${testFile} Check watch.globs, watch.ignore and watch.cwd.`;
 }
 
 /** What verify will do to the filesystem, stated before it does it (issue #839). */
@@ -1684,6 +1707,21 @@ export const verifyCommand = new Command('verify')
       }
 
       let daemon: IsolatedDaemon | undefined;
+      // Set before anything is created, so verify's own file cannot hide it.
+      let matchesNoFiles = false;
+      let autoTarget: AutoTarget | undefined;
+      const withWarnings = (result: VerifyResult): VerifyResult =>
+        matchesNoFiles
+          ? {
+              ...result,
+              warnings: [
+                {
+                  id: result.monitorId,
+                  warning: zeroMatchGlobWarning(result, autoTarget),
+                },
+              ],
+            }
+          : result;
       try {
         const monitor = await resolveMonitor(monitorsDir, monitorArg);
 
@@ -1697,10 +1735,13 @@ export const verifyCommand = new Command('verify')
           );
         }
 
+        matchesNoFiles =
+          (await findZeroMatchGlobMonitors([{ monitor }], workspace)).length >
+          0;
+
         // Decide what the auto-trigger will write before booting anything, so
         // an underivable path fails at once (issue #839).
         const token = randomBytes(6).toString('hex');
-        let autoTarget: AutoTarget | undefined;
         if (options.manual !== true && options.triggerCmd === undefined) {
           const resolved = resolveAutoTarget(monitor, workspace, token);
           if (resolved.kind === 'error') {
@@ -1714,8 +1755,9 @@ export const verifyCommand = new Command('verify')
               elapsedMs: 0,
               channelRoute: workspaceChannelRoute(workspace, new Date()),
             };
+            const warned = withWarnings(failed);
             console.log(
-              json ? renderVerifyJson(failed) : renderVerifyText(failed),
+              json ? renderVerifyJson(warned) : renderVerifyText(warned),
             );
             process.exitCode = 1;
             return;
@@ -1768,10 +1810,10 @@ export const verifyCommand = new Command('verify')
           autoTarget,
         });
 
-        const reported = {
+        const reported = withWarnings({
           ...result,
           channelRoute: workspaceChannelRoute(workspace, new Date()),
-        };
+        });
         console.log(
           json ? renderVerifyJson(reported) : renderVerifyText(reported),
         );
@@ -1792,8 +1834,9 @@ export const verifyCommand = new Command('verify')
             daemonStderr: error.daemonStderr,
             elapsedMs: 0,
           };
+          const warned = withWarnings(result);
           console.log(
-            json ? renderVerifyJson(result) : renderVerifyText(result),
+            json ? renderVerifyJson(warned) : renderVerifyText(warned),
           );
           process.exitCode = 1;
         } else {

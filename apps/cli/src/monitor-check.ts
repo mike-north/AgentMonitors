@@ -14,6 +14,11 @@ import {
 } from '@agentmonitors/core';
 import { hasFileFingerprintMatches } from '@agentmonitors/source-file-fingerprint';
 import { registerCoreSources } from './sources.js';
+import {
+  COMMAND_POLL_SCAFFOLD_WARNING,
+  isUntouchedCommandPollDefault,
+} from './commands/scaffold-defaults.js';
+import { commandPollArgvWarning } from './commands/command-argv-warning.js';
 
 const MONITOR_FILE_NAME = 'MONITOR.md';
 
@@ -184,7 +189,7 @@ export async function checkMonitors(
 
 /** Ids of valid file-fingerprint monitors that currently match no files. */
 export async function findZeroMatchGlobMonitors(
-  monitors: readonly ParsedMonitor[],
+  monitors: readonly Pick<ParsedMonitor, 'monitor'>[],
   workspacePath: string,
 ): Promise<string[]> {
   const ids: string[] = [];
@@ -200,6 +205,40 @@ export async function findZeroMatchGlobMonitors(
     }
   }
   return ids;
+}
+
+/**
+ * Every advisory `validate` and `scan` report for a checked tree. Warnings mark
+ * no monitor invalid and do not change an exit code. `workspacePath` is
+ * undefined for user-level monitors, which have no one project to resolve globs
+ * against.
+ */
+export async function collectMonitorWarnings(
+  result: MonitorCheckResult,
+  workspacePath: string | undefined,
+): Promise<MonitorCheckResult['warnings']> {
+  const warnings = [...result.warnings];
+  for (const { monitor } of result.monitors) {
+    const { watch } = monitor.frontmatter;
+    if (watch.type !== 'command-poll') continue;
+    // A scaffold left at the `init` default watches the wrong thing for any
+    // other intent (issue #388).
+    if (isUntouchedCommandPollDefault(watch['command'])) {
+      warnings.push({ id: monitor.id, warning: COMMAND_POLL_SCAFFOLD_WARNING });
+    }
+    const argvWarning = commandPollArgvWarning(watch['command']);
+    if (argvWarning) {
+      warnings.push({ id: monitor.id, warning: argvWarning });
+    }
+  }
+  const zeroMatchIds =
+    workspacePath === undefined
+      ? []
+      : await findZeroMatchGlobMonitors(result.monitors, workspacePath);
+  for (const id of zeroMatchIds) {
+    warnings.push({ id, warning: ZERO_MATCH_GLOB_WARNING });
+  }
+  return warnings;
 }
 
 /**
