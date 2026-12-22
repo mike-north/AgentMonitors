@@ -88,7 +88,8 @@ export const validateCommand = new Command('validate')
     registerCoreSources(registry);
 
     // Validate watch.type names and per-source config against source-specific schemas
-    const scopeErrors: { id: string; errors: string[] }[] = [];
+    const scopeErrors: { id: string; filePath: string; errors: string[] }[] =
+      [];
     // Soft warnings: advisory notes on a *valid* monitor (they never mark it
     // invalid or change the exit code). Currently: a command-poll scaffold left
     // at its untouched default `command:` (issue #388).
@@ -99,8 +100,9 @@ export const validateCommand = new Command('validate')
       if (!source) {
         scopeErrors.push({
           id: m.monitor.id,
+          filePath: m.monitor.filePath,
           errors: [
-            `Unknown source "${sourceName}". Available sources: ${registry.names().join(', ')}`,
+            `watch.type: Unknown source "${sourceName}". Available sources: ${registry.names().join(', ')}`,
           ],
         });
         return false;
@@ -119,7 +121,11 @@ export const validateCommand = new Command('validate')
       );
 
       if (allScopeErrors.length > 0) {
-        scopeErrors.push({ id: m.monitor.id, errors: allScopeErrors });
+        scopeErrors.push({
+          id: m.monitor.id,
+          filePath: m.monitor.filePath,
+          errors: allScopeErrors,
+        });
         return false;
       }
 
@@ -146,13 +152,16 @@ export const validateCommand = new Command('validate')
       error: `Duplicate monitor id "${dup.id}" -- ids are derived from folder names and must be unique within a tree`,
     }));
 
-    const allErrors = [
+    // `file` is absent only for duplicate ids, already labelled by their paths.
+    const allErrors: { filePath: string; file?: string; error: string }[] = [
       ...result.errors.map((e) => ({
         // Use the monitor ID (derived from the folder/stem name) rather than the
         // full file path so error output is consistent with valid-monitor output,
         // which already uses the ID. Fall back to the file path if ID derivation
-        // returns an empty/dot-prefixed string (e.g. an unusual path).
+        // returns an empty/dot-prefixed string (e.g. an unusual path). The path
+        // itself is reported separately as `file`.
         filePath: monitorIdFromPath(e.filePath) || e.filePath,
+        file: e.filePath,
         // Admission failures already have their complete diagnostic. Migration
         // advice is optional and must never reopen rejected input.
         error: [
@@ -166,6 +175,7 @@ export const validateCommand = new Command('validate')
       })),
       ...scopeErrors.map((e) => ({
         filePath: e.id,
+        file: e.filePath,
         error: e.errors.join('; '),
       })),
       ...duplicateErrors,
@@ -199,6 +209,7 @@ export const validateCommand = new Command('validate')
         console.log(`\nInvalid monitors: ${String(allErrors.length)}`);
         for (const e of allErrors) {
           console.log(`  ${e.filePath}: ${e.error}`);
+          if (e.file !== undefined) console.log(`    file: ${e.file}`);
         }
       }
 

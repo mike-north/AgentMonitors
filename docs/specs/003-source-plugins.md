@@ -1324,7 +1324,7 @@ contains `triggeredAt`.
 `invalidTimezoneError()`, wired into `validateWatchScope()` (verified:
 `libs/core/src/schema/validate-scope.ts`), the same source-agnostic supplemental check
 `change-detection.collection` uses (§12). `agentmonitors validate`, `monitor test`, and `watch
-declare` (007 §4.2) all call `validateWatchScope()` and therefore reject an invalid `scope.timezone`
+declare` (007 §4.2) all call `validateWatchScope()` and therefore reject an invalid `watch.timezone`
 with an actionable error before a monitor is ever ticked. `tick()` itself does **not** call
 `validateWatchScope()` (it scans and evaluates monitors directly), so a hand-edited `MONITOR.md`
 with a bad timezone that skipped `validate` still reaches the runtime — see 002 §2.2's defensive

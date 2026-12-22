@@ -34,6 +34,21 @@ The `validate` command proves: the monitor directory exists; monitor files parse
 
 When parse-time validation sees the old top-level `source:` + `scope:` shape, `validate` keeps the parse error but appends a targeted hint to move those fields into `watch: { type, ... }`.
 
+**Diagnostic wording (_current_, normative).** Validation messages MUST:
+
+- name each field by its YAML path (`watch.command`, `cadence.interval`,
+  `shape.derive[0].when`), never an internal name such as `scope`;
+- echo the offending value when it is short (at most 60 characters as JSON, a scalar or list of
+  scalars), and MUST NOT echo a value whose field or content looks like a credential;
+- give a one-line fix for a type mismatch, e.g. for `watch.command: "git status"`:
+  `watch.command: expected array, got string "git status". Use an argv array, e.g. ["git", "status"], or ["sh", "-c", "…"] for a pipeline.`;
+- report a YAML syntax error with the file path, line, column and parser reason, the same way
+  on every parse of the same content;
+- say that a missing `watch` block is required and show a minimal example.
+
+Covered by `schema/diagnostics.test.ts` in core and
+`apps/cli/src/commands/validation-messages.integration.test.ts`.
+
 The validator is `@cfworker/json-schema`, which walks the schema at runtime rather than compiling with the `Function` constructor, so validation is safe under restrictive CSP / Workers-style environments.
 
 The shared helper validates a private schema copy and does not annotate plugin-owned

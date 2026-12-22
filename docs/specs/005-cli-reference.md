@@ -366,7 +366,7 @@ If a file path (rather than a directory) is passed: prints an error to stderr na
   ],
   "duplicateIds": [{ "id": "<string>", "filePaths": ["<string>"] }],
   "errors": [
-    { "filePath": "<string>", "error": "<string>" }
+    { "filePath": "<string>", "file": "<string>", "error": "<string>" }
   ],
   "warnings": [{ "id": "<string>", "warning": "<string>" }]
 }
@@ -376,11 +376,13 @@ If a file path (rather than a directory) is passed: prints an error to stderr na
 when none apply. It never affects `valid`/`invalid` or the exit code. Consumers that ignore unknown
 keys are unaffected.
 
-(In text output, each invalid monitor is labelled by its monitor ID. In JSON output, the
-`errors[].filePath` field carries the monitor ID as its value; the key name `filePath` is
+(In text output, each invalid monitor is labelled by its monitor ID, followed by an indented
+`file: <absolute path>` line. In JSON output, `errors[].file` carries that absolute path, while
+`errors[].filePath` carries the monitor ID as its value; the key name `filePath` is
 preserved for backward compatibility with existing JSON consumers. `duplicateIds` is the raw
 scan-level collision list — same shape as `scan`'s `duplicateIds` (§4) — and is `[]` when there are
-no collisions; each duplicate ID is additionally folded into `errors` as an invalid-monitor entry,
+no collisions; each duplicate ID is additionally folded into `errors` as an invalid-monitor entry
+(its `filePath` is the comma-joined file paths, and it has no `file`),
 so `invalid`/`errors` already reflect the duplicate without requiring a consumer to cross-reference
 `duplicateIds`.)
 
@@ -390,7 +392,10 @@ so `invalid`/`errors` already reflect the duplicate without requiring a consumer
 2. Checks each monitor's `watch.type` field against the built-in `SourceRegistry`; unknown sources produce an error listing available sources.
 3. Validates each monitor's `watch` config (minus `type`) against the source's full `scopeSchema` (draft-07) via the exported core `validateWatchScope` helper (wrapping `validateScope`) — types, enums, `required`, `items`, and other keywords, plus actionable collection-strategy and timezone diagnostics.
 4. Rejects duplicate monitor IDs within the scanned tree (see [001 §4](./001-monitor-definition.md)).
-5. If a parse failure appears to use the pre-migration top-level `source:` + `scope:` shape, appends a hint to rewrite it as `watch: { type, ... }`.
+5. Words each message for the author (004 §2.2): fields are named by YAML path, such as
+   `watch.command` or `watch.globs[0]`; a YAML syntax error reads
+   `Failed to parse YAML frontmatter at <file>:<line>:<column>: <reason>`.
+6. If a parse failure appears to use the pre-migration top-level `source:` + `scope:` shape, appends a hint to rewrite it as `watch: { type, ... }`.
 
 ### Exit codes
 
@@ -484,7 +489,7 @@ Reads a single `MONITOR.md` file (given directly or as the monitor's folder), re
 Before calling `source.observe()`, validates `watch` minus `type` through the same
 `validateWatchScope` helper as `validate` (§3). Invalid source configuration exits 1 before any
 source network request or command execution. Rejection details match `validate`; the command adds
-an `Invalid monitor scope: ` prefix. Text errors go only to stderr as `Error: <message>`; JSON errors
+an `Invalid watch config: ` prefix. Text errors go only to stderr as `Error: <message>`; JSON errors
 go only to stdout as `{ "error": "<message>" }`. `validate` retains its stdout summary/error-list
 contract in both formats.
 
