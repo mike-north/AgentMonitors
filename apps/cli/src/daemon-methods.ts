@@ -26,6 +26,7 @@ import {
   retryRepairReply,
   sessionReply,
   statusReply,
+  type LastTickReport,
   tickReply,
   verifyArtifactReply,
 } from './daemon-replies.js';
@@ -263,6 +264,7 @@ interface DispatchContext {
   startupCliPathForTest?: string | undefined;
   stop: () => void;
   reapAfterMs: number;
+  lastTick: LastTickReport | undefined;
   observationLoop: DaemonObservationLoop | undefined;
   codexDeliveryStatus:
     | ((
@@ -366,11 +368,16 @@ export const daemonMethods = {
     z.union([okReply, z.literal(true)]).optional(),
     () => ({ ok: true, protocol: DAEMON_PROTOCOL_VERSION }) as const,
   ),
-  status: method(noParams, statusReply, (_, { runtime, reapAfterMs }) => ({
-    ...runtime.status(),
-    pid: process.pid,
-    reapAfterMs,
-  })),
+  status: method(
+    noParams,
+    statusReply,
+    (_, { runtime, reapAfterMs, lastTick }) => ({
+      ...runtime.status(),
+      pid: process.pid,
+      reapAfterMs,
+      ...(lastTick ? { lastTick } : {}),
+    }),
+  ),
   stop: method(
     noParams,
     z.looseObject({ stopping: z.literal(true) }).optional(),

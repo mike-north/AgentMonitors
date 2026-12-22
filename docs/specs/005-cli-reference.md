@@ -1369,6 +1369,11 @@ Authors may configure a top-level `cadence.interval` or `cadence.cron` with an o
 For monitors without an authored cadence, the runtime uses the source's default interval
 (002 §2.1). The daemon's `--poll-ms` controls how often it wakes up to check which monitors are due.
 
+**Monitors that cannot run:** a monitor file that does not parse, fails the schema, names an unknown
+source or has invalid source config does not stop the tick. Each is printed as
+`<monitorId>: skipped — <reason>` and listed in `skippedMonitors` with a `validationError`
+([002 §2.5](./002-runtime-delivery.md#25-tick-result)). The exit code stays `0`.
+
 **JSON output (`--format json`):** the raw `RuntimeTickResult` object:
 
 ```json
@@ -1504,7 +1509,17 @@ Active sessions: <n>
 Dormant sessions: <n>
 Events: <n>
 Reaping: disabled|stops after <n>s idle
+Last tick: <n> monitor(s) skipped (<id>: <reason>; …), <n> monitor(s) errored (<id>: <message>; …)
+Last tick: failed (<message>)
 ```
+
+A running daemon prints at most one of the two `Last tick:` lines, and only when its last finished
+tick threw, skipped a monitor that cannot run as written, or had an errored observation. Monitors
+that are only waiting for their cadence are not counted. JSON output carries the same facts as
+`lastTick`: `{ completedAt, failure?, skipped: [{ monitorId, reason }], errored: [{ monitorId,
+message }] }`, present once the daemon has finished a tick, with empty arrays after a clean one. The
+report lives in the daemon process, so the no-daemon fallback has none and `daemon once` does not
+update it.
 
 **JSON output:**
 

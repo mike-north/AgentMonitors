@@ -665,7 +665,7 @@ For each runtime tick, the implementation **MUST**:
 1. scan the supplied monitors directory for `**/MONITOR.md`
 2. parse valid monitor definitions and collect parse errors separately
 3. resolve each parsed monitor's `source` name against the source registry
-4. fail the tick if a parsed monitor references an unknown source
+4. skip a parsed monitor that references an unknown source, and report it (§2.5)
 5. validate the source-specific `watch` config (minus `type`) with `validateWatchScope`; skip invalid config before scheduling, observation, notify processing, or admission, so a rejected config records no drop and queues no retry
    5a. drain the monitor's retained materialization work oldest admission first, and skip the rest of the monitor's evaluation while any of it remains (§2.7)
 6. determine whether the monitor is due to run
@@ -1177,12 +1177,21 @@ and replacement exclusion, workspace/monitor isolation and independent SQLite re
 - `evaluatedMonitors` — the ids of every monitor whose `observe()` or retained-work drain (§2.7) was attempted this tick (including monitors whose outcome was `errored`). A monitor that drains and then observes appears once.
 - `emittedEventIds` — the ids of the durable events materialized this tick.
 - `erroredObservations` — one `{ monitorId, message }` entry per monitor whose observation failed this tick (its `observe()` threw/rejected, or its `ingest()` failed), one when a held-work flush rolled back or left failed materializations (§2.6, §4.4), one per observation a debounce/rollup hold refused because it cannot be serialized (§4.7), and one per monitor whose retained work failed a drain attempt or is paused behind a terminal retry (§2.7). Each entry is pushed from the **same** code path that writes the `errored` row to `observation_history` (§15 `observation_history`), so the result is the single source of truth for tick-time failures — it is never recomputed by re-scanning history. A monitor that genuinely observed no change does **not** appear here.
-- `skippedMonitors` — `{ monitorId, validationError }` for invalid source config (§2.0),
+- `skippedMonitors` — `{ monitorId, validationError }` for every monitor that cannot run as written:
+  a monitor file the scan rejected (unreadable, over the size limit, YAML that does not parse, or
+  any schema error), an unknown source (`unknown source "<name>"`) or invalid source config (§2.0);
   `{ monitorId, nextDueAt }` for an interval monitor or a retained retry waiting for its due time
   (§2.7), or `{ monitorId, waitingForCron: true }` while waiting for an eligible cron minute.
   An active watcher owns its cadence and can still have its definition rejected by a scan.
 
 The runtime **MUST** surface `erroredObservations` so a caller (e.g. the CLI tick output, §10.1/§10.2) can report a failed observation rather than print a clean `emitted 0` that an author cannot distinguish from a genuine no-change.
+
+A monitor that cannot run as written **MUST NOT** stop the other monitors: the tick evaluates every
+valid monitor and reports the rest, on every tick until the file is corrected. An unknown-source
+monitor that holds accepted notify work keeps it and is also listed in `erroredObservations`.
+Watcher startup skips an unknown source the same way, reporting it through `onError`. Duplicate
+monitor ids still fail the whole tick, because runtime state is keyed by id. Verified by
+`apps/cli/src/commands/cli.integration.test.ts` ("monitors the tick cannot run").
 
 The runtime **MUST** surface `skippedMonitors` so a caller can distinguish "monitors exist but are not yet due" from "no monitors found" — two situations that previously produced identical CLI output (issue #152).
 

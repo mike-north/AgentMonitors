@@ -4588,9 +4588,13 @@ export class AgentMonitorRuntime {
     };
 
     const invalidCadencePaths = new Set<string>();
+    // Every file the scan rejected is a monitor this tick does not run, so
+    // each one is reported (002 §2.5).
     for (const { filePath, error } of result.errors) {
-      if (!/(?:^|; )cadence(?:[.:])/.test(error)) continue;
-      invalidCadencePaths.add(filePath);
+      // Only an invalid cadence also retires a live watcher below.
+      if (/(?:^|; )cadence(?:[.:])/.test(error)) {
+        invalidCadencePaths.add(filePath);
+      }
       acc.skippedMonitors.push({
         monitorId: monitorIdFromPath(filePath),
         validationError: error,
@@ -4630,8 +4634,7 @@ export class AgentMonitorRuntime {
       this.recordInvalidNotifyState(acc, error);
     }
 
-    // Persistent monitors (directory-authored). An unknown source is a hard tick
-    // failure — the author can fix the file.
+    // Persistent monitors (directory-authored).
     for (const parsed of result.monitors) {
       try {
         const read = this.readCurrentNotifyDefinition(
@@ -4655,6 +4658,10 @@ export class AgentMonitorRuntime {
             { workspacePath, monitorId: monitor.id },
             monitor.filePath,
           );
+          acc.skippedMonitors.push({
+            monitorId: monitor.id,
+            validationError: `unknown source "${sourceName}"`,
+          });
           if (this.hasCurrentNotifyHold(monitor.id, workspacePath)) {
             this.reportNotifyEditFailure(
               monitor.id,
@@ -4663,11 +4670,8 @@ export class AgentMonitorRuntime {
               `Notify edit blocked: unknown source "${sourceName}"; accepted holds retained.`,
               acc,
             );
-            continue;
           }
-          throw new Error(
-            `Monitor "${monitor.id}" references unknown source "${sourceName}".`,
-          );
+          continue;
         }
         await this.evaluateMonitorOnTick(
           monitor,
@@ -4692,10 +4696,10 @@ export class AgentMonitorRuntime {
     )) {
       if (blockedOwners.has(record.sessionId)) continue;
       // A single bad ephemeral record must never abort the tick for every other
-      // session's monitors. Unlike a scanned monitor (whose unknown source /
-      // parse failure is an author-fixable, tick-aborting error), an ephemeral
-      // monitor cannot be edited — so any failure resolving its source or
-      // rebuilding its definition is recorded as errored and skipped.
+      // session's monitors. Unlike a scanned monitor (whose unknown source or
+      // parse failure is an author-fixable skip), an ephemeral monitor cannot
+      // be edited — so any failure resolving its source or rebuilding its
+      // definition is recorded as errored.
       try {
         const source = this.registry.get(record.sourceName);
         if (!source) {
@@ -6970,9 +6974,11 @@ export class AgentMonitorRuntime {
             options.onError?.(monitor.id, new Error(message));
             continue;
           }
-          throw new Error(
-            `Monitor "${monitor.id}" references unknown source "${sourceName}".`,
+          options.onError?.(
+            monitor.id,
+            new Error(`unknown source "${sourceName}"`),
           );
+          continue;
         }
         const scope = { workspacePath, monitorId: monitor.id };
         const canWatch = typeof source.watch === 'function';

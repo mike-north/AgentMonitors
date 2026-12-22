@@ -35,8 +35,30 @@ const lifecycle = z.enum(['turn-interruptible', 'turn-idle', 'post-compact']);
 const deliveryState = z.enum(['unread', 'claimed', 'acknowledged']);
 const strings = z.array(z.string());
 
+/** What the daemon's most recently finished tick could not run. @internal */
+export interface LastTickReport {
+  completedAt: string;
+  /** Set when the whole tick threw, so no monitor result exists. */
+  failure?: string;
+  skipped: { monitorId: string; reason: string }[];
+  errored: { monitorId: string; message: string }[];
+}
+
+const lastTickReply: z.ZodType<LastTickReport> = z.looseObject({
+  completedAt: z.string(),
+  failure: z.string().exactOptional(),
+  skipped: z.array(
+    z.looseObject({ monitorId: z.string(), reason: z.string() }),
+  ),
+  errored: z.array(
+    z.looseObject({ monitorId: z.string(), message: z.string() }),
+  ),
+});
+
 /** @internal */
 export interface DaemonStatusResult extends RuntimeStatus {
+  /** Absent before the first tick finishes, and from older daemons. */
+  lastTick?: LastTickReport;
   /** Process answering the request and its configured reap window (0 disables it). */
   pid?: number;
   reapAfterMs?: number;
@@ -53,6 +75,7 @@ export const statusReply: z.ZodType<DaemonStatusResult> = z.looseObject({
   // Older daemons predate these process-local facts.
   pid: z.number().exactOptional(),
   reapAfterMs: z.number().exactOptional(),
+  lastTick: lastTickReply.exactOptional(),
 });
 
 /** @internal */
