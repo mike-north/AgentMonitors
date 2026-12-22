@@ -37,11 +37,12 @@ The minimal valid monitor is just a `watch:` block and a body — everything els
 `notify`, `shape`, `payload`, `baseline-strategy`, `tags`) is optional and reveals itself only when a
 specific need calls for it. An omitted `urgency` defaults to `normal`.
 
-> **Want to be notified _during_ a session?** Set `urgency: high`. With the standard Claude Code
-> plugin, `high` events are surfaced at the next turn boundary, while the default `normal` (and
-> `low`) events are held for the next session's recap rather than interrupting the current one (see
-> [Urgency](#urgency)). For "tell me when X changes so I can react now", `high` is the right choice —
-> this is the one field worth setting even though it's optional.
+> **Want the change itself delivered _during_ a session?** Set `urgency: high`. With the standard
+> Claude Code plugin, `high` events arrive with their content at the next turn boundary (after a 15 s
+> settle window). The default `normal` delivers only a generic reminder at the turn boundary, and
+> `low` delivers the same reminder once the agent is idle (see [Urgency](#urgency)). For "tell me when
+> X changes so I can react now", `high` is the right choice — this is the one field worth setting even
+> though it's optional.
 
 ## The body: handling instructions
 
@@ -275,11 +276,15 @@ want to react after the local commit graph advances through a pull, merge, fast-
 commit.
 
 Set cadence in a top-level block alongside `watch`. Use `cadence.interval` for a duration or
-`cadence.cron` for a five-field schedule with optional `cadence.timezone` (default `UTC`).
+`cadence.cron` for a five-field schedule with optional `cadence.timezone` (default `UTC`). This is
+the one documented placement for `cron` and `timezone`.
 When the monitor omits cadence, the source supplies the default interval. `file-fingerprint`,
 `command-poll`, and `incoming-changes` check every 30 seconds. `api-poll` and bare `schedule`
 monitors run every five minutes. Existing `watch.interval` settings and legacy `schedule`
-definitions still work.
+definitions still work: `watch.cron` and `watch.timezone` on a `schedule` monitor are still
+accepted, and if a monitor also has a `cadence` block, `cadence` wins. When you move a legacy
+`watch.cron` into `cadence`, check any stepped range: `cadence` counts steps from the start of the
+range, so `10-50/15` fires at minutes 10, 25 and 40 instead of 15, 30 and 45.
 
 ### `schedule`
 
@@ -288,9 +293,10 @@ Fires on a cron schedule — no change-detection, purely time-driven.
 ```yaml
 watch:
   type: schedule
+  label: Daily standup reminder # optional — custom display title
+cadence:
   cron: '0 9 * * 1-5'          # weekdays at 9 AM
   timezone: America/New_York    # optional — defaults to UTC
-  label: Daily standup reminder # optional — custom display title
 ```
 
 ### `incoming-changes`
@@ -320,8 +326,8 @@ session (`high`) or stay quietest (`low`).
 | Value | Delivery behaviour (standard Claude Code plugin) |
 |---|---|
 | `high` | Surfaced **during the session**, at the next turn boundary, after a 15 s settle window. Choose this for "tell me when X changes so I can react now." |
-| `normal` | Held and surfaced in the **next session's startup recap** rather than interrupting the current turn. Choose this for background changes the agent should know about but needn't act on immediately. |
-| `low` | Same as `normal` but lowest priority — quietest. |
+| `normal` | Surfaced **during the session**, at the next turn boundary, as one generic reminder per batch of new changes ("Monitored changes are pending.") with no per-event detail. Choose this for background changes the agent should know about but needn't act on immediately. |
+| `low` | The same reminder, but only once the agent is idle — quietest. |
 
 ```yaml
 urgency: high   # or normal, or low
@@ -333,14 +339,11 @@ default level and the high bound is the ceiling a source's per-observation salie
 just the degenerate band `normal..normal`. Bands are an advanced control; reach for one only when you
 want a source to be able to raise urgency on its own.
 
-> **Why this matters for the simplest case.** If you want the agent to be notified *mid-session* the
-> moment a file or command output changes, use `urgency: high`. `normal`/`low` changes are real and
-> durable — queryable any time via `agentmonitors events list` and replayed in the next session's
-> recap — but the standard plugin's turn-boundary hook (`agentmonitors hook deliver` on
-> `UserPromptSubmit`) injects only **settled high-urgency** events into the running turn; it emits
-> nothing for `normal`/`low`, so those do not interrupt the current session. (A lightweight "messages
-> pending" reminder for `normal` is available on demand via `agentmonitors hook claim`, but the
-> standard plugin does not auto-inject it mid-turn.)
+> **Why this matters for the simplest case.** If you want the agent to see *what* changed the moment
+> a file or command output changes, use `urgency: high`: only `high` injects the event content into
+> the running turn. A `normal` or `low` change produces a reminder, and the agent reads the details
+> with `agentmonitors events list`. Unread events are also replayed in the recap after a context
+> compaction.
 
 ## `wake-on-delivery`
 
@@ -386,7 +389,7 @@ notify:
   timezone: America/Los_Angeles   # optional — defaults to UTC
 ```
 
-Pair `rollup` with a relaxed `watch.interval` (e.g. `1h`) — there is no benefit to polling every
+Pair `rollup` with a relaxed `cadence.interval` (e.g. `1h`) — there is no benefit to polling every
 30 s when delivery is once a day.
 
 ## Progressive disclosure
@@ -395,8 +398,8 @@ The design rule: simple stays simple, power reveals only when a real need calls 
 each field in this order, and only when its specific friction shows up:
 
 1. **Start minimal** — `watch:` (what to observe) and a body (what to do). This is enough for the
-   great majority of monitors. Add `urgency: high` here too if you want to be interrupted
-   mid-session (the default `normal` waits for the next session's recap).
+   great majority of monitors. Add `urgency: high` here too if you want the change itself
+   delivered mid-session (the default `normal` sends only a generic reminder).
 2. **`notify:`** — when a monitor fires too often. Add `debounce` to wait for quiet, `throttle` to
    cap frequency, or `rollup` to batch into a scheduled digest. (See [Notify strategies](#notify-strategies).)
 3. **`shape:`** — when the agent shouldn't have to recompute facts from raw data. Declare derived

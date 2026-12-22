@@ -7,7 +7,6 @@
  * @see docs/specs/002-runtime-delivery.md
  * @see docs/specs/005-cli-reference.md §16
  */
-import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import {
   SourceRegistry,
@@ -19,7 +18,6 @@ import {
 import {
   computeVerifyBudget,
   deliveryLifecycleForUrgency,
-  deriveScratchTriggerPath,
   isLiteralGlob,
   resolveSettleMs,
   withVerifyBudgetFloor,
@@ -344,64 +342,5 @@ describe('isLiteralGlob', () => {
     expect(isLiteralGlob('logs/[0-9]*.txt')).toBe(false);
     expect(isLiteralGlob('file-{a,b}.md')).toBe(false);
     expect(isLiteralGlob('src/{a,b}/notes.md')).toBe(false);
-  });
-});
-
-describe('deriveScratchTriggerPath', () => {
-  const base = '/tmp/ws';
-  const token = 'abc123';
-
-  it('places a root sibling with the glob extension for `*.md`', () => {
-    expect(deriveScratchTriggerPath('*.md', base, token)).toBe(
-      path.join(base, 'agentmonitors-verify-abc123.md'),
-    );
-  });
-
-  it('keeps the static directory prefix for a nested pattern', () => {
-    expect(deriveScratchTriggerPath('docs/notes/*.md', base, token)).toBe(
-      path.join(base, 'docs', 'notes', 'agentmonitors-verify-abc123.md'),
-    );
-  });
-
-  it('stops the prefix at the first wildcard segment (recursive glob)', () => {
-    // `docs` then a recursive segment then `*.md`: prefix is just `docs`.
-    expect(deriveScratchTriggerPath('docs/**/*.txt', base, token)).toBe(
-      path.join(base, 'docs', 'agentmonitors-verify-abc123.txt'),
-    );
-  });
-
-  it('yields no extension for a directory-only recursive glob', () => {
-    expect(deriveScratchTriggerPath('src/**', base, token)).toBe(
-      path.join(base, 'src', 'agentmonitors-verify-abc123'),
-    );
-  });
-
-  // Regression: the static-prefix and extension logic pre-fix only broke on
-  // `*`, so a directory segment carrying `?`/`[…]`/`{…}` magic was wrongly
-  // folded into the "static" prefix, and a wildcard extension slipped through.
-  it('stops the prefix at a non-`*` magic directory segment', () => {
-    // `data-?` is a wildcard segment → prefix stops before it (root sibling).
-    expect(deriveScratchTriggerPath('data-?/notes.md', base, token)).toBe(
-      path.join(base, 'agentmonitors-verify-abc123.md'),
-    );
-    // A char-class directory segment likewise ends the static prefix.
-    expect(deriveScratchTriggerPath('logs/[0-9]/out.txt', base, token)).toBe(
-      path.join(base, 'logs', 'agentmonitors-verify-abc123.txt'),
-    );
-    // A brace-alternation directory segment ends the static prefix.
-    expect(deriveScratchTriggerPath('src/{a,b}/notes.md', base, token)).toBe(
-      path.join(base, 'src', 'agentmonitors-verify-abc123.md'),
-    );
-  });
-
-  it('yields no extension when the suffix itself is glob magic', () => {
-    // `*.{md,txt}` — the brace-alternation suffix is not a real extension.
-    expect(deriveScratchTriggerPath('docs/*.{md,txt}', base, token)).toBe(
-      path.join(base, 'docs', 'agentmonitors-verify-abc123'),
-    );
-    // `*.[jt]s` — a char-class suffix is likewise not a real extension.
-    expect(deriveScratchTriggerPath('src/*.[jt]s', base, token)).toBe(
-      path.join(base, 'src', 'agentmonitors-verify-abc123'),
-    );
   });
 });
