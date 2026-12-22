@@ -158,7 +158,7 @@ To keep a daemon running under systemd or launchd, see
 [Run a persistent daemon](https://agentmonitors.io/docs/persistent-daemon).
 
 Run `agentmonitors --help` for the full command surface, or see the
-[CLI reference](https://agentmonitors.io/docs) /
+[CLI reference](https://agentmonitors.io/docs/cli-reference) /
 [`docs/specs/005-cli-reference.md`](docs/specs/005-cli-reference.md).
 
 ## Documentation
