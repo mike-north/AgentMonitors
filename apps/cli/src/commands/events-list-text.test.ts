@@ -127,3 +127,32 @@ describe('events list --format text: per-object detail for a body-only named mul
     expect(row).toBe('event-c  pr-queue  normal  unread  PR queue');
   });
 });
+
+describe('events list --scope (issue #889)', () => {
+  it('splits each entry at its first equals sign', async () => {
+    listEventsMock.mockReset();
+    listEventsMock.mockResolvedValue([]);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      await eventsCommand.parseAsync(
+        [
+          'list',
+          '--session',
+          'session-1',
+          '--scope',
+          'filePath=/ws/k=v.txt, url=https://example.test/?q=a',
+        ],
+        { from: 'user' },
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(listEventsMock.mock.calls[0]?.[0]).toMatchObject({
+      scope: {
+        filePath: '/ws/k=v.txt',
+        url: 'https://example.test/?q=a',
+      },
+    });
+  });
+});

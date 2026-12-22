@@ -1811,7 +1811,7 @@ session's state to report and leaves the field `undefined`.
 Direct posts also carry `messageState` ([002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current)).
 The text format uses that value in the delivery-state column for a post.
 
-**Scope parsing:** the `--scope` value is split on `,`, then each segment is split on `=` to build a `Record<string, string>`. Segments that cannot be parsed as `key=value` are silently dropped.
+**Scope parsing:** the `--scope` value is split on `,`, then each segment is split at its first `=` to build a `Record<string, string>`, so a value may contain `=` (_current_, issue #889). Segments that cannot be parsed as `key=value` are silently dropped.
 
 **Note on `--tag`:** this flag is repeatable (using a custom `collectTag` accumulator). Example: `--tag foo --tag bar` filters for events tagged with both `foo` and `bar`.
 
