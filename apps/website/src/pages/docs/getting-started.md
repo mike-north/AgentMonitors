@@ -184,7 +184,7 @@ agentmonitors verify my-first-monitor
 
 `verify` boots an isolated daemon on a throwaway socket and database, registers a throwaway
 session, triggers a real change (for `file-fingerprint`, by writing a scratch file that matches
-the monitor's `watch.globs`), waits for the event to materialize, and claims it through the same
+the monitor's `watch.globs`; it says up front where it will write), waits for the event to materialize, and claims it through the same
 delivery path a live hook would use — then tears everything down. There's no socket to pick, no
 database to scratch-isolate, no `trap` cleanup, and no poll loop to size by hand: `verify` derives
 its own wait budget from the monitor's own `watch.interval` and `notify.settle-for` and prints
@@ -221,7 +221,7 @@ A few flags worth knowing:
 
 - **`--manual`** — today only `file-fingerprint` gets a fabricated trigger, and only when its
   glob has a derivable matching path. For any other source (or a `file-fingerprint` glob whose
-  filename segment is itself a wildcard, e.g. `file-?.md`), pass `--manual` and `verify` prompts
+  filename segment has no `*`, e.g. `file-?.md`), pass `--manual` and `verify` prompts
   you to make the change yourself, then watches for it. **`--manual` blocks for the wait window and
   does _not_ read stdin** — it is not an interactive prompt. A human switches windows and edits a
   file; an agent with a persistent shell backgrounds the run and makes the change in a separate
