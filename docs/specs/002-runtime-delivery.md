@@ -3622,6 +3622,11 @@ A start's detached child is unref'd, so the hook process can exit while the daem
 coordination file `.claude/agentmonitors.local.md` holds `enabled`, `socket`, `db`, and
 `reap-after-ms` fields so sibling hooks can locate the per-workspace daemon without re-deriving paths.
 
+**Atomic replacement (_current_, issue #874):** concurrent hooks read this file, so a writer replaces
+it by renaming a complete owner-only (`0600`) temporary file from the same directory over it, and
+removes the temporary file if that fails. A symlinked file stays a symlink: the writer replaces the
+file it points to. A write that would not change the content leaves the file in place.
+
 Verified: `apps/cli/src/daemon-start.ts` (`startOrJoinDaemon`, `startBackoff`,
 `resolveStartTarget`), `apps/cli/src/hook-recovery.ts`; proven by `apps/cli/src/daemon-start.test.ts`,
 `apps/cli/src/hook-reachable-no-recovery.test.ts` and

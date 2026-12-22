@@ -1,14 +1,28 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
+  chmodSync,
+  closeSync,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
+  openSync,
+  readdirSync,
+  renameSync,
   rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
   readFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readLocalState, writeLocalState } from './local-state.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+});
 
 // DEFAULT_REAP_AFTER_MS is 5 * 60 * 1000 = 300_000 — keep in sync with the module.
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1_000;
@@ -247,3 +261,74 @@ it.each(['claim-ttl-ms: 0 \t', '\tclaim-ttl-ms \t:\t60000  \t'])(
     }
   },
 );
+
+/** Concurrent hooks read this file while `session start` rewrites it. */
+describe('state file replacement', () => {
+  const withWorkspace = (run: (ws: string, file: string) => void): void => {
+    const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-ls-'));
+    try {
+      run(ws, path.join(ws, '.claude', 'agentmonitors.local.md'));
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  };
+
+  it('never changes the content a reader already has open', () => {
+    withWorkspace((ws, file) => {
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      const before = readFileSync(file, 'utf8');
+      const reader = openSync(file, 'r');
+      try {
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+        expect(readFileSync(reader, 'utf8')).toBe(before);
+      } finally {
+        closeSync(reader);
+      }
+      expect(readLocalState(ws).socket).toBe('/x/b.sock');
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+    });
+  });
+
+  it('skips an unchanged write but still tightens the mode', () => {
+    withWorkspace((ws, file) => {
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      chmodSync(file, 0o644);
+      utimesSync(file, new Date(1000), new Date(1000));
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      expect(statSync(file).mtimeMs).toBe(1000);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  it.each([
+    ['an existing', true],
+    ['a dangling', false],
+  ])('writes through %s symlink and keeps the link', (_name, exists) => {
+    withWorkspace((ws, file) => {
+      const real = path.join(ws, 'shared', 'state.md');
+      mkdirSync(path.dirname(real));
+      if (exists) writeFileSync(real, '---\nenabled: true\n---\n');
+      mkdirSync(path.dirname(file));
+      symlinkSync(path.join('..', 'shared', 'state.md'), file);
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      expect(lstatSync(file).isSymbolicLink()).toBe(true);
+      expect(readFileSync(real, 'utf8')).toContain('socket: /x/a.sock');
+      expect(readdirSync(path.dirname(real))).toEqual(['state.md']);
+    });
+  });
+
+  it('keeps the old file and no temporary file when the rename fails', () => {
+    withWorkspace((ws, file) => {
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      vi.mocked(renameSync).mockImplementationOnce(() => {
+        throw new Error('rename failed');
+      });
+      expect(() => {
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+      }).toThrow('rename failed');
+      expect(readLocalState(ws).socket).toBe('/x/a.sock');
+      expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+    });
+  });
+});

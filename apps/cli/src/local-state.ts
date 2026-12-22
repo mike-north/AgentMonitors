@@ -1,5 +1,14 @@
 /** Workspace coordination shared by daemon startup, hooks and offline CLI readers. */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import {
   PRIVATE_FILE_MODE,
@@ -102,6 +111,57 @@ export function readLocalState(workspacePath: string): LocalState {
   };
 }
 
+/**
+ * The file a write must replace: the end of the symlink chain, so a symlinked
+ * state file stays a symlink.
+ */
+function writeTarget(file: string): string {
+  let current = file;
+  // The bound matches the kernel's usual symlink-loop limit.
+  for (let hop = 0; hop < 40; hop++) {
+    try {
+      if (!lstatSync(current).isSymbolicLink()) return current;
+      current = path.resolve(path.dirname(current), readlinkSync(current));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return current;
+      throw error;
+    }
+  }
+  throw new Error(`Too many symbolic links: ${file}`);
+}
+
+/**
+ * Replace `target` by renaming a complete owner-only file over it, so a
+ * concurrent reader sees the old content or the new, never a partial file. An
+ * unchanged file is not rewritten.
+ */
+function replaceFile(target: string, content: string): void {
+  let current: string | undefined;
+  try {
+    current = readFileSync(target, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (current === content) {
+    // A looser file left by an earlier version is still tightened.
+    restrictExistingPathMode(target, PRIVATE_FILE_MODE);
+    return;
+  }
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, content, {
+      encoding: 'utf-8',
+      mode: PRIVATE_FILE_MODE,
+      flag: 'wx',
+    });
+    // The creation mode is subject to the umask.
+    restrictExistingPathMode(temporary, PRIVATE_FILE_MODE);
+    renameSync(temporary, target);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
 /** Write the coordination file (creates `.claude/`). Frontmatter only. */
 export function writeLocalState(
   workspacePath: string,
@@ -129,12 +189,5 @@ export function writeLocalState(
     '> Local AgentMon coordination state. Gitignored; safe to delete (it is regenerated).',
     '',
   ];
-  writeFileSync(target, lines.join('\n'), {
-    encoding: 'utf-8',
-    mode: PRIVATE_FILE_MODE,
-  });
-  // `.claude/` belongs to the host tool, so only tighten the file we own; a
-  // stale looser file left by an earlier version is re-tightened here (the
-  // `writeFileSync` mode above only applies when it *creates* the file).
-  restrictExistingPathMode(target, PRIVATE_FILE_MODE);
+  replaceFile(writeTarget(target), lines.join('\n'));
 }
