@@ -9,7 +9,8 @@
 
 ---
 
-> **Whole-document status: _target_.** Every normative rule in this document is **target** — it
+> **Document status: _target_, except §4 (_current_).** Every normative rule outside §4 is
+> **target** unless its section says otherwise — it
 > describes the intended contract for the multi-host, agent-facing direction greenlit in the
 > 2026-06-19 strategy call (Epic #259), not behavior that ships today. Each rule **MUST** be moved
 > to _current_ status, with `verified:` references to the implementing code and tests, when it
@@ -141,7 +142,7 @@ computes a textual diff of one observed object **between two stored points in ti
   `--to` **MUST** default to the latest stored snapshot. So a bare
   `agentmonitors diff <monitorId> --object <k>` answers "what has changed for me since my baseline",
   reusing the per-recipient seam rather than a new diff engine (AP6).
-- The diff **MUST** be computed with the same `buildDiff` (strategy-aware; §5.2) the runtime uses
+- The diff **MUST** be computed with the same `buildDiff` (strategy-aware) the runtime uses
   ([002 §1.1.2, §5.2](./002-runtime-delivery.md)) so agent-visible diffs match delivered diffs —
   structural for a `strategy: json-diff` object, line-based otherwise (issue #437).
 - It is a **pure read**: it **MUST NOT** advance the cursor or alter delivery state (§2.1).
@@ -208,7 +209,7 @@ An agent declares an ephemeral monitor through the agent-facing declare verb
 me when _X_, and remind me of _this instruction_ when it does."** A declaration:
 
 - **MUST** name a registered source ([003](./003-source-plugins.md)) and a source-`scopeSchema`-valid
-  scope — the declaration is validated by the **same** `validateScope` path as `agentmonitors
+  scope — the declaration is validated by the **same** `validateWatchScope` path as `agentmonitors
 validate` ([004 §2.2](./004-validation-testing.md)), so an ephemeral monitor cannot express a config a
   persistent monitor could not (AP4, BP3);
 - **MAY** carry an `urgency` (default `normal`, matching persistent monitors) and an
@@ -309,8 +310,8 @@ declaring session).
 
 The isolation is a **read** invariant as well as a projection one: an ephemeral monitor's
 instruction is the declaring session's private free-text guidance, so its events **MUST NOT** be
-returned by an **unscoped** (session-less) read that bypasses the projection gate — `events list`
-without a session, and the equivalent observation-history enumeration. An unscoped read **MUST**
+returned by an **unscoped** (session-less) read that bypasses the projection gate — `events.list`
+without a session (the CLI's `events list` requires `--session`), and the equivalent observation-history enumeration. An unscoped read **MUST**
 exclude ephemeral-monitor rows (recognisable by the reserved `ephemeral:` id prefix, §4.3); the
 declaring session still reads its own ephemeral events through its **session-scoped** read.
 Persistent-monitor reads are unaffected.
@@ -409,6 +410,7 @@ buckets of §5.1 for a session in one read.
 ## 6. Validation Implications (_target_)
 
 Per [004 §6](./004-validation-testing.md), each rule above carries at least one testable obligation.
+The ephemeral-monitor and session-isolation obligations below are _current_, because §4 has shipped.
 When this document's rules ship, tests **MUST** prove:
 
 - **Read-only reads (§2.1, §3).** `snapshot` / `diff` / `summary` return the durable answer and
@@ -422,7 +424,7 @@ When this document's rules ship, tests **MUST** prove:
 - **Async, non-blocking (§2.3).** A verb returns the current answer immediately and never waits for a
   future change (assert it returns without a change occurring).
 - **Ephemeral declaration validity (§4.2).** A declaration with an invalid scope is rejected by the
-  same `validateScope` path as `agentmonitors validate`; a valid one registers and is evaluated on
+  same `validateWatchScope` path as `agentmonitors validate`; a valid one registers and is evaluated on
   the next tick.
 - **Ephemeral identity (§4.3).** An ephemeral id is namespaced, unique against persistent ids in the
   same workspace, and stable across a tick and a daemon restart.
@@ -443,8 +445,8 @@ hand-built approximation).
 ## 7. Relationship to 005 and 006
 
 - **[005 — CLI Reference](./005-cli-reference.md)** documents the concrete `agentmonitors` verbs
-  introduced here (`snapshot`, `diff`, `summary`, `watch`, `inspect`) as **target** command sections
-  ([005 §14](./005-cli-reference.md)); this document is the semantic contract those sections
+  introduced here (`snapshot`, `diff`, `summary`, `watch`, `inspect`) in
+  [005 §14](./005-cli-reference.md) (`watch` is _current_, the others **target**); this document is the semantic contract those sections
   reference (mirroring how [005 §13](./005-cli-reference.md) references
   [006 §4](./006-agent-integration.md)).
 - **[006 — Agent Integration & Delivery Transports](./006-agent-integration.md)** owns the daemon →

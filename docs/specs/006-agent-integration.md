@@ -3,9 +3,10 @@
 > **Status:** Draft
 > **Depends on:** [000-principles.md](./000-principles.md), [002-runtime-delivery.md](./002-runtime-delivery.md)
 > **Covers:** the adapter seam, the delivery-transport abstraction, the hook-state transport
-> (current), the Claude Code **channel** transport (target), workspace/session binding,
+> (current), the Claude Code **channel** transport (current), workspace/session binding,
 > cross-transport deduplication, the availability/fallback contract, and the **multi-host adapter
-> matrix** (target, §11) — what a Codex or Cursor adapter must provide alongside the existing Claude
+> matrix** (current / target, §11) — what a Codex or Cursor adapter must provide alongside the
+> existing Claude
 > Code adapter, and which parts of this document are Claude-specific vs host-generic
 
 ---
@@ -20,8 +21,9 @@ in front of the agent.
 
 ### Why a transport abstraction?
 
-Today there is exactly one delivery surface — a per-session `hook-state.json` consumed by Claude
-Code hooks ([002 §8, §11](./002-runtime-delivery.md)). Claude Code's **channels** feature offers a
+The original delivery surface is the Claude Code lifecycle hook (§5), alongside a per-session
+`hook-state.json` projection ([002 §8, §11](./002-runtime-delivery.md)). Claude Code's **channels**
+feature offers a
 second, richer surface: an MCP server that pushes events straight into the session's context. The
 two are not competitors; they are two **transports** for the same durable deliveries. Modeling them
 behind one seam keeps delivery semantics identical regardless of which surface a given environment
@@ -33,12 +35,12 @@ can use (PP4, AP1, AP6).
 | --------------------------------------- | ------------------ |
 | Transport seam & contract               | PP4, AP1, AP3, AP6 |
 | Hook-state transport (current)          | PP4, AP1, BP2      |
-| Channel transport (target)              | PP4, BP2, NP-CH    |
+| Channel transport (current)             | PP4, BP2, NP-CH    |
 | Availability & fallback                 | PP7, NP-CH         |
 | Multi-host adapter matrix (§11, target) | PP4, AP3, AP6, NP5 |
 
 > **NP-CH (non-property, this doc):** AgentMon does **not** require Claude Code channels. Channels
-> are a research-preview, version-gated, org-gated MCP surface (see §5). A transport that may be
+> are a research-preview, version-gated, org-gated MCP surface (see §6). A transport that may be
 > unavailable in restricted environments **MUST** be additive, never a dependency.
 
 ## 2. The Transport Seam
@@ -93,6 +95,8 @@ the same trust principle stated in [002 §1.1.8](./002-runtime-delivery.md#118-i
 Verified: `libs/core/src/adapter/interpret.ts` — the `InterpretAdapter` interface and the concrete
 `createClaudeInterpretAdapter` shell-out; `libs/core/src/runtime/service.ts` — `runInterpret` invokes
 the adapter upstream of any transport (after Diff, before Deliver), never re-derived at Deliver.
+The shipped CLI injects no `InterpretAdapter`, so the stage does not run there
+([002 §1.1.8](./002-runtime-delivery.md#118-interpret-a-cheap-agentic-digest-via-the-users-own-ai-tool)).
 
 ### 2.2 Delivery driver (_current for channel_)
 
@@ -148,21 +152,23 @@ referenced in §4.5.2.
 
 The hook-state transport is the portable default and is fully specified in
 [002 §8 (Hook State)](./002-runtime-delivery.md) and [002 §11 (Adapters)](./002-runtime-delivery.md).
-Summary of its contract here: per-session `hook-state.json` is refreshed each tick; Claude Code hooks
-read it at lifecycle points and surface reminders/claims. It binds at **session** granularity
+Summary of its contract here: per-session `hook-state.json` is refreshed each tick. The shipped Claude
+Code hooks do not read the file: they claim deliveries from the daemon through `hook deliver` (§5).
+It binds at **session** granularity
 (keyed by `(adapter, hostSessionId)`), so its unread/claimed accounting is exact per session.
 
 This transport has **no external availability requirement** beyond the host's hook mechanism and is
 the baseline every environment can use.
 
-## 4. Channel Transport (Target)
+## 4. Channel Transport (Current)
 
 > **Status: implemented.** The one-way push (§4.1), the two-way `agentmon_ack` tool (§4.3), and
 > plugin packaging (the channel MCP now ships inside the `agentmonitors` activation plugin at
 > [`agent-plugins/agentmonitors/.mcp.json`](../../agent-plugins/agentmonitors/.mcp.json) — a
 > `.mcp.json` that runs `agentmonitors channel serve`, alongside the lifecycle hooks; see §5.6) all
-> ship. `DeliveryEventSummary` now also carries `body` (the raw
-> monitor instructions — see [002 §9.1](./002-runtime-delivery.md)), available to transports that
+> ship. `DeliveryEventSummary` now also carries `body` (the
+> observation's body, falling back to the monitor's instructions — see [002
+> §9.1](./002-runtime-delivery.md)), available to transports that
 > want to surface the body alongside the title/summary. Remaining is an end-to-end **manual UAT**
 > (channels are research-preview, so not CI-able) and optional fuller meta (§4.2 `object_key`). The
 > UAT recipe lives at [`docs/uat/channel-transport.md`](../uat/channel-transport.md) — run it before
@@ -178,8 +184,9 @@ surface. (Channel mechanism reference:
 
 > **Status: implemented** as the `agentmonitors channel serve` command
 > (`apps/cli/src/commands/channel.ts`, [005 §13](./005-cli-reference.md)). It resolves its session
-> via `CLAUDE_CODE_SESSION_ID` (§4.4), polls `claimDelivery('turn-interruptible')` over the daemon
-> socket, and pushes each returned claim. (The two-way ack tool is §4.3; packaging is the
+> via `CLAUDE_CODE_SESSION_ID` (§4.4), polls for `turn-interruptible` deliveries over the daemon
+> socket, and reserves, pushes, then commits or releases each one (§4.5.1). (The two-way ack tool is
+> §4.3; packaging is the
 > `agentmonitors` activation plugin — §5.6.)
 
 The AgentMon channel server:
@@ -218,11 +225,12 @@ multi-values flattened):
   | meta key      | value                                                 | notes                                                                                                                                                                                                                                                                                                                               |
   | ------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
   | `monitor_id`  | the monitor's ID                                      | single-event claims only, and only when `coalescedReminder` is absent (below)                                                                                                                                                                                                                                                       |
-  | `urgency`     | `low` \| `normal` \| `high`                           |                                                                                                                                                                                                                                                                                                                                     |
+  | `urgency`     | `low` \| `normal` \| `high`                           | only when the claim has an urgency                                                                                                                                                                                                                                                                                                  |
   | `object_key`  | the event `objectKey`                                 | sanitized (§4.6)                                                                                                                                                                                                                                                                                                                    |
   | `event_id`    | the durable event ID                                  | passed back by the ack tool (§4.3); single-event claims only, and only when `coalescedReminder` is absent (below)                                                                                                                                                                                                                   |
   | `event_count` | number of pending events, stringified                 | coalesced events for a body-injection claim; the session's **unread total** for a reminder claim (§4.2.1) — never `0`; for a cross-monitor-coalesced claim (`coalescedReminder` set, issue #441), `events.length + coalescedNormalCount` — the surfaced high events PLUS the folded-in normal rows, since both are claimed together |
-  | `lifecycle`   | `turn-interruptible` \| `turn-idle` \| `post-compact` |                                                                                                                                                                                                                                                                                                                                     |
+  | `lifecycle`   | `turn-interruptible` \| `turn-idle` \| `post-compact` | `channel serve` requests only `turn-interruptible`                                                                                                                                                                                                                                                                                  |
+  | `mode`        | `delivery` \| `recap`                                 |                                                                                                                                                                                                                                                                                                                                     |
   | `delivery_id` | a fresh random identifier per push (32 lowercase hex) | every push, including generic reminders that name no events; the host confirms a push by this identifier ([§4.5.2](#452-commit-only-on-host-confirmed-surfacing)) — it is not an event identifier and is never passed to the ack tool                                                                                               |
 
   **Cross-monitor-coalesced claims** (`DeliveryClaim.coalescedReminder` set, issue #441 §4.2.1 below):
@@ -239,8 +247,9 @@ The `source` attribute on the rendered `<channel>` tag is set by the host from t
 (e.g. `agentmonitors`), not by `meta`.
 
 > **Stage-1 coverage.** The one-way server renders from a `DeliveryClaim`, whose
-> `DeliveryEventSummary` carries `eventId`, `monitorId`, `urgency`, `body` (the raw monitor
-> instructions), `diffText` (the change summary; optional), etc. but **not** `objectKey`. So stage 1
+> `DeliveryEventSummary` carries `eventId`, `monitorId`, `urgency`, `body` (the observation's body,
+> falling back to the monitor's instructions), `diffText` (the change summary; optional), etc. but
+> **not** `objectKey`. So stage 1
 > emits `lifecycle`, `mode`, `event_count`, `urgency`, and (for a single event) `monitor_id` and
 > `event_id`. `object_key` is target and requires further enrichment; it is not yet emitted.
 
@@ -254,7 +263,9 @@ events, same urgency … only the surface" (§6). The tag body therefore carries
 content the hook path injects**, not a lesser summary. Two claim shapes render differently:
 
 - **Body-injection claim** (a settled high-urgency delivery, or a `post-compact` recap — `events` is
-  populated): `content` renders **one block per event**, joined by a blank line. Each block is the
+  populated; `channel serve` requests only `turn-interruptible`, so a recap reaches the agent
+  through the hook path): `content` renders **one block per event**, joined by a blank line. Each
+  block is the
   transport-shared per-event block:
 
   ```text
@@ -379,7 +390,7 @@ To close the unread→acknowledged loop in-session, the channel server **MAY** b
 ```jsonc
 {
   "name": "agentmon_ack",
-  "description": "Acknowledge AgentMon events surfaced in this workspace",
+  "description": "Acknowledge AgentMon events surfaced in this session",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -420,8 +431,8 @@ but undocumented**, so it is treated as observed behavior backed by a documented
   `experiments/channel-probe` run (Claude Code 2.1.157; see [roadmap.md](./roadmap.md) G7) and
   **re-confirmed against Claude Code 2.1.160** — in a live session the variable is present in
   MCP/child-process environments and its value exactly equals the live session id. Because this is
-  observed-not-contracted, the workspace-binding fallback below is the robustness hedge if a future
-  host stops setting it.
+  observed-not-contracted, the workspace-binding fallback below (_target_) is the planned robustness
+  hedge if a future host stops setting it.
 
 > **Contrast with hooks — different transport, different mechanism (and a real trap).** A Claude Code
 > **hook** does **not** read its session id from `CLAUDE_CODE_SESSION_ID`: per
@@ -443,11 +454,14 @@ Binding strategy, in preference order:
    **MUST** confirm this id corresponds to a tracked AgentMon session — i.e. the same value the
    `SessionStart` hook passed to `session open --host-session-id …` (the runtime opens the session;
    the channel transport only attaches to it).
-2. **Workspace binding (fallback):** if `CLAUDE_CODE_SESSION_ID` is absent (e.g. a future host that
+2. **Workspace binding (fallback, _target_):** if `CLAUDE_CODE_SESSION_ID` is absent (e.g. a future
+   host that
    does not set it), read `CLAUDE_PROJECT_DIR` (or `roots/list`) for the workspace `W` and surface
-   the lead session(s) projected for `W` ([002 §6](./002-runtime-delivery.md)).
+   the lead session(s) projected for `W` ([002 §6](./002-runtime-delivery.md)). Not built: without a
+   host session id, `channel serve` writes a line to stderr and does not poll.
 
-**Single-lead-session assumption (workspace-binding fallback only).** When `W` has exactly one active
+**Single-lead-session assumption (workspace-binding fallback only, _target_).** When `W` has exactly
+one active
 lead session (the common case), workspace binding is equivalent to session binding and unread/claimed
 accounting is exact. When `W` has multiple concurrent lead sessions, the channel server **MUST**
 degrade rather than guess: it surfaces the workspace's unread but **MUST NOT** claim on behalf of an
@@ -892,10 +906,10 @@ corrected wording sequences the two steps: list this session's unread events **f
 no-argument form.
 
 Neither reminder action step scopes `--event-ids`/`event_ids` to a specific list in its own advertised
-recovery command: this claim only ever fires when EVERY unread event of its own urgency band is
-unclaimed (the guard in [002 §9.2](./002-runtime-delivery.md#92-normal-urgency)), so — unlike the
-per-batch instruction above — there is no narrower id list within the band the _runtime_ can supply
-up front; the channel step's corrected wording instead defers that scoping decision to the recipient,
+recovery command: this claim carries no event bodies (`events: []`,
+[002 §9.2](./002-runtime-delivery.md#92-normal-urgency)), so — unlike the
+per-batch instruction above — the transport has no id list to name; the channel step's corrected
+wording instead defers that scoping decision to the recipient,
 instructing it to inspect first and then ack only what it actually handled.
 
 Verified by `apps/cli/src/delivery-text.integration.test.ts` (one runtime claim, both transports) and
@@ -904,12 +918,14 @@ the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
 ### 5.2 Behavior
 
 1. Read all of stdin and parse it as a JSON hook payload (§5.0). A TTY/empty/unparseable stream → `{}`.
-2. `sessionId = payload.session_id`. If absent → exit 0, print nothing (not a tracked Claude session).
-   There is **no** env-var fallback.
+2. `sessionId = payload.session_id`. If absent → exit 0, print nothing on stdout, and write one line to
+   stderr (§5.2.1). There is **no** env-var fallback.
 3. Derive the lifecycle from `payload.hook_event_name` (§5.4) unless `--lifecycle` is explicitly
-   passed. If the event is not a context event (no mapping) → exit 0, print nothing.
+   passed. If the event is not a context event (no mapping) → exit 0, print nothing on stdout (a Claude
+   hook also writes one stderr line, §5.2.1).
 4. Read `.claude/agentmonitors.local.md` via `readLocalState(payload.cwd ?? CLAUDE_PROJECT_DIR ?? cwd)`.
-   If `!enabled` or no socket → exit 0, print nothing.
+   If `!enabled` → exit 0, print nothing. If there is neither `--socket` nor a `.local.md` socket →
+   exit 0, print nothing on stdout, and write one line to stderr (§5.2.1).
 5. Resolve the socket path via `resolveSocketPath` (flag → `.local.md` socket). Require an explicit
    per-workspace socket — do **not** fall back to the global default (that could cross workspaces).
    Ping the daemon once. If it answers with this CLI's protocol, continue at step 6 with **no**
@@ -1016,14 +1032,16 @@ pending" all produce identical empty stdout + exit 0. That silence is the correc
 without a diagnostic it leaves the operator with no way to tell "correctly idle" from "misconfigured"
 (blind DX study S3 F3).
 
-**One branch is the exception (issue #329): step 6's unresolved `session_id`.** Every other
-quiet-return branch is diagnosable only via `--debug`, opt-in, because each one either resolves
-itself (the ~15s high-urgency claim-settle window, §9.1 of [002](./002-runtime-delivery.md)) or
-reflects a genuinely idle state that is not worth warning about by default. An unresolvable
-`session_id` is different: it can **never** resolve on its own, and its silent empty output was
-reported as indistinguishable from the legitimate settle window — an operator would poll forever
-against a session that will never deliver. So step 6 ALWAYS writes one line to stderr, regardless of
-`--debug`:
+**Four branches are the exception, and always write one line to stderr:** a payload with no
+`session_id`; a `hook_event_name` that maps to no lifecycle (Claude only; issue #420); an enabled
+workspace with no per-workspace socket (issue #389); and step 6's unresolved `session_id` (issue
+#329). Every other quiet-return branch is diagnosable only via `--debug`, opt-in, because each one
+either resolves itself (the ~15s high-urgency claim-settle window, §9.1 of
+[002](./002-runtime-delivery.md)) or reflects a genuinely idle state that is not worth warning about
+by default. An unresolvable `session_id`, for example, is different: it can **never** resolve on its
+own, and its silent empty output was reported as indistinguishable from the legitimate settle window
+— an operator would poll forever against a session that will never deliver. So step 6 ALWAYS writes
+one line to stderr, regardless of `--debug`:
 
 ```text
 hook deliver: no session registered for host session id "<id>"
@@ -1044,7 +1062,8 @@ branch was hit and, once a session is resolved, the unread (unacknowledged) coun
 hold reason for anything not yet deliverable:
 
 - `settle-window` — pending high-urgency work exists but is not yet past the 15s claim-time settle
-  window (§9.1 of [002](./002-runtime-delivery.md)).
+  window (§9.1 of [002](./002-runtime-delivery.md)). It also names a normal reminder withheld while
+  high-urgency work settles.
 - `no-new-work` — no fresh pending normal/low work remains. Previously surfaced work stays
   unread until explicitly acknowledged; a fresh observation can produce a new reminder independently.
 - `reserved-in-flight` — a same-band reservation temporarily holds the reminder, whether or not
@@ -1289,8 +1308,9 @@ POSIX single-quote (the prior approach): a single-quoted path preserves every by
 including `<`/`>`/`[`/`]`, and this marker is appended into `content` AFTER `contentValue`'s own
 tag-safety sanitization pass has already run, so a socket path carrying those bytes would otherwise
 reintroduce them raw into the pushed `<channel>` body (006 §4.6). `escapeShellPath` instead renders
-the path in bash/zsh ANSI-C quoting (`$'...'`), hex-escaping (`\xNN`) every byte outside a
-conservative safe set — no forbidden byte can then appear in the tag body, while the path still
+a path made only of characters in a conservative safe set in plain single quotes, and any other path
+in bash/zsh ANSI-C quoting (`$'...'`), hex-escaping (`\xNN`) every byte outside that set — no
+forbidden byte can then appear in the tag body, while the path still
 reconstructs exactly when the advertised command is run — reserving `CHANNEL_DEFERRED_MARKER`'s
 "surface on a later poll" language for the case where a whole block genuinely stayed unclaimed and
 pending.
@@ -1463,8 +1483,8 @@ Accordingly (NP-CH):
 - enabling the channel transport **MUST NOT** change delivery semantics — same events, same urgency,
   same unread/claimed/acknowledged model — only the surface;
 - if the channel is not loaded or is blocked, its notifications are dropped silently by the host;
-  AgentMon **MUST** treat this as an expected condition (the durable event was already delivered via
-  the hook path) and **MUST NOT** surface an error.
+  AgentMon **MUST** treat this as an expected condition (the durable event stays pending for the
+  hook path, §4.5.2) and **MUST NOT** surface an error.
 
 ### 6.1 Operating without MCP (hooks-only mode)
 
@@ -1477,7 +1497,7 @@ Accordingly (NP-CH):
 **MCP is never required.** The hook-deliver transport (§5) plus the CLI's `session`/`hook`/`events`
 commands are the **complete** delivery surface: every capability the channel transport (§4) offers —
 delivery, claiming, acknowledgement, status — is reachable through hooks and the CLI alone, over the
-same daemon IPC (§2's "realization" note). This is not an aspiration; it is proven end to end by the
+same daemon IPC (§2). This is not an aspiration; it is proven end to end by the
 `hooks-only delivery parity` scenario, which drives daemon boot (`session start`, fed a real
 `SessionStart` stdin payload), a monitor firing, delivery claim (`hook deliver`, fed a real
 `UserPromptSubmit` stdin payload), acknowledgement (`events ack`), and confirmation (`events list`)
@@ -1493,8 +1513,8 @@ sequence (§5.5) — `reserveDeliveryClient`/`commitDeliveryClient`/`releaseDeli
 monitor claims after a successful write or push. Only the
 manual, single-shot `hook claim` subcommand still calls `claimDeliveryClient` directly — it has no
 fallible surface to defer a commit behind. Every path still bottoms out on the SAME core delivery
-decision (`decideDelivery`/`applyDelivery`, `service.ts`) and the same `hook.claim` IPC method on the
-daemon ([002 §10](./002-runtime-delivery.md)); every transport — hooks, CLI, or channel — drives the
+decision (`decideDelivery`/`applyDelivery`, `service.ts`) and the daemon's `hook.*` IPC methods
+([002 §10](./002-runtime-delivery.md)); every transport — hooks, CLI, or channel — drives the
 same underlying decision. Disabling or stripping the MCP server therefore changes nothing about
 _what_ is delivered, _when_, or _how_ urgency/lifecycle are honored (§6 above) — the only thing that
 changes is which surface renders it: an `additionalContext` hook injection instead of a `<channel>`
@@ -1523,8 +1543,8 @@ A settled high-urgency `file-fingerprint` claim surfaces as:
 
 ```text
 <channel source="agentmonitors" monitor_id="build-config-drift" urgency="high"
-         object_key="/repo/package.json" event_id="01J…"
-         event_count="1" lifecycle="turn-interruptible">
+         event_id="01J…" event_count="1"
+         lifecycle="turn-interruptible" mode="delivery" delivery_id="3f9c…">
 ### build-config-drift (high)
 package.json changed
 
@@ -1566,8 +1586,8 @@ Transport and integration tests should be able to prove:
   including while a reservation is in flight (leased rows are hidden from a concurrent hook claim);
 - meta keys are identifier-safe and values are tag-breakout-sanitized (§4.6);
 - with the channel transport disabled/blocked, delivery still completes via the hook path with no
-  error (§5);
-- workspace binding resolves the correct lead session when `W` has one lead, and degrades (no
+  error (§6);
+- (_target_) workspace binding resolves the correct lead session when `W` has one lead, and degrades (no
   ambiguous claim) when `W` has multiple leads (§4.4).
 - the full lifecycle (boot, fire, claim, acknowledge, confirm) completes via hooks + CLI alone, with
   no import/start/reference of the channel/MCP code path, and the ack/claim CLI commands drive the
@@ -1581,7 +1601,7 @@ Transport and integration tests should be able to prove:
   confirmed. **Caveat:** `CLAUDE_CODE_SESSION_ID` is _not_ in the documented MCP env contract (mcp.md
   lists only `CLAUDE_PROJECT_DIR` + `roots/list`), so its inheritance is observed-not-contracted and
   host-version-dependent — re-run the `experiments/channel-probe` diagnostic when targeting a new
-  host, and keep the workspace-binding fallback (§4.4 #2) as the documented-safe path.
+  host, and keep the workspace-binding fallback (§4.4 #2, _target_) as the documented-safe path.
 - **Resolved (Claude Code 2.1.160):** `CLAUDE_CODE_SESSION_ID` equals the `hostSessionId` the
   `SessionStart` hook passes to `session open`. The 2.1.160 re-verification above established that
   the env var's value exactly equals the live session id, and the hook (post stdin-input fix, §5.0)
@@ -1694,9 +1714,9 @@ SessionEnd itself.
 Columns are the six local host surfaces in scope; rows are the §11.1 contract dimensions. The
 **Claude Code** column is _current_ today (verified in `libs/core/src/adapter/claude.ts` and §3–§6
 above); **Codex** has a current lifecycle map, isolated projection path, and CLI hook implementation;
-desktop hook validation remains _target_ pending separate validation. **Cursor** is _target_; the observed desktop
-chat was absent from the default control socket (artifact `defaultSocket.desktop`). Cursor's probe
-cells require a per-host diagnostic (§11.6).
+desktop hook validation remains _target_ pending separate validation; the observed desktop chat was
+absent from the default control socket (artifact `defaultSocket.desktop`). **Cursor** is _target_;
+its probe cells require a per-host diagnostic (§11.6).
 Codex evidence below refers to [`codex-cli-0.172.0.json`](../../experiments/host-probe/results/codex-cli-0.172.0.json)
 (the artifact), with [sightings](../../experiments/host-probe/results/codex-cli-0.172.0-sightings.jsonl).
 The hook observations are CLI evidence; desktop hook delivery is a target requiring separate
@@ -2130,7 +2150,8 @@ hook remediation. Channel coverage applies to Claude leads, not Codex leads.
 
 `agentmonitors doctor` renders the verdict (005 §15, "Delivery transports"). Its contract:
 
-1. Name the listening method — `hook`, `channel`, `both`, or `none`.
+1. Name the listening method — `hook`, `channel`, `both` (hook and channel), `codex`, `mixed` (Codex
+   push alongside another route), `unverified`, or `none`.
 2. Report each cause **distinctly**, never collapsed into one generic "unhealthy": an absent daemon,
    a workspace/socket/environment misbinding, muted reminders, and a lapsed heartbeat share only
    their symptom and have entirely different fixes.
@@ -2203,8 +2224,10 @@ representative selection over a valid one:
   leads and a channel heartbeat for only one, "at least one active lead has a matching channel
   heartbeat" is satisfied — the round-4 fix's own bar — while the SECOND active lead has no channel
   listener whatsoever. `channel-lead-uncovered` (005 §15) names every active lead a channel record
-  exists for the workspace but not for that lead, and is blocking: it is unioned into the channel's
-  problems and, per below, excludes the channel from the listening method.
+  exists for the workspace but not for that lead, and is unioned into the
+  channel's problems. It is blocking and, per below, excludes the channel from the listening method,
+  unless a valid hook route covers every Claude lead without a channel record, in which case it is
+  advisory.
 - **A transport-owned blocking problem on ANY matched record — not just the representative one —
   disqualifies the listening method.** A stale sibling session's `heartbeat-stale` (or the
   `channel-lead-uncovered` problem above) is unioned into `problems` regardless of which record is
