@@ -32,6 +32,8 @@ export const serialTestFiles = [
   'src/commands/events-unknown-ids.integration.test.ts',
   // A real daemon waits out the high-urgency settle window.
   'src/commands/delivery-state.integration.test.ts',
+  // Overlapping real daemons and signal delivery on one socket.
+  'src/commands/daemon-socket-ownership.integration.test.ts',
   // A real daemon whose idle reaping is timed against CLI subprocesses.
   'src/commands/headless-liveness.integration.test.ts',
 ];

@@ -6,10 +6,33 @@
 import { lstatSync, mkdirSync, rmdirSync } from 'node:fs';
 import path from 'node:path';
 import { codexAdapter } from '@agentmonitors/core';
-import { deadlineWait, hookDeadlineSignal } from './codex-hook-deadline.js';
+import {
+  deadlineWait,
+  hookDeadlineSignal,
+  hookWorkRemainingMs,
+} from './codex-hook-deadline.js';
 
-/** Detached registration may wait briefly for a concurrent lifecycle operation. */
+/** The longest a lifecycle mutation waits for a concurrent one. */
 export const CODEX_SESSION_LOCK_WAIT_MS = 1_500;
+
+/** Hook time a lock wait must leave for the daemon calls that follow it. */
+export const CODEX_SESSION_LOCK_DEADLINE_RESERVE_MS = 500;
+
+/**
+ * The default wait: within a hook deadline, give up early enough that an
+ * orphaned lock still leaves time to register or deregister best-effort.
+ */
+function defaultWaitMs(): number {
+  const remaining = hookWorkRemainingMs();
+  if (remaining === undefined) return CODEX_SESSION_LOCK_WAIT_MS;
+  return Math.max(
+    0,
+    Math.min(
+      CODEX_SESSION_LOCK_WAIT_MS,
+      remaining - CODEX_SESSION_LOCK_DEADLINE_RESERVE_MS,
+    ),
+  );
+}
 
 /** Locate the lock beside the isolated Codex session marker. */
 export function codexSessionLockPath(
@@ -28,7 +51,7 @@ export function codexSessionLockPath(
 export async function acquireCodexSessionLock(
   workspacePath: string,
   hostSessionId: string,
-  timeoutMs = CODEX_SESSION_LOCK_WAIT_MS,
+  timeoutMs = defaultWaitMs(),
 ): Promise<(() => void) | undefined> {
   try {
     const lock = codexSessionLockPath(workspacePath, hostSessionId);

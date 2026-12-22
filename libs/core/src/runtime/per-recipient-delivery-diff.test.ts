@@ -119,7 +119,11 @@ function openLead(h: Harness, hostSessionId: string): string {
  * each recipient's per-recipient `diff_text` inside `insertEvent`, then persist
  * the new snapshot. Returns the event id.
  */
-function materializeHigh(h: Harness, artifact: string): string {
+function materializeHigh(
+  h: Harness,
+  artifact: string,
+  baselineStrategy: 'incremental' | 'net' = 'incremental',
+): string {
   const { store, workspace } = h;
   const previous = store.latestSnapshot(MONITOR_ID, OBJECT_KEY, workspace);
   const sharedDiff = previous
@@ -139,7 +143,7 @@ function materializeHigh(h: Harness, artifact: string): string {
       snapshotText: artifact,
       diffText: sharedDiff,
       objectKey: OBJECT_KEY,
-      baselineStrategy: 'incremental',
+      baselineStrategy,
       queryScope: {},
       tags: [],
       createdAt: nextTime(),
@@ -160,7 +164,8 @@ describe('per-recipient change summary on the delivery surface (issue #436)', ()
   /**
    * Two lead sessions at divergent cursors receive the SAME shared event via the
    * preview + claim paths, but each `diffText` spans that recipient's OWN
-   * baseline: A (caught up to a2) spans a2→a3; B (still at a1) spans a1→a3. The
+   * baseline: A (caught up to a2) spans a2→a3; B (still at a1) spans a1→a3,
+   * its net catch-up over both changes. The
    * shared `MonitorEventRecord.diffText` is only a2→a3, so surfacing it to B
    * would be the bug this guards against.
    */
@@ -171,15 +176,16 @@ describe('per-recipient change summary on the delivery surface (issue #436)', ()
     const bId = openLead(h, 'sess-B');
 
     // obs1 (a1): baseline for both. obs2 (a2): both still co-registered at a1.
-    const e1 = materializeHigh(h, 'a1');
-    const e2 = materializeHigh(h, 'a2');
+    const e1 = materializeHigh(h, 'a1', 'net');
+    const e2 = materializeHigh(h, 'a2', 'net');
 
-    // A claims through a2 → A's cursor advances to a2. B never claims → B stays
-    // anchored at a1. Their baselines now diverge.
+    // A claims through a2 → A's cursor advances to a2. B claims only a1 and
+    // stays anchored there. Their baselines now diverge.
     store.markClaimed(aId, [e1, e2], 'turn-interruptible');
+    store.markClaimed(bId, [e1], 'turn-interruptible');
 
     // obs3 (a3): ONE shared event projected into both.
-    const e3 = materializeHigh(h, 'a3');
+    const e3 = materializeHigh(h, 'a3', 'net');
 
     // The shared latest-snapshot delta on the event row is a2→a3 — what the buggy
     // mapper would have surfaced to EVERY recipient regardless of cursor.

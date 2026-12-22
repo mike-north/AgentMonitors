@@ -366,6 +366,31 @@ const migrations = [
     version: 8,
     apply: fenceLockUnsafeReleases,
   },
+  {
+    version: 9,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Migration 5 copied `dormant_at` / `updated_at`, which hold seconds,
+      // into `closed_at`, which holds milliseconds (002 §3.2). Only values too
+      // small to be a millisecond time are scaled, so real ends are untouched.
+      sqlite.exec(`
+        UPDATE agent_sessions
+           SET closed_at = closed_at * 1000
+         WHERE closed_at < 100000000000
+      `);
+    },
+  },
+  {
+    version: 10,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Delivery looks up one projection per candidate event. Without this
+      // index each lookup scans the table, so a claim over a large backlog
+      // takes time proportional to its square (002 §9).
+      sqlite.exec(`
+        CREATE INDEX IF NOT EXISTS idx_session_event_state_event
+          ON session_event_state (event_id, session_id)
+      `);
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';
