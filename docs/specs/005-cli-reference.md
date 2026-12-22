@@ -14,7 +14,7 @@ Per AP6, all public CLI behaviour must be derivable from core contracts. The CLI
 
 ### Output formats (`--format`)
 
-Structured-output commands — `events list`, `scan`, `monitor history`, `monitor explain`, and `source list` — support three output formats via `--format`:
+Structured-output commands — `events list`, `scan`, `monitor history`, `monitor explain`, `monitor retry rearm`/`skip`, and `source list` — support three output formats via `--format`:
 
 | Value  | Description                                                                                                                                                                                                                                                   |
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -32,17 +32,17 @@ Structured-output commands — `events list`, `scan`, `monitor history`, `monito
 
 - TOON is a **terminal rendering transform only** — durable storage (SQLite `monitor_events`, snapshots, source state, hook-state files) and the daemon IPC wire remain JSON everywhere.
 - TOON support itself does not change `--format json`; individual command data models can evolve.
-- TOON round-trips losslessly: `decode(encode(value))` equals the original JSON value. Tests assert this property for every structured-output command.
+- TOON round-trips losslessly: `decode(encode(value))` equals the original JSON value. Tests assert this property for the data shapes of `scan`, `source list`, `events list`, `monitor history`, and `monitor explain`.
 
 ### In-process vs. socket commands
 
 Commands divide into two transport modes:
 
-| Mode                                   | Commands                                                                                                                                                       | Mechanism                                                                                                                                                                       |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **In-process** (no socket)             | `init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`, `daemon once`                                                                    | Operates directly on the filesystem and/or SQLite database. No daemon socket required.                                                                                          |
-| **Daemon socket** (Unix domain socket) | `daemon run`, `daemon status`, `daemon stop`, `session open/close/list`, `events list/ack`, `hook claim`, `hook deliver`, `monitor history`, `monitor explain` | Sends JSON-RPC-style messages over a Unix domain socket via `callDaemon()` in `daemon-ipc.ts`.                                                                                  |
-| **Daemon (agent-facing, _target_)**    | `snapshot`, `diff`, `summary`, `watch`, `inspect` (§14)                                                                                                        | Round-trip the daemon; transport (loopback HTTP vs the Unix socket) is an implementation detail ([007 §2.3](./007-agent-facing-interaction.md)). Read-only or declaration-only. |
+| Mode                                   | Commands                                                                                                                                                                                                                        | Mechanism                                                                                                                                                                       |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **In-process** (no socket)             | `init`, `validate`, `scan`, `monitor test`, `source list`, `schema generate`, `daemon once`                                                                                                                                     | Operates directly on the filesystem and/or SQLite database. No daemon socket required.                                                                                          |
+| **Daemon socket** (Unix domain socket) | `daemon run`, `daemon status`, `daemon stop`, `session open/close/list`, `events list/ack`, `hook claim`, `hook deliver`, `monitor history`, `monitor explain`, `monitor retry rearm/skip`, `watch declare/list/cancel`, `post` | Sends JSON-RPC-style messages over a Unix domain socket via `callDaemon()` in `daemon-ipc.ts`.                                                                                  |
+| **Daemon (agent-facing, _target_)**    | `snapshot`, `diff`, `summary`, `inspect` (§14)                                                                                                                                                                                  | Round-trip the daemon; transport (loopback HTTP vs the Unix socket) is an implementation detail ([007 §2.3](./007-agent-facing-interaction.md)). Read-only or declaration-only. |
 
 **`daemon once` is notable:** although it lives under the `daemon` command group, its implementation in `runtime-client.ts` (`daemonTickClient`) calls `createRuntime()` and `runtime.tick()` directly without using the socket. It is a single-tick in-process run, not a socket call. This is consistent with [002-runtime-delivery.md](./002-runtime-delivery.md).
 
@@ -74,8 +74,9 @@ Manual daemon commands that operate on the active project — `session open`, `s
 stop`, `monitor history`, and `monitor explain` — insert the enabled workspace's socket between
 steps 2 and 3 via `resolveManualDaemonSocketPath()` in `manual-daemon.ts`. With no `--socket` and
 no `AGENTMONITORS_SOCKET`, they read `.claude/agentmonitors.local.md` from the command workspace
-(`--workspace` for `session open`/`doctor`/`monitor explain`/`monitor history`; otherwise
-`CLAUDE_PROJECT_DIR` when set, then the process cwd). If that file has `enabled: true`, the command
+(`--workspace`, else the process cwd, for `session open`/`doctor`/`monitor explain`/`monitor history`/
+`monitor retry`; `--workspace`, else `CLAUDE_PROJECT_DIR`, else the process cwd, for `session close`/`list`
+and `events list`/`ack`; `CLAUDE_PROJECT_DIR` when set, then the process cwd, for the others). If that file has `enabled: true`, the command
 uses **either** the persisted `socket:` value (if one has been written, e.g. by a lazily-booted
 daemon) **or**, when nothing has persisted one yet, the derived per-workspace socket
 (`workspacePaths()` — issue #335). Outside an enabled workspace, the global default in step 3 is
@@ -101,7 +102,9 @@ directly-invoked `daemon run` (as the Getting Started guide instructs) always ag
 `session open`/`list`, and `daemon status`/`stop` about which daemon and which durable state they are
 each looking at. See §9.1–§9.2 and §15.
 
-When those manual daemon commands cannot reach the resolved socket, they report a single actionable
+When `hook claim` or `daemon stop` cannot reach the resolved socket, or the no-daemon store path of
+`session open`/`close`/`list` and `events list`/`ack` (below, under "In-process vs. socket commands") is
+refused, they report a single actionable
 stderr line that says no daemon is running for this workspace, tells the author to start one with
 `agentmonitors daemon run` or let the plugin start it automatically when a Claude Code session
 opens, and points at `agentmonitors doctor` for the full workspace-health picture (issue #331 —
@@ -115,7 +118,8 @@ JSON error shape.
 The runtime SQLite database is resolved in this priority order (implemented in `db-path.ts` for the
 bare global default, and `workspace-db-path.ts`'s `resolveWorkspaceDbPath()` for every
 workspace-aware command — `doctor`, `daemon run`, `daemon once`, `daemon status`'s in-process
-fallback, and `session start`'s lazy boot):
+fallback, `session start`'s lazy boot, `verify`, `monitor explain`/`history`/`retry`, and the
+no-daemon store path of `session` and `events` commands):
 
 1. `AGENTMONITORS_DB` environment variable — wins outright (tests/overrides)
 2. An enabled workspace (`.claude/agentmonitors.local.md` has `enabled: true`): the persisted `db:`
@@ -194,7 +198,7 @@ Human-readable only (no `--format` flag). Byte-for-byte unchanged by the bootstr
 
 #### Seed flags (`--glob`, `--command`, `--name`, `--urgency`)
 
-Each seed flag, when passed, replaces the corresponding field in the chosen `--type`'s template with the value given — value-preserving, not byte-for-byte: `--name`/`--glob`/`--command` values are re-emitted as single-quoted YAML scalars. The rest of the template (comments, other fields, body) is unchanged. `--glob` is repeatable (`--glob a --glob b` seeds a two-entry list) and is only meaningful for the two source types whose template has a path-pattern list: it writes `watch.globs` for `file-fingerprint` and `watch.paths` for `incoming-changes` (the field name differs per source; see [001 §2](./001-monitor-definition.md)). Values are re-emitted as single-quoted YAML scalars (`'` doubles to `''`), so arbitrary text — including embedded quotes, colons, or `#` — round-trips safely through `validate`. A scaffold with seed flags applied still passes `agentmonitors validate` (same as the zero-flag template).
+Each seed flag, when passed, replaces the corresponding field in the chosen `--type`'s template with the value given — value-preserving, not byte-for-byte: `--name`/`--glob`/`--command` values are re-emitted as single-quoted YAML scalars. The rest of the template (comments, other fields, body) is unchanged. `--glob` is repeatable (`--glob a --glob b` seeds a two-entry list) and is only meaningful for the two source types whose template has a path-pattern list: it writes `watch.globs` for `file-fingerprint` and `watch.paths` for `incoming-changes` (the field name differs per source; see [001 §2](./001-monitor-definition.md)). Values are re-emitted as single-quoted YAML scalars (`'` doubles to `''`), so arbitrary text — including embedded quotes, colons, or `#` — round-trips safely through `validate` (a value containing a newline is rejected). A scaffold with seed flags applied still passes `agentmonitors validate` (same as the zero-flag template).
 
 #### Command-poll scaffold (`--command` and the untouched-default warning)
 
@@ -209,7 +213,7 @@ When `--command` is **omitted**, the scaffold keeps its illustrative upstream-ti
 Runs against the current working directory. Performs, in order:
 
 1. **Enable the project.** If `.claude/agentmonitors.local.md` does not already declare `enabled: true`, writes it with the minimal enable shape from the `setup-monitors` skill (`enabled: true` plus the "safe to delete" coordination-state note). An already-enabled file is left untouched so a re-run never clobbers socket/db fields a prior `session start` persisted.
-2. **Fix `.gitignore`.** Ensures `.gitignore` contains the line `.claude/*.local.*` — appends it (creating the file if absent) when missing; a no-op when already present. Never duplicated across runs.
+2. **Fix `.gitignore`.** Ensures `.gitignore` contains the lines `.claude/*.local.*` and `/.agentmonitors/` (the runtime's per-session state directory, [002 §11.3](./002-runtime-delivery.md)) — appends whichever is missing (creating the file if absent); a no-op when both are present. Never duplicated across runs.
 3. **Offer a first monitor.** Interactively (only on a TTY, and only when neither `--yes` nor `--enable-only` is given) prompts for a source type **or preset** — the two are listed as separate categories, matching the "not source types" distinction above, so the prompt and its "unknown" error never imply a preset is a kind of source (issue #444 review, finding 7) — and a monitor name, then scaffolds it through the same path as `init <name>`. `--yes` scaffolds the default monitor (`file-fingerprint`, name `my-monitor`, overridable with `--type`) with no prompt. `--enable-only` skips this step. A non-interactive invocation (non-TTY stdin) without `--yes` never prompts or hangs: it skips scaffolding and tells the caller to pass `--yes` or use `init <name>`.
 4. **Validate.** When a monitor was scaffolded, runs the `validate` command in-process against the monitors directory and prints its result.
 5. **Summarize.** Prints a "what happens next + how to verify" summary: automatic startup is conditioned on the Claude Code plugin being present ("If you're using the AgentMon Claude Code plugin, monitoring starts automatically the next time you open a Claude Code session"), with the manual `agentmonitors daemon run <dir> --detach` alternative stated on the very next line for any other host or bare-terminal setup (issue #338 item 3 — the prior unconditional "starts automatically" phrasing overpromised outside Claude Code; the `--detach` form is named rather than a bare `daemon run` so a reader who follows the line literally gets a backgrounded daemon instead of an occupied terminal, issue #389 P1 — see [§9.2](#92-daemon-run--continuous-loop)); a one-shot `daemon once` check; a pointer to `agentmonitors doctor` as the health-check next step (issue #331 — `doctor` is otherwise undiscoverable outside `--help`); and — when a monitor was created — how to verify it fires: `monitor test` for a dry-run, and `agentmonitors verify <name> --dir <dir>` (with `--manual` for any non-`file-fingerprint` type) as the real, CLI-only, one-command proof that it delivers end-to-end ([§16](#16-verify--prove-a-monitor-delivers-end-to-end)). The `setup-monitors` skill's "Verify It Fires" section is still named as a plugin-only supplement, never the sole pointer — a no-plugin/no-docs CLI user must not dead-end there (issue #408). The idempotent "nothing to change" re-run summary carries the same `doctor` pointer.
@@ -240,7 +244,8 @@ Each source produces a distinct starter frontmatter block:
 the two pull-request roles, selected through the same `--type` flag:
 
 - **`pr-review`** (reviewer) — PRs in this repository actually awaiting review: open, out of draft,
-  not a `changeset-release/*` release PR, **not yet decided**, and within the configured reviewer
+  not authored by you, not failing CI, not a `changeset-release/*` release PR, **not yet decided** (a PR
+  that still has your review request pending stays even if already approved), and within the configured reviewer
   scope (`--search 'review-requested:@me'` by default, with `-author:@me`, `label:needs-review`, and
   unscoped scaffolded as ready-to-edit alternatives — reviewer scoping is workflow-dependent, and the
   default matches nothing when PRs are authored and reviewed under one identity). Fires when a PR
@@ -300,7 +305,7 @@ is itself product value, not a placeholder to rename (issue #444 review, finding
 
 ### Purpose
 
-Validates all `MONITOR.md` files found in a directory: checks that each monitor references a known source and that the source config inside `watch:` is fully valid against the source's `scopeSchema` (types, enums, `required`, `items`, …), and that monitor IDs are unique within the tree.
+Validates all monitor files (`<id>/MONITOR.md`, or flat `<id>.md`) found in a directory: checks that each monitor references a known source and that the source config inside `watch:` is fully valid against the source's `scopeSchema` (types, enums, `required`, `items`, …), and that monitor IDs are unique within the tree.
 
 ### Usage
 
@@ -578,6 +583,8 @@ agentmonitors monitor test <path> [options]
 ```
 
 `baseline: true` indicates the JSON result is from the second (post-baseline) observation.
+When the source returns non-fatal warnings, JSON adds a `warnings` string array (omitted when empty);
+text output prints each as `Warning: <message>` on stderr.
 It MUST NOT be reported when initial baseline establishment failed. An unavailable
 `incoming-changes` repo/ref rejects with the exact source diagnostic in 003 §6.5. Text prints
 `Error: Observation failed: <diagnostic>` to stderr (after the existing testing banner on stdout),
@@ -654,7 +661,8 @@ For example, `2026-01-02T03:04:05.000Z` displays the same way under
 unreachable (a genuine connection failure — socket refused/absent or request timeout) the command
 reads the persisted SQLite store **in-process**, from the same workspace-resolved db (issue #374),
 instead of erroring. When it returns rows, text output is prefixed with the banner _"No daemon
-running — showing persisted state from the last tick."_ (the `--format json` array is unchanged).
+running — showing persisted state from the last tick."_ (the `--format json` array is unchanged;
+`toon` output carries the same banner line above the encoded rows).
 When the daemon is down **and** there are no persisted rows, it prints an actionable remediation
 line, exits 1, rather than a raw Node `connect ENOENT …`. The wording depends on whether the
 workspace is actually enabled — i.e. whether `resolveManualDaemonSocketPath()` really derived a
@@ -678,13 +686,13 @@ holds).
 agentmonitors monitor history [monitorId] [--socket <path>] [--workspace <path>] [--limit <n>] [--format <toon|text|json>]
 ```
 
-| Argument / Flag      | Default             | Description                                                                                                                     |
-| -------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `[monitorId]`        | —                   | Filter to a single monitor id                                                                                                   |
-| `--socket <path>`    | resolved default    | Unix domain socket path for the daemon                                                                                          |
-| `--workspace <path>` | current working dir | Opt-in row filter to one workspace's history (issue #345/#307) — also selects which workspace's daemon/db to reach (issue #374) |
-| `--limit <n>`        | `50`                | Maximum rows (newest first), a whole number from `1` to `1000` inclusive                                                        |
-| `--format`           | auto (see §1)       | `toon`, `text` (one row per line), or `json`                                                                                    |
+| Argument / Flag      | Default              | Description                                                                                                                                                                 |
+| -------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[monitorId]`        | —                    | Filter to a single monitor id                                                                                                                                               |
+| `--socket <path>`    | resolved default     | Unix domain socket path for the daemon                                                                                                                                      |
+| `--workspace <path>` | none (no row filter) | Opt-in row filter to one workspace's history (issue #345/#307) — also selects which workspace's daemon/db to reach (issue #374; the current working directory when omitted) |
+| `--limit <n>`        | `50`                 | Maximum rows (newest first), a whole number from `1` to `1000` inclusive                                                                                                    |
+| `--format`           | auto (see §1)        | `toon`, `text` (one row per line), or `json`                                                                                                                                |
 
 **`--dir` is intentionally NOT accepted here (issue #420 P5).** `init`, `validate`, and `monitor
 explain` take `--dir` for the **monitors directory** (`.claude/monitors`), whereas history scopes by
@@ -967,7 +975,13 @@ never `✗`. JSON output returns:
   "observations": [],
   "events": [],
   "projections": [],
-  "leadSessions": []
+  "leadSessions": [],
+  "materializationRetries": {
+    "pending": 0,
+    "terminal": 0,
+    "bytes": 0,
+    "records": []
+  }
 }
 ```
 
@@ -995,11 +1009,11 @@ The report is rendered according to three cases:
 - **Definition failure** (parse error, monitor not found, duplicate ID, unknown source): the report
   is shown as-is — no no-daemon banner. Any persisted notify hold is included
   beside the failure, with the same definition-repair guidance. Exits 0.
-- **Definition ok, persisted state exists** (`observation_history` or `monitor_events` rows present):
+- **Definition ok, persisted state exists** (`observation_history` rows, `monitor_events` rows, or retained retries present):
   the real per-stage diagnosis is shown, prefixed with the banner _"No daemon running — showing
   persisted state from the last tick."_ (text) or annotated with a `"notice"` field alongside the
   full report (JSON). Exits 0.
-- **Definition ok, nothing persisted** (no history, no events — the daemon never ran): an actionable
+- **Definition ok, nothing persisted** (no history, no events, no retained retries — the daemon never ran): an actionable
   remediation line is printed instead of a raw Node `connect ENOENT …`, and exits 1. As with
   `monitor history` above, the wording depends on whether the workspace is actually enabled (issue
   #374 review follow-up):
@@ -1087,7 +1101,8 @@ leaving it to its one-minute recheck. Which path applies depends on how far the 
 - **No daemon accepted the connection** (no socket, connection refused): no daemon has the
   request, so the command applies the same core transaction to the workspace-resolved database
   (§1 "Database path resolution") and prints `No daemon running — applied to the persisted store;
-it takes effect on the next tick.` first.
+it takes effect on the next tick.` first
+  (text output only; JSON/TOON report `via: "in-process"`).
 - **A daemon accepted the request but no reply arrived** (the wait above ran out, or the
   connection closed first): the daemon may already have applied the repair, or may still apply it
   once it reads the request, so the outcome is unknown. The command writes nothing, exits 3 and prints
@@ -1299,7 +1314,8 @@ Calls `generateMonitorSchema(registry.list())` from `@agentmonitors/core` and ou
 
 ### Exit codes
 
-Exits 0 on success. No explicit error handling; filesystem errors propagate as uncaught exceptions.
+Exits 0 on success. A filesystem error (for example, a missing parent directory for `--output`) prints
+`Error: <message>` to stderr and exits 1.
 
 ---
 
@@ -1337,6 +1353,10 @@ whose cron window has not yet opened. This makes a second `daemon once` run with
 next-due window distinguishable from "no monitors found" — the two situations previously produced
 identical output (issue #152).
 
+Skips that waiting alone will not clearly resolve get one indented line each, after the summary:
+`<monitorId>: waiting for a matching cron minute`, or, for a rejected source config,
+`<monitorId>: skipped — <validation error>`.
+
 **`--force` (issue #801):** for testing a monitor without waiting. Every monitor is observed even
 when its interval has not elapsed or its cron window has not opened, and a debounce batch that would
 otherwise settle (e.g. `urgency: high`'s 15s default) is materialized on this tick, so a change made
@@ -1359,6 +1379,9 @@ For monitors without an authored cadence, the runtime uses the source's default 
   "skippedMonitors": [{ "monitorId": "<monitorId>", "nextDueAt": "<iso8601>" }, ...]
 }
 ```
+
+A `skippedMonitors` entry carries `nextDueAt` for a monitor that is not yet due, `waitingForCron: true`
+for a cron schedule with no computed next time, or `validationError` for a rejected source config.
 
 ### §9.2 `daemon run` — Continuous loop
 
@@ -1444,11 +1467,12 @@ has registered, the required idle interval is at least 10 seconds. A channel dea
 40 seconds of grace after its capped lease, and still applies if the heartbeat is removed.
 See [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a).
 
-**Stdout per tick (when events emitted _or_ one or more monitors errored):**
+**Stdout per tick (when events emitted, one or more monitors errored, _or_ a monitor was skipped for
+an invalid source config):**
 `Emitted <n> event(s) from <n> monitor(s).` — when one or more monitors' `observe()` errored, the
 line ends with `, <k> errored:` followed by one indented `  <monitorId>: <message>` line per errored
-monitor. A tick that neither emits nor errors logs nothing (no per-tick noise), but an errored
-monitor is never silent.
+monitor. A tick that emits nothing, errors nothing, and skips no invalid config logs nothing (no per-tick
+noise), but an errored monitor is never silent. Skip lines follow the same format as `daemon once`.
 
 **Tick errors** that fail the whole tick (not a single monitor's `observe()`) are logged to stderr as `AgentMon runtime tick failed: <message>` but do not stop the loop.
 
@@ -1463,7 +1487,7 @@ agentmonitors daemon status [options]
 | `--socket <path>`   | string  | resolved default | Unix domain socket path for the daemon |
 | `--format <format>` | choices | `text`           | `text`, `json`                         |
 
-No `--workspace` flag: like `hook claim`/`events list`, the socket resolution below is workspace-aware
+No `--workspace` flag: like `hook claim`, the socket resolution below is workspace-aware
 via `CLAUDE_PROJECT_DIR`/the process cwd, not an explicit flag (issue #335 — previously `daemon
 status` used only `--socket`/the bare global default, so it could disagree with `doctor`/`session
 list` about a workspace-scoped daemon they could already see). If the daemon is reachable (socket
@@ -1481,6 +1505,7 @@ Socket: <path>
 Pid: <n>
 Sessions: <n>
 Active sessions: <n>
+Suspended sessions: <n>
 Dormant sessions: <n>
 Events: <n>
 Reaping: disabled|stops after <n>s idle
