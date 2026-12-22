@@ -467,6 +467,23 @@ export async function listWatchClient(
   );
 }
 
+/**
+ * {@link listWatchClient} from the persisted store: ephemeral declarations are
+ * durable, so `doctor` can read them when the daemon cannot answer.
+ */
+export function listWatchInProcess(
+  sessionId: string,
+  dbPath: string,
+  workspacePath: string,
+): EphemeralMonitorRecord[] {
+  return createRuntime(
+    dbPath,
+    undefined,
+    undefined,
+    workspacePath,
+  ).listEphemeralMonitors(sessionId);
+}
+
 /** Cancel (immediately reap) one of a session's ephemeral monitors (007 §4.4). */
 export async function cancelWatchClient(
   sessionId: string,

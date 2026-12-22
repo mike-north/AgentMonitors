@@ -2430,16 +2430,19 @@ or a failed refresh connection revokes the earlier reachability result.
 | `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `channel-workspace`  | no live channel server is bound to a workspace that cannot feed it; the check is absent when so       | Relaunch the session from the workspace that holds the monitors, or enable monitoring and add a monitor in the bound one (issue #824, see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
-`channel-workspace` (issue #824) evaluates the workspace named by every unexpired channel
-heartbeat, not only the one `doctor` diagnoses. A bound workspace is flagged when it has no enabled
-project, or no monitor definitions. For the diagnosed workspace the definitions are those of the
-report (so `--dir` applies), and a session with an active ephemeral monitor (007 §4) counts as
-having one. For any other workspace they are those under its `.claude/monitors`. The check names the
-bound workspace, and says when it is the home directory. It is **`fail`** when the channel is bound
-to the diagnosed workspace or belongs to one of its active Claude lead sessions. Otherwise it is
-`idle` with a `Warning:` detail and exit 0, since the server may belong to an unrelated project. A
-stale heartbeat is left to `transport:channel`. The check follows the transport and delivery checks
-and does not change `deliverable` or the transport rows.
+`channel-workspace` (issue #824) evaluates the workspace named by every live channel heartbeat, not
+only the one `doctor` diagnoses. A bound workspace is flagged when it has no enabled project, or no
+monitor definitions. For the diagnosed workspace the definitions are those of the report (so `--dir`
+applies), and a session with an active ephemeral monitor (007 §4) counts as having one; when the
+daemon cannot answer, those declarations are read from the persisted store. For any other workspace
+the definitions are those under its `.claude/monitors`. The check names the bound workspace, and says
+when it is the home directory. It is **`fail`** when the channel is bound to the diagnosed workspace
+and monitoring is not enabled there, or when it belongs to one of that workspace's active Claude lead
+sessions but is bound elsewhere. Otherwise it is `idle` with a `Warning:` detail and exit 0: either
+the diagnosed workspace is enabled and has no monitors yet, or the server may belong to an unrelated
+project. Every flagged channel is reported, whatever the status. A heartbeat whose lease has lapsed
+or whose writer process is gone is ignored. The check follows the transport and delivery checks and
+does not change `deliverable` or the transport rows.
 
 After the monitor checks, `codex-workspace-hooks` checks installation and trust for the hook source. A failed `codex-workspace-hooks` check yields a non-zero exit even when a delivery route is usable. Transport and delivery checks follow it.
 
@@ -2473,6 +2476,11 @@ currently open for the workspace (e.g. right after the `setup-monitors` skill's 
 tears down its throwaway daemon and session, §"Verify It Fires"); its `detail` text names this
 explicitly — "expected when no agent session is currently open" — and its remediation is still shown,
 since opening a session is still a useful next step for a user who wants one.
+
+`idle` also carries advisory warnings, whose `detail` starts with `Warning:`. They name something
+that may need attention but does not prove the diagnosed workspace's setup broken, so they never
+force a non-zero exit: `suspended-session-activity` (a suspended session that has since been active),
+and the warning forms of `channel-workspace`.
 
 Any known serving daemon binary, database, or data root mismatch makes `doctor` exit **1** with
 `ok: false` in JSON. A relevant hook or channel heartbeat with `cli-path-mismatch` or a known data

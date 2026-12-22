@@ -6,6 +6,7 @@ import {
   workspaceMonitorsDir,
 } from './suggested-commands.js';
 import {
+  channelWriterIsGone,
   isHeartbeatStale,
   workspacePathsMatch,
   type TransportHeartbeat,
@@ -57,6 +58,10 @@ function describe(
   return `A channel server (pid ${String(heartbeat.pid)}${session}) is bound to workspace "${heartbeat.workspacePath}"${home}, which ${problems.join(' and ')}.`;
 }
 
+function addMonitor(workspacePath: string): string {
+  return `Add a monitor with \`cd ${shellSingleQuote(workspacePath)} && agentmonitors init <name>\`.`;
+}
+
 function remedy(workspacePath: string): string {
   return `If that session should receive your monitors, quit it and relaunch it from the workspace that holds them (\`cd <that workspace> && claude\`). If "${workspacePath}" is the intended workspace, run \`cd ${shellSingleQuote(workspacePath)} && agentmonitors init --enable-only\` to enable monitoring, and add a monitor with \`agentmonitors init <name>\` there.`;
 }
@@ -67,22 +72,25 @@ function remedy(workspacePath: string): string {
  * channel is connected and correctly bound, so transport health reads it as
  * fine.
  *
- * It fails when the channel serves this diagnosis (bound to this workspace, or
- * to one of its active lead sessions). Any other channel may be an unrelated
- * project's session, so it only warns. Returns nothing for healthy channels.
+ * It fails when the channel is bound here and monitoring is not enabled, or
+ * when one of this workspace's active lead sessions has its channel bound
+ * elsewhere. An enabled workspace with no monitors yet, and another project's
+ * channel, only warn. Returns nothing for healthy channels.
  *
  * @internal
  */
 export async function checkChannelWorkspaces(
   input: ChannelWorkspaceInput,
 ): Promise<ChannelWorkspaceCheck[]> {
-  const failing: { heartbeat: TransportHeartbeat; text: string }[] = [];
-  const warnings: typeof failing = [];
+  const failing: { text: string; remediation: string }[] = [];
+  const unmonitored: typeof failing = [];
+  const elsewhere: typeof failing = [];
   for (const heartbeat of input.heartbeats) {
-    // A stale record names no running server; `heartbeat-stale` covers it.
+    // Neither record names a running server.
     if (
       heartbeat.transport !== 'channel' ||
-      isHeartbeatStale(heartbeat, input.now)
+      isHeartbeatStale(heartbeat, input.now) ||
+      channelWriterIsGone(heartbeat.pid)
     ) {
       continue;
     }
@@ -96,10 +104,9 @@ export async function checkChannelWorkspaces(
       here &&
       session !== undefined &&
       input.ephemeralHostSessionIds.includes(session);
+    const enabled = readLocalState(heartbeat.workspacePath).enabled;
     const problems = [
-      ...(readLocalState(heartbeat.workspacePath).enabled
-        ? []
-        : ['has no enabled project']),
+      ...(enabled ? [] : ['has no enabled project']),
       ...(hasEphemeral ||
       (here
         ? input.workspaceHasMonitors
@@ -108,31 +115,57 @@ export async function checkChannelWorkspaces(
         : ['has no monitors']),
     ];
     if (problems.length === 0) continue;
+    const text = describe(heartbeat, problems);
+    if (here && enabled) {
+      unmonitored.push({
+        text,
+        remediation: addMonitor(heartbeat.workspacePath),
+      });
+      continue;
+    }
     const attributable =
       here ||
       (session !== undefined && input.leadHostSessionIds.includes(session));
-    (attributable ? failing : warnings).push({
-      heartbeat,
-      text: describe(heartbeat, problems),
+    (attributable ? failing : elsewhere).push({
+      text,
+      remediation: remedy(heartbeat.workspacePath),
     });
   }
 
-  const flagged = failing.length > 0 ? failing : warnings;
+  const flagged = [...failing, ...unmonitored, ...elsewhere];
   if (flagged.length === 0) return [];
-  const detail = flagged.map((entry) => entry.text).join(' ');
+  const sentences = (
+    entries: typeof failing,
+    prefix: string,
+    suffix: string,
+  ): string[] =>
+    entries.length === 0
+      ? []
+      : [`${prefix}${entries.map((entry) => entry.text).join(' ')} ${suffix}`];
   return [
     {
       name: 'channel-workspace',
       status: failing.length > 0 ? 'fail' : 'idle',
-      detail:
-        failing.length > 0
-          ? `${detail} It can look connected, but no monitor event will reach it.`
-          : `Warning: ${detail} It is not one of this workspace's sessions, so this does not fail the report, but it will not receive your monitors.`,
-      remediation: [
-        ...new Set(
-          flagged.map((entry) => remedy(entry.heartbeat.workspacePath)),
+      detail: [
+        ...sentences(
+          failing,
+          '',
+          'It can look connected, but no monitor event will reach it.',
+        ),
+        ...sentences(
+          unmonitored,
+          'Warning: ',
+          'The binding is correct, but nothing will arrive until a monitor is added.',
+        ),
+        ...sentences(
+          elsewhere,
+          'Warning: ',
+          "It is not one of this workspace's sessions, so this does not fail the report, but it will not receive your monitors.",
         ),
       ].join(' '),
+      remediation: [...new Set(flagged.map((entry) => entry.remediation))].join(
+        ' ',
+      ),
     },
   ];
 }

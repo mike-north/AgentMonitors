@@ -30,6 +30,7 @@ import {
   doctorReportClient,
   doctorReportInProcess,
   listWatchClient,
+  listWatchInProcess,
   UnconfirmedWorkspaceScopeError,
   type CliDoctorReport,
 } from '../runtime-client.js';
@@ -1306,21 +1307,28 @@ export async function gatherDeliveryDiagnoses(
 }
 
 /**
- * Host session ids of the leads that declare an ephemeral monitor. A failed
- * listing counts as declaring none.
+ * Host session ids of the leads that declare an ephemeral monitor. The
+ * persisted store answers when there is no daemon to ask (`socketPath` is
+ * undefined) or the daemon's listing fails.
  */
 async function ephemeralHostSessionIds(
   leads: readonly AgentSessionRecord[],
-  socketPath: string,
+  socketPath: string | undefined,
+  readStored: (sessionId: string) => readonly unknown[],
 ): Promise<string[]> {
   const declaring = await Promise.all(
     leads.map(async (session) => {
+      let watches: readonly unknown[];
       try {
-        const watches = await listWatchClient(session.id, socketPath);
-        return watches.length > 0 ? [session.hostSessionId] : [];
-      } catch {
-        return [];
+        watches =
+          socketPath === undefined
+            ? readStored(session.id)
+            : await listWatchClient(session.id, socketPath);
+      } catch (error) {
+        if (socketPath === undefined) throw error;
+        watches = readStored(session.id);
       }
+      return watches.length > 0 ? [session.hostSessionId] : [];
     }),
   );
   return declaring.flat();
@@ -1425,6 +1433,23 @@ export const doctorCommand = new Command('doctor')
           ...environmentSystem,
         });
 
+        // Doctor never mutates state (005 §15). Opening a database that does
+        // not exist yet would create it and its data directory, and fail with
+        // a raw ENOENT where that directory cannot be created (issue #799).
+        // Nothing at the path means no persisted state, and an unusable path
+        // is already a failed `database-path-unusable` check, so an empty
+        // in-memory store yields the report without touching the filesystem.
+        // Any other existing entry is opened as before, so its error is
+        // reported rather than masked by an empty store.
+        const offlineDbPath = (): string =>
+          dbPath !== ':memory:' &&
+          (!pathEntryExists(dbPath) ||
+            environment.findings.some(
+              ({ code }) => code === 'database-path-unusable',
+            ))
+            ? ':memory:'
+            : dbPath;
+
         // Prefer the LIVE daemon's own connection when one is reachable
         // (issue #373): a separate reader connection opened fresh against the
         // same SQLite file can lag behind a live writer connection's commits
@@ -1454,23 +1479,9 @@ export const doctorCommand = new Command('doctor')
           }
           daemonRunning = false;
           daemonErrorMessage = error.message;
-          // Doctor never mutates state (005 §15). Opening a database that does
-          // not exist yet would create it and its data directory, and fail with
-          // a raw ENOENT where that directory cannot be created (issue #799).
-          // Nothing at the path means no persisted state, and an unusable path
-          // is already a failed `database-path-unusable` check, so an empty
-          // in-memory store yields the report without touching the filesystem.
-          // Any other existing entry is opened as before, so its error is
-          // reported rather than masked by an empty store.
-          const nothingPersisted =
-            dbPath !== ':memory:' &&
-            (!pathEntryExists(dbPath) ||
-              environment.findings.some(
-                ({ code }) => code === 'database-path-unusable',
-              ));
           report = await doctorReportInProcess(
             { monitorsDir, workspacePath: workspace },
-            nothingPersisted ? ':memory:' : dbPath,
+            offlineDbPath(),
           );
         }
 
@@ -1662,9 +1673,12 @@ export const doctorCommand = new Command('doctor')
             leadHostSessionIds: claudeLeads.map(
               (session) => session.hostSessionId,
             ),
-            ephemeralHostSessionIds: daemonRunning
-              ? await ephemeralHostSessionIds(claudeLeads, socketPath)
-              : [],
+            ephemeralHostSessionIds: await ephemeralHostSessionIds(
+              claudeLeads,
+              daemonRunning ? socketPath : undefined,
+              (sessionId) =>
+                listWatchInProcess(sessionId, offlineDbPath(), workspace),
+            ),
             now: new Date(),
           })),
         );

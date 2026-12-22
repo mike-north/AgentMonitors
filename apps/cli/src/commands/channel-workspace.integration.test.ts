@@ -4,7 +4,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -80,19 +82,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await Promise.all(
-    children.map(
-      (child) =>
-        new Promise<void>((resolve) => {
-          if (child.exitCode !== null || child.signalCode !== null) {
-            resolve();
-            return;
-          }
-          child.once('exit', () => resolve());
-          child.kill('SIGKILL');
-        }),
-    ),
-  );
+  await Promise.all(children.map((child) => stop(child, 'SIGKILL')));
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -119,31 +109,50 @@ async function until(ready: () => boolean): Promise<void> {
   }
 }
 
-/** Start a channel server as a session launched from `cwd` does. */
-async function channelServe(cwd: string, hostSessionId: string): Promise<void> {
-  const registry = path.join(root, 'data', 'agentmonitors', 'transports');
-  const records = (): number =>
-    existsSync(registry)
-      ? readdirSync(registry).filter(
-          (name) => name.startsWith('channel-') && name.endsWith('.json'),
-        ).length
-      : 0;
-  const before = records();
-  children.push(
-    spawn(process.execPath, [CLI_PATH, 'channel', 'serve'], {
-      cwd,
-      env: {
-        ...env,
-        CLAUDE_PROJECT_DIR: cwd,
-        CLAUDE_CODE_SESSION_ID: hostSessionId,
-      },
-      stdio: ['pipe', 'ignore', 'ignore'],
-    }),
-  );
-  await until(() => records() > before);
+function registry(): string {
+  return path.join(root, 'data', 'agentmonitors', 'transports');
 }
 
-async function startDaemon(): Promise<void> {
+function channelRecords(): string[] {
+  return existsSync(registry())
+    ? readdirSync(registry()).filter(
+        (name) => name.startsWith('channel-') && name.endsWith('.json'),
+      )
+    : [];
+}
+
+function stop(child: ChildProcess, signal: NodeJS.Signals): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    child.once('exit', () => resolve());
+    child.kill(signal);
+  });
+}
+
+/** Start a channel server as a session launched from `cwd` does. */
+async function channelServe(
+  cwd: string,
+  hostSessionId: string,
+): Promise<ChildProcess> {
+  const before = channelRecords().length;
+  const child = spawn(process.execPath, [CLI_PATH, 'channel', 'serve'], {
+    cwd,
+    env: {
+      ...env,
+      CLAUDE_PROJECT_DIR: cwd,
+      CLAUDE_CODE_SESSION_ID: hostSessionId,
+    },
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  children.push(child);
+  await until(() => channelRecords().length > before);
+  return child;
+}
+
+async function startDaemon(): Promise<ChildProcess> {
   const child = spawn(
     process.execPath,
     [
@@ -164,6 +173,7 @@ async function startDaemon(): Promise<void> {
     stdout += chunk.toString();
   });
   await until(() => stdout.includes('AgentMon daemon listening'));
+  return child;
 }
 
 function openSession(hostSessionId: string): string {
@@ -239,18 +249,8 @@ describe('doctor channel-workspace check (issue #824)', () => {
     expect(result.status).toBe(1);
   }, 30_000);
 
-  it('fails for an enabled workspace with no monitors, until one is declared', async () => {
-    rmSync(path.join(repo, '.claude', 'monitors'), { recursive: true });
-    await startDaemon();
-    const sessionId = openSession('lead');
-    await channelServe(repo, 'lead');
-
-    expect(channelWorkspace(doctor(repo).checks)).toMatchObject({
-      status: 'fail',
-      detail: expect.stringContaining('which has no monitors.'),
-    });
-
-    // An ephemeral monitor feeds the channel with no definition file.
+  /** Declare an ephemeral monitor, which needs no definition file. */
+  function declareWatch(sessionId: string): void {
     const declared = cli([
       'watch',
       'declare',
@@ -261,7 +261,108 @@ describe('doctor channel-workspace check (issue #824)', () => {
       JSON.stringify({ cron: '* * * * *', timezone: 'UTC' }),
     ]);
     expect(declared.status).toBe(0);
+  }
+
+  it('only warns, and exits 0, for an enabled workspace whose monitors directory is empty', async () => {
+    const monitors = path.join(repo, '.claude', 'monitors');
+    rmSync(monitors, { recursive: true });
+    mkdirSync(monitors);
+    await channelServe(repo, 'lead');
+
+    const result = doctor(repo);
+
+    expect(channelWorkspace(result.checks)).toMatchObject({
+      status: 'idle',
+      detail: expect.stringContaining('which has no monitors.'),
+      remediation: expect.stringContaining('agentmonitors init <name>'),
+    });
+    expect(result.status).toBe(0);
+  }, 30_000);
+
+  it('counts an ephemeral monitor declared on the running daemon', async () => {
+    rmSync(path.join(repo, '.claude', 'monitors'), { recursive: true });
+    await startDaemon();
+    const sessionId = openSession('lead');
+    await channelServe(repo, 'lead');
+    expect(channelWorkspace(doctor(repo).checks)?.status).toBe('idle');
+
+    declareWatch(sessionId);
+
     expect(channelWorkspace(doctor(repo).checks)).toBeUndefined();
+  }, 30_000);
+
+  it('reads ephemeral monitors from the store when the daemon is stopped', async () => {
+    rmSync(path.join(repo, '.claude', 'monitors'), { recursive: true });
+    const daemon = await startDaemon();
+    declareWatch(openSession('lead'));
+    await channelServe(repo, 'lead');
+    await stop(daemon, 'SIGTERM');
+
+    const result = doctor(repo);
+
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({ name: 'daemon-reachable', status: 'fail' }),
+    );
+    expect(channelWorkspace(result.checks)).toBeUndefined();
+  }, 30_000);
+
+  it('matches a workspace diagnosed through a symlink', async () => {
+    const link = path.join(root, 'home-link');
+    symlinkSync(home, link);
+    await channelServe(home, 'from-home');
+
+    const result = doctor(link);
+
+    expect(channelWorkspace(result.checks)?.status).toBe('fail');
+    expect(result.status).toBe(1);
+  }, 30_000);
+
+  it('ignores a channel whose writer is dead or whose lease has lapsed', async () => {
+    const server = await channelServe(home, 'from-home');
+    await stop(server, 'SIGKILL');
+    const [name] = channelRecords();
+    const file = path.join(registry(), name ?? '');
+    const record = JSON.parse(readFileSync(file, 'utf-8')) as object;
+
+    // Dead writer, lease still running.
+    expect(channelWorkspace(doctor(home).checks)).toBeUndefined();
+
+    // Live pid, lapsed lease.
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...record,
+        pid: process.pid,
+        updatedAt: new Date(Date.now() - 3_600_000).toISOString(),
+      }),
+    );
+    expect(channelWorkspace(doctor(home).checks)).toBeUndefined();
+
+    // The same record with a fresh lease is reported, so both cases above bite.
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...record,
+        pid: process.pid,
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+    expect(channelWorkspace(doctor(home).checks)?.status).toBe('fail');
+  }, 30_000);
+
+  it('reports other projects alongside a failing channel', async () => {
+    const other = path.join(root, 'bare');
+    mkdirSync(other);
+    await channelServe(home, 'from-home');
+    await channelServe(other, 'elsewhere');
+
+    const check = channelWorkspace(doctor(home).checks);
+
+    expect(check?.status).toBe('fail');
+    expect(check?.detail).toContain(`bound to workspace "${home}"`);
+    expect(check?.detail).toContain(`Warning: A channel server`);
+    expect(check?.detail).toContain(`bound to workspace "${other}"`);
+    expect(check?.remediation).toContain(other);
   }, 30_000);
 
   it('says nothing about healthy channels, here or in another project', async () => {
