@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
+import Database from 'better-sqlite3';
 import { ulid } from 'ulid';
 import { _monitorCommandLine } from '../commands/shell-arguments.js';
 import { writePrivateFileAtomic } from '../security/local-permissions.js';
@@ -204,7 +205,26 @@ export { isVerifyScratchObjectKey };
  * Distinct from the daemon-wide idle self-termination (002 §10.2). Overridable
  * through the runtime constructor for deterministic tests.
  */
-const DEFAULT_SESSION_DORMANCY_MS = 30 * 60 * 1_000;
+export const DEFAULT_SESSION_DORMANCY_MS = 30 * 60 * 1_000;
+
+/**
+ * A consumer's read rewrites an active session's activity time at most this
+ * often, so frequent polls do not each need the writer lock. A shorter injected
+ * dormancy threshold lowers it to a tenth of that threshold (002 §6.2).
+ */
+const SESSION_READ_WRITE_INTERVAL_MS = 60_000;
+
+/** A store that cannot be written right now, as opposed to a faulty write. */
+function isUnwritableStoreError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (
+    error instanceof Database.SqliteError &&
+    /^SQLITE_(BUSY|LOCKED|FULL|READONLY|IOERR)(_|$)/.test(error.code)
+  ) {
+    return true;
+  }
+  return isUnwritableStoreError(error.cause);
+}
 
 /**
  * How long a suspended session is kept before the sweep retires it (002
@@ -2323,12 +2343,45 @@ export class AgentMonitorRuntime {
     );
   }
 
-  /** Throws `Session not found` when `query.sessionId` names no session. */
+  /**
+   * Throws `Session not found` when `query.sessionId` names no session. A
+   * session-scoped read is that session's activity (002 §6.2).
+   */
   listEvents(query: EventQuery = {}) {
-    if (query.sessionId !== undefined) {
-      this.store.getSessionById(query.sessionId);
+    const session =
+      query.sessionId === undefined
+        ? undefined
+        : this.store.getSessionById(query.sessionId);
+    const events = this.store.listEvents(query);
+    if (session) this.recordConsumerRead(session);
+    return events;
+  }
+
+  /**
+   * Count a consumer's read or acknowledgement as its session's activity. It is
+   * best effort: the read or acknowledgement has already succeeded, so an
+   * unwritable store leaves the stamp for the next one.
+   */
+  private recordConsumerRead(session: AgentSessionRecord): void {
+    const interval = Math.min(
+      SESSION_READ_WRITE_INTERVAL_MS,
+      this.sessionDormancyMs / 10,
+    );
+    // An UPDATE that matches no row still takes the writer lock, so decide from
+    // the row already read. The store's own conditions still apply.
+    if (
+      session.endedAt ||
+      session.status === 'suspended' ||
+      (session.status === 'active' &&
+        Date.now() - session.lastActiveAt.getTime() < interval)
+    ) {
+      return;
     }
-    return this.store.listEvents(query);
+    try {
+      this.store.touchSessionOnRead(session.id);
+    } catch (error) {
+      if (!isUnwritableStoreError(error)) throw error;
+    }
   }
 
   listObservationHistory(
@@ -2505,6 +2558,9 @@ export class AgentMonitorRuntime {
           workspacePath,
           notify,
           persistent?.filePath,
+          // A tick can take over admission while this read waits. That does not
+          // make the definition invalid, and a report admits nothing.
+          { acceptSuperseded: true },
         ));
       } catch (error) {
         // A competing admitted path is a definition barrier, not a failed
@@ -3585,10 +3641,11 @@ export class AgentMonitorRuntime {
    *
    * Returns how many events went from unread to acknowledged. Throws, and
    * acknowledges nothing, when the session does not exist or any of `eventIds`
-   * is not one of its events.
+   * is not one of its events. A successful call is the session's activity
+   * (002 §6.2).
    */
   acknowledgeSession(sessionId: string, eventIds?: string[]): number {
-    this.store.getSessionById(sessionId);
+    const session = this.store.getSessionById(sessionId);
     let ids = eventIds;
     if (!ids) {
       // Exclude rows currently LEASED by an in-flight channel-push reservation
@@ -3605,6 +3662,7 @@ export class AgentMonitorRuntime {
         .filter((id) => !reserved.has(id));
     }
     const acknowledged = this.store.acknowledgeEvents(sessionId, ids);
+    this.recordConsumerRead(session);
     this.refreshHookState(sessionId);
     return acknowledged;
   }
@@ -4884,6 +4942,7 @@ export class AgentMonitorRuntime {
     id: string,
     workspacePath: string,
     candidatePath?: string,
+    options: { acceptSuperseded?: boolean } = {},
   ): DefinitionRead | Promise<DefinitionRead> {
     const scope = { workspacePath, monitorId: id };
     const candidateError = (candidate: ParseOutcome | undefined) =>
@@ -4932,18 +4991,19 @@ export class AgentMonitorRuntime {
     }
     return (async () => {
       const revision = this.admission.definitionRevision(scope);
+      const superseded = () =>
+        !options.acceptSuperseded &&
+        revision !== this.admission.definitionRevision(scope);
       const candidate = candidatePath
         ? await files.parse(candidatePath, workspacePath)
         : undefined;
-      if (revision !== this.admission.definitionRevision(scope))
-        return SUPERSEDED_DEFINITION;
+      if (superseded()) return SUPERSEDED_DEFINITION;
       const wrongId = candidateError(candidate);
       if (wrongId) return wrongId;
       const admittedPath = this.admission.currentPath(scope);
       if (!admittedPath || admittedPath === candidatePath) return candidate;
       const parsed = await files.parse(admittedPath, workspacePath);
-      if (revision !== this.admission.definitionRevision(scope))
-        return SUPERSEDED_DEFINITION;
+      if (superseded()) return SUPERSEDED_DEFINITION;
       const current = select(candidate, parsed, admittedPath);
       const selected =
         candidate?.ok &&
@@ -4951,9 +5011,7 @@ export class AgentMonitorRuntime {
         (await files.stat(admittedPath, workspacePath)) === 'absent'
           ? candidate
           : current;
-      return revision === this.admission.definitionRevision(scope)
-        ? selected
-        : SUPERSEDED_DEFINITION;
+      return superseded() ? SUPERSEDED_DEFINITION : selected;
     })();
   }
 
@@ -4993,6 +5051,7 @@ export class AgentMonitorRuntime {
     workspacePath: string,
     held: NotifyRuntimeState,
     candidatePath?: string,
+    options: { acceptSuperseded?: boolean } = {},
   ): Promise<{
     captured: ReturnType<typeof capturedNotifyRoute>;
     current: DefinitionRead;
@@ -5005,6 +5064,7 @@ export class AgentMonitorRuntime {
       id,
       workspacePath,
       candidatePath ?? captured.filePath,
+      options,
     );
     return { captured, current };
   }

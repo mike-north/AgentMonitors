@@ -8,8 +8,9 @@
  * The tests spawn tiny real subprocesses (`node -e …`) so the no-shell spawn path is
  * genuinely exercised — not a hand-built approximation. Dates are fixed; no network.
  */
-import { execFile } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   mkdirSync,
   mkdtempSync,
@@ -1232,6 +1233,44 @@ describe.skipIf(process.platform === 'win32')(
   },
 );
 
+describe.skipIf(process.platform === 'win32')(
+  'the process-table helper (issue #773)',
+  () => {
+    it('finds its target in more than 1 MiB of ps output', async () => {
+      const token = `large-table-${randomUUID()}`;
+      // Each argument stays under the Linux per-argument limit; together the
+      // rows exceed execFile's 1 MiB default.
+      const filler = 'x'.repeat(100_000);
+      const children: ChildProcess[] = [];
+      try {
+        for (let index = 0; index < 12; index += 1) {
+          // `read` is a shell builtin, so each row is exactly one process.
+          const child = spawn('/bin/sh', ['-c', 'read line', token, filler], {
+            stdio: ['pipe', 'ignore', 'ignore'],
+          });
+          children.push(child);
+          await once(child, 'spawn');
+        }
+        const rows = await processesWithToken(token);
+        expect(rows.join('\n').length).toBeGreaterThan(1024 * 1024);
+        const pids = rows.map((row) => Number(row.trim().split(/\s+/, 1)[0]));
+        expect(pids).toEqual(
+          expect.arrayContaining(children.map((child) => child.pid)),
+        );
+      } finally {
+        for (const child of children) {
+          const exited =
+            child.exitCode === null && child.signalCode === null
+              ? once(child, 'exit')
+              : undefined;
+          child.kill('SIGKILL');
+          await exited;
+        }
+      }
+    });
+  },
+);
+
 /**
  * Regression test for issue #303: `command-poll` timeout previously signaled only
  * the direct child (`child.kill()`), so a command that backgrounds a worker via a
@@ -1429,12 +1468,21 @@ async function pollUntil(
  */
 async function processesWithToken(token: string): Promise<string[]> {
   return new Promise((resolve, reject) => {
-    execFile('/bin/ps', ['-A', '-ww', '-o', 'pid=,args='], (error, stdout) => {
-      if (error) {
-        reject(error);
+    // Streamed: `-ww` prints whole command lines, so the table has no useful
+    // size bound, and execFile would fail once it outgrew maxBuffer.
+    const ps = spawn('/bin/ps', ['-A', '-ww', '-o', 'pid=,args='], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const chunks: Buffer[] = [];
+    ps.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    ps.once('error', reject);
+    ps.once('close', (code, signal) => {
+      if (code !== 0) {
+        reject(new Error(`ps failed (${String(signal ?? code)})`));
         return;
       }
-      resolve(stdout.split('\n').filter((row) => row.includes(token)));
+      const table = Buffer.concat(chunks).toString('utf8');
+      resolve(table.split('\n').filter((row) => row.includes(token)));
     });
   });
 }

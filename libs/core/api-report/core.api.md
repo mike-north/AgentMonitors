@@ -285,6 +285,9 @@ export interface DeclareEphemeralMonitorInput {
 export const DEFAULT_OPERATION_TIMEOUT_MS = 30000;
 
 // @public
+export const DEFAULT_SESSION_DORMANCY_MS: number;
+
+// @public
 export const DEFAULT_SUSPENSION_RETENTION_MS: number;
 
 // @public
@@ -1999,6 +2002,7 @@ export class RuntimeStore {
         readonly startTime: string;
     }, now: Date, expiresAt: Date): boolean;
     touchSession(sessionId: string): void;
+    touchSessionOnRead(sessionId: string): void;
     // @internal
     unreadEventIdsForSession(sessionId: string): string[];
     unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high', workspacePath?: string): MonitorEventRecord[];

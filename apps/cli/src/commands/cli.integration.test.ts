@@ -14516,7 +14516,12 @@ describe('failing observations are reported', { timeout: 60_000 }, () => {
     const explain = json<{
       stages: { id: string; status: string; reason: string }[];
     }>(['monitor', 'explain', 'm'], env, dir);
-    const history = runWithEnv(['monitor', 'history', 'm'], env, dir);
+    // Explicit JSON: the default format depends on who is running the CLI.
+    const history = json<{ result: string }[]>(
+      ['monitor', 'history', 'm', '--format', 'json'],
+      env,
+      dir,
+    );
     return {
       tick,
       doctor,
@@ -14573,7 +14578,9 @@ describe('failing observations are reported', { timeout: 60_000 }, () => {
         if (tick > 0) execFileSync('sleep', ['1.1']);
         const seen = inspect(dir, env);
         expect(seen.tick.stdout + seen.tick.stderr).toContain(message);
-        expect(seen.history.stdout).toContain('result: errored');
+        expect(seen.history.body.map((record) => record.result)).toContain(
+          'errored',
+        );
         expect(seen.observation?.status).toBe('failure');
         expect(seen.observation?.reason).toContain(message);
         expect(seen.check?.status).toBe('fail');
@@ -14596,7 +14603,9 @@ describe('failing observations are reported', { timeout: 60_000 }, () => {
       inspect(dir, env);
       execFileSync('sleep', ['1.1']);
       const { history, observation, check } = inspect(dir, env);
-      expect(history.stdout).not.toContain('result: errored');
+      expect(history.body.map((record) => record.result)).not.toContain(
+        'errored',
+      );
       expect(observation?.status).toBe('healthy');
       expect(observation?.reason).toContain('exited 1, no change');
       expect(check?.status).toBe('warn');
@@ -14611,7 +14620,9 @@ describe('failing observations are reported', { timeout: 60_000 }, () => {
       '    strategy: exit-code',
     ]);
     const { check, observation, history } = inspect(dir, env);
-    expect(history.stdout).not.toContain('result: errored');
+    expect(history.body.map((record) => record.result)).not.toContain(
+      'errored',
+    );
     expect(observation?.status).toBe('healthy');
     expect(check?.status).toBe('pass');
   });

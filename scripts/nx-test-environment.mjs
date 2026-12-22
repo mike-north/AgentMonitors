@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 /**
- * Nx `runtime` cache input for test targets (see nx.json `testEnvironment` and
- * `dockerEnvironment`).
+ * Nx `runtime` cache input for test targets (see nx.json `testEnvironment`).
  *
  * Several suites change what they exercise based on the host: jq-backed preset
- * reductions skip without a local `jq` (and fail instead under `CI`), the
- * command-poll watchdog test self-skips without a reachable daemon, and native modules
- * such as better-sqlite3 are bound to the running Node ABI. Without this input
+ * reductions skip without a local `jq` (and fail instead under `CI`), and native
+ * modules such as better-sqlite3 are bound to the running Node ABI. Without this input
  * Nx would replay a green result recorded on a host that skipped that coverage
  * onto a host that would have run it. Printing a stable fingerprint of those
  * facilities makes such a change a cache miss.
@@ -15,7 +13,7 @@
  * computation. Only availability and version are reported, never paths or
  * other host-identifying details.
  *
- * Usage: node scripts/nx-test-environment.mjs [--docker]
+ * Usage: node scripts/nx-test-environment.mjs
  *
  * Nx caches runtime-input results for the lifetime of a task hasher, which the
  * Nx daemon keeps until the project graph changes. nx.json therefore sets
@@ -58,14 +56,5 @@ const fingerprint = {
   // plugins/source-command-poll/src/self-bound.test.ts skips without perl.
   perl: probe('perl', ['-e', 'print "available"'], 5_000),
 };
-
-if (process.argv.includes('--docker')) {
-  // Mirrors plugins/source-command-poll/src/watchdog-reaping.docker.test.ts:
-  // the daemon must answer `docker info`, not merely have its CLI installed.
-  fingerprint.docker =
-    probe('docker', ['info'], 5_000) === 'unavailable'
-      ? 'unavailable'
-      : 'reachable';
-}
 
 process.stdout.write(`${JSON.stringify(fingerprint)}\n`);
