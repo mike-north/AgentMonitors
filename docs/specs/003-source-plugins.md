@@ -521,8 +521,8 @@ retry or settling timer. A stable empty or partial file is legitimate input: thi
 infer a writer's future intent, and does not promise atomicity against undetectable concurrent
 writes. Verified: `plugins/source-file-fingerprint/src/read-consistency.test.ts`.
 
-**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount or a FIFO
-with no writer. The daemon therefore runs this source's observation in a killable child
+**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount, and a
+matched file can be replaced by a FIFO between its type check and its read. The daemon therefore runs this source's observation in a killable child
 ([008 §3.4](./008-reliability-process-hygiene.md)). The child calls the package's exported
 `observeFileFingerprint()`, which is the source's `observe()` plus a progress callback after each
 glob or ignore expansion, each matched file's sample and each departed file's existence check. The

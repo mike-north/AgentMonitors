@@ -392,7 +392,7 @@ without cleanup (SIGKILL, OOM): `process.exit()` would wait for a threadpool thr
 **Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory scopes, glob-base keys,
 replacement, incremental discovery, inactivity deadlines with progress, and error codes),
 `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
-(FIFO isolation and SIGTERM, including a `file-fingerprint` read of a writerless FIFO, and a
+(FIFO isolation and SIGTERM, including a `file-fingerprint` read stalled in a FIFO open, and a
 helper blocked in a FIFO open exiting after its daemon is SIGKILLed),
 `plugins/source-file-fingerprint/src/index.test.ts` (progress reports), `apps/cli/src/transport-heartbeat.test.ts` (binding budgets),
 `apps/cli/src/commands/daemon.test.ts` (fresh unresolved leases), and
