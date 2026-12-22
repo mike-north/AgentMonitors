@@ -1170,7 +1170,10 @@ surface. Concretely, the hook-deliver transport:
    in delivery order, applying the same per-recipient `net` collapse decision but persisting nothing);
 2. **sizes** how many **whole** event blocks fit under the cap (never a partial block, which would be
    a claimed-but-unread event with no clean re-delivery boundary), reserving room for the truncation
-   marker;
+   marker. _Current:_ sizing counts up from the first event and stops at the first that does not fit,
+   so its work depends on what fits under the cap, not on the size of the backlog. A backlog of any
+   size therefore drains across successive context events within a host's hook deadline
+   ([#878](https://github.com/mike-north/agentmonitors/issues/878));
 3. **reserves** (leases, does not yet claim) with that count as `maxEvents`;
 4. **MUST compute `moreDeferred` from a fresh settled-high preview after every reservation.**
    The flag is true only if the preview contains an unreserved event outside the delivery's own
