@@ -1690,8 +1690,8 @@ export class AgentMonitorRuntime {
     const retired = runRuntimeTransaction(this.store, () => {
       const ephemerals = this.store.listEphemeralMonitorsForSession(sessionId);
       let session: AgentSessionRecord;
-      // A sweep's list of due sessions can predate a resume on another
-      // connection. That resume wins: its watches and held work stay.
+      // A sweep's list of due sessions can predate a resume or activity on
+      // another connection, which wins: its watches and held work stay.
       if (stillDue && !stillDue()) {
         session = this.store.getSessionById(sessionId);
         return { session, ephemerals, applied: false };
@@ -2006,18 +2006,20 @@ export class AgentMonitorRuntime {
     workspacePath: string,
   ): Promise<Map<string, InvalidNotifyStateError>> {
     const blockedOwners = new Map<string, InvalidNotifyStateError>();
-    const expired = this.store.expiredSuspendedSessions(workspacePath, now);
-    for (const session of [
-      ...expired,
-      ...this.sessionsDueForDormancy(now, workspacePath),
-    ]) {
-      const stillSuspended = expired.includes(session)
-        ? () => this.store.getSessionById(session.id).status === 'suspended'
-        : undefined;
+    const expired = () =>
+      this.store.expiredSuspendedSessions(workspacePath, now);
+    const dormant = () => this.sessionsDueForDormancy(now, workspacePath);
+    const listed = [expired, dormant].flatMap((due) =>
+      due().map((session) => ({ session, due })),
+    );
+    for (const { session, due } of listed) {
+      // Re-run the predicate that listed the session inside the retirement
+      // transaction: a resume or activity since then keeps it.
+      const stillDue = () => due().some(({ id }) => id === session.id);
       // Only an explicit close records an end, so a later resume or activity
       // can still revive a session retired here.
       try {
-        this.retireSession(session.id, now, undefined, stillSuspended);
+        this.retireSession(session.id, now, undefined, stillDue);
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
         // The close transaction rolled back for this owner. Its watches stay

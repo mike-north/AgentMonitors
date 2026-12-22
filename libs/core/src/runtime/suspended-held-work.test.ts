@@ -313,3 +313,55 @@ it('keeps the watch and hold of a session resumed after the sweep listed it as e
   expect(store.getEphemeralMonitorById(watch.id).status).toBe('active');
   expect(result.emittedEventIds).toHaveLength(1);
 });
+
+it('keeps a session suspended again after the sweep listed its earlier expiry', async () => {
+  const { w, session, watch, accepted, runtime, store } =
+    await suspendedHold('debounce');
+  vi.setSystemTime(
+    new Date(START.getTime() + DEFAULT_SUSPENSION_RETENTION_MS + 1_000),
+  );
+  const listed = store.expiredSuspendedSessions(w.root, new Date());
+  w.host.alive = true;
+  w.open(runtime, 'owner', 200);
+  const expiresAt = new Date(Date.now() + DEFAULT_SUSPENSION_RETENTION_MS);
+  expect(
+    store.suspendSession(
+      session.id,
+      { pid: 200, startTime: 'start-200' },
+      new Date(),
+      expiresAt,
+    ),
+  ).toBe(true);
+  vi.spyOn(store, 'expiredSuspendedSessions').mockReturnValueOnce(listed);
+
+  await runtime.tick(w.dir, w.root);
+
+  expect(store.getSessionById(session.id).status).toBe('suspended');
+  expect(store.getEphemeralMonitorById(watch.id).status).toBe('active');
+  expect(store.getMonitorState(watch.id, w.root).notifyState).toEqual(accepted);
+});
+
+it('keeps the watch and hold of a session touched after the sweep listed it as inactive', async () => {
+  const w = world('debounce');
+  const { runtime, store } = w.boot();
+  // No host evidence, so the inactivity bound applies (002 §6.2).
+  const session = w.open(runtime, 'owner');
+  const watch = runtime.declareEphemeralMonitor({
+    sessionId: session.id,
+    source: 'versioned',
+    scope: {},
+    urgency: 'high',
+  });
+  await runtime.tick(w.dir, w.root);
+  vi.setSystemTime(new Date(START.getTime() + DAY_MS));
+  const listed = store.staleActiveSessions(w.root, new Date());
+  expect(listed.map(({ id }) => id)).toEqual([session.id]);
+  store.touchSession(session.id);
+  vi.spyOn(store, 'staleActiveSessions').mockReturnValueOnce(listed);
+
+  const result = await runtime.tick(w.dir, w.root);
+
+  expect(store.getSessionById(session.id).status).toBe('active');
+  expect(store.getEphemeralMonitorById(watch.id).status).toBe('active');
+  expect(result.emittedEventIds).toHaveLength(1);
+});

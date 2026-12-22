@@ -2894,9 +2894,11 @@ being evaluated.
   unverifiable sessions (§6.2) record `discarded-on-retirement`, visible in the same way as
   cancellation.
 - **Expiry retiring a suspended session (inert until a surface is verified, #636)** records
-  `discarded-on-retirement`. The retirement re-reads the session inside its write transaction: a
-  session resumed since the sweep listed it keeps its watches and held work. Events already
-  materialized stay unread; retirement neither claims nor acknowledges them.
+  `discarded-on-retirement`. Events already materialized stay unread; retirement neither claims nor
+  acknowledges them.
+- **Sweep race (current)**: for both the inactivity reap and expiry, the retirement re-checks,
+  inside its write transaction, the condition that listed the session. A session touched, resumed
+  or suspended again since the sweep listed it keeps its watches and held work.
 - After a cancellation, an explicit end or a retirement, no "held" entry may remain for the retired
   declaration in `doctor` or `monitor explain`. Suspension is not retirement, so its held work stays
   visible as held.
@@ -2930,7 +2932,7 @@ retirement paths (the third is suspension expiry), write-failure rollback, queue
 writer-lock liveness checks, expired-owner refusal, no later emission, and database reopen;
 `libs/core/src/runtime/suspended-held-work.test.ts` — both hold kinds suspended by the real sweep
 across restarts, released once after a resume with the original acceptance or discarded at expiry,
-unread events kept, and a resume that wins over a stale expiry list;
+unread events kept, and a resume, re-suspension or activity that wins over a stale sweep list;
 `libs/core/src/runtime/held-notify-report.test.ts` — cancelled receipt diagnosis after reopen
 and interrupted-close atomicity, plus real-hold diagnosis beside an existing receipt.
 
