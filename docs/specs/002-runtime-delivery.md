@@ -2465,7 +2465,7 @@ If an emitted observation omits fields, the runtime **MUST** derive them as foll
   `queryScope` so the source-agnostic lifecycle is filterable without each source duplicating it.
 - `snapshotMetadata`: observation `snapshot`, otherwise `{}`
 
-Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`.
+Verified: `libs/core/src/runtime/service.ts` — `renderObservationEvent()`, `effectiveObservationUrgency()`.
 
 ### 5.2 Snapshots and diffs
 
@@ -2583,7 +2583,7 @@ The renderer is chosen by the object's `change-detection.strategy` (003 §4.2/§
 > Fixing this (carrying `ignore-paths` through the persisted snapshot metadata and stripping the
 > same fields before rendering) is a follow-up, not implemented as part of issue #437.
 
-Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`; `libs/core/src/runtime/store.ts` — `insertEvent()`, `collapseNetForClaim()`, `saveSnapshot()`/`latestSnapshot()` (private SQLite snapshot sequence); `libs/core/src/runtime/diff.ts` — `buildDiff()`, `buildTextDiff()` (cap at 20 lines), `buildJsonDiff()` (cap at 20 entries); `libs/core/src/runtime/transactional-materialization.test.ts` (rollback after cursor and snapshot failures).
+Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`, `renderObservationEvent()`; `libs/core/src/runtime/store.ts` — `insertEvent()`, `collapseNetForClaim()`, `saveSnapshot()`/`latestSnapshot()` (private SQLite snapshot sequence); `libs/core/src/runtime/diff.ts` — `buildDiff()`, `buildTextDiff()` (cap at 20 lines), `buildJsonDiff()` (cap at 20 entries); `libs/core/src/runtime/transactional-materialization.test.ts` (rollback after cursor and snapshot failures).
 
 This makes snapshot history an object-level concern rather than a monitor-level or session-level concern (SP5).
 
@@ -2653,7 +2653,7 @@ is read-only and never gates, delays or alters delivery.
 
 > **Status: current.** Resolves issue [#449](https://github.com/mike-north/AgentMonitors/issues/449).
 >
-> Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`;
+> Verified: `libs/core/src/runtime/service.ts` — `renderObservationEvent()`;
 > `libs/core/src/runtime/event-title.test.ts` (the core rule) and
 > `apps/cli/src/commands/event-title-transports.test.ts` (the same title on both transports).
 
@@ -2703,7 +2703,7 @@ Current projection rules: an event in workspace `W` projects into lead sessions 
 
 As of G10 PR-A, the projection step also computes each recipient's **per-recipient delta** — the shared event's shaped artifact diffed against that session's own baseline cursor (`session_object_cursor`, [§1.1.2](#112-the-shared--per-recipient-seam)) — and records it on `session_event_state.diff_text`. A session's first projection of an object seeds its cursor to the pre-event state (so a late joiner hears only changes after it registered); `markClaimed` advances the cursor to the artifact the recipient was shown. Legacy rows (materialized before G10) carry a `NULL` `session_event_state.diff_text` and fall back to the shared `monitor_events.diff_text`.
 
-Verified: `libs/core/src/runtime/store.ts` — `insertEvent()` filters `sessionsForWorkspace(event.workspacePath)` with `.filter(candidate => candidate.role === 'lead')` and computes/records the per-recipient `diff_text` in the same projection loop (durable before any Interpret await). `sessionsForWorkspace()` returns sessions matching the workspace path **or** sessions with a `null` workspace path. Proven by `libs/core/src/runtime/per-recipient-diff.test.ts`.
+Verified: `libs/core/src/runtime/store.ts` — `writeEvent()` (called by `insertEvent()`) filters `sessionsForWorkspace(event.workspacePath)` with `.filter(candidate => candidate.role === 'lead')` and computes/records the per-recipient `diff_text` in the same projection loop (durable before any Interpret await). `sessionsForWorkspace()` returns sessions matching the workspace path **or** sessions with a `null` workspace path. Proven by `libs/core/src/runtime/per-recipient-diff.test.ts`.
 
 ### 6.1 Session identity
 
@@ -2995,7 +2995,7 @@ Bulk acknowledgement selects eligible unread projection IDs without reading even
 It therefore acknowledges projections for malformed tags as well as readable siblings, while
 preserving the existing exclusions for active reservations and suppressed projections.
 
-Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/storage/schema.ts` — `sessionEventState` columns (lines 86–96).
+Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()`, `pendingEventsForSession()`; `libs/core/src/storage/schema.ts` — `sessionEventState`.
 
 ### 7.1 Claim expiry (_current_)
 
@@ -3097,7 +3097,7 @@ covers legacy projections and keyed replay across database connections.
 
 Each session has a hook-state JSON file on disk. The file is written atomically (write to `.tmp`, then `rename`) to prevent partial reads.
 
-Verified: `libs/core/src/runtime/service.ts` — `writeJsonAtomic()` (lines 45–50).
+Verified: `libs/core/src/runtime/service.ts` — `writeJsonAtomic()`; `libs/core/src/security/local-permissions.ts` — `writePrivateFileAtomic()`.
 
 The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unread counts for `low`, `normal`, `high`, and `total`, `hasPendingHigh`, `hasPendingNormal`, `hasPendingLow`, `latestHighTitles`.
 
@@ -3105,13 +3105,13 @@ The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unr
 
 `latestHighTitles` contains the titles of up to the 5 most recent eligible high-urgency events.
 
-Verified: `libs/core/src/runtime/service.ts` — `refreshHookState()` (lines 426–447): settle window check at line 430–432; `highUnread.slice(-5)` at line 441. `libs/core/src/runtime/types.ts` — `SessionHookState` (lines 121–129).
+Verified: `libs/core/src/runtime/service.ts` — `refreshHookState()`, `isSettledHigh()`; `libs/core/src/runtime/types.ts` — `SessionHookState`.
 
 ## 9. Delivery Lifecycles
 
 The runtime supports three delivery lifecycles as the `DeliveryLifecycle` union type: `turn-interruptible`, `turn-idle`, `post-compact`.
 
-Verified: `libs/core/src/runtime/types.ts` — `DeliveryLifecycle` (lines 18–22).
+Verified: `libs/core/src/runtime/types.ts` — `DeliveryLifecycle`.
 
 The runtime may receive a delivery-decision clock for deterministic evaluation. It applies to
 eligibility previews, claims, reservations and diagnosis; reservation expiry still uses wall time.
@@ -3119,7 +3119,7 @@ When no clock is supplied, delivery eligibility uses the current time.
 
 `AgentLifecycleEvent` is a broader union that also includes `session-opened`, `session-dormant`, `turn-ended`, and `pre-compact`. These additional events are used by the adapter hook map but do not correspond to delivery claim points.
 
-Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent` (lines 9–16).
+Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent`.
 
 **Claimed set equals rendered set (current).** For every delivery lifecycle, the runtime
 **MUST** derive rendering and the committed candidate set from the same selected net-collapse
@@ -3155,7 +3155,7 @@ An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `p
 
 Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, and `diffText`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
 
-Verified: `libs/core/src/runtime/service.ts` — `claimDelivery()` turn-interruptible high branch: `settledHigh` filters by age, payload includes `summarizeEvents(...)` and a full `events` array with `body: event.body` and the recipient-specific `diffText` (`perRecipientDiffsForSession`, falling back to `MonitorEventRecord.diffText`).
+Verified: `libs/core/src/runtime/service.ts` — `decideDelivery()` turn-interruptible high branch: `settledHigh` filters by age, payload includes `summarizeEvents(...)` and a full `events` array with `body: event.body` and the recipient-specific `diffText` (`perRecipientDiffsForSession`, falling back to `MonitorEventRecord.diffText`).
 
 #### 9.1.1 Cross-monitor coalescing window (issue #441)
 
@@ -3333,7 +3333,7 @@ claimed (`firstNotifiedAt` set). Claiming **MUST NOT** acknowledge them (`acknow
 null) (BP2). Bounded hook recaps consume only the post offers represented in the rendered context
 (006 §5.5).
 
-Verified: `libs/core/src/runtime/service.ts` selects the `post-compact` claim.
+Verified: `libs/core/src/runtime/service.ts` — `decideDelivery()` selects the `post-compact` claim.
 `store.markClaimed()` records claim metadata, starts a monitor cycle when needed (§7.1), and
 advances the post schedule (§7.2) while leaving acknowledgement state intact. The mixed recap regression in
 `libs/core/src/runtime/claim-ttl.test.ts` covers independent post deadlines and monitor claim expiry
