@@ -28,4 +28,5 @@ export const serialTestFiles = [
   'src/commands/daemon-filesystem.integration.test.ts',
   // Kills and restarts real daemons through installed hook commands.
   'src/commands/delivery-liveness.integration.test.ts',
+  'src/commands/events-unknown-ids.integration.test.ts',
 ];

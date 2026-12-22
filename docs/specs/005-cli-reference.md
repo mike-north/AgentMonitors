@@ -1664,6 +1664,13 @@ enabled, the daemon stops at a tick once both deadlines have elapsed. See [§9.2
 agentmonitors events list --session <id> [options]
 ```
 
+**`--session` takes the AgentMon session id** on both `events list` and `events ack` — the `id` from
+`session open` / `session list`, not the host's own session id (`hostSessionId`). A value that names
+no AgentMon session, including a host session id or an empty string, makes either command exit 1
+with `Session not found: <value>` on stderr, on both the daemon and the no-daemon store path. A
+session with no events still lists `[]` and exits 0. (A bare `events ack` with no daemon reachable
+is refused for the missing `--event-ids` before the session is looked up.)
+
 | Flag                  | Type                | Default                                               | Description                                                              |
 | --------------------- | ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
 | `--session <id>`      | string (required)   | —                                                     | AgentMon session id                                                      |
@@ -1698,7 +1705,8 @@ disambiguates: `unread` (never surfaced), `claimed` (surfaced once, still unackn
 
 **TOON output (`--format toon`):** encodes the `MonitorEventRecord[]` array using `@toon-format/toon` `encode()`. Decodes losslessly to the JSON value.
 
-**Text output (`--format text`):** one line per event: `<id>  <monitorId>  <urgency>  <deliveryState>  <title>`,
+**Text output (`--format text`):** the compact view, and the default in a human terminal (agent
+contexts default to `toon`; see "Output formats"). `--help` names it. One line per event: `<id>  <monitorId>  <urgency>  <deliveryState>  <title>`,
 with a trailing `  <summary>` appended when the event's per-object `summary` (002 §5.1) says
 something the monitor's authored `title` (002 §5.4) doesn't already — i.e. `summary` differs from
 `title`. `title` names what the monitor is _for_; it's identical across every row from a
@@ -1759,7 +1767,14 @@ agentmonitors events ack --session <id> [options]
 | `--workspace <path>` | string            | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store holds the session (issue #802) |
 | `--event-ids <ids>`  | string            | —                                                     | Comma-separated event ids; omit to ack all unread                        |
 
-Prints `Acknowledged events.` on success. No `--format` flag; error output goes to stderr.
+On success prints `Acknowledged <n> events.` (`1 event.` for one), where `<n>` counts events that
+were unread until this command; an already-acknowledged id is accepted and not counted. A daemon
+older than the CLI reports no count, and the CLI then prints `Acknowledged events.`. No `--format`
+flag; error output goes to stderr.
+
+**Unknown ids.** Every id in `--event-ids` must be one of the session's events. Otherwise the command
+exits 1 with `Events not found in session <session>: <ids>. Nothing was acknowledged.`, naming each
+such id, and acknowledges none of the ids, including the valid ones.
 
 Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
 
