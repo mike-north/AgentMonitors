@@ -1,17 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Observation } from '../observation/types.js';
+import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_OPERATION_TIMEOUT_MS,
   MAX_OPERATION_TIMEOUT_MS,
   OPERATION_TIMEOUT_PATTERN,
-  createDebounceNotifier,
-  createImmediateNotifier,
-  createThrottleNotifier,
   parseDuration,
   parseOperationTimeoutMs,
 } from './notifier.js';
-
-const obs = (title: string): Observation => ({ title });
 
 describe('parseDuration', () => {
   it('parses seconds', () => {
@@ -180,134 +174,5 @@ describe('OPERATION_TIMEOUT_PATTERN numeric bound', () => {
     for (const unit of Object.keys(maxByUnit)) {
       expect(pattern.test(`999999999${unit}`)).toBe(false);
     }
-  });
-});
-
-describe('createImmediateNotifier', () => {
-  it('fires callback synchronously for every observation', () => {
-    const fired: Observation[] = [];
-    const notifier = createImmediateNotifier((o) => fired.push(o));
-
-    notifier.submit(obs('first'));
-    notifier.submit(obs('second'));
-
-    expect(fired).toHaveLength(2);
-    expect(fired[0]?.title).toBe('first');
-    expect(fired[1]?.title).toBe('second');
-  });
-});
-
-describe('createDebounceNotifier', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it('fires after settle period with no new observations', () => {
-    const fired: Observation[] = [];
-    const notifier = createDebounceNotifier((o) => fired.push(o), 5000);
-
-    notifier.submit(obs('first'));
-    expect(fired).toHaveLength(0);
-
-    vi.advanceTimersByTime(5000);
-    expect(fired).toHaveLength(1);
-    expect(fired[0]?.title).toBe('first');
-  });
-
-  it('resets timer on new observation', () => {
-    const fired: Observation[] = [];
-    const notifier = createDebounceNotifier((o) => fired.push(o), 5000);
-
-    notifier.submit(obs('first'));
-    vi.advanceTimersByTime(3000);
-    notifier.submit(obs('second'));
-    vi.advanceTimersByTime(3000);
-    expect(fired).toHaveLength(0);
-
-    vi.advanceTimersByTime(2000);
-    expect(fired).toHaveLength(1);
-    expect(fired[0]?.title).toBe('second');
-  });
-
-  it('fires with the last observation', () => {
-    const fired: Observation[] = [];
-    const notifier = createDebounceNotifier((o) => fired.push(o), 1000);
-
-    notifier.submit(obs('a'));
-    notifier.submit(obs('b'));
-    notifier.submit(obs('c'));
-
-    vi.advanceTimersByTime(1000);
-    expect(fired).toHaveLength(1);
-    expect(fired[0]?.title).toBe('c');
-  });
-
-  it('dispose cancels pending timer', () => {
-    const fired: Observation[] = [];
-    const notifier = createDebounceNotifier((o) => fired.push(o), 5000);
-
-    notifier.submit(obs('first'));
-    notifier.dispose();
-    vi.advanceTimersByTime(10_000);
-
-    expect(fired).toHaveLength(0);
-  });
-});
-
-describe('createThrottleNotifier', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it('fires immediately on first observation', () => {
-    const fired: Observation[] = [];
-    const notifier = createThrottleNotifier((o) => fired.push(o), 5000);
-
-    notifier.submit(obs('first'));
-    expect(fired).toHaveLength(1);
-    expect(fired[0]?.title).toBe('first');
-  });
-
-  it('suppresses observations during cooldown', () => {
-    const fired: Observation[] = [];
-    const notifier = createThrottleNotifier((o) => fired.push(o), 5000);
-
-    notifier.submit(obs('first'));
-    notifier.submit(obs('second'));
-    notifier.submit(obs('third'));
-
-    expect(fired).toHaveLength(1);
-    expect(fired[0]?.title).toBe('first');
-  });
-
-  it('allows new observation after cooldown expires', () => {
-    const fired: Observation[] = [];
-    const notifier = createThrottleNotifier((o) => fired.push(o), 5000);
-
-    notifier.submit(obs('first'));
-    vi.advanceTimersByTime(5000);
-    notifier.submit(obs('second'));
-
-    expect(fired).toHaveLength(2);
-    expect(fired[1]?.title).toBe('second');
-  });
-
-  it('dispose resets suppression', () => {
-    const fired: Observation[] = [];
-    const notifier = createThrottleNotifier((o) => fired.push(o), 5000);
-
-    notifier.submit(obs('first'));
-    notifier.dispose();
-    notifier.submit(obs('second'));
-
-    expect(fired).toHaveLength(2);
   });
 });

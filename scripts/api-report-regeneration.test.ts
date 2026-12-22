@@ -17,15 +17,13 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { hasApiExtractorConfigs } from './api-report-ci-wiring.mjs';
-import { PACKAGE_DIRS } from './publish-release-packages.mjs';
+import { API_EXTRACTOR_PACKAGE_DIRS as packageDirs } from './lib/api-extractor-packages.mjs';
 import { runJqTestChild } from './run-jq-test-child.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
 it('workspace regeneration restores stale reports and preserves published declaration entry points', async () => {
   const fixture = mkdtempSync(path.join(tmpdir(), 'api-report-workspace-'));
-  const packageDirs = PACKAGE_DIRS.filter(hasApiExtractorConfigs);
   try {
     // The copied sources, configs and build output are the real workspace
     // inputs. Dependency links are read-only; all generated output stays here.

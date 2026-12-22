@@ -155,6 +155,8 @@ export type {
   Observation,
   ObservationContext,
   ObservationResult,
+  ObservationExecution,
+  SourceHealthProblem,
   ObservationSource,
 } from './observation/types.js';
 export {
@@ -175,15 +177,12 @@ export {
   DEFAULT_OPERATION_TIMEOUT_MS,
   OPERATION_TIMEOUT_PATTERN,
   MAX_OPERATION_TIMEOUT_MS,
-  createImmediateNotifier,
-  createDebounceNotifier,
-  createThrottleNotifier,
 } from './notify/notifier.js';
-export type { Notifier, NotifyCallback } from './notify/types.js';
 
 // Runtime
 export {
   AgentMonitorRuntime,
+  DEFAULT_SESSION_DORMANCY_MS,
   DEFAULT_SUSPENSION_RETENTION_MS,
   isVerifyScratchObjectKey,
 } from './runtime/service.js';
@@ -212,7 +211,6 @@ export {
 export {
   buildDiff,
   buildTextDiff,
-  fingerprintText,
   renderShapeArtifact,
 } from './runtime/diff.js';
 export type { ChangeDetectionStrategy } from './runtime/diff.js';
@@ -322,7 +320,6 @@ export type {
   RuntimeStatus,
   RuntimeTickOptions,
   RuntimeTickResult,
-  SessionEventFilter,
   SessionObjectCursorRecord,
   SessionUnreadCounts,
   SessionHookState,

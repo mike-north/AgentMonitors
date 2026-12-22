@@ -1,8 +1,6 @@
 /** Local daemon transport: bounded request admission, dispatch, and connection lifecycle. */
 import { createHash, randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import {
-  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -253,44 +251,6 @@ function socketFallbackDir(): string {
   return path.join(SOCKET_FALLBACK_BASE, `agentmonitors-${String(uid)}`);
 }
 
-/**
- * Self-contained `node -e` connect probe used by {@link legacyDaemonIsLive}.
- * Connects to the socket given as `argv[1]`; exits `0` if a listener answered,
- * `1` on refusal/timeout. Kept dependency-free so it runs identically whether
- * the CLI is the bundled `dist/index.cjs` or the vitest-loaded source.
- */
-const SYNC_SOCKET_PROBE_SCRIPT = [
-  'const net=require("node:net");',
-  'const sock=net.connect(process.argv[1]);',
-  'const done=(code)=>{try{sock.destroy()}catch{}process.exit(code)};',
-  'sock.once("connect",()=>done(0));',
-  'sock.once("error",()=>done(1));',
-  'sock.setTimeout(Number(process.argv[2])||400,()=>done(1));',
-].join('');
-
-/**
- * Synchronously decide whether a live daemon is still listening at the *legacy*
- * long-socket-path fallback (`/tmp/agentmonitors-<hash>.sock`, the pre-#292
- * location). {@link resolveSocketPath} is synchronous and called from many call
- * sites, so this probe must be synchronous too; Node has no synchronous socket
- * `connect`, so we run the same connect/answer test {@link probeSocket} performs
- * asynchronously via a short-lived `node -e` subprocess (`spawnSync`).
- *
- * Guarded by an existence check so the steady state — no legacy socket file —
- * never spawns anything. A subprocess is only launched during the migration
- * window, when a pre-upgrade daemon (or a stale socket file it left) is still
- * present.
- */
-function legacyDaemonIsLive(legacyPath: string): boolean {
-  if (!existsSync(legacyPath)) return false;
-  const result = spawnSync(
-    process.execPath,
-    ['-e', SYNC_SOCKET_PROBE_SCRIPT, legacyPath, '400'],
-    { timeout: 1_500, stdio: 'ignore' },
-  );
-  return result.status === 0;
-}
-
 export interface ResolveSocketPathOptions {
   /**
    * Set by a caller when `overridePath` came from a `--socket` flag the user
@@ -334,27 +294,13 @@ export function resolveSocketPath(
     `agentmonitors-${hash}.sock`,
   );
 
-  // Split-brain migration guard (issue #292 review): the fallback location moved
-  // from `/tmp/agentmonitors-<hash>.sock` to the per-uid path above. A daemon
-  // started by a *pre-upgrade* build is still listening at the legacy path; if
-  // upgraded clients unconditionally resolved to the new path they would
-  // lazy-boot a SECOND daemon on the same database (the startup lock is keyed by
-  // socket path, so it cannot serialize across the two paths). So: if a live
-  // daemon still answers at the legacy path, keep talking to it; otherwise use
-  // the new per-uid path. A daemon only ever *binds* the new path — a live
-  // legacy daemon makes `daemon run` observe "already running", so no second
-  // bind happens — which is why one restart of the legacy daemon completes the
-  // migration (spec 002 §10.3).
-  const legacy = path.join(SOCKET_FALLBACK_BASE, `agentmonitors-${hash}.sock`);
-  const resolved = legacyDaemonIsLive(legacy) ? legacy : substituted;
-
   if (options.explicit && overridePath !== undefined) {
-    const warning = `Warning: --socket path "${overridePath}" is ${String(overridePath.length)} characters, which exceeds the ${String(MAX_UNIX_SOCKET_PATH_LENGTH)}-character AF_UNIX socket path limit. Falling back to ${resolved}.\n`;
+    const warning = `Warning: --socket path "${overridePath}" is ${String(overridePath.length)} characters, which exceeds the ${String(MAX_UNIX_SOCKET_PATH_LENGTH)}-character AF_UNIX socket path limit. Falling back to ${substituted}.\n`;
     if (hookDeadlineSignal()) writeCodexDiagnostic(warning);
     else process.stderr.write(warning);
   }
 
-  return resolved;
+  return substituted;
 }
 
 function cleanupSocket(socketPath: string): void {

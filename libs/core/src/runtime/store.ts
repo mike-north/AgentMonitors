@@ -1125,6 +1125,50 @@ export class RuntimeStore {
       .run();
   }
 
+  /**
+   * Record that a session's consumer read or acknowledged its events (002
+   * §6.2). Unlike {@link touchSession} this never changes a suspended session or
+   * one retired with an expired suspension: a read is no evidence that a lost
+   * host process is back. A row already stamped this second is not rewritten.
+   *
+   * Never waits for the writer lock: a held lock throws `SQLITE_BUSY` at once,
+   * because the next read retries and a wait would stall the daemon.
+   */
+  touchSessionOnRead(sessionId: string): void {
+    const now = new Date();
+    const db = asInternalDb(this.db);
+    const busyTimeout = db.$client.pragma('busy_timeout', {
+      simple: true,
+    }) as number;
+    const update = db
+      .update(agentSessions)
+      .set({
+        status: 'active',
+        dormantAt: null,
+        lastActiveAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(agentSessions.id, sessionId),
+          isNull(agentSessions.closedAt),
+          isNull(agentSessions.suspensionExpiresAt),
+          ne(agentSessions.status, 'suspended'),
+          // Both columns hold whole seconds, so this skips only a no-op.
+          or(
+            ne(agentSessions.status, 'active'),
+            lt(agentSessions.lastActiveAt, now),
+          ),
+        ),
+      );
+    db.$client.pragma('busy_timeout = 0');
+    try {
+      update.run();
+    } finally {
+      db.$client.pragma(`busy_timeout = ${String(busyTimeout)}`);
+    }
+  }
+
   // ── Ephemeral monitors (007 §4) ─────────────────────────────────────────────
 
   /**
