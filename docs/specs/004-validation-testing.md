@@ -481,7 +481,7 @@ root commands sequentially, stopping on failure: `build`, `check`, `check:api-re
 its fast package-suite workload and MUST print its omitted suites and point to `pnpm verify`.
 The local aggregate runs daemon tests after the parallel suite and keeps packaging builds
 sequential because the commands share a checkout. The publish dry-run runs locally regardless
-of CI's release-collateral path filter, and the duplicated CI `test:scripts` step runs once.
+of CI's release-collateral path filter.
 The dry-run reads the registry and packs artifacts without publishing; packaging tests
 perform fresh installs and require network access.
 
@@ -1578,15 +1578,13 @@ limited to closed comments, paired anchors with quoted `href`, and images with q
 `src` and optional quoted `alt`. These forms can be checked within an entry even
 when the Markdown parser passes the HTML through as opaque text.
 
-The one-time migration adjusted only relative link prefixes for relocated historical
-files. Tests compare the historical fixture with exactly that prefix substitution,
-and separately assert that assembly equals the ordered entry file bytes. Navigation
-tests check relative destinations emitted from parsed links and images in both views.
+Tests assert that assembly equals the ordered entry file bytes. Navigation tests
+check relative destinations emitted from parsed links and images in both views.
 `pnpm check:spec-changelog`, included in `pnpm check` through
 `check:workspace`, rejects invalid entries, duplicate identities, and dated entry
 headings parsed in the stable `spec-changelog.md` index.
-`scripts/spec-changelog.test.ts` checks preservation of migrated entries,
-ordering, rejection cases, and conflict-free merging of independent entry files.
+`scripts/spec-changelog.test.ts` checks ordering, rejection cases, and conflict-free
+merging of independent entry files.
 
 ### 6.1 External-envelope admission coverage (_current_)
 
