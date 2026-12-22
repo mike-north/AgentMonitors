@@ -1839,6 +1839,7 @@ export class RuntimeStore {
         previousContent: string | null;
     }, options?: {
         restrictToSessionId?: string;
+        receivedAt?: Date;
     }): MonitorEventRecord;
     insertMessage(sessionId: string, body: string, retryMs: number, maxResurfaces: number): MonitorEventRecord;
     insertMessageOnce(sessionId: string, body: string, retryMs: number, maxResurfaces: number, key: string, expectedWorkspacePath?: string): {

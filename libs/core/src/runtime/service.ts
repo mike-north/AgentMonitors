@@ -689,6 +689,38 @@ function notHeldReason(
   }
 }
 
+/** When the runtime received an observation: at source return for a poll. */
+function receivedAt(
+  observation: Pick<StoredObservationEnvelope, 'observedAt' | 'acquiredAtMs'>,
+): Date {
+  return observation.acquiredAtMs === undefined
+    ? observation.observedAt
+    : new Date(observation.acquiredAtMs);
+}
+
+/**
+ * Merge held batches, each in arrival order, by observation time. An envelope
+ * received no later than the time of one that arrived before it follows a clock
+ * step, so it stays behind that one, as its event will (002 §1.1.7).
+ */
+function inObservationOrder(
+  batches: StoredObservationEnvelope[][],
+): StoredObservationEnvelope[] {
+  return batches
+    .flatMap((batch) => {
+      let latestMs = -Infinity;
+      return batch.map((envelope) => {
+        const observedMs = envelope.observedAt.getTime();
+        const stepped = receivedAt(envelope).getTime() <= latestMs;
+        const atMs = stepped ? Math.max(observedMs, latestMs) : observedMs;
+        latestMs = Math.max(latestMs, atMs);
+        return { envelope, atMs };
+      });
+    })
+    .sort((a, b) => a.atMs - b.atMs)
+    .map(({ envelope }) => envelope);
+}
+
 function hydrateStoredObservationEnvelope(
   envelope: StoredObservationEnvelope,
 ): StoredObservationEnvelope {
@@ -5304,7 +5336,7 @@ export class AgentMonitorRuntime {
     return withStoreWriter(this.store, () => {
       const state = this.store.getMonitorState(monitor.id, workspacePath);
       const notify: PolicyNotifyState = state.notifyState;
-      const { key, held, changed } = this.readNotifyEdit(monitor, notify);
+      const { key, changed } = this.readNotifyEdit(monitor, notify);
       if (!changed) {
         // A successful current scan establishes future comparison identity even
         // when legacy state has only guards. Missing metadata is not an edit:
@@ -5316,36 +5348,35 @@ export class AgentMonitorRuntime {
       }
       // Held-emission boundary (002 §2.8, issue #562): the drain materializes
       // captured work, so a retired verify artifact is dropped here as well.
-      const drained = this.withoutRetiredVerifyArtifacts(
-        monitor.id,
-        workspacePath,
-        held,
-        (envelope) => envelope.observation.objectKey,
-      )
-        .map(hydrateStoredObservationEnvelope)
-        .sort((a, b) => a.observedAt.getTime() - b.observedAt.getTime())
-        .map((envelope) => {
-          const materialized = this.materializeObservation({
-            monitor: envelope.monitor,
-            sourceName: envelope.monitor.frontmatter.watch.type,
-            observation: envelope.observation,
-            observedAt: envelope.observedAt,
-            acquiredAtMs: envelope.acquiredAtMs,
+      const drained = inObservationOrder(
+        [notify.pendingDebounce, notify.pendingRollup].map((batch) =>
+          this.withoutRetiredVerifyArtifacts(
+            monitor.id,
             workspacePath,
-            effectiveUrgency: envelope.effectiveUrgency,
-            ...(restrictToSessionId !== undefined
-              ? { restrictToSessionId }
-              : {}),
-          });
-          if (!materialized) {
-            throw new Error('Captured held observation cannot materialize.');
-          }
-          return {
-            ...materialized,
-            monitor: envelope.monitor,
-            sessions: [...this.store.projectedSessionIdsForLastEvent()],
-          };
+            batch?.observations ?? [],
+            (envelope) => envelope.observation.objectKey,
+          ).map(hydrateStoredObservationEnvelope),
+        ),
+      ).map((envelope) => {
+        const materialized = this.materializeObservation({
+          monitor: envelope.monitor,
+          sourceName: envelope.monitor.frontmatter.watch.type,
+          observation: envelope.observation,
+          observedAt: envelope.observedAt,
+          acquiredAtMs: envelope.acquiredAtMs,
+          workspacePath,
+          effectiveUrgency: envelope.effectiveUrgency,
+          ...(restrictToSessionId !== undefined ? { restrictToSessionId } : {}),
         });
+        if (!materialized) {
+          throw new Error('Captured held observation cannot materialize.');
+        }
+        return {
+          ...materialized,
+          monitor: envelope.monitor,
+          sessions: [...this.store.projectedSessionIdsForLastEvent()],
+        };
+      });
       // Suppression/window guards belong to the retired policy. They cannot
       // suppress accepted old work or the new policy's first observation.
       const nextNotify: PolicyNotifyState = { ...notify, policyKey: key };
@@ -8060,9 +8091,12 @@ export class AgentMonitorRuntime {
       rendered.baseline,
       // Ephemeral-monitor projection isolation (007 §4.6): restrict projection to
       // the declaring session so its events never reach a sibling lead session.
-      input.restrictToSessionId !== undefined
-        ? { restrictToSessionId: input.restrictToSessionId }
-        : undefined,
+      {
+        receivedAt: receivedAt(input),
+        ...(input.restrictToSessionId !== undefined
+          ? { restrictToSessionId: input.restrictToSessionId }
+          : {}),
+      },
     );
     return { event, diffText: rendered.diffText };
   }

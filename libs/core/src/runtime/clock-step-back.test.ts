@@ -236,3 +236,128 @@ it('delivers a high event acquired before the step', async () => {
     runtime.claimDelivery(session.id, 'turn-interruptible')?.events,
   ).toHaveLength(1);
 });
+
+describe('event order after the clock steps back', () => {
+  /** A monitor of one object whose next poll reports the queued state. */
+  function watchObject(frontmatter: string) {
+    define(`cadence:\n  interval: 30s\n${frontmatter}`);
+    let next: string | undefined;
+    const { runtime, store, tick } = open(() => {
+      const state = next;
+      next = undefined;
+      return state === undefined
+        ? []
+        : [{ title: state, objectKey: 'o', snapshotText: state }];
+    });
+    const { id } = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'clock-step-order',
+        workspacePath: workspace,
+      }),
+    );
+    return {
+      store,
+      tick,
+      poll: async (state: string) => {
+        next = state;
+        await tick();
+        expect(next).toBeUndefined();
+      },
+      claim: () =>
+        runtime
+          .claimDelivery(id, 'turn-interruptible')
+          ?.events.map(({ title, diffText }) => [title, diffText]),
+    };
+  }
+  const settle = async (tick: () => Promise<unknown>) => {
+    stepClock(16 * SECOND);
+    await tick();
+  };
+
+  it.each([-5 * SECOND, -7 * HOUR])(
+    'delivers the newest state of a net monitor after a step of %d ms',
+    async (step) => {
+      const { tick, poll, claim } = watchObject(
+        'urgency: high\nbaseline-strategy: net\n',
+      );
+      await poll('v0');
+      await settle(tick);
+      expect(claim()).toEqual([['v0', undefined]]);
+      stepClock(30 * SECOND);
+      await poll('v1');
+      await settle(tick);
+      stepClock(step - 16 * SECOND);
+      await poll('v2');
+      await settle(tick);
+      stepClock(20 * SECOND);
+      expect(claim()).toEqual([['v2', '- 1: v0\n+ 1: v2']]);
+
+      // The claim moved the cursor, so the next delta starts from v2.
+      await poll('v3');
+      await settle(tick);
+      stepClock(20 * SECOND);
+      expect(claim()).toEqual([['v3', '- 1: v2\n+ 1: v3']]);
+    },
+  );
+
+  it('keeps arrival order when one held batch spans the step', async () => {
+    const { tick, poll, claim } = watchObject(
+      'urgency: high\nbaseline-strategy: net\n',
+    );
+    await poll('v0');
+    await settle(tick);
+    claim();
+    stepClock(30 * SECOND);
+    await poll('v1');
+    stepClock(-3 * SECOND);
+    await poll('v2');
+    await settle(tick);
+    stepClock(20 * SECOND);
+    expect(claim()).toEqual([['v2', '- 1: v0\n+ 1: v2']]);
+  });
+
+  it('keeps arrival order when a policy edit drains a batch that spans the step', async () => {
+    const hold = (settleFor: string) =>
+      `urgency: normal\nnotify:\n  strategy: debounce\n  settle-for: ${settleFor}\n`;
+    const { store, tick, poll } = watchObject(hold('10m'));
+    await poll('v1');
+    stepClock(-7 * HOUR);
+    await poll('v2');
+    define(`cadence:\n  interval: 30s\n${hold('20m')}`);
+    await tick();
+    expect(store.listEvents().map(({ title }) => title)).toEqual(['v2', 'v1']);
+    expect(store.latestSnapshot('m', 'o', workspace)?.content).toBe('v2');
+  });
+
+  it('leaves an observation that was only slow at its own time', () => {
+    const { store } = open();
+    const insert = (title: string, createdAt: number, receivedAt: number) =>
+      store.insertEvent(
+        {
+          workspacePath: workspace,
+          monitorId: 'm',
+          sourceName: 'fixture',
+          urgency: 'normal',
+          title,
+          body: '',
+          summary: title,
+          payload: {},
+          snapshotMetadata: {},
+          snapshotText: title,
+          diffText: null,
+          objectKey: 'o',
+          baselineStrategy: 'net',
+          queryScope: {},
+          tags: [],
+          createdAt: new Date(createdAt),
+        },
+        undefined,
+        { receivedAt: new Date(receivedAt) },
+      ).createdAt;
+    const start = Date.now();
+    insert('newer', start, start);
+    expect(insert('slow', start - MINUTE, start + SECOND)).toEqual(
+      new Date(start - MINUTE),
+    );
+  });
+});
