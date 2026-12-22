@@ -14,6 +14,7 @@ import path from 'node:path';
 import { ExtractorConfig } from '@microsoft/api-extractor';
 import { describe, expect, it } from 'vitest';
 import { API_EXTRACTOR_PACKAGE_DIRS } from './lib/api-extractor-packages.mjs';
+import { PACKAGE_DIRS } from './publish-release-packages.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -59,8 +60,10 @@ describe('API report build ownership', () => {
     );
   });
 
-  it('finds the packages that use API Extractor', () => {
-    expect(API_EXTRACTOR_PACKAGE_DIRS).toContain('libs/core');
+  it('covers every published library', () => {
+    expect(API_EXTRACTOR_PACKAGE_DIRS).toEqual(
+      PACKAGE_DIRS.filter((dir) => !dir.startsWith('apps/')).sort(),
+    );
   });
 
   it('describes build and report ownership in the command summary', () => {

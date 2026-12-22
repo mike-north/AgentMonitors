@@ -492,7 +492,7 @@ invocation a unique input to Nx test task hashes. Tests execute fresh while
 dependency builds can reuse the job's Nx cache. Local runs retain their normal
 reporters and cache behavior.
 
-The workspace, serial, script, and publish dry-run Vitest jobs attempt to upload
+The workspace, serial and script Vitest jobs attempt to upload
 the JSON reports even after a failure. Upload errors leave the test verdict
 unchanged. On a failed step, the diagnostics print test names and messages, suite
 errors, unhandled errors from that command's console log, available memory, and

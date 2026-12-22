@@ -34,7 +34,8 @@ const workflow: {
 
 it('validates the site, then deploys it with a remote build, in one job', () => {
   expect(Object.keys(workflow.jobs)).toEqual(['deploy']);
-  const { steps } = workflow.jobs.deploy;
+  const { deploy } = workflow.jobs;
+  const { steps } = deploy;
   expect(steps.flatMap((step) => step.run ?? [])).toEqual([
     'pnpm install --frozen-lockfile',
     'pnpm --filter @agentmonitors/website check',
@@ -42,9 +43,11 @@ it('validates the site, then deploys it with a remote build, in one job', () => 
     expect.stringMatching(/^npm install --global vercel@\d+$/),
     'vercel deploy --prod --yes --cwd apps/website',
   ]);
+  for (const item of [deploy, ...steps]) {
+    expect(item).not.toHaveProperty('if');
+    expect(item).not.toHaveProperty('continue-on-error');
+  }
   for (const step of steps) {
-    expect(step).not.toHaveProperty('if');
-    expect(step).not.toHaveProperty('continue-on-error');
     expect(step.uses ?? '').not.toMatch(/(upload|download)-artifact/);
   }
 });
