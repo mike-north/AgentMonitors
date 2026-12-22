@@ -55,7 +55,7 @@ agentmonitors events list --session "$SESSION" --unread --format json  # act on 
 agentmonitors events ack --session "$SESSION" --event-ids "$HANDLED_IDS"
 ```
 
-The consumer acknowledges exactly the ids it handled. Unacknowledged events stay unread across runs, so a consumer that crashes before `events ack` sees them again on its next run. A headless session that is not reopened goes dormant after the inactivity threshold (002 §6.2); re-running `session open` with the same host session id each run resumes the same session and keeps it active. Covered by `apps/cli/src/commands/headless-consumer.integration.test.ts`.
+The consumer acknowledges exactly the ids it handled. Unacknowledged events stay unread across runs, so a consumer that crashes before `events ack` sees them again on its next run. `events list` and `events ack` count as the session's activity, so a consumer that polls more often than the inactivity threshold stays active without reopening; one that stops goes dormant (002 §6.2), and its next read or `session open` with the same host session id resumes it. Covered by `apps/cli/src/commands/headless-consumer.integration.test.ts`.
 
 **`monitor history` and `monitor explain` are socket-first but degrade gracefully:** both round-trip the daemon socket when one is reachable, but on a genuine connection failure they fall back to reading the persisted SQLite store **in-process** (via `daemonStatus`-style `createRuntime()` calls — `listObservationHistoryInProcess` / `explainMonitorInProcess` in `runtime-client.ts`). This keeps read-only diagnosis working after `daemon once` with no daemon running (#150). See their sections in §6 for the banner and remediation semantics.
 
@@ -200,7 +200,7 @@ Each seed flag, when passed, replaces the corresponding field in the chosen `--t
 
 `command-poll`'s `watch.command` is an argv array run directly with **no shell** (spec [003 §"command-poll"](./003-source-plugins.md)); it is the entire intent of the monitor, and — unlike `file-fingerprint`'s `globs:` — there is no universally-sensible default. `--command` is repeatable and seeds that argv **one token per flag, order-preserving**: `--command git --command status --command --porcelain` yields `command: [git, status, --porcelain]`. Each token is emitted as a single-quoted YAML scalar, so a leading-dash token (`--porcelain`), embedded spaces, `#`, or `:` round-trip verbatim; the CLI never whitespace-splits a value, so it never invents shell semantics the source doesn't have. For a pipeline, seed a shell explicitly (`--command sh --command -c --command 'git status -sb | grep ahead'`). `--command` is rejected for any other `--type` (see the unsupported-seed failure above).
 
-When `--command` is **omitted**, the scaffold keeps its illustrative upstream-tip default (`git ls-remote origin refs/heads/main`) so the monitor still validates and runs. Because that default validates and runs, a scaffold left untouched silently watches the wrong thing for any other intent (issue #388). To keep that from passing as if configured, **`validate` emits a soft, non-fatal warning** for a `command-poll` monitor whose `watch.command` still equals the exact untouched default (see [§3](#3-validate--validate-monitor-files)). The warning does not mark the monitor invalid or change the exit code; if polling the upstream branch tip is the real intent, it is safe to ignore.
+When `--command` is **omitted**, the scaffold keeps its illustrative default (`ls`, a listing of the project root that works in any directory) so the monitor still validates and runs. The scaffold's comments show both the argv form and the `sh -c` form. Because that default validates and runs, a scaffold left untouched silently watches the wrong thing for any other intent (issue #388). To keep that from passing as if configured, **`validate` emits a soft, non-fatal warning** for a `command-poll` monitor whose `watch.command` still equals the exact untouched default (see [§3](#3-validate--validate-monitor-files)). The warning does not mark the monitor invalid or change the exit code; if that listing is the real intent, it is safe to ignore.
 
 **`--name` default (issue #375).** Unlike `--glob`/`--urgency`, `name:` is _always_ seeded on the scaffold path — never left as the template's literal placeholder. When `--name` is omitted, the value derives from the positional `[name]`: its `-`/`_`-separated segments are joined with spaces and the first segment is capitalized (e.g. `watch-docs` → `Watch docs`; `watchdocs` → `Watchdocs`). `--name` overrides this derivation with its own value, verbatim.
 
@@ -228,7 +228,7 @@ Each source produces a distinct starter frontmatter block:
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------ |
 | `file-fingerprint` | `globs: ['**/*.ts']`                                                                                                     |
 | `api-poll`         | `url`, `method: GET`, `interval: 5m`; `change-detection.strategy` omitted so the source infers from `Content-Type`       |
-| `command-poll`     | `command: [git, ls-remote, origin, refs/heads/main]`, `interval: 5m`, `change-detection.strategy: text-diff`             |
+| `command-poll`     | `command: [ls]`, `interval: 5m`, `change-detection.strategy: text-diff`                                                  |
 | `schedule`         | top-level `cadence.cron: '0 9 * * 1-5'`, `cadence.timezone: UTC` ([001 §3.1](./001-monitor-definition.md#31-watch))      |
 | `incoming-changes` | `paths: ['docs/specs/**']`, `branch: main`                                                                               |
 | `pr-review`        | `command-poll` over `gh pr list` (no `--repo`), `key: pr-review`, `interval: 5m`, `json-diff`, `urgency: high`           |
@@ -373,11 +373,17 @@ there are none. Current warnings:
   described under "Not-enabled notice". The files may simply not exist yet, so the monitor stays valid.
 
 - **Untouched command-poll scaffold (issue #388):** a `command-poll` monitor whose `watch.command`
-  still equals the exact `init --type command-poll` default (`git ls-remote origin refs/heads/main`)
-  is flagged, because it validates and runs but silently watches the wrong thing for any intent other
-  than upstream-tip polling. Seed the intended command with `init … --command …`, or edit
-  `watch.command`; the warning is safe to ignore when the upstream-tip probe is intentional. See
+  still equals the exact `init --type command-poll` default (`ls`, or the earlier
+  `git ls-remote origin refs/heads/main`) is flagged, because it validates and runs but silently
+  watches the wrong thing for most intents. Seed the intended command with `init … --command …`, or edit
+  `watch.command`; the warning is safe to ignore when the default is intentional. See
   [§2](#2-init--bootstrap-the-project-or-scaffold-a-monitor).
+- **Shell syntax in a command-poll argv:** the command runs without a shell, so `validate` flags a
+  `watch.command` whose program name (first element) contains whitespace or a shell operator (`|`,
+  `&&`, `;`, `>`), or whose later element is exactly an operator, and suggests
+  `["sh","-c","…"]`. Other arguments are not inspected: an `sh -c` script or a jq filter legitimately
+  holds both. The check is advisory and deliberately narrow: `<`, `2>`, `&` and `$(` are not
+  detected, and a program path containing a space draws the warning.
 
 If no monitors are found: prints `No monitors found.`
 
@@ -396,7 +402,7 @@ If a file path (rather than a directory) is passed: prints an error to stderr na
   ],
   "duplicateIds": [{ "id": "<string>", "filePaths": ["<string>"] }],
   "errors": [
-    { "filePath": "<string>", "error": "<string>" }
+    { "filePath": "<string>", "file": "<string>", "error": "<string>" }
   ],
   "warnings": [{ "id": "<string>", "warning": "<string>" }]
 }
@@ -406,11 +412,13 @@ If a file path (rather than a directory) is passed: prints an error to stderr na
 when none apply. It never affects `valid`/`invalid` or the exit code. Consumers that ignore unknown
 keys are unaffected.
 
-(In text output, each invalid monitor is labelled by its monitor ID. In JSON output, the
-`errors[].filePath` field carries the monitor ID as its value; the key name `filePath` is
+(In text output, each invalid monitor is labelled by its monitor ID, followed by an indented
+`file: <absolute path>` line. In JSON output, `errors[].file` carries that absolute path, while
+`errors[].filePath` carries the monitor ID as its value; the key name `filePath` is
 preserved for backward compatibility with existing JSON consumers. `duplicateIds` is the raw
 scan-level collision list — same shape as `scan`'s `duplicateIds` (§4) — and is `[]` when there are
-no collisions; each duplicate ID is additionally folded into `errors` as an invalid-monitor entry,
+no collisions; each duplicate ID is additionally folded into `errors` as an invalid-monitor entry
+(its `filePath` is the comma-joined file paths, and it has no `file`),
 so `invalid`/`errors` already reflect the duplicate without requiring a consumer to cross-reference
 `duplicateIds`.)
 
@@ -420,7 +428,10 @@ so `invalid`/`errors` already reflect the duplicate without requiring a consumer
 2. Checks each monitor's `watch.type` field against the built-in `SourceRegistry`; unknown sources produce an error listing available sources.
 3. Validates each monitor's `watch` config (minus `type`) against the source's full `scopeSchema` (draft-07) via the exported core `validateWatchScope` helper (wrapping `validateScope`) — types, enums, `required`, `items`, and other keywords, plus actionable collection-strategy and timezone diagnostics.
 4. Rejects duplicate monitor IDs within the scanned tree (see [001 §4](./001-monitor-definition.md)).
-5. If a parse failure appears to use the pre-migration top-level `source:` + `scope:` shape, appends a hint to rewrite it as `watch: { type, ... }`.
+5. Words each message for the author (004 §2.2): fields are named by YAML path, such as
+   `watch.command` or `watch.globs[0]`; a YAML syntax error reads
+   `Failed to parse YAML frontmatter at <file>:<line>:<column>: <reason>`.
+6. If a parse failure appears to use the pre-migration top-level `source:` + `scope:` shape, appends a hint to rewrite it as `watch: { type, ... }`.
 
 ### Exit codes
 
@@ -520,7 +531,7 @@ Reads a single `MONITOR.md` file (given directly or as the monitor's folder), re
 Before calling `source.observe()`, validates `watch` minus `type` through the same
 `validateWatchScope` helper as `validate` (§3). Invalid source configuration exits 1 before any
 source network request or command execution. Rejection details match `validate`; the command adds
-an `Invalid monitor scope: ` prefix. Text errors go only to stderr as `Error: <message>`; JSON errors
+an `Invalid watch config: ` prefix. Text errors go only to stderr as `Error: <message>`; JSON errors
 go only to stdout as `{ "error": "<message>" }`. `validate` retains its stdout summary/error-list
 contract in both formats.
 
@@ -564,7 +575,16 @@ agentmonitors monitor test <path> [options]
   `resolveMonitorFile()` helper mirrors `validate`'s own `requireDirectory()` file-vs-directory
   redirect, §3).
 
-**JSON format (`--format json`):**
+- When the source returns an execution report ([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current),
+  `command-poll`), prints the baseline run's exit status (or why there is none) and a short stdout
+  and stderr excerpt, with terminal control characters removed. A failed run (not spawned, timed out,
+  signalled, or a nonzero exit) prints `Error: Command failed (<reason>). …` to stderr and exits 1
+  without claiming a baseline. Under `change-detection.strategy: exit-code` a nonzero exit is data:
+  the output says so and the command exits 0. A failed second run is reported the same way.
+
+**JSON format (`--format json`):** an execution report appears as `execution`
+(`{ failed, exitCode?, error?, stdoutExcerpt, stderrExcerpt }`); a failed run adds a top-level
+`error` and reports `baseline: false`.
 
 ```json
 {
@@ -606,7 +626,7 @@ When a source reports `outcome: "no-files-matched"`, JSON output is:
 ### Exit codes
 
 Exits 1 on: file not found, parse error, unknown source, observation exception,
-`no-files-matched`, or absent/null initial state from a stateful source. Exits 0 on successful
+`no-files-matched`, absent/null initial state from a stateful source, or a failed execution report. Exits 0 on successful
 dry-run, including genuine quiet/no-change runs where the source matched its scope.
 
 ### Bounded numeric options
@@ -1554,6 +1574,16 @@ Agent identity: <session.agentIdentity>
 Hook state: <session.hookStatePath>
 ```
 
+**Dormancy note (_current_, issue #808).** With `--format text` or `id`, a note on **stderr** says
+that the session goes dormant after 30 minutes without activity, that `events list` and `events ack`
+count, that a daemon with idle reaping on then stops if nothing else keeps it up, and the command
+that keeps one running (`agentmonitors daemon run --detach --reap-after-ms 0`, after `daemon stop`
+when one is already running; it asks for a custom monitors directory to be added). When a daemon is
+running, it says that one started by an earlier release does not count reads. It reports the running daemon's own `--reap-after-ms` and is omitted
+when that daemon has reaping disabled. With no daemon it describes the default. `--format json`
+never prints it. For a daemon that a service manager keeps up with no open session, see
+[Persistent daemon](../../apps/website/src/pages/docs/persistent-daemon.md).
+
 **JSON output:** full `AgentSessionRecord` object.
 
 **`--format id` output:** just `<session.id>` — no surrounding text, no JSON envelope. Added
@@ -1732,6 +1762,11 @@ discover `--session` from a runtime error. Both summaries therefore name it — 
 session (requires `--session <id>`)"_ and _"Acknowledge one or more events for a session (requires
 `--session <id>`)"_ — and the option's own description is suffixed `(required)`. `--session` stays
 **required** on both subcommands; only its documentation changed.
+
+**A listing is session activity (issue #808).** `events list` and a successful `events ack` advance
+the session's last activity and revive one that inactivity retired, with a daemon or on the store
+path; neither changes an ended or suspended session
+([002 §6.2](./002-runtime-delivery.md#62-inactivity-retirement-for-unverifiable-sessions-current)).
 
 **`--unread` matches "unacknowledged," not "never seen" (002 §7; issue #338 item 1).** It filters
 on `acknowledgedAt IS NULL`, which **includes** events already claimed at a delivery lifecycle but
@@ -2308,7 +2343,8 @@ scopes, e.g. `--scope '{"globs":["src/**"]}'`). The scope is validated by the **
 helper (`validateWatchScope` — the `validateScope` schema check plus the BP3
 `change-detection.collection` friendly wrapper) as `agentmonitors validate` (§3), so an ephemeral
 monitor cannot express a config a persistent one could not, and an invalid scope is rejected with the
-identical diagnosis (including the keyed-collection case). `--session` is the declaring AgentMon
+identical diagnosis (including the keyed-collection case), except that fields are rooted at `scope.`
+(what `--scope` supplies) rather than `watch.`. `--session` is the declaring AgentMon
 session id and **MUST** name a **lead** session; an unbindable or non-lead declaration is
 **rejected**, never silently made global (its events would never deliver — [007 §4.6](./007-agent-facing-interaction.md)).
 The declaration **performs no watching**: it registers intent and returns; the daemon does all
@@ -2520,7 +2556,8 @@ Each `monitor:<id>` line embeds the per-monitor rollup (below).
 
 A valid monitor with no observation history and no other finding is `idle` when no daemon is
 running and no lead session is active: the detail starts `pending first observation (no daemon is running)` and the remediation
-says nothing is wrong yet and how to get the first observation. With a daemon running it is `fail`
+says nothing is wrong yet and how to get the first observation. A pending `file-fingerprint` monitor
+whose globs match no files keeps that state, with its detail prefixed by the `Warning:` zero-match note. With a daemon running it is `fail`
 (`never observed`), and likewise with an active lead session and no daemon. A pending monitor alone never makes `doctor` exit 1.
 
 **Verdict and legend (text output, issue #841).** The report ends with three lines: a legend
@@ -2539,6 +2576,16 @@ snapshot failed. In a Claude-only workspace with no transport record (only Claud
 monitoring is enabled, no readable transport record exists for the workspace, and there is no
 blocking pipeline problem), the verdict stays `idle`.
 The `heartbeat-newer-schema` advisory can be present without causing a nonzero exit.
+
+**Source health.** A valid monitor whose source reports a problem with its latest observation
+([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current)) never shows a
+pass. A `failure` (a command that could not run) is a `fail` check. A `warning` (a command that
+exited nonzero) is a `warn` check, glyph `!`, which does not affect the exit code; `summary.warned`
+counts these and is omitted when zero. Retry and dropped-observation failures take precedence.
+The remediation names the `monitor test <path>` command and when the judged run happened: the
+verdict comes from the last run's state, so after an edit it can be out of date until the next run.
+Ephemeral monitors get no source health yet, so a failing ephemeral `command-poll` monitor does not
+show here.
 
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
 `skip`, or `idle`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
@@ -3001,7 +3048,7 @@ remediation on failures), and a closing `Summary: <n> passed, <n> failed, <n> sk
   "checks": [
     {
       "name": "project-enabled",
-      "status": "pass|fail|skip|idle",
+      "status": "pass|fail|warn|skip|idle",
       "detail": "<string>",
       "remediation": "<string | null>"
     }

@@ -15,6 +15,7 @@ import {
   COMMAND_POLL_SCAFFOLD_WARNING,
   isUntouchedCommandPollDefault,
 } from './scaffold-defaults.js';
+import { commandPollArgvWarning } from './command-argv-warning.js';
 
 export const validateCommand = new Command('validate')
   .description('Validate MONITOR.md files in a directory')
@@ -47,6 +48,13 @@ export const validateCommand = new Command('validate')
           warning: COMMAND_POLL_SCAFFOLD_WARNING,
         });
       }
+      const argvWarning =
+        m.monitor.frontmatter.watch.type === 'command-poll'
+          ? commandPollArgvWarning(m.monitor.frontmatter.watch['command'])
+          : undefined;
+      if (argvWarning) {
+        warnings.push({ id: m.monitor.id, warning: argvWarning });
+      }
     }
     // User-level monitors have no one project to resolve globs against.
     const zeroMatchIds =
@@ -64,13 +72,16 @@ export const validateCommand = new Command('validate')
       error: `Duplicate monitor id "${dup.id}" -- ids are derived from folder names and must be unique within a tree`,
     }));
 
-    const allErrors = [
+    // `file` is absent only for duplicate ids, already labelled by their paths.
+    const allErrors: { filePath: string; file?: string; error: string }[] = [
       ...result.parseErrors.map((e) => ({
         // Use the monitor ID (derived from the folder/stem name) rather than the
         // full file path so error output is consistent with valid-monitor output,
         // which already uses the ID. Fall back to the file path if ID derivation
-        // returns an empty/dot-prefixed string (e.g. an unusual path).
+        // returns an empty/dot-prefixed string (e.g. an unusual path). The path
+        // itself is reported separately as `file`.
         filePath: monitorIdFromPath(e.filePath) || e.filePath,
+        file: e.filePath,
         // Admission failures already have their complete diagnostic. Migration
         // advice is optional and must never reopen rejected input.
         error: [
@@ -84,6 +95,7 @@ export const validateCommand = new Command('validate')
       })),
       ...result.scopeErrors.map((e) => ({
         filePath: e.id,
+        file: e.filePath,
         error: e.error,
       })),
       ...duplicateErrors,
@@ -117,6 +129,7 @@ export const validateCommand = new Command('validate')
         console.log(`\nInvalid monitors: ${String(allErrors.length)}`);
         for (const e of allErrors) {
           console.log(`  ${e.filePath}: ${e.error}`);
+          if (e.file !== undefined) console.log(`    file: ${e.file}`);
         }
       }
 

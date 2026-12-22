@@ -236,10 +236,12 @@ describe('ephemeral monitors — declaration (007 §4.2)', () => {
       thrown = error as Error;
     }
     expect(thrown).toBeDefined();
-    // The declaration error carries the SAME validateScope message(s).
+    // The declaration error carries the SAME validateScope message(s), with the
+    // fields rooted at the `scope` the caller supplied instead of `watch`.
     for (const message of validateErrors) {
-      expect(thrown?.message).toContain(message);
+      expect(thrown?.message).toContain(message.replace(/^watch\./, 'scope.'));
     }
+    expect(thrown?.message).not.toContain('watch.');
     // Nothing was registered.
     expect(runtime.listEphemeralMonitors(session.id)).toHaveLength(0);
   });
@@ -357,7 +359,7 @@ describe('ephemeral monitors — declaration (007 §4.2)', () => {
     }
     expect(thrown).toBeDefined();
     for (const message of parityErrors) {
-      expect(thrown?.message).toContain(message);
+      expect(thrown?.message).toContain(message.replace(/^watch\./, 'scope.'));
     }
     expect(runtime.listEphemeralMonitors(session.id)).toHaveLength(0);
   });

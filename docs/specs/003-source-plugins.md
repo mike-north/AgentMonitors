@@ -45,15 +45,16 @@ import type {
 
 The interface definition (verified: `libs/core/src/observation/types.ts`):
 
-| Member                     | Kind                               | Required | Description                                                                                                            |
-| -------------------------- | ---------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `name`                     | `readonly string`                  | Yes      | Unique kebab-case plugin name. Matches `watch.type` in `MONITOR.md`.                                                   |
-| `scopeSchema`              | `readonly JsonSchema`              | Yes      | JSON Schema fragment describing this source's per-source config (the `watch:` block minus `type`).                     |
-| `defaultPollMs`            | `readonly number?`                 | No       | Finite, positive interval rounded up to whole milliseconds. Five-minute fallback (002 §2.1).                           |
-| `stateful`                 | `readonly boolean?`                | No       | If `true`, the first successful call establishes a baseline (PP6). Defaults to `false` when absent.                    |
-| `observe(config, context)` | `Promise<ObservationResult>`       | Yes      | One-shot observation: check for changes and return any observations.                                                   |
-| `watchMode`                | `readonly ('pull' \| 'push')?`     | No       | Chooses pull-driven watching or a push subscription. Defaults to push.                                                 |
-| `watch?(config, context)`  | `AsyncIterable<ObservationResult>` | No       | Supplies finite batches through runtime-paced pulls or a source-managed subscription. Stops on `context.signal` abort. |
+| Member                           | Kind                               | Required | Description                                                                                                                                  |
+| -------------------------------- | ---------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                           | `readonly string`                  | Yes      | Unique kebab-case plugin name. Matches `watch.type` in `MONITOR.md`.                                                                         |
+| `scopeSchema`                    | `readonly JsonSchema`              | Yes      | JSON Schema fragment describing this source's per-source config (the `watch:` block minus `type`).                                           |
+| `defaultPollMs`                  | `readonly number?`                 | No       | Finite, positive interval rounded up to whole milliseconds. Five-minute fallback (002 §2.1).                                                 |
+| `stateful`                       | `readonly boolean?`                | No       | If `true`, the first successful call establishes a baseline (PP6). Defaults to `false` when absent.                                          |
+| `observe(config, context)`       | `Promise<ObservationResult>`       | Yes      | One-shot observation: check for changes and return any observations.                                                                         |
+| `watchMode`                      | `readonly ('pull' \| 'push')?`     | No       | Chooses pull-driven watching or a push subscription. Defaults to push.                                                                       |
+| `watch?(config, context)`        | `AsyncIterable<ObservationResult>` | No       | Supplies finite batches through runtime-paced pulls or a source-managed subscription. Stops on `context.signal` abort.                       |
+| `describeHealth?(config, state)` | `SourceHealthProblem?`             | No       | Judges the latest observation from the source's own persisted state, for `doctor` ([§2.9](#29-execution-reports-and-source-health-current)). |
 
 `JsonSchema` is typed as `Record<string, unknown>`, making it a plain object describing a JSON Schema fragment.
 
@@ -87,6 +88,8 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
 - `outcome?: "rebaselined" | "no-files-matched"` — optional diagnostic for a zero-observation run
   that is meaningfully different from ordinary `no-change`. The runtime records it in
   `observation_history` only when the source returned zero observations and emitted nothing.
+- `execution?: ObservationExecution` — optional report of a one-shot run behind this result, shown
+  by `monitor test` and never persisted ([§2.9](#29-execution-reports-and-source-health-current)).
 
 Each `Observation` **MAY** include the following fields (verified: `libs/core/src/observation/types.ts`):
 
@@ -365,6 +368,20 @@ The motivating failure: a delivered event whose headline was ~400 characters of 
 delivery ([002 §5.4](./002-runtime-delivery.md#54-event-title)); an unbounded implementation detail
 in that position conveys nothing and crowds out what does.
 
+### 2.9 Execution reports and source health (current)
+
+Both members are optional, diagnostic only, and change nothing about scheduling, events or delivery.
+
+- `ObservationResult.execution` reports the one-shot run behind a result: `failed` (the source's
+  verdict), `exitCode` when the program ran to completion, `error` when it did not, and bounded
+  `stdoutExcerpt` / `stderrExcerpt`. The runtime MUST NOT persist it. `monitor test` shows it
+  ([005](./005-cli-reference.md)).
+- `ObservationSource.describeHealth(config, state)` judges the latest observation from the source's
+  own persisted `nextState`, returning `{ severity: 'failure' | 'warning', message }` or nothing.
+  The runtime passes the state through without reading it, and `doctor` reports the answer. The
+  message MUST NOT contain `env` values or command output. Later releases may add `severity` values;
+  a consumer treats an unrecognized one as `warning`.
+
 ## 3. Bundled Source: `file-fingerprint`
 
 Source name: `"file-fingerprint"` (verified: `plugins/source-file-fingerprint/src/index.ts` line 278).
@@ -506,7 +523,8 @@ progress may take longer. The source's results and its contract are unchanged. A
 observation fails like any other source error: the previous checkpoint is kept and no event is
 produced. The result, including each observation's snapshot text (the sampled file content),
 crosses the child's IPC channel in full; there is no separate size cap beyond the source's own
-whole-file reads. In-process callers such as `daemon once` and `monitor test` call the source
+whole-file reads. `daemon once` uses the same child, because it holds the workspace database open
+([002 §3.1](./002-runtime-delivery.md)). `monitor test` opens no database and calls the source
 directly.
 
 ### 3.3 Change kinds
@@ -1326,7 +1344,7 @@ contains `triggeredAt`.
 `invalidTimezoneError()`, wired into `validateWatchScope()` (verified:
 `libs/core/src/schema/validate-scope.ts`), the same source-agnostic supplemental check
 `change-detection.collection` uses (§12). `agentmonitors validate`, `monitor test`, and `watch
-declare` (007 §4.2) all call `validateWatchScope()` and therefore reject an invalid `scope.timezone`
+declare` (007 §4.2) all call `validateWatchScope()` and therefore reject an invalid `watch.timezone`
 with an actionable error before a monitor is ever ticked. `tick()` itself does **not** call
 `validateWatchScope()` (it scans and evaluates monitors directly), so a hand-edited `MONITOR.md`
 with a bad timezone that skipped `validate` still reaches the runtime — see 002 §2.2's defensive
@@ -1936,6 +1954,13 @@ framing, a failure is information, not something to silently swallow — but it 
 **What this rule buys:** a tool that is closed for three hours produces exactly two signals
 (failing, recovered) rather than 36 failure events at a 5-minute interval — and cannot mask the
 output change that happened while it was down.
+
+**Diagnostics** ([§2.9](#29-execution-reports-and-source-health-current)) treat more as failing than
+delivery does. A nonzero exit is still a result for change detection, but the execution report marks
+it `failed` unless the strategy is `exit-code`. `describeHealth` answers `failure` while `health` is
+`failing`, and `warning` when the last result exited nonzero
+under another strategy, since some commands (`grep` with no match) exit nonzero on purpose. A
+keyed-collection run that exits nonzero and prints no JSON errors with the exit status.
 
 ### 11.6 Trust model for local execution
 

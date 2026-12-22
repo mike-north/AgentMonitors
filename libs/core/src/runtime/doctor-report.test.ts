@@ -402,3 +402,88 @@ describe('AgentMonitorRuntime.doctorReport', () => {
     expect(report.invalidCount).toBe(0);
   });
 });
+
+describe('doctorReport source health (003 §2.9)', () => {
+  function setup(
+    describeHealth: NonNullable<ObservationSource['describeHealth']>,
+  ) {
+    const root = scratch();
+    const monitorsDir = path.join(root, '.claude', 'monitors');
+    const dbPath = path.join(root, 'agentmon.db');
+    const registry = new SourceRegistry();
+    registry.register({
+      name: 'test-health',
+      scopeSchema: {
+        type: 'object',
+        properties: { interval: { type: 'string' } },
+        additionalProperties: false,
+      },
+      describeHealth,
+      async observe(): Promise<ObservationResult> {
+        return { observations: [], nextState: { from: 'tick' } };
+      },
+    });
+    const runtime = new AgentMonitorRuntime(
+      new RuntimeStore(createDb(dbPath)),
+      registry,
+      [claudeCodeAdapter],
+    );
+    const monitor = (id: string, extra: string[] = []) => {
+      writeMonitor(monitorsDir, id, [
+        'watch:',
+        '  type: test-health',
+        ...extra,
+        'urgency: normal',
+      ]);
+    };
+    const report = async (workspacePath = root) =>
+      runtime.doctorReport({ monitorsDir, workspacePath, now: NOW });
+    return { root, monitorsDir, runtime, monitor, report };
+  }
+
+  const problem = { severity: 'failure', message: 'broken' } as const;
+
+  it('judges the state stored for the reported workspace and names the file', async () => {
+    const { root, monitorsDir, runtime, monitor, report } = setup(
+      (_config, state) =>
+        (state as { from?: string } | undefined)?.from === 'tick'
+          ? problem
+          : undefined,
+    );
+    monitor('m');
+    await runtime.tick(monitorsDir, root);
+
+    expect((await report()).monitors[0]).toMatchObject({
+      sourceHealth: problem,
+      filePath: path.join(monitorsDir, 'm', 'MONITOR.md'),
+    });
+    const other = (await report(path.join(root, 'other'))).monitors[0];
+    expect(other).not.toHaveProperty('sourceHealth');
+    expect(other).not.toHaveProperty('filePath');
+  });
+
+  it('swallows a describeHealth that throws', async () => {
+    const { monitor, report } = setup(() => {
+      throw new Error('bad state');
+    });
+    monitor('m');
+    const [rollup] = (await report()).monitors;
+    expect(rollup?.id).toBe('m');
+    expect(rollup).not.toHaveProperty('sourceHealth');
+  });
+
+  it('skips invalid and duplicated definitions', async () => {
+    const { monitorsDir, monitor, report } = setup(() => problem);
+    monitor('invalid', ['  unknown-key: 1']);
+    monitor('dup');
+    writeFileSync(
+      path.join(monitorsDir, 'dup.md'),
+      '---\nwatch:\n  type: test-health\nurgency: normal\n---\nHandle it.\n',
+      'utf-8',
+    );
+    const { monitors, duplicateIds } = await report();
+    expect(duplicateIds.map(({ id }) => id)).toEqual(['dup']);
+    expect(monitors.map(({ id }) => id)).toContain('invalid');
+    expect(monitors.filter((m) => m.sourceHealth)).toEqual([]);
+  });
+});
