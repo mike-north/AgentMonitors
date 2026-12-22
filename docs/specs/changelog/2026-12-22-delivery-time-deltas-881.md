@@ -6,5 +6,8 @@ the next was settling was shown again. Each surfaced event now spans from the cu
 earlier event of the same object in the same delivery, so `incremental` shows single steps and a
 revert is shown as a revert. An event the cursor has already passed is no longer diffed backwards
 from it. A claim stores the deltas it rendered, and a reservation carries them to its commit.
+One statement reads the cursors for all pending objects, so a preview's statement count does not grow
+with the backlog.
 
-Validated by `libs/core/src/runtime/delivery-diff-span.test.ts`.
+Validated by `libs/core/src/runtime/delivery-diff-span.test.ts` and
+`libs/core/src/runtime/large-backlog.test.ts`.

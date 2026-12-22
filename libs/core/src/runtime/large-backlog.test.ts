@@ -2,7 +2,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import type { Database } from 'better-sqlite3';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { claudeCodeAdapter } from '../adapter/claude.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { createDb } from '../storage/db.js';
@@ -99,4 +100,60 @@ describe('a backlog past the SQLite variable limit', () => {
       }),
     ).toBe(BACKLOG);
   }, 300_000);
+});
+
+it('previews a backlog with a fixed number of statements', () => {
+  const workspace = mkdtempSync(path.join(tmpdir(), 'large-backlog-'));
+  workspaces.push(workspace);
+  const db = createDb(path.join(workspace, 'runtime.db'));
+  const store = new RuntimeStore(db);
+  const runtime = new AgentMonitorRuntime(store, new SourceRegistry(), [
+    claudeCodeAdapter,
+  ]);
+  const session = runtime.openSession(
+    claudeCodeAdapter.createSessionInput({
+      hostSessionId: 'host',
+      workspacePath: workspace,
+    }),
+  ).id;
+  const prepare = vi.spyOn(
+    (db as unknown as { $client: Database }).$client,
+    'prepare',
+  );
+  const statementsToPreview = (objects: number) => {
+    for (let index = 0; index < objects; index++) {
+      store.insertEvent(
+        {
+          workspacePath: workspace,
+          monitorId: 'm',
+          sourceName: 'file-fingerprint',
+          urgency: 'high',
+          title: 't',
+          body: '',
+          summary: 's',
+          payload: {},
+          snapshotMetadata: {},
+          snapshotText: 'after',
+          diffText: null,
+          objectKey: `${String(objects)}/${String(index)}`,
+          baselineStrategy: 'net',
+          queryScope: {},
+          tags: [],
+          createdAt: new Date(Date.now() - 60_000),
+        },
+        { previousContent: 'before' },
+      );
+    }
+    prepare.mockClear();
+    const events = runtime.previewDelivery(
+      session,
+      'turn-interruptible',
+    )?.events;
+    expect(new Set(events?.map(({ diffText }) => diffText))).toEqual(
+      new Set(['- 1: before\n+ 1: after']),
+    );
+    return prepare.mock.calls.length;
+  };
+  const forOne = statementsToPreview(1);
+  expect(statementsToPreview(50)).toBe(forOne);
 });

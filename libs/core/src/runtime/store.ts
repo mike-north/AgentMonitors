@@ -615,6 +615,28 @@ function isLaterEvent(a: EventOrderPosition, b: EventOrderPosition): boolean {
   return byTime > 0 || (byTime === 0 && a.sequence > b.sequence);
 }
 
+/** One object's delta state while a delivery's events are walked in order. */
+interface ObjectSpan {
+  cursor: Pick<
+    SessionObjectCursorRecord,
+    'baselineSnapshotId' | 'baselineContent'
+  > | null;
+  position: EventOrderPosition | null;
+  /** True while the span would start from content never shown. */
+  unseen: boolean;
+  /** Content of the latest event surfaced so far. */
+  previous?: { content: string; afterCursor: boolean };
+}
+
+/** The recipient-independent part of a cursor's key, which both baseline strategies share. */
+function cursorKey(
+  monitorId: string,
+  objectKey: string,
+  workspacePath: string | null,
+): string {
+  return [monitorId, objectKey, workspacePath ?? ''].join('\0');
+}
+
 /** The delta one surfaced event is delivered with. */
 interface DiffPlan {
   eventId: string;
@@ -4424,15 +4446,7 @@ export class RuntimeStore {
       ),
     );
 
-    interface ObjectSpan {
-      cursor: SessionObjectCursorRecord | null;
-      position: EventOrderPosition | null;
-      /** True while the span would start from content never shown. */
-      unseen: boolean;
-      /** Content of the latest event surfaced so far. */
-      previous?: { content: string; afterCursor: boolean };
-    }
-    const spans = new Map<string, ObjectSpan>();
+    const spans = this.objectSpans(sessionId, ids);
     const plans: DiffPlan[] = [];
     for (const row of rows) {
       const { event, stored } = row;
@@ -4442,18 +4456,10 @@ export class RuntimeStore {
         plans.push({ eventId: event.id, diff: stored, stored, claimed });
         continue;
       }
-      // The cursor's key, which both baseline strategies share.
-      const key = [event.monitorId, objectKey, event.workspacePath ?? ''].join(
-        '\0',
-      );
+      const key = cursorKey(event.monitorId, objectKey, event.workspacePath);
       let span = spans.get(key);
       if (!span) {
-        span = this.cursorWithPosition(
-          sessionId,
-          event.monitorId,
-          objectKey,
-          event.workspacePath,
-        );
+        span = { cursor: null, position: null, unseen: false };
         spans.set(key, span);
       }
       const { cursor, position, previous } = span;
@@ -4492,52 +4498,81 @@ export class RuntimeStore {
   }
 
   /**
-   * A recipient's cursor with its place in the stable event order. The position
-   * is re-read from the baseline event while that event is retained, as
-   * {@link advanceSessionObjectCursor} does. `unseen` is true when the baseline
-   * event was projected to this recipient but neither claimed nor acknowledged.
+   * The recipient's cursor for each object of the events in `eventIdsJson`, with
+   * its place in the stable event order, by {@link cursorKey}. One statement
+   * reads them all: a delivery preview covers the whole pending backlog and runs
+   * under a hook deadline (002 §9). The position is taken from the baseline event
+   * while that event is retained, as {@link advanceSessionObjectCursor} does.
+   * `unseen` is true when the baseline event was projected to this recipient but
+   * neither claimed nor acknowledged.
    */
-  private cursorWithPosition(
+  private objectSpans(
     sessionId: string,
-    monitorId: string,
-    objectKey: string,
-    workspacePath: string | null,
-  ): {
-    cursor: SessionObjectCursorRecord | null;
-    position: EventOrderPosition | null;
-    unseen: boolean;
-  } {
-    const row = this.sessionObjectCursorRow(
-      sessionId,
-      monitorId,
-      objectKey,
-      workspacePath,
+    eventIdsJson: string,
+  ): Map<string, ObjectSpan> {
+    const rows = asInternalDb(this.db)
+      .$client.prepare<
+        [string, string, string],
+        {
+          monitorId: string;
+          objectKey: string;
+          workspacePath: string | null;
+          baselineSnapshotId: string | null;
+          baselineContent: string;
+          createdAt: number | null;
+          sequence: number | null;
+          unseen: 0 | 1;
+        }
+      >(
+        `WITH objects AS MATERIALIZED (
+           SELECT DISTINCT monitor_id, object_key, workspace_path
+           FROM json_each(?) AS ids
+           CROSS JOIN monitor_events ON monitor_events.id = ids.value
+           WHERE object_key IS NOT NULL
+         )
+         SELECT cursor.monitor_id AS monitorId,
+                cursor.object_key AS objectKey,
+                cursor.workspace_path AS workspacePath,
+                cursor.baseline_snapshot_id AS baselineSnapshotId,
+                cursor.baseline_content AS baselineContent,
+                iif(baseline.id IS NULL, cursor.baseline_event_created_at,
+                    baseline.created_at) AS createdAt,
+                iif(baseline.id IS NULL, cursor.baseline_event_sequence,
+                    baseline.sequence) AS sequence,
+                EXISTS (
+                  SELECT 1 FROM session_event_state AS state
+                  WHERE state.event_id = cursor.baseline_snapshot_id
+                    AND state.session_id = ?
+                    AND state.first_notified_at IS NULL
+                    AND state.acknowledged_at IS NULL
+                ) AS unseen
+         FROM objects
+         CROSS JOIN session_object_cursor AS cursor
+           ON cursor.session_id = ?
+           AND cursor.monitor_id = objects.monitor_id
+           AND cursor.object_key = objects.object_key
+           AND coalesce(cursor.workspace_path, '') =
+               coalesce(objects.workspace_path, '')
+         LEFT JOIN monitor_events AS baseline
+           ON baseline.id = cursor.baseline_snapshot_id`,
+      )
+      .all(eventIdsJson, sessionId, sessionId);
+    return new Map(
+      rows.map((row) => [
+        cursorKey(row.monitorId, row.objectKey, row.workspacePath),
+        {
+          cursor: row,
+          position:
+            row.createdAt === null || row.sequence === null
+              ? null
+              : {
+                  createdAt: new Date(row.createdAt * 1_000),
+                  sequence: row.sequence,
+                },
+          unseen: row.unseen === 1,
+        },
+      ]),
     );
-    if (!row) return { cursor: null, position: null, unseen: false };
-    const { baselineEventCreatedAt, baselineEventSequence } = row;
-    const unseen =
-      row.baselineSnapshotId !== null &&
-      asInternalDb(this.db)
-        .select({ id: sessionEventState.id })
-        .from(sessionEventState)
-        .where(
-          and(
-            eq(sessionEventState.sessionId, sessionId),
-            eq(sessionEventState.eventId, row.baselineSnapshotId),
-            isNull(sessionEventState.firstNotifiedAt),
-            isNull(sessionEventState.acknowledgedAt),
-          ),
-        )
-        .get() !== undefined;
-    const recorded =
-      baselineEventCreatedAt !== null && baselineEventSequence !== null
-        ? { createdAt: baselineEventCreatedAt, sequence: baselineEventSequence }
-        : null;
-    return {
-      cursor: rowToCursor(row),
-      position: this.eventOrderPosition(row.baselineSnapshotId) ?? recorded,
-      unseen,
-    };
   }
 
   /**

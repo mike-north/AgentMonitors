@@ -3260,7 +3260,9 @@ and are delivered next. Verified by `libs/core/src/runtime/delivery-reservations
 
 **Backlog size (current).** Claiming, reserving, committing, acknowledging and retracting **MUST
 NOT** fail because of the number of pending events. An id list of any length binds as one SQLite
-parameter, within the same transaction and ordering as before. Verified by
+parameter, within the same transaction and ordering as before. A preview renders every pending event,
+and a hook repeats it under a fixed deadline, so the number of database statements it runs **MUST NOT**
+grow with the backlog. Verified by
 `libs/core/src/runtime/large-backlog.test.ts`.
 
 **Claimed set equals rendered set (current).** For every delivery lifecycle, the runtime
