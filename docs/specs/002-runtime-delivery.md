@@ -3491,7 +3491,7 @@ The socket path is resolved by `resolveSocketPath()`. Priority order:
 
 If the resolved path exceeds 100 characters (the Unix socket path length limit in use), the path is hashed (SHA-256, first 16 hex chars) and placed at `/tmp/agentmonitors-<uid>/agentmonitors-<hash>.sock` — inside an **owner-only (`0700`) per-uid directory**, not directly under the shared, world-writable `/tmp` (issue #292; the pre-#292 fallback wrote a predictable `/tmp/agentmonitors-<hash>.sock` any local user could connect to). The per-uid directory is created with an atomic owner-only `mkdir` and, if it already exists, is refused unless it is a real (non-symlink) directory owned by the current user, so the daemon fails closed rather than binding inside a directory another user could have planted. The base is `/tmp` (not the platform temp root) deliberately: on macOS the per-user temp root (`/var/folders/…/T`) would push the substituted socket back over the 100-char limit — privacy comes from the owner-only per-uid subdirectory, not the shared base ([§3.1](#31-local-data-permission-model--the-local-trust-boundary-current)).
 
-**Legacy-fallback transition (no split-brain).** Because that fallback location _moved_ (from the pre-#292 `/tmp/agentmonitors-<hash>.sock` to the per-uid path), an upgrade could otherwise strand a running pre-upgrade daemon: it keeps listening at the old path while upgraded clients resolve to the new path and lazy-boot a **second** daemon on the same database — two daemons ticking one DB, which the startup lock cannot prevent because it is keyed per socket path. To avoid this, `resolveSocketPath`'s fallback branch first probes the legacy path: **if a live daemon still answers there, it returns the legacy path so clients keep talking to the existing daemon**; otherwise it returns the new per-uid path. A daemon only ever _binds_ the new path — a live legacy daemon makes `daemon run`'s "already running" check succeed, so no second bind happens — so **one restart of the legacy daemon completes the migration** (its clean shutdown removes the legacy socket; the next resolve returns the new path). The probe is a short-lived connect (the same liveness test the bind path uses), guarded by an existence check so the steady state — no legacy socket file — costs nothing.
+Releases up to 0.8.0 bound the shared `/tmp/agentmonitors-<hash>.sock` instead. The CLI no longer looks for a daemon there, so stop any daemon from those releases before upgrading.
 
 **Explicit `--socket` substitution is announced (issue #337).** When `overridePath` came from a
 literal `--socket` flag the caller typed (not `AGENTMONITORS_SOCKET`, not a
@@ -3953,8 +3953,7 @@ previous minor release.
 
 - An upgraded client that finds a live per-workspace daemon from an earlier release, at the
   workspace's legacy socket, its `/tmp/agentmonitors-<uid>/` fallback or the global default
-  `<dataRoot>/agentmonitors/agentmonitors.sock`, keeps using it until it stops, as the legacy fallback
-  of [§10.3](#103-socket-path-resolution) does. The per-user daemon MUST NOT attach a workspace whose
+  `<dataRoot>/agentmonitors/agentmonitors.sock`, keeps using it until it stops. The per-user daemon MUST NOT attach a workspace whose
   database a live legacy daemon holds; it reports that workspace in `doctor`.
 - The reverse must also hold: an **older** CLI that knows only its per-workspace socket must not boot
   a legacy daemon on a database the per-user daemon has attached. While a workspace is attached, the
