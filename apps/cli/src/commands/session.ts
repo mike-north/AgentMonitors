@@ -36,7 +36,11 @@ import {
   START_LAUNCH_ENV,
   startOrJoinDaemon,
 } from '../daemon-start.js';
-import { readLocalState, writeLocalState } from '../local-state.js';
+import {
+  readLocalState,
+  writeLocalState,
+  type LocalState,
+} from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
@@ -127,6 +131,19 @@ Example:
   echo '{"session_id":"h1","cwd":"/abs/path/to/project","hook_event_name":"${eventName}"}' \\
     | agentmonitors ${command}
 `;
+}
+
+/**
+ * The coordination file as it is now, for a write that follows a slow boot:
+ * another command may have written to it since `snapshot` was read. Falls back
+ * to the snapshot when the file no longer reads as enabled.
+ */
+function latestLocalState(
+  workspacePath: string,
+  snapshot: LocalState,
+): LocalState {
+  const latest = readLocalState(workspacePath);
+  return latest.enabled ? latest : snapshot;
 }
 
 /** Lock errors leave lifecycle actions on their existing best-effort path. */
@@ -635,7 +652,7 @@ export async function runSessionStartAction(
       // `socket`/`db` are NOT persisted here — only a successful boot earns
       // that (see the success path below).
       writeLocalState(workspacePath, {
-        ...state,
+        ...latestLocalState(workspacePath, state),
         lastBootFailureAt: new Date().toISOString(),
       });
       diagnostic(`AgentMon: ${result.message}`);
@@ -647,7 +664,8 @@ export async function runSessionStartAction(
   // spreading a stale `state.lastBootFailureAt` forward) so the NEXT `hook
   // deliver` sees a clean, fully-booted workspace, not a leftover "the last
   // boot failed" note from a prior session (issue #389 review finding 6).
-  const { lastBootFailureAt: _staleBootFailure, ...clearedState } = state;
+  const { lastBootFailureAt: _staleBootFailure, ...clearedState } =
+    latestLocalState(workspacePath, state);
   writeLocalState(workspacePath, { ...clearedState, socket, db });
 
   try {

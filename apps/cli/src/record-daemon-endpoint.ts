@@ -1,6 +1,7 @@
 /** Persists a hand-started daemon's endpoint where the hook commands look for it. */
 import path from 'node:path';
 import { readLocalState, writeLocalState } from './local-state.js';
+import { workspacePaths } from './workspace-paths.js';
 
 /**
  * Record `socket` (and `db`) in an enabled workspace's
@@ -8,8 +9,9 @@ import { readLocalState, writeLocalState } from './local-state.js';
  * `hook deliver` can reach a daemon started with `daemon run --detach`.
  *
  * An already recorded socket is never replaced: a second daemon on another
- * `--socket` must not redirect the workspace's hooks. A database chosen by
- * `AGENTMONITORS_DB` is a per-process override and is not recorded.
+ * `--socket` must not redirect the workspace's hooks. `AGENTMONITORS_SOCKET`
+ * and `AGENTMONITORS_DB` are per-process overrides: under either, nothing is
+ * recorded, so the recorded socket and database always belong together.
  *
  * @returns whether the file now newly records the socket.
  * @internal
@@ -21,14 +23,18 @@ export function recordDetachedDaemonEndpoint(
 ): boolean {
   const state = readLocalState(workspacePath);
   if (!state.enabled || state.socket) return false;
+  if (process.env['AGENTMONITORS_SOCKET']) return false;
+  // The restart command a hook prints sets AGENTMONITORS_DB to the workspace's
+  // own database, which overrides nothing.
+  const envDb = process.env['AGENTMONITORS_DB'];
+  const ownDb = state.db ?? workspacePaths(workspacePath).db;
+  if (envDb && path.resolve(envDb) !== path.resolve(ownDb)) return false;
   const { lastBootFailureAt: _staleBootFailure, ...cleared } = state;
-  const recordedDb =
-    state.db ?? (process.env['AGENTMONITORS_DB'] ? undefined : db);
   try {
     writeLocalState(workspacePath, {
       ...cleared,
       socket: path.resolve(socket),
-      ...(recordedDb ? { db: recordedDb } : {}),
+      db: state.db ?? db,
     });
   } catch (error) {
     // The daemon is up; only hook discovery is missing.

@@ -1,6 +1,6 @@
 ---
 '@agentmonitors/cli': patch
-'@agentmonitors/core': patch
+'@agentmonitors/core': minor
 ---
 
 Make wiring a host by hand fail loudly instead of silently:

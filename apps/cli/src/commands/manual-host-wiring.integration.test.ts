@@ -141,6 +141,37 @@ describe('manual host wiring', () => {
     }
   });
 
+  it.each(['AGENTMONITORS_SOCKET', 'AGENTMONITORS_DB'])(
+    'records nothing under an %s override',
+    async (name) => {
+      const before = localState();
+      env[name] = path.join(root, 'override');
+      try {
+        await succeed(['daemon', 'run', '--detach']);
+        expect(localState()).toBe(before);
+        const again = await agentmonitors(['daemon', 'run', '--detach']);
+        expect(again.stderr).not.toContain('Recorded that socket');
+        expect(localState()).toBe(before);
+      } finally {
+        await agentmonitors(['daemon', 'stop']);
+        env[name] = undefined;
+      }
+    },
+  );
+
+  it("records under an AGENTMONITORS_DB naming the workspace's own database", async () => {
+    await succeed(['daemon', 'run', '--detach']);
+    const db = /db: (.+)/.exec(localState())?.[1];
+    await succeed(['daemon', 'stop']);
+    writeFileSync(
+      path.join(root, '.claude', 'agentmonitors.local.md'),
+      '---\nenabled: true\n---\n',
+    );
+    env['AGENTMONITORS_DB'] = db;
+    await succeed(['daemon', 'run', '--detach']);
+    expect(localState()).toContain(`db: ${db ?? '<missing>'}\n`);
+  });
+
   it('`hook claim` rejects unknown ids and names the AgentMon id for a host id', async () => {
     await succeed(['daemon', 'run', '--detach']);
     const sessionId = await openSession();

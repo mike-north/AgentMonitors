@@ -1413,8 +1413,21 @@ writes its socket and database to `.claude/agentmonitors.local.md`, as `session 
 and also in the refusal above when the answering daemon is on the workspace's **derived** socket (the
 refusal still exits 1, and says the socket was recorded). A socket already recorded is never
 replaced, so a second daemon on another `--socket` does not redirect the workspace's hooks. A
-database chosen through `AGENTMONITORS_DB` is not recorded. A foreground `daemon run` records
-nothing.
+foreground `daemon run` records nothing.
+
+The socket recorded is an explicit `--socket` or the workspace's derived one. **The first recorded
+socket sticks:** it is also the one every later `session start` boots a daemon on, including a
+one-off `--socket` given in a workspace that had none recorded. To reset it, stop that daemon
+(`agentmonitors daemon stop --socket <path>`) and delete the `socket:` line (and `db:`, to return to
+the derived database) from `.claude/agentmonitors.local.md`.
+
+`AGENTMONITORS_SOCKET` and `AGENTMONITORS_DB` are per-process overrides: when either is set, nothing
+is recorded, so the recorded socket and database always belong together. An `AGENTMONITORS_DB` that
+names the workspace's own database (as in the restart command a hook prints, [002
+§10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)) overrides nothing and does not prevent recording.
+
+`session start` re-reads the file before writing to it after a daemon boot, so what another command
+wrote during the boot is kept.
 
 **Background mode (`--detach`, issue #389 P1):** without it the daemon runs in the foreground and
 occupies the terminal until `Ctrl-C` or `daemon stop` — but `init`'s "what happens next" summary

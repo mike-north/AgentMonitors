@@ -3748,8 +3748,9 @@ export class AgentMonitorRuntime {
    * on the reminder / low / recap branches, which inject no per-event bodies
    * (reminders) or already self-heal by re-showing all unread (recap, 006 §5.5).
    *
-   * Throws `Session not found` when `sessionId` names no session, so that
    * `null` only ever means "nothing to deliver".
+   *
+   * @throws Error `Session not found` when `sessionId` names no session.
    */
   claimDelivery(
     sessionId: string,
