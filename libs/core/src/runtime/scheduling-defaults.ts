@@ -4,16 +4,8 @@
  * @public
  */
 export const schedulingDefaults = {
-  /**
-   * Legacy API value. Use the source's default to resolve monitor cadence.
-   */
-  fileFingerprintPollMs: 30_000,
   /** Fallback observation interval for sources without a valid default (002 §2.1). */
   defaultPollMs: 300_000,
-  /**
-   * Legacy API value. Use the source's default to resolve monitor cadence.
-   */
-  apiPollMs: 300_000,
   /**
    * The width of one cron minute.
    */
