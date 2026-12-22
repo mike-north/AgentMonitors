@@ -148,10 +148,10 @@ agentmonitors scan [dir] [options]
 agentmonitors scan .claude/monitors
 ```
 
-Parses each file and lists the monitors. It does not check `watch` against the source's schema, or
-that the source exists; use `validate` for that. Exits `1` when a file fails to parse or two
-monitors share an id, and when the directory is missing or is not a directory. Otherwise exits `0`,
-including with zero monitors.
+Lists the monitors and applies the same definition checks as `validate`, including the source name
+and the `watch` schema. Exits `1` when a file fails those checks or two monitors share an id, and
+when the directory is missing or is not a directory. Otherwise exits `0`, including with zero
+monitors.
 
 ---
 

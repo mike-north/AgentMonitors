@@ -56,7 +56,8 @@ events reach the agent only in a recap.
   cannot read the same stdin.
 - **`turn-idle` has no event name.** Use `hook claim --lifecycle turn-idle`. Without `--host
   codex`, `hook deliver --lifecycle <lifecycle>` also overrides the mapping, for any event name.
-  The output echoes your `hook_event_name`, so your host must accept context at that point.
+  The output echoes your `hook_event_name`, so your host must accept context at that point. Always
+  send it, even with `--lifecycle`: if it is missing, the output carries `"hookEventName":""`.
 - With `--host codex`, `--lifecycle` cannot make an unmapped event deliver.
 
 ## Stdin payload fields
@@ -89,7 +90,9 @@ Nothing when there is nothing to deliver. Otherwise one line of JSON:
 Add `additionalContext` to the agent's context. It is at most 4000 characters and includes the
 command that acknowledges what it shows.
 
-- If `hook deliver` can't reach or restart the daemon, `additionalContext` says so instead.
+- If `hook deliver` can't reach or restart the daemon, `additionalContext` says so instead. This
+  notice is sent once per outage per session. Later calls during the same outage print nothing on
+  stdout (the notice goes to stderr), so empty output does not prove that nothing is pending.
 - With `--host codex` the envelope has `hookSpecificOutput` only, without `continue`.
 - `hook deliver --format text` prints `additionalContext` alone (not with `--host codex`).
 - `hook deliver` always exits `0`. Add `--debug` to see on stderr why nothing was delivered.
