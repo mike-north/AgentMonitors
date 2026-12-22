@@ -3690,7 +3690,7 @@ The `session`, `events`, and `hook` CLI subcommands call the daemon socket via t
 - `agentmonitors monitor history` → `history.list`
 - `agentmonitors monitor explain` → `monitor.explain`
 
-Verified: `apps/cli/src/runtime-client.ts` — `openSessionClient`, `closeSessionClient`, `listSessionsClient`, `listEventsClient`, `acknowledgeEventsClient`, `claimDeliveryClient` (lines 14–82); `apps/cli/src/commands/session.ts`, `hook.ts`.
+Verified: `apps/cli/src/runtime-client.ts` — `openSessionClient`, `closeSessionClient`, `listSessionsClient`, `listEventsClient`, `acknowledgeEventsClient`, `claimDeliveryClient`; `apps/cli/src/commands/session.ts`, `hook.ts`.
 
 ### 10.7 Monitor pipeline diagnosis
 
@@ -4022,7 +4022,7 @@ Every host integration is defined as an `AgentRuntimeAdapter` object with five m
 - `createSessionInput(input): OpenSessionInput` — builds the `OpenSessionInput` to pass to `runtime.openSession()`
 - `materializeHookState(state): Record<string, unknown>` — serializes `SessionHookState` to a JSON-serializable object for writing to disk
 
-Verified: `libs/core/src/adapter/types.ts` — `AgentRuntimeAdapter` interface (lines 7–22).
+Verified: `libs/core/src/adapter/types.ts` — `AgentRuntimeAdapter` interface.
 
 ### 11.2 The `claudeCodeAdapter`
 
@@ -4040,7 +4040,7 @@ The `hookEventMap` maps delivery and session lifecycle events to Claude Code hoo
 | `pre-compact`         | `PreCompact`          |
 | `post-compact`        | `PostCompact`         |
 
-Verified: `libs/core/src/adapter/claude.ts` — `claudeCodeAdapter.hookEventMap` (lines 31–39).
+Verified: `libs/core/src/adapter/claude.ts` — `claudeCodeAdapter.hookEventMap`.
 
 The delivery lifecycles (`turn-interruptible` → `PreToolUse`, `turn-idle` → `TeammateIdle`, `post-compact` → `PostCompact`) are the events at which Claude Code will invoke the corresponding hooks, causing the CLI to call `hook.claim`.
 
@@ -4178,7 +4178,7 @@ Runtime and persistence tests should be able to prove:
 
 This section is normative. Column names use the SQLite snake_case form as defined in `libs/core/src/storage/schema.ts`. All IDs are ULIDs. All timestamps are SQLite `INTEGER` columns stored as Unix epoch seconds (via Drizzle's `{ mode: 'timestamp' }`).
 
-Verified: `libs/core/src/storage/schema.ts` (entire file); `libs/core/src/storage/db.ts` (DDL, lines 50–156).
+Verified: `libs/core/src/storage/schema.ts` (entire file); `libs/core/src/storage/db.ts` — `createDb()`, `buildSchema()` and the `migrations` list.
 
 ### `monitor_events`
 
@@ -4646,7 +4646,7 @@ re-baseline above).
 | `result`           | TEXT NOT NULL    | `triggered \| suppressed \| no-change \| no-files-matched \| errored \| rebaselined` |
 | `created_at`       | INTEGER NOT NULL |                                                                                      |
 
-Verified: `libs/core/src/storage/schema.ts` lines 104–113; `libs/core/src/storage/db.ts` lines 98–107; `libs/core/src/runtime/service.ts` `tick()` catch blocks (including the not-due rollup flush catch), `admitSpan()` unretained-failure rows, `finishMaterializationSpan()` failure rows and result classification, and `consumeWatch()`'s outer catch block.
+Verified: `libs/core/src/storage/schema.ts` — `observationHistory`; `libs/core/src/storage/db.ts` — `buildSchema()`; `libs/core/src/runtime/service.ts` `tick()` catch blocks (including the not-due rollup flush catch), `admitSpan()` unretained-failure rows, `finishMaterializationSpan()` failure rows and result classification, and `consumeWatch()`'s outer catch block.
 
 ### `verify_artifacts`
 
