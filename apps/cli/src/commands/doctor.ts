@@ -17,6 +17,7 @@ import {
   retryRecordLines,
 } from '../retry-diagnostics.js';
 import { readLocalState } from '../local-state.js';
+import { checkChannelWorkspaces } from '../channel-workspace-check.js';
 import { resolveHookSocket } from '../hook-socket.js';
 import {
   DaemonConnectionError,
@@ -28,6 +29,7 @@ import {
   diagnoseHookDeliveryClient,
   doctorReportClient,
   doctorReportInProcess,
+  listWatchClient,
   UnconfirmedWorkspaceScopeError,
   type CliDoctorReport,
 } from '../runtime-client.js';
@@ -1304,6 +1306,27 @@ export async function gatherDeliveryDiagnoses(
 }
 
 /**
+ * Host session ids of the leads that declare an ephemeral monitor. A failed
+ * listing counts as declaring none.
+ */
+async function ephemeralHostSessionIds(
+  leads: readonly AgentSessionRecord[],
+  socketPath: string,
+): Promise<string[]> {
+  const declaring = await Promise.all(
+    leads.map(async (session) => {
+      try {
+        const watches = await listWatchClient(session.id, socketPath);
+        return watches.length > 0 ? [session.hostSessionId] : [];
+      } catch {
+        return [];
+      }
+    }),
+  );
+  return declaring.flat();
+}
+
+/**
  * Whether anything, even a dangling symlink, occupies `target`. A file standing
  * in the path (ENOTDIR) means nothing can be there; any other error is treated
  * as present so opening it reports the error.
@@ -1623,6 +1646,27 @@ export const doctorCommand = new Command('doctor')
             activeLeadSessions.some((session) => session.adapter !== 'codex'),
             state.enabled,
           ),
+        );
+
+        const claudeLeads = activeLeadSessions.filter(
+          (session) => session.adapter !== 'codex',
+        );
+        checks.push(
+          ...(await checkChannelWorkspaces({
+            heartbeats: registry.records,
+            workspacePath: workspace,
+            workspaceHasMonitors:
+              report.monitors.length > 0 ||
+              report.parseErrors.length > 0 ||
+              report.duplicateIds.length > 0,
+            leadHostSessionIds: claudeLeads.map(
+              (session) => session.hostSessionId,
+            ),
+            ephemeralHostSessionIds: daemonRunning
+              ? await ephemeralHostSessionIds(claudeLeads, socketPath)
+              : [],
+            now: new Date(),
+          })),
         );
 
         environment = collectEnvironment({

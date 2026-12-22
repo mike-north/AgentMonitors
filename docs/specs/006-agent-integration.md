@@ -2174,6 +2174,11 @@ hook remediation. Channel coverage applies to Claude leads, not Codex leads.
     is not `confirmed` is reported as `channel-route-unproven` and is not a listening method (issue
     #535).
 
+A channel server can be coherently bound and still unable to deliver anything: a session launched
+from `$HOME` resolves the home-directory workspace, where monitoring is usually not enabled and no
+monitors exist. `doctor` MUST flag a live channel bound to a workspace with no enabled project or no
+monitors, naming that workspace and the remedy (`channel-workspace`, 005 §15).
+
 ### 12.5 Every active lead, not just one — and never a corrupt record (issue #425 review, round 5)
 
 A fifth review round found that "ACTIVE leads only" (round 3) still let a workspace-wide aggregate

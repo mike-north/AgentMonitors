@@ -17,6 +17,8 @@ export const serialTestFiles = [
   // Installed hooks and daemon IPC require the serial subprocess budget.
   'src/delivery-parity.integration.test.ts',
   'src/commands/transport-health.integration.test.ts',
+  // Real daemons and channel servers write the heartbeats doctor reads.
+  'src/commands/channel-workspace.integration.test.ts',
   'src/commands/held-notify.integration.test.ts',
   // Preset subprocess captures share the daemon suites' CPU-isolation need.
   'src/commands/pr-alerting-presets.test.ts',

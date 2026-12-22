@@ -401,7 +401,26 @@ it.each([
       monitorsDir: workspace,
       workspacePath: workspace,
       monitorsDirExists: true,
-      monitors: [],
+      // A monitored workspace: a channel here has something to deliver.
+      monitors: [
+        {
+          id: 'watched',
+          displayName: 'Watched',
+          sourceName: 'schedule',
+          urgency: 'normal',
+          valid: true,
+          lastObservedAt: new Date(),
+          neverObserved: false,
+          due: false,
+          cadence: 'every 30s',
+          delivery: {
+            unread: 0,
+            claimed: 0,
+            acknowledged: 0,
+            netSuppressed: 0,
+          },
+        },
+      ],
       invalidCount: 0,
       duplicateIds: [],
       parseErrors: [],
