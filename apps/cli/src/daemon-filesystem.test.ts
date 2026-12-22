@@ -8,6 +8,7 @@ import type { MonitorFileAccess } from '@agentmonitors/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DaemonFilesystem,
+  HELPER_STARTUP_MS,
   SOURCE_OBSERVE_INACTIVITY_MS,
 } from './daemon-filesystem.js';
 import { isolatedFileFingerprint } from './sources.js';
@@ -41,17 +42,25 @@ describe('daemon filesystem lookup pool', () => {
   let boundary: DaemonFilesystem;
   let files: MonitorFileAccess;
   let children: Child[];
+  // Helpers announce themselves as soon as they are spawned, unless a case
+  // controls when they start.
+  let announceStart: boolean;
 
   beforeEach(() => {
     vi.useFakeTimers();
     vi.mocked(timers.setTimeout).mockImplementation(globalThis.setTimeout);
     vi.mocked(timers.clearTimeout).mockImplementation(globalThis.clearTimeout);
     children = [];
+    announceStart = true;
     vi.mocked(fork)
       .mockReset()
       .mockImplementation(() => {
         const child = new Child();
         children.push(child);
+        if (announceStart)
+          void Promise.resolve().then(() =>
+            child.emit('message', { started: true }),
+          );
         return child as unknown as ReturnType<typeof fork>;
       });
     boundary = new DaemonFilesystem();
@@ -205,6 +214,35 @@ describe('daemon filesystem lookup pool', () => {
     expect(children[0]?.kill).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await assertion;
+    expect(children[0]?.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it("starts the inactivity deadline at a slow helper's first message", async () => {
+    announceStart = false;
+    const result = files.scan(directory('slow-start'));
+    const failure = expect(result).rejects.toThrow(
+      'Filesystem scan lookup timed out',
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(children[0]?.kill).not.toHaveBeenCalled();
+    children[0]?.emit('message', { started: true });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(children[0]?.kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
+    expect(children[0]?.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('bounds a helper that never starts by the start-up limit', async () => {
+    announceStart = false;
+    const result = files.scan(directory('never-starts'));
+    const failure = expect(result).rejects.toThrow(
+      `its helper did not start within ${String(HELPER_STARTUP_MS)} ms`,
+    );
+    await vi.advanceTimersByTimeAsync(HELPER_STARTUP_MS - 1);
+    expect(children[0]?.kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
     expect(children[0]?.kill).toHaveBeenCalledWith('SIGKILL');
   });
 

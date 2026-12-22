@@ -5534,8 +5534,9 @@ This monitor has a typo'd timezone.
       'No daemon running — showing persisted state from the last tick.',
     );
     expect(text.stdout).toContain('fires');
+    // UTC, as with a daemon, whatever the reader's time zone (005 §6).
     expect(text.stdout).toMatch(
-      /GMT-0[78]00 \(Pacific (?:Standard|Daylight) Time\) {2}\S+\s+fires {2}\(schedule\)$/m,
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z {2}\S+\s+fires {2}\(schedule\)$/m,
     );
     expect(text.stderr).not.toContain('ENOENT');
 
@@ -11704,8 +11705,8 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
     }
   }, 40_000);
 
-  // Criterion 2, branch: cwd/workspace mismatch. The hook payload's cwd
-  // points at a workspace that was never enabled — stdout stays empty, stderr
+  // Criterion 2, branch: workspace mismatch. CLAUDE_PROJECT_DIR and the hook
+  // payload's cwd point at a workspace that was never enabled — stdout stays empty, stderr
   // names the workspace path and its enabled=false state.
   it('cwd mismatch (disabled workspace): stdout stays empty, stderr names the workspace and its enabled state', async () => {
     const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-334-cwd-a-'));
@@ -11754,11 +11755,11 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
       );
       expect(sessionOpen.exitCode).toBe(0);
 
-      // A VALID session id, but the payload's cwd is the OTHER (disabled)
+      // A VALID session id, but the hook runs for the OTHER (disabled)
       // workspace — the mismatch a misconfigured hook command produces.
       const result = runWithStdinCapture(
         ['hook', 'deliver', '--debug'],
-        env,
+        { ...env, CLAUDE_PROJECT_DIR: otherWs },
         JSON.stringify({
           session_id: hostSessionId,
           hook_event_name: 'UserPromptSubmit',

@@ -13,6 +13,29 @@ import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
 import type { MonitorDefinition } from '../schema/types.js';
 import { readMonitorFileSync } from './read-monitor-file.js';
 
+/**
+ * gray-matter picks its parser from the text after the opening `---` and ships
+ * engines that evaluate JavaScript. Monitor files are read before a workspace
+ * opts in, so only YAML is ever parsed, and the other engines are replaced as a
+ * second barrier. Passing options also turns off gray-matter's process-wide
+ * cache, which never evicts and hides a YAML error on the second read.
+ */
+const FRONTMATTER_LANGUAGES = new Set(['', 'yaml', 'yml']);
+const refuseToParse = (): never => {
+  throw new Error('Unsupported frontmatter language');
+};
+const YAML_ONLY = {
+  engines: {
+    javascript: refuseToParse,
+    js: refuseToParse,
+    coffee: refuseToParse,
+    coffeescript: refuseToParse,
+    cson: refuseToParse,
+    json: refuseToParse,
+    toml: refuseToParse,
+  },
+};
+
 export interface ParseResult {
   ok: true;
   monitor: MonitorDefinition;
@@ -116,9 +139,18 @@ export function parseMonitor(content: string, filePath: string): ParseOutcome {
 
   let parsed: matter.GrayMatterFile<string>;
   try {
-    // Passing options bypasses gray-matter's content cache, which otherwise
-    // returns an empty, "successful" result when broken YAML is parsed again.
-    parsed = matter(content, {});
+    const source = content.startsWith('\uFEFF') ? content.slice(1) : content;
+    const language = matter.test(source)
+      ? (/^---([^\n]*)/.exec(source)?.[1] ?? '').trim().toLowerCase()
+      : '';
+    if (!FRONTMATTER_LANGUAGES.has(language)) {
+      return {
+        ok: false,
+        filePath,
+        error: 'Frontmatter must be YAML: the opening line must be exactly ---',
+      };
+    }
+    parsed = matter(source, YAML_ONLY);
   } catch (error) {
     return { ok: false, filePath, error: yamlErrorMessage(error, filePath) };
   }

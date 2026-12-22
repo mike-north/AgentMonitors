@@ -113,6 +113,7 @@ export default tseslint.config(
     files: [
       'apps/cli/src/fixtures/codex-*.cjs',
       'apps/cli/src/commands/fixtures/daemon-filesystem-stall.cjs',
+      'apps/cli/src/commands/fixtures/daemon-filesystem-slow-start.cjs',
     ],
     ...tseslint.configs.disableTypeChecked,
     rules: {
@@ -124,6 +125,7 @@ export default tseslint.config(
     files: [
       'apps/cli/src/fixtures/codex-*.cjs',
       'apps/cli/src/commands/fixtures/daemon-filesystem-stall.cjs',
+      'apps/cli/src/commands/fixtures/daemon-filesystem-slow-start.cjs',
     ],
     languageOptions: {
       parserOptions: {

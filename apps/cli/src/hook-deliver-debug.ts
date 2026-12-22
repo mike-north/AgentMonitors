@@ -94,8 +94,8 @@ export function describeLifecycle(
 
 /**
  * The resolved workspace path and its enabled/socket configuration.
- * `workspacePath` is derived from the untrusted stdin `cwd` field when
- * present — sanitized (issue #365). `socket` comes from local config, not
+ * `workspacePath` may be derived from the untrusted stdin `cwd` field —
+ * sanitized (issue #365). `socket` comes from local config, not
  * the payload, and is left unsanitized.
  */
 export function describeWorkspace(
@@ -110,15 +110,16 @@ export function describeWorkspace(
 
 /**
  * The workspace is not enabled — the primary "cwd mismatch" symptom.
- * `workspacePath` is derived from the untrusted stdin `cwd` field when
- * present — sanitized (issue #365).
+ * `workspacePath` may be derived from the untrusted stdin `cwd` field —
+ * sanitized (issue #365).
  */
 export function describeWorkspaceDisabled(workspacePath: string): string {
   return line(
     `workspace ${sanitizeUntrustedField(workspacePath)} is not enabled ` +
       '(.claude/agentmonitors.local.md is missing, or enabled: false) — ' +
       'run `agentmonitors init`, or set `enabled: true`. If this path is ' +
-      "unexpected, check the hook payload's cwd against the workspace you configured.",
+      "unexpected, check CLAUDE_PROJECT_DIR (Claude Code) or the hook payload's " +
+      'cwd against the workspace you configured.',
   );
 }
 

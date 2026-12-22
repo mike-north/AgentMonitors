@@ -198,7 +198,7 @@ export interface PostMessageInput {
 }
 
 export interface MonitorEventRecord {
-  /** Source acquisition instant for pacing, absent on legacy and non-poll events. */
+  /** Source acquisition instant for pacing. Absent on legacy events, and on non-poll events unless they follow a clock step (002 §1.1.7). */
   acquiredAt?: Date | null;
   /** Permission captured from the monitor revision; absent permission is false. */
   wakeOnDelivery?: boolean;
