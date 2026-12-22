@@ -83,11 +83,11 @@ describe('scan rejects what validate rejects', () => {
     expect(output.errors).toEqual([
       {
         filePath: path.join(p.monitors, 'nightly', 'MONITOR.md'),
-        error: expect.stringContaining('scope.cron') as string,
+        error: expect.stringContaining('watch.cron') as string,
       },
     ]);
     const text = p.run('scan', '.claude/monitors', '--format', 'text');
-    expect(text.stdout).toContain('scope.cron');
+    expect(text.stdout).toContain('watch.cron');
   });
 });
 
@@ -99,7 +99,7 @@ describe('validate on a single monitor folder', () => {
     const result = p.run('validate', dir);
 
     expect(result.status).toBe(1);
-    expect(result.stdout).toContain('nightly: scope.cron');
+    expect(result.stdout).toContain('nightly: watch.cron');
     expect(result.stdout).not.toContain('No monitors found.');
   });
 
@@ -258,6 +258,22 @@ describe('a file-fingerprint monitor that matches no files', () => {
       detail: expect.stringMatching(/^Warning: .*match no files/) as string,
     });
     expect(doctor.status).toBe(0);
+  });
+
+  it('is warned about by doctor before the first observation', () => {
+    const p = project();
+    p.add('empty', globs('missing/**'));
+
+    const doctor = p.run('doctor', '--json');
+    const { checks } = JSON.parse(doctor.stdout) as Doctor;
+
+    expect(checks.find((c) => c.name === 'monitor:empty')).toMatchObject({
+      status: 'idle',
+      detail: expect.stringMatching(
+        /^Warning: .*match no files.*pending first observation/,
+      ) as string,
+    });
+    expect(p.run('doctor').stdout).toContain('Review the warnings above.');
   });
 });
 

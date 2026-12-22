@@ -153,8 +153,7 @@ describe('channel serve --poll-ms validation (issue #306)', () => {
 
   // Regression: socket resolution used to run before the --poll-ms check. An
   // explicit --socket past the Unix socket path limit then printed its
-  // fallback warning (and could probe a legacy socket) ahead of the
-  // rejection, so the rejection was no longer the only output.
+  // fallback warning ahead of the rejection, so the rejection was no longer the only output.
   it(
     'rejects --poll-ms 0 with exactly one stderr line even when --socket is overlong',
     async () => {

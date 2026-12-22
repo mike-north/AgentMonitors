@@ -1,6 +1,5 @@
 import net from 'node:net';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import {
   chmodSync,
   lstatSync,
@@ -928,77 +927,6 @@ describe('resolveSocketPath — explicit substitution warning (issue #337)', () 
     expect(writeSpy).not.toHaveBeenCalled();
   });
 });
-
-// ---------------------------------------------------------------------------
-// resolveSocketPath: legacy long-path fallback migration (issue #292 review)
-//
-// The over-limit fallback location moved from /tmp/agentmonitors-<hash>.sock to
-// the per-uid /tmp/agentmonitors-<uid>/agentmonitors-<hash>.sock. If a live
-// pre-upgrade daemon still answers at the legacy path, upgraded clients must
-// keep talking to it (no split-brain second daemon); otherwise they use the new
-// per-uid path.
-// ---------------------------------------------------------------------------
-
-/**
- * A DISTINCT over-limit candidate (its own hash) so the live legacy socket we
- * plant here never leaks into the other over-limit tests, which expect the new
- * per-uid path.
- */
-const MIGRATION_CANDIDATE = `/tmp/${'m'.repeat(130)}/agentmon.sock`;
-
-/** The legacy (pre-#292) fallback path for a candidate. Mirrors daemon-ipc. */
-function legacyFallbackPath(candidate: string): string {
-  const hash = createHash('sha256')
-    .update(candidate)
-    .digest('hex')
-    .slice(0, 16);
-  return path.join('/tmp', `agentmonitors-${hash}.sock`);
-}
-
-describe.skipIf(process.platform === 'win32')(
-  'resolveSocketPath — legacy fallback migration (issue #292)',
-  () => {
-    let liveLegacy: net.Server | undefined;
-
-    afterEach(async () => {
-      if (liveLegacy) {
-        await new Promise<void>((resolve) => {
-          liveLegacy?.close(() => {
-            resolve();
-          });
-        });
-        liveLegacy = undefined;
-      }
-      rmSync(legacyFallbackPath(MIGRATION_CANDIDATE), { force: true });
-    });
-
-    it('routes to the legacy path when a live daemon still answers there', async () => {
-      const legacy = legacyFallbackPath(MIGRATION_CANDIDATE);
-      rmSync(legacy, { force: true });
-      liveLegacy = net.createServer();
-      await new Promise<void>((resolve, reject) => {
-        liveLegacy?.once('error', reject);
-        liveLegacy?.listen(legacy, () => {
-          resolve();
-        });
-      });
-
-      // A pre-upgrade daemon is listening at the legacy path → keep using it.
-      expect(resolveSocketPath(MIGRATION_CANDIDATE)).toBe(legacy);
-    });
-
-    it('routes to the new per-uid path when no live legacy daemon is present', () => {
-      // No listener (also covers a stale socket file: a dead listener fails the
-      // liveness probe and we fall through to the new per-uid path).
-      rmSync(legacyFallbackPath(MIGRATION_CANDIDATE), { force: true });
-
-      const resolved = resolveSocketPath(MIGRATION_CANDIDATE);
-      expect(resolved).not.toBe(legacyFallbackPath(MIGRATION_CANDIDATE));
-      expect(path.dirname(resolved)).toBe(expectedFallbackDir());
-      expect(resolved.endsWith('.sock')).toBe(true);
-    });
-  },
-);
 
 // ---------------------------------------------------------------------------
 // createDaemonServer: startup lock (stale-lock recovery, live-lock rejection) (#68)

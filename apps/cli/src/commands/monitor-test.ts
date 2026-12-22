@@ -535,7 +535,7 @@ monitorTestCommand
     const source = registry.get(result.monitor.frontmatter.watch.type);
     if (!source) {
       reportError(
-        `Unknown source: "${result.monitor.frontmatter.watch.type}". Available: ${registry.names().join(', ')}`,
+        `watch.type: Unknown source "${result.monitor.frontmatter.watch.type}". Available: ${registry.names().join(', ')}`,
         json,
       );
       return;
@@ -558,7 +558,7 @@ monitorTestCommand
       source.name,
     );
     if (scopeErrors.length > 0) {
-      reportError(`Invalid monitor scope: ${scopeErrors.join('; ')}`, json);
+      reportError(`Invalid watch config: ${scopeErrors.join('; ')}`, json);
       return;
     }
 

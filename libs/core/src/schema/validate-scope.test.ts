@@ -48,7 +48,7 @@ describe('validateScope', () => {
     });
     expect(validateScope({ value: 'okay' }, schema)).toEqual([]);
     expect(validateWatchScope({ value: 42 }, schema).join('; ')).toContain(
-      'scope/value',
+      'watch.value',
     );
     expect(Object.keys(schema)).toEqual(['type', 'properties', 'required']);
     expect(Object.keys(valueSchema)).toEqual(['type', 'pattern']);
@@ -277,7 +277,7 @@ describe('monitor cadence validation', () => {
     expect(
       validateWatchScope({ cron: '5/2 * * * *' }, scheduleScope, 'schedule'),
     ).toContain(
-      'scope.cron: must be a five-field cron expression with a matching value in each field.',
+      'watch.cron: must be a five-field cron expression with a matching value in each field (got "5/2 * * * *")',
     );
     expect(
       validateWatchScope(
