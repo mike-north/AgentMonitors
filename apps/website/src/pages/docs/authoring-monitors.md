@@ -304,7 +304,8 @@ cadence:
 Fires when the tracked git ref moves and the content under the specified paths differs: a pull,
 merge or fast-forward, your own commit, a `git reset`, or (when `branch` is omitted) a checkout.
 Unlike `file-fingerprint`, uncommitted edits do not fire it. It does not filter out your own
-changes; each event lists the commit range with subjects and authors.
+changes; each event lists the latest observed commit range, with subjects and the author names
+recorded in the commits.
 
 ```yaml
 watch:

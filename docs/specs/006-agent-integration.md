@@ -271,7 +271,7 @@ content the hook path injects**, not a lesser summary. Two claim shapes render d
 
   The detail line is `DeliveryEventSummary.objectDetail` — the source's **deterministic** per-object
   text, never an Interpret digest (002 §1.1.8) — and it is what names the specific object that moved
-  (`` `Incoming change: docs/specs/001.md (modified)` ``). It is omitted in two cases: when it repeats
+  (`` `Git ref change: docs/specs/001.md (modified)` ``). It is omitted in two cases: when it repeats
   the title, which happens for a monitor with no authored `name` (002 §5.4's fallback); and when it
   repeats the body, which happens when a source supplies only `title` + `body` and materialization
   derives the absent `Observation.summary` from `body` (002 §5.1) — without this second check the body

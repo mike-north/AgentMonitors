@@ -69,7 +69,8 @@ whether it affects what I'm currently working on.
 
 What makes this its own case (not "watch files"): it keys off the **commit graph advancing**,
 not file mtime, so uncommitted edits do not fire it. It also fires for your own commits, resets
-and checkouts; the commit subjects and authors on the event show whose change it was.
+and checkouts; the event lists commit subjects and the author names recorded in the commits, for
+the latest observed step.
 
 ## The journey: simple stays simple, power reveals on friction
 

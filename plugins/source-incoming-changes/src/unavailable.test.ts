@@ -171,7 +171,7 @@ describe('incoming-changes recoverable failures', () => {
       expect(actual.result.observations).toEqual([
         {
           title: 'Git ref change: a.txt (modified)',
-          summary: `Git ref change: a.txt (modified) in ${sha.slice(0, 7)}..${next.slice(0, 7)}: ${short} Advance fixture (Mike North)`,
+          summary: `Git ref change: a.txt (modified) in latest step ${sha.slice(0, 7)}..${next.slice(0, 7)}: ${short} Advance fixture (Mike North)`,
           changeKind: 'modified',
           objectKey: 'a.txt',
           queryScope: { path: 'a.txt' },

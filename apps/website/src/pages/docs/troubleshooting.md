@@ -194,7 +194,8 @@ changes under `watch.paths` once the local ref moves; uncommitted edits and upst
 have not fetched and merged do not count. `monitor test` only establishes the baseline.
 
 **It fires for your own work.** Your commits, resets and (without `branch`) checkouts move the ref
-too. The event lists commit subjects and authors so you can tell whose change it is.
+too. The event lists commit subjects and the author names recorded in the commits, for the latest
+observed step only.
 
 **Traces to:** [003 §6](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/003-source-plugins.md#6-bundled-source-incoming-changes).
 

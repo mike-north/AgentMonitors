@@ -334,7 +334,7 @@ function getFileHistories(
         '--no-renames',
         '--diff-merges=c',
         '--name-only',
-        '--format=%x01%h%x00%an%x00%s',
+        '--format=%x00%x01%h%x00%an%x00%s',
         '--end-of-options',
         `${fromRef}..${toRef}`,
         '--',
@@ -351,12 +351,14 @@ function getFileHistories(
     return histories;
   }
 
-  // Tokens: `\x01<sha>`, author, subject, then that commit's file names.
+  // Tokens: '', `\x01<sha>`, author, subject, then that commit's file names.
+  // A file name may also start with `\x01` but is never empty, so only the
+  // empty token the format emits first marks a real header.
   const tokens = output.split('\0');
   let commit: CommitSummary | undefined;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i] ?? '';
-    if (token.startsWith('\x01')) {
+    if (token.startsWith('\x01') && (i === 0 || tokens[i - 1] === '')) {
       commit = {
         sha: token.slice(1),
         author: cleanCommitField(tokens[i + 1] ?? ''),
@@ -425,7 +427,9 @@ function buildObservation(
 ): Observation {
   const changeKind = mapStatusToChangeKind(entry.status);
   const title = `Git ref change: ${entry.path} (${changeKind})`;
-  const summary = `${title} in ${describeRange(fromRef, toRef, history)}`;
+  // Catch-up delivery keeps the newest event's summary while its diff spans
+  // every unseen step, so the range is labeled as the latest step only.
+  const summary = `${title} in latest step ${describeRange(fromRef, toRef, history)}`;
 
   const observation: Observation = {
     title,

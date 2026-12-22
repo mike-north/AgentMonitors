@@ -358,7 +358,7 @@ describe('source-incoming-changes', () => {
       const [obs] = result.observations;
       expect(obs?.title).toBe('Git ref change: a.txt (modified)');
       expect(obs?.summary).toMatch(
-        /^Git ref change: a\.txt \(modified\) in [0-9a-f]{7}\.\.[0-9a-f]{7}: [0-9a-f]+ my own edit \(.+\)$/,
+        /^Git ref change: a\.txt \(modified\) in latest step [0-9a-f]{7}\.\.[0-9a-f]{7}: [0-9a-f]+ my own edit \(.+\)$/,
       );
     });
 
@@ -392,6 +392,36 @@ describe('source-incoming-changes', () => {
       const summary = result.observations[0]?.summary ?? '';
       expect(summary).toMatch(/edit 6 .*edit 5 .*edit 4 .*; and 2 more$/);
       expect(summary).not.toContain('edit 3');
+    });
+
+    it('does not read a file name starting with \\x01 as a commit header', async () => {
+      const dir = makeTempRepo();
+      writeAndCommit(dir, { 'seed.txt': 'seed' }, 'init');
+      const scope = { paths: ['.'], cwd: dir };
+      const baseline = await source.observe(scope, { now: NOW });
+      // \x01 sorts first, so every name after `\x01a` is a non-first file.
+      const names = ['\x01a', '\x01forged', '\x01x2', '\x01x3', 'z.txt'];
+      writeAndCommit(
+        dir,
+        Object.fromEntries(names.map((name) => [name, name])),
+        'add odd names',
+      );
+
+      const result = await source.observe(scope, {
+        previousState: baseline.nextState,
+        now: NOW,
+      });
+
+      expect(result.observations.map((o) => o.objectKey)).toEqual(names);
+      for (const observation of result.observations) {
+        expect(observation.payload?.['commits']).toEqual([
+          {
+            sha: expect.stringMatching(/^[0-9a-f]+$/) as string,
+            author: 'Test',
+            subject: 'add odd names',
+          },
+        ]);
+      }
     });
 
     it('lists for each file only the commits that touched it, across a merge', async () => {

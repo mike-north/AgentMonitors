@@ -1371,13 +1371,14 @@ On subsequent calls, the source:
    - `changeKind`: `created` (status `A` or `C`), `modified` (status `M`, `R`, `T`), or `deleted` (status `D`)
    - `title`: `"Git ref change: <path> (<changeKind>)"`. The wording MUST NOT say or imply that
      someone else made the change (§6.4).
-   - `summary`: `"<title> in <from7>..<to7>: <sha> <subject> (<author>); ..."`, listing the commits
+   - `summary`: `"<title> in latest step <from7>..<to7>: <sha> <subject> (<author>); ..."`, listing the commits
      in `<previousRef>..<currentRef>` that touch the file, newest first, at most 3, followed by
      `; and N more` when there are more. When there are none (for example after a reset backwards),
      or `git log` fails, the text after the range is `no new commits for this file`.
    - `payload`: `{ path, status, fromRef, toRef, commits }`, where `commits` is the listed
      `{ sha, author, subject }` entries. Author and subject are repository-authored text: control
-     and format characters are replaced by spaces and each is cut at 72 characters.
+     and format characters are replaced by spaces and each is cut at 72 characters. Both are
+     unverified: `author` is whatever name the commit records, not a checked identity.
    - `queryScope`: `{ path: <file-path> }`
    - `snapshotText`: new file content (via `git show <toRef>:<path>`) for `created`/`modified` when the file is text (not binary); absent for `deleted` and binary files
 4. Returns `nextState: { ref: currentRef }`.
@@ -1385,6 +1386,16 @@ On subsequent calls, the source:
 ### 6.3 Resumption token and restart-safety
 
 The resumption token is the last-seen commit SHA. If the daemon is offline across multiple commits, the next `observe()` call diffs from the stored SHA to the current HEAD — the net diff across all missed commits is reported in a single batch. This is deliberate (PP6).
+
+**Commit context after catch-up.** The range and commit list in `summary` and `payload` describe the
+most recent observed step for that file, which is why `summary` says `latest step`. When a session
+has several unread events for one file, default `net` delivery
+([002 §9.2.1](./002-runtime-delivery.md#921-per-monitor-diff-delivery-granularity)) delivers the
+newest event, and its `Changes:` diff can span several steps (from what the session last saw), while
+its `summary` and `payload` still cover only the latest step. Earlier steps' commits are not listed
+there.
+
+`author` and `subject` are unverified repository text (§6.2).
 
 ### 6.4 v1 scope boundary
 

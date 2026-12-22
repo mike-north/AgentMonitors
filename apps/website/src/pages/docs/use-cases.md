@@ -50,8 +50,8 @@ whether it affects what I'm currently working on.
 ```
 
 This keys off **committed** changes: uncommitted edits do not fire it. It does fire for your own
-commits, resets and checkouts as well as pulls, so the event lists commit subjects and authors to
-show whose change it was.
+commits, resets and checkouts as well as pulls. The event lists commit subjects and the author names
+recorded in the commits, for the latest observed step.
 
 ## Case C — file change watcher
 
