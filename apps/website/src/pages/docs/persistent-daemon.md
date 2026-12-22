@@ -22,10 +22,13 @@ Run these from the workspace.
 2. Note the absolute paths the service needs. Service managers don't read your shell profile.
 
    ```bash
-   pwd -P                    # the workspace
-   command -v node           # Node.js
-   command -v agentmonitors  # the CLI
+   pwd -P                                  # the workspace
+   node -p process.execPath                # Node.js, resolved past any version-manager shim
+   realpath "$(command -v agentmonitors)"  # the CLI's JavaScript entry
    ```
+
+   After `npm install -g`, the last command prints a `.cjs` file under `node_modules`. If it
+   doesn't, see [If your `agentmonitors` command is a shim](#if-your-agentmonitors-command-is-a-shim).
 
 3. Stop any daemon already running for this workspace, such as one a session started. Only one
    daemon can serve a workspace's socket. If none is running, the command fails with a connection
@@ -42,6 +45,37 @@ The service runs `daemon run` in the foreground with `--reap-after-ms 0`:
 - **`--reap-after-ms 0` disables idle self-stop.** `daemon run` defaults to 300000 (5 minutes) and
   does not read `reap-after-ms` from the local file, so the flag has to be in the service definition.
 
+### If your `agentmonitors` command is a shim
+
+The service definitions below run `node <entry>.cjs`. That fails if `<entry>` is a shell script or
+a version manager's launcher, which some installers put on your `PATH` instead of a link to the
+JavaScript file.
+
+- **pnpm global install:** the command is a shell script. Don't pass it to `node`. Put the path
+  `command -v agentmonitors` prints where the examples have the Node.js and CLI paths, as the single
+  program before `daemon`, and include Node.js's directory in the service's `PATH`. The script
+  replaces itself with Node.js, so the service manager still supervises the daemon.
+- **mise, asdf, or Volta:** ask the manager for the installed file with `mise which agentmonitors`,
+  `asdf which agentmonitors`, or `volta which agentmonitors`, run `realpath` on the result, and
+  check that it is a `.cjs` file.
+
+After setting up the service, check that `daemon status` reports the service's pid (see
+[below](#the-service-and-your-hooks-must-agree)).
+
+### After upgrading Node.js
+
+With nvm and other version managers, both paths include the Node.js version, and global packages
+are installed per version. After switching versions, install the CLI for the new one, print the
+paths again, update the service definition, and reload it:
+
+- systemd: `systemctl --user daemon-reload`, then `systemctl --user restart <unit>`.
+- launchd: `launchctl bootout`, then `launchctl bootstrap`. `kickstart` alone doesn't reread the
+  plist.
+
+Homebrew's `node -p process.execPath` can also print a versioned path. Use
+`/opt/homebrew/bin/node` (Apple silicon) or `/usr/local/bin/node` (Intel), which stays valid across
+upgrades.
+
 ## Linux: systemd user unit
 
 Save this as `~/.config/systemd/user/agentmonitors-my-project.service`. `%h` is your home
@@ -56,7 +90,7 @@ StartLimitIntervalSec=0
 Type=exec
 WorkingDirectory=%h/my-project
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/local/bin/node /usr/local/bin/agentmonitors daemon run --workspace %h/my-project --reap-after-ms 0
+ExecStart=/usr/local/bin/node /usr/local/lib/node_modules/@agentmonitors/cli/dist/index.cjs daemon run --workspace %h/my-project --reap-after-ms 0
 Restart=always
 RestartSec=5
 UMask=0077
@@ -104,7 +138,7 @@ or `$HOME`, so write every path in full, including in `PATH`.
   <key>ProgramArguments</key>
   <array>
     <string>/usr/local/bin/node</string>
-    <string>/usr/local/bin/agentmonitors</string>
+    <string>/usr/local/lib/node_modules/@agentmonitors/cli/dist/index.cjs</string>
     <string>daemon</string>
     <string>run</string>
     <string>--workspace</string>
@@ -117,7 +151,7 @@ or `$HOME`, so write every path in full, including in `PATH`.
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/usr/local/bin:/usr/bin:/bin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -149,7 +183,34 @@ To stop the daemon and unload the agent:
 launchctl bootout "gui/$(id -u)/io.agentmonitors.my-project"
 ```
 
-A launch agent runs while you are logged in.
+A launch agent runs while you are logged in. `/opt/homebrew/bin` in `PATH` is where Homebrew
+installs commands on Apple silicon.
+
+### Over SSH only
+
+`launchctl bootstrap "gui/$(id -u)"` needs a graphical login session for your user, so it fails on a
+Mac you have only reached over SSH. You can try the `user/<uid>` domain instead: add
+`<key>LimitLoadToSessionType</key><string>Background</string>` to the plist, and use
+`user/$(id -u)` in place of `gui/$(id -u)` in every `launchctl` command on this page. Caveats:
+
+- The agent has no access to the graphical session, and the login keychain may be locked, so
+  sources that rely on either can fail.
+- Don't count on it starting again after a reboot until someone logs in. A service that must start
+  at boot with nobody logged in needs a LaunchDaemon, which this page doesn't cover.
+
+### Log rotation
+
+launchd appends to the log file and never rotates it. To rotate it with `newsyslog`, create
+`/etc/newsyslog.d/agentmonitors.conf` (needs `sudo`) with one line. This keeps five old files and
+rotates at 1024 KB:
+
+```text
+# logfilename                                        owner:group  mode  count  size  when  flags
+/Users/you/Library/Logs/agentmonitors-my-project.log you:staff    600   5      1024  *     N
+```
+
+The running daemon keeps writing to the renamed file until it restarts, so restart it with
+`launchctl kickstart -k` after a rotation.
 
 ## The service and your hooks must agree
 
