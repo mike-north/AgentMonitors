@@ -12,6 +12,7 @@ import type {
   OrphanedMonitorWork,
   UnretainedObservationLoss,
 } from '@agentmonitors/core';
+import { shellArg } from '@agentmonitors/core';
 import {
   describeUnretainedObservation,
   retryRecordLines,
@@ -231,6 +232,24 @@ function deliveryCountsForOutput({ delivery }: DoctorMonitorRollup) {
  * last-observed, next-due, cadence, last-event, and per-lead-session delivery
  * counts — or the explicit "no lead session" marker when the workspace has none.
  */
+/**
+ * The verdict comes from the last run's persisted state, which may predate an
+ * edit to the definition, so say when that was and how to check the current one.
+ */
+function sourceHealthRemediation(
+  report: MonitorDoctorReport,
+  monitor: DoctorMonitorRollup,
+): string {
+  const test =
+    monitor.filePath === undefined
+      ? '`agentmonitors monitor test` on this monitor'
+      : `\`${['agentmonitors', 'monitor', 'test', monitor.filePath].map(shellArg).join(' ')}\``;
+  const observed = monitor.lastObservedAt
+    ? ` at ${monitor.lastObservedAt.toISOString()}`
+    : '';
+  return `This reflects the last run${observed}, which may predate your latest edit. Run ${test} to check the current definition and see the output, or inspect \`${historyCommand(report, monitor.id)}\`.`;
+}
+
 function rollupLine(
   report: MonitorDoctorReport,
   monitor: DoctorMonitorRollup,
@@ -523,7 +542,7 @@ function buildChecks(
         name,
         status: monitor.sourceHealth.severity === 'failure' ? 'fail' : 'warn',
         detail: `${monitor.sourceHealth.message}  ${rollup}`,
-        remediation: `Run \`agentmonitors monitor test\` on this monitor to see the output, or inspect \`${historyCommand(report, monitor.id)}\`.`,
+        remediation: sourceHealthRemediation(report, monitor),
       });
     } else if (monitor.neverObserved) {
       checks.push({

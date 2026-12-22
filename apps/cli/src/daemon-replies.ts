@@ -495,9 +495,11 @@ export const doctorReply: z.ZodType<DoctorWireReport> = z.looseObject({
         cadence: z.string(),
         lastEventAt: timestamp.exactOptional(),
         delivery: deliveryCounts,
+        filePath: z.string().exactOptional(),
         sourceHealth: z
           .object({
-            severity: z.enum(['failure', 'warning']),
+            // A newer daemon's severity must not reject the whole report.
+            severity: z.enum(['failure', 'warning']).catch('warning'),
             message: z.string(),
           })
           .exactOptional(),

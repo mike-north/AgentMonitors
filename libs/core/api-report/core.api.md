@@ -416,6 +416,7 @@ export interface DoctorMonitorRollup {
     // (undocumented)
     displayName: string;
     due: boolean;
+    filePath?: string;
     // (undocumented)
     id: string;
     lastEventAt?: Date;

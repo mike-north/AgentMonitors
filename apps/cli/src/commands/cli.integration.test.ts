@@ -14237,7 +14237,12 @@ describe('command-poll failures are visible', { timeout: 60_000 }, () => {
     const result = runWithEnv(['doctor', '--format', 'json'], env, dir);
     return (
       JSON.parse(result.stdout) as {
-        checks: { name: string; status: string; detail: string }[];
+        checks: {
+          name: string;
+          status: string;
+          detail: string;
+          remediation?: string;
+        }[];
       }
     ).checks.find((check) => check.name === 'monitor:m');
   }
@@ -14303,6 +14308,13 @@ describe('command-poll failures are visible', { timeout: 60_000 }, () => {
     ).toBe(0);
     expect(doctor(dir, env)).toMatchObject({ status: 'warn' });
     expect(doctor(dir, env)?.detail).toContain('exited with status 3');
+    // The verdict is from the last run, so it names that and the exact command.
+    expect(doctor(dir, env)?.remediation).toContain(
+      'reflects the last run at ',
+    );
+    expect(doctor(dir, env)?.remediation).toMatch(
+      /agentmonitors monitor test \S*MONITOR\.md/u,
+    );
   });
 
   it('the default scaffold passes monitor test outside a git repository', () => {

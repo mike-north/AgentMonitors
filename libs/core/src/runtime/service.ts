@@ -3342,7 +3342,7 @@ export class AgentMonitorRuntime {
           : undefined;
 
       monitors.push({
-        ...(sourceHealth ? { sourceHealth } : {}),
+        ...(sourceHealth ? { sourceHealth, filePath: monitor.filePath } : {}),
         id: monitor.id,
         displayName: monitor.displayName,
         sourceName,

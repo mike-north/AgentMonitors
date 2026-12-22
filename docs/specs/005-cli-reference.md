@@ -352,7 +352,8 @@ there are none. Current warnings:
   `watch.command` whose program name (first element) contains whitespace or a shell operator (`|`,
   `&&`, `;`, `>`), or whose later element is exactly an operator, and suggests
   `["sh","-c","…"]`. Other arguments are not inspected: an `sh -c` script or a jq filter legitimately
-  holds both.
+  holds both. The check is advisory and deliberately narrow: `<`, `2>`, `&` and `$(` are not
+  detected, and a program path containing a space draws the warning.
 
 If no monitors are found: prints `No monitors found.`
 
@@ -2487,6 +2488,10 @@ The `heartbeat-newer-schema` advisory can be present without causing a nonzero e
 pass. A `failure` (a command that could not run) is a `fail` check. A `warning` (a command that
 exited nonzero) is a `warn` check, glyph `!`, which does not affect the exit code; `summary.warned`
 counts these and is omitted when zero. Retry and dropped-observation failures take precedence.
+The remediation names the `monitor test <path>` command and when the judged run happened: the
+verdict comes from the last run's state, so after an edit it can be out of date until the next run.
+Ephemeral monitors get no source health yet, so a failing ephemeral `command-poll` monitor does not
+show here.
 
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
 `skip`, or `idle`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names

@@ -45,15 +45,16 @@ import type {
 
 The interface definition (verified: `libs/core/src/observation/types.ts`):
 
-| Member                     | Kind                               | Required | Description                                                                                                            |
-| -------------------------- | ---------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `name`                     | `readonly string`                  | Yes      | Unique kebab-case plugin name. Matches `watch.type` in `MONITOR.md`.                                                   |
-| `scopeSchema`              | `readonly JsonSchema`              | Yes      | JSON Schema fragment describing this source's per-source config (the `watch:` block minus `type`).                     |
-| `defaultPollMs`            | `readonly number?`                 | No       | Finite, positive interval rounded up to whole milliseconds. Five-minute fallback (002 §2.1).                           |
-| `stateful`                 | `readonly boolean?`                | No       | If `true`, the first successful call establishes a baseline (PP6). Defaults to `false` when absent.                    |
-| `observe(config, context)` | `Promise<ObservationResult>`       | Yes      | One-shot observation: check for changes and return any observations.                                                   |
-| `watchMode`                | `readonly ('pull' \| 'push')?`     | No       | Chooses pull-driven watching or a push subscription. Defaults to push.                                                 |
-| `watch?(config, context)`  | `AsyncIterable<ObservationResult>` | No       | Supplies finite batches through runtime-paced pulls or a source-managed subscription. Stops on `context.signal` abort. |
+| Member                           | Kind                               | Required | Description                                                                                                                                  |
+| -------------------------------- | ---------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                           | `readonly string`                  | Yes      | Unique kebab-case plugin name. Matches `watch.type` in `MONITOR.md`.                                                                         |
+| `scopeSchema`                    | `readonly JsonSchema`              | Yes      | JSON Schema fragment describing this source's per-source config (the `watch:` block minus `type`).                                           |
+| `defaultPollMs`                  | `readonly number?`                 | No       | Finite, positive interval rounded up to whole milliseconds. Five-minute fallback (002 §2.1).                                                 |
+| `stateful`                       | `readonly boolean?`                | No       | If `true`, the first successful call establishes a baseline (PP6). Defaults to `false` when absent.                                          |
+| `observe(config, context)`       | `Promise<ObservationResult>`       | Yes      | One-shot observation: check for changes and return any observations.                                                                         |
+| `watchMode`                      | `readonly ('pull' \| 'push')?`     | No       | Chooses pull-driven watching or a push subscription. Defaults to push.                                                                       |
+| `watch?(config, context)`        | `AsyncIterable<ObservationResult>` | No       | Supplies finite batches through runtime-paced pulls or a source-managed subscription. Stops on `context.signal` abort.                       |
+| `describeHealth?(config, state)` | `SourceHealthProblem?`             | No       | Judges the latest observation from the source's own persisted state, for `doctor` ([§2.9](#29-execution-reports-and-source-health-current)). |
 
 `JsonSchema` is typed as `Record<string, unknown>`, making it a plain object describing a JSON Schema fragment.
 
@@ -87,6 +88,8 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
 - `outcome?: "rebaselined" | "no-files-matched"` — optional diagnostic for a zero-observation run
   that is meaningfully different from ordinary `no-change`. The runtime records it in
   `observation_history` only when the source returned zero observations and emitted nothing.
+- `execution?: ObservationExecution` — optional report of a one-shot run behind this result, shown
+  by `monitor test` and never persisted ([§2.9](#29-execution-reports-and-source-health-current)).
 
 Each `Observation` **MAY** include the following fields (verified: `libs/core/src/observation/types.ts`):
 
@@ -376,7 +379,8 @@ Both members are optional, diagnostic only, and change nothing about scheduling,
 - `ObservationSource.describeHealth(config, state)` judges the latest observation from the source's
   own persisted `nextState`, returning `{ severity: 'failure' | 'warning', message }` or nothing.
   The runtime passes the state through without reading it, and `doctor` reports the answer. The
-  message MUST NOT contain `env` values or command output.
+  message MUST NOT contain `env` values or command output. Later releases may add `severity` values;
+  a consumer treats an unrecognized one as `warning`.
 
 ## 3. Bundled Source: `file-fingerprint`
 

@@ -202,7 +202,10 @@ export interface ObservationExecution {
 
 /** A problem with a source's latest observation, as `doctor` reports it. */
 export interface SourceHealthProblem {
-  /** `failure` fails `doctor`; `warning` withholds the pass without failing it. */
+  /**
+   * `failure` fails `doctor`; `warning` withholds the pass without failing it.
+   * Later releases may add values: treat an unrecognized one as `warning`.
+   */
   severity: 'failure' | 'warning';
   message: string;
 }
