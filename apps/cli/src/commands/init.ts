@@ -10,6 +10,7 @@ import { readLocalState } from '../local-state.js';
 import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
 import { validateCommand } from './validate.js';
+import { describeSharedStoreEvents } from '../shared-store-report.js';
 
 const yaml = String.raw;
 const md = String.raw;
@@ -1390,6 +1391,8 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     !codexChanged &&
     monitor.kind !== 'created';
 
+  const earlierEvents = describeSharedStoreEvents(cwd);
+
   if (nothingChanged) {
     console.log(
       'AgentMon is already set up in this project — nothing to change.',
@@ -1400,6 +1403,7 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
       `\nAdd another monitor with:  agentmonitors init <name> --type <type>`,
     );
     console.log('Check overall health any time:  agentmonitors doctor');
+    if (earlierEvents.length > 0) console.log(`\n${earlierEvents.join('\n')}`);
     return;
   }
 
@@ -1431,6 +1435,8 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     console.log(`\nValidating ${options.dir}:`);
     await validateCommand.parseAsync([options.dir], { from: 'user' });
   }
+
+  if (earlierEvents.length > 0) console.log(`\n${earlierEvents.join('\n')}`);
 
   console.log('\nWhat happens next');
   if (options.host === 'codex') {

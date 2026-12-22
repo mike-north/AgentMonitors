@@ -366,11 +366,18 @@ export const daemonMethods = {
     z.union([okReply, z.literal(true)]).optional(),
     () => ({ ok: true, protocol: DAEMON_PROTOCOL_VERSION }) as const,
   ),
-  status: method(noParams, statusReply, (_, { runtime, reapAfterMs }) => ({
-    ...runtime.status(),
-    pid: process.pid,
-    reapAfterMs,
-  })),
+  status: method(
+    noParams,
+    statusReply,
+    (_, { runtime, reapAfterMs, observationLoop }) => ({
+      ...runtime.status(),
+      pid: process.pid,
+      reapAfterMs,
+      ...(observationLoop
+        ? { workspacePath: observationLoop.workspacePath }
+        : {}),
+    }),
+  ),
   stop: method(
     noParams,
     z.looseObject({ stopping: z.literal(true) }).optional(),

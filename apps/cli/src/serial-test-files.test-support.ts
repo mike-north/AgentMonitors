@@ -32,4 +32,6 @@ export const serialTestFiles = [
   'src/commands/events-unknown-ids.integration.test.ts',
   // A real daemon whose idle reaping is timed against CLI subprocesses.
   'src/commands/headless-liveness.integration.test.ts',
+  // Detached daemons driven from several directories.
+  'src/commands/workspace-resolution.integration.test.ts',
 ];

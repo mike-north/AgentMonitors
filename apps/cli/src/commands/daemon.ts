@@ -52,6 +52,14 @@ import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
 import { resolvePathIdentity, workspacePaths } from '../workspace-paths.js';
 import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
+import {
+  describeServedWorkspace,
+  servesWorkspace,
+} from '../served-workspace.js';
+import {
+  defaultMonitorsDir,
+  findWorkspaceRoot,
+} from '../workspace-resolution.js';
 
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
 /** Push readiness and host lifecycle polling are independent of source observation cadence. */
@@ -68,7 +76,7 @@ const CODEX_POLL_MS = 3000;
  */
 function isLiveDaemonStatus(
   status: RuntimeStatus | DaemonStatusResult,
-): status is Required<DaemonStatusResult> {
+): status is DaemonStatusResult & { pid: number; reapAfterMs: number } {
   return 'pid' in status && 'reapAfterMs' in status;
 }
 
@@ -733,13 +741,11 @@ daemonCommand
   .description('Run one runtime observation cycle')
   .argument(
     '[monitorsDir]',
-    'Directory containing MONITOR.md files',
-    '.claude/monitors',
+    'Directory containing MONITOR.md files (default: .claude/monitors)',
   )
   .option(
     '--workspace <path>',
-    'Workspace path for session projection (defaults to the current working directory)',
-    process.cwd(),
+    'Workspace path for session projection (defaults to the enclosing project of the current directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -752,15 +758,19 @@ daemonCommand
   )
   .action(
     async (
-      monitorsDir: string,
-      options: { workspace: string; format: string; force?: boolean },
+      monitorsDirArg: string | undefined,
+      options: { workspace?: string; format: string; force?: boolean },
     ) => {
       try {
         const now = new Date();
         // Resolve to an absolute, normalized path the SAME way `doctor` and
         // `session open` do (issue #335), so an unresolved relative value
         // cannot silently diverge from what those commands compute.
-        const workspace = path.resolve(options.workspace);
+        const workspace = path.resolve(
+          options.workspace ?? findWorkspaceRoot(),
+        );
+        const monitorsDir =
+          monitorsDirArg ?? defaultMonitorsDir(options.workspace);
         // Resolve the SAME per-workspace db `doctor`/`session open` assume
         // (issue #335): an enabled workspace gets its isolated db, not the
         // bare global default, so a directly-invoked `daemon once` agrees
@@ -806,13 +816,11 @@ daemonCommand
   .description('Run the runtime loop continuously')
   .argument(
     '[monitorsDir]',
-    'Directory containing MONITOR.md files',
-    '.claude/monitors',
+    'Directory containing MONITOR.md files (default: .claude/monitors)',
   )
   .option(
     '--workspace <path>',
-    'Workspace path for session projection (defaults to the current working directory)',
-    process.cwd(),
+    'Workspace path for session projection (defaults to the enclosing project of the current directory)',
   )
   .option(
     '--poll-ms <ms>',
@@ -852,9 +860,9 @@ Foreground vs background:
   )
   .action(
     async (
-      monitorsDir: string,
+      monitorsDirArg: string | undefined,
       options: {
-        workspace: string;
+        workspace?: string;
         pollMs: IntegerOptionInput;
         socket?: string;
         reapAfterMs: IntegerOptionInput;
@@ -887,7 +895,9 @@ Foreground vs background:
       // Resolve to an absolute, normalized path the SAME way `doctor` and
       // `session open` do (issue #335), so an unresolved relative value
       // cannot silently diverge from what those commands compute.
-      const workspace = path.resolve(options.workspace);
+      const workspace = path.resolve(options.workspace ?? findWorkspaceRoot());
+      const monitorsDir =
+        monitorsDirArg ?? defaultMonitorsDir(options.workspace);
       // Resolve db + socket the SAME per-workspace-aware way manual daemon
       // commands (`session open`, `doctor`, ...) already do (issue #335): an
       // enabled workspace with no persisted socket yet (e.g. the very first
@@ -1114,21 +1124,27 @@ daemonCommand
       const socketPath = resolveSocketPath(
         resolveManualDaemonSocketPath(options.socket) ?? options.socket,
       );
+      const current = path.resolve(
+        process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot(),
+      );
       const running = await daemonAvailable(socketPath);
       const status = running
         ? await daemonStatusClient(socketPath)
         : createRuntime(
-            resolveWorkspaceDbPath(
-              process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
-            ),
+            resolveWorkspaceDbPath(current),
             undefined,
             undefined,
-            process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+            current,
           ).status();
+      const served = isLiveDaemonStatus(status)
+        ? servesWorkspace(status.workspacePath, current)
+        : undefined;
       const payload = {
         running,
         socketPath,
         ...status,
+        currentWorkspacePath: current,
+        ...(served === undefined ? {} : { servesCurrentWorkspace: served }),
       };
       if (options.format === 'json') {
         console.log(JSON.stringify(payload, null, 2));
@@ -1140,6 +1156,7 @@ daemonCommand
       // review findings 1/4) — the in-process fallback used when nothing is
       // running has no OS process or reap window of its own to report.
       if (isLiveDaemonStatus(status)) {
+        console.log(describeServedWorkspace(status.workspacePath, current));
         console.log(`Pid: ${String(status.pid)}`);
         console.log(`Sessions: ${String(status.sessions)}`);
         console.log(`Active sessions: ${String(status.activeSessions)}`);
@@ -1176,8 +1193,21 @@ daemonCommand
       // #337), via `resolveManualDaemonSocketPath`'s own `explicitSocket`
       // branch.
       const socketPath = resolveManualDaemonSocketPath(options.socket);
+      // Ask first: a stopping daemon can no longer say what it serves. A failed
+      // lookup must not keep the daemon from being stopped.
+      const status = await daemonStatusClient(socketPath).catch(
+        () => undefined,
+      );
       await callDaemon('stop', {}, socketPath ? { socketPath } : {});
       console.log('AgentMon daemon stopping.');
+      console.log(
+        describeServedWorkspace(
+          status?.workspacePath,
+          path.resolve(
+            process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot(),
+          ),
+        ),
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       reportError(message, false);

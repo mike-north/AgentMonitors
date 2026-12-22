@@ -59,6 +59,32 @@ The consumer acknowledges exactly the ids it handled. Unacknowledged events stay
 
 **`monitor history` and `monitor explain` are socket-first but degrade gracefully:** both round-trip the daemon socket when one is reachable, but on a genuine connection failure they fall back to reading the persisted SQLite store **in-process** (via `daemonStatus`-style `createRuntime()` calls — `listObservationHistoryInProcess` / `explainMonitorInProcess` in `runtime-client.ts`). This keeps read-only diagnosis working after `daemon once` with no daemon running (#150). See their sections in §6 for the banner and remediation semantics.
 
+### Default workspace (_current_, issue #903)
+
+A command that would take the current directory as its workspace takes instead the nearest
+directory, from the current one upwards, that holds `.claude/agentmonitors.local.md` or a
+`.claude/monitors` directory (`findWorkspaceRoot()` in `workspace-resolution.ts`). The walk checks
+the git root (a directory holding a `.git` directory or file) or the filesystem root and goes no
+further. With no match, the workspace is the current directory. `~/.claude/monitors` holds
+user-level monitors, so it does not make the home directory the workspace of the directories below
+it; an enabled home directory does.
+
+- An explicit `--workspace` is used as given. A command that reads `CLAUDE_PROJECT_DIR` still
+  prefers it to the walk.
+- The rule applies to `daemon once`/`run`/`status`/`stop`, `doctor`, `verify`, `session
+open`/`list`/`close`, `events list`/`ack`, `hook claim`, `post`, `watch`, `monitor
+test`/`explain`/`history`/`retry`, and the not-enabled notice of `validate`/`scan`.
+- With no monitors directory named and no `--workspace`, `daemon once`/`run` and `monitor explain`
+  read the found workspace's `.claude/monitors`.
+- It does not apply to `init`, which sets up the current directory; to `session start`/`end` and
+  `hook deliver`, which take the workspace from the hook payload's `cwd`, then
+  `CLAUDE_PROJECT_DIR`, then the process cwd; or to `channel serve`, which is started like a hook
+  and takes `--workspace`, `CLAUDE_PROJECT_DIR`, then the process cwd. The `[path]` of
+  `validate`/`scan` stays relative to the current directory.
+
+Verified by `apps/cli/src/workspace-resolution.test.ts` and
+`apps/cli/src/commands/workspace-resolution.integration.test.ts`.
+
 ### Socket path resolution
 
 The base daemon socket path is resolved in this priority order (implemented in `daemon-ipc.ts`):
@@ -75,7 +101,7 @@ stop`, `monitor history`, and `monitor explain` — insert the enabled workspace
 steps 2 and 3 via `resolveManualDaemonSocketPath()` in `manual-daemon.ts`. With no `--socket` and
 no `AGENTMONITORS_SOCKET`, they read `.claude/agentmonitors.local.md` from the command workspace
 (`--workspace` for `session open`/`doctor`/`monitor explain`/`monitor history`; otherwise
-`CLAUDE_PROJECT_DIR` when set, then the process cwd). If that file has `enabled: true`, the command
+`CLAUDE_PROJECT_DIR` when set, then the default workspace above). If that file has `enabled: true`, the command
 uses **either** the persisted `socket:` value (if one has been written, e.g. by a lazily-booted
 daemon) **or**, when nothing has persisted one yet, the derived per-workspace socket
 (`workspacePaths()` — issue #335). Outside an enabled workspace, the global default in step 3 is
@@ -213,6 +239,15 @@ Runs against the current working directory. Performs, in order:
 3. **Offer a first monitor.** Interactively (only on a TTY, and only when neither `--yes` nor `--enable-only` is given) prompts for a source type **or preset** — the two are listed as separate categories, matching the "not source types" distinction above, so the prompt and its "unknown" error never imply a preset is a kind of source (issue #444 review, finding 7) — and a monitor name, then scaffolds it through the same path as `init <name>`. `--yes` scaffolds the default monitor (`file-fingerprint`, name `my-monitor`, overridable with `--type`) with no prompt. `--enable-only` skips this step. A non-interactive invocation (non-TTY stdin) without `--yes` never prompts or hangs: it skips scaffolding and tells the caller to pass `--yes` or use `init <name>`.
 4. **Validate.** When a monitor was scaffolded, runs the `validate` command in-process against the monitors directory and prints its result.
 5. **Summarize.** Prints a "what happens next + how to verify" summary: automatic startup is conditioned on the Claude Code plugin being present ("If you're using the AgentMon Claude Code plugin, monitoring starts automatically the next time you open a Claude Code session"), with the manual `agentmonitors daemon run <dir> --detach` alternative stated on the very next line for any other host or bare-terminal setup (issue #338 item 3 — the prior unconditional "starts automatically" phrasing overpromised outside Claude Code; the `--detach` form is named rather than a bare `daemon run` so a reader who follows the line literally gets a backgrounded daemon instead of an occupied terminal, issue #389 P1 — see [§9.2](#92-daemon-run--continuous-loop)); a one-shot `daemon once` check; a pointer to `agentmonitors doctor` as the health-check next step (issue #331 — `doctor` is otherwise undiscoverable outside `--help`); and — when a monitor was created — how to verify it fires: `monitor test` for a dry-run, and `agentmonitors verify <name> --dir <dir>` (with `--manual` for any non-`file-fingerprint` type) as the real, CLI-only, one-command proof that it delivers end-to-end ([§16](#16-verify--prove-a-monitor-delivers-end-to-end)). The `setup-monitors` skill's "Verify It Fires" section is still named as a plugin-only supplement, never the sole pointer — a no-plugin/no-docs CLI user must not dead-end there (issue #408). The idempotent "nothing to change" re-run summary carries the same `doctor` pointer.
+
+**Events recorded before enabling (_current_, issue #903).** A not-enabled directory records into
+the shared store, and enabling moves the workspace to its own store
+([Database path resolution](#database-path-resolution)). Both `init --enable-only` and bare `init`,
+including a re-run with nothing to change, say how many shared-store events carry this directory's
+workspace and name that store. They print an `AGENTMONITORS_DB=... events list --session <id>
+--workspace <dir>` command for up to three sessions that hold such events or, when no session does,
+an `AGENTMONITORS_DB=... monitor history --workspace <dir>` command. Events are not migrated. The
+commands read the shared store only while the workspace's own daemon is not running.
 
 **Idempotency:** re-running the bootstrap on an already-enabled project whose `.gitignore` is correct (and, for `--yes`, whose default monitor already exists) changes nothing and prints an "already set up — nothing to change" message. Exits 0.
 
@@ -1484,7 +1519,7 @@ agentmonitors daemon status [options]
 | `--format <format>` | choices | `text`           | `text`, `json`                         |
 
 No `--workspace` flag: like `hook claim`/`events list`, the socket resolution below is workspace-aware
-via `CLAUDE_PROJECT_DIR`/the process cwd, not an explicit flag (issue #335 — previously `daemon
+via `CLAUDE_PROJECT_DIR`/the [default workspace](#default-workspace-_current_-issue-903), not an explicit flag (issue #335 — previously `daemon
 status` used only `--socket`/the bare global default, so it could disagree with `doctor`/`session
 list` about a workspace-scoped daemon they could already see). If the daemon is reachable (socket
 `ping` succeeds, resolved via `resolveManualDaemonSocketPath()` the same way `doctor` resolves it),
@@ -1498,6 +1533,7 @@ fallback, which has no OS process or reap window of its own to report):
 ```
 Daemon running: yes|no
 Socket: <path>
+Workspace: <daemon's>[ (not this workspace: <current>)]
 Pid: <n>
 Sessions: <n>
 Active sessions: <n>
@@ -1518,9 +1554,18 @@ Reaping: disabled|stops after <n>s idle
   "suspendedSessions": <number>,
   "dormantSessions": <number>,
   "events": <number>,
-  "reapAfterMs": <number>
+  "reapAfterMs": <number>,
+  "workspacePath": "<string>",
+  "currentWorkspacePath": "<string>",
+  "servesCurrentWorkspace": <boolean>
 }
 ```
+
+`workspacePath` is the workspace the answering daemon observes for, `currentWorkspacePath` the one
+this command resolved, and `servesCurrentWorkspace` whether they are the same directory (issue
+#903). Directories that are not enabled share one daemon, so the two can differ. A daemon too old
+to report its workspace omits `workspacePath` and `servesCurrentWorkspace`, and the text line says
+it is unknown.
 
 `pid` (the OS process answering) and `reapAfterMs` (the `--reap-after-ms` this daemon is actually
 running with; `0` = disabled) are additions from issue #389 review findings 1/4: `daemon run
@@ -1539,7 +1584,7 @@ agentmonitors daemon stop [--socket <path>]
 | ----------------- | ------ | ---------------- | -------------------------------------- |
 | `--socket <path>` | string | resolved default | Unix domain socket path for the daemon |
 
-Resolves the socket the same workspace-aware way `daemon status` does (issue #335). Sends a `stop` message to the daemon over the socket. Prints `AgentMon daemon stopping.` on success. On error, calls `reportError` to stderr and exits 1.
+Resolves the socket the same workspace-aware way `daemon status` does (issue #335). Sends a `stop` message to the daemon over the socket. Prints `AgentMon daemon stopping.` on success, followed by the `Workspace:` line of `daemon status` (§9.3), so stopping a daemon that serves another directory names that directory (issue #903). On error, calls `reportError` to stderr and exits 1.
 
 ---
 
@@ -2569,6 +2614,10 @@ delivered because no agent session is open; delivery is not active yet; or `Heal
 failed.` It adds `Review the warnings above.` when there is an environment finding, a delivery
 problem or a `Warning:` check. The delivery transports block labels its own summary `status:`, so
 the report has one verdict. JSON output is unchanged.
+
+`daemon-reachable` names the workspace the answering daemon serves. When that is another
+workspace, the daemon does not watch this one: the check says so and is `idle` with no active lead
+session, `fail` with one (issue #903).
 
 With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. With no
 active lead, the delivery verdict is `idle` unless registry inspection or the final recipient

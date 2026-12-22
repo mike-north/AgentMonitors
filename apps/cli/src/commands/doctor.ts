@@ -28,6 +28,7 @@ import {
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import {
   diagnoseHookDeliveryClient,
+  daemonStatusClient,
   doctorReportClient,
   doctorReportInProcess,
   listWatchClient,
@@ -78,6 +79,11 @@ import {
   findZeroMatchGlobMonitors,
   ZERO_MATCH_GLOB_WARNING,
 } from '../monitor-check.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
+import {
+  describeServedWorkspace,
+  servesWorkspace,
+} from '../served-workspace.js';
 
 /**
  * A single named health check with an actionable remediation on failure.
@@ -114,6 +120,8 @@ const ENABLE_REMEDIATION =
   'Run `agentmonitors init --enable-only`, or create `.claude/agentmonitors.local.md` in this project with `enabled: true` yourself.';
 const DAEMON_REMEDIATION =
   'Start it with `agentmonitors daemon run`, or it starts automatically when a Claude Code session opens.';
+const OTHER_WORKSPACE_REMEDIATION =
+  'That daemon does not watch this workspace. Run `agentmonitors init --enable-only` here so this workspace gets its own daemon, or stop that one with `agentmonitors daemon stop` and start one here.';
 // The lead-session remediation points at `session start` — the flagless
 // lazy-boot path that matches real usage (the SessionStart hook runs exactly
 // this command): it boots the project daemon if needed and registers a lead
@@ -350,6 +358,7 @@ function buildChecks(
   socketPath: string,
   zeroMatchIds: ReadonlySet<string>,
   daemonErrorMessage?: string,
+  servedWorkspace?: string,
 ): DoctorCheck[] {
   const hasActiveLeadSession = activeLeadSessions.length > 0;
   const checks: DoctorCheck[] = [];
@@ -467,12 +476,24 @@ function buildChecks(
   const daemonErrorClause = daemonErrorMessage
     ? ` (${daemonErrorMessage})`
     : '';
+  // A daemon observing another workspace does not serve this one.
+  const servesOther =
+    servesWorkspace(servedWorkspace, report.workspacePath) === false;
+  const served =
+    servedWorkspace === undefined
+      ? ''
+      : ` ${describeServedWorkspace(servedWorkspace, report.workspacePath)}.`;
   checks.push(
     daemonRunning
       ? {
           name: 'daemon-reachable',
-          status: 'pass',
-          detail: `Daemon is running (socket: ${socketPath}).`,
+          status: !servesOther
+            ? 'pass'
+            : hasActiveLeadSession
+              ? 'fail'
+              : 'idle',
+          detail: `Daemon is running (socket: ${socketPath}).${served}`,
+          ...(servesOther ? { remediation: OTHER_WORKSPACE_REMEDIATION } : {}),
         }
       : hasActiveLeadSession
         ? {
@@ -1473,8 +1494,7 @@ export const doctorCommand = new Command('doctor')
   )
   .option(
     '--workspace <path>',
-    'Workspace path to diagnose (defaults to the current working directory)',
-    process.cwd(),
+    'Workspace path to diagnose (defaults to the enclosing project of the current directory)',
   )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option('--json', 'Output JSON')
@@ -1486,13 +1506,13 @@ export const doctorCommand = new Command('doctor')
   .action(
     async (options: {
       dir?: string;
-      workspace: string;
+      workspace?: string;
       socket?: string;
       format: string;
       json?: boolean;
     }) => {
       const json = options.json === true || options.format === 'json';
-      const workspace = path.resolve(options.workspace);
+      const workspace = path.resolve(options.workspace ?? findWorkspaceRoot());
       const monitorsDir = options.dir
         ? path.resolve(options.dir)
         : workspaceMonitorsDir(workspace);
@@ -1685,6 +1705,11 @@ export const doctorCommand = new Command('doctor')
               .map((session) => session.id),
           ]),
         ];
+        // What the answering daemon observes for. A failed lookup leaves the
+        // check silent about it rather than failing the diagnosis.
+        const daemonStatus = daemonRunning
+          ? await daemonStatusClient(socketPath).catch(() => undefined)
+          : undefined;
         const checks = buildChecks(
           report,
           activeLeadSessions,
@@ -1698,6 +1723,7 @@ export const doctorCommand = new Command('doctor')
             ),
           ),
           daemonErrorMessage,
+          daemonStatus?.workspacePath,
         );
         const codexHome = process.env['CODEX_HOME'];
         checks.push(

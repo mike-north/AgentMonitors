@@ -57,6 +57,7 @@ import {
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
 import { withInProcessStoreFallback } from '../manual-store-fallback.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
 
 /**
  * The workspace whose daemon -- or, with none running, whose persisted store
@@ -65,7 +66,7 @@ import { withInProcessStoreFallback } from '../manual-store-fallback.js';
  */
 function resolveManualWorkspace(workspace?: string): string {
   return path.resolve(
-    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot(),
   );
 }
 
@@ -228,7 +229,9 @@ sessionCommand
         // verbatim on the session record and silently fail the exact-string
         // workspace match `doctor`'s lead-session check performs, even though
         // it is the same directory.
-        const workspace = path.resolve(options.workspace ?? process.cwd());
+        const workspace = path.resolve(
+          options.workspace ?? findWorkspaceRoot(),
+        );
         const socket = resolveManualDaemonSocketPath(options.socket, workspace);
         const input = {
           ...claudeCodeAdapter.createSessionInput({
