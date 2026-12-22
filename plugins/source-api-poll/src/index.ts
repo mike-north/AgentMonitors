@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   JsonSchema,
   KeyedCollectionConfig,
@@ -242,6 +243,20 @@ interface CachedResponse {
    * so the per-object diff has a baseline to compare against.
    */
   keyedSnapshot?: KeyedSnapshot;
+  /**
+   * {@link targetIdentity} of the request this response answered. Absent in
+   * state written before it was recorded, which is compared as it stands.
+   */
+  target?: string;
+}
+
+/**
+ * A digest of what a monitor watches, so that state saved for one target is
+ * never compared with another's (003 §4.5). Hashed because a URL can carry a
+ * token. Credentials and headers are left out: rotating one is not a new target.
+ */
+function targetIdentity(parts: unknown): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 function hasChanged(
@@ -776,6 +791,8 @@ function jsonDiffNonJsonWarning(url: string): string {
 interface CompositeState {
   /** The prior rendered composite snapshot, used to decide whether to emit. */
   composite: string;
+  /** {@link targetIdentity} of the parts; absent in older state. */
+  target?: string;
 }
 
 function isCompositeState(value: unknown): value is CompositeState {
@@ -899,9 +916,19 @@ async function observeComposite(
     );
   }
 
-  const nextState: CompositeState = { composite: rendered };
+  const target = targetIdentity([
+    method ?? 'GET',
+    composite.parts
+      .map((part) => [part.id, part.url])
+      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+  ]);
+  const nextState: CompositeState = { composite: rendered, target };
 
-  const prev = isCompositeState(previousState) ? previousState : undefined;
+  const prev =
+    isCompositeState(previousState) &&
+    (previousState.target === undefined || previousState.target === target)
+      ? previousState
+      : undefined;
   // Baseline (first run) or unchanged composite: advance the cursor, emit
   // nothing. A change emits the current composite snapshot — never a diff.
   if (prev === undefined || prev.composite === rendered) {
@@ -996,11 +1023,24 @@ const source: ObservationSource = {
       );
     }
 
-    const prev =
+    // `status-code` state holds no body, so it is not comparable with a
+    // body-diffing strategy's state; the two body strategies are.
+    const target = targetIdentity([
+      url,
+      method ?? 'GET',
+      explicitStrategy === 'status-code',
+      collection ?? null,
+    ]);
+    const stored =
       context.previousState &&
       typeof context.previousState === 'object' &&
       !Array.isArray(context.previousState)
         ? (context.previousState as CachedResponse)
+        : undefined;
+    // State saved for a different target is not a baseline for this one.
+    const prev =
+      stored?.target === undefined || stored.target === target
+        ? stored
         : undefined;
 
     // ---- json-diff on a non-JSON body → warning (issue #219, #230) --------------
@@ -1040,11 +1080,12 @@ const source: ObservationSource = {
         body,
         status: status,
         keyedSnapshot: result.snapshot,
+        target,
       };
       return { observations: result.observations, nextState: curr };
     }
 
-    const curr: CachedResponse = { body, status: status };
+    const curr: CachedResponse = { body, status: status, target };
     const warningFields = warnings.length > 0 ? { warnings } : {};
 
     if (prev !== undefined && hasChanged(changeDetection, prev, curr)) {

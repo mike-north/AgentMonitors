@@ -1082,6 +1082,14 @@ against `context.previousState` and emit an observation only when `hasChanged` r
 
 A **non-2xx** response is not a valid baseline for body-diffing strategies — see §4.8.
 
+**A baseline belongs to one target** (_current_, issue #890). `nextState` also records a digest of
+what is watched: `url`, `method`, whether the strategy is `status-code` (which stores no body), and
+the `collection` block; in composite mode (§2.6), `method` and the parts' ids and URLs. When it
+differs, the next successful call takes a new baseline and emits nothing. `auth`, `headers` and
+`timeout` are not part of it, so rotating a credential does not discard a change; a token carried in
+the URL itself is part of the URL. State saved before the digest was recorded is compared as before,
+and records it. Verified: `plugins/source-api-poll/src/index.test.ts`, "editing what is watched".
+
 ### 4.8 Non-2xx responses → errored observation
 
 A non-2xx HTTP response (e.g. a `401` from a missing/invalid bearer token, a `403`, a `404`, a `500`
@@ -1940,6 +1948,13 @@ Mirrors `api-poll` (§4.4–4.5):
 `command-poll` declares `stateful: true` (PP6). The first successful execution stores
 `{ stdout, exitCode }` as `nextState` and emits nothing; subsequent executions diff against
 `context.previousState` under the configured strategy.
+
+**A baseline belongs to one command** (_current_, issue #890). The state also records a digest of
+`command`, `cwd` as configured and the `collection` block. When it differs, the next successful run
+takes a new baseline and reports no output change; the health edges of §11.5 are unaffected. `env` is
+not part of it, because its values are never persisted (§11.1). State saved before the digest was
+recorded is compared as before, and records it. Verified:
+`plugins/source-command-poll/src/index.test.ts`, "editing what is watched".
 
 ### 11.5 Failure semantics (fail-open as a health signal)
 

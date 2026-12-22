@@ -2346,3 +2346,93 @@ When the document changes, act on it.
     });
   });
 });
+
+describe('source-api-poll: editing what is watched (003 §4.5, issue #890)', () => {
+  const now = new Date('2026-01-01T00:00:00Z');
+
+  function serve(bodies: Record<string, string>): void {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        Promise.resolve({
+          status: 200,
+          text: () => Promise.resolve(bodies[url] ?? ''),
+        }),
+      ),
+    );
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  async function observeEdit(
+    before: Record<string, unknown>,
+    after: Record<string, unknown>,
+  ) {
+    const first = await source.observe(before, { now });
+    return source.observe(after, { now, previousState: first.nextState });
+  }
+
+  it('baselines silently when the URL changes', async () => {
+    serve({ 'https://x.test/a': 'A', 'https://x.test/b': 'B' });
+
+    const result = await observeEdit(
+      { url: 'https://x.test/a' },
+      { url: 'https://x.test/b' },
+    );
+
+    expect(result.observations).toEqual([]);
+  });
+
+  it('baselines silently when status-code becomes a body strategy', async () => {
+    serve({ 'https://x.test/a': 'A' });
+
+    const result = await observeEdit(
+      {
+        url: 'https://x.test/a',
+        'change-detection': { strategy: 'status-code' },
+      },
+      {
+        url: 'https://x.test/a',
+        'change-detection': { strategy: 'text-diff' },
+      },
+    );
+
+    expect(result.observations).toEqual([]);
+  });
+
+  it('baselines silently when composite parts change', async () => {
+    serve({ 'https://x.test/a': 'A', 'https://x.test/b': 'B' });
+    const config = (url: string) => ({
+      'change-detection': {
+        composite: { 'object-key': 'all', parts: [{ id: 'p', url }] },
+      },
+    });
+
+    const result = await observeEdit(
+      config('https://x.test/a'),
+      config('https://x.test/b'),
+    );
+
+    expect(result.observations).toEqual([]);
+  });
+
+  it.each([
+    ['unchanged body', 'A', 0],
+    ['changed body', 'B', 1],
+  ])(
+    'compares state saved without a target as before: %s',
+    async (_label, body, expected) => {
+      serve({ 'https://x.test/a': body });
+
+      const result = await source.observe(
+        { url: 'https://x.test/a' },
+        { now, previousState: { body: 'A', status: 200 } },
+      );
+
+      expect(result.observations).toHaveLength(expected);
+      expect(result.nextState).toHaveProperty('target', expect.any(String));
+    },
+  );
+});
