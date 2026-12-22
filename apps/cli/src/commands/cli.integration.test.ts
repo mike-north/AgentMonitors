@@ -6633,6 +6633,66 @@ Handle it.
     );
   });
 
+  it('keeps a never-observed monitor failing when a session is open with no daemon', () => {
+    const dir = path.join(tempDir, 'doctor-pending-lead');
+    const monitorsRoot = path.join(dir, '.claude', 'monitors');
+    writeDoctorMonitor(monitorsRoot, 'newyear', NEVER_DUE_SCHEDULE);
+    writeLocalState(dir, { enabled: true });
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      AGENTMONITORS_SOCKET: doctorSocket('pending-lead'),
+    };
+    const open = runWithEnv(
+      [
+        'session',
+        'open',
+        '--host-session-id',
+        'doctor-pending-lead',
+        '--role',
+        'lead',
+        '--workspace',
+        dir,
+      ],
+      env,
+      dir,
+    );
+    expect(open.exitCode).toBe(0);
+
+    const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toContain('✗ monitor:newyear: never observed');
+    expect(result.stdout).not.toContain('Nothing is wrong yet');
+  });
+
+  it('says nothing is being delivered when a daemon runs with no session, and flags warnings', async () => {
+    const dir = path.join(tempDir, 'doctor-verdict-no-lead');
+    const monitorsRoot = path.join(dir, '.claude', 'monitors');
+    writeDoctorMonitor(monitorsRoot, 'heartbeat', FIRING_SCHEDULE);
+    writeLocalState(dir, { enabled: true });
+    const socketPath = doctorSocket('no-lead');
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      AGENTMONITORS_SOCKET: socketPath,
+    };
+    runWithEnv(['daemon', 'once', monitorsRoot, '--workspace', dir], env, dir);
+
+    const daemon = await startDaemon(monitorsRoot, dir, env, socketPath);
+    try {
+      const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+
+      expect(result.exitCode).toBe(0);
+      // The scratch database lives under the temporary directory.
+      expect(result.stdout).toContain('Warning [database-temporary]');
+      expect(result.stdout.trimEnd().split('\n').at(-1)).toBe(
+        'Verdict: ✓ No problems found, but nothing is being delivered: no agent session is open. Review the warnings above.',
+      );
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
+  }, 30_000);
+
   it('ends with a verdict naming the failed checks', () => {
     const dir = path.join(tempDir, 'doctor-verdict-failed');
     mkdirSync(dir, { recursive: true });
@@ -6696,6 +6756,9 @@ Handle it.
       expect(result.stdout).toContain('source=schedule');
       expect(result.stdout).not.toContain('never observed');
       expect(result.stdout).toMatch(/Summary: \d+ passed, 0 failed/);
+      expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(
+        /^Verdict: ✓ No problems found, but delivery is not active yet/,
+      );
     } finally {
       daemon.stop();
       await daemon.waitForExit();

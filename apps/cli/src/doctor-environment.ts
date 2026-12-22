@@ -114,8 +114,10 @@ function shellRedirect(
     }
     assignments.set(key, assignment[2] ?? assignment[3] ?? assignment[4] ?? '');
   }
-  if (resolvePathIdentity(target, input.realpath) !== binary) {
-    return `forwards to ${target} instead of ${binary}`;
+  const targetReal = resolvePathIdentity(target, input.realpath);
+  const delegated = launcherTarget(targetReal, input);
+  if (targetReal !== binary && delegated !== binary) {
+    return `forwards to ${target}${delegated ? `, which runs ${delegated},` : ''} instead of ${binary}`;
   }
   const overrides = [
     'HOME',

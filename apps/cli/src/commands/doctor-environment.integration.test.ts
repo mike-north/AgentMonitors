@@ -121,7 +121,30 @@ it('accepts the published launcher and flags one that runs another CLI (issue #8
     );
   };
 
+  // A shell wrapper that execs the published launcher is judged the same way.
+  const wrap = (name: string) => {
+    const bin = path.join(root, `${name}-shell`);
+    mkdirSync(bin);
+    const entry = path.join(
+      root,
+      name,
+      'lib/node_modules/agentmonitors/bin/agentmonitors.cjs',
+    );
+    writeFileSync(
+      path.join(bin, 'agentmonitors'),
+      `#!/bin/sh\nexec "${process.execPath}" "${entry}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    return bin;
+  };
+
   expect(findings(matching.bin)).toEqual([]);
+  expect(findings(wrap('matching'))).toEqual([]);
+  expect(findings(wrap('other'))).toEqual([
+    expect.objectContaining({
+      detail: expect.stringContaining('which runs'),
+    }),
+  ]);
   expect(findings(other.bin)).toEqual([
     expect.objectContaining({
       detail: expect.stringContaining(
@@ -129,7 +152,7 @@ it('accepts the published launcher and flags one that runs another CLI (issue #8
       ),
     }),
   ]);
-});
+}, 30_000);
 
 it('diagnoses an uncreatable data root without creating state (issue #799)', ({
   onTestFinished,

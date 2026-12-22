@@ -147,8 +147,9 @@ const NEVER_OBSERVED_REMEDIATION =
   'The daemon has not observed this monitor yet. Start it with `agentmonitors daemon run` (or wait for the next tick), then check `agentmonitors monitor history <id>`; `agentmonitors monitor test <path>` dry-runs it now.';
 
 /**
- * With no daemon to observe it, a monitor without history is pending, not
- * broken. A running daemon that has not observed it stays a failure.
+ * With no daemon to observe it and no agent session waiting on one, a monitor
+ * without history is pending, not broken. A running daemon that has not
+ * observed it, or an open session with no daemon, stays a failure.
  */
 function pendingObservationRemediation(monitorId: string): string {
   return `Nothing is wrong yet. Start the daemon with \`agentmonitors daemon run\` (or open a Claude Code session), then check \`agentmonitors monitor history ${monitorId}\`; \`agentmonitors monitor test <path>\` dry-runs it now.`;
@@ -555,7 +556,11 @@ function buildChecks(
         detail: `materialization retry pending  ${rollup}`,
         remediation: `Inspect this monitor with \`${explainCommand(report, monitor.id)}\` and investigate the retained work before advancing source state. This command diagnoses retained work; it does not retry it.`,
       });
-    } else if (monitor.neverObserved && !daemonRunning) {
+    } else if (
+      monitor.neverObserved &&
+      !daemonRunning &&
+      !hasActiveLeadSession
+    ) {
       checks.push({
         name,
         status: 'idle',
