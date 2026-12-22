@@ -5728,7 +5728,11 @@ export class AgentMonitorRuntime {
             workspacePath,
           );
           expectedSourceState = sourceStateToken(sourceState);
-          precedingWork = this.admittedWork(monitor.id, notifyState);
+          precedingWork = this.admittedWork(
+            monitor.id,
+            workspacePath,
+            notifyState,
+          );
           return (now) =>
             source.observe(watchConfig(current.frontmatter.watch), {
               previousState: sourceState,
@@ -6404,7 +6408,11 @@ export class AgentMonitorRuntime {
       );
       const preceding =
         options.precedingWork ??
-        this.admittedWork(monitor.id, monitorState.notifyState);
+        this.admittedWork(
+          monitor.id,
+          options.workspacePath,
+          monitorState.notifyState,
+        );
       const dispatch = this.dispatchNotify(
         monitor,
         admittedObservations.map((observation) =>
@@ -7829,12 +7837,17 @@ export class AgentMonitorRuntime {
    */
   private admittedWork(
     monitorId: string,
+    workspacePath: string,
     notifyState: NotifyRuntimeState,
   ): PrecedingWork {
     const heldMs = new Map<string, number>();
     for (const envelope of [
       ...(notifyState.pendingDebounce?.observations ?? []),
       ...(notifyState.pendingRollup?.observations ?? []),
+      // A watched source can yield while earlier work waits for a retry.
+      ...this.store
+        .listMaterializationRetries({ monitorId, workspacePath })
+        .map((retry) => retry.envelope),
     ]) {
       const key = envelope.observation.objectKey ?? monitorId;
       const observedMs = new Date(envelope.observedAt).getTime();

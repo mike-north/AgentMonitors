@@ -7,5 +7,5 @@ observation is in the future are capped at one window from now. A retry deadline
 backoff is due, and a high event acquired in the future is settled. §2.2's
 one-acquisition-per-minute rule now covers corrections of up to a minute; after a larger step an
 earlier minute can acquire again. An observation made after the step takes the time of its
-object's latest observation that was stored or held when its poll started, so the newest state stays
+object's latest observation that was stored, held or retained for a retry when its poll started, so the newest state stays
 last for `net` endpoints, cursors and listings, however long the poll takes.

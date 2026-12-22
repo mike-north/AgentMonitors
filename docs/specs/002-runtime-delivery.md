@@ -516,10 +516,10 @@ later insertion with an earlier observation timestamp does not displace a newer-
 endpoint, unless the system clock stepped back.
 
 Everything the monitor had stored or held when a poll started was observed before that poll, whatever the
-clock says. So when a poll starts, the runtime notes the last stored event and the held observations. If one
-of them, for the same object, has a later observation time than the poll's start, the clock stepped back
+clock says. So when a poll starts, the runtime notes the last stored event and the observations held or
+retained for a retry (§2.7). If one of them, for the same object, has a later observation time than the poll's start, the clock stepped back
 (§2.1), and the new observation **MUST** take that later time as its observation time. Its event then orders
-after the earlier one by sequence. A watched batch is compared with everything stored or held when it is
+after the earlier one by sequence. A watched batch is compared with everything stored, held or retained when it is
 admitted. The time is set at admission, so it survives a hold (§4), a restart and a retained retry (§2.7), and
 a policy-edit drain (§4.6) orders held observations by it. `acquired_at_ms` keeps the clock's own reading, and
 notify deadlines use the clock, never the raised time. Work that another process stores or holds while a slow
@@ -529,7 +529,7 @@ time changes.
 For example, state A is observed at 09:00:00, the clock steps back five seconds, and the next poll starts at
 08:59:55 and returns state B at 09:00:03. Both events have `created_at` 09:00:00, B is the `net` endpoint, and
 the next delta starts from B. `runtime/clock-step-back.test.ts` checks fast and slow polls under both baseline
-strategies, a restart during the hold, a retained retry, a watched monitor, and an overtaken slow poll.
+strategies, a restart during the hold, a retained retry, a watched monitor with and without retained work, and an overtaken slow poll.
 
 Public event IDs and the ordering-related `MonitorEventRecord` fields are unchanged;
 the record also carries the separate acquisition field described in §9.1.

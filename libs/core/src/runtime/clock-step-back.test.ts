@@ -473,57 +473,129 @@ describe('event order after the clock steps back', () => {
     ]);
   });
 
-  it('keeps the newest state of a watched monitor last', async () => {
-    define('urgency: normal\n');
-    const waiting: ((state: string) => void)[] = [];
-    const registry = new SourceRegistry();
-    registry.register({
-      name: 'fixture',
-      scopeSchema: { type: 'object' },
-      observe: () => Promise.resolve({ observations: [] }),
-      async *watch(_config, { signal }) {
-        while (!signal?.aborted) {
-          const state = await new Promise<string>((resolve) => {
-            waiting.push(resolve);
-            signal?.addEventListener('abort', () => {
-              resolve('stopped');
+  describe('with a watched monitor', () => {
+    /** Watch one object; `send` yields a state once the source is pulled. */
+    async function watched(frontmatter = 'urgency: normal\n') {
+      define(frontmatter);
+      const waiting: ((state: string) => void)[] = [];
+      const registry = new SourceRegistry();
+      registry.register({
+        name: 'fixture',
+        scopeSchema: { type: 'object' },
+        observe: () => Promise.resolve({ observations: [] }),
+        async *watch(_config, { signal }) {
+          while (!signal?.aborted) {
+            const state = await new Promise<string>((resolve) => {
+              waiting.push(resolve);
+              signal?.addEventListener('abort', () => {
+                resolve('stopped');
+              });
             });
-          });
-          yield { observations: [observed(state)] };
-        }
-      },
-    });
-    const store = new RuntimeStore(createDb(path.join(workspace, 'watch.db')));
-    const runtime = new AgentMonitorRuntime(store, registry, []);
-    const handle = await runtime.watchMonitors(monitors, workspace);
-    const change = async (state: string, stored: number) => {
-      await vi.waitFor(() => {
-        expect(waiting).toHaveLength(1);
+            yield { observations: [observed(state)] };
+          }
+        },
       });
-      waiting.shift()?.(state);
-      await vi.waitFor(() => {
-        expect(store.listEvents()).toHaveLength(stored);
-      });
-    };
-    try {
-      await change('v1', 1);
-      stepClock(-5 * SECOND);
-      await change('v2', 2);
-      expect(
-        store
-          .listEvents()
-          .map(({ title, createdAt, acquiredAt }) => [
-            title,
-            createdAt.toISOString(),
-            acquiredAt?.toISOString().slice(0, 19),
-          ]),
-      ).toEqual([
-        ['v2', '2026-06-01T09:00:00.000Z', '2026-06-01T08:59:55'],
-        ['v1', '2026-06-01T09:00:00.000Z', undefined],
-      ]);
-    } finally {
-      await handle.stop();
+      const store = new RuntimeStore(
+        createDb(path.join(workspace, 'watch.db')),
+      );
+      const runtime = new AgentMonitorRuntime(store, registry, []);
+      const handle = await runtime.watchMonitors(monitors, workspace);
+      const send = async (state: string) => {
+        await vi.waitFor(() => {
+          expect(waiting).toHaveLength(1);
+        });
+        waiting.shift()?.(state);
+      };
+      const stored = (count: number) =>
+        vi.waitFor(() => {
+          expect(store.listEvents()).toHaveLength(count);
+        });
+      const tick = () => runtime.tick(monitors, workspace);
+      return { store, handle, send, stored, tick };
     }
+
+    it('keeps the newest state last', async () => {
+      const { store, handle, send, stored } = await watched();
+      try {
+        await send('v1');
+        await stored(1);
+        stepClock(-5 * SECOND);
+        await send('v2');
+        await stored(2);
+        expect(
+          store
+            .listEvents()
+            .map(({ title, createdAt, acquiredAt }) => [
+              title,
+              createdAt.toISOString(),
+              acquiredAt?.toISOString().slice(0, 19),
+            ]),
+        ).toEqual([
+          ['v2', '2026-06-01T09:00:00.000Z', '2026-06-01T08:59:55'],
+          ['v1', '2026-06-01T09:00:00.000Z', undefined],
+        ]);
+      } finally {
+        await handle.stop();
+      }
+    });
+
+    it('orders a new state after one retained while the source was pulled', async () => {
+      // Real dates, as above: the retained state moves ahead of the clock.
+      vi.useRealTimers();
+      const { store, handle, send, tick } = await watched(
+        'urgency: normal\nnotify:\n  strategy: debounce\n  settle-for: 1s\n',
+      );
+      const db = storeWriter(store);
+      const held = (state: string) =>
+        vi.waitFor(() => {
+          expect(
+            store
+              .getMonitorState('m', workspace)
+              .notifyState.pendingDebounce?.observations.map(
+                ({ observation }) => observation.title,
+              ),
+          ).toEqual([state]);
+        });
+      const retained = () => store.listMaterializationRetries();
+      try {
+        await send('v1');
+        await held('v1');
+        db.exec(
+          "CREATE TRIGGER fault BEFORE INSERT ON monitor_events BEGIN SELECT RAISE(ABORT, 'fault'); END",
+        );
+        await vi.waitFor(
+          async () => {
+            await tick();
+            expect(retained()).toHaveLength(1);
+          },
+          { timeout: 4 * SECOND, interval: 100 },
+        );
+        const v1At = new Date(
+          (Math.floor(Date.now() / SECOND) + 60) * SECOND,
+        ).toISOString();
+        db.prepare(
+          "UPDATE materialization_retry_outbox SET envelope = json_set(envelope, '$.observedAt', ?)",
+        ).run(v1At);
+        db.exec('DROP TRIGGER fault');
+
+        await send('v2');
+        await held('v2');
+        db.exec('UPDATE materialization_retry_outbox SET next_attempt_at = 0');
+        await vi.waitFor(
+          async () => {
+            await tick();
+            expect(store.listEvents()).toHaveLength(2);
+          },
+          { timeout: 4 * SECOND, interval: 100 },
+        );
+        expect(times(store)).toEqual([
+          ['v2', v1At],
+          ['v1', v1At],
+        ]);
+      } finally {
+        await handle.stop();
+      }
+    });
   });
 
   it('leaves a slow poll that a newer poll overtook at its own time', async () => {
