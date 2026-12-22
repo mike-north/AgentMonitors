@@ -371,7 +371,8 @@ Answers "is my monitoring working, and if not, where?" in one command: `project-
 `monitors-directory` → `monitors-valid` → `daemon-reachable` → `lead-session` → one
 `monitor:<id>` rollup line per discovered monitor → `codex-workspace-hooks` → `transport:hook` →
 `transport:channel` → `delivery-verdict`. Diagnoses only — never mutates state, and never needs a
-running daemon (it reads the persisted store; when a daemon is up it also asks it over the socket).
+running daemon (it asks the daemon over the socket when one is up, and otherwise reads the persisted
+store).
 Exits `1` when any check fails; idle and skipped checks do not fail the run.
 
 ---
@@ -713,13 +714,16 @@ for the target contract.
 | -------------------------------------- | ----------- | -------------------------------------------------------- |
 | Success                               | `0`          | —                                                        |
 | Validation/argument error             | `1`          | stderr (text) or stdout (`{ "error": "..." }` in JSON) |
-| Daemon socket unavailable / timeout   | `1`          | stderr                                                   |
+| Daemon not reachable                  | `1`          | stderr                                                   |
+| Daemon got the request but no reply   | `3`          | stderr                                                   |
 | Unknown source / parse failure        | `1`          | stderr or JSON error                                     |
 | Placeholder command invoked           | `1`          | stderr                                                   |
 
 The hook entry points (`hook deliver`, `session start`, `session end`, and `hook session-start` /
 `session-end` / `pre-compact` / `post-compact`) are the exception — they **always** exit `0` so a
-failure there can never block the host. All other commands set `process.exitCode = 1` rather than
+failure there can never block the host. When no daemon is running, `session open|close|list` and
+`events ack|list` use the workspace's saved data instead and can still exit `0`. Exit `3` means the
+request may have been applied, so check before you run it again. All other commands set `process.exitCode = 1` rather than
 calling `process.exit(1)`, so in-flight async work and cleanup handlers still complete. The daemon
 socket timeout is 2000 ms (`callDaemon()`); the reachability ping (`doctor`'s
 `daemon-reachable` check, `daemon status`) uses 500 ms.

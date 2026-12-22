@@ -144,8 +144,8 @@ turn-boundary (§9). None of the three is derivable from the others.
 ### 1.1.4 Shape: deterministic derived facts
 
 > **Status: current (G15).** This section is **current** behavior. Derived facts are computed only
-> when the monitor also declares `shape.render: rendered`. Each rule is evaluated once per
-> observation over the whole snapshot, and the artifact lists the names of the rules that held;
+> when the monitor also declares `shape.render: rendered`. Each rule is evaluated over
+> the observation's whole snapshot, and the artifact lists the names of the rules that held;
 > per-item markers, as in the example below, are **target**. It details the
 > **Shape** stage of [§1.1.1](#111-the-locked-stage-order): the deterministic computation the runtime
 > performs on a shared, post-Compose snapshot **before** Pace and **before** Diff. It is on the
@@ -224,8 +224,8 @@ Rules for the derived-facts step:
 > this names the artifact that `snapshotText` becomes once Shape renders it.
 >
 > Verified: `libs/core/src/runtime/shape.ts` (`renderArtifact` — byte-stable, sorted keys, facts in
-> authored order) and `libs/core/src/runtime/diff.ts` (`renderShapeArtifact`); when `shape` is
-> declared, `renderObservationEvent()` (`libs/core/src/runtime/service.ts`) diffs the rendered artifact, not
+> authored order) and `libs/core/src/runtime/diff.ts` (`renderShapeArtifact`); when `shape.render: rendered`
+> is declared, `renderObservationEvent()` (`libs/core/src/runtime/service.ts`) diffs the rendered artifact, not
 > the raw source. Proven by `libs/core/src/runtime/shape.test.ts` (same shaped state → byte-identical
 > artifact → no phantom diff; one crossed threshold → exactly one added `revealed` line) and
 > `libs/core/src/runtime/shape-stage.test.ts` (the same, end-to-end through a runtime tick: identical
@@ -281,7 +281,7 @@ Rules for the render-then-diff step:
 ### 1.1.6 Author-declared payload form
 
 > **Status: current (G15).** This section is **current** behavior, with one exception: declaring
-> `artifact` or `rendered` changes nothing at runtime. Delivering an artifact handle is **target**,
+> `artifact` or `rendered` does not change what is delivered. Delivering an artifact handle is **target**,
 > and the rendered artifact comes from `shape.render: rendered` (§1.1.5). It names the
 > **payload form** an author declares for a monitor — the form the shaped/diffed output takes when it
 > is delivered — and the deterministic transform surface that produces a `structured` payload.
@@ -301,7 +301,7 @@ Rules for the render-then-diff step:
 > gate suppresses; a malformed transform fails validation) and
 > `libs/core/src/runtime/shape-stage.test.ts` (the `structured`/`jq` reshape and `cel`-gate
 > suppression end-to-end through a tick). The optional **Interpret** stage that `prose` invokes
-> remains **target** ([§1.1.8](#118-interpret-a-cheap-agentic-digest-via-the-users-own-ai-tool), G14).
+> is specified in [§1.1.8](#118-interpret-a-cheap-agentic-digest-via-the-users-own-ai-tool) (G14).
 
 A monitor's author **MAY** declare the **payload form** — the shape of what the Shape/Deliver pipeline
 hands the recipient. The four forms are:
@@ -1886,7 +1886,8 @@ Rows written through the removed `InboxService` API stay in the archive with the
 lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
 
 Migration 5 adds `registered_at` and `closed_at` to `agent_sessions`, so the daemon can order
-session registration and end itself ([§6.1](#61-session-identity)).
+session registration and end itself ([§6.1](#61-session-identity)). It sets `closed_at` on sessions
+that are already `dormant`, so a late hook cannot reactivate them.
 
 Migration 6 appends the host-process evidence columns of [§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)
 to `agent_sessions` (`host_process_kind`, `host_process_pid`, `host_process_start_time`,
@@ -2611,7 +2612,7 @@ because the batch stores the whole definition snapshot with each observation.
 
 This holds because of how the runtime is built, not because of a special case:
 
-- `renderObservationEvent` writes `urgency`, `title` and `body` onto the `monitor_events` row from the
+- `renderObservationEvent` sets the `monitor_events` row's `urgency`, `title` and `body` from the
   observation's stored definition snapshot, and no code path updates those columns afterwards.
 - Every delivery surface (the `turn-interruptible`/`turn-idle`/`post-compact` claims, the hook and
   channel renderers, hook state, `events` output) renders the stored row, its stored digests and its
@@ -3351,7 +3352,7 @@ The CLI exposes two operational modes for the runtime:
 
 `agentmonitors daemon once [monitorsDir]` creates a local `AgentMonitorRuntime` in-process and calls `runtime.tick()` once without starting a socket server. It does not go through the daemon IPC socket.
 
-In `text` format the command prints `Evaluated N monitor(s), emitted M event(s).`. When the tick has one or more errored observations (§2.5), the trailing period is replaced by `, K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — so a broken source is visible without any verbose flag. When `K` is zero no errored lines are added (the genuine no-change case stays clean — the command must not "cry wolf"). Skipped monitors are reported too (issue #152): monitors not yet due add ` (N not yet due — next due in Xs)` to the summary line, and a monitor skipped for invalid source config or waiting for a matching cron minute gets its own indented line. In `json` format the full `RuntimeTickResult`, including `erroredObservations`, is printed verbatim.
+In `text` format the command prints `Evaluated N monitor(s), emitted M event(s).`. When the tick has one or more errored observations (§2.5), the trailing period is replaced by `, K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — so a broken source is visible without any verbose flag. When `K` is zero no errored lines are added (the genuine no-change case stays clean — the command must not "cry wolf"). Skipped monitors are reported too (issue #152): monitors not yet due add ` (N not yet due — next due in Xs)` to the summary line, and a monitor skipped for invalid source config or an invalid `cadence`, or waiting for a matching cron minute, gets its own indented line. In `json` format the full `RuntimeTickResult`, including `erroredObservations`, is printed verbatim.
 
 _Current:_ `daemon once --force` passes `{ force: true }` to `runtime.tick()` (`RuntimeTickOptions`, issue #801). A forced tick treats every monitor's cadence (§2.1) as due — an interval that has not elapsed and a cron window that has not opened are both ignored — and releases each evaluated monitor's held debounce batch (§4.1), including observations the same tick adds or a retained poll result it resumes, instead of holding it until `dueAt`; a watched monitor's held batch is released by the same tick's deadline check. It changes nothing else: the acquisition is still reserved and recorded, so the next unforced tick waits a full interval from the forced one (for cron cadence, the current minute's window counts as consumed); a source dispatch still in flight in another process is not overlapped, and that monitor is reported as skipped with its held batch left to its own deadline; rollup windows (§4.4) and throttle suppression keep their own timing; and held work is not released for a monitor whose config is rejected or whose observe() fails. `daemon run` never forces.
 
@@ -3368,7 +3369,7 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 5. Handles `SIGINT` and `SIGTERM` to stop cleanly
 6. Refuses to start if the socket is already in use (another daemon is running)
 
-**Tick logging:** after each tick the loop logs a line when the tick emitted events, had one or more errored observations (§2.5), **or** skipped a monitor for invalid source config; a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
+**Tick logging:** after each tick the loop logs a line when the tick emitted events, had one or more errored observations (§2.5), **or** skipped a monitor for invalid source config or an invalid `cadence`; a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
 
 **Idle reaping:** after each tick the daemon counts sessions with `status === 'active'` in its
 workspace. The first check with zero active sessions and no attached channel starts the idle

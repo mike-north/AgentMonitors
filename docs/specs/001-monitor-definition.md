@@ -274,7 +274,7 @@ notify:
 
 **Interaction with observation cadence (current, except the tooling hint):** a `rollup` monitor does **not** need to observe
 at low latency — if delivery is once daily there is no benefit to polling every 30 seconds. Authors
-**SHOULD** pair a `rollup` notify with a relaxed `watch.interval` (e.g. `1h`), which reduces both
+**SHOULD** pair a `rollup` notify with a relaxed `cadence.interval` (e.g. `1h`), which reduces both
 observation cost and token cost without changing the delivery outcome. The runtime **MUST NOT**
 enforce this coupling — relaxing cadence remains the author's choice — but tooling **SHOULD** surface
 a hint when a rollup monitor's `interval` is set tighter than its delivery window (_target_: no command

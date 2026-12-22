@@ -335,7 +335,9 @@ Interpret → Deliver → [React]`:
   - Session liveness by host process, with suspension and resume
     ([002 §6.3](./002-runtime-delivery.md), [007 §4.4](./007-agent-facing-interaction.md)), in effect
     on verified host surfaces.
-  - An explicit disposition for held work ([002 §6.4](./002-runtime-delivery.md)) — shipped.
+  - An explicit disposition for held work ([002 §6.4](./002-runtime-delivery.md)) — shipped for
+    cancellation, explicit end and inactivity retirement; the suspension and expiry rules stay inert
+    until a surface is verified.
 - **Governs:** [002](./002-runtime-delivery.md) §6.3, §6.4, §7.1; [007](./007-agent-facing-interaction.md) §4.4;
   [005](./005-cli-reference.md) doctor; PP1, SP4 ([000](./000-principles.md)).
 - **Files (anticipated):**

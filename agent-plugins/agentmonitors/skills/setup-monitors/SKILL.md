@@ -315,7 +315,8 @@ agentmonitors monitor test .claude/monitors/<id>/MONITOR.md
 touch docs/scratch-verify.txt
 git add docs/scratch-verify.txt
 git commit -m "verify incoming-changes monitor" --no-gpg-sign
-# The commit itself advances the ref.
+# The commit itself advances the ref when the monitor tracks the checked-out branch (the default,
+# HEAD). If watch.branch names another ref, such as origin/main, update that ref (e.g. fetch).
 ```
 
 ## Debug Loop

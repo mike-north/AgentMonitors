@@ -741,8 +741,9 @@ then restore the real cron afterward. `agentmonitors monitor test <path>` confir
 parses. No baseline race here — just make sure the cron is set *before* starting the daemon, so
 its first eligible tick can catch the matching minute.
 
-**`incoming-changes`** — advance the tracked ref by committing to a watched path (the commit itself
-advances it):
+**`incoming-changes`** — advance the tracked ref by committing to a watched path. The commit itself
+advances it when the monitor tracks the checked-out branch (the default, `HEAD`); if `watch.branch`
+names another ref, such as `origin/main`, update that ref (e.g. `git fetch`):
 
 ```bash
 touch docs/scratch-verify.txt

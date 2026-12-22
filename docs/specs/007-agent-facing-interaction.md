@@ -219,8 +219,9 @@ validate` ([004 §2.2](./004-validation-testing.md)), so an ephemeral monitor ca
   observation that carries its own `body` overrides it (`observation.body ?? monitor.instructions`),
   so the reminder arrives with the agent's own instruction attached unless the source supplied a more
   specific body;
-- **MUST** bind to a resolved AgentMon session (the declaring session, resolved by the adapter's
-  session-identity mechanism, [006 §11](./006-agent-integration.md)); an unbindable declaration
+- **MUST** bind to a resolved AgentMon session (the declaring session, named explicitly with
+  `watch declare --session`; resolving it through the adapter's session-identity mechanism,
+  [006 §11](./006-agent-integration.md), is _target_); an unbindable declaration
   **MUST** be rejected, not silently made global. The bound session **MUST** be a **lead** session:
   projection delivers to lead sessions only (§4.6, [002 §6](./002-runtime-delivery.md)), so a binding
   to a subagent session would observe forever but never deliver — a silently-dead watch. A declaration

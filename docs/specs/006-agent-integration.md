@@ -31,13 +31,13 @@ can use (PP4, AP1, AP6).
 
 ### Principles satisfied
 
-| Section                                 | Principles         |
-| --------------------------------------- | ------------------ |
-| Transport seam & contract               | PP4, AP1, AP3, AP6 |
-| Hook-state transport (current)          | PP4, AP1, BP2      |
-| Channel transport (current)             | PP4, BP2, NP-CH    |
-| Availability & fallback                 | PP7, NP-CH         |
-| Multi-host adapter matrix (§11, target) | PP4, AP3, AP6, NP5 |
+| Section                                           | Principles         |
+| ------------------------------------------------- | ------------------ |
+| Transport seam & contract                         | PP4, AP1, AP3, AP6 |
+| Hook-state transport (current)                    | PP4, AP1, BP2      |
+| Channel transport (current)                       | PP4, BP2, NP-CH    |
+| Availability & fallback                           | PP7, NP-CH         |
+| Multi-host adapter matrix (§11, current / target) | PP4, AP3, AP6, NP5 |
 
 > **NP-CH (non-property, this doc):** AgentMon does **not** require Claude Code channels. Channels
 > are a research-preview, version-gated, org-gated MCP surface (see §6). A transport that may be

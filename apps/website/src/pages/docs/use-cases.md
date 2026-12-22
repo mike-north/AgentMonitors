@@ -93,9 +93,6 @@ that needs immediate attention before the standup.
 Take Case B forward. At each step the author adds **one block** — the original lines are
 untouched:
 
-The `when:`, `deliver:`, and `until:` blocks are not implemented: the runtime does not act on
-them. Of the rows below, only urgency works today.
-
 | Friction the author hits | What is revealed | Block |
 |---|---|---|
 | "It fires on trivial whitespace churn" | Event filtering | `when:` |
@@ -103,6 +100,9 @@ them. Of the rows below, only urgency works today.
 | "For a careful review I need full before/after" | Point-in-time snapshots | `deliver:` |
 | "This actually has to get reconciled, reliably" | Reliable reaction | `until:` |
 | "Interrupt me now vs. whenever" | Urgency | top-level field |
+
+The `when:`, `deliver:`, and `until:` blocks are not implemented: the runtime does not act on
+them. Of the rows above, only urgency works today.
 
 The power user version of Case B, fully annotated:
 

@@ -824,7 +824,7 @@ each grace-period reading.
 (before then, the read at its exit confirms every member), a member that forks and exits between
 two consecutive readings (one tracking interval plus one read, which grows under load up to the 5 s `ps` cap), while no other
 confirmed member is alive, leaves the group to a process no reading confirmed; the next step
-abstains. For `command-poll` on macOS/Linux that process is still bounded: the §3.3 watchdog is
+abstains, so the daemon's escalation misses that process. For `command-poll` on macOS/Linux it is still bounded: the §3.3 watchdog is
 in the same group and signals it independently at the same deadline and grace. This needs no pid reuse
 and is reproducible with ordinary processes, for example `trap '' TERM; sleep 2; sleep 30 &
 exit 0` run as the only surviving member. Without tracking (a caller that does not request it),
@@ -853,8 +853,8 @@ Keep this table current when a signal site is added.
 | `daemon stop`                                                                                                                                                                                                                                                                                                                                                                                | none sent: an IPC request; the daemon exits itself                                               | —                                                                                                                                                                                                                                                                   | not a signal site                                                                                                                                                 |
 
 Classified as not signal sends: `process.kill(pid, 0)` liveness probes (the lock-owner check in
-`apps/cli/src/daemon-ipc.ts`, `apps/cli/src/transport-heartbeat.ts` and
-`libs/core/src/runtime/service.ts`; signal 0 delivers nothing), `process.on('SIGTERM' | 'SIGINT')`
+`apps/cli/src/daemon-ipc.ts`, the heartbeat check in `apps/cli/src/transport-heartbeat.ts` and
+the source-dispatcher check in `libs/core/src/runtime/service.ts`; signal 0 delivers nothing), `process.on('SIGTERM' | 'SIGINT')`
 handlers (receiving, not sending), and test fixtures under `apps/cli/src/commands/fixtures/`
 (test support, not shipped behavior). The restart sweep uses the recorded-process gate; `gc` (#426) remains target and MUST use the same gate when it lands.
 `libs/core/src/process/signal-inventory.test.ts` guards the sweep inventory and gate disposition.

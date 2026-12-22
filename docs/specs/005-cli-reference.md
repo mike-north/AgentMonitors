@@ -102,9 +102,10 @@ directly-invoked `daemon run` (as the Getting Started guide instructs) always ag
 `session open`/`list`, and `daemon status`/`stop` about which daemon and which durable state they are
 each looking at. See §9.1–§9.2 and §15.
 
-When `hook claim` or `daemon stop` cannot reach the resolved socket, or the no-daemon store path of
-`session open`/`close`/`list` and `events list`/`ack` (below, under "In-process vs. socket commands") is
-refused, they report a single actionable
+When `hook claim` or `daemon stop` cannot reach the resolved socket, or `session open`/`close`/`list`
+or `events list`/`ack` cannot reach a socket named by `--socket` or `AGENTMONITORS_SOCKET` without
+`--workspace` (above, under "In-process vs. socket commands"; the other store-path refusals there print
+their own one-line reason), they report a single actionable
 stderr line that says no daemon is running for this workspace, tells the author to start one with
 `agentmonitors daemon run` or let the plugin start it automatically when a Claude Code session
 opens, and points at `agentmonitors doctor` for the full workspace-health picture (issue #331 —
@@ -245,7 +246,7 @@ the two pull-request roles, selected through the same `--type` flag:
 
 - **`pr-review`** (reviewer) — PRs in this repository actually awaiting review: open, out of draft,
   not authored by you, not failing CI, not a `changeset-release/*` release PR, **not yet decided** (a PR
-  that still has your review request pending stays even if already approved), and within the configured reviewer
+  that still has your review request pending stays even if already decided), and within the configured reviewer
   scope (`--search 'review-requested:@me'` by default, with `-author:@me`, `label:needs-review`, and
   unscoped scaffolded as ready-to-edit alternatives — reviewer scoping is workflow-dependent, and the
   default matches nothing when PRs are authored and reviewed under one identity). Fires when a PR
@@ -582,9 +583,10 @@ agentmonitors monitor test <path> [options]
 }
 ```
 
-`baseline: true` indicates the JSON result is from the second (post-baseline) observation.
 When the source returns non-fatal warnings, JSON adds a `warnings` string array (omitted when empty);
 text output prints each as `Warning: <message>` on stderr.
+
+`baseline: true` indicates the JSON result is from the second (post-baseline) observation.
 It MUST NOT be reported when initial baseline establishment failed. An unavailable
 `incoming-changes` repo/ref rejects with the exact source diagnostic in 003 §6.5. Text prints
 `Error: Observation failed: <diagnostic>` to stderr (after the existing testing banner on stdout),
@@ -1354,7 +1356,7 @@ next-due window distinguishable from "no monitors found" — the two situations 
 identical output (issue #152).
 
 Skips that waiting alone will not clearly resolve get one indented line each, after the summary:
-`<monitorId>: waiting for a matching cron minute`, or, for a rejected source config,
+`<monitorId>: waiting for a matching cron minute`, or, for a rejected source config or `cadence`,
 `<monitorId>: skipped — <validation error>`.
 
 **`--force` (issue #801):** for testing a monitor without waiting. Every monitor is observed even
@@ -1380,8 +1382,9 @@ For monitors without an authored cadence, the runtime uses the source's default 
 }
 ```
 
-A `skippedMonitors` entry carries `nextDueAt` for a monitor that is not yet due, `waitingForCron: true`
-for a cron schedule with no computed next time, or `validationError` for a rejected source config.
+A `skippedMonitors` entry carries `nextDueAt` for a monitor that is not yet due or whose retained work
+is waiting to retry, `waitingForCron: true` for a cron schedule with no computed next time, or
+`validationError` for a rejected source config or `cadence`.
 
 ### §9.2 `daemon run` — Continuous loop
 
@@ -1468,7 +1471,7 @@ has registered, the required idle interval is at least 10 seconds. A channel dea
 See [006 §12.8](./006-agent-integration.md#128-the-lease-keeps-the-daemon-alive-for-an-idle-channel-attached-session-issue-435-option-a).
 
 **Stdout per tick (when events emitted, one or more monitors errored, _or_ a monitor was skipped for
-an invalid source config):**
+an invalid source config or `cadence`):**
 `Emitted <n> event(s) from <n> monitor(s).` — when one or more monitors' `observe()` errored, the
 line ends with `, <k> errored:` followed by one indented `  <monitorId>: <message>` line per errored
 monitor. A tick that emits nothing, errors nothing, and skips no invalid config logs nothing (no per-tick
@@ -2973,7 +2976,8 @@ and retry-only reports, safe metadata shape, and unchanged durable state.
 ### Output
 
 **Text format:** a workspace/monitors/daemon header, one line per check (with an indented `↳`
-remediation on failures), and a closing `Summary: <n> passed, <n> failed, <n> skipped, <n> idle.` line.
+remediation on failures), and a closing legend, `Summary: <n> passed, <n> failed, <n> skipped, <n> idle.`
+line and `Verdict:` line (see "Verdict and legend").
 
 **JSON format (`--format json`):** a stable machine-readable shape. Dates are ISO-8601 strings or
 `null`; `ok` is `true` iff no check failed.
@@ -3445,7 +3449,9 @@ code.
 `daemon-died`, `delivery-empty`) or setup error (monitor not found/ambiguous, unknown source, boot
 failure). A non-zero exit therefore always means the setup does **not** currently deliver.
 A setup error found before the run starts (such as monitor not found or ambiguous) prints no
-report: JSON mode writes `{ "error": "..." }` to stdout, and text mode writes `Error: …` to stderr.
+report: JSON mode writes `{ "error": "..." }` to stdout, and text mode writes `Error: …` to stderr. The
+exception is an auto-trigger with no derivable path (step 5): it prints the report, with a failed
+`trigger` stage.
 
 ### Non-goals
 
