@@ -1785,7 +1785,15 @@ async function seedDrop(
     const runtime = new AgentMonitorRuntime(new RuntimeStore(db), registry, [
       claudeCodeAdapter,
     ]);
-    const tick = await runtime.tick(monitors, root);
+    // The every-minute cron is due only while the source starts in the minute
+    // the tick began in, so hold the clock still for the whole tick.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    let tick;
+    try {
+      tick = await runtime.tick(monitors, root);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(tick.erroredObservations).toEqual([
       {
         monitorId: 'dropper',
