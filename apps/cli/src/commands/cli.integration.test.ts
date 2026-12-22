@@ -6607,6 +6607,48 @@ Handle it.
     }
   }, 30_000);
 
+  // --- Fresh setup: no daemon has run yet (issue #841) -----------------------
+  it('shows a never-observed monitor as pending, with a legend and one verdict, when no daemon has run', () => {
+    const dir = path.join(tempDir, 'doctor-pending');
+    const monitorsRoot = path.join(dir, '.claude', 'monitors');
+    writeDoctorMonitor(monitorsRoot, 'newyear', NEVER_DUE_SCHEDULE);
+    writeLocalState(dir, { enabled: true });
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      AGENTMONITORS_SOCKET: doctorSocket('pending'),
+    };
+
+    const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain(
+      '◇ monitor:newyear: pending first observation (no daemon is running)',
+    );
+    expect(result.stdout).toContain('agentmonitors daemon run');
+    expect(result.stdout).not.toContain('never observed');
+    expect(result.stdout.match(/^Legend: .*✓.*✗.*◇.*○.*!/gm)).toHaveLength(1);
+    expect(result.stdout.match(/^\s*verdict:/gim)).toHaveLength(1);
+    expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(
+      /^Verdict: ✓ No problems found, but nothing is being monitored yet/,
+    );
+  });
+
+  it('ends with a verdict naming the failed checks', () => {
+    const dir = path.join(tempDir, 'doctor-verdict-failed');
+    mkdirSync(dir, { recursive: true });
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      AGENTMONITORS_SOCKET: doctorSocket('verdict'),
+    };
+
+    const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(
+      /^Verdict: ✗ Problems found: .*project-enabled/,
+    );
+  });
+
   // --- Positive: fully healthy workspace, all checks pass, exit 0 -----------
   it('reports all checks passing (exit 0) for a fully healthy workspace', async () => {
     const dir = path.join(tempDir, 'doctor-healthy');

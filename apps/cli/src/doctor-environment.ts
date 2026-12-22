@@ -128,6 +128,43 @@ function shellRedirect(
   return overrides.length ? `overrides ${overrides.join(', ')}` : undefined;
 }
 
+/**
+ * The CLI entry the published unscoped `agentmonitors` launcher at `entry` runs:
+ * the `@agentmonitors/cli` Node would resolve from the launcher's directory.
+ * `undefined` when `entry` is not that package's `bin/agentmonitors.cjs` or no
+ * CLI is installed for it.
+ */
+function launcherTarget(
+  entry: string,
+  input: EnvironmentInput,
+): string | undefined {
+  const root = path.dirname(path.dirname(entry));
+  if (entry !== path.join(root, 'bin', 'agentmonitors.cjs')) {
+    return undefined;
+  }
+  try {
+    const manifest = JSON.parse(
+      input.readFile(path.join(root, 'package.json')),
+    ) as { name?: unknown } | null;
+    if (manifest?.name !== 'agentmonitors') {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  for (let dir = root; ; dir = path.dirname(dir)) {
+    try {
+      return input.realpath(
+        path.join(dir, 'node_modules/@agentmonitors/cli/dist/index.cjs'),
+      );
+    } catch {
+      if (dir === path.dirname(dir)) {
+        return undefined;
+      }
+    }
+  }
+}
+
 /** PATH is inspected as an independent launch route without running any entry. */
 function pathFinding(
   pathEntry: string,
@@ -135,7 +172,8 @@ function pathFinding(
   input: EnvironmentInput,
 ): EnvironmentFinding | undefined {
   const pathReal = resolvePathIdentity(pathEntry, input.realpath);
-  if (pathReal === binary) {
+  const delegated = launcherTarget(pathReal, input);
+  if (pathReal === binary || delegated === binary) {
     return undefined;
   }
   let script: string;
@@ -148,7 +186,7 @@ function pathFinding(
   const redirect = /^#![^\n]*\b(?:ba|z|da|k)?sh\b/.test(shebang)
     ? shellRedirect(script, binary, input)
     : /^#![^\n]*\bnode(?:[ \t]|$)/.test(shebang)
-      ? `selects ${pathReal} instead of ${binary}`
+      ? `selects ${pathReal}${delegated ? `, which runs ${delegated},` : ''} instead of ${binary}`
       : undefined;
   return redirect
     ? {

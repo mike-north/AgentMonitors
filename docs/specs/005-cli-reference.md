@@ -2354,6 +2354,9 @@ For example, after changing a workspace pin from `old.db` to `new.db` while its 
 different Node entry point on `PATH` or a shell launcher whose literal configuration points to a
 different CLI or overrides relevant environment variables. Doctor inspects launchers without
 executing them. Forwarding to the same installation with the same environment produces no warning.
+Neither does the published `agentmonitors` launcher (`bin/agentmonitors.cjs` of the package named
+`agentmonitors`) when the `@agentmonitors/cli` Node resolves from it is the running CLI; when it
+resolves to another installation, the warning names that entry too (issue #841).
 A launcher whose behavior depends on shell expansion or control flow can remain unverified.
 
 `data-root-temporary` and `database-temporary` independently flag the root and selected database
@@ -2427,7 +2430,7 @@ or a failed refresh connection revokes the earlier reachability result.
 | `lead-session`       | a lead session is registered for this workspace                                                       | Open a Claude Code session (the `SessionStart` hook runs `agentmonitors session start`, which lazy-boots the daemon and registers a lead session automatically); to do it by hand with no plugin, pipe a hook payload to that same command — `echo '{"session_id":"manual-cli-session","cwd":"<path>"}' \| agentmonitors session start`. It recommends `session start`, **not** `session open`, because `session open`'s `--host-session-id` is a required option with no meaningful value for a manual CLI user — a copy-pasted `session open` fails with `error: required option '--host-session-id' not specified` (issue #387). The failure `detail` and remediation both **name the exact workspace path searched** (issue #335), so a future db/socket-derivation mismatch is self-diagnosing: compare it directly against `agentmonitors session list`'s workspace column; `idle` (not `fail`) when no lead session is registered, see below |
 | `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12). A known installation or data root mismatch always fails. Other route defects are evaluated for active leads. A transport that has never reported in is usually `idle` with an active lead and `skip` otherwise.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `delivery-verdict`   | every active lead has a usable route and delivery is not currently blocked                            | Names the blocker and affected host. Suppression remediation names exact claimed event IDs and the resolved socket, never an ack-all command. The verdict is `idle` under the conditions below. An active Codex lead with no usable route fails.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `monitor:<id>`       | the monitor is valid and has been observed at least once                                              | Start the daemon (or wait for the next tick), then check `agentmonitors monitor history <id>`; `monitor test` dry-runs it (`skip` for an invalid monitor — see `monitors-valid`). With no daemon running, a never-observed monitor is `idle` (`pending first observation`), not `fail` (issue #841)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `channel-workspace`  | no live channel server is bound to a workspace that cannot feed it; the check is absent when so       | Relaunch the session from the workspace that holds the monitors, or enable monitoring and add a monitor in the bound one (issue #824, see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 `channel-workspace` (issue #824) evaluates the workspace named by every live channel heartbeat, not
@@ -2460,6 +2463,21 @@ Codex setup is required by the same evidence used for a missing hook, and otherw
 the fix in its detail. Valid JSON continues through schema validation.
 
 Each `monitor:<id>` line embeds the per-monitor rollup (below).
+
+A valid monitor with no observation history and no other finding is `idle` when no daemon is
+running: the detail starts `pending first observation (no daemon is running)` and the remediation
+says nothing is wrong yet and how to get the first observation. With a daemon running it is `fail`
+(`never observed`). A pending monitor alone never makes `doctor` exit 1.
+
+**Verdict and legend (text output, issue #841).** The report ends with three lines: a legend
+explaining `✓` passed, `✗` failed, `◇` idle or pending, `○` skipped and `!` delivery problem; the
+`Summary:` counts; and one `Verdict:` line, which is the last line. `Verdict: ✗ Problems found: …`
+names the failed checks and agrees with exit 1. Otherwise it starts `Verdict: ✓` and says, in this
+order of precedence: nothing is being monitored because no daemon is running; nothing is being
+delivered because no agent session is open; delivery is not active yet; or `Healthy: no checks
+failed.` It adds `Review the warnings above.` when there is an environment finding, a delivery
+problem or a `Warning:` check. The delivery transports block labels its own summary `status:`, so
+the report has one verdict. JSON output is unchanged.
 
 With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. With no
 active lead, the delivery verdict is `idle` unless registry inspection or the final recipient
@@ -2810,7 +2828,7 @@ event for the dropped key; removed, unparseable and invalid definitions; and a r
 socket after a quiet scheduled tick).
 
 Otherwise the line carries an explicit `never observed` marker (the monitor has no observation
-history) / `lead-session=none` marker (the workspace has no active lead session). The three delivery
+history; see the `monitor:<id>` check above for when that is pending rather than a failure) / `lead-session=none` marker (the workspace has no active lead session). The three delivery
 states are distinct (000 AP): claiming a delivery never acknowledges it.
 
 **Retained-work diagnostics (current):** doctor/explain expose workspace-scoped safe retry
