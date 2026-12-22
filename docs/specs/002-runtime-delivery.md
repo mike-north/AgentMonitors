@@ -1464,7 +1464,9 @@ path). Registration **MUST** be refused when:
 - the key is not a verify scratch path, or its token differs from `runId` (a real watched path can
   never acquire by-key authority; a verify that edits a real file keeps the exact-event-id cleanup of
   005 §16 step 9);
-- the owner session does not exist, is not `active`, or belongs to another workspace;
+- the owner session does not exist, is `dormant` (it has ended or been retired), or belongs to another
+  workspace. A `suspended` owner ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget))
+  is still present, here and in the proof phase below;
 - the same workspace, monitor and key are already owned by another run;
 - the `runId` is already registered for a different owner, workspace, monitor or key.
 
@@ -1472,7 +1474,7 @@ Repeating an identical registration (a retry, including after a crash or daemon 
 that returns the existing record, so one run never holds more than one record. Only verify
 registration creates these records.
 
-**Proof phase.** While the owner session is `active` and has not requested cleanup, the artifact's
+**Proof phase.** While the owner session is `active` or `suspended` and has not requested cleanup, the artifact's
 observations are ordinary work: they materialize and project normally, so the run can observe its
 own proof delivery.
 
@@ -1724,7 +1726,7 @@ the watch path, and `explain`/`doctor` all thread it
 through). See the [`monitor_state` schema](#monitor_state) for the key, the
 NULL-safe uniqueness, and the one-time re-baseline migration.
 
-**Restart-safety / upgrade backfill (issue #109):** When a persisted `notifyState.pendingDebounce` or `notifyState.pendingRollup` batch is hydrated on daemon restart, envelopes written before the range-urgency upgrade may lack an `effectiveUrgency` field. The runtime **MUST** backfill it on hydration using `effectiveObservationUrgency(monitor, observation)` so that the materialized `monitor_events.urgency` row is never written with an undefined value. `effectiveObservationUrgency` degrades cleanly when the hydrated monitor snapshot itself lacks `urgencyMax` (old monitor): the `URGENCY_BY_RANK[NaN] ?? lo` fallback returns the monitor's base urgency. The `pendingRollup` batch survives daemon restarts and flushes on the next window opening (BP1; [§4.4](#44-scheduled-rollup-pace-mode-current)).
+**Restart-safety / upgrade backfill (issue #109):** When a persisted `notifyState.pendingDebounce` or `notifyState.pendingRollup` batch is hydrated on daemon restart, envelopes written before the range-urgency upgrade may lack an `effectiveUrgency` field. The runtime **MUST** backfill it on hydration using `effectiveObservationUrgency(monitor, observation)` so that the materialized `monitor_events.urgency` row is never written with an undefined value. `effectiveObservationUrgency` degrades cleanly when the hydrated monitor snapshot itself lacks `urgencyMax` (old monitor): it treats the band as degenerate (`urgencyMax` equal to `urgency`) and returns the monitor's base urgency. The `pendingRollup` batch survives daemon restarts and flushes on the next window opening (BP1; [§4.4](#44-scheduled-rollup-pace-mode-current)).
 
 **Malformed notify state (_current_).** A state read **MUST** validate the persisted runtime-owned
 fields, including the structure of held batches and each held observation's title and timestamp.
@@ -1883,6 +1885,9 @@ under a different name, preserving any dependents, then reopen the database.
 Rows written through the removed `InboxService` API stay in the archive with their original
 lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
 
+Migration 5 adds `registered_at` and `closed_at` to `agent_sessions`, so the daemon can order
+session registration and end itself ([§6.1](#61-session-identity)).
+
 Migration 6 appends the host-process evidence columns of [§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)
 to `agent_sessions` (`host_process_kind`, `host_process_pid`, `host_process_start_time`,
 `host_process_detail`, `host_process_observed_at`). Every existing session keeps `NULL` in all five:
@@ -1899,7 +1904,8 @@ SELECT * FROM legacy_inbox_items;
 ```
 
 The archive is outside the runtime delivery pipeline. The replacement session and event commands
-require a running daemon and work with runtime deliveries (§12).
+work with runtime deliveries (§12), through the daemon or, when none is running, the workspace's
+persisted store ([005](./005-cli-reference.md)).
 
 **Mixed-version limitation.** A pre-ledger release can open a migrated database and recreate
 an empty `inbox_items` table. That release's `InboxService` API can write rows to the recreated
@@ -1920,8 +1926,8 @@ Concurrent openers resume at the last committed version. Opening a current datab
 migrations. Opening a newer database MUST report the path and both version numbers.
 
 For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
-fails. A later successful open commits both rebuilds with version 1 before applying migrations 2,
-3, and 4. `storage/db.migration.test.ts` checks rollback, fresh and current opens, concurrent opens
+fails. A later successful open commits both rebuilds with version 1 before applying the later
+migrations in order. `storage/db.migration.test.ts` checks rollback, fresh and current opens, concurrent opens
 from versions 0 and 3, future-version refusal, archival of queued and acknowledged rows, journal
 creation, receipt schema creation, and pre-ledger startup DDL after archival.
 `storage/db.released-shapes.test.ts` exercises released schemas and their retained rows.
@@ -1982,7 +1988,7 @@ Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle bra
 
 ### 4.3 Debounce semantics
 
-For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation (§4.1) and policy edits (§4.6) may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
+For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation (§4.1), policy edits (§4.6) and a forced tick (`daemon once --force`, §10.1) may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
 
 Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush and accumulation paths.
 
@@ -2020,7 +2026,7 @@ three clocks especially visible:
 
 - **Observation clock** — how often the source polls (e.g. every hour). Can be as slow as the
   delivery window or slower; there is no requirement to poll at low latency when delivery is a daily
-  digest. This is the key cost advantage of rollup: the author **SHOULD** relax `watch.interval`
+  digest. This is the key cost advantage of rollup: the author **SHOULD** relax `cadence.interval`
   to match the delivery frequency (see [001 §3.6](./001-monitor-definition.md)), reducing both
   observation cost and token cost without changing the delivery outcome.
 - **Pace clock** — the rollup window schedule (e.g. `0 9 * * 1-5`). Determines _when_ the
@@ -2029,7 +2035,7 @@ three clocks especially visible:
   lands in session projection and is picked up at the next appropriate lifecycle, independent of
   when the window opened.
 
-**Runtime semantics (target):**
+**Runtime semantics (_current_):**
 
 1. **Accumulation.** Each observation produced since the last window flush is appended to a durable
    accumulation batch in `monitorState.notifyState` (analogous to `pendingDebounce` but without a
