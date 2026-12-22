@@ -118,6 +118,32 @@ recipient's first projected event has no position, and its first claim advances 
 > `libs/core/src/storage/db.released-shapes.test.ts` (upgrade of a
 > released cursor table).
 
+**Deltas are computed at delivery (_current_, issue #881).** The delta stored when an event
+materializes is provisional: it spans from where the cursor stood then, and the cursor moves only at
+a claim. When a delivery is decided, the runtime **MUST** compute the delta of each snapshot-bearing
+event it surfaces for the first time, walking each object's events in stable order:
+
+- An event later than the cursor spans from the nearest earlier event surfaced by the same delivery,
+  or from the cursor when there is none.
+- An event the cursor has already passed spans from the nearest earlier event in the same delivery,
+  or keeps its materialized delta. It **MUST NOT** be diffed backwards from the newer cursor.
+- An event an earlier claim surfaced keeps the delta it was first claimed with, including when it is
+  shown again after claim expiry (§7.1).
+
+Previews, claims and reservations use the same computation. A claim **MUST** store in
+`session_event_state.diff_text` exactly the deltas it rendered, except that an event another claim
+surfaced first keeps that first delta. A reservation keeps its rendered
+deltas and stores them at commit, even if another claim moved the cursor in between; release and
+expiry store nothing. A reservation in flight does not count as shown, so a delivery decided
+meanwhile still spans from the cursor. A normal or low reminder renders no deltas: its events' deltas
+are computed when the claim is applied, for a later recap to show.
+
+For example, with the cursor at `base` and `v1` claimed while `v2` is still settling, the next
+delivery shows `v1 → v2`, not `base → v2`. If `v2` restores `base`, it shows `v1 → base`.
+
+> Verified: `RuntimeStore.deliveryDiffs` and `collapseNetForClaim` (`libs/core/src/runtime/store.ts`);
+> `libs/core/src/runtime/delivery-diff-span.test.ts`.
+
 This seam is what makes fan-out cheap: the expensive shared work (acquire, reduce, render, settle)
 runs once; only the genuinely per-baseline work multiplies. It is the structural reason a single
 monitor can serve a whole fleet without recomputing its observation per session
@@ -373,7 +399,7 @@ Rules for the payload-form step:
 > the **newest** event per object — with its per-recipient `diff_text` recomputed as
 > `buildDiff(cursor.baselineContent, newestArtifact, strategy)` (cursor → endpoint; strategy-aware
 > as of issue #437 — structural for `strategy: json-diff`, `buildTextDiff`'s line-level diff
-> otherwise, per [§5.2](#52-snapshots-and-diffs)) when the group actually collapsed — and records
+> otherwise, per [§5.2](#52-snapshots-and-diffs)), by the delivery-time rules of §1.1.2 — and records
 > the older intermediates **claimed-but-suppressed** (`session_event_state.net_suppressed_at`):
 > retained and explainable via `monitor explain` ([§10.7](#107-monitor-pipeline-diagnosis)), never
 > delivered. Only intermediates no earlier claim surfaced are suppressed: a `post-compact` recap
@@ -384,7 +410,7 @@ Rules for the payload-form step:
 > later recap re-shows it; it is not recomputed against a cursor that claim already moved to it
 > (#572; `libs/core/src/runtime/explain-net-suppressed.test.ts`). Which events a claim renders
 > and claims, and where the cursor moves, are unaffected by either rule. `incremental` (explicit
-> opt-out) delivers all in order. The per-recipient cursor still advances to the newest claimed
+> opt-out) delivers all in order, each spanning from the one before it (§1.1.2). The per-recipient cursor still advances to the newest claimed
 > artifact (`markClaimed`) even when intermediates are suppressed.
 > Collapse, claim marks, object cursor advances, the recap cursor for a recap, and any deadline
 > clear for a presented truncated post commit in one transaction. A failure rolls them all back.

@@ -241,11 +241,10 @@ describe('net per-recipient collapse at claim (G10 PR-B, 002 §1.1.7)', () => {
       projections.filter((p) => p.sessionId === away && p.netSuppressed),
     ).toHaveLength(0);
 
-    // Each delta is the incremental step against the recipient's then-current
-    // cursor: a0→a1, a1→a2, a2→a3 (002 §5.2). The cursor only advances at claim,
-    // so at projection time every event diffed against the seeded a0 baseline;
-    // the FIRST event's delta is a0→a1 and is the one delivered in order.
+    // Each delta is one incremental step (002 §5.2).
     expect(recipientDelta(store, away, e1)).toBe('- 1: a0\n+ 1: a1');
+    expect(recipientDelta(store, away, e2)).toBe('- 1: a1\n+ 1: a2');
+    expect(recipientDelta(store, away, e3)).toBe('- 1: a2\n+ 1: a3');
   });
 
   // Criterion 1 (recipient that missed nothing): a recipient that claims after

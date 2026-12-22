@@ -1788,13 +1788,15 @@ export class RuntimeStore {
     closeSession(sessionId: string, options?: {
         expired?: boolean;
     }): AgentSessionRecord;
-    collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[]): MonitorEventRecord[];
+    collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[], renderedDiffs?: ReadonlyMap<string, string | null>): MonitorEventRecord[];
     // @internal
     completeMaterializationRetry(id: string, input: Omit<MonitorEventRecord, 'id'>, baseline?: {
         previousContent: string | null;
     }, options?: {
         restrictToSessionId?: string;
     }): MonitorEventRecord;
+    // @internal
+    deliveryDiffs(sessionId: string, candidates: MonitorEventRecord[]): Map<string, string | null>;
     // @internal
     discardRetiredVerifyArtifactRetry(id: string): boolean;
     // @internal

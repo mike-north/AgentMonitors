@@ -596,6 +596,41 @@ export function computeNetCollapseView(
   return { delivered, suppressedIds, groupKeyByEventId, netGroupSizeByKey };
 }
 
+/** A place in the stable event order (002 §1.1.7). */
+interface EventOrderPosition {
+  createdAt: Date;
+  sequence: number;
+}
+
+function isLaterEvent(a: EventOrderPosition, b: EventOrderPosition): boolean {
+  const byTime = a.createdAt.getTime() - b.createdAt.getTime();
+  return byTime > 0 || (byTime === 0 && a.sequence > b.sequence);
+}
+
+/** The delta one surfaced event is delivered with. */
+interface DiffPlan {
+  eventId: string;
+  diff: string | null;
+  /** The delta recorded before this delivery. */
+  stored: string | null;
+  /** True when an earlier claim already surfaced the event. */
+  claimed: boolean;
+}
+
+function rowToCursor(
+  row: typeof sessionObjectCursor.$inferSelect,
+): SessionObjectCursorRecord {
+  return {
+    sessionId: row.sessionId,
+    monitorId: row.monitorId,
+    objectKey: row.objectKey,
+    workspacePath: row.workspacePath ?? null,
+    baselineSnapshotId: row.baselineSnapshotId ?? null,
+    baselineContent: row.baselineContent,
+    updatedAt: row.updatedAt,
+  };
+}
+
 /**
  * A delivery-query condition that excludes per-recipient projections the
  * Interpret agentic gate suppressed (G14, 002 §1.1.8): the row is retained for
@@ -2812,7 +2847,22 @@ export class RuntimeStore {
     objectKey: string,
     workspacePath?: string | null,
   ): SessionObjectCursorRecord | null {
-    const row = asInternalDb(this.db)
+    const row = this.sessionObjectCursorRow(
+      sessionId,
+      monitorId,
+      objectKey,
+      workspacePath,
+    );
+    return row ? rowToCursor(row) : null;
+  }
+
+  private sessionObjectCursorRow(
+    sessionId: string,
+    monitorId: string,
+    objectKey: string,
+    workspacePath?: string | null,
+  ): typeof sessionObjectCursor.$inferSelect | undefined {
+    return asInternalDb(this.db)
       .select()
       .from(sessionObjectCursor)
       .where(
@@ -2826,16 +2876,6 @@ export class RuntimeStore {
         ),
       )
       .get();
-    if (!row) return null;
-    return {
-      sessionId: row.sessionId,
-      monitorId: row.monitorId,
-      objectKey: row.objectKey,
-      workspacePath: row.workspacePath ?? null,
-      baselineSnapshotId: row.baselineSnapshotId ?? null,
-      baselineContent: row.baselineContent,
-      updatedAt: row.updatedAt,
-    };
   }
 
   /**
@@ -2884,7 +2924,7 @@ export class RuntimeStore {
    */
   private eventOrderPosition(
     eventId: string | null,
-  ): { createdAt: Date; sequence: number } | null {
+  ): EventOrderPosition | null {
     if (eventId === null) return null;
     const row = asInternalDb(this.db)
       .select({
@@ -4182,19 +4222,17 @@ export class RuntimeStore {
    * used by {@link advanceCursorsForClaimedEvents} and the
    * `session_object_cursor` UNIQUE index — and keep only the NEWEST event of
    * each group as DELIVERED — "where things stand now" against this
-   * recipient's own baseline cursor. The newest delivered event's per-recipient
-   * `session_event_state.diff_text` is RECOMPUTED as
-   * `buildDiff(cursor.baselineContent, newestArtifact, strategy)` (issue #437:
-   * strategy-aware — structural for `json-diff`, line-based otherwise) so the
-   * delta spans the recipient's cursor → endpoint (not the shared snapshot
-   * baseline). An endpoint an earlier claim already surfaced keeps the delta it
+   * recipient's own baseline cursor. Each surfaced event's per-recipient
+   * `session_event_state.diff_text` becomes the delta it is delivered with
+   * ({@link planDiffs}): cursor → endpoint for `net`, one step per event for
+   * `incremental`. An event an earlier claim already surfaced keeps the delta it
    * was first claimed with. The older same-object events that no earlier claim surfaced are
    * recorded CLAIMED-BUT-SUPPRESSED (`net_suppressed_at`): retained for
    * `monitor explain` but excluded from delivery (unread/pending/recap). An
    * older sibling an earlier claim already showed (a recap can collapse over
    * those) is not suppressed; it stays claimed and unread.
    *
-   * `incremental` (default / NULL) events always pass through unchanged, in
+   * `incremental` (default / NULL) events are always all delivered, in
    * order. Events without a `snapshotText`/`objectKey` (snapshot-less) cannot be
    * net-collapsed and pass through. A `net` group with a single event is a
    * no-op (`net` ≡ `incremental` in the degenerate single-observation span).
@@ -4203,6 +4241,8 @@ export class RuntimeStore {
    * @param candidates - a unique set of persisted candidate event identities.
    *   Stored content and canonical delivery order are authoritative. Unknown or
    *   duplicate IDs fail before mutation.
+   * @param renderedDiffs - the deltas this claim already rendered, stored as
+   *   they are; deltas for other surfaced candidates are computed here.
    * @returns the events to actually deliver (suppressed intermediates removed),
    *   in persisted observation-time/materialization order. The caller still
    *   passes the FULL candidate set (delivered + suppressed) to {@link markClaimed} so the cursor advances to
@@ -4212,6 +4252,7 @@ export class RuntimeStore {
   collapseNetForClaim(
     sessionId: string,
     candidates: MonitorEventRecord[],
+    renderedDiffs?: ReadonlyMap<string, string | null>,
   ): MonitorEventRecord[] {
     // The DECISION half (which events survive as delivered vs which older `net`
     // siblings are suppressed) is the pure, side-effect-free
@@ -4220,52 +4261,13 @@ export class RuntimeStore {
     const canonical = this.canonicalEventCandidates(sessionId, candidates);
     const view = computeNetCollapseView(canonical);
 
-    // No `net` group present → nothing to re-anchor or suppress.
-    if (view.netGroupSizeByKey.size === 0) return canonical;
-
-    // The MUTATION half. For each surviving delivered event whose group ACTUALLY
-    // collapsed (>1 net event), recompute its per-recipient diff_text against
-    // THIS recipient's cursor → endpoint artifact (002 §1.1.7), so the delivered
-    // delta spans the whole catch-up, not just the last step. A single-event
-    // group ("missed nothing") is left byte-identical to what materialization
-    // recorded — the degenerate case where `net` ≡ `incremental`, so a baseline
-    // event with a NULL delta is not rewritten to an empty diff.
-    //
-    // An endpoint this recipient already claimed (a recap re-showing it before
-    // acknowledgement) keeps the delta it was first claimed with: that claim
-    // moved the cursor to this endpoint, so recomputing now would span nothing.
-    // Read before {@link markClaimed} stamps the current claim.
-    const alreadyClaimed = this.claimedEventIds(
-      sessionId,
-      view.delivered.map((event) => event.id),
-    );
-    for (const event of view.delivered) {
-      if (
-        event.baselineStrategy !== 'net' ||
-        event.snapshotText === null ||
-        event.objectKey === null ||
-        alreadyClaimed.has(event.id)
-      )
-        continue;
-      const key = view.groupKeyByEventId.get(event.id);
-      const groupSize = key ? (view.netGroupSizeByKey.get(key) ?? 1) : 1;
-      if (groupSize <= 1) continue;
-      const cursor = this.getSessionObjectCursor(
-        sessionId,
-        event.monitorId,
-        event.objectKey,
-        event.workspacePath,
-      );
-      if (cursor) {
-        this.setPerRecipientDiff(
-          sessionId,
-          event.id,
-          buildDiff(
-            cursor.baselineContent,
-            event.snapshotText,
-            changeDetectionStrategyOf(event.snapshotMetadata),
-          ),
-        );
+    // The MUTATION half. Persist the delta each surfaced event is delivered with:
+    // the one the decision already rendered, or one planned now for rows a
+    // reminder represents. Runs before {@link markClaimed} stamps the current
+    // claim, so an event an earlier claim surfaced keeps its first delta.
+    for (const plan of this.planDiffs(sessionId, canonical, renderedDiffs)) {
+      if (!plan.claimed && plan.diff !== null && plan.diff !== plan.stored) {
+        this.setPerRecipientDiff(sessionId, plan.eventId, plan.diff);
       }
     }
 
@@ -4276,23 +4278,161 @@ export class RuntimeStore {
   }
 
   /**
-   * The subset of `eventIds` this recipient has already claimed
-   * (`first_notified_at` set), i.e. surfaced by an earlier claim.
+   * The delta each surfaced event of one delivery is shown with (002 §1.1.2,
+   * §1.1.7), or `null` when the recipient has none recorded and none can be
+   * computed. Read-only, so previews, claims and reservations share it. The
+   * caller renders these values and passes the same map to
+   * {@link collapseNetForClaim}, which keeps the stored delta identical to the
+   * rendered one even when another claim commits in between.
+   * @internal
    */
-  private claimedEventIds(sessionId: string, eventIds: string[]): Set<string> {
-    if (eventIds.length === 0) return new Set();
+  deliveryDiffs(
+    sessionId: string,
+    candidates: MonitorEventRecord[],
+  ): Map<string, string | null> {
+    return new Map(
+      this.planDiffs(sessionId, candidates).map((plan) => [
+        plan.eventId,
+        plan.diff,
+      ]),
+    );
+  }
+
+  /**
+   * Walk each object's candidates in stable event order. An event later than
+   * the recipient's cursor spans from the nearest earlier event surfaced by the
+   * same delivery, or from the cursor when there is none. An event the cursor
+   * has already passed spans from the nearest earlier event in the delivery, or
+   * keeps its materialized delta: the cursor holds newer content than it does.
+   * Events an earlier claim surfaced always keep their delta.
+   */
+  private planDiffs(
+    sessionId: string,
+    candidates: MonitorEventRecord[],
+    rendered: ReadonlyMap<string, string | null> = new Map(),
+  ): DiffPlan[] {
+    if (candidates.length === 0) return [];
+    const byId = new Map(candidates.map((event) => [event.id, event]));
+    // One bound parameter, whatever the size of the pending backlog.
+    const ids = JSON.stringify([...byId.keys()]);
     const rows = asInternalDb(this.db)
-      .select({ eventId: sessionEventState.eventId })
+      .select({
+        eventId: monitorEvents.id,
+        createdAt: monitorEvents.createdAt,
+        sequence: monitorEvents.sequence,
+        stored: sessionEventState.diffText,
+        firstNotifiedAt: sessionEventState.firstNotifiedAt,
+      })
       .from(sessionEventState)
+      .innerJoin(monitorEvents, eq(sessionEventState.eventId, monitorEvents.id))
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inIdList(sessionEventState.eventId, eventIds),
-          isNotNull(sessionEventState.firstNotifiedAt),
+          sql`${sessionEventState.eventId} IN (SELECT value FROM json_each(${ids}))`,
         ),
       )
-      .all();
-    return new Set(rows.map((row) => row.eventId));
+      .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
+      .all()
+      .flatMap((row) => {
+        const event = byId.get(row.eventId);
+        return event ? [{ ...row, event }] : [];
+      });
+    const surfaced = new Set(
+      computeNetCollapseView(rows.map((row) => row.event)).delivered.map(
+        (event) => event.id,
+      ),
+    );
+
+    interface ObjectSpan {
+      cursor: SessionObjectCursorRecord | null;
+      position: EventOrderPosition | null;
+      /** Content of the latest event surfaced so far. */
+      previous?: { content: string; afterCursor: boolean };
+    }
+    const spans = new Map<string, ObjectSpan>();
+    const plans: DiffPlan[] = [];
+    for (const row of rows) {
+      const { event, stored } = row;
+      const claimed = row.firstNotifiedAt !== null;
+      const { snapshotText, objectKey } = event;
+      if (snapshotText === null || objectKey === null) {
+        plans.push({ eventId: event.id, diff: stored, stored, claimed });
+        continue;
+      }
+      // The cursor's key, which both baseline strategies share.
+      const key = [event.monitorId, objectKey, event.workspacePath ?? ''].join(
+        '\0',
+      );
+      let span = spans.get(key);
+      if (!span) {
+        span = this.cursorWithPosition(
+          sessionId,
+          event.monitorId,
+          objectKey,
+          event.workspacePath,
+        );
+        spans.set(key, span);
+      }
+      const { cursor, position, previous } = span;
+      const afterCursor =
+        !claimed &&
+        cursor !== null &&
+        (position === null || isLaterEvent(row, position));
+      if (surfaced.has(event.id)) {
+        const base =
+          afterCursor && !previous?.afterCursor
+            ? cursor.baselineContent
+            : previous?.content;
+        const fixed = rendered.get(event.id);
+        let diff = stored;
+        if (!claimed) {
+          if (fixed !== undefined) diff = fixed;
+          else if (base !== undefined)
+            diff = buildDiff(
+              base,
+              snapshotText,
+              changeDetectionStrategyOf(event.snapshotMetadata),
+            );
+        }
+        plans.push({ eventId: event.id, diff, stored, claimed });
+      }
+      if (claimed || surfaced.has(event.id)) {
+        span.previous = { content: snapshotText, afterCursor };
+      }
+    }
+    return plans;
+  }
+
+  /**
+   * A recipient's cursor with its place in the stable event order. The position
+   * is re-read from the baseline event while that event is retained, as
+   * {@link advanceSessionObjectCursor} does.
+   */
+  private cursorWithPosition(
+    sessionId: string,
+    monitorId: string,
+    objectKey: string,
+    workspacePath: string | null,
+  ): {
+    cursor: SessionObjectCursorRecord | null;
+    position: EventOrderPosition | null;
+  } {
+    const row = this.sessionObjectCursorRow(
+      sessionId,
+      monitorId,
+      objectKey,
+      workspacePath,
+    );
+    if (!row) return { cursor: null, position: null };
+    const { baselineEventCreatedAt, baselineEventSequence } = row;
+    const recorded =
+      baselineEventCreatedAt !== null && baselineEventSequence !== null
+        ? { createdAt: baselineEventCreatedAt, sequence: baselineEventSequence }
+        : null;
+    return {
+      cursor: rowToCursor(row),
+      position: this.eventOrderPosition(row.baselineSnapshotId) ?? recorded,
+    };
   }
 
   /**
@@ -4326,8 +4466,7 @@ export class RuntimeStore {
 
   /**
    * Overwrite the per-recipient delta (`session_event_state.diff_text`) for one
-   * projection. Used by the `net` collapse to re-anchor the surviving delta to
-   * the recipient's cursor → endpoint span at claim time (G10 PR-B, 002 §1.1.7).
+   * projection with the one its first claim delivers (002 §1.1.7).
    */
   private setPerRecipientDiff(
     sessionId: string,

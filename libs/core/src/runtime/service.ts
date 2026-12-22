@@ -722,20 +722,20 @@ function recipientSummary(
  * preview (issue #299) emit byte-identical event summaries.
  *
  * `perRecipientDiffs` maps each surfaced event id → the delta THIS recipient
- * computed against its OWN baseline cursor (`session_event_state.diff_text`,
- * G10 / 002 §1.1.2). Surfacing the per-recipient delta — not the shared
+ * is delivered, computed from its OWN baseline cursor
+ * ({@link RuntimeStore.deliveryDiffs}, 002 §1.1.2). Surfacing the per-recipient delta — not the shared
  * latest-snapshot delta on `MonitorEventRecord.diffText` — is what keeps the
  * change summary correct under divergent recipient cursors: a session last seen
  * at `a1` receives the full `a1→a3` span, while a session already caught up to
  * `a2` receives only `a2→a3` from the same shared observation (session isolation,
  * issue #436). The shared `MonitorEventRecord.diffText` is used only as the
  * legacy fallback for pre-G10 rows whose per-recipient column is NULL (mirroring
- * `perRecipientDiffsForSession`'s own contract and the explain projection).
+ * the explain projection).
  */
 function toDeliveryEventSummary(
   event: MonitorEventRecord,
   digests: Map<string, string>,
-  perRecipientDiffs: Map<string, string>,
+  perRecipientDiffs: ReadonlyMap<string, string | null>,
 ): DeliveryEventSummary {
   // Per-recipient delta (this session's own baseline span) when present; the
   // shared latest-snapshot delta only for legacy NULL rows (issue #436).
@@ -1524,15 +1524,16 @@ class SuffixRetention {
  * DeliveryClaim} plus the candidate rows a commit must mark claimed. Produced by
  * `decideDelivery` WITHOUT touching the store, so it can back either an
  * immediate `claimDelivery` (decide → apply) or a deferred `reserveDelivery`
- * (decide → lease → …push… → commit applies). The rendered claim reads only
- * event fields + interpret digests, never the re-anchored per-recipient delta
- * the commit persists, so a reserved claim renders identically to a directly
- * claimed one.
+ * (decide → lease → …push… → commit applies). The decision carries the deltas
+ * it rendered, so the commit persists exactly those even if another claim moved
+ * the recipient's cursor in between.
  */
 interface DeliveryDecision {
   sessionId: string;
   /** Rows represented by concrete endpoints or selected reminder batches, including net intermediates. */
   candidates: MonitorEventRecord[];
+  /** The delta rendered for each concrete event; empty for a reminder. */
+  renderedDiffs: ReadonlyMap<string, string | null>;
   /** True for the post-compact recap branch (commit also advances the recap cursor). */
   isRecap: boolean;
   claim: DeliveryClaim;
@@ -3767,6 +3768,7 @@ export class AgentMonitorRuntime {
     const { reservationId, expiresAt } = this.reservations.add({
       sessionId: decision.sessionId,
       candidates: decision.candidates,
+      renderedDiffs: decision.renderedDiffs,
       isRecap: decision.isRecap,
       claim: decision.claim,
       reservedAtMs: now.getTime(),
@@ -4064,9 +4066,9 @@ export class AgentMonitorRuntime {
           sessionId,
           surfacedIds,
         );
-        const perRecipientDiffs = this.store.perRecipientDiffsForSession(
+        const renderedDiffs = this.store.deliveryDiffs(
           sessionId,
-          surfacedIds,
+          surfacedCandidates,
         );
         const highMessage = summarizeEvents(
           surfacedHigh.map((event) => ({
@@ -4086,6 +4088,7 @@ export class AgentMonitorRuntime {
           candidates: normalReminderDue
             ? [...surfacedCandidates, ...normalPending]
             : surfacedCandidates,
+          renderedDiffs,
           isRecap: false,
           claim: {
             sessionId,
@@ -4097,7 +4100,7 @@ export class AgentMonitorRuntime {
               ? `${highMessage}${COALESCED_NORMAL_SUFFIX}`
               : highMessage,
             events: surfacedHigh.map((event) =>
-              toDeliveryEventSummary(event, digests, perRecipientDiffs),
+              toDeliveryEventSummary(event, digests, renderedDiffs),
             ),
             // Surfaced separately from `message` (PR #456 review finding 2):
             // `events` and `message` carry no representation of the coalesced
@@ -4128,6 +4131,7 @@ export class AgentMonitorRuntime {
         return {
           sessionId,
           candidates: normalPending,
+          renderedDiffs: new Map(),
           isRecap: false,
           claim: {
             sessionId,
@@ -4152,6 +4156,7 @@ export class AgentMonitorRuntime {
       return {
         sessionId,
         candidates: lowUnread,
+        renderedDiffs: new Map(),
         isRecap: false,
         claim: {
           sessionId,
@@ -4195,9 +4200,9 @@ export class AgentMonitorRuntime {
         sessionId,
         recapIds,
       );
-      const perRecipientDiffs = this.store.perRecipientDiffsForSession(
+      const renderedDiffs = this.store.deliveryDiffs(
         sessionId,
-        recapIds,
+        recapCandidates,
       );
       const message = [
         'Recap of recent AgentMon activity since your last recap:',
@@ -4213,6 +4218,7 @@ export class AgentMonitorRuntime {
       return {
         sessionId,
         candidates: recapCandidates,
+        renderedDiffs,
         isRecap: true,
         claim: {
           sessionId,
@@ -4221,7 +4227,7 @@ export class AgentMonitorRuntime {
           unreadCounts: sessionUnreadCounts,
           message,
           events: recapSlice.map((event) =>
-            toDeliveryEventSummary(event, digests, perRecipientDiffs),
+            toDeliveryEventSummary(event, digests, renderedDiffs),
           ),
         },
       };
@@ -4253,7 +4259,7 @@ export class AgentMonitorRuntime {
 
   /**
    * Persist the mutation a {@link DeliveryDecision} deferred (issue #300): the
-   * per-recipient `net` collapse (re-anchor the surviving delta + record
+   * per-recipient `net` collapse (persist the rendered deltas + record
    * net-suppression for the intermediates) over the full candidate set, then mark
    * that set claimed (`first_notified_at` = "was surfaced", BP2 — NOT
    * acknowledged), advance the recap cursor for a recap, and end resurfacing
@@ -4265,6 +4271,7 @@ export class AgentMonitorRuntime {
   private applyDelivery(decision: {
     sessionId: string;
     candidates: MonitorEventRecord[];
+    renderedDiffs: ReadonlyMap<string, string | null>;
     isRecap: boolean;
     claim: DeliveryClaim;
     /** Presentation consumed this post's offer and makes later offers unnecessary. */
@@ -4281,7 +4288,7 @@ export class AgentMonitorRuntime {
         candidates.map((event) => event.id),
       );
       const stored = candidates.filter((event) => retained.has(event.id));
-      this.store.collapseNetForClaim(sessionId, stored);
+      this.store.collapseNetForClaim(sessionId, stored, decision.renderedDiffs);
       this.store.markClaimed(
         sessionId,
         stored.map((event) => event.id),
@@ -4323,12 +4330,9 @@ export class AgentMonitorRuntime {
       sessionId,
       deliveredIds,
     );
-    const perRecipientDiffs = this.store.perRecipientDiffsForSession(
-      sessionId,
-      deliveredIds,
-    );
+    const renderedDiffs = this.store.deliveryDiffs(sessionId, settledHigh);
     return delivered.map((event) =>
-      toDeliveryEventSummary(event, digests, perRecipientDiffs),
+      toDeliveryEventSummary(event, digests, renderedDiffs),
     );
   }
 
