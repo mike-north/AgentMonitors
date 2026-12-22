@@ -348,3 +348,50 @@ describe('delivery liveness after a daemon dies mid-session (issue #536)', () =>
     expect(methods.length).toBeGreaterThanOrEqual(3);
   });
 });
+
+/** Claude Code's payload `cwd` follows `cd`; the project directory does not. */
+describe('Claude hooks after the agent changes directory', () => {
+  it('delivers pending work and ends the session from a subdirectory', async () => {
+    const f = fixture();
+    const elsewhere = path.join(f.workspace, 'src');
+    mkdirSync(elsewhere);
+    const moved = { cwd: elsewhere };
+    expect((await sessionStart(f)).code).toBe(0);
+    const { socket } = endpoint(f);
+    await daemonPid(socket);
+    const [session] = await callDaemon(
+      'session.list',
+      {},
+      { socketPath: socket },
+    );
+    await waitFor('baseline', async () => {
+      const history = await callDaemon(
+        'history.list',
+        {},
+        { socketPath: socket },
+      );
+      return history.length > 0;
+    });
+    writeFileSync(f.watched, 'changed');
+    await waitFor('unread event', async () => {
+      const events = await callDaemon(
+        'events.list',
+        { sessionId: session?.id ?? '', unreadOnly: true },
+        { socketPath: socket },
+      );
+      return events.length === 1;
+    });
+
+    const delivered = await hook(f, ['hook', 'deliver'], {
+      ...moved,
+      hook_event_name: 'UserPromptSubmit',
+    });
+    expect(delivered.stdout).toContain('additionalContext');
+
+    const ended = await hook(f, ['session', 'end'], {
+      ...moved,
+      hook_event_name: 'SessionEnd',
+    });
+    expect(ended.stderr).toContain(`session ${session?.id ?? ''} ended`);
+  }, 60_000);
+});

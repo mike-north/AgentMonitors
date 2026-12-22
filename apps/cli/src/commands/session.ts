@@ -37,6 +37,7 @@ import { readLocalState, writeLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
+import { hookWorkspacePath } from '../hook-workspace.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
   renderMonitoringDisabledAdvisory,
@@ -396,10 +397,7 @@ export async function runSessionStartAction(
   const hostSessionId = payload.session_id;
   if (!hostSessionId) return; // Session lifecycle work requires a host identity.
 
-  const workspacePath =
-    payload.cwd ??
-    (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
-    process.cwd();
+  const workspacePath = hookWorkspacePath(host, payload);
 
   const state = readLocalState(workspacePath);
   if (!state.enabled) {
@@ -690,10 +688,7 @@ export async function runSessionEndAction(
   if (host === 'codex' && payload.hook_event_name !== 'SessionEnd') return;
   const hostSessionId = payload.session_id;
   if (!hostSessionId) return;
-  const workspacePath =
-    payload.cwd ??
-    (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
-    process.cwd();
+  const workspacePath = hookWorkspacePath(host, payload);
   const release =
     host === 'codex'
       ? await acquireLifecycleLock(workspacePath, hostSessionId)

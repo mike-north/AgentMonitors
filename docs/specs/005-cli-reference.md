@@ -1629,10 +1629,15 @@ No flags. Like `hook deliver`, this command is hook-invoked and reads its contex
 Code hook payload on stdin** (a JSON object — there is **no `CLAUDE_CODE_SESSION_ID` env var**; see
 006 §5.0). If stdin is a TTY or empty/unparseable, the payload is `{}`.
 
-| Payload field | Description                                                               |
-| ------------- | ------------------------------------------------------------------------- |
-| `session_id`  | Host session id (required; quiet no-op if absent — not a Claude session)  |
-| `cwd`         | Workspace path (falls back to `CLAUDE_PROJECT_DIR`, then `process.cwd()`) |
+| Payload field | Description                                                              |
+| ------------- | ------------------------------------------------------------------------ |
+| `session_id`  | Host session id (required; quiet no-op if absent — not a Claude session) |
+| `cwd`         | Workspace path when `CLAUDE_PROJECT_DIR` is unset, then `process.cwd()`  |
+
+**Workspace (_current_, issue #876):** for Claude Code, `CLAUDE_PROJECT_DIR` wins over the payload's
+`cwd`, which follows the agent after `cd`. Codex uses the payload's `cwd`
+([006 §5.0](./006-agent-integration.md#50-input-contract-stdin-json)). `session end` and
+`hook deliver` choose the workspace the same way.
 
 **Behavior:**
 
@@ -1685,8 +1690,8 @@ the command. Transcript content is never read here.
 agentmonitors session end
 ```
 
-No flags. Reads the same stdin hook payload as `session start` (`session_id` + `cwd`; **not** env
-vars).
+No flags. Reads the same stdin hook payload as `session start` (`session_id` + `cwd`; the session id
+never comes from the environment) and chooses the workspace as `session start` does (§10.4).
 
 **Behavior:**
 
@@ -1990,7 +1995,7 @@ or the workspace/session is not configured.
 
 1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; Codex also bounds incomplete input). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr** (see §12.2.1).
 2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). Claude treats `PreToolUse` and `Stop` as unmapped and warns on stderr. Codex silently returns on any event outside its four measured context events, even with an override.
-3. Read `.claude/agentmonitors.local.md` from payload `cwd`, then `CLAUDE_PROJECT_DIR` for Claude only, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
+3. Read `.claude/agentmonitors.local.md` from `CLAUDE_PROJECT_DIR` for Claude only, then payload `cwd`, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
 4. Check daemon availability. If unreachable → exit 0, print nothing.
 5. List sessions, find the one matching `session_id` and the selected adapter. If not found → exit 0, print nothing on
    stdout; ALSO write `hook deliver: no session registered for host session id "<id>"` to

@@ -50,6 +50,7 @@ import {
 } from '../reserve-sized-delivery.js';
 import { readHookPayload } from '../hook-payload.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
+import { hookWorkspacePath } from '../hook-workspace.js';
 import { writeTransportHeartbeat } from '../transport-heartbeat.js';
 import {
   reportManualDaemonError,
@@ -787,14 +788,8 @@ Diagnosis:
           );
 
           // Resolve the socket: explicit flag → .local.md socket → give up.
-          // The workspace comes from the payload's cwd, then CLAUDE_PROJECT_DIR,
-          // then the process cwd.
           const workspacePath = path.resolve(
-            payload.cwd ??
-              (options.host === 'claude'
-                ? process.env['CLAUDE_PROJECT_DIR']
-                : undefined) ??
-              process.cwd(),
+            hookWorkspacePath(options.host, payload),
           );
           const state = readLocalState(workspacePath);
           debug(describeWorkspace(workspacePath, state.enabled, state.socket));
