@@ -395,18 +395,6 @@ export interface DeliveryReservation {
   expiresAt: number;
 }
 
-export interface SessionEventFilter {
-  sessionId: string;
-  monitorId?: string;
-  urgency?: Urgency;
-  tags?: string[];
-  scope?: Record<string, string>;
-  unreadOnly?: boolean;
-  sinceBaseline?: boolean;
-  sinceLastRecap?: boolean;
-  limit?: number;
-}
-
 export interface EventQuery {
   sessionId?: string;
   monitorId?: string;

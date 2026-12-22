@@ -13,17 +13,9 @@ import {
 import path from 'node:path';
 import { ExtractorConfig } from '@microsoft/api-extractor';
 import { describe, expect, it } from 'vitest';
-import { assertRootApiReportDispatch } from './api-report-ci-wiring.mjs';
+import { API_EXTRACTOR_PACKAGE_DIRS } from './lib/api-extractor-packages.mjs';
+import { PACKAGE_DIRS } from './publish-release-packages.mjs';
 
-/** Published TypeScript entry points that participate in report validation. */
-const packageDirs = [
-  'libs/core',
-  'plugins/source-api-poll',
-  'plugins/source-command-poll',
-  'plugins/source-file-fingerprint',
-  'plugins/source-incoming-changes',
-  'plugins/source-schedule',
-];
 const root = path.resolve(import.meta.dirname, '..');
 
 /** Read workspace configuration without relying on the caller's directory. */
@@ -59,17 +51,20 @@ describe('API report build ownership', () => {
       rmSync(fixture, { recursive: true, force: true });
     }
   });
-  it.each(['check:api-report', 'fix:api-report'] as const)(
-    'requires the workspace %s command to dispatch its package target',
-    (target) => {
-      expect(() =>
-        assertRootApiReportDispatch({ [target]: 'echo done' }, target),
-      ).toThrow();
-      expect(() =>
-        assertRootApiReportDispatch(readJson('package.json').scripts, target),
-      ).not.toThrow();
-    },
-  );
+  it.each([
+    ['check:api-report', ''],
+    ['fix:api-report', ' --parallel=1'],
+  ])('runs %s in every package from the root command', (target, suffix) => {
+    expect(readJson('package.json').scripts[target]).toBe(
+      `NX_TUI=false nx run-many --target=${target} --exclude=agentmonitors-workspace${suffix}`,
+    );
+  });
+
+  it('covers every published library', () => {
+    expect(API_EXTRACTOR_PACKAGE_DIRS).toEqual(
+      PACKAGE_DIRS.filter((dir) => !dir.startsWith('apps/')).sort(),
+    );
+  });
 
   it('describes build and report ownership in the command summary', () => {
     const summary = readFileSync(path.join(root, 'AGENTS.md'), 'utf8')
@@ -79,10 +74,15 @@ describe('API report build ownership', () => {
     expect(summary).not.toContain('rollups');
   });
 
-  it.each(packageDirs)(
+  it.each(API_EXTRACTOR_PACKAGE_DIRS)(
     '%s checks existing declarations without emitting rollups',
     (dir) => {
       const pkg = readJson(`${dir}/package.json`);
+      // The build rollup uses its own config, so it can never rewrite the
+      // checked-in report before check:api-report reads it (issue #285).
+      expect(pkg.scripts.build).toBe(
+        'tsup && tsc -p tsconfig.build.json && api-extractor run --local --verbose -c api-extractor.build.json',
+      );
       expect(pkg.scripts['check:api-report']).toBe(
         'api-extractor run --verbose -c api-extractor.report.json',
       );

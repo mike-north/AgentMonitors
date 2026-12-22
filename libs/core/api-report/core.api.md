@@ -272,15 +272,6 @@ export function createClaudeInterpretAdapter(options?: ClaudeInterpretAdapterOpt
 export function createDb(dbPath: string): RuntimeDb;
 
 // @public
-export function createDebounceNotifier(callback: NotifyCallback, settleMs: number): Notifier;
-
-// @public
-export function createImmediateNotifier(callback: NotifyCallback): Notifier;
-
-// @public
-export function createThrottleNotifier(callback: NotifyCallback, suppressMs: number): Notifier;
-
-// @public
 export interface DeclareEphemeralMonitorInput {
     displayName?: string;
     instruction?: string;
@@ -683,9 +674,6 @@ export interface ExternalObjectSequenceRecord {
     upstreamEventId: string;
     workspaceIdentity: string;
 }
-
-// @public (undocumented)
-export function fingerprintText(content: string): string;
 
 // @public
 export function generateMonitorSchema(sources: ObservationSource[]): JsonSchema;
@@ -1388,15 +1376,6 @@ export interface MonitorScanOptions {
     onProgress?: () => void;
 }
 
-// @public
-export interface Notifier {
-    dispose(): void;
-    submit(observation: Observation): void;
-}
-
-// @public (undocumented)
-export type NotifyCallback = (observation: Observation) => void;
-
 // @public (undocumented)
 export type NotifyConfig = z.infer<typeof notifySchema>;
 
@@ -2060,9 +2039,7 @@ export interface ScanResult {
 
 // @public
 export const schedulingDefaults: {
-    readonly fileFingerprintPollMs: 30000;
     readonly defaultPollMs: 300000;
-    readonly apiPollMs: 300000;
     readonly scheduleTickMs: 60000;
     readonly highUrgencyClaimSettleMs: 15000;
     readonly highUrgencyDefaultDebounceSettleMs: 15000;
@@ -2070,28 +2047,6 @@ export const schedulingDefaults: {
 
 // @public
 export function sendVerifiedSignal(target: SignalTarget, signal: NodeJS.Signals, options: VerifiedSignalOptions): Promise<SignalOutcome>;
-
-// @public (undocumented)
-export interface SessionEventFilter {
-    // (undocumented)
-    limit?: number;
-    // (undocumented)
-    monitorId?: string;
-    // (undocumented)
-    scope?: Record<string, string>;
-    // (undocumented)
-    sessionId: string;
-    // (undocumented)
-    sinceBaseline?: boolean;
-    // (undocumented)
-    sinceLastRecap?: boolean;
-    // (undocumented)
-    tags?: string[];
-    // (undocumented)
-    unreadOnly?: boolean;
-    // (undocumented)
-    urgency?: Urgency;
-}
 
 // @public (undocumented)
 export interface SessionHookState {

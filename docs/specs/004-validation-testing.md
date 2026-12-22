@@ -34,6 +34,24 @@ The `validate` command proves: the monitor directory exists; monitor files parse
 
 When parse-time validation sees the old top-level `source:` + `scope:` shape, `validate` keeps the parse error but appends a targeted hint to move those fields into `watch: { type, ... }`.
 
+**Diagnostic wording (_current_, normative).** Validation messages MUST:
+
+- name each field by its YAML path (`watch.command`, `cadence.interval`,
+  `shape.derive[0].when`), never an internal name such as `scope`;
+- echo the offending value when it is short (at most 60 characters as JSON, a scalar or list of
+  scalars), and MUST NOT echo a value whose field or content looks like a credential,
+  including bare tokens (well-known prefixes, or long runs mixing letters and digits);
+- root field names at `scope.` instead of `watch.` for `watch declare`, and ask for a mapping of
+  `key: value` lines when the whole frontmatter is a list or scalar;
+- give a one-line fix for a type mismatch, e.g. for `watch.command: "git status"`:
+  `watch.command: expected array, got string "git status". Use an argv array, e.g. ["git", "status"], or ["sh", "-c", "…"] for a pipeline.`;
+- report a YAML syntax error with the file path, line, column and parser reason, the same way
+  on every parse of the same content;
+- say that a missing `watch` block is required and show a minimal example.
+
+Covered by `schema/diagnostics.test.ts` in core and
+`apps/cli/src/commands/validation-messages.integration.test.ts`.
+
 The validator is `@cfworker/json-schema`, which walks the schema at runtime rather than compiling with the `Function` constructor, so validation is safe under restrictive CSP / Workers-style environments.
 
 The shared helper validates a private schema copy and does not annotate plugin-owned
@@ -481,7 +499,7 @@ root commands sequentially, stopping on failure: `build`, `check`, `check:api-re
 its fast package-suite workload and MUST print its omitted suites and point to `pnpm verify`.
 The local aggregate runs daemon tests after the parallel suite and keeps packaging builds
 sequential because the commands share a checkout. The publish dry-run runs locally regardless
-of CI's release-collateral path filter, and the duplicated CI `test:scripts` step runs once.
+of CI's release-collateral path filter.
 The dry-run reads the registry and packs artifacts without publishing; packaging tests
 perform fresh installs and require network access.
 
@@ -492,7 +510,7 @@ invocation a unique input to Nx test task hashes. Tests execute fresh while
 dependency builds can reuse the job's Nx cache. Local runs retain their normal
 reporters and cache behavior.
 
-The workspace, serial, script, and publish dry-run Vitest jobs attempt to upload
+The workspace, serial and script Vitest jobs attempt to upload
 the JSON reports even after a failure. Upload errors leave the test verdict
 unchanged. On a failed step, the diagnostics print test names and messages, suite
 errors, unhandled errors from that command's console log, available memory, and
@@ -1582,15 +1600,13 @@ limited to closed comments, paired anchors with quoted `href`, and images with q
 `src` and optional quoted `alt`. These forms can be checked within an entry even
 when the Markdown parser passes the HTML through as opaque text.
 
-The one-time migration adjusted only relative link prefixes for relocated historical
-files. Tests compare the historical fixture with exactly that prefix substitution,
-and separately assert that assembly equals the ordered entry file bytes. Navigation
-tests check relative destinations emitted from parsed links and images in both views.
+Tests assert that assembly equals the ordered entry file bytes. Navigation tests
+check relative destinations emitted from parsed links and images in both views.
 `pnpm check:spec-changelog`, included in `pnpm check` through
 `check:workspace`, rejects invalid entries, duplicate identities, and dated entry
 headings parsed in the stable `spec-changelog.md` index.
-`scripts/spec-changelog.test.ts` checks preservation of migrated entries,
-ordering, rejection cases, and conflict-free merging of independent entry files.
+`scripts/spec-changelog.test.ts` checks ordering, rejection cases, and conflict-free
+merging of independent entry files.
 
 ### 6.1 External-envelope admission coverage (_current_)
 

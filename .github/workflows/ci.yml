@@ -247,8 +247,6 @@ jobs:
       (github.event_name != 'pull_request' || needs.release-collateral-changed.outputs.changed == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
 
     steps:
       - name: Checkout
@@ -271,26 +269,6 @@ jobs:
 
       - name: Publish dry-run (validates release collateral)
         run: pnpm publish:packages:dry-run
-
-      - name: Publish dry-run collateral tests
-        id: collateral
-        run: bash scripts/ci-test-step.sh test:scripts
-
-      - name: Diagnose Publish dry-run collateral tests
-        if: ${{ failure() && steps.collateral.outcome == 'failure' }}
-        run: |
-          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/test-scripts.log"
-          free -m || true
-          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
-
-      - name: Upload Vitest results
-        if: ${{ always() }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: vitest-results-publish-dry-run
-          path: test-results/*.json
-          if-no-files-found: warn
 
   # Review finding on PR #517 (Refs #516/#509): bumping better-sqlite3 to
   # ^13.0.3 can make the published CLI fail to install for a Windows user
