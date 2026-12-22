@@ -259,7 +259,7 @@ it.each(['notify state', 'event tags'] as const)(
         }),
       ]),
     );
-    expect(f.db.$client.serialize()).toEqual(before);
+    expect(f.db.$client.serialize().equals(before)).toBe(true);
   },
 );
 
@@ -341,7 +341,7 @@ it('scopes explain projection diffs for a missing definition with malformed noti
   expect(report.projections.map(({ eventId }) => eventId).sort()).toEqual(
     [global.id, local.id, local.id].sort(),
   );
-  expect(f.db.$client.serialize()).toEqual(before);
+  expect(f.db.$client.serialize().equals(before)).toBe(true);
 });
 
 it.each(['tick', 'watch startup'] as const)(

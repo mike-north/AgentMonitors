@@ -276,7 +276,8 @@ agentmonitors daemon run --poll-ms 5000
 ```
 
 Starts a Unix socket server and polls `runtime.tick()`. Refuses to start if another daemon is
-already listening on the resolved socket. `SIGINT`/`SIGTERM` trigger a graceful stop.
+already listening on the resolved socket. `SIGINT`/`SIGTERM` trigger a graceful stop. To keep a
+daemon running under systemd or launchd, see [Persistent daemon](/docs/persistent-daemon).
 
 An active session or an attached channel resets the idle interval. Even after the last session
 closes, a channel that keeps refreshing its heartbeat keeps the daemon running. If that heartbeat

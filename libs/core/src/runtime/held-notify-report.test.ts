@@ -23,6 +23,10 @@ import {
   heldNotifyStage,
 } from './held-notify-diagnosis.js';
 
+// Compare database images with `Buffer#equals`, not `toEqual`: Vitest walks a
+// Buffer element by element, about 0.5 s per comparison of these ~220 KB images
+// on a fast machine, which pushed tests past the 5 s default on CI runners.
+
 /** A deterministic diagnosis clock, before the batch's settle deadline. */
 const now = new Date('2026-11-14T12:00:00Z');
 
@@ -213,7 +217,7 @@ Inspect.
         expect(
           'stages' in report ? report.stages.length : report.monitors.length,
         ).toBeGreaterThan(0);
-        expect(db.$client.serialize()).toEqual(before);
+        expect(db.$client.serialize().equals(before)).toBe(true);
       }
       // Diagnosis handles the barrier, while tick keeps its existing refusal.
       await expect(runtime.tick(candidateDir, workspace)).rejects.toThrow(
@@ -325,7 +329,7 @@ Inspect.
           'reason',
           expect.not.stringContaining('Fix the definition'),
         );
-        expect(db.$client.serialize()).toEqual(before);
+        expect(db.$client.serialize().equals(before)).toBe(true);
       }
       // No file, source, policy or owner changes separate diagnosis from tick.
       const tick = await runtime.tick(emptyDir, workspace);
@@ -908,7 +912,7 @@ async function expectEphemeralBarrier(
   expect(explain.stages.find((stage) => stage.id === 'notify')?.reason).toBe(
     hold?.reason,
   );
-  expect(db.$client.serialize()).toEqual(before);
+  expect(db.$client.serialize().equals(before)).toBe(true);
 }
 
 it('diagnoses a suspended owner as waiting for resume, keeps its hold, and discards it only when the suspension expires', async () => {
@@ -1148,7 +1152,7 @@ it('honors the recent-declaration dormancy exemption in reports and the next tic
     expect(
       explain.stages.find((stage) => stage.id === 'notify')?.details,
     ).toEqual(doctor.heldNotifyWork?.[0]);
-    expect(db.$client.serialize()).toEqual(before);
+    expect(db.$client.serialize().equals(before)).toBe(true);
     expect((await runtime.tick(dir, workspace)).emittedEventIds).toHaveLength(
       1,
     );

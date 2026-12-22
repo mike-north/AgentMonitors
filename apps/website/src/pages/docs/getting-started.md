@@ -133,6 +133,9 @@ The daemon ticks on an interval, observes each source, and materialises durable 
 agentmonitors daemon run
 ```
 
+To keep the daemon running with no agent session attached, see
+[Persistent daemon](/docs/persistent-daemon).
+
 For a single tick (useful in CI or scripts):
 
 ```bash
