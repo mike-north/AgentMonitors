@@ -117,6 +117,59 @@ function processGone(pid: number): boolean {
 describe.skipIf(process.platform === 'win32')(
   'daemon filesystem isolation',
   () => {
+    it('scans when every helper takes longer than the inactivity limit to start', async () => {
+      const root = mkdtempSync(path.join(tmpdir(), 'am-fs-slow-'));
+      onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+      const monitorsDir = path.join(root, 'monitors');
+      const socketPath = path.join(root, 'daemon.sock');
+      writeMonitor(root, monitorsDir);
+      const child = spawn(
+        process.execPath,
+        [
+          '--require',
+          path.join(
+            import.meta.dirname,
+            'fixtures/daemon-filesystem-slow-start.cjs',
+          ),
+          cli,
+          'daemon',
+          'run',
+          monitorsDir,
+          '--workspace',
+          root,
+          '--socket',
+          socketPath,
+          '--poll-ms',
+          '60000',
+          '--reap-after-ms',
+          '0',
+        ],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            AGENTMONITORS_DB: path.join(root, 'daemon.db'),
+          },
+          stdio: 'ignore',
+        },
+      );
+      const exited = () => child.exitCode !== null || child.signalCode !== null;
+      onTestFinished(async () => {
+        if (!exited()) child.kill('SIGKILL');
+        await waitFor(exited, 'daemon exit at cleanup', 5_000);
+      });
+      await waitFor(() => existsSync(socketPath), 'daemon readiness', 10_000);
+
+      const tick = await callDaemon(
+        'daemon.tick',
+        { monitorsDir, workspacePath: root },
+        { socketPath, timeoutMs: 20_000 },
+      );
+
+      expect(tick.evaluatedMonitors).toContain('sample');
+      expect(tick.erroredObservations).toEqual([]);
+    }, 30_000);
+
     it.each(['scan', 'parse', 'heartbeat'] as const)(
       'keeps scheduled ticks running and exits while %s is stalled in a FIFO open',
       async (kind) => {

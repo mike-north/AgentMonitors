@@ -109,4 +109,6 @@ if (process.send) {
       }
     })();
   });
+  // The parent's inactivity deadline starts here, after Node and the imports.
+  void send({ started: true }).catch(stop);
 }

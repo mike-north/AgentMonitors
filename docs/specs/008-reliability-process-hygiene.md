@@ -328,7 +328,12 @@ directory or the parent directory of a file or metadata lookup. It accepts at mo
 jobs per directory and 128 across the pool. Directory keys use the requested absolute spelling.
 For example, a scan stalled through a symlink leaves scans of sibling directories eligible.
 
-An admitted job starts its one-second inactivity deadline when assigned to a child. The deadline
+**Start-up and inactivity limits (_current_, issue #873).** A child's first message reports that it
+has started. A job assigned to a child that has not sent it has a separate 30-second start-up
+limit, and its inactivity deadline starts at that message. A job assigned to a started child starts
+its one-second inactivity deadline at assignment. Starting a Node process on a loaded or
+CPU-throttled host therefore does not count as a stalled lookup, while a stalled lookup is still
+bounded by the inactivity deadline. Both limits apply to every pool. The inactivity deadline
 uses elapsed time independently of monitor cadence, debounce, and the daemon wake interval. Monitor
 discovery reports progress as directory entries, file reads, and parses complete, and streams
 parsed results with backpressure. A scan is accepted in full when its child completes, including
@@ -366,7 +371,7 @@ pattern into another mount is therefore keyed by that mount's path: a child stal
 unreaped, does not hold sibling monitors of the same workspace. The child reports progress after
 each glob or ignore expansion, each matched file's sample and each departed file's existence
 check, at most every 100 ms. An observation fails after 10 seconds without progress, measured
-from assignment and reset by each report. There is no total elapsed bound, since each report is a
+from assignment (or from a new child's first message, above) and reset by each report. There is no total elapsed bound, since each report is a
 completed step over a finite match set; one glob expansion or one file read must still finish
 within the window. A timeout, refused admission, child failure or source error rejects the call;
 a source error keeps its message, `code` and stack. The runtime treats

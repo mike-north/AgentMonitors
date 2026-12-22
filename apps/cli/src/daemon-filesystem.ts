@@ -20,6 +20,7 @@ import {
 import {
   filesystemProgress,
   filesystemReply,
+  filesystemStarted,
   type ChannelAliasResult,
   type ChannelBinding,
   type FilesystemRequest,
@@ -27,6 +28,13 @@ import {
 } from './daemon-filesystem-protocol.js';
 
 const LOOKUP_INACTIVITY_MS = 1_000;
+/**
+ * Time allowed for a new helper's first message, which a loaded or throttled
+ * host can take seconds to produce. No lookup is running yet, so the
+ * inactivity budget starts at that message instead (008 §3.4).
+ * @internal
+ */
+export const HELPER_STARTUP_MS = 30_000;
 /**
  * Inactivity budget for one isolated source observation. The helper reports
  * progress after each glob expansion and each file it samples, so a large but
@@ -53,6 +61,8 @@ interface Lookup {
 
 interface Helper {
   child: ChildProcess;
+  /** Set by the first message: the process has started. */
+  started: boolean;
   lookup?: Lookup;
 }
 
@@ -108,23 +118,26 @@ class FilesystemPool {
 
   private touch(helper: Helper, lookup: Lookup): void {
     timers.clearTimeout(lookup.timer);
-    lookup.deadline = performance.now() + lookup.timeoutMs;
+    const budgetMs = helper.started ? lookup.timeoutMs : HELPER_STARTUP_MS;
+    lookup.deadline = performance.now() + budgetMs;
     // The inactivity budget is independent of the monitor scheduling clock.
     lookup.timer = timers.setTimeout(() => {
       this.expire(helper, lookup);
-    }, lookup.timeoutMs);
+    }, budgetMs);
   }
 
   private expire(helper: Helper, lookup: Lookup): void {
     this.retire(helper);
-    this.reject(
-      lookup,
-      new Error(
-        lookup.request.kind === 'observe'
-          ? `${lookup.request.source} observation timed out after ${String(lookup.timeoutMs)} ms without progress; its helper was stopped`
-          : `Filesystem ${lookup.request.kind} lookup timed out`,
-      ),
-    );
+    const job =
+      lookup.request.kind === 'observe'
+        ? `${lookup.request.source} observation`
+        : `Filesystem ${lookup.request.kind} lookup`;
+    let message = `${job} timed out`;
+    if (!helper.started)
+      message = `${job} timed out: its helper did not start within ${String(HELPER_STARTUP_MS)} ms`;
+    else if (lookup.request.kind === 'observe')
+      message = `${job} timed out after ${String(lookup.timeoutMs)} ms without progress; its helper was stopped`;
+    this.reject(lookup, new Error(message));
     this.dispatch();
   }
 
@@ -166,7 +179,7 @@ class FilesystemPool {
         stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       },
     );
-    const helper: Helper = { child };
+    const helper: Helper = { child, started: false };
     child.on('error', (error) => {
       if (helper.lookup) this.reject(helper.lookup, error);
       this.retire(helper);
@@ -183,12 +196,16 @@ class FilesystemPool {
       this.dispatch();
     });
     child.on('message', (message: unknown) => {
+      const firstMessage = !helper.started;
       const lookup = helper.lookup;
-      if (!lookup) return;
-      if (performance.now() >= lookup.deadline) {
+      if (lookup && performance.now() >= lookup.deadline) {
         this.expire(helper, lookup);
         return;
       }
+      helper.started = true;
+      if (!lookup) return;
+      if (firstMessage) this.touch(helper, lookup);
+      if (filesystemStarted.safeParse(message).success) return;
       const progress = filesystemProgress.safeParse(message);
       if (progress.success) {
         const outcome = progress.data.outcome as ParseOutcome | undefined;

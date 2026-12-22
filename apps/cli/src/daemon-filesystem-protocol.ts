@@ -46,6 +46,9 @@ export interface FilesystemResults {
   observe: ObservationResult;
 }
 
+/** A helper's first message, sent once it can take a request. */
+export const filesystemStarted = z.object({ started: z.literal(true) });
+
 // Only the packaged helper can send results. Validate the envelope here;
 // parser data is produced by the same core version on both ends. Any job may
 // report progress; only a scan's progress carries an outcome.
