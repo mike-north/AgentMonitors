@@ -13,14 +13,17 @@ import { spawn } from 'node:child_process';
 import {
   claudeCodeAdapter,
   codexAdapter,
+  DEFAULT_SESSION_DORMANCY_MS,
   detectClaudeCodeHostProcess,
   scanMonitors,
+  shellSingleQuote,
   type AgentSessionRecord,
   type DeliveryClaim,
 } from '@agentmonitors/core';
 import { reportError } from '../output.js';
 import {
   closeSessionClient,
+  daemonStatusClient,
   listSessionsClient,
   openSessionClient,
 } from '../runtime-client.js';
@@ -145,6 +148,50 @@ export function describeSuspension(session: AgentSessionRecord): string {
   return `  suspended since ${session.suspendedAt?.toISOString() ?? 'unknown'}, expires ${expires}`;
 }
 
+/**
+ * What a person opening a session by hand needs to know about losing it (002
+ * §6.2, §10.2, issue #808). `reapAfterMs` is the running daemon's setting, or
+ * `undefined` when none can say. Nothing is returned when that daemon has idle
+ * reaping off.
+ * @internal
+ */
+export function describeDormancyRisk(input: {
+  reapAfterMs: number | undefined;
+  daemonRunning: boolean;
+  workspacePath: string;
+  explicitSocket?: string | undefined;
+}): string | undefined {
+  if (input.reapAfterMs === 0) return undefined;
+  const socket =
+    input.explicitSocket === undefined
+      ? ''
+      : ` --socket ${shellSingleQuote(input.explicitSocket)}`;
+  // `daemon run` and `daemon stop` resolve their defaults from the directory
+  // they run in.
+  const cd =
+    input.workspacePath === process.cwd()
+      ? ''
+      : `cd ${shellSingleQuote(input.workspacePath)} && `;
+  const stop = input.daemonRunning
+    ? `\`${cd}agentmonitors daemon stop${socket}\`, then `
+    : '';
+  const reaping =
+    input.reapAfterMs === undefined
+      ? 'A daemon with idle reaping on (the default) then stops'
+      : `This daemon has idle reaping on (--reap-after-ms ${String(input.reapAfterMs)}), so it then stops`;
+  // Nothing tells an older daemon apart, and it would ignore the reads.
+  const olderDaemon = input.daemonRunning
+    ? ', but not on a daemon started by an earlier release'
+    : '';
+  return (
+    `Note: this session goes dormant after ${String(DEFAULT_SESSION_DORMANCY_MS / 60_000)} minutes without activity ` +
+    `(\`events list\` or \`events ack\` for it counts as activity${olderDaemon}). ` +
+    `${reaping} if nothing else keeps it up. To keep it running: ${stop}` +
+    `\`${cd}agentmonitors daemon run --detach --reap-after-ms 0${socket}\` ` +
+    '(add your monitors directory if it is not `.claude/monitors`).'
+  );
+}
+
 export const sessionCommand = new Command('session').description(
   'Manage agent sessions tracked by AgentMon',
 );
@@ -214,7 +261,7 @@ sessionCommand
         // With no daemon running, register the session in the workspace's
         // persisted store (issue #802): the next `daemon once` (or a daemon
         // started later) projects into it like any other lead session.
-        const { result: session } = await withInProcessStoreFallback(
+        const { result: session, via } = await withInProcessStoreFallback(
           {
             workspacePath: workspace,
             explicitWorkspace: options.workspace !== undefined,
@@ -229,11 +276,27 @@ sessionCommand
         }
         if (options.format === 'id') {
           console.log(session.id);
-          return;
+        } else {
+          console.log(`Opened session: ${session.id}`);
+          console.log(`Agent identity: ${session.agentIdentity}`);
+          console.log(`Hook state: ${session.hookStatePath}`);
         }
-        console.log(`Opened session: ${session.id}`);
-        console.log(`Agent identity: ${session.agentIdentity}`);
-        console.log(`Hook state: ${session.hookStatePath}`);
+        const daemonRunning = via === 'daemon';
+        const note = describeDormancyRisk({
+          // The session is already open, so a failed status read only loses
+          // the daemon's own setting.
+          reapAfterMs: daemonRunning
+            ? await daemonStatusClient(socket).then(
+                (status) => status.reapAfterMs,
+                () => undefined,
+              )
+            : undefined,
+          daemonRunning,
+          workspacePath: workspace,
+          explicitSocket: options.socket,
+        });
+        // stderr, so stdout stays the id or the three documented lines.
+        if (note !== undefined) console.error(note);
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Session open',
