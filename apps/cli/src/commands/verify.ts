@@ -63,8 +63,12 @@ import {
   withVerifyBudgetFloor,
   type VerifyBudget,
   type VerifyObservationTiming,
+  isLiteralGlob,
 } from '../verify-budget.js';
-import { resolveTriggerTarget } from '../verify-trigger-path.js';
+import {
+  isLegacyScratchPath,
+  resolveTriggerTarget,
+} from '../verify-trigger-path.js';
 import {
   createObserveWindow,
   resolveObserveDeadline,
@@ -104,8 +108,8 @@ export function appendDaemonCrashStage(
  * have deliberately non-overlapping safe domains (issue #418):
  *
  * - `'owned-artifact'`: the `objectKey` is a synthetic scratch path
- *   (`…/agentmonitors-verify-<token><ext>`) that no real monitored file ever
- *   shares. Verify registers durable, exact ownership of it BEFORE creating the
+ *   (basename `<prefix>agentmonitors-verify-<token><suffix>`) that no real
+ *   monitored file ever shares. Verify registers durable, exact ownership of it BEFORE creating the
  *   file (issue #562); after the proof it requests cleanup, which retracts the
  *   create now and keeps every later observation of that exact key, fresh or
  *   held, out of later sessions with no expiry — WITHOUT verify blocking a poll
@@ -208,10 +212,17 @@ function resolveAutoTarget(
     token,
   );
   if (!target) {
+    // With any pattern in the list only the patterns are tried, so name those:
+    // a literal entry beside them may well match an existing file.
+    const patterns = globs.filter((glob) => !isLiteralGlob(glob));
+    const reason =
+      patterns.length === 0
+        ? `verify found no file it could write that matches watch.globs (${globs.join(', ')}) without being excluded by watch.ignore.`
+        : `verify could derive no scratch file name from the pattern globs (${patterns.join(', ')}) that matches without being excluded by watch.ignore. It does not edit literal-path entries when the list has patterns.`;
     return {
       kind: 'error',
       detail: 'no file path matches watch.globs and watch.ignore',
-      message: `cannot auto-trigger this monitor: verify found no file it could write that matches watch.globs (${globs.join(', ')}) without being excluded by watch.ignore. ${fallback}`,
+      message: `cannot auto-trigger this monitor: ${reason} ${fallback}`,
     };
   }
   return target;
@@ -1307,8 +1318,10 @@ async function claimAndRender(
  * Register durable, exact ownership of verify's synthetic scratch artifact with
  * the workspace daemon before the file is created (issue #562). A daemon that
  * predates ownership answers "unsupported": the run then proceeds with the
- * legacy finite tombstone at cleanup. Any other failure refuses to create the
- * artifact at all, rather than create one the daemon cannot attribute.
+ * legacy finite tombstone at cleanup, unless the scratch name carries literal
+ * text that daemon's tombstone would reject (issue #839), which would leave the
+ * events in lead sessions. Any other failure refuses to create the artifact at
+ * all, rather than create one the daemon cannot attribute.
  */
 async function registerScratchArtifact(
   trigger: Trigger,
@@ -1322,6 +1335,8 @@ async function registerScratchArtifact(
   | { kind: 'unsupported' }
   | { kind: 'failed'; message: string }
 > {
+  const legacyName = isLegacyScratchPath(trigger.objectKey);
+  const restartHint = `restart it (\`agentmonitors daemon stop --socket ${daemon.socketPath}\`, then re-run verify), or drop --use-workspace-daemon.`;
   try {
     await registerVerifyArtifactClient(
       {
@@ -1336,15 +1351,24 @@ async function registerScratchArtifact(
     return { kind: 'registered' };
   } catch (error) {
     if (error instanceof DaemonUnsupportedRequestError) {
+      if (!legacyName) {
+        return {
+          kind: 'failed',
+          message: `the workspace daemon was started by an older agentmonitors that cannot clean up a scratch file named ${path.basename(trigger.objectKey)}, so verify did not create it. To continue, ${restartHint}`,
+        };
+      }
       progress(
         'daemon predates verify artifact ownership; using its time-limited cleanup…',
       );
       return { kind: 'unsupported' };
     }
     if (error instanceof DaemonDied) throw error;
+    const hint = legacyName
+      ? ''
+      : ` A workspace daemon started by an older agentmonitors does not accept this scratch name; ${restartHint}`;
     return {
       kind: 'failed',
-      message: `the workspace daemon refused to register the verify scratch artifact, so verify did not create it: ${error instanceof Error ? error.message : String(error)}`,
+      message: `the workspace daemon refused to register the verify scratch artifact, so verify did not create it: ${error instanceof Error ? error.message : String(error)}.${hint}`,
     };
   }
 }
@@ -1430,7 +1454,8 @@ async function cleanupScratchEvents(
  * This deliberately does NOT wait for the deletion to re-materialize (the #407
  * approach, which cost a whole extra poll interval + settle and doubled verify's
  * `--use-workspace-daemon` runtime — issue #414). The tombstone is scoped to
- * verify's OWN synthetic scratch key (`…/agentmonitors-verify-<token><ext>`),
+ * verify's OWN synthetic scratch key (basename
+ * `<prefix>agentmonitors-verify-<token><suffix>`),
  * which no real monitored object ever shares, so the daemon-side by-key sweep can
  * only ever erase verify's artifacts, never a real event at a genuine path. It is
  * therefore used ONLY for a `cleanup: 'owned-artifact'` trigger — a literal watched

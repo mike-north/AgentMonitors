@@ -3100,7 +3100,8 @@ agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
      `file-?.md` or `data-*/report.md`; a wildcard directory the static prefix cannot satisfy; or an
      ignore list covering every candidate), `verify` **MUST** fail at once with a `setup` failure on
      the `trigger` stage, without booting a daemon or waiting, and point to `--trigger-cmd` and
-     `--manual`. A monitor with no `watch.globs` fails the same way.
+     `--manual`. A monitor with no `watch.globs` fails the same way. A list mixing patterns and
+     literal paths tries only the patterns, and the failure names the patterns it tried.
    - **Stated up front.** Before booting, `verify` prints to stderr the absolute path it will write
      and remove (or, for an existing literal file, edit and restore).
 
@@ -3186,6 +3187,13 @@ observe's actual resolution time + postObserveBudgetMs)` — the same settle + h
      monitor's detect budget (`detect + interval + settle`, min 60s). That fallback is finite-window
      protection only: a scratch deletion recovered after the tombstone expires can still reach a
      later session. If the daemon also predates `events.suppressObject`, verify retracts by id.
+
+     Such a daemon accepts only a scratch basename of the form
+     `agentmonitors-verify-<token>` plus an optional extension. If the glob's literal text gives the
+     name any other shape (for example `foo-agentmonitors-verify-<token>.md`), verify **MUST** fail
+     with a `setup` failure before creating the file and say to restart the daemon (issue #839). A
+     daemon that has ownership but refuses such a name gets the same restart advice appended to its
+     refusal.
 
    - **Real watched path → id-scoped retraction (issue #407).** For a **literal single-file glob whose
      file verify created** (a real monitored path), a by-key tombstone would be unsafe: a later

@@ -22,6 +22,17 @@ function matches(target: string, pattern: string, baseDir: string): boolean {
   });
 }
 
+/**
+ * Whether a daemon older than issue #839 accepts `target` as a scratch key: its
+ * predicate required the basename to *start* with the marker, with nothing but
+ * an extension after the token.
+ */
+export function isLegacyScratchPath(target: string): boolean {
+  return /^agentmonitors-verify-[0-9a-f]{12}(\..*)?$/.test(
+    path.basename(target),
+  );
+}
+
 /** One character a `[…]` class may accept; the caller's match check decides. */
 function classSample(body: string): string {
   if (body.startsWith('!') || body.startsWith('^')) return 'x';

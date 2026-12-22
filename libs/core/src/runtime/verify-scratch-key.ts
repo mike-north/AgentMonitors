@@ -37,6 +37,10 @@ export function isVerifyScratchObjectKey(objectKey: string): boolean {
  * The run token a verify scratch key carries (`agentmonitors-verify-<token>`),
  * or `undefined` for any other key. Registration (issue #562) requires this to
  * equal the registering run's id, tying each artifact key to exactly one run.
+ *
+ * The token is the first 12 hex digits after the marker. There is no right
+ * boundary, because a glob's literal suffix may itself start with a hex digit
+ * (`*abc.md` → `agentmonitors-verify-<token>abc.md`).
  */
 export function verifyScratchRunId(objectKey: string): string | undefined {
   const basename = objectKey.split(/[\\/]/).pop() ?? objectKey;

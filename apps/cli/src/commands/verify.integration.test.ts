@@ -111,7 +111,7 @@ function verifyArtifactsIn(dbPath: string | undefined): VerifyArtifactRecord[] {
 
 function scratchFiles(workspace: string): string[] {
   return readdirSync(workspace).filter((name) =>
-    name.startsWith('agentmonitors-verify-'),
+    name.includes('agentmonitors-verify-'),
   );
 }
 
@@ -256,6 +256,10 @@ describe('agentmonitors verify', () => {
       'an ignore list covering every match',
       "globs:\n    - '*.md'\n  ignore:\n    - 'agentmonitors-*'",
     ],
+    [
+      'a pattern list whose only literal entry is not edited',
+      "globs:\n    - 'data-*/report.md'\n    - 'notes.md'",
+    ],
   ])(
     'FAILs at once, without booting a daemon, for %s (#839)',
     (_, watch) => {
@@ -278,6 +282,11 @@ describe('agentmonitors verify', () => {
       expect(report.failure?.kind).toBe('setup');
       expect(report.failure?.message).toContain('--trigger-cmd');
       expect(report.failure?.message).toContain('--manual');
+      if (watch.includes('notes.md')) {
+        expect(report.failure?.message).toContain(
+          'pattern globs (data-*/report.md)',
+        );
+      }
       expect(report.stages.map((s) => s.name)).toEqual(['trigger']);
       expect(scratchFiles(ws)).toHaveLength(0);
     },
@@ -1014,369 +1023,433 @@ globalThis.setTimeout = (callback, ms, ...args) =>
     45_000,
   );
 
-  it('leaves NO scratch-file event for a later session, but still delivers a real change afterward', async () => {
-    // Per-attempt isolation: a unique workspace + socket dir so a retry never
-    // collides with a leaked socket/db from a prior attempt.
-    const ws = mkdtempSync(path.join(tempDir, 'proof-'));
-    // A dedicated short dir for the Unix socket keeps it well under the AF_UNIX
-    // ~104-char path limit regardless of the OS temp root's depth.
-    const socketDir = mkdtempSync(path.join(tmpdir(), 'amw-'));
-    // Pin BOTH the socket and db so the spawned daemon and every CLI call —
-    // including verify's `--use-workspace-daemon` resolution — agree on one
-    // persistent daemon we control and tear down.
-    const env: Record<string, string> = {
-      ...(Object.fromEntries(
-        Object.entries(process.env).filter(([, v]) => v !== undefined),
-      ) as Record<string, string>),
-      AGENTMONITORS_SOCKET: path.join(socketDir, 'd.sock'),
-      AGENTMONITORS_DB: path.join(socketDir, 'verify.db'),
-    };
-
-    // Enable the workspace so `--use-workspace-daemon` targets its daemon.
-    expect(runWs(['init', '--enable-only'], ws, env).exitCode).toBe(0);
-    // A normal-urgency 1s file-fingerprint monitor: fast, and delivery via the
-    // post-compact recap avoids the 15s high-urgency claim-settle window.
-    writeMonitor(
-      ws,
-      'docs-watch',
-      `name: Docs watch\nwatch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  cwd: ${JSON.stringify(ws)}\n  interval: '1s'\nurgency: normal`,
-    );
-    writeFileSync(path.join(ws, 'readme.md'), 'hello', 'utf-8');
-
-    const monitorsDir = path.join(ws, '.claude', 'monitors');
-    // Start the persistent workspace daemon ourselves so a lead session can be
-    // open BEFORE verify's scratch events materialize (the real pollution shape)
-    // and so we control teardown. --reap-after-ms 0 keeps our session alive.
-    const daemon: ChildProcess = spawn(
-      CLI[0],
-      [
-        CLI[1],
-        'daemon',
-        'run',
-        monitorsDir,
-        '--workspace',
-        ws,
-        '--poll-ms',
-        '500',
-        '--reap-after-ms',
-        '0',
-      ],
-      { cwd: ws, env, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-
-    try {
-      let dstdout = '';
-      let dstderr = '';
-      daemon.stdout?.setEncoding('utf-8');
-      daemon.stderr?.setEncoding('utf-8');
-      daemon.stdout?.on('data', (c: string) => (dstdout += c));
-      daemon.stderr?.on('data', (c: string) => (dstderr += c));
-      const bootDeadline = Date.now() + 15_000;
-      while (
-        Date.now() < bootDeadline &&
-        !dstdout.includes('AgentMon daemon listening')
-      ) {
-        if (daemon.exitCode !== null) {
-          throw new Error(
-            `daemon exited early (${String(daemon.exitCode)}).\n${dstdout}\n${dstderr}`,
-          );
-        }
-        await delay(100);
-      }
-      expect(dstdout).toContain('AgentMon daemon listening');
-
-      // A lead session open for the whole run — verify's scratch create/delete
-      // events project into it, exactly as a user's session would receive them.
-      const sessionResult = runWs(
-        [
-          'session',
-          'open',
-          '--host-session-id',
-          'user-session',
-          '--workspace',
-          ws,
-          '--format',
-          'id',
-        ],
-        ws,
-        env,
-      );
-      expect(sessionResult.exitCode).toBe(0);
-      const sessionId = sessionResult.stdout.trim();
-      expect(sessionId).toBeTruthy();
-
-      // Run verify against the running workspace daemon (reused, not re-spawned).
-      const verifyResult = runWs(
-        [
-          'verify',
-          'docs-watch',
-          '--use-workspace-daemon',
-          '--workspace',
-          ws,
-          '--format',
-          'json',
-        ],
-        ws,
-        env,
-      );
-      const verifyReport = JSON.parse(verifyResult.stdout) as {
-        ok: boolean;
-        stages: { name: string; status: string }[];
+  it.each([
+    { glob: '*.md', realFile: 'readme.md', prefix: '' },
+    // A prefixed name must be owned and cleaned up like a bare one (#839).
+    { glob: 'foo-*.md', realFile: 'foo-readme.md', prefix: 'foo-' },
+  ])(
+    'leaves NO scratch-file event for a later session under $glob, but still delivers a real change afterward',
+    async ({ glob, realFile, prefix }) => {
+      // Per-attempt isolation: a unique workspace + socket dir so a retry never
+      // collides with a leaked socket/db from a prior attempt.
+      const ws = mkdtempSync(path.join(tempDir, 'proof-'));
+      // A dedicated short dir for the Unix socket keeps it well under the AF_UNIX
+      // ~104-char path limit regardless of the OS temp root's depth.
+      const socketDir = mkdtempSync(path.join(tmpdir(), 'amw-'));
+      // Pin BOTH the socket and db so the spawned daemon and every CLI call —
+      // including verify's `--use-workspace-daemon` resolution — agree on one
+      // persistent daemon we control and tear down.
+      const env: Record<string, string> = {
+        ...(Object.fromEntries(
+          Object.entries(process.env).filter(([, v]) => v !== undefined),
+        ) as Record<string, string>),
+        AGENTMONITORS_SOCKET: path.join(socketDir, 'd.sock'),
+        AGENTMONITORS_DB: path.join(socketDir, 'verify.db'),
       };
-      expect(
-        verifyReport.ok,
-        `${verifyResult.stdout}\n${verifyResult.stderr}`,
-      ).toBe(true);
-      expect(verifyResult.exitCode).toBe(0);
-      // The scratch file itself is gone from disk (unchanged cleanup contract).
-      expect(scratchFiles(ws)).toHaveLength(0);
 
-      // ── Criterion 1 & 4: no scratch-file event survives for the session ────
-      // Retraction deletes the shared `monitor_events` rows, so ALL views (not
-      // just --unread) are clean. Pre-fix, this listing contained a
-      // `File deleted: …/agentmonitors-verify-….md` (and a create) event.
-      const afterVerify = runWs(
-        ['events', 'list', '--session', sessionId, '--format', 'json'],
+      // Enable the workspace so `--use-workspace-daemon` targets its daemon.
+      expect(runWs(['init', '--enable-only'], ws, env).exitCode).toBe(0);
+      // A normal-urgency 1s file-fingerprint monitor: fast, and delivery via the
+      // post-compact recap avoids the 15s high-urgency claim-settle window.
+      writeMonitor(
         ws,
-        env,
+        'docs-watch',
+        `name: Docs watch\nwatch:\n  type: file-fingerprint\n  globs:\n    - '${glob}'\n  cwd: ${JSON.stringify(ws)}\n  interval: '1s'\nurgency: normal`,
       );
-      expect(afterVerify.exitCode).toBe(0);
-      expect(afterVerify.stdout).not.toContain('agentmonitors-verify-');
-      const eventsAfterVerify = JSON.parse(afterVerify.stdout) as unknown[];
-      expect(eventsAfterVerify).toHaveLength(0);
+      writeFileSync(path.join(ws, realFile), 'hello', 'utf-8');
 
-      // ── Non-over-suppression: a REAL change afterward IS still delivered ───
-      appendFileSync(path.join(ws, 'readme.md'), '\na genuine edit\n', 'utf-8');
-      let realDelivered = false;
-      const realDeadline = Date.now() + 20_000;
-      while (Date.now() < realDeadline) {
-        const unread = runWs(
+      const monitorsDir = path.join(ws, '.claude', 'monitors');
+      // Start the persistent workspace daemon ourselves so a lead session can be
+      // open BEFORE verify's scratch events materialize (the real pollution shape)
+      // and so we control teardown. --reap-after-ms 0 keeps our session alive.
+      const daemon: ChildProcess = spawn(
+        CLI[0],
+        [
+          CLI[1],
+          'daemon',
+          'run',
+          monitorsDir,
+          '--workspace',
+          ws,
+          '--poll-ms',
+          '500',
+          '--reap-after-ms',
+          '0',
+        ],
+        { cwd: ws, env, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      try {
+        let dstdout = '';
+        let dstderr = '';
+        daemon.stdout?.setEncoding('utf-8');
+        daemon.stderr?.setEncoding('utf-8');
+        daemon.stdout?.on('data', (c: string) => (dstdout += c));
+        daemon.stderr?.on('data', (c: string) => (dstderr += c));
+        const bootDeadline = Date.now() + 15_000;
+        while (
+          Date.now() < bootDeadline &&
+          !dstdout.includes('AgentMon daemon listening')
+        ) {
+          if (daemon.exitCode !== null) {
+            throw new Error(
+              `daemon exited early (${String(daemon.exitCode)}).\n${dstdout}\n${dstderr}`,
+            );
+          }
+          await delay(100);
+        }
+        expect(dstdout).toContain('AgentMon daemon listening');
+
+        // A lead session open for the whole run — verify's scratch create/delete
+        // events project into it, exactly as a user's session would receive them.
+        const sessionResult = runWs(
           [
-            'events',
-            'list',
-            '--session',
-            sessionId,
-            '--unread',
+            'session',
+            'open',
+            '--host-session-id',
+            'user-session',
+            '--workspace',
+            ws,
+            '--format',
+            'id',
+          ],
+          ws,
+          env,
+        );
+        expect(sessionResult.exitCode).toBe(0);
+        const sessionId = sessionResult.stdout.trim();
+        expect(sessionId).toBeTruthy();
+
+        // Run verify against the running workspace daemon (reused, not re-spawned).
+        const verifyResult = runWs(
+          [
+            'verify',
+            'docs-watch',
+            '--use-workspace-daemon',
+            '--workspace',
+            ws,
             '--format',
             'json',
           ],
           ws,
           env,
         );
-        if (unread.exitCode === 0 && unread.stdout.includes('readme.md')) {
-          // The real change is delivered, and STILL no scratch artifact rode in.
-          expect(unread.stdout).not.toContain('agentmonitors-verify-');
-          realDelivered = true;
-          break;
-        }
-        await delay(400);
-      }
-      expect(realDelivered).toBe(true);
+        const verifyReport = JSON.parse(verifyResult.stdout) as {
+          ok: boolean;
+          stages: { name: string; status: string }[];
+        };
+        expect(
+          verifyReport.ok,
+          `${verifyResult.stdout}\n${verifyResult.stderr}`,
+        ).toBe(true);
+        expect(verifyResult.exitCode).toBe(0);
+        // The scratch file itself is gone from disk (unchanged cleanup contract).
+        expect(scratchFiles(ws)).toHaveLength(0);
 
-      // The run owned its artifact durably and requested its cleanup (#562):
-      // exactly one record, keyed by the run token the scratch name carries.
-      const artifacts = verifyArtifactsIn(env['AGENTMONITORS_DB']);
-      expect(artifacts).toHaveLength(1);
-      const [artifact] = artifacts;
-      expect(artifact).toMatchObject({
-        monitorId: 'docs-watch',
-        cleanupCause: 'owner-request',
-      });
-      expect(path.basename(artifact?.objectKey ?? '')).toBe(
-        `agentmonitors-verify-${artifact?.runId ?? ''}.md`,
-      );
-    } finally {
-      // Tear the daemon down within the test so a retry starts clean.
-      runWs(['daemon', 'stop'], ws, env);
-      if (daemon.exitCode === null) {
-        daemon.kill('SIGTERM');
-        await new Promise<void>((resolve) => {
-          const t = globalThis.setTimeout(() => {
-            daemon.kill('SIGKILL');
-            resolve();
-          }, 3_000);
-          daemon.once('exit', () => {
-            globalThis.clearTimeout(t);
-            resolve();
-          });
+        // ── Criterion 1 & 4: no scratch-file event survives for the session ────
+        // Retraction deletes the shared `monitor_events` rows, so ALL views (not
+        // just --unread) are clean. Pre-fix, this listing contained a
+        // `File deleted: …/agentmonitors-verify-….md` (and a create) event.
+        const afterVerify = runWs(
+          ['events', 'list', '--session', sessionId, '--format', 'json'],
+          ws,
+          env,
+        );
+        expect(afterVerify.exitCode).toBe(0);
+        expect(afterVerify.stdout).not.toContain('agentmonitors-verify-');
+        const eventsAfterVerify = JSON.parse(afterVerify.stdout) as unknown[];
+        expect(eventsAfterVerify).toHaveLength(0);
+
+        // ── Non-over-suppression: a REAL change afterward IS still delivered ───
+        appendFileSync(path.join(ws, realFile), '\na genuine edit\n', 'utf-8');
+        let realDelivered = false;
+        const realDeadline = Date.now() + 20_000;
+        while (Date.now() < realDeadline) {
+          const unread = runWs(
+            [
+              'events',
+              'list',
+              '--session',
+              sessionId,
+              '--unread',
+              '--format',
+              'json',
+            ],
+            ws,
+            env,
+          );
+          if (unread.exitCode === 0 && unread.stdout.includes(realFile)) {
+            // The real change is delivered, and STILL no scratch artifact rode in.
+            expect(unread.stdout).not.toContain('agentmonitors-verify-');
+            realDelivered = true;
+            break;
+          }
+          await delay(400);
+        }
+        expect(realDelivered).toBe(true);
+
+        // The run owned its artifact durably and requested its cleanup (#562):
+        // exactly one record, keyed by the run token the scratch name carries.
+        const artifacts = verifyArtifactsIn(env['AGENTMONITORS_DB']);
+        expect(artifacts).toHaveLength(1);
+        const [artifact] = artifacts;
+        expect(artifact).toMatchObject({
+          monitorId: 'docs-watch',
+          cleanupCause: 'owner-request',
         });
-      }
-      rmSync(socketDir, { recursive: true, force: true });
-    }
-  }, 90_000);
-
-  it('falls back to the legacy cleanup against a daemon that predates artifact ownership, still leaving no scratch event', async () => {
-    // Version skew: a current CLI talking to a daemon built before durable
-    // verify-artifact ownership existed. The relay answers the ownership
-    // registration exactly as such a daemon does (`unsupported_request`) and
-    // forwards every other request to a real daemon, so the run takes the
-    // legacy cleanup path end to end.
-    const ws = mkdtempSync(path.join(tempDir, 'skew-'));
-    const socketDir = mkdtempSync(path.join(tmpdir(), 'ams-'));
-    const baseEnv = Object.fromEntries(
-      Object.entries(process.env).filter(([, v]) => v !== undefined),
-    ) as Record<string, string>;
-    const daemonSocket = path.join(socketDir, 'd.sock');
-    const relaySocket = path.join(socketDir, 'r.sock');
-    const daemonEnv: Record<string, string> = {
-      ...baseEnv,
-      AGENTMONITORS_SOCKET: daemonSocket,
-      AGENTMONITORS_DB: path.join(socketDir, 'verify.db'),
-    };
-    const env: Record<string, string> = {
-      ...daemonEnv,
-      AGENTMONITORS_SOCKET: relaySocket,
-    };
-
-    // The relay runs in this test process, so every CLI call routed through it
-    // must leave the event loop free (execFileSync would deadlock the relay).
-    const refusedMethods: string[] = [];
-    const relay = net.createServer((client) => {
-      let pending = '';
-      client.on('error', () => undefined);
-      client.on('data', (chunk) => {
-        pending += chunk.toString('utf-8');
-        const newline = pending.indexOf('\n');
-        if (newline === -1) return;
-        const line = pending.slice(0, newline + 1);
-        client.removeAllListeners('data');
-        const request = JSON.parse(line) as { id: string; method: string };
-        if (request.method === 'verifyArtifacts.register') {
-          refusedMethods.push(request.method);
-          client.end(
-            `${JSON.stringify({
-              id: request.id,
-              error: `Unknown method: ${request.method}`,
-              code: 'unsupported_request',
-            })}\n`,
-          );
-          return;
+        expect(path.basename(artifact?.objectKey ?? '')).toBe(
+          `${prefix}agentmonitors-verify-${artifact?.runId ?? ''}.md`,
+        );
+      } finally {
+        // Tear the daemon down within the test so a retry starts clean.
+        runWs(['daemon', 'stop'], ws, env);
+        if (daemon.exitCode === null) {
+          daemon.kill('SIGTERM');
+          await new Promise<void>((resolve) => {
+            const t = globalThis.setTimeout(() => {
+              daemon.kill('SIGKILL');
+              resolve();
+            }, 3_000);
+            daemon.once('exit', () => {
+              globalThis.clearTimeout(t);
+              resolve();
+            });
+          });
         }
-        const upstream = net.createConnection(daemonSocket);
-        upstream.on('error', () => client.destroy());
-        upstream.on('connect', () => upstream.write(line));
-        upstream.pipe(client);
+        rmSync(socketDir, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
+  it.each([
+    {
+      scenario:
+        'falls back to the legacy cleanup against a daemon that predates artifact ownership',
+      glob: '*.md',
+      refusal: 'unsupported_request',
+      expectedMessage: undefined,
+    },
+    {
+      // That daemon's `events.suppressObject` rejects a prefixed key, so
+      // writing the file would leak its events into lead sessions (#839).
+      scenario:
+        'fails before writing against a pre-ownership daemon that could not clean up a prefixed name',
+      glob: 'foo-*.md',
+      refusal: 'unsupported_request',
+      expectedMessage: /started by an older agentmonitors.*daemon stop/,
+    },
+    {
+      scenario:
+        'says to restart a daemon that has ownership but refuses a prefixed name',
+      glob: 'foo-*.md',
+      refusal: 'invalid_request',
+      expectedMessage: /refused to register.*daemon stop/,
+    },
+  ])(
+    '$scenario, leaving no scratch event',
+    async ({ glob, refusal, expectedMessage }) => {
+      // Version skew: a current CLI talking to a daemon built before durable
+      // verify-artifact ownership existed. The relay answers the ownership
+      // registration exactly as such a daemon does (`unsupported_request`) and
+      // forwards every other request to a real daemon, so the run takes the
+      // legacy cleanup path end to end.
+      const ws = mkdtempSync(path.join(tempDir, 'skew-'));
+      const socketDir = mkdtempSync(path.join(tmpdir(), 'ams-'));
+      const baseEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([, v]) => v !== undefined),
+      ) as Record<string, string>;
+      const daemonSocket = path.join(socketDir, 'd.sock');
+      const relaySocket = path.join(socketDir, 'r.sock');
+      const daemonEnv: Record<string, string> = {
+        ...baseEnv,
+        AGENTMONITORS_SOCKET: daemonSocket,
+        AGENTMONITORS_DB: path.join(socketDir, 'verify.db'),
+      };
+      const env: Record<string, string> = {
+        ...daemonEnv,
+        AGENTMONITORS_SOCKET: relaySocket,
+      };
+
+      // The relay runs in this test process, so every CLI call routed through it
+      // must leave the event loop free (execFileSync would deadlock the relay).
+      const refusedMethods: string[] = [];
+      const relay = net.createServer((client) => {
+        let pending = '';
+        client.on('error', () => undefined);
+        client.on('data', (chunk) => {
+          pending += chunk.toString('utf-8');
+          const newline = pending.indexOf('\n');
+          if (newline === -1) return;
+          const line = pending.slice(0, newline + 1);
+          client.removeAllListeners('data');
+          const request = JSON.parse(line) as {
+            id: string;
+            method: string;
+            params?: { objectKey?: string };
+          };
+          // An older daemon's by-key predicate is anchored at the basename start.
+          const rejectsKey =
+            request.method === 'events.suppressObject' &&
+            !path
+              .basename(request.params?.objectKey ?? '')
+              .startsWith('agentmonitors-verify-');
+          if (rejectsKey) {
+            client.end(
+              `${JSON.stringify({ id: request.id, error: 'objectKey must be a verify scratch path' })}\n`,
+            );
+            return;
+          }
+          if (request.method === 'verifyArtifacts.register') {
+            refusedMethods.push(request.method);
+            client.end(
+              `${JSON.stringify({
+                id: request.id,
+                error:
+                  refusal === 'unsupported_request'
+                    ? `Unknown method: ${request.method}`
+                    : 'objectKey must be a verify scratch path',
+                code: refusal,
+              })}\n`,
+            );
+            return;
+          }
+          const upstream = net.createConnection(daemonSocket);
+          upstream.on('error', () => client.destroy());
+          upstream.on('connect', () => upstream.write(line));
+          upstream.pipe(client);
+        });
       });
-    });
-    await new Promise<void>((resolve) => relay.listen(relaySocket, resolve));
+      await new Promise<void>((resolve) => relay.listen(relaySocket, resolve));
 
-    expect(
-      (await runWsAsync(['init', '--enable-only'], ws, env)).exitCode,
-    ).toBe(0);
-    writeMonitor(
-      ws,
-      'docs-watch',
-      `name: Docs watch\nwatch:\n  type: file-fingerprint\n  globs:\n    - '*.md'\n  cwd: ${JSON.stringify(ws)}\n  interval: '1s'\nurgency: normal`,
-    );
-    writeFileSync(path.join(ws, 'readme.md'), 'hello', 'utf-8');
-
-    const daemon: ChildProcess = spawn(
-      CLI[0],
-      [
-        CLI[1],
-        'daemon',
-        'run',
-        path.join(ws, '.claude', 'monitors'),
-        '--workspace',
-        ws,
-        '--poll-ms',
-        '500',
-        '--reap-after-ms',
-        '0',
-      ],
-      { cwd: ws, env: daemonEnv, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-
-    try {
-      let dstdout = '';
-      let dstderr = '';
-      daemon.stdout?.setEncoding('utf-8');
-      daemon.stderr?.setEncoding('utf-8');
-      daemon.stdout?.on('data', (c: string) => (dstdout += c));
-      daemon.stderr?.on('data', (c: string) => (dstderr += c));
-      const bootDeadline = Date.now() + 15_000;
-      while (
-        Date.now() < bootDeadline &&
-        !dstdout.includes('AgentMon daemon listening')
-      ) {
-        if (daemon.exitCode !== null) {
-          throw new Error(
-            `daemon exited early (${String(daemon.exitCode)}).\n${dstdout}\n${dstderr}`,
-          );
-        }
-        await delay(100);
-      }
-      expect(dstdout).toContain('AgentMon daemon listening');
-
-      const sessionResult = await runWsAsync(
-        [
-          'session',
-          'open',
-          '--host-session-id',
-          'user-session',
-          '--workspace',
-          ws,
-          '--format',
-          'id',
-        ],
-        ws,
-        env,
-      );
-      expect(sessionResult.exitCode, sessionResult.stderr).toBe(0);
-      const sessionId = sessionResult.stdout.trim();
-
-      const verifyResult = await runWsAsync(
-        [
-          'verify',
-          'docs-watch',
-          '--use-workspace-daemon',
-          '--workspace',
-          ws,
-          '--format',
-          'json',
-        ],
-        ws,
-        env,
-      );
-      const verifyReport = JSON.parse(verifyResult.stdout) as { ok: boolean };
       expect(
-        verifyReport.ok,
-        `${verifyResult.stdout}\n${verifyResult.stderr}`,
-      ).toBe(true);
-      expect(verifyResult.exitCode).toBe(0);
-      // The run did ask for ownership and was refused, so it took the fallback.
-      expect(refusedMethods).toEqual(['verifyArtifacts.register']);
-      expect(scratchFiles(ws)).toHaveLength(0);
-
-      const afterVerify = await runWsAsync(
-        ['events', 'list', '--session', sessionId, '--format', 'json'],
+        (await runWsAsync(['init', '--enable-only'], ws, env)).exitCode,
+      ).toBe(0);
+      writeMonitor(
         ws,
-        env,
+        'docs-watch',
+        `name: Docs watch\nwatch:\n  type: file-fingerprint\n  globs:\n    - '${glob}'\n  cwd: ${JSON.stringify(ws)}\n  interval: '1s'\nurgency: normal`,
       );
-      expect(afterVerify.exitCode).toBe(0);
-      expect(afterVerify.stdout).not.toContain('agentmonitors-verify-');
-      expect(JSON.parse(afterVerify.stdout) as unknown[]).toHaveLength(0);
-      // No ownership record exists: the refused registration wrote nothing.
-      expect(verifyArtifactsIn(daemonEnv['AGENTMONITORS_DB'])).toHaveLength(0);
-    } finally {
-      runWs(['daemon', 'stop'], ws, daemonEnv);
-      if (daemon.exitCode === null) {
-        daemon.kill('SIGTERM');
-        await new Promise<void>((resolve) => {
-          const t = globalThis.setTimeout(() => {
-            daemon.kill('SIGKILL');
-            resolve();
-          }, 3_000);
-          daemon.once('exit', () => {
-            globalThis.clearTimeout(t);
-            resolve();
+      writeFileSync(path.join(ws, 'readme.md'), 'hello', 'utf-8');
+
+      const daemon: ChildProcess = spawn(
+        CLI[0],
+        [
+          CLI[1],
+          'daemon',
+          'run',
+          path.join(ws, '.claude', 'monitors'),
+          '--workspace',
+          ws,
+          '--poll-ms',
+          '500',
+          '--reap-after-ms',
+          '0',
+        ],
+        { cwd: ws, env: daemonEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      try {
+        let dstdout = '';
+        let dstderr = '';
+        daemon.stdout?.setEncoding('utf-8');
+        daemon.stderr?.setEncoding('utf-8');
+        daemon.stdout?.on('data', (c: string) => (dstdout += c));
+        daemon.stderr?.on('data', (c: string) => (dstderr += c));
+        const bootDeadline = Date.now() + 15_000;
+        while (
+          Date.now() < bootDeadline &&
+          !dstdout.includes('AgentMon daemon listening')
+        ) {
+          if (daemon.exitCode !== null) {
+            throw new Error(
+              `daemon exited early (${String(daemon.exitCode)}).\n${dstdout}\n${dstderr}`,
+            );
+          }
+          await delay(100);
+        }
+        expect(dstdout).toContain('AgentMon daemon listening');
+
+        const sessionResult = await runWsAsync(
+          [
+            'session',
+            'open',
+            '--host-session-id',
+            'user-session',
+            '--workspace',
+            ws,
+            '--format',
+            'id',
+          ],
+          ws,
+          env,
+        );
+        expect(sessionResult.exitCode, sessionResult.stderr).toBe(0);
+        const sessionId = sessionResult.stdout.trim();
+
+        const verifyResult = await runWsAsync(
+          [
+            'verify',
+            'docs-watch',
+            '--use-workspace-daemon',
+            '--workspace',
+            ws,
+            '--format',
+            'json',
+          ],
+          ws,
+          env,
+        );
+        const verifyReport = JSON.parse(verifyResult.stdout) as {
+          ok: boolean;
+          failure: { kind: string; message: string } | null;
+        };
+        const output = `${verifyResult.stdout}\n${verifyResult.stderr}`;
+        expect(verifyReport.ok, output).toBe(expectedMessage === undefined);
+        expect(verifyResult.exitCode).toBe(
+          expectedMessage === undefined ? 0 : 1,
+        );
+        if (expectedMessage !== undefined) {
+          expect(verifyReport.failure?.kind).toBe('setup');
+          expect(verifyReport.failure?.message).toMatch(expectedMessage);
+        }
+        // The run did ask for ownership and was refused.
+        expect(refusedMethods).toEqual(['verifyArtifacts.register']);
+        expect(scratchFiles(ws)).toHaveLength(0);
+
+        const afterVerify = await runWsAsync(
+          ['events', 'list', '--session', sessionId, '--format', 'json'],
+          ws,
+          env,
+        );
+        expect(afterVerify.exitCode).toBe(0);
+        expect(afterVerify.stdout).not.toContain('agentmonitors-verify-');
+        expect(JSON.parse(afterVerify.stdout) as unknown[]).toHaveLength(0);
+        // No ownership record exists: the refused registration wrote nothing.
+        expect(verifyArtifactsIn(daemonEnv['AGENTMONITORS_DB'])).toHaveLength(
+          0,
+        );
+      } finally {
+        runWs(['daemon', 'stop'], ws, daemonEnv);
+        if (daemon.exitCode === null) {
+          daemon.kill('SIGTERM');
+          await new Promise<void>((resolve) => {
+            const t = globalThis.setTimeout(() => {
+              daemon.kill('SIGKILL');
+              resolve();
+            }, 3_000);
+            daemon.once('exit', () => {
+              globalThis.clearTimeout(t);
+              resolve();
+            });
           });
-        });
+        }
+        await new Promise<void>((resolve) => relay.close(() => resolve()));
+        rmSync(socketDir, { recursive: true, force: true });
       }
-      await new Promise<void>((resolve) => relay.close(() => resolve()));
-      rmSync(socketDir, { recursive: true, force: true });
-    }
-  }, 90_000);
+    },
+    90_000,
+  );
 
   it('keeps a real daemon observation recorded before the trigger command finishes', async () => {
     const ws = mkdtempSync(path.join(tempDir, 'boundary-'));
