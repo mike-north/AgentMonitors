@@ -2600,7 +2600,9 @@ since opening a session is still a useful next step for a user who wants one.
 A `monitor:<id>` that would otherwise pass is `warn` with a `Warning:` detail when it is a
 `file-fingerprint` monitor whose globs currently match no files (issue #837, the same check as
 `validate`, resolved against the diagnosed workspace), or a `command-poll` monitor whose argv looks
-like shell syntax.
+like shell syntax. When such a monitor's line reports something else (a retry, a lost observation, a
+source problem, `never observed`), the `Warning:` note still leads its detail and the status is that
+finding's.
 
 Advisory warnings have status `warn` and a `detail` that starts with `Warning:`. They name something
 that may need attention but does not prove the diagnosed workspace's setup broken, so they never

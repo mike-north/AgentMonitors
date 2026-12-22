@@ -156,10 +156,41 @@ describe('a project that is not enabled', TIMEOUT, () => {
       'monitor:notes',
       'delivery-verdict',
     ]) {
-      expect(doctor.check(name)?.remediation).toContain(
-        'Enable monitoring first',
-      );
+      expect(
+        doctor.check(name)?.remediation?.match(/Enable monitoring first/g),
+      ).toHaveLength(1);
     }
+  });
+});
+
+describe('a static warning on a monitor with another finding', TIMEOUT, () => {
+  it('stays on the line that reports a failing run', () => {
+    const p = project();
+    p.add('piped', command(['ls', '|', 'wc']));
+    p.run('daemon', 'once');
+
+    const check = p.doctor().check('monitor:piped');
+
+    expect(check?.detail).toMatch(/^Warning: .*looks like shell syntax/);
+    expect(check?.detail).toContain('command exited with status');
+  });
+
+  it('stays on the never-observed line', () => {
+    const p = project();
+    p.add('typo', files('srcc/**'));
+    // An open session with no observation is a failure, not pending.
+    const runtime = createRuntime(path.join(p.root, 'test.db'));
+    runtime.openSession(
+      codexAdapter.createSessionInput({
+        hostSessionId: 'codex-1',
+        workspacePath: p.root,
+      }),
+    );
+
+    const check = p.doctor().check('monitor:typo');
+
+    expect(check?.status).toBe('fail');
+    expect(check?.detail).toMatch(/^Warning: .*never observed/);
   });
 });
 

@@ -646,21 +646,21 @@ function buildChecks(
       checks.push({
         name,
         status: 'fail',
-        detail: `${unretainedLossDetail(loss)}  ${rollup}`,
+        detail: `${warning}${unretainedLossDetail(loss)}  ${rollup}`,
         remediation: `Inspect it with \`${explainCommand(report, monitor.id)}\` and \`${historyCommand(report, monitor.id)}\`, then repair the reported failure. ${UNRETAINED_CLEARS}`,
       });
     } else if ((retryOutbox?.terminal ?? 0) > 0) {
       checks.push({
         name,
         status: 'fail',
-        detail: `terminal materialization retry  ${rollup}`,
+        detail: `${warning}terminal materialization retry  ${rollup}`,
         remediation: terminalRemediation(report, monitor.id, retryOutbox),
       });
     } else if ((retryOutbox?.pending ?? 0) > 0) {
       checks.push({
         name,
         status: 'fail',
-        detail: `materialization retry pending  ${rollup}`,
+        detail: `${warning}materialization retry pending  ${rollup}`,
         remediation: `Inspect this monitor with \`${explainCommand(report, monitor.id)}\` and investigate the retained work before advancing source state. This command diagnoses retained work; it does not retry it.`,
       });
     } else if (monitor.sourceHealth) {
@@ -669,7 +669,7 @@ function buildChecks(
       checks.push({
         name,
         status: monitor.sourceHealth.severity === 'failure' ? 'fail' : 'warn',
-        detail: `${monitor.sourceHealth.message}  ${rollup}`,
+        detail: `${warning}${monitor.sourceHealth.message}  ${rollup}`,
         remediation: sourceHealthRemediation(report, monitor),
       });
     } else if (
@@ -687,7 +687,7 @@ function buildChecks(
       checks.push({
         name,
         status: 'fail',
-        detail: `never observed  ${rollup}`,
+        detail: `${warning}never observed  ${rollup}`,
         remediation: NEVER_OBSERVED_REMEDIATION,
       });
     } else if (warning) {
@@ -1109,7 +1109,9 @@ function transportChecks(
   return workspaceEnabled
     ? checks
     : checks.map((check) =>
-        check.remediation
+        // The daemon-unreachable problem already says to enable first.
+        check.remediation &&
+        !check.remediation.startsWith('Enable monitoring first')
           ? { ...check, remediation: `${ENABLE_FIRST} ${check.remediation}` }
           : check,
       );

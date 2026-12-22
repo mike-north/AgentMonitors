@@ -634,13 +634,16 @@ export interface DoctorMonitorRollup {
    */
   filePath?: string;
   /**
-   * Timestamp of the most recent completed observation tick for this monitor;
-   * `undefined` when the monitor has never been observed.
+   * Timestamp of this monitor's latest observation run: the last completed
+   * observation tick, or the newest observation-history row when that run
+   * errored later (or nothing has completed). `undefined` when the monitor has
+   * never been observed.
    */
   lastObservedAt?: Date;
   /**
-   * `true` when no observation has ever completed for this monitor (the daemon
-   * has never run it) — the explicit "never observed" marker (issue #267).
+   * `true` when no observation run is recorded for this monitor, neither a
+   * completed tick nor a history row (errored runs count) — the explicit
+   * "never observed" marker (issue #267).
    */
   neverObserved: boolean;
   /** Whether the monitor is due to observe now. */
