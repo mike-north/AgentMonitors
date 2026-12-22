@@ -38,7 +38,7 @@ describe('parseMonitor', () => {
     ['wake-on-delivery: false\n', false],
   ])('parses wake permission %s', (field, expected) => {
     const result = parseMonitor(
-      `---\nwatch: {type: schedule}\n${field}---\n`,
+      `---\nwatch: {type: schedule, cron: "* * * * *"}\n${field}---\n`,
       '/monitors/a/MONITOR.md',
     );
     expect(result.ok).toBe(true);
@@ -50,7 +50,7 @@ describe('parseMonitor', () => {
     (value) => {
       expect(
         parseMonitor(
-          `---\nwatch: {type: schedule}\nwake-on-delivery: ${value}\n---\n`,
+          `---\nwatch: {type: schedule, cron: "* * * * *"}\nwake-on-delivery: ${value}\n---\n`,
           '/monitors/a/MONITOR.md',
         ).ok,
       ).toBe(false);
@@ -66,7 +66,7 @@ describe('parseMonitor', () => {
   ])('rejects a scalar shape declaration: %s', (shape) => {
     const filePath = '/monitors/shape/MONITOR.md';
     const result = parseMonitor(
-      `---\nwatch: {type: schedule}\nshape: ${shape}\n---\n`,
+      `---\nwatch: {type: schedule, cron: "* * * * *"}\nshape: ${shape}\n---\n`,
       filePath,
     );
     expect(result.ok).toBe(false);
@@ -87,7 +87,7 @@ describe('parseMonitor', () => {
     'preserves valid shape mappings and omission: $declaration',
     ({ declaration, expected }) => {
       const result = parseMonitor(
-        `---\nwatch: {type: schedule}\n${declaration}---\n`,
+        `---\nwatch: {type: schedule, cron: "* * * * *"}\n${declaration}---\n`,
         '/monitors/shape/MONITOR.md',
       );
       expect(result.ok).toBe(true);
@@ -409,7 +409,7 @@ describe('frontmatter language', () => {
     'accepts YAML that opens with %j',
     (fence) => {
       const outcome = parseMonitor(
-        `${fence}\nwatch:\n  type: schedule\n---\nBody\n`,
+        `${fence}\nwatch:\n  type: schedule\n  cron: "0 9 * * *"\n---\nBody\n`,
         '/repo/.claude/monitors/probe.md',
       );
       expect(outcome.ok).toBe(true);

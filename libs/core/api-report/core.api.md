@@ -318,6 +318,8 @@ export interface DeliveryEventSummary {
     body: string;
     // (undocumented)
     createdAt: string;
+    currentValue?: string;
+    currentValueTruncated?: boolean;
     diffText?: string;
     // (undocumented)
     eventId: string;
@@ -417,6 +419,11 @@ export interface DoctorMonitorRollup {
     materializationRetries?: MaterializationRetrySummary;
     neverObserved: boolean;
     nextDueAt?: Date;
+    pollLimit?: {
+        intervalMs: number;
+        pollMs: number;
+        effectiveMs: number;
+    };
     sourceHealth?: SourceHealthProblem;
     // (undocumented)
     sourceName: string;
@@ -425,6 +432,7 @@ export interface DoctorMonitorRollup {
     urgency: Urgency;
     valid: boolean;
     validationError?: string;
+    warnings?: string[];
 }
 
 // @public
@@ -439,6 +447,7 @@ export interface DoctorReportInput {
     historyLimit?: number;
     monitorsDir: string;
     now?: Date;
+    pollMs?: number;
     workspacePath: string;
 }
 
@@ -1020,6 +1029,7 @@ export interface MonitorDefinition {
     frontmatter: MonitorFrontmatter;
     id: string;
     instructions: string;
+    unknownKeys?: string[];
 }
 
 // @public (undocumented)
@@ -1364,6 +1374,9 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         encoding?: "json" | "yaml" | "toon" | "toml" | undefined;
     } | undefined;
 }>>;
+
+// @public
+export function monitorKeyWarnings(monitor: MonitorDefinition, source?: Pick<ObservationSource, 'name' | 'scopeSchema'>): string[];
 
 // @public (undocumented)
 export interface MonitorRuntimeState {
@@ -2010,7 +2023,7 @@ export class RuntimeStore {
     touchSession(sessionId: string): void;
     touchSessionOnRead(sessionId: string): void;
     // @internal
-    unreadEventIdsForSession(sessionId: string): string[];
+    unacknowledgedEventIdsForSession(sessionId: string): string[];
     unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high', workspacePath?: string): MonitorEventRecord[];
     // @internal
     unretainedObservationMonitorIds(workspacePath: string): string[];

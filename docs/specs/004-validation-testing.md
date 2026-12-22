@@ -34,6 +34,13 @@ The `validate` command proves: the monitor directory exists; monitor files parse
 
 When parse-time validation sees the old top-level `source:` + `scope:` shape, `validate` keeps the parse error but appends a targeted hint to move those fields into `watch: { type, ... }`.
 
+`validate` also rejects a `schedule` monitor with neither a cron nor an explicit interval, that can never fire, and
+lists unknown top-level and `watch` keys under `Warnings` without changing the exit code
+([001 §3](./001-monitor-definition.md#3-monitor-frontmatter-schema)). `scan` and `doctor` report
+the same key warnings, from the shared core helper `monitorKeyWarnings`. Covered by
+`schema/unknown-keys.test.ts` in core and
+`apps/cli/src/commands/strict-frontmatter.integration.test.ts`.
+
 **Diagnostic wording (_current_, normative).** Validation messages MUST:
 
 - name each field by its YAML path (`watch.command`, `cadence.interval`,
@@ -103,7 +110,8 @@ although an already-established first baseline remains a truthful text statement
 Required regression scenarios for Refs #305 / decision #555:
 
 - Real Git non-repo/missing cwd, missing Git, unknown/option-looking/non-commit refs reject with
-  the exact 003 §6.5 diagnostic; child stderr is quiet. Commit and annotated commit-tag controls
+  the exact 003 §6.5 diagnostic, naming the ref and repository; an authored value with control
+  characters stays one bounded line. Child stderr is quiet. Commit and annotated commit-tag controls
   baseline successfully; absent old SHA rebaselines and failed show omits only the snapshot.
 - In both SHA-1 and SHA-256 repositories, source and built-source tests MUST reject
   `HEAD:payload` even when `payload^{commit}` is also a tracked blob. They MUST preserve

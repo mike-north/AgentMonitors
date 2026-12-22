@@ -329,6 +329,17 @@ export interface DeliveryEventSummary {
    * the agent's context window.
    */
   diffText?: string;
+  /**
+   * The newly observed value, present only on a `high`-urgency `command-poll`
+   * or `api-poll` event that has no `diffText`, such as the first change after
+   * the source baseline. At most 4096 UTF-16 code units, cut at a code-point
+   * boundary; {@link currentValueTruncated} says whether it was cut. This is
+   * remote content, so a transport MUST frame it so that it cannot pass for the
+   * transport's own text, and bounds it like the diff.
+   */
+  currentValue?: string;
+  /** Present (`true`) only when {@link currentValue} was cut at its bound. */
+  currentValueTruncated?: boolean;
 }
 
 export interface DeliveryClaim {
@@ -628,6 +639,8 @@ export interface DoctorMonitorRollup {
   valid: boolean;
   /** The joined validation error(s); present only when `valid` is `false`. */
   validationError?: string;
+  /** Unknown-key advisories (001 §3); they never make the monitor invalid. */
+  warnings?: string[];
   /**
    * The monitor definition's path, present only alongside `sourceHealth` so a
    * remediation can name it. Absent in reports from older daemons.
@@ -652,6 +665,13 @@ export interface DoctorMonitorRollup {
    * `cron '0 9 * * 1-5'` (schedule sources).
    */
   cadence: string;
+  /**
+   * Present only when the poll loop makes this monitor's effective cadence
+   * longer than its interval: {@link DoctorReportInput.pollMs} is longer than
+   * the interval, or does not divide it. `effectiveMs` is the interval rounded
+   * up to a whole number of polls, and `nextDueAt` and `due` follow it.
+   */
+  pollLimit?: { intervalMs: number; pollMs: number; effectiveMs: number };
   /**
    * Timestamp of the most recent materialized event for this monitor in the
    * report's workspace; `undefined` when nothing has materialized.
@@ -702,6 +722,11 @@ export interface DoctorReportInput {
   now?: Date;
   /** Observation-history rows to inspect per monitor when detecting activity. Default `1`. */
   historyLimit?: number;
+  /**
+   * The observing daemon's poll interval in milliseconds, when one is running.
+   * An interval monitor cannot be observed more often than this (002 §2.1).
+   */
+  pollMs?: number;
 }
 
 /**

@@ -3636,12 +3636,22 @@ export class RuntimeStore {
       .filter((event) => event !== undefined);
   }
 
-  /** Select acknowledgement candidates using only the recipient's projections. @internal */
-  unreadEventIdsForSession(sessionId: string): string[] {
+  /**
+   * Select every unacknowledged projection, the set `events list --unread`
+   * shows. Delivery suppression does not apply: a row that is never surfaced to
+   * a transport is still listed as unread and must be clearable (#856).
+   * @internal
+   */
+  unacknowledgedEventIdsForSession(sessionId: string): string[] {
     return asInternalDb(this.db)
       .select({ eventId: sessionEventState.eventId })
       .from(sessionEventState)
-      .where(unreadProjection(sessionId))
+      .where(
+        and(
+          eq(sessionEventState.sessionId, sessionId),
+          isNull(sessionEventState.acknowledgedAt),
+        ),
+      )
       .all()
       .map(({ eventId }) => eventId);
   }

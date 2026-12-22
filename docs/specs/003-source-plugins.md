@@ -1093,6 +1093,13 @@ When a change is detected, the source emits one observation (verified: `plugins/
 
 This treats the polled URL as the source-defined object identity (SP3).
 
+At `high` urgency, a change with no diff yet (the first one after the source baseline) delivers the
+response body as the new value ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)).
+
+> **Warning:** at `high` urgency the start of the response body is shown verbatim to the agent and
+> recorded in the host transcript, including fields that never change. Do not point a `high` monitor
+> at an endpoint that returns credentials.
+
 **Note:** Unlike `file-fingerprint`, `api-poll` always sets `snapshotText` to the response body without a binary check. The `snapshot` field records `bodyLength` and `strategy` rather than full body content.
 
 ### 4.5 Stateful behavior
@@ -1350,10 +1357,11 @@ cadence:
 ```
 
 Optional source field: `label` (string). The source emits a tick when called. Its monitor
-can set an interval or cron through `cadence`, and defaults to a five-minute interval. Legacy
-`watch.cron` and `watch.timezone` remain supported by the runtime and carry through to
-the historical observation metadata. A `cadence` block takes precedence over them. `init
---type schedule` scaffolds the `cadence` form.
+**MUST** set a cron, through `cadence.cron` or the legacy `watch.cron`, or an explicit interval,
+through `cadence.interval` or the legacy `watch.interval`
+([001 §3.1](./001-monitor-definition.md#31-watch)). Legacy `watch.cron` and `watch.timezone`
+remain supported by the runtime and carry through to the historical observation metadata. A
+`cadence` block takes precedence over them. `init --type schedule` scaffolds the `cadence` form.
 
 ### 5.2 Behavior
 
@@ -1423,8 +1431,16 @@ On subsequent calls, the source:
 3. Emits one `Observation` per changed file:
    - `objectKey`: the file path (relative, as reported by git)
    - `changeKind`: `created` (status `A` or `C`), `modified` (status `M`, `R`, `T`), or `deleted` (status `D`)
-   - `title`/`summary`: `"Incoming change: <path> (<changeKind>)"`
-   - `payload`: `{ path, status, fromRef, toRef }`
+   - `title`: `"Git ref change: <path> (<changeKind>)"`. The wording MUST NOT say or imply that
+     someone else made the change (§6.4).
+   - `summary`: `"<title> in latest step <from7>..<to7>: <sha> <subject> (<author>); ..."`, listing the commits
+     in `<previousRef>..<currentRef>` that touch the file, newest first, at most 3, followed by
+     `; and N more` when there are more. When there are none (for example after a reset backwards),
+     or `git log` fails, the text after the range is `no new commits for this file`.
+   - `payload`: `{ path, status, fromRef, toRef, commits }`, where `commits` is the listed
+     `{ sha, author, subject }` entries. Author and subject are repository-authored text: control
+     and format characters are replaced by spaces and each is cut at 72 characters. Both are
+     unverified: `author` is whatever name the commit records, not a checked identity.
    - `queryScope`: `{ path: <file-path> }`
    - `snapshotText`: new file content (via `git show <toRef>:<path>`) for `created`/`modified` when the file is text (not binary); absent for `deleted` and binary files
 4. Returns `nextState: { ref: currentRef }`.
@@ -1433,9 +1449,23 @@ On subsequent calls, the source:
 
 The resumption token is the last-seen commit SHA. If the daemon is offline across multiple commits, the next `observe()` call diffs from the stored SHA to the current HEAD — the net diff across all missed commits is reported in a single batch. This is deliberate (PP6).
 
+**Commit context after catch-up.** The range and commit list in `summary` and `payload` describe the
+most recent observed step for that file, which is why `summary` says `latest step`. When a session
+has several unread events for one file, default `net` delivery
+([002 §9.2.1](./002-runtime-delivery.md#921-per-monitor-diff-delivery-granularity)) delivers the
+newest event, and its `Changes:` diff can span several steps (from what the session last saw), while
+its `summary` and `payload` still cover only the latest step. Earlier steps' commits are not listed
+there.
+
+`author` and `subject` are unverified repository text (§6.2).
+
 ### 6.4 v1 scope boundary
 
-`incoming-changes` v1 fires on **any** ref advance touching `paths` — a pull, merge, fast-forward, or a local commit. Filtering to "only others' changes / only on fetch-merge" is a planned later refinement, not v1. A non-fast-forward advance (rebase, force-push) yields a meaningful net `git diff <prev>..<current>` and will not crash.
+`incoming-changes` v1 fires on **any** movement of the tracked ref that changes the content under
+`paths`: a pull, merge or fast-forward, your own local commit, and a reset backwards. With `branch`
+omitted the tracked ref is `HEAD`, so checking out a different commit or branch also fires. With
+`branch` naming a branch, a checkout does not move it and does not fire. The source compares the two
+commits' content and does not determine who made a change. Filtering to "only others' changes / only on fetch-merge" is a planned later refinement, not v1. A non-fast-forward advance (rebase, force-push) yields a meaningful net `git diff <prev>..<current>` and will not crash.
 
 `incoming-changes` is a local commit-graph source, not a remote-ahead detector. It observes the ref
 as resolved in the workspace; it does not contact remotes and therefore does not notice upstream
@@ -1462,9 +1492,11 @@ with `git ls-remote origin refs/heads/<branch>` (§11.8).
 
 - The exact error message is:
 
-  > incoming-changes: could not resolve the configured ref to a commit. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.
+  > incoming-changes: could not resolve the configured ref "<ref>" to a commit in "<repository>". Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.
 
-  This static single-line message contains no raw child stderr or interpolated configuration.
+  `<ref>` is the configured `branch` (`HEAD` when omitted) and `<repository>` is the absolute form
+  of `cwd`. Each is cut at 160 characters and JSON-quoted, with remaining control, format and line
+  separator characters escaped, so the message stays on one line. It contains no raw child stderr.
   The runtime isolates it as `errored`, keeps the last-good source and notify state, and retries
   automatically. It emits no synthetic source event. On recovery, diff from the last-good SHA;
   if no baseline ever succeeded, establish the first baseline without emitting the existing tree.
@@ -1599,6 +1631,11 @@ Source-level tests SHOULD verify:
 managers) can be monitored purely through `MONITOR.md` config, with **zero domain-specific source
 code in this repo** (non-goal reaffirmed from #81). The driving example is a local productivity CLI
 (`ofocus today --json`), but nothing below is specific to it.
+
+> **Warning:** at `high` urgency the start of the command's stdout is shown verbatim to the agent
+> and recorded in the host transcript
+> ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)). Do not use a `high` monitor on a command
+> that prints credentials.
 
 ### 11.1 Scope
 
@@ -1969,6 +2006,9 @@ Mirrors `api-poll` (§4.4–4.5):
 `command-poll` declares `stateful: true` (PP6). The first successful execution stores
 `{ stdout, exitCode }` as `nextState` and emits nothing; subsequent executions diff against
 `context.previousState` under the configured strategy.
+
+At `high` urgency, a change with no diff yet (the first one after the source baseline) delivers the
+observed stdout as the new value ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)).
 
 **A baseline belongs to one command** (_current_, issue #890). The state also records a digest of
 `command`, `cwd` as configured and the `collection` block. When it differs, the next successful run

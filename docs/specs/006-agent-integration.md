@@ -269,9 +269,15 @@ content the hook path injects**, not a lesser summary. Two claim shapes render d
   <bounded diffText — the change summary>
   ```
 
+  When the event has `currentValue` instead of a diff (002 §9.1), the block ends with `New value:`
+  and that value with **every line prefixed `| `**, so remote content cannot pass for an event
+  heading or an acknowledge instruction. The framed value is bounded to the same 800 chars with
+  `… (new value truncated)`, also added when `currentValueTruncated` is set; an empty or
+  whitespace-only value renders as `(empty)`.
+
   The detail line is `DeliveryEventSummary.objectDetail` — the source's **deterministic** per-object
   text, never an Interpret digest (002 §1.1.8) — and it is what names the specific object that moved
-  (`` `Incoming change: docs/specs/001.md (modified)` ``). It is omitted in two cases: when it repeats
+  (`` `Git ref change: docs/specs/001.md (modified)` ``). It is omitted in two cases: when it repeats
   the title, which happens for a monitor with no authored `name` (002 §5.4's fallback); and when it
   repeats the body, which happens when a source supplies only `title` + `body` and materialization
   derives the absent `Observation.summary` from `body` (002 §5.1) — without this second check the body
@@ -1062,6 +1068,10 @@ hold reason for anything not yet deliverable:
   reservation, the same condition that adds the pending-work marker to output. The remainder may be
   left by this transport's 4000-char cap (§5.5) or by the lifecycle's selection; the diagnostic
   reports counts, not a cause. It is a hold reason owned by this transport, not the runtime.
+
+The query runs after this run's own claim. When the run emitted output, `--debug` **MUST NOT**
+report `no-new-work` for an urgency band that output surfaced; holds for other bands, settle
+windows and reservations are still reported.
 
 Transport health treats `no-new-work` with no fresh work as an ordinary backlog, not a
 broken delivery path. It still diagnoses legacy `already-claimed` / `coalesced-until-ack` responses from older daemons

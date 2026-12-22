@@ -172,6 +172,28 @@ export function describeUnreadCounts(diagnosis: HookDeliveryDiagnosis): string {
   );
 }
 
+/**
+ * The diagnosis is read after this run's own claim, so a band it just surfaced
+ * reads as "already claimed". Drop that hold for the bands in `emitted`; holds
+ * for other bands, settle windows and other transports' leases still stand.
+ */
+export function holdsAfterEmission(
+  diagnosis: HookDeliveryDiagnosis,
+  emitted: DeliveryClaim | undefined,
+): HookDeliveryDiagnosis {
+  if (!emitted) return diagnosis;
+  const bands = new Set([
+    emitted.urgency,
+    ...(emitted.coalescedReminder ? ['normal'] : []),
+  ]);
+  return {
+    ...diagnosis,
+    holds: diagnosis.holds.filter(
+      (hold) => !(hold.reason === 'no-new-work' && bands.has(hold.urgency)),
+    ),
+  };
+}
+
 /** One line per held band (settle window / already-claimed / coalesced-until-ack). */
 export function describeHolds(diagnosis: HookDeliveryDiagnosis): string[] {
   if (diagnosis.holds.length === 0) {

@@ -338,6 +338,11 @@ still `active` and its declaring session is still `active`; if either has been r
 event is retained (§4.4) but projected to **nobody**. A materialization retry is not in-flight
 work in this sense: its observation was already accepted, and it follows §4.4.
 
+A `schedule` declaration needs a cron or an explicit interval
+([001 §3.1](./001-monitor-definition.md#31-watch)). That is checked only when declaring
+(_current_): a stored record with neither cannot be edited, so rebuilding **MUST** accept it, and it
+keeps running on the source's default interval.
+
 ### 4.7 Composition with dependent chains and per-binding fan-out
 
 - **Dependent chains (#124).** A declarative dependent/sequential monitor chain ("when monitor A

@@ -30,6 +30,7 @@ import {
   tickReply,
   verifyArtifactReply,
 } from './daemon-replies.js';
+import { withEffectiveCadence } from './effective-cadence.js';
 
 const sessionRoleValues = ['lead', 'subagent'] as const;
 const urgencyValues = ['low', 'normal', 'high'] as const;
@@ -373,11 +374,19 @@ export const daemonMethods = {
       : {}),
     ...(dbPath === undefined ? {} : { dbPath }),
   })),
-  status: method(noParams, statusReply, (_, { runtime, reapAfterMs }) => ({
-    ...runtime.status(),
-    pid: process.pid,
-    reapAfterMs,
-  })),
+  status: method(
+    noParams,
+    statusReply,
+    (_, { runtime, reapAfterMs, observationLoop, dbPath }) => ({
+      ...runtime.status(),
+      pid: process.pid,
+      reapAfterMs,
+      ...(dbPath ? { dbPath } : {}),
+      ...(observationLoop
+        ? { workspacePath: observationLoop.workspacePath }
+        : {}),
+    }),
+  ),
   stop: method(
     noParams,
     z.looseObject({ stopping: z.literal(true) }).optional(),
@@ -734,13 +743,21 @@ export const daemonMethods = {
         dbPath,
         dataRoot = resolvePathIdentity(resolveDataRoot()),
         startupCliPathForTest,
+        observationLoop,
+        reapAfterMs,
       },
     ) => {
-      const report = await runtime.doctorReport({
-        monitorsDir: params.monitorsDir,
-        workspacePath: params.workspacePath,
-        ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
-      });
+      const report = withEffectiveCadence(
+        await runtime.doctorReport({
+          monitorsDir: params.monitorsDir,
+          workspacePath: params.workspacePath,
+          ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
+          ...(observationLoop?.workspacePath === params.workspacePath
+            ? { pollMs: observationLoop.pollMs }
+            : {}),
+        }),
+        reapAfterMs,
+      );
       const invoked = process.argv[1];
       // The built CLI always reports its own loaded entry.
       const daemonBinary =

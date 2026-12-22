@@ -27,7 +27,10 @@ import {
   type ParseOutcome,
 } from '../parser/parse-monitor.js';
 import type { MonitorDefinition, Urgency } from '../schema/types.js';
-import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
+import {
+  monitorFrontmatterSchema,
+  storedFrontmatterSchema,
+} from '../schema/monitor-schema.js';
 import {
   sourceDeclaresInterval,
   validateWatchScope,
@@ -184,6 +187,7 @@ import {
 import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 import { cronMatchesDate, monitorCronMatchesDate } from './cron.js';
+import { monitorKeyWarnings } from '../schema/unknown-keys.js';
 import {
   resolveMonitorCadenceForSource,
   type MonitorCadence,
@@ -873,6 +877,12 @@ function recipientSummary(
 }
 
 /**
+ * Sources whose snapshot is the observed value itself, so a `high` delivery
+ * with no diff can show it (002 §9.1).
+ */
+const VALUE_FALLBACK_SOURCES = new Set(['command-poll', 'api-poll']);
+
+/**
  * Map a delivered {@link MonitorEventRecord} into the {@link DeliveryEventSummary}
  * a transport receives. Kept in one place so the claim path and the delivery
  * preview (issue #299) emit byte-identical event summaries.
@@ -915,6 +925,32 @@ function toDeliveryEventSummary(
     // it before rendering (issue #436). Prefer `undefined` over `null` on the
     // delivery summary (optional-field convention), so omit it for a null diff.
     ...(diffText ? { diffText } : {}),
+    ...(!diffText &&
+    event.urgency === 'high' &&
+    VALUE_FALLBACK_SOURCES.has(event.sourceName) &&
+    event.snapshotText !== null
+      ? boundCurrentValue(event.snapshotText)
+      : {}),
+  };
+}
+
+/** Bound on `DeliveryEventSummary.currentValue`, in UTF-16 code units. */
+const MAX_CURRENT_VALUE = 4096;
+
+/** A source can return megabytes, which must not ride every claim reply. */
+function boundCurrentValue(
+  value: string,
+): Pick<DeliveryEventSummary, 'currentValue' | 'currentValueTruncated'> {
+  if (value.length <= MAX_CURRENT_VALUE) return { currentValue: value };
+  // Do not split a surrogate pair at the cut.
+  const last = value.charCodeAt(MAX_CURRENT_VALUE - 1);
+  const end =
+    last >= 0xd800 && last <= 0xdbff
+      ? MAX_CURRENT_VALUE - 1
+      : MAX_CURRENT_VALUE;
+  return {
+    currentValue: value.slice(0, end),
+    currentValueTruncated: true,
   };
 }
 
@@ -2129,7 +2165,7 @@ export class AgentMonitorRuntime {
     // a persisted scope key named `type` must never override the source name the
     // monitor is keyed and scheduled by (identity/scheduling stay consistent with
     // `record.sourceName`). Mirrors the same guard at declaration time.
-    const frontmatter = monitorFrontmatterSchema.parse({
+    const frontmatter = storedFrontmatterSchema.parse({
       watch: { ...record.scope, type: record.sourceName },
       urgency: urgencyBand,
       // An explicit `--display-name` IS the authored name for an ephemeral
@@ -3189,8 +3225,8 @@ export class AgentMonitorRuntime {
         (acc, projection) => {
           // A row the per-recipient net collapse suppressed was consumed with
           // its endpoint but never shown to the session, so it gets its own
-          // count whatever its acknowledgement state (an ack by event ID can
-          // still reach it). It keys on the same `net_suppressed_at` marker
+          // count whatever its acknowledgement state (an acknowledgement, scoped
+          // or bulk, can still reach it). It keys on the same `net_suppressed_at` marker
           // delivery's `notNetSuppressed()` excludes.
           const key = deliveryCountKey(projection);
           if (key !== undefined) acc[key] = (acc[key] ?? 0) + 1;
@@ -3475,20 +3511,48 @@ export class AgentMonitorRuntime {
       // validation diagnostic and leave its due time unknown until correction.
       // Valid scopes retain the existing scheduler and its timezone diagnostic;
       // unrelated scheduling failures are not swallowed by this boundary.
-      const schedule =
-        scopeErrors.length === 0 && !invalidNotifyIds.has(monitor.id)
-          ? this.scheduleForMonitor(
-              monitor,
-              now,
-              monitorAcquisition(
-                this.store,
-                workspacePath,
-                monitor.id,
-                this.targetAcquisitionKey(monitor),
-              )?.attempted_at_ms,
-            )
-          : undefined;
+      const schedulable =
+        scopeErrors.length === 0 && !invalidNotifyIds.has(monitor.id);
+      const lastAttemptMs = schedulable
+        ? monitorAcquisition(
+            this.store,
+            workspacePath,
+            monitor.id,
+            this.targetAcquisitionKey(monitor),
+          )?.attempted_at_ms
+        : undefined;
+      let schedule = schedulable
+        ? this.scheduleForMonitor(monitor, now, lastAttemptMs)
+        : undefined;
+      // A watcher paces its own pulls, so the poll loop does not limit it.
+      let pollLimit: DoctorMonitorRollup['pollLimit'];
+      if (schedule && input.pollMs !== undefined && !source?.watch) {
+        const cadence = this.cadenceForMonitor(monitor);
+        if (cadence.kind === 'interval') {
+          // A monitor is acquired on the first tick at or after it is due.
+          const effectiveMs =
+            Math.max(1, Math.ceil(cadence.intervalMs / input.pollMs)) *
+            input.pollMs;
+          if (effectiveMs > cadence.intervalMs) {
+            pollLimit = {
+              intervalMs: cadence.intervalMs,
+              pollMs: input.pollMs,
+              effectiveMs,
+            };
+            const nextMs =
+              lastAttemptMs === undefined
+                ? now.getTime()
+                : lastAttemptMs + effectiveMs;
+            schedule = {
+              ...schedule,
+              due: now.getTime() >= nextMs,
+              nextDueAt: new Date(Math.min(nextMs, 8.64e15)),
+            };
+          }
+        }
+      }
       const validationErrors = scopeErrors;
+      const warnings = monitorKeyWarnings(monitor, source);
       const valid = validationErrors.length === 0;
       if (!valid) invalidCount += 1;
 
@@ -3551,11 +3615,13 @@ export class AgentMonitorRuntime {
         urgency: monitor.frontmatter.urgency,
         valid,
         ...(valid ? {} : { validationError: validationErrors.join('; ') }),
+        ...(warnings.length > 0 ? { warnings } : {}),
         ...(lastObservedAt ? { lastObservedAt } : {}),
         neverObserved,
         due: valid && (schedule?.due ?? false),
         ...(nextDueAt ? { nextDueAt } : {}),
         cadence: describeCadence(this.cadenceForMonitor(monitor)),
+        ...(pollLimit ? { pollLimit } : {}),
         ...(lastEventAt ? { lastEventAt } : {}),
         delivery,
         ...(materializationRetries ? { materializationRetries } : {}),
@@ -3708,7 +3774,8 @@ export class AgentMonitorRuntime {
 
   /**
    * Acknowledge events for a session. Omitting `eventIds` acknowledges every
-   * unread event for the session **except all rows** currently leased by an
+   * unacknowledged event for the session, including net-suppressed and
+   * Interpret-suppressed ones, **except all rows** currently leased by an
    * outstanding delivery reservation (issue #300) — `reservedEventIds`
    * returns every candidate held by every live reservation for this session,
    * so more than one row can be excluded at once. Those rows are left unread
@@ -3734,7 +3801,7 @@ export class AgentMonitorRuntime {
       // it actually saw and is NOT filtered here.
       const reserved = this.reservations.reservedEventIds(sessionId);
       ids = this.store
-        .unreadEventIdsForSession(sessionId)
+        .unacknowledgedEventIdsForSession(sessionId)
         .filter((id) => !reserved.has(id));
     }
     const acknowledged = this.store.acknowledgeEvents(sessionId, ids);

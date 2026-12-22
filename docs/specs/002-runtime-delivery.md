@@ -1059,9 +1059,19 @@ Monitors are scheduled independently by workspace, monitor id, and source scope.
 can start on its own cadence immediately. Returning to a previous target preserves that target's
 acquisition clock. `apps/cli/src/source-cadence.test.ts` checks default and authored intervals for
 each bundled source, HTTP requests from an older API source registered under different names, and
-emissions from a bare schedule. `libs/core/src/runtime/monitor-cadence.test.ts` covers invalid and
+rejection of a bare schedule. `libs/core/src/runtime/monitor-cadence.test.ts` covers invalid and
 fractional defaults in acquisition and explain output. `apps/cli/src/source-cadence.type-test.ts`
 checks that consumers can pass `resolveMonitorCadence` directly to `Array.map`.
+
+The daemon checks for due monitors once per poll interval (`daemon run --poll-ms`, default 30
+seconds), so a pull monitor's effective cadence is its interval rounded up to a whole number of
+polls: `ceil(interval / poll) * poll`. A 45-second interval under a 30-second poll runs every 60
+seconds. The daemon does not shorten its tick for a monitor. Instead, whenever the effective cadence
+is longer than the interval, it **MUST** report it: in its start output, with one restart command
+polling at the shortest such interval, and in the doctor report it serves, where `nextDueAt` is the
+last acquisition plus the effective cadence. Sources with `watch()` pace their own
+pulls (§2.3) and are not limited. Covered by `monitor-cadence.test.ts` and
+`apps/cli/src/commands/daemon-lifecycle.integration.test.ts`.
 
 #### Clock steps back (_current_)
 
@@ -3183,9 +3193,15 @@ the push within one shared deadline. Otherwise it releases the reservation witho
 monitor claim fields ([006 §4.5.2](./006-agent-integration.md)). Direct-post offers have their own
 claim transition during durable preparation ([006 §4.5.1](./006-agent-integration.md)).
 
-Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
-It therefore acknowledges projections for malformed tags as well as readable siblings, while
-preserving the existing exclusions for active reservations and suppressed projections.
+Bulk acknowledgement selects every unacknowledged projection of the session, without reading
+event contents, and excludes only rows held by an active reservation. It therefore acknowledges
+projections for malformed tags as well as readable siblings, and **MUST** include net-suppressed
+(§1.1.7) and Interpret-suppressed (§1.1.8) projections: no transport surfaces them, but
+`events list --unread` shows them, so the caller must be able to clear them (issue #856). For
+example, after a `net` monitor's value goes A → B → A, one bulk acknowledgement clears both the
+delivered A event and the suppressed B event. Verified:
+`libs/core/src/runtime/net-per-recipient.test.ts` and
+`apps/cli/src/commands/delivery-state.integration.test.ts`.
 
 Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/storage/schema.ts` — `sessionEventState` columns (lines 86–96).
 
@@ -3369,7 +3385,18 @@ For a poll with a recorded acquisition time, the age window starts when `observe
 
 An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `poll-admission.test.ts` checks this boundary for two recipients after reopening; `delivery-clock.test.ts` covers the legacy boundary and the shared decision surfaces.
 
-Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, and `diffText`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
+Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, `diffText`, `currentValue`, and `currentValueTruncated`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
+
+**New value when there is no diff (_current_, issue #856).** The first change after a source
+baseline has no earlier runtime snapshot, so it carries no `diffText`. For a `high`-urgency event
+from `command-poll` or `api-poll` with no non-empty `diffText` and a stored snapshot, the summary
+**MUST** carry that snapshot as `currentValue`, so the recipient can see what changed. It is absent
+otherwise. `currentValue` is at most 4096 UTF-16 code units, cut at a code-point boundary, and
+`currentValueTruncated: true` marks a cut value. A transport that renders it **MUST** bound it like
+the diff and **MUST** frame it so it cannot pass for the transport's own text
+([006 §4.2.1](./006-agent-integration.md)). It holds the same text a
+later diff would be computed from (stdout or the response body), and no additional redaction
+applies to it. Verified: `libs/core/src/runtime/high-urgency-value.test.ts`.
 
 Verified: `libs/core/src/runtime/service.ts` — `claimDelivery()` turn-interruptible high branch: `settledHigh` filters by age, payload includes `summarizeEvents(...)` and a full `events` array with `body: event.body` and the recipient-specific `diffText` (`perRecipientDiffsForSession`, falling back to `MonitorEventRecord.diffText`).
 
@@ -3793,6 +3820,21 @@ over-limit `--socket` should treat the substituted path as workspace-identified 
 candidate string, not by the workspace it was invoked from.
 
 Verified: `apps/cli/src/daemon-ipc.ts` — `resolveSocketPath()`, `ResolveSocketPathOptions`.
+
+**Enabling under a running daemon (_current_, issue #857):** a daemon started before its workspace
+was enabled listens on the global socket, which the enabled workspace's commands no longer resolve
+to. The `status` reply names the observed workspace, and `init`, `daemon run`, `daemon status` and
+`daemon stop` report a live global-socket daemon for this workspace with the command that stops it.
+Nothing is stopped or migrated automatically. An `AGENTMONITORS_SOCKET` override skips the check.
+A daemon from a release without `workspacePath` in its reply is not matched.
+
+The `status` reply also names the database the daemon opened (`dbPath`). When the pre-enable daemon
+has the database a new `daemon run` would open (`AGENTMONITORS_DB` set, no `AGENTMONITORS_SOCKET`),
+`daemon run` **MUST** refuse with exit 1: two daemons would tick one database. When the two databases
+differ, which is the usual case, `daemon run` warns and starts. **Both daemons then run the
+workspace's monitors, so `command-poll` commands execute twice** until the old daemon is stopped or
+idle-reaps. A session hook's daemon boot sets `AGENTMONITORS_SOCKET` and so skips this check; it
+opens the per-workspace database. The check's IPC requests time out after 500ms each.
 
 ### 10.4 IPC wire protocol
 
