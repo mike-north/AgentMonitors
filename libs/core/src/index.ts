@@ -154,6 +154,8 @@ export type {
   Observation,
   ObservationContext,
   ObservationResult,
+  ObservationExecution,
+  SourceHealthProblem,
   ObservationSource,
 } from './observation/types.js';
 export {

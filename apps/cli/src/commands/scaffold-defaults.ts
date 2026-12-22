@@ -4,9 +4,9 @@
  *
  * `command-poll`'s `command:` is the entire intent of the monitor — unlike
  * `file-fingerprint`'s `globs:` there is no universally-sensible default. The
- * template ships an illustrative upstream-tip probe so the scaffold validates
- * and runs, but a scaffold left at that untouched default silently watches the
- * wrong thing for any other intent (issue #388). `validate` treats a monitor
+ * template ships an illustrative directory listing that works anywhere, but a
+ * scaffold left at that untouched default silently watches the wrong thing for
+ * any other intent (issue #388). `validate` treats a monitor
  * whose `command:` still equals this default as a soft warning so a wrong-intent
  * ship is caught instead of passing as if configured. Kept in its own module so
  * `validate.ts` can import it without a cycle through `init.ts` (which imports
@@ -20,11 +20,11 @@
  *
  * @see scaffold-defaults.test.ts for the direct assertion.
  */
-export const COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND: readonly string[] = [
-  'git',
-  'ls-remote',
-  'origin',
-  'refs/heads/main',
+export const COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND: readonly string[] = ['ls'];
+
+/** Defaults shipped by earlier releases; a scaffold left at one is still untouched. */
+const EARLIER_DEFAULT_COMMANDS: readonly (readonly string[])[] = [
+  ['git', 'ls-remote', 'origin', 'refs/heads/main'],
 ];
 
 /**
@@ -34,11 +34,11 @@ export const COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND: readonly string[] = [
  * sentence documents the escape hatch for the (legitimate) case where polling
  * the upstream branch tip is the real intent.
  */
-export const COMMAND_POLL_SCAFFOLD_WARNING = `watch.command is still the untouched 'init --type command-poll' scaffold default (${COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND.join(' ')}) — set it to the command this monitor should poll, e.g. re-scaffold with 'init <name> --type command-poll --command git --command status --command --porcelain'. If polling the upstream branch tip is what you intend, this warning is safe to ignore.`;
+export const COMMAND_POLL_SCAFFOLD_WARNING = `watch.command is still the untouched 'init --type command-poll' scaffold default (${COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND.join(' ')}, or an earlier release's) — set it to the command this monitor should poll, e.g. re-scaffold with 'init <name> --type command-poll --command git --command status --command --porcelain'. If that is what you intend to watch, this warning is safe to ignore.`;
 
 /**
- * True when `command` is exactly the untouched command-poll scaffold default
- * ({@link COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND}). Accepts `unknown` because it
+ * True when `command` is exactly an untouched command-poll scaffold default, the
+ * current one or an earlier release's. Accepts `unknown` because it
  * is called on a parsed `watch.command` field whose static type is `unknown`
  * (the source config is a schema `catchall`); any non-matching value (wrong
  * type, wrong length, edited tokens) returns `false`.
@@ -46,9 +46,10 @@ export const COMMAND_POLL_SCAFFOLD_WARNING = `watch.command is still the untouch
 export function isUntouchedCommandPollDefault(command: unknown): boolean {
   return (
     Array.isArray(command) &&
-    command.length === COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND.length &&
-    command.every(
-      (token, index) => token === COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND[index],
+    [COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND, ...EARLIER_DEFAULT_COMMANDS].some(
+      (candidate) =>
+        command.length === candidate.length &&
+        command.every((token, index) => token === candidate[index]),
     )
   );
 }

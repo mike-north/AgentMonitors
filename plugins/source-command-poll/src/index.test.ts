@@ -1458,3 +1458,90 @@ async function killFixtureProcesses(token: string): Promise<void> {
     }
   }
 }
+
+describe('execution reports and source health (003 §2.9)', () => {
+  const describeHealth = (config: Record<string, unknown>, state: unknown) =>
+    source.describeHealth?.(config, state);
+  const state = (exitCode: number, health: 'ok' | 'failing') => ({
+    stdout: '',
+    exitCode,
+    truncated: false,
+    health,
+    baselined: true,
+  });
+  const config = (strategy: string) => ({
+    command: ['true'],
+    'change-detection': { strategy },
+  });
+
+  it('reports a failing command as a failure', () => {
+    expect(
+      describeHealth(config('text-diff'), state(0, 'failing')),
+    ).toMatchObject({ severity: 'failure' });
+  });
+
+  it.each(['text-diff', 'json-diff'])(
+    'warns on a nonzero exit under %s',
+    (strategy) => {
+      expect(describeHealth(config(strategy), state(3, 'ok'))).toEqual({
+        severity: 'warning',
+        message: 'command exited with status 3 on its last run',
+      });
+    },
+  );
+
+  it('says nothing for a nonzero exit under exit-code', () => {
+    expect(describeHealth(config('exit-code'), state(3, 'ok'))).toBeUndefined();
+  });
+
+  it.each([undefined, null, {}, 'text', { stdout: 'x', exitCode: 1 }])(
+    'says nothing for malformed or legacy state %j',
+    (stored) => {
+      expect(describeHealth(config('text-diff'), stored)).toBeUndefined();
+    },
+  );
+
+  it('bounds the excerpts to the stdout head and stderr tail', async () => {
+    const { execution } = await source.observe(
+      {
+        command: nodeArgv(
+          "process.stdout.write('H' + 'o'.repeat(900)); process.stderr.write('e'.repeat(900) + 'T'); process.exitCode = 3",
+        ),
+      },
+      ctx(),
+    );
+    expect(execution).toEqual({
+      failed: true,
+      exitCode: 3,
+      stdoutExcerpt: `H${'o'.repeat(499)}`,
+      stderrExcerpt: `${'e'.repeat(499)}T`,
+    });
+  });
+
+  it('reports a spawn failure without an exit status', async () => {
+    const { execution } = await source.observe(
+      { command: ['this-binary-does-not-exist-agentmonitors-xyz'] },
+      ctx(),
+    );
+    expect(execution).toMatchObject({ failed: true, stdoutExcerpt: '' });
+    expect(execution?.error).toContain('ENOENT');
+    expect(execution).not.toHaveProperty('exitCode');
+  });
+
+  it('names the exit status when a keyed-collection run prints no JSON', async () => {
+    await expect(
+      source.observe(
+        {
+          command: nodeArgv(
+            "process.stdout.write('nope'); process.exitCode = 2",
+          ),
+          'change-detection': {
+            strategy: 'json-diff',
+            collection: { path: '$.tasks', key: 'id' },
+          },
+        },
+        ctx(),
+      ),
+    ).rejects.toThrow('Command exited with status 2 and stdout is not JSON');
+  });
+});
