@@ -7660,6 +7660,24 @@ export class AgentMonitorRuntime {
       }
     }
 
+    // Release the whole held batch ahead of its deadline, so nothing newer is
+    // emitted before it (002 §4.1). The batch keeps arrival order, so a refusal
+    // made while `held` observations were waiting belongs right after those
+    // `held` envelopes and before the newer ones held after it.
+    const releaseBatch = () => {
+      if (!nextState.pendingDebounce) return;
+      for (const { refusal, held } of refusedBehindHeld) {
+        refusal.emittedBefore = emitted.length + held;
+      }
+      refusedBehindHeld = [];
+      emitted.push(
+        ...nextState.pendingDebounce.observations.map(
+          hydrateStoredObservationEnvelope,
+        ),
+      );
+      delete nextState.pendingDebounce;
+    };
+
     for (const observation of observations) {
       const envelope = serializeObservation(
         monitor,
@@ -7686,27 +7704,17 @@ export class AgentMonitorRuntime {
       // Whole-batch early flush (002 §4.1): an escalated observation landing in
       // a held debounce batch flushes the ENTIRE batch — the already-held
       // observations plus this one — immediately, rather than splitting the
-      // batch (splitting risks ordering confusion). This is the only path that
-      // can short-circuit a settling debounce window before its `dueAt`.
+      // batch (splitting risks ordering confusion).
       if (isEscalated && nextState.pendingDebounce) {
-        // The flushed batch keeps arrival order, so a refusal made while `held`
-        // observations were waiting belongs right after those `held` flushed
-        // envelopes and before the newer ones held after it.
-        for (const { refusal, held } of refusedBehindHeld) {
-          refusal.emittedBefore = emitted.length + held;
-        }
-        refusedBehindHeld = [];
-        emitted.push(
-          ...nextState.pendingDebounce.observations.map(
-            hydrateStoredObservationEnvelope,
-          ),
-          envelope,
-        );
-        delete nextState.pendingDebounce;
+        releaseBatch();
+        emitted.push(envelope);
         continue;
       }
 
+      // An immediate observation cannot overtake older held work (002 §4.1,
+      // issue #883): the held batch would materialize later with older state.
       if (!notify) {
+        releaseBatch();
         emitted.push(envelope);
         continue;
       }
@@ -7781,19 +7789,8 @@ export class AgentMonitorRuntime {
 
     // Forced release (issue #801): the batch this dispatch built or extended
     // materializes now rather than at `dueAt`, exactly as the escalation flush
-    // above would release it. A refusal made while observations were held
-    // keeps its place right after them.
-    if (releaseHeldDebounce && nextState.pendingDebounce) {
-      for (const { refusal, held } of refusedBehindHeld) {
-        refusal.emittedBefore = emitted.length + held;
-      }
-      emitted.push(
-        ...nextState.pendingDebounce.observations.map(
-          hydrateStoredObservationEnvelope,
-        ),
-      );
-      delete nextState.pendingDebounce;
-    }
+    // above would release it.
+    if (releaseHeldDebounce) releaseBatch();
 
     return { emitted, nextState, notHeld };
   }

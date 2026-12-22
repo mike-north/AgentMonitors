@@ -2013,6 +2013,21 @@ observations plus the escalated one — immediately, rather than waiting for the
 runtime **MUST NOT** split the batch (emit only the escalated observation and keep the rest held):
 splitting risks ordering confusion across the durable event stream. Held-first ordering is preserved.
 
+##### Held work is stored before newer immediate work (_current_)
+
+When `notify` is omitted, a band that reaches `high` mixes held and immediate observations. An
+observation that emits immediately **MUST** first flush the monitor's whole held batch, held
+observations first, in the same transaction. This also applies between observations of one poll or
+watch batch, and to a batch held before a restart. Otherwise the older observation would be stored
+last: its snapshot would become the baseline for the next diff, and a stale state would be delivered
+as the newest change. An early flush does not shorten the claim settle window of
+[§9.1](#91-high-urgency), which starts at acquisition.
+
+For example, on a `normal..high` monitor a file is deleted (`high`, held) and recreated three seconds
+later (`normal`). Both events are stored at the second poll, the deletion first. No other strategy
+mixes the two: explicit `debounce` holds every observation, `throttle` holds none, and `rollup` keeps
+one batch in arrival order. Verified by `runtime/held-batch-order.test.ts`.
+
 Verified: `libs/core/src/runtime/types.ts` — `defaultNotifyConfigForUrgency()`: returns `{ strategy: 'debounce', 'settle-for': '15s' }` for `high` urgency, `undefined` (immediate) for all other urgencies. `libs/core/src/runtime/service.ts` — `effectiveObservationUrgency()` resolves the clamp; `dispatchNotify()` evaluates notify against the effective urgency and performs the whole-batch early flush on an escalated observation.
 
 ### 4.2 Throttle semantics
@@ -2023,7 +2038,7 @@ Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle bra
 
 ### 4.3 Debounce semantics
 
-For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation (§4.1) and policy edits (§4.6) may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
+For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation and a newer immediate observation (§4.1), and policy edits (§4.6), may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
 
 Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush path (lines 499–508) and accumulation paths (lines 540–561).
 
