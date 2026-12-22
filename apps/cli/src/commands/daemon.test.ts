@@ -317,6 +317,88 @@ describe('runLoop — exit reasons are logged (issue #808)', () => {
   });
 });
 
+describe('runLoop — a polled headless session keeps the daemon up (issue #808)', () => {
+  const MINUTE = 60_000;
+
+  // Every faked minute runs a real tick, so this needs more than the default.
+  const timeout = 30_000;
+
+  it(
+    'stays up while `events list` polls over IPC, then reaps after polling stops',
+    { timeout },
+    async () => {
+      vi.useFakeTimers({
+        toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'],
+      });
+      const dir = tempDir();
+      const socketPath = path.join(dir, 'agentmon.sock');
+      vi.stubEnv('XDG_DATA_HOME', dir);
+      vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+      vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      vi.spyOn(DaemonFilesystem.prototype, 'scan').mockResolvedValue({
+        monitors: [],
+        errors: [],
+        duplicateIds: [],
+      });
+      let stopped = false;
+      const loop = runLoop(
+        dir,
+        dir,
+        MINUTE,
+        socketPath,
+        5 * MINUTE,
+        ':memory:',
+      ).then(() => {
+        stopped = true;
+      });
+      /** Advance a minute at a time, letting each tick and reap check settle. */
+      const pass = async (minutes: number) => {
+        for (let i = 0; i < minutes && !stopped; i += 1) {
+          await vi.advanceTimersByTimeAsync(MINUTE);
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      };
+      try {
+        while (!(await daemonAvailable(socketPath))) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        const session = (await callDaemon(
+          'session.open',
+          {
+            adapter: 'claude-code',
+            hostSessionId: 'watcher',
+            agentIdentity: 'watcher',
+            workspacePath: dir,
+            hookStatePath: path.join(dir, 'hook-state.json'),
+          },
+          { socketPath },
+        )) as { id: string };
+
+        // Four gaps inside the threshold, together far beyond it.
+        for (let poll = 0; poll < 4; poll += 1) {
+          await pass(20);
+          await callDaemon(
+            'events.list',
+            { sessionId: session.id, unreadOnly: true },
+            { socketPath },
+          );
+        }
+        expect(stopped).toBe(false);
+
+        // Dormancy (30 minutes), then the reap window (5 minutes).
+        await pass(34);
+        expect(stopped).toBe(false);
+        await pass(5);
+        expect(stopped).toBe(true);
+      } finally {
+        vi.useRealTimers();
+        if (!stopped) await callDaemon('stop', {}, { socketPath });
+        await loop;
+      }
+    },
+  );
+});
+
 describe('runLoop — reap registry scan runs only when the lease could matter', () => {
   /** Observe real registry reads after a full loop iteration with a lead session open. */
   async function observeRegistryReads(reapAfterMs: number): Promise<number> {

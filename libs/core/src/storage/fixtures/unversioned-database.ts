@@ -1,7 +1,24 @@
 import type { Database } from 'better-sqlite3';
 
+/** Undo the write fence and the empty fenced inbox against lock-unsafe releases (002 §3.2). @internal */
+export function restoreVersionSevenDatabase(client: Database): void {
+  const fences = client
+    .prepare<
+      [],
+      string
+    >(`SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'fence_*'`)
+    .pluck()
+    .all();
+  for (const fence of fences) client.exec(`DROP TRIGGER ${fence}`);
+  client.exec(`
+    DROP TABLE IF EXISTS inbox_items;
+    DELETE FROM agentmonitors_migrations WHERE version = 8;
+  `);
+}
+
 /** Undo the host-process columns while retaining receipt storage (002 §6.3). @internal */
 export function restoreVersionFourDatabase(client: Database): void {
+  restoreVersionSevenDatabase(client);
   client.exec(`
     ALTER TABLE agent_sessions DROP COLUMN suspension_expires_at;
     ALTER TABLE agent_sessions DROP COLUMN suspended_at;

@@ -55,7 +55,7 @@ agentmonitors events list --session "$SESSION" --unread --format json  # act on 
 agentmonitors events ack --session "$SESSION" --event-ids "$HANDLED_IDS"
 ```
 
-The consumer acknowledges exactly the ids it handled. Unacknowledged events stay unread across runs, so a consumer that crashes before `events ack` sees them again on its next run. A headless session that is not reopened goes dormant after the inactivity threshold (002 §6.2); re-running `session open` with the same host session id each run resumes the same session and keeps it active. Covered by `apps/cli/src/commands/headless-consumer.integration.test.ts`.
+The consumer acknowledges exactly the ids it handled. Unacknowledged events stay unread across runs, so a consumer that crashes before `events ack` sees them again on its next run. `events list` and `events ack` count as the session's activity, so a consumer that polls more often than the inactivity threshold stays active without reopening; one that stops goes dormant (002 §6.2), and its next read or `session open` with the same host session id resumes it. Covered by `apps/cli/src/commands/headless-consumer.integration.test.ts`.
 
 **`monitor history` and `monitor explain` are socket-first but degrade gracefully:** both round-trip the daemon socket when one is reachable, but on a genuine connection failure they fall back to reading the persisted SQLite store **in-process** (via `daemonStatus`-style `createRuntime()` calls — `listObservationHistoryInProcess` / `explainMonitorInProcess` in `runtime-client.ts`). This keeps read-only diagnosis working after `daemon once` with no daemon running (#150). See their sections in §6 for the banner and remediation semantics.
 
@@ -1574,6 +1574,16 @@ Agent identity: <session.agentIdentity>
 Hook state: <session.hookStatePath>
 ```
 
+**Dormancy note (_current_, issue #808).** With `--format text` or `id`, a note on **stderr** says
+that the session goes dormant after 30 minutes without activity, that `events list` and `events ack`
+count, that a daemon with idle reaping on then stops if nothing else keeps it up, and the command
+that keeps one running (`agentmonitors daemon run --detach --reap-after-ms 0`, after `daemon stop`
+when one is already running; it asks for a custom monitors directory to be added). When a daemon is
+running, it says that one started by an earlier release does not count reads. It reports the running daemon's own `--reap-after-ms` and is omitted
+when that daemon has reaping disabled. With no daemon it describes the default. `--format json`
+never prints it. For a daemon that a service manager keeps up with no open session, see
+[Persistent daemon](../../apps/website/src/pages/docs/persistent-daemon.md).
+
 **JSON output:** full `AgentSessionRecord` object.
 
 **`--format id` output:** just `<session.id>` — no surrounding text, no JSON envelope. Added
@@ -1752,6 +1762,11 @@ discover `--session` from a runtime error. Both summaries therefore name it — 
 session (requires `--session <id>`)"_ and _"Acknowledge one or more events for a session (requires
 `--session <id>`)"_ — and the option's own description is suffixed `(required)`. `--session` stays
 **required** on both subcommands; only its documentation changed.
+
+**A listing is session activity (issue #808).** `events list` and a successful `events ack` advance
+the session's last activity and revive one that inactivity retired, with a daemon or on the store
+path; neither changes an ended or suspended session
+([002 §6.2](./002-runtime-delivery.md#62-inactivity-retirement-for-unverifiable-sessions-current)).
 
 **`--unread` matches "unacknowledged," not "never seen" (002 §7; issue #338 item 1).** It filters
 on `acknowledgedAt IS NULL`, which **includes** events already claimed at a delivery lifecycle but

@@ -181,6 +181,7 @@ export {
 // Runtime
 export {
   AgentMonitorRuntime,
+  DEFAULT_SESSION_DORMANCY_MS,
   DEFAULT_SUSPENSION_RETENTION_MS,
   isVerifyScratchObjectKey,
 } from './runtime/service.js';
