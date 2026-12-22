@@ -24,7 +24,7 @@ a project.
 The `agentmonitors` binary must be on `PATH`. Install it globally:
 
 ```bash
-npm i -g @agentmonitors/cli
+npm i -g agentmonitors
 ```
 
 ## Enable monitoring in a project
