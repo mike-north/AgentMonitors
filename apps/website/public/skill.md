@@ -310,6 +310,9 @@ claims — `monitor explain` can show a materialized event that was never delive
 agentmonitors verify <monitor-id>
 ```
 
+The project must be enabled first (`agentmonitors init --enable-only`, Phase 2); otherwise `verify`
+fails at once, because a real session would be delivered nothing.
+
 This is the whole proof in one command, and it's host-agnostic (Phase 1c hosts can use it too,
 minus the automatic hook wiring): it boots an isolated daemon on a throwaway socket and database,
 registers a throwaway session, triggers a real change, waits for the event to materialize, and
@@ -357,7 +360,7 @@ call-and-return harness can't, and should use `--trigger-cmd` instead. `--manual
 
 **If the user wants a stakeholder-presentable proof**, or you want the real workspace daemon left
 running afterward so a follow-up `agentmonitors doctor` also goes green, add
-`--use-workspace-daemon`. This requires the project to already be enabled (Phase 2) — it runs
+`--use-workspace-daemon`. It runs
 `verify` against the real workspace daemon/database instead of a throwaway one and leaves it
 running rather than tearing it down. Because that daemon persists, `verify` cleans up after itself
 by retracting its scratch file's create event and leaving a short-lived **suppression** so the
@@ -372,9 +375,11 @@ session, or `agentmonitors hook deliver`), then inspect `agentmonitors events li
 
 **Success looks like** a `PASS` line, with a `deliver` stage reporting
 `claimed at turn-interruptible` (for `urgency: high`) or `claimed at post-compact`
-(`normal`/`low`), followed by the delivered `additionalContext` — that's exactly what a live hook
-would inject into the
-agent's next turn:
+(`normal`/`low`), followed by the delivered `additionalContext` — the same text a live hook
+injects at that point. For `normal`/`low` that is the recap at session start or after compaction,
+**not** an ordinary turn: `verify` also prints what an ordinary turn delivers (a short
+pending-changes reminder for `normal`, nothing for `low`). The text is a sample from a session that
+has ended, so don't run the commands in it. A live `UserPromptSubmit` hook receives this shape:
 
 ```json
 {

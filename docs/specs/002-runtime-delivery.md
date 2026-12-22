@@ -3090,6 +3090,9 @@ The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unr
 
 `latestHighTitles` contains the titles of up to the 5 most recent eligible high-urgency events.
 
+Closing or ending a session writes its file a last time. After that, the runtime **MUST NOT**
+recreate the removed directory of a dormant session (issue #852). A daemon that guarantees this reports `keepsRemovedHookState: true` in its `ping` reply.
+
 Verified: `libs/core/src/runtime/service.ts` — `refreshHookState()` (lines 426–447): settle window check at line 430–432; `highUnread.slice(-5)` at line 441. `libs/core/src/runtime/types.ts` — `SessionHookState` (lines 121–129).
 
 ## 9. Delivery Lifecycles

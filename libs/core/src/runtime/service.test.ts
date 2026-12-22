@@ -1,5 +1,6 @@
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -74,6 +75,29 @@ afterEach(() => {
 });
 
 describe('AgentMonitorRuntime', () => {
+  it("does not recreate an ended session's removed hook state on a later tick (#852)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ended-hook-state-'));
+    tempDirs.push(root);
+    const monitors = createMonitorFile(root, 'quiet-source');
+    const runtime = createRuntime(path.join(root, 'agentmonitors.db'), {
+      name: 'quiet-source',
+      scopeSchema: { type: 'object' },
+      observe: () => Promise.resolve({ observations: [] }),
+    });
+    const ended = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'ended',
+        workspacePath: root,
+      }),
+    );
+    runtime.closeSession(ended.id);
+    rmSync(path.dirname(ended.hookStatePath), { recursive: true });
+
+    await runtime.tick(monitors, root);
+
+    expect(existsSync(ended.hookStatePath)).toBe(false);
+  });
+
   it('freezes wake permission on each materialized monitor event', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
