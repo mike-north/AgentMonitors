@@ -964,6 +964,33 @@ describe.skipIf(process.platform === 'win32')(
   },
 );
 
+describe.skipIf(process.platform === 'win32')(
+  'resolveSocketPath — the limit is in bytes (issue #872)',
+  () => {
+    /** A socket path of exactly `bytes` bytes and two fewer characters. */
+    function multibyteSocketPath(bytes: number): string {
+      const root = mkdtempSync('/tmp/am-mb-');
+      tempRoots.push(root);
+      const padding = bytes - Buffer.byteLength(`${root}/éé.sock`);
+      return `${root}/éé${'s'.repeat(padding)}.sock`;
+    }
+
+    it('keeps a path of 100 bytes', () => {
+      const candidate = multibyteSocketPath(100);
+      expect(resolveSocketPath(candidate)).toBe(candidate);
+    });
+
+    it('substitutes a path within 100 characters but over 100 bytes', () => {
+      const candidate = multibyteSocketPath(102);
+      expect(candidate.length).toBe(100);
+
+      expect(path.dirname(resolveSocketPath(candidate))).toBe(
+        expectedFallbackDir(),
+      );
+    });
+  },
+);
+
 // ---------------------------------------------------------------------------
 // createDaemonServer: startup lock (stale-lock recovery, live-lock rejection) (#68)
 // ---------------------------------------------------------------------------

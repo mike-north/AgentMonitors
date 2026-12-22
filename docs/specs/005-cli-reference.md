@@ -67,7 +67,7 @@ The base daemon socket path is resolved in this priority order (implemented in `
 2. `AGENTMONITORS_SOCKET` environment variable
 3. `<dbDir>/agentmonitors.sock` (defaults to `~/.local/share/agentmonitors/agentmonitors.sock`)
 
-If the resolved path exceeds 100 characters (Unix socket limit), it falls back to `/tmp/agentmonitors-<uid>/agentmonitors-<sha256-prefix>.sock` in an owner-only directory ([002 §10.3](./002-runtime-delivery.md#103-socket-path-resolution)).
+If the resolved path exceeds 100 bytes (Unix socket limit), it falls back to `/tmp/agentmonitors-<uid>/agentmonitors-<sha256-prefix>.sock` in an owner-only directory ([002 §10.3](./002-runtime-delivery.md#103-socket-path-resolution)).
 
 Manual daemon commands that operate on the active project — `session open`, `session close`,
 `session list`, `events list`, `events ack`, `hook claim`, `doctor`, `daemon status`, `daemon
@@ -121,7 +121,7 @@ fallback, and `session start`'s lazy boot):
 2. An enabled workspace (`.claude/agentmonitors.local.md` has `enabled: true`): the persisted `db:`
    value if one has been written, else the derived per-workspace db (`workspacePaths()` — SHA-256 hash
    of `resolve(workspacePath)`, at `agentmonitors/workspaces/<hash>/inbox.db` under
-   `XDG_DATA_HOME` or `~/.local/share`)
+   `XDG_DATA_HOME` when set and not empty, else `~/.local/share`)
 3. A not-enabled workspace (no project-scoped daemon to isolate to): the shared global default,
    `~/.local/share/agentmonitors/inbox.db`
 

@@ -52,7 +52,7 @@ export type { DaemonStatusResult } from './daemon-replies.js';
 /** How long a stopping daemon lets replies in flight reach their clients. */
 const SHUTDOWN_REPLY_GRACE_MS = 1_000;
 
-/** Socket arguments above this length are redirected to a shorter path. @internal */
+/** Socket paths above this many bytes are redirected to a shorter path. @internal */
 export const MAX_UNIX_SOCKET_PATH_LENGTH = 100;
 
 const daemonResponseSchema = z.object({
@@ -233,7 +233,7 @@ function socketBaseDir(): string {
 /**
  * Base directory for the long-socket-path fallback. `/tmp` is used (not
  * `os.tmpdir()`) deliberately: the fallback exists precisely because a socket
- * path exceeded the ~100-char AF_UNIX limit, and on macOS `os.tmpdir()` is a
+ * path exceeded the ~100-byte AF_UNIX limit, and on macOS `os.tmpdir()` is a
  * deep per-user path (`/var/folders/.../T`, ~48 chars) that would push the
  * substituted socket back over the limit. `/tmp` is short and present on every
  * POSIX host; privacy comes from the owner-only per-uid subdirectory below, not
@@ -281,7 +281,9 @@ export function resolveSocketPath(
     process.env['AGENTMONITORS_SOCKET'] ??
     path.join(socketBaseDir(), 'agentmonitors.sock');
 
-  if (candidate.length <= MAX_UNIX_SOCKET_PATH_LENGTH) {
+  // The kernel's limit is in bytes, not characters.
+  const bytes = Buffer.byteLength(candidate);
+  if (bytes <= MAX_UNIX_SOCKET_PATH_LENGTH) {
     return candidate;
   }
 
@@ -299,7 +301,7 @@ export function resolveSocketPath(
   );
 
   if (options.explicit && overridePath !== undefined) {
-    const warning = `Warning: --socket path "${overridePath}" is ${String(overridePath.length)} characters, which exceeds the ${String(MAX_UNIX_SOCKET_PATH_LENGTH)}-character AF_UNIX socket path limit. Falling back to ${substituted}.\n`;
+    const warning = `Warning: --socket path "${overridePath}" is ${String(bytes)} bytes, which exceeds the ${String(MAX_UNIX_SOCKET_PATH_LENGTH)}-byte AF_UNIX socket path limit. Falling back to ${substituted}.\n`;
     if (hookDeadlineSignal()) writeCodexDiagnostic(warning);
     else process.stderr.write(warning);
   }
