@@ -60,12 +60,15 @@ import { reserveRenderAndCommitHookDelivery } from './hook.js';
 import {
   computeVerifyBudget,
   deliveryLifecycleForUrgency,
-  deriveScratchTriggerPath,
-  isLiteralGlob,
   withVerifyBudgetFloor,
   type VerifyBudget,
   type VerifyObservationTiming,
+  isLiteralGlob,
 } from '../verify-budget.js';
+import {
+  isLegacyScratchPath,
+  resolveTriggerTarget,
+} from '../verify-trigger-path.js';
 import {
   createObserveWindow,
   resolveObserveDeadline,
@@ -105,8 +108,8 @@ export function appendDaemonCrashStage(
  * have deliberately non-overlapping safe domains (issue #418):
  *
  * - `'owned-artifact'`: the `objectKey` is a synthetic scratch path
- *   (`…/agentmonitors-verify-<token><ext>`) that no real monitored file ever
- *   shares. Verify registers durable, exact ownership of it BEFORE creating the
+ *   (basename `<prefix>agentmonitors-verify-<token><suffix>`) that no real
+ *   monitored file ever shares. Verify registers durable, exact ownership of it BEFORE creating the
  *   file (issue #562); after the proof it requests cleanup, which retracts the
  *   create now and keeps every later observation of that exact key, fresh or
  *   held, out of later sessions with no expiry — WITHOUT verify blocking a poll
@@ -157,9 +160,12 @@ function progress(message: string): void {
   process.stderr.write(`[verify] ${message}\n`);
 }
 
-/** Normalise a monitor's `watch.globs` to a string[] (accepts string | string[]). */
-function watchGlobs(monitor: MonitorDefinition): string[] {
-  const raw = (monitor.frontmatter.watch as Record<string, unknown>)['globs'];
+/** Normalise a `watch` glob field (accepts string | string[]). */
+function watchPatterns(
+  monitor: MonitorDefinition,
+  field: 'globs' | 'ignore',
+): string[] {
+  const raw = (monitor.frontmatter.watch as Record<string, unknown>)[field];
   if (typeof raw === 'string') return [raw];
   if (Array.isArray(raw))
     return raw.filter((g): g is string => typeof g === 'string');
@@ -174,40 +180,91 @@ function watchBaseDir(monitor: MonitorDefinition, workspace: string): string {
   return workspace;
 }
 
+/** The file the auto-trigger will act on, resolved before anything is booted. */
+type AutoTarget =
+  | { kind: 'scratch'; path: string }
+  | { kind: 'literal'; path: string };
+
+/**
+ * Choose the auto-trigger's file and check it against the monitor's globs and
+ * ignore list (issue #839). `error` says why verify cannot make a change the
+ * monitor would observe.
+ */
+function resolveAutoTarget(
+  monitor: MonitorDefinition,
+  workspace: string,
+  token: string,
+): AutoTarget | { kind: 'error'; detail: string; message: string } {
+  const fallback =
+    "Re-run with --trigger-cmd '<shell>' to have verify run a command that makes the change, or --manual to make it yourself.";
+  const globs = watchPatterns(monitor, 'globs');
+  if (globs.length === 0) {
+    return {
+      kind: 'error',
+      detail: 'no watch.globs to auto-trigger',
+      message: `cannot auto-trigger this monitor (no usable watch.globs). ${fallback}`,
+    };
+  }
+  const target = resolveTriggerTarget(
+    globs,
+    watchPatterns(monitor, 'ignore'),
+    watchBaseDir(monitor, workspace),
+    token,
+  );
+  if (!target) {
+    // With any pattern in the list only the patterns are tried, so name those:
+    // a literal entry beside them may well match an existing file.
+    const patterns = globs.filter((glob) => !isLiteralGlob(glob));
+    const reason =
+      patterns.length === 0
+        ? `verify found no file it could write that matches watch.globs (${globs.join(', ')}) without being excluded by watch.ignore.`
+        : `verify could derive no scratch file name from the pattern globs (${patterns.join(', ')}) that matches without being excluded by watch.ignore. It does not edit literal-path entries when the list has patterns.`;
+    return {
+      kind: 'error',
+      detail: 'no file path matches watch.globs and watch.ignore',
+      message: `cannot auto-trigger this monitor: ${reason} ${fallback}`,
+    };
+  }
+  return target;
+}
+
+/** What verify will do to the filesystem, stated before it does it (issue #839). */
+function describeAutoTarget(target: AutoTarget): string {
+  if (target.kind === 'scratch')
+    return `will write and then remove a scratch file: ${target.path}`;
+  return existsSync(target.path)
+    ? `will edit the watched file and then restore it: ${target.path}`
+    : `will create and then remove the watched file: ${target.path}`;
+}
+
 const TRIGGER_CONTENT = (token: string): string =>
   `AgentMon verify trigger ${token}\ngenerated to prove end-to-end delivery\n`;
 
 /**
- * Build the auto-trigger for a file-fingerprint monitor. Preference order:
- * 1. A **scratch sibling** for the first non-literal glob (zero mutation of any
- *    existing file — safest). Created on `fire`, deleted on `revert`.
+ * Build the auto-trigger for a file-fingerprint monitor from the target that
+ * {@link resolveAutoTarget} chose:
+ * 1. A **scratch file** matching a pattern glob (zero mutation of any existing
+ *    file — safest). Created on `fire`, deleted on `revert`.
  * 2. For a literal single-file glob, the watched file itself: created if absent
  *    (deleted on revert), or briefly edited and **restored to its original
  *    bytes** on revert if it already exists — the issue's explicit fallback
  *    ("a real content edit … and reverts it"). Original bytes are captured up
  *    front so a crash mid-run restores cleanly via the signal handlers.
- *
- * Returns `null` when there is no glob to trigger against (caller falls back to
- * `--manual`).
  */
 function buildAutoTrigger(
-  monitor: MonitorDefinition,
+  autoTarget: AutoTarget,
   workspace: string,
   token: string,
-): Trigger | null {
-  const globs = watchGlobs(monitor);
-  if (globs.length === 0) return null;
-  const baseDir = watchBaseDir(monitor, workspace);
-
-  const patternGlob = globs.find((g) => !isLiteralGlob(g));
-  if (patternGlob) {
-    const target = deriveScratchTriggerPath(patternGlob, baseDir, token);
+): Trigger {
+  const target = autoTarget.path;
+  if (autoTarget.kind === 'scratch') {
     let created = false;
     return {
       objectKey: target,
-      // A synthetic scratch sibling — `agentmonitors-verify-<token><ext>`, a path
-      // no real monitored file shares — so verify owns it durably and its exact
-      // key is filtered once cleanup takes effect (issues #414, #562).
+      // A synthetic scratch file — its name carries
+      // `agentmonitors-verify-<token>`, which no real monitored file shares — so
+      // verify owns it durably and its exact key is filtered once cleanup takes
+      // effect (issues #414, #562).
       cleanup: 'owned-artifact',
       describe: `wrote scratch file ${path.relative(workspace, target) || target}`,
       fire: () => {
@@ -227,9 +284,6 @@ function buildAutoTrigger(
   }
 
   // Only literal globs remain: use the watched file itself.
-  const literal = globs[0];
-  if (literal === undefined) return null;
-  const target = path.resolve(baseDir, literal);
   const existed = existsSync(target);
   const original = existed ? readFileSync(target) : null;
   let mutated = false;
@@ -735,12 +789,17 @@ interface RunOptions {
   useWorkspaceDaemon: boolean;
   /** The `--trigger-cmd` shell command, when the decoupled mode is used. */
   triggerCmd?: string | undefined;
+  /** This run's identity; the scratch file name carries it. */
+  token: string;
+  /** The auto-trigger's file; undefined for `--manual` and `--trigger-cmd`. */
+  autoTarget?: AutoTarget | undefined;
 }
 
 /** The core orchestration once a monitor is resolved and a daemon is reachable. */
 async function runVerification(opts: RunOptions): Promise<VerifyResult> {
   const { monitor, workspace, daemon, budget, detectCapMs, manual } = opts;
   const { useWorkspaceDaemon, triggerCmd, timeoutOverridden } = opts;
+  const { token, autoTarget } = opts;
   const mode: TriggerMode = manual
     ? 'manual'
     : triggerCmd !== undefined
@@ -748,7 +807,6 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       : 'auto';
   const startedAt = Date.now();
   const stages: Stage[] = [];
-  const token = randomBytes(6).toString('hex');
   let session: AgentSessionRecord | undefined;
   let trigger: Trigger | null = null;
   // #407: set once the scratch object's events have been retracted/suppressed, so
@@ -834,6 +892,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       status: 'pass',
       detail: `registered lead session ${session.id}`,
     });
+    const sessionId = session.id;
 
     // Baseline: wait for the monitor's first observation to land.
     inFlightStage = 'baseline';
@@ -921,22 +980,9 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
         detail: trigger.describe,
       });
     } else {
-      trigger = buildAutoTrigger(monitor, workspace, token);
-      if (!trigger) {
-        stages.push({
-          name: 'trigger',
-          status: 'fail',
-          detail: 'no watch.globs to auto-trigger',
-        });
-        return finalize({
-          ok: false,
-          stages,
-          failure: {
-            kind: 'setup',
-            message: `cannot auto-trigger this monitor (no usable watch.globs). Re-run with --manual and make the change yourself.`,
-          },
-        });
-      }
+      // The action resolves a target for every auto-mode run before this one.
+      if (!autoTarget) throw new Error('auto mode without a trigger target');
+      trigger = buildAutoTrigger(autoTarget, workspace, token);
       registerRevert(trigger);
       if (useWorkspaceDaemon && trigger.cleanup === 'owned-artifact') {
         // #562: own the artifact durably BEFORE it exists, so even a run killed
@@ -1039,7 +1085,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       const noChangeGuidance =
         mode === 'command'
           ? `the --trigger-cmd ran but did not change what this monitor observes. Make sure the command causes a change the monitor detects (e.g. for a command-poll watching \`git status --porcelain\`, a \`--trigger-cmd\` that actually creates or edits a file).`
-          : `the trigger did not change what this monitor observes (the scratch file may not match watch.globs). Re-run with --manual and edit a matching file yourself, or pass --trigger-cmd '<shell>' to have verify make the change itself.`;
+          : `the trigger did not change what this monitor observes. Re-run with --manual and edit a matching file yourself, or pass --trigger-cmd '<shell>' to have verify make the change itself.`;
       const guidance =
         observed === 'no-files-matched'
           ? `the monitor's globs matched no files. Check watch.globs / watch.cwd, or re-run with --manual.`
@@ -1098,7 +1144,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     const event = await pollUntil(postObserveDeadline, daemon, async () => {
       const events = await listEventsClient(
         {
-          sessionId: session?.id ?? '',
+          sessionId,
           unreadOnly: true,
           workspacePath: workspace,
         },
@@ -1142,7 +1188,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       daemon,
       async () => {
         const rendered = await claimAndRender(
-          session?.id ?? '',
+          sessionId,
           lifecycle,
           daemon.socketPath,
           hookEventName,
@@ -1273,8 +1319,10 @@ async function claimAndRender(
  * Register durable, exact ownership of verify's synthetic scratch artifact with
  * the workspace daemon before the file is created (issue #562). A daemon that
  * predates ownership answers "unsupported": the run then proceeds with the
- * legacy finite tombstone at cleanup. Any other failure refuses to create the
- * artifact at all, rather than create one the daemon cannot attribute.
+ * legacy finite tombstone at cleanup, unless the scratch name carries literal
+ * text that daemon's tombstone would reject (issue #839), which would leave the
+ * events in lead sessions. Any other failure refuses to create the artifact at
+ * all, rather than create one the daemon cannot attribute.
  */
 async function registerScratchArtifact(
   trigger: Trigger,
@@ -1288,6 +1336,8 @@ async function registerScratchArtifact(
   | { kind: 'unsupported' }
   | { kind: 'failed'; message: string }
 > {
+  const legacyName = isLegacyScratchPath(trigger.objectKey);
+  const restartHint = `restart it (\`agentmonitors daemon stop --socket ${daemon.socketPath}\`, then re-run verify), or drop --use-workspace-daemon.`;
   try {
     await registerVerifyArtifactClient(
       {
@@ -1302,15 +1352,24 @@ async function registerScratchArtifact(
     return { kind: 'registered' };
   } catch (error) {
     if (error instanceof DaemonUnsupportedRequestError) {
+      if (!legacyName) {
+        return {
+          kind: 'failed',
+          message: `the workspace daemon was started by an older agentmonitors that cannot clean up a scratch file named ${path.basename(trigger.objectKey)}, so verify did not create it. To continue, ${restartHint}`,
+        };
+      }
       progress(
         'daemon predates verify artifact ownership; using its time-limited cleanup…',
       );
       return { kind: 'unsupported' };
     }
     if (error instanceof DaemonDied) throw error;
+    const hint = legacyName
+      ? ''
+      : ` A workspace daemon started by an older agentmonitors does not accept this scratch name; ${restartHint}`;
     return {
       kind: 'failed',
-      message: `the workspace daemon refused to register the verify scratch artifact, so verify did not create it: ${error instanceof Error ? error.message : String(error)}`,
+      message: `the workspace daemon refused to register the verify scratch artifact, so verify did not create it: ${error instanceof Error ? error.message : String(error)}.${hint}`,
     };
   }
 }
@@ -1396,7 +1455,8 @@ async function cleanupScratchEvents(
  * This deliberately does NOT wait for the deletion to re-materialize (the #407
  * approach, which cost a whole extra poll interval + settle and doubled verify's
  * `--use-workspace-daemon` runtime — issue #414). The tombstone is scoped to
- * verify's OWN synthetic scratch key (`…/agentmonitors-verify-<token><ext>`),
+ * verify's OWN synthetic scratch key (basename
+ * `<prefix>agentmonitors-verify-<token><suffix>`),
  * which no real monitored object ever shares, so the daemon-side by-key sweep can
  * only ever erase verify's artifacts, never a real event at a genuine path. It is
  * therefore used ONLY for a `cleanup: 'owned-artifact'` trigger — a literal watched
@@ -1637,6 +1697,33 @@ export const verifyCommand = new Command('verify')
           );
         }
 
+        // Decide what the auto-trigger will write before booting anything, so
+        // an underivable path fails at once (issue #839).
+        const token = randomBytes(6).toString('hex');
+        let autoTarget: AutoTarget | undefined;
+        if (options.manual !== true && options.triggerCmd === undefined) {
+          const resolved = resolveAutoTarget(monitor, workspace, token);
+          if (resolved.kind === 'error') {
+            const failed: VerifyResult = {
+              ok: false,
+              monitorId: monitor.id,
+              stages: [
+                { name: 'trigger', status: 'fail', detail: resolved.detail },
+              ],
+              failure: { kind: 'setup', message: resolved.message },
+              elapsedMs: 0,
+              channelRoute: workspaceChannelRoute(workspace, new Date()),
+            };
+            console.log(
+              json ? renderVerifyJson(failed) : renderVerifyText(failed),
+            );
+            process.exitCode = 1;
+            return;
+          }
+          autoTarget = resolved;
+          progress(describeAutoTarget(autoTarget));
+        }
+
         const useWorkspace = options.useWorkspaceDaemon === true;
         const cadence = useWorkspace
           ? resolveMonitorCadence(monitor.frontmatter)
@@ -1677,6 +1764,8 @@ export const verifyCommand = new Command('verify')
           manual: options.manual === true,
           useWorkspaceDaemon: useWorkspace,
           triggerCmd: options.triggerCmd,
+          token,
+          autoTarget,
         });
 
         const reported = {

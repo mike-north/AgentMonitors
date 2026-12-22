@@ -162,7 +162,7 @@ yet been verified.
 
 ## Your first five minutes.
 
-1. **Install the CLI** — `npm install -g @agentmonitors/cli`.
+1. **Install the CLI** — `npm install -g agentmonitors`.
 2. **Scaffold a monitor** — `agentmonitors init my-first-monitor` writes a
    ready-to-edit `MONITOR.md`. Say what to watch and what it means.
 3. **Run the daemon** — `agentmonitors daemon run` watches deterministically,

@@ -117,7 +117,10 @@ const eventsListCommand = eventsCommand
   .option('--unread', 'Only unread events')
   .option('--since-baseline', 'Only include events since the session baseline')
   .addOption(
-    new Option('--format <format>', 'Output format')
+    new Option(
+      '--format <format>',
+      'Output format; text is compact, one line per event',
+    )
       .choices(['toon', 'json', 'text'])
 
       .default(undefined, 'auto (toon for agents, text for humans)'),
@@ -237,7 +240,7 @@ const eventsAckCommand = eventsCommand
   .option('--workspace <path>', WORKSPACE_OPTION_DESCRIPTION)
   .option(
     '--event-ids <ids>',
-    'Comma-separated event ids; omit to ack all unread (except any rows leased by an in-flight delivery reservation)',
+    'Comma-separated event ids, all of which must belong to the session; omit to ack all unread (except any rows leased by an in-flight delivery reservation)',
   )
   .action(
     async (options: {
@@ -251,24 +254,27 @@ const eventsAckCommand = eventsCommand
         .map((value) => value.trim())
         .filter(Boolean);
       try {
+        // `--event-ids ","` must not pass for a successful ack of nothing.
+        if (ids?.length === 0) {
+          throw new Error('--event-ids named no event ids');
+        }
         const workspace = resolveCommandWorkspace(options.workspace);
         // With no daemon that accepted the connection, apply the same core
         // acknowledgement to the persisted store (issue #802). A daemon that
         // received the request but never replied is reported as an unknown
         // outcome below and never re-applied here.
-        await withInProcessStoreFallback(
+        const { result: acknowledged } = await withInProcessStoreFallback(
           {
             workspacePath: workspace,
             explicitWorkspace: options.workspace !== undefined,
             explicitSocket: options.socket,
           },
-          async () => {
+          async () =>
             await acknowledgeEventsClient(
               options.session,
               ids,
               resolveManualDaemonSocketPath(options.socket, workspace),
-            );
-          },
+            ),
           (runtime) => {
             // A bare ack skips rows leased by a live daemon's in-flight
             // delivery reservations (issue #300). Those exist only in that
@@ -279,10 +285,15 @@ const eventsAckCommand = eventsCommand
                 'Nothing acknowledged: with no daemon reachable, `events ack` needs --event-ids naming the events you handled (from `events list --unread`).',
               );
             }
-            runtime.acknowledgeSession(options.session, ids);
+            return runtime.acknowledgeSession(options.session, ids);
           },
         );
-        console.log('Acknowledged events.');
+        // A daemon older than this CLI reports no count.
+        console.log(
+          acknowledged === undefined
+            ? 'Acknowledged events.'
+            : `Acknowledged ${String(acknowledged)} ${acknowledged === 1 ? 'event' : 'events'}.`,
+        );
       } catch (error) {
         reportManualDaemonError(error, false, {
           action: 'Events ack',

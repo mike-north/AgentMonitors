@@ -395,7 +395,11 @@ To close the unread→acknowledged loop in-session, the channel server **MAY** b
 
 The handler routes through the daemon's existing `events ack` IPC path. Following the reference
 channels' "outbound gate" pattern, the server **MUST** re-authorize that each `event_id` belongs to
-the bound session/workspace before acking. (Permission relay is **out of scope** — see §6.)
+the bound session/workspace before acking. `events.ack` does this: if any id is not one of the bound
+session's events, the call fails, naming those ids, and nothing is acknowledged
+([005 §11.2](./005-cli-reference.md#112-events-ack)). An event can be retracted after it was shown, so
+an agent whose call fails this way should retry without the named ids. The tool result reports how many events were
+acknowledged. (Permission relay is **out of scope** — see §6.)
 
 ### 4.4 Workspace/session binding
 
@@ -1365,7 +1369,7 @@ for the channel, into a single push).
 > `aipm validate` in CI.
 
 The plugin wires the host lifecycle to the already-built CLI verbs (the user installs the
-`agentmonitors` bin globally — e.g. `npm i -g @agentmonitors/cli`):
+`agentmonitors` bin globally — e.g. `npm i -g agentmonitors`):
 
 | Hook event         | Command(s)                    | Purpose                                                                                                                                                                                                                             |
 | ------------------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1391,13 +1395,13 @@ load as a duplicate hooks file, failing the install).
 
 **Hardened command form.** The hook commands are not bare `agentmonitors …` invocations; each is
 shell-guarded for the "installed plugin, missing CLI" case (a user who hasn't yet run
-`npm i -g @agentmonitors/cli`, or whose PATH differs in the hook environment):
+`npm i -g agentmonitors`, or whose PATH differs in the hook environment):
 
 - **CLI-absent guard (all hooks).** Each command is wrapped `command -v agentmonitors >/dev/null 2>&1
 && … || true`, so an uninstalled CLI produces a silent exit 0 rather than a `command not found`
   (exit 127) surfaced to the user on every prompt in every project. The `SessionStart` hook goes
   further and turns the miss into onboarding: when the CLI is absent it emits a one-shot
-  `additionalContext` hint pointing at `npm i -g @agentmonitors/cli`.
+  `additionalContext` hint pointing at `npm i -g agentmonitors`.
 - **Monitors-found-but-disabled advisory (`SessionStart`, issue #269).** `session start`'s
   quick-exit for a project that has not opted in ([002 §10.2](./002-runtime-delivery.md) "Lazy
   boot") used to be **fully silent** in every case — including when the project already has

@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { hasMagic } from 'glob';
 import {
   defaultNotifyConfigForUrgency,
@@ -236,51 +235,6 @@ function parseDurationSafe(value: string): number | undefined {
   } catch {
     return undefined;
   }
-}
-
-/**
- * Derive a scratch file path that should match `glob` when created under
- * `baseDir`, for `verify`'s auto-trigger (file-fingerprint). Strategy: keep the
- * static directory prefix of the glob (segments before the first wildcard) and
- * reuse the glob's file extension, so a pattern like `*.md`, a recursive
- * `docs` markdown glob, or `src/**` yields a matching sibling. A **literal**
- * single-file glob (e.g.
- * `watched.txt`) has no wildcard, so a scratch sibling would NOT match it — the
- * caller must observe the outcome and fail fast with a `no-change` diagnosis
- * pointing at `--manual`, never hang.
- *
- * @param glob a single `watch.globs` entry (POSIX-style, `/`-separated)
- * @param baseDir the resolved directory globs are relative to (`watch.cwd` or workspace)
- * @param token a unique-per-run token for the scratch filename
- */
-export function deriveScratchTriggerPath(
-  glob: string,
-  baseDir: string,
-  token: string,
-): string {
-  const segments = glob.split('/').filter((segment) => segment.length > 0);
-  const fileSegment = segments[segments.length - 1] ?? '';
-
-  // Extension from the filename segment, only when the suffix after the last
-  // `.` is a real, magic-free extension (e.g. `*.md` → `.md`). A suffix that is
-  // itself a wildcard (`*.{md,txt}`, `*.[jt]s`) or a wildcard-only segment
-  // (`**`) yields no extension.
-  let ext = '';
-  const dotIndex = fileSegment.lastIndexOf('.');
-  if (dotIndex > 0 && !globHasMagic(fileSegment.slice(dotIndex))) {
-    ext = fileSegment.slice(dotIndex);
-  }
-
-  // Static directory prefix: leading segments (excluding the filename segment)
-  // up to the first one containing any glob magic (`*`, `?`, `[…]`, `{…}`).
-  const dirSegments: string[] = [];
-  for (const segment of segments.slice(0, -1)) {
-    if (globHasMagic(segment)) break;
-    dirSegments.push(segment);
-  }
-
-  const fileName = `agentmonitors-verify-${token}${ext}`;
-  return path.join(baseDir, ...dirSegments, fileName);
 }
 
 /**

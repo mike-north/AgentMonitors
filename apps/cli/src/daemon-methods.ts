@@ -439,7 +439,9 @@ export const daemonMethods = {
     z.array(eventReply),
     (params, { runtime }) =>
       runtime.listEvents({
-        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+        ...(params.sessionId !== undefined
+          ? { sessionId: params.sessionId }
+          : {}),
         ...(params.monitorId ? { monitorId: params.monitorId } : {}),
         ...(params.workspacePath !== undefined
           ? { workspacePath: params.workspacePath }
@@ -467,11 +469,12 @@ export const daemonMethods = {
   ),
   'events.ack': method(
     eventsAckParamsSchema,
-    okReply.optional(),
-    ({ sessionId, eventIds }, { runtime }) => {
-      runtime.acknowledgeSession(sessionId, eventIds);
-      return { ok: true } as const;
-    },
+    // `acknowledged` is absent from a daemon older than this client.
+    okReply.extend({ acknowledged: z.number().optional() }).optional(),
+    ({ sessionId, eventIds }, { runtime }) => ({
+      ok: true as const,
+      acknowledged: runtime.acknowledgeSession(sessionId, eventIds),
+    }),
   ),
   'events.retractObject': method(
     eventsRetractObjectParamsSchema,

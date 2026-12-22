@@ -356,7 +356,7 @@ export function QuickGrid({ children }: { readonly children: ReactNode }): JSX.E
  * Present the supported host surfaces alongside the shared monitoring model.
  *
  * Commands verified against @agentmonitors/cli@0.6.0 (issue #135):
- * - `npm install -g @agentmonitors/cli` — install step
+ * - `npm install -g agentmonitors` — install step
  * - `agentmonitors init <name> --type api-poll` — real form; `api-poll` is a
  *   valid `--type` choice (file-fingerprint, api-poll, command-poll, schedule,
  *   incoming-changes); default is file-fingerprint when omitted
@@ -372,7 +372,7 @@ export function QuickstartTerminal(): JSX.Element {
       aria-label="Terminal: installing the agentmonitors CLI, wiring it into your agent, creating a monitor, and a monitor firing later without you asking."
     >
       <pre>
-        <span className="pr">$ </span>npm install -g @agentmonitors/cli{'\n'}
+        <span className="pr">$ </span>npm install -g agentmonitors{'\n'}
         {'\n'}
         <span className="pr">$ </span>agentmonitors init slack-api-specs --type api-poll{'\n'}
         <span className="cmt">✓ created monitors/slack-api-specs/MONITOR.md</span>

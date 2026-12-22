@@ -125,7 +125,7 @@ Five observation sources ship in the box — pick one with `agentmonitors init <
 | `file-fingerprint` | local files matching globs are created, changed, or deleted | `globs` (string or list); optional `ignore`                     |
 | `api-poll`         | an HTTP endpoint's response changes                         | `url`; `text-diff`/`json-diff`/`status-code`                    |
 | `command-poll`     | the output of a command changes                             | `command` (argv, no shell); `text-diff`/`json-diff`/`exit-code` |
-| `schedule`         | a cron time arrives                                         | `cron`; optional `timezone`                                     |
+| `schedule`         | a cron time arrives                                         | `cadence.cron`; optional `cadence.timezone`                     |
 | `incoming-changes` | your local git ref advances (e.g. after a pull or merge)    | `paths`; optional `branch`                                      |
 
 See **[Authoring monitors](https://agentmonitors.io/docs/authoring-monitors)** for every source,
