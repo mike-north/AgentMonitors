@@ -696,8 +696,8 @@ Always-on STDERR diagnostics (issues #329, #420, #389):
 Diagnosis:
   --debug  Writes a step-by-step diagnosis to STDERR only (session resolution,
            workspace/socket state, unread (unacknowledged) event counts by urgency, and the hold
-           reason for anything not yet deliverable: settle window, already-claimed,
-           coalesced-until-ack, or deferred-by-cap). STDOUT never changes.
+           reason for anything not yet deliverable: settle-window, no-new-work,
+           reserved-in-flight, or deferred-by-cap). STDOUT never changes.
 `,
   )
   .action(

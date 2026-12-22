@@ -819,6 +819,8 @@ monitor again.
 name: My scheduled monitor
 watch:
   type: schedule
+  label: Weekdays at 09:00 UTC # event title; update it with the schedule
+cadence:
   cron: '0 9 * * 1-5'
   timezone: UTC
 urgency: normal

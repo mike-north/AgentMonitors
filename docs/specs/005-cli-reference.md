@@ -67,7 +67,7 @@ The base daemon socket path is resolved in this priority order (implemented in `
 2. `AGENTMONITORS_SOCKET` environment variable
 3. `<dbDir>/agentmonitors.sock` (defaults to `~/.local/share/agentmonitors/agentmonitors.sock`)
 
-If the resolved path exceeds 100 characters (Unix socket limit), it falls back to `/tmp/agentmonitors-<sha256-prefix>.sock`.
+If the resolved path exceeds 100 characters (Unix socket limit), it falls back to `/tmp/agentmonitors-<uid>/agentmonitors-<sha256-prefix>.sock` in an owner-only directory ([002 §10.3](./002-runtime-delivery.md#103-socket-path-resolution)).
 
 Manual daemon commands that operate on the active project — `session open`, `session close`,
 `session list`, `events list`, `events ack`, `hook claim`, `doctor`, `daemon status`, `daemon
@@ -229,7 +229,7 @@ Each source produces a distinct starter frontmatter block:
 | `file-fingerprint` | `globs: ['**/*.ts']`                                                                                                     |
 | `api-poll`         | `url`, `method: GET`, `interval: 5m`; `change-detection.strategy` omitted so the source infers from `Content-Type`       |
 | `command-poll`     | `command: [git, ls-remote, origin, refs/heads/main]`, `interval: 5m`, `change-detection.strategy: text-diff`             |
-| `schedule`         | `cron: '0 9 * * 1-5'`, `timezone: UTC`                                                                                   |
+| `schedule`         | top-level `cadence.cron: '0 9 * * 1-5'`, `cadence.timezone: UTC` ([001 §3.1](./001-monitor-definition.md#31-watch))      |
 | `incoming-changes` | `paths: ['docs/specs/**']`, `branch: main`                                                                               |
 | `pr-review`        | `command-poll` over `gh pr list` (no `--repo`), `key: pr-review`, `interval: 5m`, `json-diff`, `urgency: high`           |
 | `my-prs`           | `command-poll` over `gh pr list --author @me` (no `--repo`), `key: my-prs`, `interval: 5m`, `json-diff`, `urgency: high` |
@@ -3428,44 +3428,44 @@ delivery and acknowledgement lifecycle.
 
 ## Appendix A — Command inventory
 
-| Command    | Subcommand | Transport                                                     | Status                                                            |
-| ---------- | ---------- | ------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `init`     | —          | in-process                                                    | Fully implemented (bootstrap + scaffold)                          |
-| `validate` | —          | in-process                                                    | Fully implemented (full schema)                                   |
-| `scan`     | —          | in-process                                                    | Fully implemented                                                 |
-| `monitor`  | `test`     | in-process                                                    | Fully implemented                                                 |
-| `monitor`  | `history`  | socket (with in-process fallback)                             | Fully implemented                                                 |
-| `monitor`  | `explain`  | socket (with in-process fallback)                             | Fully implemented                                                 |
-| `source`   | `list`     | in-process                                                    | Fully implemented                                                 |
-| `source`   | `search`   | —                                                             | Placeholder / not implemented (NP3)                               |
-| `source`   | `install`  | —                                                             | Placeholder / not implemented (NP3)                               |
-| `source`   | `update`   | —                                                             | Placeholder / not implemented (NP3)                               |
-| `source`   | `remove`   | —                                                             | Placeholder / not implemented (NP3)                               |
-| `schema`   | `generate` | in-process                                                    | Fully implemented                                                 |
-| `daemon`   | `once`     | in-process                                                    | Fully implemented                                                 |
-| `daemon`   | `run`      | creates socket server                                         | Fully implemented (`--reap-after-ms` added)                       |
-| `daemon`   | `status`   | socket (with in-process fallback)                             | Fully implemented                                                 |
-| `daemon`   | `stop`     | socket                                                        | Fully implemented                                                 |
-| `doctor`   | —          | socket (with in-process fallback)                             | Fully implemented                                                 |
-| `verify`   | —          | supervised isolated daemon (or workspace daemon under a flag) | Fully implemented (§16)                                           |
-| `session`  | `open`     | socket                                                        | Fully implemented                                                 |
-| `session`  | `close`    | socket                                                        | Fully implemented                                                 |
-| `session`  | `list`     | socket                                                        | Fully implemented                                                 |
-| `session`  | `start`    | in-process + socket (lazy boot)                               | Fully implemented                                                 |
-| `session`  | `end`      | socket                                                        | Fully implemented                                                 |
-| `post`     | —          | socket                                                        | Fully implemented                                                 |
-| `events`   | `list`     | socket                                                        | Fully implemented                                                 |
-| `events`   | `ack`      | socket                                                        | Fully implemented                                                 |
-| `hook`     | `claim`    | socket                                                        | Fully implemented                                                 |
-| `hook`     | `deliver`  | socket (always exits 0)                                       | Fully implemented                                                 |
-| `channel`  | `serve`    | stdio MCP server + socket                                     | Two-way (push + `agentmon_ack`)                                   |
-| `snapshot` | —          | daemon (read-only)                                            | **Target** (§14.1, [007 §3.1](./007-agent-facing-interaction.md)) |
-| `diff`     | —          | daemon (read-only)                                            | **Target** (§14.2, [007 §3.2](./007-agent-facing-interaction.md)) |
-| `summary`  | —          | daemon (read-only)                                            | **Target** (§14.3, [007 §3.3](./007-agent-facing-interaction.md)) |
-| `watch`    | (declare)  | daemon (declaration-only)                                     | **Target** (§14.4, [007 §4](./007-agent-facing-interaction.md))   |
-| `watch`    | `list`     | daemon (read-only)                                            | **Target** (§14.4, [007 §4](./007-agent-facing-interaction.md))   |
-| `watch`    | `cancel`   | daemon                                                        | **Target** (§14.4, [007 §4.4](./007-agent-facing-interaction.md)) |
-| `inspect`  | —          | daemon (read-only)                                            | **Target** (§14.5, [007 §5](./007-agent-facing-interaction.md))   |
+| Command    | Subcommand | Transport                                                     | Status                                                                   |
+| ---------- | ---------- | ------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `init`     | —          | in-process                                                    | Fully implemented (bootstrap + scaffold)                                 |
+| `validate` | —          | in-process                                                    | Fully implemented (full schema)                                          |
+| `scan`     | —          | in-process                                                    | Fully implemented                                                        |
+| `monitor`  | `test`     | in-process                                                    | Fully implemented                                                        |
+| `monitor`  | `history`  | socket (with in-process fallback)                             | Fully implemented                                                        |
+| `monitor`  | `explain`  | socket (with in-process fallback)                             | Fully implemented                                                        |
+| `source`   | `list`     | in-process                                                    | Fully implemented                                                        |
+| `source`   | `search`   | —                                                             | Placeholder / not implemented (NP3)                                      |
+| `source`   | `install`  | —                                                             | Placeholder / not implemented (NP3)                                      |
+| `source`   | `update`   | —                                                             | Placeholder / not implemented (NP3)                                      |
+| `source`   | `remove`   | —                                                             | Placeholder / not implemented (NP3)                                      |
+| `schema`   | `generate` | in-process                                                    | Fully implemented                                                        |
+| `daemon`   | `once`     | in-process                                                    | Fully implemented                                                        |
+| `daemon`   | `run`      | creates socket server                                         | Fully implemented (`--reap-after-ms` added)                              |
+| `daemon`   | `status`   | socket (with in-process fallback)                             | Fully implemented                                                        |
+| `daemon`   | `stop`     | socket                                                        | Fully implemented                                                        |
+| `doctor`   | —          | socket (with in-process fallback)                             | Fully implemented                                                        |
+| `verify`   | —          | supervised isolated daemon (or workspace daemon under a flag) | Fully implemented (§16)                                                  |
+| `session`  | `open`     | socket                                                        | Fully implemented                                                        |
+| `session`  | `close`    | socket                                                        | Fully implemented                                                        |
+| `session`  | `list`     | socket                                                        | Fully implemented                                                        |
+| `session`  | `start`    | in-process + socket (lazy boot)                               | Fully implemented                                                        |
+| `session`  | `end`      | socket                                                        | Fully implemented                                                        |
+| `post`     | —          | socket                                                        | Fully implemented                                                        |
+| `events`   | `list`     | socket                                                        | Fully implemented                                                        |
+| `events`   | `ack`      | socket                                                        | Fully implemented                                                        |
+| `hook`     | `claim`    | socket                                                        | Fully implemented                                                        |
+| `hook`     | `deliver`  | socket (always exits 0)                                       | Fully implemented                                                        |
+| `channel`  | `serve`    | stdio MCP server + socket                                     | Two-way (push + `agentmon_ack`)                                          |
+| `snapshot` | —          | daemon (read-only)                                            | **Target** (§14.1, [007 §3.1](./007-agent-facing-interaction.md))        |
+| `diff`     | —          | daemon (read-only)                                            | **Target** (§14.2, [007 §3.2](./007-agent-facing-interaction.md))        |
+| `summary`  | —          | daemon (read-only)                                            | **Target** (§14.3, [007 §3.3](./007-agent-facing-interaction.md))        |
+| `watch`    | (declare)  | daemon (declaration-only)                                     | Fully implemented (§14.4, [007 §4](./007-agent-facing-interaction.md))   |
+| `watch`    | `list`     | daemon (read-only)                                            | Fully implemented (§14.4, [007 §4](./007-agent-facing-interaction.md))   |
+| `watch`    | `cancel`   | daemon                                                        | Fully implemented (§14.4, [007 §4.4](./007-agent-facing-interaction.md)) |
+| `inspect`  | —          | daemon (read-only)                                            | **Target** (§14.5, [007 §5](./007-agent-facing-interaction.md))          |
 
 ### Daemon request admission errors
 

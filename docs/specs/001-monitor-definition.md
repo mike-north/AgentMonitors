@@ -687,9 +687,10 @@ When these files change, determine whether build behavior, dependency state, or 
 name: Weekly Maintenance Reminder
 watch:
   type: schedule
+  label: Weekly maintenance review
+cadence:
   cron: '0 9 * * 1'
   timezone: America/Los_Angeles
-  label: Weekly maintenance review
 urgency: low
 tags: [maintenance]
 ---
@@ -700,7 +701,7 @@ Review stale monitors, old failed items, and event volume trends.
 **What this example proves:**
 
 - `low` urgency is a valid authoring value
-- the schedule source uses per-source config (`cron`, `timezone`, `label`) flat inside `watch:`
+- `cron` and `timezone` live in the top-level `cadence` block (§3.1), while source config such as `label` is flat inside `watch:`
 - human-readable labels belong in source-specific config where appropriate
 
 ### 7.3 Daily digest rollup monitor (_current_)

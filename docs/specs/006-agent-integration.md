@@ -1365,7 +1365,7 @@ for the channel, into a single push).
 > `aipm validate` in CI.
 
 The plugin wires the host lifecycle to the already-built CLI verbs (the user installs the
-`agentmonitors` bin globally — e.g. `npm i -g @agentmonitors/cli`):
+`agentmonitors` bin globally — e.g. `npm i -g agentmonitors`):
 
 | Hook event         | Command(s)                    | Purpose                                                                                                                                                                                                                             |
 | ------------------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1391,13 +1391,13 @@ load as a duplicate hooks file, failing the install).
 
 **Hardened command form.** The hook commands are not bare `agentmonitors …` invocations; each is
 shell-guarded for the "installed plugin, missing CLI" case (a user who hasn't yet run
-`npm i -g @agentmonitors/cli`, or whose PATH differs in the hook environment):
+`npm i -g agentmonitors`, or whose PATH differs in the hook environment):
 
 - **CLI-absent guard (all hooks).** Each command is wrapped `command -v agentmonitors >/dev/null 2>&1
 && … || true`, so an uninstalled CLI produces a silent exit 0 rather than a `command not found`
   (exit 127) surfaced to the user on every prompt in every project. The `SessionStart` hook goes
   further and turns the miss into onboarding: when the CLI is absent it emits a one-shot
-  `additionalContext` hint pointing at `npm i -g @agentmonitors/cli`.
+  `additionalContext` hint pointing at `npm i -g agentmonitors`.
 - **Monitors-found-but-disabled advisory (`SessionStart`, issue #269).** `session start`'s
   quick-exit for a project that has not opted in ([002 §10.2](./002-runtime-delivery.md) "Lazy
   boot") used to be **fully silent** in every case — including when the project already has
