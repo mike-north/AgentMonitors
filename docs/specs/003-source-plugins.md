@@ -73,9 +73,9 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
 - `context.now: Date` — timestamp supplied by the runtime.
 - `context.workspacePath?: string` — runtime workspace/config root for project monitor evaluation.
   File-system-oriented sources use this to resolve project-relative scope without depending on the
-  daemon process cwd. For user-level monitors using absolute or home-relative globs,
-  `workspacePath` is `null`; the source MUST NOT use the daemon process `cwd` as a fallback for
-  glob resolution. The full sigil-based glob scope rules are in [§3.5](#35-glob-scope-resolution-sigil-based-syntax-for-user-level-monitors-target).
+  daemon process cwd. **Target:** for user-level monitors using absolute or home-relative globs, `workspacePath` is `null`; the
+  source MUST NOT use the daemon process `cwd` as a fallback for glob resolution. Today the CLI
+  always supplies a workspace path. The full sigil-based glob scope rules are in [§3.5](#35-glob-scope-resolution-sigil-based-syntax-for-user-level-monitors-target).
 - `context.signal?: AbortSignal` — supplied to `watch()` only; the runtime aborts it to tear the watcher down (daemon shutdown, monitor removal). A `watch()` implementation **SHOULD** stop yielding and release resources when it fires. Unused by `observe()`.
 
 ### 2.3 Observation result
@@ -84,9 +84,13 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
 
 - `observations: Observation[]` — zero or more source observations.
 - `nextState?: unknown` — optional source-owned restart state committed with this finite batch. Omitted/undefined preserves the prior baseline; null resets to the existing empty-state representation `{}`.
+- `warnings?: string[]` — optional non-fatal diagnostics on an otherwise successful run;
+  `observations` and `nextState` remain valid. `monitor test` prints them (§4.2).
 - `outcome?: "rebaselined" | "no-files-matched"` — optional diagnostic for a zero-observation run
-  that is meaningfully different from ordinary `no-change`. The runtime records it in
-  `observation_history` only when the source returned zero observations and emitted nothing.
+  that is meaningfully different from ordinary `no-change`. The runtime records it as the
+  `observation_history` result only when the source returned zero observations and emitted nothing.
+  If that tick emitted other work, the row is `triggered` and keeps the value as
+  `observationData.sourceOutcome` ([002 §15](./002-runtime-delivery.md#15-persistence-schema-appendix)).
 
 Each `Observation` **MAY** include the following fields (verified: `libs/core/src/observation/types.ts`):
 
@@ -354,8 +358,8 @@ not an oversight):
   requires a path-aware ellipsis (`…/deep/dir/file.ts`), tracked as follow-up work.
 - **Per-item keys in keyed collections** (§12) — the item key is the informative half of
   `<scope>#<key>`, so only the monitor-scope half is bounded; the item key is always rendered whole.
-- **The `api-poll` composite fallback `objectKey`** (§2.6), which is author-supplied and expected to
-  be a short label.
+- **The `objectKey` in `api-poll`'s composite fallback title** (§2.6), which is author-supplied and
+  expected to be a short label.
 
 Consequently a nameless monitor's fallback headline is bounded **for the configuration-identity
 sources only**; a nameless `file-fingerprint` monitor can still headline with a long absolute path.
@@ -464,7 +468,7 @@ describe block "directory entries in glob matches (issue #377)" — tests "finge
 under docs/\*\*, never the directory itself", "ignores directory entries matched by an ignore glob
 the same way", and "skips a symlink whose target is a directory, without crashing".
 
-If a run matches zero files — including a glob that matches **only** directory entries, e.g.
+If a run matches zero files and has no previously tracked file to report — including a glob that matches **only** directory entries, e.g.
 `empty-dir/**` on a directory with no files in it — the source returns no observations and sets
 `ObservationResult.outcome: "no-files-matched"`. This is a healthy, non-error outcome: the runtime
 records it as a distinct `observation_history` outcome instead of ordinary `no-change`, so CLI
@@ -517,10 +521,11 @@ After the baseline run, the source classifies every observed transition and sets
 - **`created`** — a glob-matched path with no prior fingerprint (a new file after baseline).
 - **`modified`** — a matched path whose hash changed (the original behavior).
 - **`deleted`** — a previously-tracked path that is **gone from disk** (a `stat` of the absolute
-  path fails). Information is lost.
+  path reports `ENOENT` or `ENOTDIR`; any other `stat` error fails the observation). Information is
+  lost.
 - **`descoped`** — a previously-tracked path that **still exists on disk** but is no longer matched
-  by the globs (only reachable when the monitor's `globs` are edited). No information is lost; the
-  file is simply no longer observed.
+  by the globs (for example after `globs`, `ignore` or `cwd` is edited, or when the path has become
+  a directory). No information is lost; the file is simply no longer observed.
 
 `deleted` vs `descoped` is decided by stat-ing the absolute path. `created`/`modified` observations
 carry `snapshotText` (when the file is not binary); `deleted`/`descoped` do not, as there is no
@@ -1008,7 +1013,9 @@ If `json-diff` parsing fails for either body, the implementation falls back to r
 (verified: `plugins/source-api-poll/src/index.ts`, `hasChanged`). Because that fallback is silent and
 is almost always the wrong strategy for the body in question, the source attaches a **non-fatal
 warning** to the `ObservationResult` (`ObservationResult.warnings`) when an **explicit** `strategy: json-diff`
-is configured but the fetched body does not parse as JSON. (An **inferred** strategy never warns: inference
+is configured but the fetched body does not parse as JSON. (Single-URL mode only: under
+`change-detection.collection` (§12) a non-JSON body fails the observation, and composite mode
+(§2.6) does not check.) (An **inferred** strategy never warns: inference
 picks `json-diff` only for JSON `Content-Type`s, so it never mismatches the body — issue #230.)
 `agentmonitors monitor test` prints the warning (`Warning: api-poll: change-detection.strategy is json-diff
 but the response … does not parse as JSON; … Use strategy: text-diff …`) so the author sees the
@@ -1023,6 +1030,9 @@ Auth is configured via the `auth.type` field.
 **Bearer:** resolves the token from `auth.token` first, then from `process.env[auth['token-env']]`. If neither yields a value, `resolveAuth` throws:
 
 > `Bearer auth requires a token. Set the <VAR> environment variable or add auth.token to your monitor's scope config.`
+
+When `auth.token-env` is not configured, the message ends instead with
+`Add auth.token or auth.token-env to your monitor's scope config.`
 
 (Verified: `plugins/source-api-poll/src/index.ts` — `resolveAuth()`.)
 
@@ -1052,7 +1062,8 @@ This treats the polled URL as the source-defined object identity (SP3).
 ### 4.5 Stateful behavior
 
 `api-poll` declares `stateful: true`. The first **successful (2xx)** call fetches the URL, stores
-`{ body, status }` as `nextState`, and returns an empty `observations` array. Subsequent calls compare
+`{ body, status }` as `nextState`, and returns an empty `observations` array (composite mode, §2.6, stores the rendered composite
+instead; keyed-collection mode, §12, also stores the keyed snapshot). Subsequent calls compare
 against `context.previousState` and emit an observation only when `hasChanged` returns `true`.
 
 A **non-2xx** response is not a valid baseline for body-diffing strategies — see §4.8.
@@ -1080,7 +1091,8 @@ advance, so any prior baseline is preserved per [002 §3](./002-runtime-delivery
 transitions (an endpoint going `200 → 503`). For it, a non-2xx status is a legitimate **observed
 signal**, not an error — the status itself is the watched object — so `status-code` does **not** throw
 on non-2xx. Only the body-diffing strategies treat a non-2xx as an error, because diffing an error
-body is meaningless.
+body is meaningless. The exception does not apply to composite mode (§2.6): every part must return
+2xx, whatever `strategy` says.
 
 Successful (2xx) responses baseline and diff exactly as before (no regression). This is distinct from
 §4.6 **network**-level failures (ECONNREFUSED, DNS, timeout), which throw before any response status is
@@ -1093,7 +1105,7 @@ When Node `fetch` throws (ECONNREFUSED, ENOTFOUND, timeout, …), it wraps the r
 
 ### 4.7 `monitor test` baseline output
 
-`agentmonitors monitor test` for an `api-poll` monitor prints the HTTP status code and response body
+`agentmonitors monitor test` for a single-URL `api-poll` monitor prints the HTTP status code and response body
 size (UTF-8 bytes, via `Buffer.byteLength`) after establishing a successful baseline, before running
 the second observation. For body-diffing strategies (`text-diff` / `json-diff`), only **2xx**
 responses establish that baseline; non-2xx responses are rejected as errored observations per §4.8.
@@ -1123,7 +1135,7 @@ per-monitor override:
 | Bound                                                       | Default                                            | Override                                                                                                                                                                     |
 | ----------------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Request/body deadline                                       | `30s`                                              | `timeout` (scope field, duration string, `OPERATION_TIMEOUT_PATTERN`, e.g. `"1m"`); at most `2147483647`ms (~24.8 days) — the largest delay Node's `setTimeout` can schedule |
-| Response body size cap (per part)                           | 10 MiB (10 × 1024 × 1024 bytes)                    | not configurable; not enforced at all for `change-detection.strategy: status-code`                                                                                           |
+| Response body size cap (per part)                           | 10 MiB (10 × 1024 × 1024 bytes)                    | not configurable; not enforced for single-URL `change-detection.strategy: status-code`                                                                                       |
 | Composite cumulative artifact-byte budget                   | 10 MiB, summed across ALL parts' rendered sections | not configurable                                                                                                                                                             |
 | Composite concurrency                                       | 5 parts in flight at once                          | not configurable                                                                                                                                                             |
 | Composite part count (issue #304 review, third round)       | 50 `parts` entries max                             | not configurable                                                                                                                                                             |
@@ -1239,6 +1251,9 @@ its raw response body — across the whole composite; once that running total ex
 after part "<partId>" (<n> bytes across the composite's framed parts fetched so far) — reduce the
 number/size of parts or split into multiple monitors`
 
+The source also checks the byte length of the final rendered artifact, which includes the
+separators between sections, against the same budget.
+
 This fails the whole composite exactly like a non-2xx or oversized part: `mapWithConcurrency`
 aborts every other in-flight part via the shared `AbortSignal`, `nextState` never advances, and the
 prior baseline is preserved.
@@ -1254,7 +1269,8 @@ tripping the (then body-only) budget, and a single empty-body part with an 11 Mi
 - `change-detection.composite.parts` at **50 entries** — rejected in both the JSON Schema
   (`maxItems`, so `agentmonitors validate`/`monitor test`/`watch declare` catch it at authoring
   time) and the parser (`change-detection.composite.parts must not exceed 50 entries (got <n>)`,
-  defense in depth for a hand-edited `MONITOR.md` that skipped validation — 002 §2.2).
+  defense in depth behind the schema check, which the runtime also applies before observing —
+  002 §2.0).
 - each part's `id` at **256 characters** — rejected the same way in both the schema (`maxLength`)
   and the parser (`change-detection.composite.parts[<i>].id must not exceed 256 characters (got
 <n>)`).
@@ -1322,15 +1338,16 @@ contains `triggeredAt`.
 `timezone` resolves to `'UTC'` when not provided in config. There is no IANA timezone validation in the plugin itself — the scheduling engine owns timezone interpretation.
 
 **Authoring-time IANA validation (issue #297).** A present `timezone` MUST be a name
-`Intl.DateTimeFormat` accepts (e.g. `America/New_York`, `UTC`) — checked by core's
-`invalidTimezoneError()`, wired into `validateWatchScope()` (verified:
-`libs/core/src/schema/validate-scope.ts`), the same source-agnostic supplemental check
+`Intl.DateTimeFormat` accepts (e.g. `America/New_York`, `UTC`) — checked inside core's
+`validateWatchScope()` (verified:
+`libs/core/src/schema/validate-scope.ts`), alongside the supplemental check
 `change-detection.collection` uses (§12). `agentmonitors validate`, `monitor test`, and `watch
 declare` (007 §4.2) all call `validateWatchScope()` and therefore reject an invalid `scope.timezone`
-with an actionable error before a monitor is ever ticked. `tick()` itself does **not** call
-`validateWatchScope()` (it scans and evaluates monitors directly), so a hand-edited `MONITOR.md`
-with a bad timezone that skipped `validate` still reaches the runtime — see 002 §2.2's defensive
-isolation, which is the last line of defense for that case.
+with an actionable error before a monitor is ever ticked. The runtime applies the same
+`validateWatchScope()` preflight before observing
+([002 §2.0](./002-runtime-delivery.md#20-source-config-preflight-current)), so a hand-edited
+`MONITOR.md` with a bad timezone that skipped `validate` is skipped with that diagnostic. 002 §2.2's
+defensive isolation remains the last line of defense.
 
 ## 6. Bundled Source: `incoming-changes`
 
@@ -1365,7 +1382,7 @@ existing tree as changed.
 On subsequent calls, the source:
 
 1. Resolves the current commit SHA.
-2. Diffs `<previousRef>..<currentRef>` with `git diff -z --name-status -c core.quotePath=false -- <paths>` (NUL-delimited, no C-quoting of non-ASCII paths).
+2. Diffs `<previousRef>..<currentRef>` with `git -c core.quotePath=false diff -z --name-status --end-of-options <previousRef>..<currentRef> -- <paths>` (NUL-delimited, no C-quoting of non-ASCII paths).
 3. Emits one `Observation` per changed file:
    - `objectKey`: the file path (relative, as reported by git)
    - `changeKind`: `created` (status `A` or `C`), `modified` (status `M`, `R`, `T`), or `deleted` (status `D`)
@@ -1377,7 +1394,7 @@ On subsequent calls, the source:
 
 ### 6.3 Resumption token and restart-safety
 
-The resumption token is the last-seen commit SHA. If the daemon is offline across multiple commits, the next `observe()` call diffs from the stored SHA to the current HEAD — the net diff across all missed commits is reported in a single batch. This is deliberate (PP6).
+The resumption token is the last-seen commit SHA. If the daemon is offline across multiple commits, the next `observe()` call diffs from the stored SHA to the current commit of the configured ref (`HEAD` when `branch` is omitted) — the net diff across all missed commits is reported in a single batch. This is deliberate (PP6).
 
 ### 6.4 v1 scope boundary
 
@@ -1424,8 +1441,9 @@ with `git ls-remote origin refs/heads/<branch>` (§11.8).
 
 No public unavailable outcome, schema or stored-state migration is introduced. Source consumers
 that previously assumed resolution always fulfilled must now handle the existing rejection
-contract. The runtime already does so. Its existing error path leaves the scheduling timestamp
-unchanged (due monitors retry each daemon tick; #559 tracks that retry cost). Held debounce and
+contract. The runtime already does so. A failed attempt consumes its cadence
+interval like any other, so the next retry waits until the monitor is due again
+([002 §2.1](./002-runtime-delivery.md)). Held debounce and
 rollup work still flushes at its own deadline or window while the source fails
 ([002 §2.6](./002-runtime-delivery.md)). Already-materialized events remain deliverable.
 
@@ -1446,7 +1464,8 @@ rollup work still flushes at its own deadline or window while the source fails
 At startup the CLI registers only the bundled sources (via `registerCoreSources`,
 `apps/cli/src/sources.ts`); the registry then holds those resolved plugins. Third-party plugin
 **discovery and installation are not implemented** — the `source install`/`update`/`remove`/`search`
-commands are placeholders that print a manual-install hint (NP3). See §8.
+commands are placeholders that report they are not implemented; `install` and `search` also print a
+manual-install hint (NP3). See §8.
 
 ### 7.2 Schema generation
 
@@ -1455,16 +1474,20 @@ commands are placeholders that print a manual-install hint (NP3). See §8.
 The generated schema:
 
 - Uses `$schema: 'http://json-schema.org/draft-07/schema#'`
-- Declares top-level required fields: `watch`, `urgency`
+- Declares one top-level required field: `watch` (`urgency` is optional and defaults to `normal`,
+  [001 §3.2](./001-monitor-definition.md))
 - Requires `watch.type` and constrains it to the enum of registered source names
 - Uses `allOf` with `if/then` conditionals (each `if` requiring `watch.type`) to enforce the correct per-source config shape inside `watch:` for each `type` value
-- Validates the `notify` field with a `oneOf` covering `debounce` (requires `settle-for`) and `throttle` (requires `suppress-for`)
+- Validates the `notify` field with a `oneOf` covering `debounce` (requires `settle-for`), `throttle` (requires `suppress-for`) and
+  `rollup` (requires `window`)
 - Accepts an optional `tags` array of strings
 
 ### 7.3 Validation behavior
 
 The current CLI validation command extracts the source config from `watch:` minus `type` and enforces
-the selected source's full `scopeSchema` with the core `validateScope` helper. The `scopeSchema` name
+the selected source's full `scopeSchema` with the core `validateWatchScope` helper, which adds the
+supplemental interval, schedule cron/timezone and keyed-collection checks. The runtime applies the
+same preflight before observing ([002 §2.0](./002-runtime-delivery.md#20-source-config-preflight-current)). The `scopeSchema` name
 is a plugin API term; monitor authors write those fields flat inside `watch:`. Validation coverage is
 documented in [004-validation-testing.md](./004-validation-testing.md).
 
@@ -1521,13 +1544,13 @@ watch:
 
 Source-level tests SHOULD verify:
 
-- Stateful sources (`file-fingerprint`, `api-poll`, `incoming-changes`) return no observations on the first baseline run and return observations on subsequent runs when changes occur.
+- Stateful sources (`file-fingerprint`, `api-poll`, `command-poll`, `incoming-changes`) return no observations on the first successful baseline run (a failing first `command-poll` run emits a health observation, §11.5) and return observations on subsequent runs when changes occur.
 - Different source configurations do not share baseline state accidentally (state is keyed per monitor instance, not per source name).
 - `json-diff` ignores irrelevant JSON key ordering and whitespace differences between responses.
 - `status-code` ignores body-only changes.
 - Schedule observations are emitted whenever the runtime calls `observe()`, regardless of whether the cron expression would have fired at `context.now`.
 - Source errors are surfaced clearly for invalid required config: missing `globs`, missing `url`, or unresolved bearer token (see §4.3 for the exact error message format); missing `paths` for `incoming-changes`.
-- `incoming-changes` emits no observations on the baseline run; subsequent runs report net changes since the stored ref; a gc'd or force-pushed ref triggers a silent re-baseline.
+- `incoming-changes` emits no observations on the baseline run; subsequent runs report net changes since the stored ref; a previous SHA that git can no longer diff (for example, gc'd) triggers a silent re-baseline.
 - `file-fingerprint` includes `snapshotText` for text files and omits it for binary files (files containing null bytes).
 
 ## 11. Bundled Source: `command-poll`
@@ -1918,7 +1941,7 @@ Mirrors `api-poll` (§4.4–4.5):
 
 ### 11.5 Failure semantics (fail-open as a health signal)
 
-An **execution failure** is: spawn failure (`ENOENT`, `EACCES`, …), lifetime-bound arming failure, shutdown cancellation, or `timeout` expiry. Per #81's
+An **execution failure** is: spawn failure (`ENOENT`, `EACCES`, …), lifetime-bound arming failure, shutdown cancellation, termination by a signal, or `timeout` expiry. Per #81's
 framing, a failure is information, not something to silently swallow — but it must not spam.
 
 - On failure, prior state is **kept** (no re-baseline, no state loss) — identical in spirit to how
@@ -2342,19 +2365,11 @@ Both presets emit a **membership set**: a PR appears only while it needs somethi
 and its reason is the entry's `needs` field. Diffing membership rather than full state is what
 suppresses benign traffic — an ordinary CI run never changes the set, so it produces no event.
 
-That filtering is the **precondition** for `high`, and `high` is **required** here for two reasons
-established in the field rather than by reasoning (issue #444):
-
-1. **`normal` reminders are coalesced-until-acknowledgment** ([002 §9.2](./002-runtime-delivery.md)).
-   The implemented guard is `normalPending.length === unreadNormal.length` — _every_ unread normal
-   event must be unclaimed for the coalesced reminder to fire, so one claimed-but-unacked normal event
-   from **any** monitor suppresses it for **all** of them. In an active session that is nearly always
-   true, making a `normal` PR monitor structurally unreliable exactly when its audience has been
-   working. Observed live: three `monitor_events` materialized correctly while delivery was suppressed
-   on all four lead sessions, so the author was never told CI had failed.
-2. **`normal` carries no event body mid-session** ([002 §9.2/§9.3](./002-runtime-delivery.md)). Normal
-   and low deliver a generic reminder with an empty `events` array; bodies arrive only at recap. An
-   author needs to know _which_ PR broke and _how_ while still working.
+That filtering is the **precondition** for `high`, and `high` is **required** here for a reason
+established in the field rather than by reasoning (issue #444): **`normal` carries no event body
+mid-session** ([002 §9.2/§9.3](./002-runtime-delivery.md)). Normal and low deliver a generic reminder
+with an empty `events` array; bodies arrive only at recap. An author needs to know _which_ PR broke
+and _how_ while still working.
 
 **Not every fire is actionable, and the presets do not claim otherwise.** `json-diff` is symmetric, so
 an entry _leaving_ the set diffs exactly like one entering it: CI going green, a review answered, a
@@ -2394,7 +2409,7 @@ Termination by signal is classified as an execution **failure**, which per §11.
 `gh` works again. `$$` targets the `sh` process itself — never `-$$`, which would signal the whole
 process group.
 
-The wrapper takes three further precautions the shell alone can silently violate:
+The wrapper takes four further precautions the shell alone can silently violate:
 
 - **`unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_REPO`** scrubs five
   inherited overrides, once, before any `gh` call the script makes. `GH_TOKEN`/`GITHUB_TOKEN` each give
@@ -2408,8 +2423,7 @@ environment`): they take the same unconditional precedence whenever the resolved
   dotcom pair would have left that host class exposed. `GH_REPO` overrides which repository
   `gh pr list` targets outright, which would silently defeat the working-directory-based repository
   auto-scoping above. `unset` rather than `env -u` per invocation is what makes the scrub apply
-  uniformly across `my-prs`'s multi-call fetch (see "Open-PR coverage is fetched separately from
-  terminal history" below): `env -u ... cmd1 && cmd2` would only wrap `cmd1`, leaving `cmd2`/`cmd3`
+  uniformly across `my-prs`'s multi-call fetch (see "Field selection is what makes the transitions observable" above): `env -u ... cmd1 && cmd2` would only wrap `cmd1`, leaving `cmd2`/`cmd3`
   exposed to a leaked override.
 - **`jq` is validated as an explicit runtime dependency, not merely assumed present.** The `--jq`
   reduction stage (below) shells out to a second binary distinct from `gh`; before either preset's
@@ -2420,21 +2434,19 @@ environment`): they take the same unconditional precedence whenever the resolved
   review, thread `discussion_r3624050282`). 005 documents `jq` as a required prerequisite alongside the
   GitHub CLI for the same reason.
 - **`--jq` runs as a separate `jq -sc` pipeline stage over the fetch's raw stdout, not as a `gh --jq`
-  flag.** This is what lets `my-prs`'s fetch be more than one `gh` call: `-s`/`--slurp` folds however
-  many top-level JSON arrays the fetch printed into one array-of-arrays, and the reduction always opens
-  with `add` to flatten it back to a single array of PRs — for `pr-review`'s single-call fetch this is a
-  no-op (`[[...]] | add == [...]`), so the reduction bodies are unchanged from when they ran as
-  `gh --jq`.
+  flag.** This is what lets a fetch be more than one `gh` call: `-s`/`--slurp` folds however many
+  top-level JSON values the fetch printed into one array. `my-prs`'s reduction opens with `add` to
+  flatten its three PR arrays into one. `pr-review`'s fetch prints an identity object and a PR array,
+  so its reduction selects each by `type` instead.
 - **Only the failure branch's redirect sees `gh`'s stderr.** The success path's `raw=$(...)` captures
   stdout alone; a one-time `gh` warning or `GH_DEBUG` chatter on an otherwise-successful run therefore
   can never leak into the diffed JSON, which would otherwise degrade `json-diff` to a raw-text
   comparison of the polluted string (issue #444 review, finding 5). Stderr is redirected to a temp file
   created with `mktemp` (private, mode 0600, collision-proof — no predictable PID-based path for a
-  shared `/tmp` to pre-seed with a symlink) and removed by an `EXIT` trap rather than an explicit
-  `rm -f` on each branch, so cleanup also survives the `kill -TERM $$` self-signal above and an
-  external `SIGTERM` from `command-poll`'s own timeout escalation (§11.2/§11.7) — a shell with no trap
-  for a given signal still runs its `EXIT` trap for it, per POSIX. `SIGKILL` cannot be trapped by any
-  shell, so that is the one escalation step a stale file can still survive.
+  shared `/tmp` to pre-seed with a symlink) and removed by an `EXIT` trap for ordinary
+  exits, plus an explicit `rm -f` before each `kill -TERM $$` self-signal, because an untrapped signal
+  does not run the `EXIT` trap in most `sh` implementations. An external `SIGTERM` from
+  `command-poll`'s timeout escalation (§11.2/§11.7), or a `SIGKILL`, can still leave the file behind.
 
 #### Follow-up
 
