@@ -5543,8 +5543,9 @@ This monitor has a typo'd timezone.
       'No daemon running — showing persisted state from the last tick.',
     );
     expect(text.stdout).toContain('fires');
+    // UTC, as with a daemon, whatever the reader's time zone (005 §6).
     expect(text.stdout).toMatch(
-      /GMT-0[78]00 \(Pacific (?:Standard|Daylight) Time\) {2}\S+\s+fires {2}\(schedule\)$/m,
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z {2}\S+\s+fires {2}\(schedule\)$/m,
     );
     expect(text.stderr).not.toContain('ENOENT');
 
