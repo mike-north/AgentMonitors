@@ -5401,17 +5401,7 @@ export class AgentMonitorRuntime {
   ): void {
     acc.erroredObservations.push({ monitorId: id, message });
     this.recordDrainedHistory(drainedHistory);
-    try {
-      this.store.recordObservationHistory({
-        monitorId: id,
-        workspacePath,
-        sourceName,
-        result: 'errored',
-        observationData: { error: message },
-      });
-    } catch {
-      /* The retained holds remain authoritative even if diagnostics cannot persist. */
-    }
+    this.recordErroredHistory(id, workspacePath, sourceName, message);
   }
 
   /**
@@ -5936,19 +5926,7 @@ export class AgentMonitorRuntime {
       // The source failure is recorded after any flush, so it stays the
       // newest outcome: progress on held work never reads as a healthy source.
       this.recordDrainedHistory(drainedHistory);
-      try {
-        this.store.recordObservationHistory({
-          monitorId: monitor.id,
-          workspacePath,
-          sourceName,
-          result: 'errored',
-          observationData: {
-            error: message,
-          },
-        });
-      } catch {
-        // best-effort audit — ignore write failures
-      }
+      this.recordErroredHistory(monitor.id, workspacePath, sourceName, message);
       return;
     }
 
@@ -6033,19 +6011,7 @@ export class AgentMonitorRuntime {
       const message = errorMessage(ingestError);
       acc.erroredObservations.push({ monitorId: monitor.id, message });
       this.recordDrainedHistory(drainedHistory);
-      try {
-        this.store.recordObservationHistory({
-          monitorId: monitor.id,
-          workspacePath,
-          sourceName,
-          result: 'errored',
-          observationData: {
-            error: message,
-          },
-        });
-      } catch {
-        // best-effort audit — ignore write failures
-      }
+      this.recordErroredHistory(monitor.id, workspacePath, sourceName, message);
     }
   }
 
@@ -6789,17 +6755,7 @@ export class AgentMonitorRuntime {
       const message = errorMessage(error);
       acc.erroredObservations.push({ monitorId, message });
       this.recordDrainedHistory(drainedHistory);
-      try {
-        this.store.recordObservationHistory({
-          monitorId,
-          workspacePath,
-          sourceName,
-          result: 'errored',
-          observationData: { error: message },
-        });
-      } catch {
-        // Audit is best-effort after the failed admission rolled back.
-      }
+      this.recordErroredHistory(monitorId, workspacePath, sourceName, message);
     }
   }
 
@@ -7057,17 +7013,12 @@ export class AgentMonitorRuntime {
     for (const failure of durable.failures.filter(
       ({ auditError }) => auditError,
     )) {
-      try {
-        this.store.recordObservationHistory({
-          monitorId: monitor.id,
-          workspacePath: options.workspacePath,
-          sourceName: monitor.frontmatter.watch.type,
-          result: 'errored',
-          observationData: { error: failure.message },
-        });
-      } catch {
-        // Audit is best-effort and cannot roll back committed runtime state.
-      }
+      this.recordErroredHistory(
+        monitor.id,
+        options.workspacePath,
+        monitor.frontmatter.watch.type,
+        failure.message,
+      );
     }
 
     // Every event/projection/snapshot is committed before optional async work.
@@ -7106,17 +7057,12 @@ export class AgentMonitorRuntime {
         materialized.projectedSessionIds,
       );
     } catch (error) {
-      try {
-        this.store.recordObservationHistory({
-          monitorId: materialized.monitor.id,
-          workspacePath,
-          sourceName: materialized.monitor.frontmatter.watch.type,
-          result: 'errored',
-          observationData: { error: errorMessage(error) },
-        });
-      } catch {
-        // A diagnostic failure cannot undo already committed accepted work.
-      }
+      this.recordErroredHistory(
+        materialized.monitor.id,
+        workspacePath,
+        materialized.monitor.frontmatter.watch.type,
+        errorMessage(error),
+      );
     }
   }
 
@@ -7587,17 +7533,12 @@ export class AgentMonitorRuntime {
     } catch (error) {
       if (ownsWatch()) {
         const message = errorMessage(error);
-        try {
-          this.store.recordObservationHistory({
-            monitorId: monitor.id,
-            workspacePath,
-            sourceName: monitor.frontmatter.watch.type,
-            result: 'errored',
-            observationData: { error: message },
-          });
-        } catch {
-          // Reporting failure cannot turn rolled-back admission into success.
-        }
+        this.recordErroredHistory(
+          monitor.id,
+          workspacePath,
+          monitor.frontmatter.watch.type,
+          message,
+        );
         onError?.(
           monitor.id,
           error instanceof Error ? error : new Error(message),

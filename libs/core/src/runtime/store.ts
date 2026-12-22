@@ -20,6 +20,7 @@ import {
   or,
   sql,
   type AnyColumn,
+  type SQL,
 } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
@@ -345,9 +346,7 @@ function materializationRetryKey(
 ) {
   return and(
     eq(materializationRetryOutbox.monitorId, monitorId),
-    workspacePath === null
-      ? isNull(materializationRetryOutbox.workspacePath)
-      : eq(materializationRetryOutbox.workspacePath, workspacePath),
+    exactWorkspace(materializationRetryOutbox.workspacePath, workspacePath),
   );
 }
 
@@ -483,10 +482,26 @@ function deliveryStateForRow(
 function monitorStateKey(monitorId: string, workspacePath: string | null) {
   return and(
     eq(monitorState.monitorId, monitorId),
-    workspacePath == null
-      ? isNull(monitorState.workspacePath)
-      : eq(monitorState.workspacePath, workspacePath),
+    exactWorkspace(monitorState.workspacePath, workspacePath),
   );
+}
+
+/** Only rows of this workspace, or only global rows when there is none. */
+function exactWorkspace(
+  column: AnyColumn,
+  workspacePath: string | null | undefined,
+): SQL {
+  return workspacePath == null ? isNull(column) : eq(column, workspacePath);
+}
+
+/** Rows of this workspace and global rows, or only global rows when there is none. */
+function workspaceOrGlobal(
+  column: AnyColumn,
+  workspacePath: string | null | undefined,
+): SQL | undefined {
+  return workspacePath == null
+    ? isNull(column)
+    : or(eq(column, workspacePath), isNull(column));
 }
 
 function eventWorkspaceCondition(workspacePath?: string | null) {
@@ -1130,12 +1145,7 @@ export class RuntimeStore {
         and(
           eq(agentSessions.status, 'active'),
           eq(agentSessions.hostProcessKind, 'identified'),
-          workspacePath == null
-            ? isNull(agentSessions.workspacePath)
-            : or(
-                eq(agentSessions.workspacePath, workspacePath),
-                isNull(agentSessions.workspacePath),
-              ),
+          workspaceOrGlobal(agentSessions.workspacePath, workspacePath),
         ),
       )
       .all()
@@ -1157,12 +1167,7 @@ export class RuntimeStore {
         and(
           eq(agentSessions.status, 'suspended'),
           lte(agentSessions.suspensionExpiresAt, now),
-          workspacePath == null
-            ? isNull(agentSessions.workspacePath)
-            : or(
-                eq(agentSessions.workspacePath, workspacePath),
-                isNull(agentSessions.workspacePath),
-              ),
+          workspaceOrGlobal(agentSessions.workspacePath, workspacePath),
         ),
       )
       .all()
@@ -1319,12 +1324,7 @@ export class RuntimeStore {
         and(
           eq(ephemeralMonitors.status, 'active'),
           eq(agentSessions.status, 'active'),
-          workspacePath == null
-            ? isNull(ephemeralMonitors.workspacePath)
-            : or(
-                eq(ephemeralMonitors.workspacePath, workspacePath),
-                isNull(ephemeralMonitors.workspacePath),
-              ),
+          workspaceOrGlobal(ephemeralMonitors.workspacePath, workspacePath),
         ),
       )
       .orderBy(asc(ephemeralMonitors.createdAt))
@@ -1424,12 +1424,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(agentSessions.status, 'active'),
-          workspacePath == null
-            ? isNull(agentSessions.workspacePath)
-            : or(
-                eq(agentSessions.workspacePath, workspacePath),
-                isNull(agentSessions.workspacePath),
-              ),
+          workspaceOrGlobal(agentSessions.workspacePath, workspacePath),
           lte(agentSessions.lastActiveAt, staleBefore),
           // Exempt a session that declared a watch within the dormancy window:
           // an active ephemeral monitor with `created_at > staleBefore` means the
@@ -1690,9 +1685,10 @@ export class RuntimeStore {
         : undefined,
       query.workspacePath === undefined
         ? undefined
-        : query.workspacePath === null
-          ? isNull(materializationRetryOutbox.workspacePath)
-          : eq(materializationRetryOutbox.workspacePath, query.workspacePath),
+        : exactWorkspace(
+            materializationRetryOutbox.workspacePath,
+            query.workspacePath,
+          ),
       query.status
         ? eq(materializationRetryOutbox.status, query.status)
         : undefined,
@@ -1757,9 +1753,7 @@ export class RuntimeStore {
       .selectDistinct({ monitorId: materializationRetryOutbox.monitorId })
       .from(materializationRetryOutbox)
       .where(
-        workspacePath === null
-          ? isNull(materializationRetryOutbox.workspacePath)
-          : eq(materializationRetryOutbox.workspacePath, workspacePath),
+        exactWorkspace(materializationRetryOutbox.workspacePath, workspacePath),
       )
       .orderBy(asc(materializationRetryOutbox.monitorId))
       .all()
@@ -2889,9 +2883,7 @@ export class RuntimeStore {
         and(
           eq(monitorSnapshots.monitorId, monitorId),
           eq(monitorSnapshots.objectKey, objectKey),
-          workspacePath == null
-            ? isNull(monitorSnapshots.workspacePath)
-            : eq(monitorSnapshots.workspacePath, workspacePath),
+          exactWorkspace(monitorSnapshots.workspacePath, workspacePath),
         ),
       )
       // The predecessor is the last retained materialization, independent of
@@ -2936,9 +2928,7 @@ export class RuntimeStore {
           eq(sessionObjectCursor.sessionId, sessionId),
           eq(sessionObjectCursor.monitorId, monitorId),
           eq(sessionObjectCursor.objectKey, objectKey),
-          workspacePath == null
-            ? isNull(sessionObjectCursor.workspacePath)
-            : eq(sessionObjectCursor.workspacePath, workspacePath),
+          exactWorkspace(sessionObjectCursor.workspacePath, workspacePath),
         ),
       )
       .get();
@@ -3043,9 +3033,7 @@ export class RuntimeStore {
         eq(sessionObjectCursor.sessionId, input.sessionId),
         eq(sessionObjectCursor.monitorId, input.monitorId),
         eq(sessionObjectCursor.objectKey, input.objectKey),
-        input.workspacePath == null
-          ? isNull(sessionObjectCursor.workspacePath)
-          : eq(sessionObjectCursor.workspacePath, input.workspacePath),
+        exactWorkspace(sessionObjectCursor.workspacePath, input.workspacePath),
       );
       // The stored position is a copy of the baseline event's position. A writer
       // that predates the position columns can move the cursor without updating
@@ -3487,13 +3475,10 @@ export class RuntimeStore {
     workspacePath: string | null,
     currentFingerprint: string,
   ): string[] {
-    const workspaceCondition =
-      workspacePath === null
-        ? isNull(monitorEvents.workspacePath)
-        : or(
-            eq(monitorEvents.workspacePath, workspacePath),
-            isNull(monitorEvents.workspacePath),
-          );
+    const workspaceCondition = workspaceOrGlobal(
+      monitorEvents.workspacePath,
+      workspacePath,
+    );
     return asInternalDb(this.db)
       .selectDistinct({ id: monitorEvents.id })
       .from(monitorEvents)
@@ -3596,14 +3581,7 @@ export class RuntimeStore {
     return asInternalDb(this.db)
       .select()
       .from(agentSessions)
-      .where(
-        workspacePath == null
-          ? isNull(agentSessions.workspacePath)
-          : or(
-              eq(agentSessions.workspacePath, workspacePath),
-              isNull(agentSessions.workspacePath),
-            ),
-      )
+      .where(workspaceOrGlobal(agentSessions.workspacePath, workspacePath))
       .orderBy(asc(agentSessions.createdAt))
       .all()
       .map(rowToSession);
@@ -3821,9 +3799,7 @@ export class RuntimeStore {
     ];
     if (input.workspacePath !== undefined) {
       conditions.push(
-        input.workspacePath === null
-          ? isNull(monitorEvents.workspacePath)
-          : eq(monitorEvents.workspacePath, input.workspacePath),
+        exactWorkspace(monitorEvents.workspacePath, input.workspacePath),
       );
     }
     const removedEventIds = db
@@ -3885,13 +3861,10 @@ export class RuntimeStore {
         inIdList(sessionObjectCursor.sessionId, affectedSessionIds),
       ];
       if (input.workspacePath !== undefined) {
-        const workspaceCondition =
-          input.workspacePath === null
-            ? isNull(sessionObjectCursor.workspacePath)
-            : or(
-                eq(sessionObjectCursor.workspacePath, input.workspacePath),
-                isNull(sessionObjectCursor.workspacePath),
-              );
+        const workspaceCondition = workspaceOrGlobal(
+          sessionObjectCursor.workspacePath,
+          input.workspacePath,
+        );
         if (workspaceCondition) cursorConditions.push(workspaceCondition);
       }
       db.delete(sessionObjectCursor)
@@ -3922,9 +3895,7 @@ export class RuntimeStore {
         and(
           eq(objectEventSuppressions.monitorId, input.monitorId),
           eq(objectEventSuppressions.objectKey, input.objectKey),
-          workspacePath === null
-            ? isNull(objectEventSuppressions.workspacePath)
-            : eq(objectEventSuppressions.workspacePath, workspacePath),
+          exactWorkspace(objectEventSuppressions.workspacePath, workspacePath),
         ),
       )
       .run();
