@@ -193,7 +193,7 @@ Rules for the derived-facts step:
   so a tick is reproducible and testable with a fixed clock.
 - **Author-declared.** Which facts to compute, and their thresholds (the "soon" horizon, the urgency
   proximity bound), are author configuration, not built-in policy — the rule set is part of the
-  monitor definition's Shape declaration ([001 §5.1](./001-monitor-definition.md#51-shape-declaration-target)).
+  monitor definition's Shape declaration ([001 §5.1](./001-monitor-definition.md#51-shape-declaration-current)).
   A monitor that declares no derived facts gets none; this stage is **optional**.
 - **Runs before Diff (and before Pace).** Derived facts are computed on the **shared** snapshot and
   baked into the rendered artifact (§1.1.5) **before** the per-recipient Diff, so that a fact
@@ -288,7 +288,7 @@ Rules for the render-then-diff step:
 > Formalizes a resolved decision from the monitoring capability study
 > ([`docs/product/monitoring-capability-exercises.md`](../product/monitoring-capability-exercises.md)
 > §S5 item 5, §S2 areas C/G, E5/E8; ledger row **C46**). The authoring field is specified in
-> [001 §5.2](./001-monitor-definition.md#52-payload-form-target); this section specifies its runtime
+> [001 §5.2](./001-monitor-definition.md#52-payload-form-current); this section specifies its runtime
 > meaning. It does not contradict any _current_ rule: today every monitor effectively delivers a
 > `rendered`/`prose` payload (the textual diff + monitor body); the declared form generalizes that.
 >
@@ -316,7 +316,7 @@ hands the recipient. The four forms are:
 Rules for the payload-form step:
 
 - **Form is author-declared, not inferred.** The form is part of the monitor definition
-  ([001 §5.2](./001-monitor-definition.md#52-payload-form-target)); the runtime does not guess it from
+  ([001 §5.2](./001-monitor-definition.md#52-payload-form-current)); the runtime does not guess it from
   the source. Omitting it preserves today's behavior (a `rendered`/`prose` textual delivery).
 - **`prose` ⇒ Interpret may run; the other forms may skip it.** `structured`, `artifact`, and
   `rendered` are deterministic-floor forms that do **not** require the Interpret stage. `prose` is the
@@ -352,7 +352,7 @@ Rules for the payload-form step:
 >
 > **Test implication.** A monitor declaring `payload: structured` with a `jq` projection, evaluated
 > against a fixed shaped snapshot, yields exactly the projected fields (and a malformed transform
-> fails validation, [001 §5.2](./001-monitor-definition.md#52-payload-form-target)); the same snapshot
+> fails validation, [001 §5.2](./001-monitor-definition.md#52-payload-form-current)); the same snapshot
 > under `payload: rendered` with `shape.render: rendered` yields the §1.1.5 text artifact instead.
 
 ### 1.1.7 Baseline strategy: per-recipient Diff semantics (_current_)
@@ -523,7 +523,7 @@ this degenerate case (no intermediate steps to collapse).
 > agentic reading of the **per-recipient delta** that runs **after** the per-recipient Diff and before
 > Deliver, on the **per-recipient** (right) side of the seam
 > ([§1.1.2](#112-the-shared--per-recipient-seam)). It is invoked **only** when the author declares
-> `payload.form: prose` ([001 §5.2](./001-monitor-definition.md#52-payload-form-target),
+> `payload.form: prose` ([001 §5.2](./001-monitor-definition.md#52-payload-form-current),
 > [§1.1.6](#116-author-declared-payload-form)); the other three forms skip it. The stage is disabled
 > unless an `InterpretAdapter` is injected into `AgentMonitorRuntime`, so the default (no adapter)
 > behavior is the degenerate, fully-backward-compatible case. The `agentmonitors` CLI and daemon
@@ -4639,7 +4639,8 @@ An audit trail of each due monitor's outcome per tick. For every evaluated monit
   An unavailable `incoming-changes` repository/ref uses this existing source-error path (003 §6.5,
   decision #555, Refs #305). Source state, notify state and `lastObservationAt` remain unchanged,
   including across reopening the store, except that held notify work still flushes on its own
-  timing (§2.6). Once due, rejection is retried on each daemon tick; #559 tracks that retry cost.
+  timing (§2.6). The attempt still consumes its cadence slot (§2.1), so the source is tried again
+  when it is next due, not on each daemon tick.
   Other monitors continue, and already-materialized events remain deliverable.
 
 - `rebaselined` — the source advanced its persisted baseline to the current point but could not compute a delta (e.g. a force-pushed or gc'd prior ref). The source returned zero observations and set `ObservationResult.outcome: 'rebaselined'`; the runtime maps this to `rebaselined` rather than `no-change`. The runtime enforces the zero-observation invariant: `rebaselined` is recorded **only** when the tick emitted nothing **and** returned zero observations — if a source sets the diagnostic while also returning observations (which are then held/suppressed), the tick is recorded as `suppressed`, not `rebaselined`. This outcome is distinct from `no-change` (genuinely nothing changed) and from `errored` (the source threw). `observationData` is `{ observed: 0, emitted: 0 }`.

@@ -54,8 +54,8 @@ not strand suppression cleanup or hook refresh. Covered by
 malformed CEL predicate in `shape.derive.when`, a `payload.transform` under any `form` other than
 `structured`, a malformed `jq` or `cel` expression, and an unknown `form`, `language`, or
 `encoding` value
-([001 §5.1](./001-monitor-definition.md#51-shape-declaration-target),
-[001 §5.2](./001-monitor-definition.md#52-payload-form-target)).
+([001 §5.1](./001-monitor-definition.md#51-shape-declaration-current),
+[001 §5.2](./001-monitor-definition.md#52-payload-form-current)).
 
 > **Target extension (not yet implemented).** `validate` will additionally reject a
 > `shape.derive.when` CEL predicate that references symbols outside `(snapshot, now)`.

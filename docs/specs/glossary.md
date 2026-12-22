@@ -31,7 +31,7 @@ is authoritative; this page is a quick index, not the contract.
   `prose | structured | artifact | rendered`. `prose` invokes the optional Interpret stage; the
   others are deterministic-floor forms. `structured` is produced by a turnkey declarative **jq/CEL**
   transform over the canonical JSON form of the shaped snapshot.
-  [001 §5.2](./001-monitor-definition.md#52-payload-form-target),
+  [001 §5.2](./001-monitor-definition.md#52-payload-form-current),
   [002 §1.1.6](./002-runtime-delivery.md#116-author-declared-payload-form). (capability C46)
 
 ## Sources & observation

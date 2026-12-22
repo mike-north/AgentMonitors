@@ -2085,7 +2085,7 @@ silently become a local-only status check when the author's intent is upstream b
 
 > **Status: current — shipped** (issue #444). Scaffolded by
 > `agentmonitors init --type pr-review` and `--type my-prs`; see
-> [005 §2](./005-cli-reference.md#2-init--scaffold-a-monitor).
+> [005 §2](./005-cli-reference.md#2-init--bootstrap-the-project-or-scaffold-a-monitor).
 
 Pull-request alerting has two distinct audiences, and conflating them produces a monitor that is
 wrong for both:

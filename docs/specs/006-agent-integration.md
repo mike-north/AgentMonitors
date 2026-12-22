@@ -836,7 +836,7 @@ When handled, acknowledge: agentmonitors events ack --session <id> --socket <pat
 BLOCKER).** `agentmonitors events ack --session <id>` with no `--event-ids` acknowledges **every**
 unread event for the session, across every urgency band. A capped high-urgency delivery genuinely
 defers some events beyond what fits under the 4000-char cap (§5.1) — they stay pending and re-deliver
-at the next context event ([§5.5](#55-unread-recoverability-truncation-and-partial-delivery)) — and a
+at the next context event ([§5.5](#55-unread-recoverability--cap-bounded-redelivery-truncation-never-loses-an-event)) — and a
 `post-compact` recap's own `events` array is only its rendered slice (up to 10, [002
 §9.4](./002-runtime-delivery.md#94-recap)) of the recap candidates. A compliant agent that ran the blanket instruction after handling only what it was shown
 would silently acknowledge — and thereby permanently drop from ordinary redelivery — events it never

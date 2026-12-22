@@ -123,8 +123,8 @@ Each monitor frontmatter object **MUST** contain:
 | `watch`             | object   | yes      | Intent-first observation config: `type` names the source; remaining keys are per-source config                                           |
 | `urgency`           | string   | no       | A level (`low`/`normal`/`high`) **or** an authored band `lo..hi` (see [§3.2](#32-urgency)); **defaults to `normal`** when omitted        |
 | `notify`            | object   | no       | Explicit debounce/throttle policy                                                                                                        |
-| `shape`             | object   | no       | Deterministic Shape declaration: derived facts + render (see [§5.1](#51-shape-declaration-target))                                       |
-| `payload`           | object   | no       | Author-declared payload form + transform (see [§5.2](#52-payload-form-target))                                                           |
+| `shape`             | object   | no       | Deterministic Shape declaration: derived facts + render (see [§5.1](#51-shape-declaration-current))                                       |
+| `payload`           | object   | no       | Author-declared payload form + transform (see [§5.2](#52-payload-form-current))                                                           |
 | `baseline-strategy` | string   | no       | How the per-recipient Diff spans a catch-up span — `net` (default) or `incremental` (see [§3.7](#37-baseline-strategy-current))          |
 | `cadence`           | object   | no       | Observation interval or cron schedule, shared across source types (see §3.1)                                                             |
 | `wake-on-delivery`  | boolean  | no       | Current authoring and event permission; defaults to `false`. Idle wake behavior remains target (see [§3.8](#38-wake-on-delivery-target)) |
@@ -398,7 +398,7 @@ The stored value is the trimmed body — leading and trailing whitespace are rem
 
 > Verified: `libs/core/src/parser/parse-monitor.ts` — `parseMonitor()` sets `instructions: parsed.content.trim()`; `libs/core/src/schema/types.ts` — `MonitorDefinition.instructions` is a `string` with no minimum length, so the empty string is valid.
 
-### 5.1 Shape declaration (target)
+### 5.1 Shape declaration (current)
 
 > **Status: current (G15).** This section is **current** behavior. The `shape` frontmatter field
 > declares Shape behavior; the schema below is the authoring surface for the deterministic **Shape**
@@ -470,7 +470,7 @@ Authoring rules:
 > code, only declarative predicates. The recipient reads _"urgent, due soon"_ rather than a raw
 > timestamp it must subtract `now` from.
 
-### 5.2 Payload form (target)
+### 5.2 Payload form (current)
 
 > **Status: current (G15).** This section is **current** behavior. The `payload` frontmatter field
 > declares a payload form; its runtime meaning is specified in

@@ -221,7 +221,7 @@ Interpret → Deliver → [React]`:
 > exactly one added `revealed` line), `libs/core/src/runtime/transform.test.ts` (jq projection, cel
 > gate, malformed-transform rejection), `libs/core/src/runtime/shape-stage.test.ts` (the same
 > end-to-end through a runtime tick), and `libs/core/src/schema/monitor-schema.test.ts`. See
-> [001 §5.1–§5.2](./001-monitor-definition.md#51-shape-declaration-target),
+> [001 §5.1–§5.2](./001-monitor-definition.md#51-shape-declaration-current),
 > [002 §1.1.4–§1.1.6](./002-runtime-delivery.md#114-shape-deterministic-derived-facts),
 > [003 §2.7](./003-source-plugins.md), and [spec-changelog.md](./spec-changelog.md). The optional
 > Interpret stage that `payload: prose` invokes shipped as G14 (above).
