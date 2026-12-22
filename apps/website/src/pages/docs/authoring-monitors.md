@@ -282,7 +282,9 @@ When the monitor omits cadence, the source supplies the default interval. `file-
 `command-poll`, and `incoming-changes` check every 30 seconds. `api-poll` and bare `schedule`
 monitors run every five minutes. Existing `watch.interval` settings and legacy `schedule`
 definitions still work: `watch.cron` and `watch.timezone` on a `schedule` monitor are still
-accepted, and if a monitor also has a `cadence` block, `cadence` wins.
+accepted, and if a monitor also has a `cadence` block, `cadence` wins. When you move a legacy
+`watch.cron` into `cadence`, check any stepped range: `cadence` counts steps from the start of the
+range, so `10-50/15` fires at minutes 10, 25 and 40 instead of 15, 30 and 45.
 
 ### `schedule`
 

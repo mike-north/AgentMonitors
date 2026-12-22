@@ -375,6 +375,37 @@ the reachability ping). Exits `0` only when every check passes.
 
 ---
 
+## `verify` — prove a monitor delivers end-to-end
+
+```bash
+agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
+                     [--manual | --trigger-cmd <shell>]
+                     [--use-workspace-daemon] [--timeout-ms <ms>] [--format <text|json>]
+```
+
+| Flag                     | Default                        | Description                                                       |
+| ------------------------ | ------------------------------ | ----------------------------------------------------------------- |
+| `[monitor]`              | the only monitor, if exactly 1 | Monitor id to verify                                              |
+| `--dir <path>`           | `<workspace>/.claude/monitors` | Directory containing monitor definitions                          |
+| `--workspace <path>`     | current working dir            | Workspace path                                                    |
+| `--manual`               | off                            | Wait while you make the change yourself (does not read stdin)     |
+| `--trigger-cmd <shell>`  | off                            | Run this command to cause the change; its effects are not undone  |
+| `--use-workspace-daemon` | off                            | Use the workspace daemon and leave it running                     |
+| `--timeout-ms <ms>`      | derived from the monitor       | Detection budget after the trigger                                |
+| `--format <format>`      | `text`                         | `text`, `json`                                                    |
+
+```bash
+agentmonitors verify config-watch
+```
+
+Boots a temporary daemon, registers a throwaway session, causes a change, and confirms that it is
+delivered. Only `file-fingerprint` monitors can be triggered automatically; for other sources use
+`--trigger-cmd` or `--manual`. Because the daemon is isolated by default, your workspace's own
+history is unchanged. Prints **PASS** with the delivered text, or **FAIL** naming the stage that
+failed, and exits non-zero on failure.
+
+---
+
 ## `session` — manage agent sessions
 
 All subcommands route through the daemon socket except `start`/`end`, which lazy-boot the daemon.
@@ -553,7 +584,7 @@ for how to interpret its output.
 means either nothing is pending or the invocation is misconfigured — indistinguishable without
 `--debug`, which writes the difference to stderr (session resolution, workspace/socket state,
 pending-event counts by urgency, and *why* anything isn't deliverable yet: `settle-window`,
-`already-claimed`, `reserved-in-flight`, or `deferred-by-cap`). Stdout never changes:
+`no-new-work`, `reserved-in-flight`, or `deferred-by-cap`). Stdout never changes:
 
 ```bash
 printf '{"session_id":"claude-abc123","cwd":"%s","hook_event_name":"UserPromptSubmit"}' "$PWD" \

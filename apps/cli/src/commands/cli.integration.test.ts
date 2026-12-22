@@ -999,11 +999,18 @@ describe('init', () => {
       'utf8',
     );
     expect(content).toContain(
-      "watch:\n  type: schedule\ncadence:\n  cron: '0 9 * * 1-5'\n  timezone: UTC\n",
+      "cadence:\n  cron: '0 9 * * 1-5'\n  timezone: UTC\n",
     );
     const validated = run(['validate', monitorsDir], dir);
     expect(validated.exitCode).toBe(0);
     expect(validated.stdout).toContain('Valid monitors: 1');
+    // The source no longer sees the cron, so the label keeps the title useful.
+    const tested = run(
+      ['monitor', 'test', path.join(monitorsDir, 'nightly', 'MONITOR.md')],
+      dir,
+    );
+    expect(tested.exitCode).toBe(0);
+    expect(tested.stdout).toContain('Weekdays at 09:00 UTC');
   });
 
   // Issue #330 AC1: each --type's watch block is a correct, minimal,
@@ -10300,7 +10307,7 @@ describe('plugin hooks.json config-drift UAT', () => {
       expect(parsed.hookSpecificOutput.hookEventName).toBe('SessionStart');
       // ...and carry the actionable install hint.
       expect(parsed.hookSpecificOutput.additionalContext).toContain(
-        'npm i -g @agentmonitors/cli',
+        'npm i -g agentmonitors',
       );
     } finally {
       rmSync(emptyPathDir, { recursive: true, force: true });

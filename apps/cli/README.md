@@ -38,18 +38,20 @@ urgency: high
 A config file changed. Review the diff and check whether the build is affected.
 ```
 
-Then prove that a change reaches an agent session, and check the workspace:
+Then prove that a change reaches an agent session, start the workspace daemon, and check the
+workspace:
 
 ```sh
 agentmonitors verify config-watch     # prints PASS or FAIL; takes about a minute
+agentmonitors daemon run --detach     # stops after 5 minutes with no agent session
+sleep 5                               # give it time for the first check
 agentmonitors doctor
 ```
 
-`verify` runs its own temporary daemon and writes a scratch file under `config/`. Because that daemon
-is separate, `doctor` still reports your monitor as `never observed` until your workspace daemon
-runs: it starts when a Claude Code session opens with the
-[plugin](https://agentmonitors.io/docs/agent-integration) installed, or with
-`agentmonitors daemon run`.
+`verify` runs its own temporary daemon and writes a scratch file under `config/`, so `doctor` needs
+the workspace daemon to have run. With the
+[plugin](https://agentmonitors.io/docs/agent-integration) installed, opening a Claude Code session
+starts that daemon for you.
 
 ## Documentation
 
