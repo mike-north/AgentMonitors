@@ -673,8 +673,8 @@ you wait.
 *workspace's own* socket — falling back to the shared global default only when the workspace isn't
 enabled — so neither ever resolves this recipe's throwaway `$SOCKET` (both still honor
 `AGENTMONITORS_DB` if it's set in their environment). Running plain `agentmonitors doctor` right
-after a successful run of this recipe is expected to still report the monitor "never observed" or
-the daemon unreachable — that's a different daemon than the one `doctor` resolved, not a
+after a successful run of this recipe is expected to still report the monitor "pending first
+observation" (or "never observed") or the daemon unreachable — that's a different daemon than the one `doctor` resolved, not a
 regression. To check the setup a real agent session would actually use, start a daemon on the
 workspace's own socket (`agentmonitors daemon run` — no `--socket`) or open a live session, then
 re-run `doctor`.

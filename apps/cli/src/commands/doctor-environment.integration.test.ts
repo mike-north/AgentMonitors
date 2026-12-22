@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  cpSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -64,6 +65,94 @@ it('prints environment evidence and structured findings from the built CLI', ({
     ]),
   });
 });
+
+it('accepts the published launcher and flags one that runs another CLI (issue #841)', ({
+  onTestFinished,
+}) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'doctor-launcher-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
+  const published = path.resolve(import.meta.dirname, '../../../agentmonitors');
+  // The global install layout: PATH symlinks to the launcher package, which
+  // resolves @agentmonitors/cli from its own node_modules.
+  const install = (name: string) => {
+    const launcher = path.join(root, name, 'lib/node_modules/agentmonitors');
+    mkdirSync(path.join(launcher, 'node_modules/@agentmonitors'), {
+      recursive: true,
+    });
+    cpSync(path.join(published, 'bin'), path.join(launcher, 'bin'), {
+      recursive: true,
+    });
+    cpSync(
+      path.join(published, 'package.json'),
+      path.join(launcher, 'package.json'),
+    );
+    const bin = path.join(root, name, 'bin');
+    mkdirSync(bin);
+    symlinkSync(
+      path.join(launcher, 'bin/agentmonitors.cjs'),
+      path.join(bin, 'agentmonitors'),
+    );
+    return {
+      bin,
+      dependency: path.join(launcher, 'node_modules/@agentmonitors/cli'),
+    };
+  };
+  const matching = install('matching');
+  symlinkSync(path.resolve(import.meta.dirname, '../..'), matching.dependency);
+  const other = install('other');
+  mkdirSync(path.join(other.dependency, 'dist'), { recursive: true });
+  writeFileSync(path.join(other.dependency, 'dist/index.cjs'), '');
+  const findings = (bin: string) => {
+    const result = spawnSync(
+      process.execPath,
+      [cli, 'doctor', '--workspace', root, '--json'],
+      {
+        cwd: root,
+        env: { ...process.env, PATH: bin, HOME: root, XDG_DATA_HOME: root },
+        encoding: 'utf8',
+      },
+    );
+    const payload = JSON.parse(result.stdout) as {
+      environment: { findings: { code: string; detail: string }[] };
+    };
+    return payload.environment.findings.filter(
+      ({ code }) => code === 'binary-wrapper',
+    );
+  };
+
+  // A shell wrapper that execs the published launcher is judged the same way.
+  const wrap = (name: string) => {
+    const bin = path.join(root, `${name}-shell`);
+    mkdirSync(bin);
+    const entry = path.join(
+      root,
+      name,
+      'lib/node_modules/agentmonitors/bin/agentmonitors.cjs',
+    );
+    writeFileSync(
+      path.join(bin, 'agentmonitors'),
+      `#!/bin/sh\nexec "${process.execPath}" "${entry}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    return bin;
+  };
+
+  expect(findings(matching.bin)).toEqual([]);
+  expect(findings(wrap('matching'))).toEqual([]);
+  expect(findings(wrap('other'))).toEqual([
+    expect.objectContaining({
+      detail: expect.stringContaining('which runs'),
+    }),
+  ]);
+  expect(findings(other.bin)).toEqual([
+    expect.objectContaining({
+      detail: expect.stringContaining(
+        path.join('other', 'lib/node_modules/agentmonitors/node_modules'),
+      ),
+    }),
+  ]);
+}, 30_000);
 
 it('diagnoses an uncreatable data root without creating state (issue #799)', ({
   onTestFinished,

@@ -441,6 +441,31 @@ export async function observeFileFingerprint(
   };
 }
 
+/**
+ * Whether a monitor's `watch` scope currently matches at least one file, under
+ * the same `cwd`, `ignore` and directory rules as observation. No file is read,
+ * so authoring checks can ask this without sampling the matched set.
+ * @param config - The monitor's `watch` scope, as for `observe()`.
+ * @param workspacePath - The workspace root relative globs resolve against.
+ * @public
+ */
+export async function hasFileFingerprintMatches(
+  config: Record<string, unknown>,
+  workspacePath?: string,
+): Promise<boolean> {
+  const { globs, ignore, cwd } = parseScopeConfig(config);
+  const globCwd = resolveGlobCwd(cwd, workspacePath);
+  const ignored = new Set(
+    ignore.flatMap((pattern) => expandGlob(pattern, globCwd)),
+  );
+  for (const pattern of globs) {
+    for (const filePath of expandGlob(pattern, globCwd)) {
+      if (!ignored.has(filePath) && !(await isDirectory(filePath))) return true;
+    }
+  }
+  return false;
+}
+
 const source: ObservationSource = {
   name: 'file-fingerprint',
   defaultPollMs: 30_000,

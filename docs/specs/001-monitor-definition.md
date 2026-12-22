@@ -101,7 +101,8 @@ The scanner discovers monitors using two glob passes relative to the supplied ba
 
 1. **Folder monitors**: `**/MONITOR.md`, then excluding any match at depth-0 — a folder monitor is
    `<id>/MONITOR.md` (at least one directory deep, the folder name being the id). A bare
-   `<monitors-root>/MONITOR.md` is **not** a valid monitor and is ignored.
+   `<monitors-root>/MONITOR.md` is **not** a valid monitor and is ignored by the runtime;
+   `validate` and `scan` diagnose it ([005 §3](./005-cli-reference.md#3-validate--validate-monitor-files)).
 2. **Flat monitors**: `*.md` at depth-1 only, excluding any file named `MONITOR.md` — resolves to
    flat-form monitors. Markdown assets nested inside a folder monitor's directory are intentionally
    **not** treated as monitors.
