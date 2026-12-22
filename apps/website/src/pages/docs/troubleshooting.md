@@ -162,7 +162,8 @@ agentmonitors daemon status --socket <socket-from-agentmonitors.local.md>
 # Daemon running: no
 ```
 
-The fix is simply the next `session start` call.
+The fix is simply the next `session start` call. To keep a daemon running between sessions, see
+[Persistent daemon](/docs/persistent-daemon).
 
 **2. The settle window delays delivery — it doesn't skip it.** `high` urgency defaults to a 15 s
 debounce settle; a monitor's own `notify.settle-for` can be longer still. A change that landed
