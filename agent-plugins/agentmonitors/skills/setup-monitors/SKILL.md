@@ -20,7 +20,7 @@ Monitoring needs two project-local pieces:
 Run `agentmonitors --help`. If it fails, tell the user to install the CLI:
 
 ```bash
-npm i -g @agentmonitors/cli
+npm i -g agentmonitors
 ```
 
 ## Enable The Project
@@ -76,7 +76,7 @@ agentmonitors init api-health --type api-poll --dir .claude/monitors
 | Local files changed, created, deleted, or descoped | `file-fingerprint` | `globs`; optional `cwd` |
 | HTTP response/status changed | `api-poll` | `url`; optional `method`, `headers`, `auth`, `change-detection`, `interval` |
 | Output of a command/script changed (e.g. `git status`, a CLI health check, a script's JSON) | `command-poll` | `command` (argv array); optional `interval`, `change-detection`, `cwd`, `env`, `timeout` |
-| Time-based reminder or recurring check | `schedule` | `cron`; optional `timezone`, `label` |
+| Time-based reminder or recurring check | `schedule` | top-level `cadence.cron`; optional `cadence.timezone`, `watch.label` |
 | Git ref advances touching paths | `incoming-changes` | `paths`; optional `cwd`, `branch`, `interval` |
 
 If no shipped source fits, say it is not monitorable yet.
@@ -298,7 +298,8 @@ and the event arrives.
 ```bash
 # Step 3: set a cron that fires in the next ~1 minute while testing.
 # In MONITOR.md frontmatter, set e.g.:
-#   cron: '* * * * *'  # every minute
+#   cadence:
+#     cron: '* * * * *'  # every minute
 # Restore the intended cron after verification.
 # Or use agentmonitors monitor test to confirm the cron parses correctly.
 agentmonitors monitor test .claude/monitors/<id>/MONITOR.md

@@ -983,6 +983,29 @@ describe('init', () => {
     expect(result.stderr).toBe('');
   });
 
+  // Issue #836: the scaffold uses the documented cadence placement
+  // (001 §3.1), and the runtime schedules from it.
+  it('schedule scaffold puts cron and timezone under cadence', () => {
+    const dir = path.join(tempDir, 'init-schedule-cadence');
+    const monitorsDir = path.join(dir, '.claude', 'monitors');
+    mkdirSync(dir, { recursive: true });
+    const created = run(
+      ['init', 'nightly', '--dir', monitorsDir, '--type', 'schedule'],
+      dir,
+    );
+    expect(created.exitCode).toBe(0);
+    const content = readFileSync(
+      path.join(monitorsDir, 'nightly', 'MONITOR.md'),
+      'utf8',
+    );
+    expect(content).toContain(
+      "watch:\n  type: schedule\ncadence:\n  cron: '0 9 * * 1-5'\n  timezone: UTC\n",
+    );
+    const validated = run(['validate', monitorsDir], dir);
+    expect(validated.exitCode).toBe(0);
+    expect(validated.stdout).toContain('Valid monitors: 1');
+  });
+
   // Issue #330 AC1: each --type's watch block is a correct, minimal,
   // source-appropriate example (per skill.md Phase 3's per-source table) with
   // no cross-type leftovers — e.g. a command-poll scaffold must not carry a

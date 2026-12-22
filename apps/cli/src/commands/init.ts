@@ -819,6 +819,7 @@ monitor again.
 name: My scheduled monitor
 watch:
   type: schedule
+cadence:
   cron: '0 9 * * 1-5'
   timezone: UTC
 urgency: normal
