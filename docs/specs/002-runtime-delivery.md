@@ -1067,6 +1067,12 @@ detected; the next poll is then late by at most the step, which is shorter than 
 `runtime/clock-step-back.test.ts` checks each row, including a restart after the step and that an
 ordinary long interval is not shortened.
 
+A notify deadline is capped only when an observation recorded with it is itself in the future. A
+deadline that is merely longer than the current policy's window is kept: it can belong to a guard saved
+under an earlier policy whose identity was not recorded (§4.6).
+`runtime/notify-legacy-policy-identity.test.ts` checks this. Retry backoffs are fixed values, not
+authored policy, so a retry deadline is compared with its own backoff.
+
 ### 2.2 Cron scheduling
 
 On each scheduling check a cron monitor can acquire in the current matching minute. The runtime

@@ -172,6 +172,7 @@ import {
   MATERIALIZATION_RETRY_SKIP_REASON_MAX_LENGTH,
   type NotifyDispatchResult,
   type NotHeldObservation,
+  type MonitorRuntimeState,
   type NotifyRuntimeState,
   type DeliveryLifecycle,
   type SessionHookState,
@@ -734,17 +735,29 @@ function clockSteppedBackSince(recordedMs: number, nowMs: number): boolean {
 }
 
 /**
- * Cap stored notify deadlines at `nowMs` plus their policy's window (002 §4.3).
- * A later deadline was set before the clock stepped back. Returns `state`
- * itself when nothing changed. Callers persist a changed state, so the capped
- * deadline is fixed. `nowMs` is the current time, never an earlier tick start,
- * which a deadline set since then could legitimately exceed.
+ * After the clock steps back, cap stored notify deadlines at `nowMs` plus their
+ * policy's window (002 §2.1). The proof of a step is a recorded observation in
+ * the future: a guard is set by the same write as `lastObservationAt`. A long
+ * deadline alone proves nothing, because a guard saved before policies were
+ * recorded can come from an earlier, longer one (002 §4.6). Returns the stored
+ * state itself when nothing changed. Callers persist a changed state, so the
+ * capped deadline is fixed. `nowMs` is the current time, never an earlier tick
+ * start, which a deadline set since then could legitimately exceed.
  */
 function capNotifyDeadlines(
   monitor: MonitorDefinition,
-  state: NotifyRuntimeState,
+  stored: Pick<MonitorRuntimeState, 'notifyState' | 'lastObservationAt'>,
   nowMs: number,
 ): NotifyRuntimeState {
+  const state = stored.notifyState;
+  const recordedMs = [
+    stored.lastObservationAt?.getTime() ?? 0,
+    ...(state.pendingDebounce?.observations ?? []).map(
+      (envelope) =>
+        envelope.acquiredAtMs ?? new Date(envelope.observedAt).getTime(),
+    ),
+  ];
+  if (!recordedMs.some((ms) => clockSteppedBackSince(ms, nowMs))) return state;
   // The policy that holds: authored, or the `high` default. A changed policy
   // has already drained its holds and cleared its guards (002 §4.6).
   const notify = defaultNotifyConfigForUrgency(
@@ -6352,7 +6365,7 @@ export class AgentMonitorRuntime {
         monitor,
         admittedObservations,
         now,
-        monitorState.notifyState,
+        monitorState,
         options.acquiredAtMs,
         options.releaseHeldDebounce === true,
       );
@@ -6430,15 +6443,16 @@ export class AgentMonitorRuntime {
     ephemeralSessionId?: string,
     force = acc.force,
   ): Promise<void> {
-    const { notifyState } = this.store.getMonitorState(
+    const stored = this.store.getMonitorState(
       scope.monitorId,
       scope.workspacePath,
     );
+    const { notifyState } = stored;
     const pending = notifyState.pendingDebounce;
     if (
       monitor.frontmatter.notify?.strategy !== 'rollup' &&
       // A deadline left behind by a clock step is capped by the flush below.
-      capNotifyDeadlines(monitor, notifyState, Date.now()) === notifyState &&
+      capNotifyDeadlines(monitor, stored, Date.now()) === notifyState &&
       (!pending || (!force && new Date(pending.dueAt) > now))
     )
       return;
@@ -6492,7 +6506,7 @@ export class AgentMonitorRuntime {
         monitor,
         [],
         now,
-        current.notifyState,
+        current,
         undefined,
         releaseHeldDebounce,
       );
@@ -7754,7 +7768,7 @@ export class AgentMonitorRuntime {
     monitor: MonitorDefinition,
     observations: Observation[],
     observedAt: Date,
-    state: NotifyRuntimeState,
+    stored: Pick<MonitorRuntimeState, 'notifyState' | 'lastObservationAt'>,
     acquiredAtMs?: number,
     releaseHeldDebounce = false,
   ): NotifyDispatchResult {
@@ -7766,7 +7780,7 @@ export class AgentMonitorRuntime {
     // the refusal's place moves to just after them (002 §2).
     let refusedBehindHeld: { refusal: NotHeldObservation; held: number }[] = [];
     const nextState: NotifyRuntimeState = {
-      ...capNotifyDeadlines(monitor, state, Date.now()),
+      ...capNotifyDeadlines(monitor, stored, Date.now()),
     };
 
     // Scheduled-rollup Pace mode (002 §4.4). A `rollup` monitor accumulates
