@@ -14343,8 +14343,8 @@ describe('hook deliver: always-on no-socket stderr diagnostic (issue #389 P2)', 
 // ---------------------------------------------------------------------------
 // Issue #389 P3: `events --help` listed `list [options]` with no hint that
 // `--session <id>` is mandatory, so the requirement was discoverable only by
-// running the command and reading commander's error. `--session` stays
-// required (non-goal to change); the help now says so.
+// running the command and reading commander's error. The help now says which
+// modes need it: `ack` always, `list` only for one session (issue #866).
 // ---------------------------------------------------------------------------
 describe('events help names what --session does (issue #389 P3, #866)', () => {
   // Commander hard-wraps subcommand summaries at the terminal width, so the

@@ -349,7 +349,7 @@ outcome-neutral across all three cases). That marker names the exact, session- a
 `agentmonitors events list --session <id> --socket <path> --unread` command (the socket path
 transport-safe-escaped, issue #442, PR #442 round-8 review — see §5.5) as the recovery path that holds
 regardless of that outcome, for the full, still-unread event — never the bare `--unread` form (`events
-list` requires `--session`, §5).
+list --unread` requires `--session`, §5).
 
 **Mixed case: the oversized single event AND a genuinely deferred remainder (issue #442, PR #442
 round-12 review).** `moreDeferred` can be true in the SAME render as the mid-truncation exception above
@@ -764,7 +764,7 @@ shape:
   (the first marker's case), both are rendered — they describe two non-overlapping facts and
   neither implies the other.
 
-  `agentmonitors events list` **requires** `--session <id>` (§5, issue #420 P2) — a bare
+  `--unread` is per session and needs `--session <id>` (§5, issue #420 P2) — a bare
   `agentmonitors events list --unread` exits 1 — so each marker renders the exact, directly runnable
   command for the session that received THIS delivery, with the claim's own (sanitized) `sessionId`
   substituted in, not the bare form (issue #442). Each marker also carries an explicit `--socket
@@ -1270,9 +1270,9 @@ definite outcome with a genuinely uncertain one):
 
 Either way — regardless of which of the three outcomes actually occurs — the durable, still-unread
 copy of the full event is the recovery path that holds (claiming ≠ acking, BP2 / SP4), which is the
-only thing the marker itself asserts. `agentmonitors events list` **requires** `--session <id>` (§5,
-issue #420 P2) — a bare
-`agentmonitors events list --unread` exits 1, so the marker must render the exact, directly runnable
+only thing the marker itself asserts. `--unread` is per session and needs
+`--session <id>` (§5, issue #420 P2) — a bare `agentmonitors events list --unread` exits 1, so the
+marker must render the exact, directly runnable
 command for the session that received THIS delivery, not the bare form (issue #442, PR #442 round-6
 review). It must also carry an explicit `--socket <path>` (issue #358, PR #442 round-7 review):
 `events list` itself resolves its socket ENV-FIRST (`resolveManualDaemonSocketPath`, issue #335), so a

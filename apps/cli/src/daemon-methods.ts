@@ -25,6 +25,7 @@ import {
   removeEmptyMonitorWork,
   retryRepairReply,
   sessionReply,
+  scopeReply,
   statusReply,
   tickReply,
   verifyArtifactReply,
@@ -366,6 +367,12 @@ export const daemonMethods = {
     z.union([okReply, z.literal(true)]).optional(),
     () => ({ ok: true, protocol: DAEMON_PROTOCOL_VERSION }) as const,
   ),
+  scope: method(noParams, scopeReply, (_, { dbPath, observationLoop }) => ({
+    ...(observationLoop
+      ? { workspacePath: observationLoop.workspacePath }
+      : {}),
+    ...(dbPath === undefined ? {} : { dbPath }),
+  })),
   status: method(noParams, statusReply, (_, { runtime, reapAfterMs }) => ({
     ...runtime.status(),
     pid: process.pid,

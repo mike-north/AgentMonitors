@@ -7,6 +7,7 @@
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -66,7 +67,7 @@ beforeEach(() => {
   );
 });
 
-afterEach(async () => {
+async function stopDaemon(): Promise<void> {
   const child = daemon;
   daemon = undefined;
   if (child && child.exitCode === null && child.signalCode === null) {
@@ -74,6 +75,10 @@ afterEach(async () => {
     child.kill('SIGKILL');
     await exited;
   }
+}
+
+afterEach(async () => {
+  await stopDaemon();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -246,6 +251,41 @@ describe.each([
     ]);
   });
 
+  it("keeps a session's direct post out of the workspace listing", async () => {
+    const sessionId = await openSession('host-1');
+    await seed();
+    // `post` needs a daemon, so the store case stops it again afterwards.
+    await startDaemon();
+    await succeed(['post', 'private-note', '--session', sessionId]);
+    if (!live) await stopDaemon();
+
+    expect(await list('--session', sessionId)).toContainEqual(
+      expect.objectContaining({
+        monitorId: 'message/post',
+        body: 'private-note',
+      }),
+    );
+    const workspaceList = await succeed(['events', 'list', '--format', 'json']);
+    expect(workspaceList).not.toContain('message/post');
+    expect(workspaceList).not.toContain('private-note');
+
+    for (const monitorId of ['message/post', `ephemeral:${sessionId}/x`]) {
+      const result = await agentmonitors([
+        'events',
+        'list',
+        '--monitor',
+        monitorId,
+      ]);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain('belong to one session');
+      expect(result.stderr).toContain('--session <id>');
+      expect(result.stdout).toBe('');
+    }
+    expect(
+      await list('--session', sessionId, '--monitor', 'message/post'),
+    ).toHaveLength(1);
+  });
+
   it('accepts a monitor that is defined but has never run', async () => {
     if (live) {
       await startDaemon();
@@ -253,5 +293,61 @@ describe.each([
     mkdirSync(path.join(monitors, 'idle'), { recursive: true });
     writeFileSync(path.join(monitors, 'idle', 'MONITOR.md'), 'not yet valid\n');
     expect(await list('--monitor', 'idle')).toEqual([]);
+  });
+});
+
+describe('workspace events list scope', { timeout: 90_000 }, () => {
+  it('refuses a named daemon that serves another workspace', async () => {
+    await seed();
+    await startDaemon();
+    const elsewhere = path.join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+
+    for (const extra of [[], ['--monitor', 'watcher']]) {
+      const result = await agentmonitors([
+        'events',
+        'list',
+        '--workspace',
+        elsewhere,
+        '--socket',
+        socketPath,
+        ...extra,
+      ]);
+      expect(result.exitCode, result.stdout).toBe(1);
+      expect(result.stderr).toContain(
+        `serves workspace ${root}, not ${elsewhere}`,
+      );
+      expect(result.stdout).toBe('');
+    }
+    expect(await list('--socket', socketPath)).toHaveLength(2);
+  });
+
+  it('creates no store when the workspace has none', async () => {
+    const fresh = path.join(root, 'fresh');
+    mkdirSync(fresh);
+    // Not an enabled workspace, so it resolves to the default database.
+    const store = path.join(
+      root,
+      '.local',
+      'share',
+      'agentmonitors',
+      'inbox.db',
+    );
+
+    const text = await agentmonitors([
+      'events',
+      'list',
+      '--workspace',
+      fresh,
+      '--format',
+      'text',
+    ]);
+    expect(text.exitCode, text.stderr).toBe(0);
+    expect(text.stdout).toBe('No events found.\n');
+    expect(await list('--workspace', fresh)).toEqual([]);
+    expect(existsSync(store)).toBe(false);
+    // The control: the same environment does create it once something writes.
+    await succeed(['daemon', 'once', monitors, '--workspace', fresh]);
+    expect(existsSync(store)).toBe(true);
   });
 });

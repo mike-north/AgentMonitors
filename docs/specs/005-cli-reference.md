@@ -1753,6 +1753,19 @@ counts) **and** the workspace has no event or observation-history record for it.
 with nothing matching lists `[]` and exits 0. A monitor defined only in another directory is known
 once a tick has observed it. The session listing does not check `--monitor`.
 
+**Session-only ids (workspace listing).** `--monitor message/post` and any `--monitor ephemeral:...`
+exit 1: those events belong to one session, and the message points at `--session <id>`.
+
+**A daemon for another workspace (workspace listing).** The listing asks the daemon what it serves
+(the `scope` IPC method) and exits 1, naming that workspace, when the daemon serves neither this
+workspace nor this workspace's database. This happens when `--socket` or `AGENTMONITORS_SOCKET` names
+another workspace's daemon. A daemon sharing the database is accepted, as is a daemon too old to
+answer `scope`.
+
+**No store yet (workspace listing).** With no daemon reachable and no database file for the
+workspace, the listing is empty (`No events found.` in text), exits 0 and creates nothing. stderr says
+the workspace has no persisted store yet.
+
 **`--session` discovery (issue #420 P2).** A manual/no-docs user has no obvious way to find a
 session id, so `events list --help` points at `agentmonitors session list`, and `events ack`, which
 requires `--session`, appends the same pointer to `error: required option '--session <id>' not

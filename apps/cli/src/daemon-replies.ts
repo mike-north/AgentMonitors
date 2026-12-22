@@ -42,6 +42,16 @@ export interface DaemonStatusResult extends RuntimeStatus {
   reapAfterMs?: number;
 }
 
+/**
+ * What the answering daemon serves. Either field is absent for a server composed
+ * without it.
+ * @internal
+ */
+export const scopeReply = z.looseObject({
+  workspacePath: z.string().exactOptional(),
+  dbPath: z.string().exactOptional(),
+});
+
 /** @internal */
 export const statusReply: z.ZodType<DaemonStatusResult> = z.looseObject({
   sessions: z.number(),

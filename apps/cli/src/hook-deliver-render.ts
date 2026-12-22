@@ -109,8 +109,8 @@ export function renderHookReminderFooter(
  * rendered by one marker, falsely implying the mid-truncated event's own
  * omitted tail would also redeliver).
  *
- * `agentmonitors events list` **requires** `--session <id>` (issue #420 P2,
- * `apps/cli/src/commands/events.ts`) — a bare `agentmonitors events list
+ * `events list --unread` is per session and needs `--session <id>` (issue #420
+ * P2, `apps/cli/src/commands/events.ts`) — a bare `agentmonitors events list
  * --unread` exits 1, so the marker renders the exact, directly executable
  * command for the session that received THIS delivery, taking `sessionId`
  * from the claim itself and sanitizing it the same way every other

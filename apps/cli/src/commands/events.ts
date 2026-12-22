@@ -1,12 +1,17 @@
 import path from 'node:path';
 import { Command, Option } from 'commander';
-import { scanMonitors, shellSingleQuote } from '@agentmonitors/core';
+import {
+  POST_MONITOR_ID,
+  scanMonitors,
+  shellSingleQuote,
+} from '@agentmonitors/core';
 import type { EventQuery, MonitorEventRecord } from '@agentmonitors/core';
 import { renderToon, resolveFormat } from '../toon-format.js';
 import {
   acknowledgeEventsClient,
   listEventsClient,
   listObservationHistoryClient,
+  requireDaemonServesWorkspace,
 } from '../runtime-client.js';
 import {
   DIFF_ELISION_MARKER,
@@ -132,6 +137,14 @@ function parseLimit(raw: string): number {
   });
   if (!parsed.ok) throw new Error(parsed.message);
   return parsed.value;
+}
+
+/**
+ * Reserved ids whose events belong to one session, so the workspace listing
+ * never holds them (007 §4).
+ */
+function isSessionOnlyMonitorId(monitorId: string): boolean {
+  return monitorId === POST_MONITOR_ID || monitorId.startsWith('ephemeral:');
 }
 
 /**
@@ -271,6 +284,17 @@ eventsCommand
           );
           return;
         }
+        if (
+          inWorkspace &&
+          options.monitor !== undefined &&
+          isSessionOnlyMonitorId(options.monitor)
+        ) {
+          reportError(
+            `Events of ${options.monitor} belong to one session and are not in the workspace listing. Pass --session <id>. ${SESSION_DISCOVERY_HINT}`,
+            format === 'json',
+          );
+          return;
+        }
         const scope = parseScope(options.scope);
         const since =
           options.since === undefined ? undefined : parseSince(options.since);
@@ -311,6 +335,9 @@ eventsCommand
               options.socket,
               workspace,
             );
+            if (inWorkspace) {
+              await requireDaemonServesWorkspace(workspace, socket);
+            }
             const listed = await listEventsClient(query, socket);
             return {
               events: listed,
@@ -340,6 +367,7 @@ eventsCommand
                     }).length > 0)),
             };
           },
+          inWorkspace ? () => ({ events: [], recorded: false }) : undefined,
         );
         if (checkedMonitor !== undefined && !recorded) {
           const monitorsDir = path.join(workspace, '.claude', 'monitors');

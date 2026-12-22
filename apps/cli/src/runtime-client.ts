@@ -34,7 +34,13 @@ import type {
 } from './daemon-replies.js';
 import type { DaemonParams } from './daemon-methods.js';
 import { createRuntime } from './runtime.js';
-import { callDaemon, type DaemonStatusResult } from './daemon-ipc.js';
+import {
+  callDaemon,
+  DaemonConnectionError,
+  type DaemonStatusResult,
+} from './daemon-ipc.js';
+import { resolvePathIdentity } from './workspace-paths.js';
+import { resolveWorkspaceDbPath } from './workspace-db-path.js';
 
 /** A live diagnostic reply did not confirm the workspace it covered. @internal */
 export class UnconfirmedWorkspaceScopeError extends Error {
@@ -55,6 +61,44 @@ function requireWorkspaceScope(
   if (requested !== undefined && confirmed !== requested) {
     throw new UnconfirmedWorkspaceScopeError();
   }
+}
+
+/**
+ * Refuse a daemon that serves neither this workspace nor its database: a
+ * listing filtered by workspace would read as empty (005 §11.1). A shared
+ * database serves any workspace, so it is accepted. A daemon too old to say
+ * what it serves is accepted too.
+ * @internal
+ */
+export async function requireDaemonServesWorkspace(
+  workspacePath: string,
+  socketPath: string | undefined,
+): Promise<void> {
+  let scope;
+  try {
+    scope = await callDaemon('scope', {}, socketPath ? { socketPath } : {});
+  } catch (error) {
+    // No daemon, or no reply: the caller's usual handling applies.
+    if (error instanceof DaemonConnectionError) throw error;
+    return;
+  }
+  if (scope.workspacePath === undefined || scope.dbPath === undefined) return;
+  if (
+    resolvePathIdentity(scope.workspacePath) ===
+    resolvePathIdentity(workspacePath)
+  ) {
+    return;
+  }
+  const dbPath = resolveWorkspaceDbPath(workspacePath);
+  if (
+    dbPath !== ':memory:' &&
+    resolvePathIdentity(scope.dbPath) === resolvePathIdentity(dbPath)
+  ) {
+    return;
+  }
+  throw new Error(
+    `The daemon at ${socketPath ?? 'the default socket'} serves workspace ${scope.workspacePath}, not ${workspacePath}, so it cannot list this workspace's events. Omit --socket and unset AGENTMONITORS_SOCKET, or pass --workspace ${scope.workspacePath}.`,
+  );
 }
 
 export type {

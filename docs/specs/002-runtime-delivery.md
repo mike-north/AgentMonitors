@@ -3602,6 +3602,7 @@ The daemon socket exposes the following commands from the method table:
 | `session.open`                   | Opens or resumes a session, ordered against an explicit end by `registeredAt` (§6.1); returns `AgentSessionRecord` |
 | `session.close`                  | Ends a session at `endedAt` (§6.1); returns `AgentSessionRecord`                                                   |
 | `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                 |
+| `scope`                          | Returns the daemon's `workspacePath` and `dbPath`; the workspace event listing checks them (005 §11.1)             |
 | `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                |
 | `events.ack`                     | Acknowledges events for a session                                                                                  |
 | `events.retractObject`           | Retracts explicit event IDs for a monitor and returns the number of rows removed                                   |
