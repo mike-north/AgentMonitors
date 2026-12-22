@@ -205,6 +205,8 @@ export {
   resolveMonitorCadence,
   resolveMonitorCadenceForSource,
   type MonitorCadence,
+  forecastCronCadence,
+  type CronCadenceForecast,
 } from './runtime/monitor-cadence.js';
 export {
   buildDiff,

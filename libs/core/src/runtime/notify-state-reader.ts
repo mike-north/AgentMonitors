@@ -13,6 +13,7 @@ const observations = z.array(heldObservationSchema);
 const notifyStateSchema = z.strictObject({
   policyKey: z.string().optional(),
   suppressedUntil: timestamp.optional(),
+  throttleDiscarded: z.number().int().positive().optional(),
   rollupLastFiredMinute: z.number().int().optional(),
   pendingDebounce: z
     .strictObject({ dueAt: timestamp, observations })

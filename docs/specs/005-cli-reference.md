@@ -188,7 +188,7 @@ named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-s
 
 Human-readable only (no `--format` flag). Byte-for-byte unchanged by the bootstrap addition **when no seed flag is passed**, except for the trailing `doctor` pointer (issue #331) and the `verify` pointer (issue #408; see below).
 
-- **Success:** prints `Created monitor: <dir>/<name>/MONITOR.md` followed by a hint to run `agentmonitors validate <dir>` and `agentmonitors doctor`, then a line recommending `agentmonitors verify <name> --dir <dir>` to prove the monitor delivers end-to-end — with `--manual` appended for any `--type` other than `file-fingerprint` (issue #408; `verify`'s auto-trigger, [§16](#16-verify--prove-a-monitor-delivers-end-to-end), only fabricates a change for `watch.globs`-based sources today).
+- **Success:** prints `Created monitor: <dir>/<name>/MONITOR.md` followed by a hint to run `agentmonitors validate <dir>` and `agentmonitors doctor`, then a line recommending `agentmonitors verify <name> --dir <dir>` to prove the monitor delivers end-to-end — with `--manual` appended for any `--type` other than `file-fingerprint` (issue #408; `verify`'s auto-trigger, [§16](#16-verify--prove-a-monitor-delivers-end-to-end), only fabricates a change for `watch.globs`-based sources today). For `--type schedule` the line instead says to set `cadence.cron` to `* * * * *` for the test and run `verify … --manual --timeout-ms 150000`, because `verify` requires a timeout for cron monitors and waits for a matching minute; the bootstrap form prints the same advice. The schedule scaffold sets no `watch.label`, so an edited cron cannot leave a stale event title.
 - **Failure (duplicate):** prints to stderr `Monitor already exists: <dir>/<name>/MONITOR.md`; exits with code 1.
 - **Failure (unsupported seed):** `--glob` on a `--type` with no path-pattern list in its template (`api-poll`, `command-poll`, `schedule`, `pr-review`, `my-prs`) prints to stderr `--glob is not supported for --type <type> (only file-fingerprint and incoming-changes have a path-pattern list)`; exits with code 1. No directory is created. `--command` on any `--type` other than `command-poll` prints to stderr `--command is not supported for --type <type> (only command-poll has a seedable command: argv array; the pr-review and my-prs presets ship a fixed gh query)`; exits with code 1. No directory is created. The presets deliberately reject `--command`: their `gh` query and its `--jq` reduction are the preset (see [003 §11.9](./003-source-plugins.md)), and replacing the argv would leave the monitor body describing transitions the new command cannot produce.
 
@@ -378,6 +378,9 @@ there are none. Current warnings:
   watches the wrong thing for most intents. Seed the intended command with `init … --command …`, or edit
   `watch.command`; the warning is safe to ignore when the default is intentional. See
   [§2](#2-init--bootstrap-the-project-or-scaffold-a-monitor).
+- **Throttle discards changes:** every monitor with `notify.strategy: throttle` is flagged: changes
+  observed during `suppress-for` are never delivered
+  ([002 §4.2](./002-runtime-delivery.md#42-throttle-semantics)).
 - **Shell syntax in a command-poll argv:** the command runs without a shell, so `validate` flags a
   `watch.command` whose program name (first element) contains whitespace or a shell operator (`|`,
   `&&`, `;`, `>`), or whose later element is exactly an operator, and suggests
@@ -564,6 +567,12 @@ agentmonitors monitor test <path> [options]
   Absent/null initial state fails with `Observation failed: Stateful source "<sourceName>" returned no baseline state.`
   The `no-files-matched` diagnostic above takes precedence over this guard.
 - Prints observation titles and snapshots.
+- For a `schedule` monitor with a cron cadence, first prints `Cron:`, `Timezone:`, `Next fire:` (the
+  start, in UTC, of the first matching minute after the current one, or
+  `none in the next five years`) and `Due now: yes|no`, evaluated with the scheduler's matcher
+  ([002 §2.1](./002-runtime-delivery.md)). When not due, the source is not run, no observation is
+  reported and the command exits 0. JSON adds
+  `schedule: { cron, timezone, dueNow, nextFireAt }` (`nextFireAt` is `null` when there is none).
 - If a monitor's folder is passed (a directory that directly contains a `MONITOR.md` file), that
   file is tested, exactly as if its path had been passed — the folder name is the monitor ID, and
   `validate`/`scan` take directories, so the folder is the natural argument (issue #800). The path is resolved
@@ -813,6 +822,9 @@ report. The current definition cannot supply missing captured timing. Mixed lega
 notify stage: `details.observations` is their total and `details.holds` contains
 each batch's fields. Empty batches and throttle suppression contribute no held
 observations: throttle drops notifications rather than retaining accepted work.
+While a throttle cooldown is active the stage is `pending`, says that changes observed during it are
+discarded, and reports `details.discardedObservations`. After it, a nonzero count stays in the `ok`
+reason and details until the next emission ([002 §4.2](./002-runtime-delivery.md#42-throttle-semantics)).
 
 When a valid monitor has held work and no materialized events, materialization
 and delivery remain `pending` even if the latest source tick observed no change.

@@ -1969,6 +1969,18 @@ Verified: `libs/core/src/runtime/types.ts` — `defaultNotifyConfigForUrgency()`
 
 For `throttle`: the first observation after any suppression window emits immediately; further observations inside the suppression window are dropped; `suppressedUntil` is updated from the emitted observation time.
 
+A dropped observation is discarded for good. The runtime **MUST NOT** hold it or emit a trailing
+event when the cooldown ends, even if the watched state then differs from the last emitted one. The
+source's own baseline still advances, so the next emitted change is computed by the source and the
+delivery diff against what each already saw or delivered, without the intermediate values.
+
+The runtime keeps a count only, `notifyState.throttleDiscarded`: the observations dropped since the
+last one emitted. It is cleared by the next emission and by an effective policy edit (§4.6), and
+`monitor explain` reports it (§10.7). Verified: `libs/core/src/runtime/throttle-discard.test.ts`.
+
+_Open:_ whether a cooldown should end with one trailing event carrying the latest state is
+undecided (issue #907).
+
 Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle branch (lines 523–536).
 
 ### 4.3 Debounce semantics
@@ -2089,7 +2101,7 @@ explicitly names lower token and observation cost as a first-class motivation fo
 | --------------------- | ----------------- | ---------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------- |
 | **Immediate**         | _(omit notify)_   | Each observation emits immediately             | Highest (one delivery per observation)         | Low-latency streams; `high` urgency events after debounce window |
 | **Settle (debounce)** | `debounce`        | First tick after the watched signal goes quiet | Moderate (burst absorbed into one delivery)    | Spec docs that are edited incrementally; noisy file changes      |
-| **Throttle**          | `throttle`        | First observation after the suppression window | Low (at most one delivery per suppress window) | High-volume sources where only the latest state matters          |
+| **Throttle**          | `throttle`        | First observation after the suppression window | Low (at most one delivery per suppress window) | High-volume sources where the first change of a burst is enough  |
 | **Scheduled rollup**  | `rollup`          | Window opening (cron schedule)                 | Lowest (observation cadence can be relaxed)    | Chief-of-staff digests; end-of-day summaries                     |
 
 > Scheduled rollup landed with G12 — see §4.4 and [001 §3.6](./001-monitor-definition.md).
@@ -3684,8 +3696,10 @@ monitor through the persisted pipeline state and returns stages for:
 2. Scheduling: persisted `monitor_state.last_observation_at`, due state, and next due time
 3. Observation: the newest `observation_history` row that describes a source call, or the pause
    while retained work remains (005 §6, "Which history rows each stage reads")
-4. Notify state: accepted debounce/rollup batches and active throttle suppression in
-   `monitor_state.notify_state`, including accepted batches beside definition failures
+4. Notify state: accepted debounce/rollup batches, active throttle suppression and the throttle
+   discard count (§4.2) in `monitor_state.notify_state`, including accepted batches beside
+   definition failures. With a nonzero count, a quiet (`no-change`) Observation stage reports the
+   discards instead of saying the target has not changed
 5. Materialization: an outstanding dropped observation (§2), then retained retries, then recent
    `monitor_events`
 6. Projection and delivery: `session_event_state` joined to `agent_sessions`, reported as

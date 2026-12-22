@@ -263,6 +263,11 @@ function watchConfig(watch: Record<string, unknown>): Record<string, unknown> {
   return config;
 }
 
+/** What explain says about a throttle policy's discards (002 §4.2). */
+function discardedByThrottle(count: number): string {
+  return `throttle discarded ${String(count)} observation(s) since the last one it emitted; they will not be delivered.`;
+}
+
 /** Describe the monitor's effective cadence (001 §3.1). */
 function describeCadence(cadence: MonitorCadence): string {
   return cadence.kind === 'cron'
@@ -2845,6 +2850,20 @@ export class AgentMonitorRuntime {
           'No recent observation history row records an outcome this version recognizes.',
         ),
       );
+    } else if (
+      subject.row.result === 'no-change' &&
+      notifyState?.throttleDiscarded
+    ) {
+      // The latest check was quiet, but the target did change earlier: saying
+      // it "genuinely hasn't changed" would hide the discarded changes.
+      stages.push(
+        explainStage(
+          'observation',
+          'healthy',
+          `Source ran and observed 0 changes since its previous check. ${discardedByThrottle(notifyState.throttleDiscarded)}`,
+          subject.row.observationData,
+        ),
+      );
     } else {
       stages.push(observationStage(subject));
     }
@@ -2862,6 +2881,7 @@ export class AgentMonitorRuntime {
     // A quiet latest tick cannot erase accepted work from earlier ticks. Holds
     // keep downstream stages pending until materialization actually occurs.
     let notifyPending = false;
+    const discarded = notifyState?.throttleDiscarded ?? 0;
     const heldMaterializationReason = holdStage
       ? `No monitor_events rows yet — ${holdStage.reason}`
       : null;
@@ -2874,8 +2894,11 @@ export class AgentMonitorRuntime {
         explainStage(
           'notify',
           'pending',
-          `throttle is suppressing new notifications until ${suppressedUntil.toISOString()}.`,
-          { suppressedUntil: suppressedUntil.toISOString() },
+          `throttle is suppressing new notifications until ${suppressedUntil.toISOString()}. Changes observed during the cooldown are discarded, not delivered later; ${String(discarded)} observation(s) discarded so far.`,
+          {
+            suppressedUntil: suppressedUntil.toISOString(),
+            discardedObservations: discarded,
+          },
         ),
       );
     } else if (!notifyFailure) {
@@ -2883,7 +2906,10 @@ export class AgentMonitorRuntime {
         explainStage(
           'notify',
           'ok',
-          'No debounce, rollup, or throttle hold is currently active.',
+          discarded > 0
+            ? `No debounce, rollup, or throttle hold is currently active. ${discardedByThrottle(discarded)}`
+            : 'No debounce, rollup, or throttle hold is currently active.',
+          discarded > 0 ? { discardedObservations: discarded } : undefined,
         ),
       );
     }
@@ -5217,6 +5243,7 @@ export class AgentMonitorRuntime {
       delete nextNotify.pendingDebounce;
       delete nextNotify.pendingRollup;
       delete nextNotify.suppressedUntil;
+      delete nextNotify.throttleDiscarded;
       delete nextNotify.rollupLastFiredMinute;
       // Pacing adoption owns notify metadata and the materialized held batch,
       // never the source's opaque baseline or its observation clock.
@@ -7685,9 +7712,12 @@ export class AgentMonitorRuntime {
           suppressedUntil &&
           suppressedUntil.getTime() > observedAt.getTime()
         ) {
+          // Discarded for good (002 §4.2); only the count is kept, for explain.
+          nextState.throttleDiscarded = (nextState.throttleDiscarded ?? 0) + 1;
           continue;
         }
         emitted.push(envelope);
+        delete nextState.throttleDiscarded;
         nextState.suppressedUntil = new Date(
           observedAt.getTime() + parseDuration(notify['suppress-for']),
         ).toISOString();

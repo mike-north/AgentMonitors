@@ -686,6 +686,11 @@ watch:
   url: 'https://example.com/page'
   method: GET
   interval: 5m
+# Optional pacing. throttle emits the first change, then DISCARDS changes seen
+# during the cooldown; they are never delivered later. Use debounce to keep them.
+# notify:
+#   strategy: throttle
+#   suppress-for: 30m
 urgency: normal
 ---
 
@@ -824,7 +829,6 @@ monitor again.
 name: My scheduled monitor
 watch:
   type: schedule
-  label: Weekdays at 09:00 UTC # event title; update it with the schedule
 cadence:
   cron: '0 9 * * 1-5'
   timezone: UTC
@@ -1327,6 +1331,15 @@ interface BootstrapOptions {
 }
 
 /**
+ * `verify` needs `--timeout-ms` for a cron monitor and waits for a matching
+ * minute, which the scaffolded weekday cron would rarely reach in that budget.
+ * 150s covers a `* * * * *` cron in each phase.
+ */
+function scheduleVerifyAdvice(name: string, dir: string): string {
+  return `set cadence.cron to '* * * * *' for the test (restore it afterwards), then run:\n    agentmonitors verify ${name} --dir ${dir} --manual --timeout-ms 150000`;
+}
+
+/**
  * Bare `agentmonitors init`: one-shot project bootstrap. Enables the project,
  * fixes `.gitignore`, optionally scaffolds a first monitor, validates the
  * result, and prints a "what happens next + how to verify" summary. Idempotent:
@@ -1465,7 +1478,9 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
       `  • Dry-run its source:  agentmonitors monitor test ${monitor.monitorDir}/MONITOR.md`,
     );
     console.log(
-      `  • Prove it delivers end-to-end:  agentmonitors verify ${monitor.name} --dir ${options.dir}${manualFlag}`,
+      scaffoldedType === 'schedule'
+        ? `  • Prove it delivers end-to-end:  ${scheduleVerifyAdvice(monitor.name, options.dir)}`
+        : `  • Prove it delivers end-to-end:  agentmonitors verify ${monitor.name} --dir ${options.dir}${manualFlag}`,
     );
     console.log(
       `  • Using the AgentMon Claude Code plugin? The setup-monitors skill's "Verify It Fires" section walks through the same proof by hand.`,
@@ -1620,7 +1635,9 @@ export const initCommand = new Command('init')
         const manualFlag =
           options.type === 'file-fingerprint' ? '' : ' --manual';
         console.log(
-          `\nProve it delivers end-to-end:  agentmonitors verify ${name} --dir ${options.dir}${manualFlag}`,
+          options.type === 'schedule'
+            ? `\nProve it delivers end-to-end:  ${scheduleVerifyAdvice(name, options.dir)}`
+            : `\nProve it delivers end-to-end:  agentmonitors verify ${name} --dir ${options.dir}${manualFlag}`,
         );
         noteIfMonitoringDisabled(workspaceForMonitorsPath(options.dir));
         return;

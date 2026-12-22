@@ -167,6 +167,9 @@ Runs a live observation cycle without writing to the database. For stateful sour
 runs a second observation after 100 ms to demonstrate change detection. In-process, no daemon
 required.
 
+For a `schedule` monitor with a cron it also prints the cron, timezone, next fire time and whether
+it is due now, and reports no observation when it is not due.
+
 ### `monitor history` — observation audit trail
 
 ```bash

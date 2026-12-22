@@ -69,6 +69,9 @@ Read the verdict stage, not just its glyph:
 
    Re-run `explain` after the reported time passes.
 
+   `throttle` is different: it holds nothing. Changes observed during its cooldown are discarded and
+   never delivered, and `explain` reports how many.
+
 5. **Materialization failure** — the source triggered but no durable event was written. This is
    rare; check the daemon's own logs (`agentmonitors daemon run` output) for a tick-level error.
 

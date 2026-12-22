@@ -880,6 +880,11 @@ export interface NotifyRuntimeState {
   /** Terminal receipt replaces held envelopes in the retirement transaction. */
   disposition?: HeldNotifyDisposition;
   suppressedUntil?: string;
+  /**
+   * Observations a `throttle` policy has discarded since the last one it
+   * emitted. They are never delivered. Absent when none were discarded.
+   */
+  throttleDiscarded?: number;
   pendingDebounce?: PendingDebounceState;
   pendingRollup?: PendingRollupState;
   /**

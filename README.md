@@ -136,8 +136,9 @@ urgency band, and notify strategy (debounce / throttle / rollup).
 A long-running local **daemon** polls each monitor's source, detects change, and records durable
 **events** in a local SQLite database. When your agent starts a turn, the plugin's delivery hook
 asks for pending work and injects it into the session — with urgency-aware debounce/throttle so you
-get signal, not noise. Because events are durable and per-session, nothing is lost across restarts,
-reboots, or context compaction.
+get signal, not noise. Because events are durable and per-session, a recorded event is not lost across
+restarts, reboots, or context compaction. A `throttle` monitor is the exception to delivering every
+change: what it sees during its cooldown is discarded and never becomes an event.
 
 ```text
 MONITOR.md ──▶ daemon tick ──▶ source observes change ──▶ durable event ──▶ your agent session

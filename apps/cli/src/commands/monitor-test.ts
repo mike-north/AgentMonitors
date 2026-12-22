@@ -4,7 +4,9 @@ import { readFileSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import { Command, Option } from 'commander';
 import {
+  forecastCronCadence,
   parseMonitor,
+  resolveMonitorCadenceForSource,
   SourceRegistry,
   validateWatchScope,
   type MonitorExplainReport,
@@ -166,6 +168,44 @@ function printExplainText(report: MonitorExplainReport): void {
   );
 }
 
+/** How a cron-scheduled monitor's cadence evaluates right now (005 §6). */
+interface ScheduleReport {
+  cron: string;
+  timezone: string;
+  dueNow: boolean;
+  nextFireAt: string | null;
+}
+
+/**
+ * A `schedule` source observes whenever it is called; the cron decides when the
+ * runtime calls it. Evaluate that here so a dry-run cannot claim a fire that the
+ * daemon would not produce. Undefined for every other monitor.
+ */
+function scheduleReport(
+  frontmatter: Parameters<typeof resolveMonitorCadenceForSource>[0],
+  source: ObservationSource,
+): ScheduleReport | undefined {
+  if (source.name !== 'schedule') return undefined;
+  const cadence = resolveMonitorCadenceForSource(frontmatter, source);
+  if (cadence.kind !== 'cron') return undefined;
+  const { dueNow, nextFireAt } = forecastCronCadence(cadence, new Date());
+  return {
+    cron: cadence.cron,
+    timezone: cadence.timezone,
+    dueNow,
+    nextFireAt: nextFireAt?.toISOString() ?? null,
+  };
+}
+
+function printSchedule(schedule: ScheduleReport): void {
+  console.log(`\nCron: ${schedule.cron}`);
+  console.log(`Timezone: ${schedule.timezone}`);
+  console.log(
+    `Next fire: ${schedule.nextFireAt ?? 'none in the next five years'}`,
+  );
+  console.log(`Due now: ${schedule.dueNow ? 'yes' : 'no'}\n`);
+}
+
 /** Format observations as JSON output. */
 function printJsonResult(
   monitorName: string,
@@ -175,6 +215,7 @@ function printJsonResult(
   warnings: string[] = [],
   execution?: ObservationExecution,
   error?: string,
+  schedule?: ScheduleReport,
 ): void {
   console.log(
     JSON.stringify(
@@ -182,6 +223,7 @@ function printJsonResult(
         monitor: monitorName,
         source: sourceName,
         baseline,
+        ...(schedule ? { schedule } : {}),
         observations: observations.map((o) => ({
           title: o.title,
           snapshot: o.snapshot,
@@ -569,6 +611,30 @@ monitorTestCommand
     }
 
     try {
+      const schedule = scheduleReport(result.monitor.frontmatter, source);
+      if (schedule) {
+        if (!json) printSchedule(schedule);
+        if (!schedule.dueNow) {
+          if (json) {
+            printJsonResult(
+              monitorName,
+              source.name,
+              false,
+              [],
+              [],
+              undefined,
+              undefined,
+              schedule,
+            );
+          } else {
+            console.log(
+              'No observation: this monitor fires only in a minute that its cron matches.',
+            );
+          }
+          return;
+        }
+      }
+
       const workspacePath = configRootForMonitorFile(filePath);
       let context: ObservationContext = { now: new Date(), workspacePath };
       const firstResult = await source.observe(monitorWatchConfig, context);
@@ -623,6 +689,9 @@ monitorTestCommand
           false,
           observations,
           firstResult.warnings ?? [],
+          undefined,
+          undefined,
+          schedule,
         );
       } else if (observations.length === 0) {
         printWarnings(firstResult.warnings);
