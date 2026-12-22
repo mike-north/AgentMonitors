@@ -578,6 +578,9 @@ This monitor fires on a schedule.
       expect(result.stdout).not.toContain('[daemon-unreachable]');
       expect(result.stdout).not.toContain('[workspace-mismatch]');
       expect(result.stdout).not.toContain('NOT deliverable');
+      expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(
+        /^Verdict: ✓ Healthy: no checks failed\./,
+      );
 
       // Disabling the workspace makes a previously observed hook unusable.
       writeLocalState(fixture.dir, {

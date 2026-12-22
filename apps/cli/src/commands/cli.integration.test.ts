@@ -6637,6 +6637,108 @@ Handle it.
     }
   }, 30_000);
 
+  // --- Fresh setup: no daemon has run yet (issue #841) -----------------------
+  it('shows a never-observed monitor as pending, with a legend and one verdict, when no daemon has run', () => {
+    const dir = path.join(tempDir, 'doctor-pending');
+    const monitorsRoot = path.join(dir, '.claude', 'monitors');
+    writeDoctorMonitor(monitorsRoot, 'newyear', NEVER_DUE_SCHEDULE);
+    writeLocalState(dir, { enabled: true });
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      AGENTMONITORS_SOCKET: doctorSocket('pending'),
+    };
+
+    const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain(
+      '◇ monitor:newyear: pending first observation (no daemon is running)',
+    );
+    expect(result.stdout).toContain('agentmonitors daemon run');
+    expect(result.stdout).not.toContain('never observed');
+    expect(result.stdout.match(/^Legend: .*✓.*✗.*◇.*○.*!/gm)).toHaveLength(1);
+    expect(result.stdout.match(/^\s*verdict:/gim)).toHaveLength(1);
+    expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(
+      /^Verdict: ✓ No problems found, but nothing is being monitored yet/,
+    );
+  });
+
+  it('keeps a never-observed monitor failing when a session is open with no daemon', () => {
+    const dir = path.join(tempDir, 'doctor-pending-lead');
+    const monitorsRoot = path.join(dir, '.claude', 'monitors');
+    writeDoctorMonitor(monitorsRoot, 'newyear', NEVER_DUE_SCHEDULE);
+    writeLocalState(dir, { enabled: true });
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      AGENTMONITORS_SOCKET: doctorSocket('pending-lead'),
+    };
+    const open = runWithEnv(
+      [
+        'session',
+        'open',
+        '--host-session-id',
+        'doctor-pending-lead',
+        '--role',
+        'lead',
+        '--workspace',
+        dir,
+      ],
+      env,
+      dir,
+    );
+    expect(open.exitCode).toBe(0);
+
+    const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toContain('✗ monitor:newyear: never observed');
+    expect(result.stdout).not.toContain('Nothing is wrong yet');
+  });
+
+  it('says nothing is being delivered when a daemon runs with no session, and flags warnings', async () => {
+    const dir = path.join(tempDir, 'doctor-verdict-no-lead');
+    const monitorsRoot = path.join(dir, '.claude', 'monitors');
+    writeDoctorMonitor(monitorsRoot, 'heartbeat', FIRING_SCHEDULE);
+    writeLocalState(dir, { enabled: true });
+    const socketPath = doctorSocket('no-lead');
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      AGENTMONITORS_SOCKET: socketPath,
+    };
+    runWithEnv(['daemon', 'once', monitorsRoot, '--workspace', dir], env, dir);
+
+    const daemon = await startDaemon(monitorsRoot, dir, env, socketPath);
+    try {
+      const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+
+      expect(result.exitCode).toBe(0);
+      // The scratch database lives under the temporary directory.
+      expect(result.stdout).toContain('Warning [database-temporary]');
+      expect(result.stdout.trimEnd().split('\n').at(-1)).toBe(
+        'Verdict: ✓ No problems found, but nothing is being delivered: no agent session is open. Review the warnings above.',
+      );
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+    }
+  }, 30_000);
+
+  it('ends with a verdict naming the failed checks', () => {
+    const dir = path.join(tempDir, 'doctor-verdict-failed');
+    mkdirSync(dir, { recursive: true });
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      AGENTMONITORS_SOCKET: doctorSocket('verdict'),
+    };
+
+    const result = runWithEnv(['doctor', '--workspace', dir], env, dir);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(
+      /^Verdict: ✗ Problems found: .*project-enabled/,
+    );
+  });
+
   // --- Positive: fully healthy workspace, all checks pass, exit 0 -----------
   it('reports all checks passing (exit 0) for a fully healthy workspace', async () => {
     const dir = path.join(tempDir, 'doctor-healthy');
@@ -6684,6 +6786,9 @@ Handle it.
       expect(result.stdout).toContain('source=schedule');
       expect(result.stdout).not.toContain('never observed');
       expect(result.stdout).toMatch(/Summary: \d+ passed, 0 failed/);
+      expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(
+        /^Verdict: ✓ No problems found, but delivery is not active yet/,
+      );
     } finally {
       daemon.stop();
       await daemon.waitForExit();
