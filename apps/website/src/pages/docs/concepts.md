@@ -50,7 +50,7 @@ Current bundled source types:
 |---|---|
 | `high` | Interrupt the agent at the next turn boundary, after a 15 s settle window, with full event detail |
 | `normal` | Surface a reminder at the next turn boundary — coalesced, no per-event detail |
-| `low` | Surface a reminder at turn-idle, after the current turn completes — coalesced, no per-event detail |
+| `low` | Surface a reminder at turn-idle — coalesced, no per-event detail. The shipped hooks don't call turn-idle, so with them it appears only in a recap |
 
 Every unread event — any urgency — is also recapped in full at the next `post-compact` (session
 start after a context compaction), so nothing seen while an agent is away goes unnoticed. See
