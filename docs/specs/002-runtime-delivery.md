@@ -513,14 +513,25 @@ first, then private SQLite `monitor_events.sequence`. Observation timestamps rem
 this does not recover discarded millisecond observation ordering. The sequence resolves
 only equal persisted timestamps by committed materialization order across writers. A
 later insertion with an earlier observation timestamp does not displace a newer-observed
-endpoint, unless the system clock stepped back. An observation received no later than the stored
-observation time of its object's previously admitted event proves such a step (§2.1). Its event **MUST** be
-stored with that event's `created_at`, so it orders after it; `acquired_at_ms` keeps the time the poll
-returned. A result that was only slow was received later than the newer event and keeps its own time, and
-a retained retry (§2.7) is compared only with events admitted before it. For example, state A is
-observed at 09:00, the clock steps back to 02:00 and state B is observed: both events have `created_at`
-09:00, B is the `net` endpoint, and the next delta starts from B. A policy-edit drain (§4.6) orders held
-observations by the same rule. Public event IDs and the ordering-related `MonitorEventRecord` fields are unchanged;
+endpoint, unless the system clock stepped back.
+
+Everything the monitor had stored or held when a poll started was observed before that poll, whatever the
+clock says. So when a poll starts, the runtime notes the last stored event and the held observations. If one
+of them, for the same object, has a later observation time than the poll's start, the clock stepped back
+(§2.1), and the new observation **MUST** take that later time as its observation time. Its event then orders
+after the earlier one by sequence. A watched batch is compared with everything stored or held when it is
+admitted. The time is set at admission, so it survives a hold (§4), a restart and a retained retry (§2.7), and
+a policy-edit drain (§4.6) orders held observations by it. `acquired_at_ms` keeps the clock's own reading, and
+notify deadlines use the clock, never the raised time. Work that another process stores or holds while a slow
+poll runs is not compared: that poll's older result keeps its own time. Without a clock step no observation
+time changes.
+
+For example, state A is observed at 09:00:00, the clock steps back five seconds, and the next poll starts at
+08:59:55 and returns state B at 09:00:03. Both events have `created_at` 09:00:00, B is the `net` endpoint, and
+the next delta starts from B. `runtime/clock-step-back.test.ts` checks fast and slow polls under both baseline
+strategies, a restart during the hold, a retained retry, a watched monitor, and an overtaken slow poll.
+
+Public event IDs and the ordering-related `MonitorEventRecord` fields are unchanged;
 the record also carries the separate acquisition field described in §9.1.
 
 The pure collapse decision consumes candidates already in canonical equal-time order.
@@ -1066,7 +1077,7 @@ step. The one-second allowance covers legacy instants stored in whole seconds. A
 | Debounce `dueAt` (§4.3), `suppressedUntil` (§4.2) | Capped at the current time plus the policy's window on the next check, and stored, so it does not move. |
 | Rollup window (§4.4)                              | Compares only with the last fired minute, so the next matching minute fires.                            |
 | Retained-work retry (§2.7)                        | A deadline further ahead than its own backoff allows is due now. The attempt sets a new one.            |
-| Event order (§1.1.7)                              | An event takes the time of its object's previous event, so the newest state stays last.                 |
+| Event order (§1.1.7)                              | An observation takes the time of its object's latest earlier one, so the newest state stays last.       |
 | High-urgency claim settle (§9.1)                  | An event acquired in the future is settled.                                                             |
 
 For example, a 30-second monitor polls at 09:00 and the clock then steps back to 02:00. It polls at the
@@ -4382,8 +4393,8 @@ Corresponds to the `monitorEvents` Drizzle table. One row per materialized obser
 | `object_key`             | TEXT nullable            | Snapshot and diff keying                                                                                       |
 | `query_scope`            | TEXT NOT NULL            | JSON; defaults to `{}`                                                                                         |
 | `tags`                   | TEXT NOT NULL            | JSON array; defaults to `[]`                                                                                   |
-| `created_at`             | INTEGER NOT NULL         | Observation timestamp; never before the object's previous event after a clock step (§1.1.7)                    |
-| `acquired_at_ms`         | INTEGER nullable         | Poll source-return time in epoch milliseconds; separate from `created_at`, NULL for legacy and non-poll events |
+| `created_at`             | INTEGER NOT NULL         | Observation timestamp; after a clock step, that of the object's latest earlier one (§1.1.7)                    |
+| `acquired_at_ms`         | INTEGER nullable         | When a poll returned, or a watched batch arrived after a clock step (§1.1.7), in epoch milliseconds; else NULL |
 | `admission_sequence`     | INTEGER nullable         | Retry admission position; see below (§2)                                                                       |
 | `definition_fingerprint` | TEXT nullable            | Observing definition's fingerprint (§5.3)                                                                      |
 

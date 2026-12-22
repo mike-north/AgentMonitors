@@ -1804,7 +1804,8 @@ in the same way.
 
 **JSON output (`--format json`):** `MonitorEventRecord[]` array. Each element carries a
 `acquiredAt` field: an ISO-8601 source-return timestamp for a poll with recorded acquisition,
-or `null` for legacy and non-poll events. TOON carries the same value. For a poll event,
+or `null` for legacy events and for non-poll events, except a watched batch that follows a clock step
+(002 §1.1.7). TOON carries the same value. For a poll event,
 `createdAt` remains the observation's tick provenance; other producers keep their own
 `createdAt` rules.
 

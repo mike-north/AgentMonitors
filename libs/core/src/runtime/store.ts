@@ -361,14 +361,6 @@ interface RetryAdmission {
   observedAt: Date;
 }
 
-/** Which events precede one in admission order: all of them unless it was a retry. */
-interface EventAdmission {
-  /** When the runtime received the observation, by the clock of that moment. */
-  receivedAt: Date;
-  /** The retry's reserved position; absent for an event admitted as it commits. */
-  before?: number;
-}
-
 /** Bound persisted and projected failure text without letting it control terminal layout. */
 function safeRetryError(message: string): string {
   return safeDiagnosticText(message);
@@ -2152,22 +2144,10 @@ export class RuntimeStore {
             .get();
           // Only sessions that existed when the observation was admitted
           // receive it, however long the retry took (002 §2.7).
-          const { observedAt, acquiredAtMs } = current.envelope;
-          const result = this.writeEvent(
-            input,
-            baseline,
-            {
-              ...options,
-              receivedAt:
-                acquiredAtMs === undefined
-                  ? observedAt
-                  : new Date(acquiredAtMs),
-            },
-            {
-              admissionSequence: admission?.admissionSequence ?? null,
-              observedAt,
-            },
-          );
+          const result = this.writeEvent(input, baseline, options, {
+            admissionSequence: admission?.admissionSequence ?? null,
+            observedAt: current.envelope.observedAt,
+          });
           db.update(monitorEvents)
             .set({ admissionSequence: admission?.admissionSequence ?? 0 })
             .where(eq(monitorEvents.id, result.id))
@@ -2219,15 +2199,11 @@ export class RuntimeStore {
    * @throws If `input.snapshotText` is non-null but `input.objectKey` is null:
    *   persisted snapshots require an object identity. Snapshot-less events may
    *   omit that identity.
-   * @param options - `receivedAt` is when the runtime received the observation.
-   *   It lets the store recognize a clock that stepped back since the object's
-   *   previous event and keep the new event last (002 §1.1.7). When omitted,
-   *   `input.createdAt` is stored unchanged.
    */
   insertEvent(
     input: Omit<MonitorEventRecord, 'id'>,
     baseline?: { previousContent: string | null },
-    options?: { restrictToSessionId?: string; receivedAt?: Date },
+    options?: { restrictToSessionId?: string },
   ): MonitorEventRecord {
     return this.writeEvent(input, baseline, options);
   }
@@ -2338,45 +2314,6 @@ export class RuntimeStore {
     });
   }
 
-  /**
-   * The observation time to store an event with (002 §1.1.7). Delivery, `net`
-   * endpoints and cursors order by it, so an event observed after the clock
-   * stepped back takes the time of its object's previous event; the sequence
-   * then places it last. The proof of a step is that the observation was
-   * received no later than the previous event's time, although it was admitted
-   * after it. A result that was merely slow was received later than that, and
-   * keeps its older observation time.
-   */
-  private orderedObservationTime(
-    input: Omit<MonitorEventRecord, 'id'>,
-    admission: EventAdmission,
-  ): Date {
-    if (input.objectKey === null) return input.createdAt;
-    const previous = asInternalDb(this.db)
-      .select({ createdAt: monitorEvents.createdAt })
-      .from(monitorEvents)
-      .where(
-        and(
-          eq(monitorEvents.monitorId, input.monitorId),
-          input.workspacePath == null
-            ? isNull(monitorEvents.workspacePath)
-            : eq(monitorEvents.workspacePath, input.workspacePath),
-          eq(monitorEvents.objectKey, input.objectKey),
-          admission.before === undefined
-            ? undefined
-            : sql`coalesce(${monitorEvents.admissionSequence}, ${monitorEvents.sequence}) < ${admission.before}`,
-        ),
-      )
-      .orderBy(desc(monitorEvents.sequence))
-      .limit(1)
-      .get();
-    return previous !== undefined &&
-      input.createdAt < previous.createdAt &&
-      admission.receivedAt <= previous.createdAt
-      ? previous.createdAt
-      : input.createdAt;
-  }
-
   /** An explicit end, or a suspension that reached its expiry (002 §6). */
   private hasEndedOrExpired(sessionId: string): boolean {
     const row = asInternalDb(this.db)
@@ -2407,7 +2344,6 @@ export class RuntimeStore {
     baseline?: { previousContent: string | null },
     options?: {
       restrictToSessionId?: string;
-      receivedAt?: Date;
       message?: { sessionId: string; retryMs: number; maxResurfaces: number };
     },
     admittedAt?: RetryAdmission,
@@ -2416,17 +2352,6 @@ export class RuntimeStore {
     const materialized = db.$client
       .transaction(() => {
         const id = eventUlid();
-        const createdAt =
-          options?.receivedAt === undefined
-            ? input.createdAt
-            : this.orderedObservationTime(input, {
-                receivedAt: options.receivedAt,
-                // A retry queued before positions were reserved precedes
-                // every event, so its own time is kept.
-                ...(admittedAt === undefined
-                  ? {}
-                  : { before: admittedAt.admissionSequence ?? 0 }),
-              });
         db.insert(monitorEvents)
           .values({
             id,
@@ -2446,7 +2371,7 @@ export class RuntimeStore {
             wakeOnDelivery: input.wakeOnDelivery ?? false,
             queryScope: JSON.stringify(input.queryScope),
             tags: JSON.stringify(input.tags),
-            createdAt,
+            createdAt: input.createdAt,
             acquiredAt: input.acquiredAt ?? null,
             definitionFingerprint: input.definitionFingerprint,
           })

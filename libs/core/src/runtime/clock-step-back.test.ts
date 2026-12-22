@@ -40,8 +40,8 @@ function define(frontmatter: string): void {
 }
 
 /** Open the runtime on the workspace database, as a daemon start does. */
-function open(poll: () => Observation[] = () => []) {
-  const observe = vi.fn(() => Promise.resolve({ observations: poll() }));
+function open(poll: () => Observation[] | Promise<Observation[]> = () => []) {
+  const observe = vi.fn(async () => ({ observations: await poll() }));
   const registry = new SourceRegistry();
   registry.register({
     name: 'fixture',
@@ -238,18 +238,33 @@ it('delivers a high event acquired before the step', async () => {
 });
 
 describe('event order after the clock steps back', () => {
+  const observed = (state: string): Observation => ({
+    title: state,
+    objectKey: 'o',
+    snapshotText: state,
+  });
+  const times = (store: RuntimeStore) =>
+    store
+      .listEvents()
+      .map(({ title, createdAt }) => [title, createdAt.toISOString()]);
+
   /** A monitor of one object whose next poll reports the queued state. */
   function watchObject(frontmatter: string) {
     define(`cadence:\n  interval: 30s\n${frontmatter}`);
     let next: string | undefined;
-    const { runtime, store, tick } = open(() => {
-      const state = next;
-      next = undefined;
-      return state === undefined
-        ? []
-        : [{ title: state, objectKey: 'o', snapshotText: state }];
-    });
-    const { id } = runtime.openSession(
+    let pollMs = 0;
+    const connect = () =>
+      open(() => {
+        const state = next;
+        next = undefined;
+        stepClock(pollMs);
+        pollMs = 0;
+        return state === undefined ? [] : [observed(state)];
+      });
+    let daemon = connect();
+    const { store } = daemon;
+    const tick = () => daemon.tick();
+    const { id } = daemon.runtime.openSession(
       claudeCodeAdapter.createSessionInput({
         hostSessionId: 'clock-step-order',
         workspacePath: workspace,
@@ -258,13 +273,18 @@ describe('event order after the clock steps back', () => {
     return {
       store,
       tick,
-      poll: async (state: string) => {
+      restart: () => {
+        daemon = connect();
+      },
+      /** Observe `state` in a poll that takes `durationMs`. */
+      poll: async (state: string, durationMs = 0) => {
         next = state;
+        pollMs = durationMs;
         await tick();
         expect(next).toBeUndefined();
       },
       claim: () =>
-        runtime
+        daemon.runtime
           .claimDelivery(id, 'turn-interruptible')
           ?.events.map(({ title, diffText }) => [title, diffText]),
     };
@@ -329,35 +349,205 @@ describe('event order after the clock steps back', () => {
     expect(store.latestSnapshot('m', 'o', workspace)?.content).toBe('v2');
   });
 
-  it('leaves an observation that was only slow at its own time', () => {
-    const { store } = open();
-    const insert = (title: string, createdAt: number, receivedAt: number) =>
-      store.insertEvent(
-        {
-          workspacePath: workspace,
-          monitorId: 'm',
-          sourceName: 'fixture',
-          urgency: 'normal',
-          title,
-          body: '',
-          summary: title,
-          payload: {},
-          snapshotMetadata: {},
-          snapshotText: title,
-          diffText: null,
-          objectKey: 'o',
-          baselineStrategy: 'net',
-          queryScope: {},
-          tags: [],
-          createdAt: new Date(createdAt),
-        },
-        undefined,
-        { receivedAt: new Date(receivedAt) },
-      ).createdAt;
-    const start = Date.now();
-    insert('newer', start, start);
-    expect(insert('slow', start - MINUTE, start + SECOND)).toEqual(
-      new Date(start - MINUTE),
+  describe.each(['net', 'incremental'])('with a %s baseline', (baseline) => {
+    const V1 = ['v1', '- 1: v0\n+ 1: v1'];
+    const expected =
+      baseline === 'net'
+        ? [['v2', '- 1: v0\n+ 1: v2']]
+        : [V1, ['v2', '- 1: v1\n+ 1: v2']];
+
+    it.each([
+      { step: 5, duration: 0, restart: false },
+      { step: 5, duration: 8, restart: false },
+      { step: 20, duration: 0, restart: false },
+      { step: 20, duration: 15, restart: false },
+      { step: 20, duration: 25, restart: false },
+      { step: 5, duration: 8, restart: true },
+      { step: 20, duration: 25, restart: true },
+    ])(
+      'delivers the newest state last: step $step s, poll $duration s, restart while held $restart',
+      async ({ step, duration, restart: restarts }) => {
+        const { store, tick, poll, claim, restart } = watchObject(
+          `urgency: high\nbaseline-strategy: ${baseline}\n`,
+        );
+        await poll('v0');
+        await settle(tick);
+        stepClock(5 * SECOND);
+        expect(claim()).toEqual([['v0', undefined]]);
+
+        stepClock(30 * SECOND);
+        const v1At = new Date().toISOString();
+        await poll('v1');
+        // v1's attempt is now in the future, so the next check polls.
+        stepClock(-step * SECOND);
+        await poll('v2', duration * SECOND);
+        if (restarts) restart();
+
+        // The hold ends one settle after the source returned, by the real clock.
+        const { notifyState } = store.getMonitorState('m', workspace);
+        expect(notifyState.pendingDebounce?.dueAt).toBe(
+          new Date(Date.now() + 15 * SECOND).toISOString(),
+        );
+        for (let second = 0; second < 40; second++) {
+          stepClock(SECOND);
+          await tick();
+        }
+        expect(claim()).toEqual(expected);
+        expect(claim()).toBeUndefined();
+        expect(times(store).slice(0, 2)).toEqual([
+          ['v2', v1At],
+          ['v1', v1At],
+        ]);
+      },
     );
+  });
+
+  it('stores the start of each slow poll when the clock did not step', async () => {
+    const { store, tick, poll } = watchObject('urgency: normal\n');
+    await poll('v1', 8 * SECOND);
+    stepClock(30 * SECOND);
+    await poll('v2', 25 * SECOND);
+    await tick();
+    expect(times(store)).toEqual([
+      ['v2', '2026-06-01T09:00:38.000Z'],
+      ['v1', '2026-06-01T09:00:00.000Z'],
+    ]);
+  });
+
+  it('orders by the newest earlier event, not only the last one stored', async () => {
+    const { store, poll } = watchObject('urgency: normal\n');
+    await poll('newer');
+    const [newer] = store.listEvents();
+    if (!newer) throw new Error('Expected an event');
+    const { id: _id, ...late } = newer;
+    store.insertEvent({
+      ...late,
+      title: 'late',
+      createdAt: new Date(Date.now() - MINUTE),
+    });
+    stepClock(-5 * SECOND);
+    await poll('v2', 8 * SECOND);
+    expect(times(store)).toEqual([
+      ['v2', '2026-06-01T09:00:00.000Z'],
+      ['newer', '2026-06-01T09:00:00.000Z'],
+      ['late', '2026-06-01T08:59:00.000Z'],
+    ]);
+  });
+
+  it('keeps the order of an observation retained for a retry', async () => {
+    // Retry envelopes need genuine Date values (see above), so this test moves
+    // the first event ahead instead of the clock back, and really waits.
+    vi.useRealTimers();
+    define('cadence:\n  interval: 0s\nurgency: normal\n');
+    let aheadMs = 0;
+    const polls = [
+      () => [observed('v1')],
+      async () => {
+        // Return after v1's time, so only the poll's start precedes it.
+        while (Date.now() <= aheadMs)
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        return [observed('v2')];
+      },
+    ];
+    const poll = () => polls.shift()?.() ?? [];
+    const { store, tick } = open(poll);
+    await tick();
+    const db = storeWriter(store);
+    aheadMs = (Math.floor(Date.now() / SECOND) + 1) * SECOND;
+    db.prepare('UPDATE monitor_events SET created_at = CAST(? AS INTEGER)').run(
+      aheadMs / SECOND,
+    );
+    db.exec(
+      "CREATE TRIGGER fault BEFORE INSERT ON monitor_events BEGIN SELECT RAISE(ABORT, 'fault'); END",
+    );
+    await tick();
+    expect(store.listEvents()).toHaveLength(1);
+    db.exec(
+      'DROP TRIGGER fault; UPDATE materialization_retry_outbox SET next_attempt_at = 0',
+    );
+    await open(poll).tick();
+    const at = new Date(aheadMs).toISOString();
+    expect(times(store)).toEqual([
+      ['v2', at],
+      ['v1', at],
+    ]);
+  });
+
+  it('keeps the newest state of a watched monitor last', async () => {
+    define('urgency: normal\n');
+    const waiting: ((state: string) => void)[] = [];
+    const registry = new SourceRegistry();
+    registry.register({
+      name: 'fixture',
+      scopeSchema: { type: 'object' },
+      observe: () => Promise.resolve({ observations: [] }),
+      async *watch(_config, { signal }) {
+        while (!signal?.aborted) {
+          const state = await new Promise<string>((resolve) => {
+            waiting.push(resolve);
+            signal?.addEventListener('abort', () => {
+              resolve('stopped');
+            });
+          });
+          yield { observations: [observed(state)] };
+        }
+      },
+    });
+    const store = new RuntimeStore(createDb(path.join(workspace, 'watch.db')));
+    const runtime = new AgentMonitorRuntime(store, registry, []);
+    const handle = await runtime.watchMonitors(monitors, workspace);
+    const change = async (state: string, stored: number) => {
+      await vi.waitFor(() => {
+        expect(waiting).toHaveLength(1);
+      });
+      waiting.shift()?.(state);
+      await vi.waitFor(() => {
+        expect(store.listEvents()).toHaveLength(stored);
+      });
+    };
+    try {
+      await change('v1', 1);
+      stepClock(-5 * SECOND);
+      await change('v2', 2);
+      expect(
+        store
+          .listEvents()
+          .map(({ title, createdAt, acquiredAt }) => [
+            title,
+            createdAt.toISOString(),
+            acquiredAt?.toISOString().slice(0, 19),
+          ]),
+      ).toEqual([
+        ['v2', '2026-06-01T09:00:00.000Z', '2026-06-01T08:59:55'],
+        ['v1', '2026-06-01T09:00:00.000Z', undefined],
+      ]);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it('leaves a slow poll that a newer poll overtook at its own time', async () => {
+    define('cadence:\n  interval: 30s\nurgency: normal\n');
+    let finish: (observations: Observation[]) => void = () => undefined;
+    const slow = open(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const newer = open(() => [observed('newer')]);
+    const pending = slow.tick();
+    await vi.waitFor(() => {
+      expect(slow.observe).toHaveBeenCalledOnce();
+    });
+    stepClock(MINUTE);
+    await newer.tick();
+    stepClock(SECOND);
+    finish([observed('slow')]);
+    await pending;
+    expect(times(slow.store)).toEqual([
+      ['newer', '2026-06-01T09:01:00.000Z'],
+      ['slow', '2026-06-01T09:00:00.000Z'],
+    ]);
   });
 });

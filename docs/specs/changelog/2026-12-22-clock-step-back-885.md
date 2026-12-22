@@ -6,5 +6,6 @@ than a minute ahead no longer blocks matching minutes, and debounce and throttle
 observation is in the future are capped at one window from now. A retry deadline beyond its own
 backoff is due, and a high event acquired in the future is settled. §2.2's
 one-acquisition-per-minute rule now covers corrections of up to a minute; after a larger step an
-earlier minute can acquire again. An event observed after the step is stored with its object's
-previous observation time, so the newest state stays last for `net` endpoints, cursors and listings.
+earlier minute can acquire again. An observation made after the step takes the time of its
+object's latest observation that was stored or held when its poll started, so the newest state stays
+last for `net` endpoints, cursors and listings, however long the poll takes.

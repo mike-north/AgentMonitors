@@ -18,6 +18,7 @@ import {
   sourceAdmissionFor,
   type AdmissionIdentity,
   type AdmissionScope,
+  type PrecedingWork,
 } from './source-admission.js';
 import {
   parseMonitorFile,
@@ -76,6 +77,8 @@ import {
   withStoreWriter,
   learnNotifyPolicyIdentity,
   commitNotifyPolicyEdit,
+  latestEventSequence,
+  latestObjectEventMs,
   deleteMonitorAcquisition,
   monitorAcquisition,
   writeMonitorAcquisition,
@@ -613,17 +616,27 @@ function definitionFingerprint(monitor: MonitorDefinition): string {
   return createHash('sha256').update(material).digest('hex').slice(0, 16);
 }
 
+/**
+ * Capture an arriving observation. `precedingMs` is the latest observation time
+ * among its object's work that was admitted before it was observed
+ * ({@link AgentMonitorRuntime.precedingObservationMs}). An observation dated
+ * before that follows a clock step, so it takes that time and orders last
+ * (002 §1.1.7); `acquiredAtMs` then keeps the clock's own reading.
+ */
 function serializeObservation(
   monitor: MonitorDefinition,
   observation: Observation,
   observedAt: Date,
   acquiredAtMs?: number,
+  precedingMs = -Infinity,
 ): StoredObservationEnvelope {
+  const stepped = precedingMs > observedAt.getTime();
+  const readAtMs = acquiredAtMs ?? (stepped ? observedAt.getTime() : undefined);
   return {
     monitor,
     observation,
-    observedAt,
-    ...(acquiredAtMs !== undefined ? { acquiredAtMs } : {}),
+    observedAt: stepped ? new Date(precedingMs) : observedAt,
+    ...(readAtMs !== undefined ? { acquiredAtMs: readAtMs } : {}),
     effectiveUrgency: effectiveObservationUrgency(monitor, observation),
   };
 }
@@ -687,38 +700,6 @@ function notHeldReason(
     }
     return `Observation "${title ?? '(untitled)'}" was not held for ${strategy}: it cannot be serialized (${reason ?? 'unknown serialization error'}).`;
   }
-}
-
-/** When the runtime received an observation: at source return for a poll. */
-function receivedAt(
-  observation: Pick<StoredObservationEnvelope, 'observedAt' | 'acquiredAtMs'>,
-): Date {
-  return observation.acquiredAtMs === undefined
-    ? observation.observedAt
-    : new Date(observation.acquiredAtMs);
-}
-
-/**
- * Merge held batches, each in arrival order, by observation time. An envelope
- * received no later than the time of one that arrived before it follows a clock
- * step, so it stays behind that one, as its event will (002 §1.1.7).
- */
-function inObservationOrder(
-  batches: StoredObservationEnvelope[][],
-): StoredObservationEnvelope[] {
-  return batches
-    .flatMap((batch) => {
-      let latestMs = -Infinity;
-      return batch.map((envelope) => {
-        const observedMs = envelope.observedAt.getTime();
-        const stepped = receivedAt(envelope).getTime() <= latestMs;
-        const atMs = stepped ? Math.max(observedMs, latestMs) : observedMs;
-        latestMs = Math.max(latestMs, atMs);
-        return { envelope, atMs };
-      });
-    })
-    .sort((a, b) => a.atMs - b.atMs)
-    .map(({ envelope }) => envelope);
 }
 
 function hydrateStoredObservationEnvelope(
@@ -5349,7 +5330,7 @@ export class AgentMonitorRuntime {
     return withStoreWriter(this.store, () => {
       const state = this.store.getMonitorState(monitor.id, workspacePath);
       const notify: PolicyNotifyState = state.notifyState;
-      const { key, changed } = this.readNotifyEdit(monitor, notify);
+      const { key, held, changed } = this.readNotifyEdit(monitor, notify);
       if (!changed) {
         // A successful current scan establishes future comparison identity even
         // when legacy state has only guards. Missing metadata is not an edit:
@@ -5361,35 +5342,36 @@ export class AgentMonitorRuntime {
       }
       // Held-emission boundary (002 §2.8, issue #562): the drain materializes
       // captured work, so a retired verify artifact is dropped here as well.
-      const drained = inObservationOrder(
-        [notify.pendingDebounce, notify.pendingRollup].map((batch) =>
-          this.withoutRetiredVerifyArtifacts(
-            monitor.id,
+      const drained = this.withoutRetiredVerifyArtifacts(
+        monitor.id,
+        workspacePath,
+        held,
+        (envelope) => envelope.observation.objectKey,
+      )
+        .map(hydrateStoredObservationEnvelope)
+        .sort((a, b) => a.observedAt.getTime() - b.observedAt.getTime())
+        .map((envelope) => {
+          const materialized = this.materializeObservation({
+            monitor: envelope.monitor,
+            sourceName: envelope.monitor.frontmatter.watch.type,
+            observation: envelope.observation,
+            observedAt: envelope.observedAt,
+            acquiredAtMs: envelope.acquiredAtMs,
             workspacePath,
-            batch?.observations ?? [],
-            (envelope) => envelope.observation.objectKey,
-          ).map(hydrateStoredObservationEnvelope),
-        ),
-      ).map((envelope) => {
-        const materialized = this.materializeObservation({
-          monitor: envelope.monitor,
-          sourceName: envelope.monitor.frontmatter.watch.type,
-          observation: envelope.observation,
-          observedAt: envelope.observedAt,
-          acquiredAtMs: envelope.acquiredAtMs,
-          workspacePath,
-          effectiveUrgency: envelope.effectiveUrgency,
-          ...(restrictToSessionId !== undefined ? { restrictToSessionId } : {}),
+            effectiveUrgency: envelope.effectiveUrgency,
+            ...(restrictToSessionId !== undefined
+              ? { restrictToSessionId }
+              : {}),
+          });
+          if (!materialized) {
+            throw new Error('Captured held observation cannot materialize.');
+          }
+          return {
+            ...materialized,
+            monitor: envelope.monitor,
+            sessions: [...this.store.projectedSessionIdsForLastEvent()],
+          };
         });
-        if (!materialized) {
-          throw new Error('Captured held observation cannot materialize.');
-        }
-        return {
-          ...materialized,
-          monitor: envelope.monitor,
-          sessions: [...this.store.projectedSessionIdsForLastEvent()],
-        };
-      });
       // Suppression/window guards belong to the retired policy. They cannot
       // suppress accepted old work or the new policy's first observation.
       const nextNotify: PolicyNotifyState = { ...notify, policyKey: key };
@@ -5473,6 +5455,7 @@ export class AgentMonitorRuntime {
                   workspacePath,
                   acquiredAtMs: pending.acquiredAtMs,
                   expectedSourceState: pending.expectedSourceState,
+                  precedingWork: pending.precedingWork,
                   ...(pending.result.nextState !== undefined
                     ? { nextSourceState: { value: pending.result.nextState } }
                     : {}),
@@ -5722,6 +5705,7 @@ export class AgentMonitorRuntime {
     if (!identity) return;
     let attempt;
     let expectedSourceState = '';
+    let precedingWork: PrecedingWork | undefined;
     try {
       const acquisition = this.acquireSourceAttempt(
         current,
@@ -5734,11 +5718,12 @@ export class AgentMonitorRuntime {
             current,
           ),
         () => {
-          const { sourceState } = this.store.getMonitorState(
+          const { sourceState, notifyState } = this.store.getMonitorState(
             monitor.id,
             workspacePath,
           );
           expectedSourceState = sourceStateToken(sourceState);
+          precedingWork = this.admittedWork(monitor.id, notifyState);
           return (now) =>
             source.observe(watchConfig(current.frontmatter.watch), {
               previousState: sourceState,
@@ -5854,6 +5839,7 @@ export class AgentMonitorRuntime {
         result: observationResult,
         acquiredAtMs,
         expectedSourceState,
+        precedingWork,
         ...(ephemeralSessionId !== undefined ? { ephemeralSessionId } : {}),
       });
       this.reportNotifyEditFailure(
@@ -5883,6 +5869,7 @@ export class AgentMonitorRuntime {
           workspacePath,
           acquiredAtMs,
           expectedSourceState,
+          precedingWork,
           ...(observationResult.nextState !== undefined
             ? { nextSourceState: { value: observationResult.nextState } }
             : {}),
@@ -6333,6 +6320,11 @@ export class AgentMonitorRuntime {
       acquiredAtMs?: number | undefined;
       /** Immutable baseline captured before source code acquires the batch. */
       expectedSourceState: string;
+      /**
+       * Work admitted when a poll started. A watched batch omits it: the batch
+       * is observed as it is admitted, after everything already stored.
+       */
+      precedingWork?: PrecedingWork | undefined;
       nextSourceState?: { value: unknown };
       sourceOutcome?: 'rebaselined' | 'no-files-matched';
       /**
@@ -6405,9 +6397,25 @@ export class AgentMonitorRuntime {
         passedObservations,
         (observation) => observation.objectKey,
       );
+      const preceding =
+        options.precedingWork ??
+        this.admittedWork(monitor.id, monitorState.notifyState);
       const dispatch = this.dispatchNotify(
         monitor,
-        admittedObservations,
+        admittedObservations.map((observation) =>
+          serializeObservation(
+            monitor,
+            observation,
+            now,
+            options.acquiredAtMs,
+            this.precedingObservationMs(
+              monitor.id,
+              options.workspacePath,
+              observation.objectKey ?? monitor.id,
+              preceding,
+            ),
+          ),
+        ),
         now,
         monitorState,
         options.acquiredAtMs,
@@ -7808,9 +7816,56 @@ export class AgentMonitorRuntime {
     })();
   }
 
+  /**
+   * Record what the monitor has already admitted, to order a later observation
+   * after it (002 §1.1.7). Read it under the writer lock before the source is
+   * called: work another process admits during a slow poll is not included, so
+   * that poll's older result keeps its own time.
+   */
+  private admittedWork(
+    monitorId: string,
+    notifyState: NotifyRuntimeState,
+  ): PrecedingWork {
+    const heldMs = new Map<string, number>();
+    for (const envelope of [
+      ...(notifyState.pendingDebounce?.observations ?? []),
+      ...(notifyState.pendingRollup?.observations ?? []),
+    ]) {
+      const key = envelope.observation.objectKey ?? monitorId;
+      const observedMs = new Date(envelope.observedAt).getTime();
+      if (observedMs > (heldMs.get(key) ?? -Infinity))
+        heldMs.set(key, observedMs);
+    }
+    return { eventSequence: latestEventSequence(this.store), heldMs };
+  }
+
+  /** The latest observation time of one object in `preceding`. */
+  private precedingObservationMs(
+    monitorId: string,
+    workspacePath: string,
+    objectKey: string,
+    preceding: PrecedingWork,
+  ): number {
+    return Math.max(
+      preceding.heldMs.get(objectKey) ?? -Infinity,
+      latestObjectEventMs(
+        this.store,
+        monitorId,
+        workspacePath,
+        objectKey,
+        preceding.eventSequence,
+      ),
+    );
+  }
+
+  /**
+   * Decide what `arrived` and held observations emit now. `observedAt` and
+   * `acquiredAtMs` are the clock's own readings and drive every deadline; an
+   * envelope's `observedAt` only orders its event (002 §1.1.7).
+   */
   private dispatchNotify(
     monitor: MonitorDefinition,
-    observations: Observation[],
+    arrived: StoredObservationEnvelope[],
     observedAt: Date,
     stored: Pick<MonitorRuntimeState, 'notifyState' | 'lastObservationAt'>,
     acquiredAtMs?: number,
@@ -7836,13 +7891,7 @@ export class AgentMonitorRuntime {
     // Effective edits drain captured holds atomically before this dispatcher
     // runs. Dispatch never owns cancellation of a different strategy's work.
     if (monitor.frontmatter.notify?.strategy === 'rollup') {
-      return this.dispatchRollup(
-        monitor,
-        observations,
-        observedAt,
-        nextState,
-        acquiredAtMs,
-      );
+      return this.dispatchRollup(monitor, arrived, observedAt, nextState);
     }
 
     if (nextState.pendingDebounce) {
@@ -7875,13 +7924,7 @@ export class AgentMonitorRuntime {
       delete nextState.pendingDebounce;
     };
 
-    for (const observation of observations) {
-      const envelope = serializeObservation(
-        monitor,
-        observation,
-        observedAt,
-        acquiredAtMs,
-      );
+    for (const envelope of arrived) {
       // Notify timing is evaluated against the observation's *effective*
       // urgency (salience clamped into the monitor's band), not the monitor's
       // base urgency — so a source can escalate a single observation onto the
@@ -7946,7 +7989,7 @@ export class AgentMonitorRuntime {
       const notHeldMessage = notHeldReason(envelope, 'debounce');
       if (notHeldMessage !== undefined) {
         const refusal: NotHeldObservation = {
-          observation,
+          observation: envelope.observation,
           message: notHeldMessage,
           emittedBefore: emitted.length,
         };
@@ -8016,10 +8059,9 @@ export class AgentMonitorRuntime {
    */
   private dispatchRollup(
     monitor: MonitorDefinition,
-    observations: Observation[],
+    arrived: StoredObservationEnvelope[],
     observedAt: Date,
     nextState: NotifyRuntimeState,
-    acquiredAtMs?: number,
   ): NotifyDispatchResult {
     const notify = monitor.frontmatter.notify;
     // Defensive: this method is only reached for rollup monitors, but narrow
@@ -8034,9 +8076,6 @@ export class AgentMonitorRuntime {
     // new observations.
     const held = (nextState.pendingRollup?.observations ?? []).map(
       hydrateStoredObservationEnvelope,
-    );
-    const arrived = observations.map((observation) =>
-      serializeObservation(monitor, observation, observedAt, acquiredAtMs),
     );
 
     // 2. Evaluate the delivery window with a once-per-minute deduplication
@@ -8104,12 +8143,9 @@ export class AgentMonitorRuntime {
       rendered.baseline,
       // Ephemeral-monitor projection isolation (007 §4.6): restrict projection to
       // the declaring session so its events never reach a sibling lead session.
-      {
-        receivedAt: receivedAt(input),
-        ...(input.restrictToSessionId !== undefined
-          ? { restrictToSessionId: input.restrictToSessionId }
-          : {}),
-      },
+      input.restrictToSessionId !== undefined
+        ? { restrictToSessionId: input.restrictToSessionId }
+        : undefined,
     );
     return { event, diffText: rendered.diffText };
   }
@@ -8135,7 +8171,15 @@ export class AgentMonitorRuntime {
     // the derived facts computed at the injected `now`) into a stable, diffable
     // artifact, and diff THAT artifact — never the raw source. The injected
     // `now` is the tick clock (`observedAt`); no ambient `Date.now()` is read.
-    const shaped = shapeObservation(input.observation, input.observedAt, {
+    // An `observedAt` moved up after a clock step can pass the acquisition, which
+    // then is the clock's own reading (002 §1.1.7).
+    const now = new Date(
+      Math.min(
+        input.observedAt.getTime(),
+        input.acquiredAtMs ?? input.observedAt.getTime(),
+      ),
+    );
+    const shaped = shapeObservation(input.observation, now, {
       shape: input.monitor.frontmatter.shape,
       payload: input.monitor.frontmatter.payload,
     });
