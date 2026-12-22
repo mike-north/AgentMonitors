@@ -2313,7 +2313,7 @@ event `title`/`summary` — **without** the full snapshot or diff
 ### §14.4 `watch` — declare / list / cancel an ephemeral monitor
 
 **Status:** **current** (Refs #312). Implemented on the same daemon/pipeline as a persistent monitor.
-Verified: `apps/cli/src/commands/watch.ts` + `apps/cli/src/daemon-ipc.ts` (`watch.declare|list|cancel`)
+Verified: `apps/cli/src/commands/watch.ts` + `apps/cli/src/daemon-methods.ts` (`watch.declare|list|cancel`)
 → `AgentMonitorRuntime.declareEphemeralMonitor`/`listEphemeralMonitors`/`cancelEphemeralMonitor`
 ([007 §4](./007-agent-facing-interaction.md)); the
 `describe('ephemeral monitors: watch declare/list/cancel (007 §4 / 005 §14.4)')` suite in
