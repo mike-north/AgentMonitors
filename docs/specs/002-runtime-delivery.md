@@ -1137,6 +1137,11 @@ cadence as a validation skip and aborts the affected watcher. The edited target 
 `observe()` after retirement. Daemon startup creates watchers and shutdown aborts and awaits
 them through the handle returned by `watchMonitors()`.
 
+If `watchMonitors()` fails part-way, for example on an unknown source, it **MUST** abort and await the
+watchers it started before it rejects, because the caller gets no handle to stop them (_current_).
+Watchers from an earlier successful call keep running under their own handle. Verified by
+`runtime/watch-startup-failure.test.ts`.
+
 A watcher releases its slot after admitted work settles on completion, failure, or abort.
 A per-watcher identity prevents teardown from releasing a successor's slot. Once the watcher
 exits, `observe()` can resume on the next eligible tick, and a later `watchMonitors()` can start

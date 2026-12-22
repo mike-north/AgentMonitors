@@ -6954,6 +6954,9 @@ export class AgentMonitorRuntime {
    * only already-owned scopes reconcile here, and unowned polling state remains
    * untouched for the tick loop.
    *
+   * If startup fails part-way, the watchers this call started are aborted and
+   * awaited before it rejects, because the caller gets no handle for them.
+   *
    * Restart-safety: every accepted batch commits its associated source state.
    * Re-established watchers receive that baseline as previousState.
    */
@@ -6990,6 +6993,14 @@ export class AgentMonitorRuntime {
 
     const controllers = new Map<string, AbortController>();
     const tasks: Promise<void>[] = [];
+    const stopStarted = async () => {
+      for (const controller of controllers.values()) controller.abort();
+      // Each watcher task releases its OWN active-watcher slot in its `finally`
+      // (token-guarded), so by the time every task settles the slots are freed
+      // without an unconditional delete here that could evict a newer watcher
+      // that re-established the id after this one exited.
+      await Promise.allSettled(tasks);
+    };
 
     for (const parsed of result.monitors) {
       try {
@@ -7145,9 +7156,15 @@ export class AgentMonitorRuntime {
           throw error;
         }
       } catch (error) {
-        if (!(error instanceof InvalidNotifyStateError)) throw error;
-        if (this.recordInvalidNotifyState(startup, error)) {
-          reportInvalidState(error.monitorId, error);
+        try {
+          if (!(error instanceof InvalidNotifyStateError)) throw error;
+          if (this.recordInvalidNotifyState(startup, error)) {
+            reportInvalidState(error.monitorId, error);
+          }
+        } catch (fatal) {
+          // The caller gets no handle, so nothing else could stop these.
+          await stopStarted();
+          throw fatal;
         }
       }
     }
@@ -7159,12 +7176,7 @@ export class AgentMonitorRuntime {
       stop: async () => {
         if (stopped) return;
         stopped = true;
-        for (const controller of controllers.values()) controller.abort();
-        // Each watcher task releases its OWN active-watcher slot in its `finally`
-        // (token-guarded), so by the time every task settles the slots are freed
-        // without an unconditional delete here that could evict a newer watcher
-        // that re-established the id after this one exited.
-        await Promise.allSettled(tasks);
+        await stopStarted();
       },
     };
   }
