@@ -41,9 +41,9 @@ The parser **MUST** derive the monitor's stable machine ID using form-aware logi
 - **Flat monitor** (`<id>.md` directly in the monitors root): the id is the filename without its
   extension.
 
-> Verified: `libs/core/src/parser/parse-monitor.ts` — `const base = path.basename(filePath)`, then
-> `base === 'MONITOR.md' ? path.basename(path.dirname(filePath)) : path.parse(filePath).name`. A
-> derived id that is empty or begins with `.` is rejected as a parse error.
+> Verified: `libs/core/src/parser/parse-monitor.ts` — `monitorIdFromPath()` returns the parent
+> directory's basename for `MONITOR.md` and `path.parse(filePath).name` otherwise; `parseMonitor()`
+> rejects a derived id that is empty or begins with `.` as a parse error.
 
 The file **MUST** contain:
 
@@ -56,7 +56,7 @@ The parser **MUST**:
 - trim outer leading/trailing whitespace from the Markdown body before storing it as monitor instructions (stored in the `instructions` field on `MonitorDefinition`)
 - preserve the absolute source file path
 
-> Verified: `libs/core/src/parser/parse-monitor.ts` — trimming at line 49 (`parsed.content.trim()`); `filePath` stored at line 51; schema validation via `monitorFrontmatterSchema.safeParse` at line 36.
+> Verified: `libs/core/src/parser/parse-monitor.ts` — `parseMonitor()` validates with `monitorFrontmatterSchema.safeParse`, stores `parsed.content.trim()` as `instructions`, and keeps `filePath`.
 
 ### Monitor input admission (current)
 
@@ -109,9 +109,9 @@ The scanner discovers monitors using two glob passes relative to the supplied ba
 
 All discovered paths are resolved to absolute paths before parsing.
 
-> Verified: `libs/core/src/parser/scan-monitors.ts` — `globSync('**/MONITOR.md', ...)` filtered to
-> exclude matches whose directory is the monitors root (depth-0), and
-> `globSync('*.md', ...).filter(f => basename(f) !== 'MONITOR.md')` for flat monitors.
+> Verified: `libs/core/src/parser/scan-monitors.ts` — `scanMonitorDefinitions()` globs
+> `**/MONITOR.md`, excluding matches whose directory is the monitors root (depth-0), and globs
+> `*.md`, excluding files named `MONITOR.md`, for flat monitors.
 
 ## 3. Monitor Frontmatter Schema
 
@@ -224,13 +224,13 @@ Duration strings **MUST** match `^\d+[smhd]$` (one or more digits followed by ex
 
 If `notify` is omitted, default delivery behavior is defined in [002-runtime-delivery.md](./002-runtime-delivery.md).
 
-> Verified: `libs/core/src/schema/monitor-schema.ts` — `debounceNotifySchema` at lines 5–13 (requires `strategy: 'debounce'` and `settle-for` matching `durationPattern`); `throttleNotifySchema` at lines 15–23 (requires `strategy: 'throttle'` and `suppress-for` matching `durationPattern`); `durationPattern` at line 3 is `/^\d+[smhd]$/`; `notifySchema` is a discriminated union on `strategy` at lines 25–28.
+> Verified: `libs/core/src/schema/monitor-schema.ts` — `debounceNotifySchema` (requires `strategy: 'debounce'` and `settle-for` matching `durationPattern`); `throttleNotifySchema` (requires `strategy: 'throttle'` and `suppress-for` matching `durationPattern`); `durationPattern` is `/^\d+[smhd]$/`; `notifySchema` is a discriminated union on `strategy`.
 
 ### 3.5 `tags`
 
 If present, `tags` **MUST** be an array of strings. Tags have no runtime semantics in the current implementation and are intended for future filtering.
 
-> Verified: `libs/core/src/schema/monitor-schema.ts` line 40 — `tags: z.array(z.string()).optional()`.
+> Verified: `libs/core/src/schema/monitor-schema.ts` — `monitorFrontmatterSchema` declares `tags` as an optional string array (`boundedMonitorArray(z.string(), MAX_MONITOR_TAGS)`).
 
 ### 3.6 `notify: rollup` — scheduled/windowed rollup (_current_)
 
@@ -394,7 +394,7 @@ The Markdown body after the frontmatter is the monitor's handling instructions. 
 
 The stored value is the trimmed body — leading and trailing whitespace are removed. An empty body is permitted (results in an empty string after trimming).
 
-> Verified: `libs/core/src/parser/parse-monitor.ts` line 49 — `instructions: parsed.content.trim()`; `libs/core/src/schema/types.ts` line 9 — `instructions: string` (no minimum length constraint, so empty string is valid).
+> Verified: `libs/core/src/parser/parse-monitor.ts` — `parseMonitor()` sets `instructions: parsed.content.trim()`; `libs/core/src/schema/types.ts` — `MonitorDefinition.instructions` is a `string` with no minimum length, so the empty string is valid.
 
 ### 5.1 Shape declaration (target)
 
@@ -410,7 +410,7 @@ The stored value is the trimmed body — leading and trailing whitespace are rem
 > predicates, `render: rendered`, malformed-CEL rejection); `libs/core/src/runtime/shape.ts`
 > (`computeDerivedFacts` pure over `(snapshot, now)`, `renderArtifact` byte-stable);
 > `libs/core/src/runtime/diff.ts` (`renderShapeArtifact`); wired in
-> `libs/core/src/runtime/service.ts` (`materializeObservation` → `shapeObservation`, diffing the rendered
+> `libs/core/src/runtime/service.ts` (`renderObservationEvent()` → `shapeObservation()`, diffing the rendered
 > artifact). Proven by `libs/core/src/runtime/shape.test.ts`,
 > `libs/core/src/runtime/shape-stage.test.ts`, and `libs/core/src/schema/monitor-schema.test.ts`.
 
