@@ -98,7 +98,12 @@ const verifiedSqlitePaths = new Set<string>();
 function restrictSqliteArtifactModes(dbPath: string): void {
   if (verifiedSqlitePaths.has(dbPath)) return;
   for (const suffix of SQLITE_ARTIFACT_SUFFIXES) {
-    restrictExistingPathMode(`${dbPath}${suffix}`, PRIVATE_FILE_MODE);
+    const file = `${dbPath}${suffix}`;
+    // A second copy of this module in the process has its own empty cache.
+    // Leaving a private file unopened keeps the first copy's locks.
+    const mode = lstatSync(file, { throwIfNoEntry: false })?.mode;
+    if (mode !== undefined && (mode & 0o7777) === PRIVATE_FILE_MODE) continue;
+    restrictExistingPathMode(file, PRIVATE_FILE_MODE);
   }
   verifiedSqlitePaths.add(dbPath);
 }
@@ -172,6 +177,77 @@ export function openWorkspaceDatabase(dbPath: string): BetterSQLiteClient {
 }
 
 const inboxArchiveVersion = 2;
+
+/** The retired inbox as released versions create it. Migrations 1 and 8 use it, so it is frozen. */
+const createInboxTable = `
+    CREATE TABLE IF NOT EXISTS inbox_items (
+      id TEXT PRIMARY KEY,
+      session_id TEXT,
+      monitor_id TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'queued',
+      urgency TEXT NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      snapshot TEXT NOT NULL DEFAULT '{}',
+      tags TEXT NOT NULL DEFAULT '[]',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      acked_at INTEGER,
+      completed_at INTEGER
+    )
+  `;
+
+/** The current tables that a lock-unsafe release (core 0.11–0.13) writes (002 §3.2). */
+const lockUnsafeReleaseTables = [
+  'agent_sessions',
+  'ephemeral_monitors',
+  'monitor_events',
+  'monitor_snapshots',
+  'monitor_state',
+  'object_event_suppressions',
+  'observation_history',
+  'session_event_state',
+  'session_object_cursor',
+] as const;
+
+/**
+ * Fail row writes from releases that tightened file modes after opening SQLite
+ * (002 §3.2). Such a process has silently lost the locks that keep other
+ * processes from removing the WAL it is using, so its later commits can replace
+ * theirs. It cannot be changed, but it does evaluate triggers. Those releases
+ * bundle SQLite 3.49 or older and core 0.15 on bundles a newer one, so the
+ * library version separates them. Core 0.10 and earlier never dropped their
+ * locks but bundle an old SQLite too, so they are refused as well. The pattern
+ * accepts only a two-digit minor version, so it never matches a future 3.100.
+ */
+function fenceLockUnsafeReleases(sqlite: BetterSQLiteClient): void {
+  const tables: string[] = [...lockUnsafeReleaseTables];
+  // Those releases create the archived inbox again when they open the database,
+  // and could then write it unfenced. An index or view an operator gave that
+  // name cannot carry the fence and already keeps the table from being created.
+  const nameTaken = sqlite
+    .prepare(
+      `SELECT 1 FROM main.sqlite_schema
+       WHERE name = 'inbox_items' COLLATE NOCASE AND type IN ('index', 'view')`,
+    )
+    .get();
+  if (nameTaken === undefined) {
+    sqlite.exec(createInboxTable);
+    tables.push('inbox_items');
+  }
+  for (const table of tables) {
+    for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+      sqlite.exec(`
+        CREATE TRIGGER fence_${table}_${operation.toLowerCase()}
+        BEFORE ${operation} ON ${table}
+        WHEN sqlite_version() GLOB '3.[0-4][0-9].*'
+        BEGIN
+          SELECT RAISE(ABORT, 'This database was upgraded by a newer Agent Monitors release. Stop this older process and start it again with the newer release.');
+        END
+      `);
+    }
+  }
+}
 
 /** Append one migration for each schema version (002 §3.2). */
 const migrations = [
@@ -285,6 +361,10 @@ const migrations = [
         addColumnIfMissing(sqlite, 'agent_sessions', column, type);
       }
     },
+  },
+  {
+    version: 8,
+    apply: fenceLockUnsafeReleases,
   },
 ];
 
@@ -448,23 +528,7 @@ function openSqlite(filename: string): BetterSQLiteClient {
  */
 function buildSchema(db: InternalRuntimeDb, sqlite: BetterSQLiteClient): void {
   // Preserve the version 1 schema here. The next migration retires this table.
-  db.run(sql`
-    CREATE TABLE IF NOT EXISTS inbox_items (
-      id TEXT PRIMARY KEY,
-      session_id TEXT,
-      monitor_id TEXT NOT NULL,
-      state TEXT NOT NULL DEFAULT 'queued',
-      urgency TEXT NOT NULL,
-      title TEXT NOT NULL,
-      body TEXT NOT NULL DEFAULT '',
-      snapshot TEXT NOT NULL DEFAULT '{}',
-      tags TEXT NOT NULL DEFAULT '[]',
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      acked_at INTEGER,
-      completed_at INTEGER
-    )
-  `);
+  sqlite.exec(createInboxTable);
 
   db.run(sql`
     CREATE TABLE IF NOT EXISTS agent_sessions (

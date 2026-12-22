@@ -523,7 +523,8 @@ progress may take longer. The source's results and its contract are unchanged. A
 observation fails like any other source error: the previous checkpoint is kept and no event is
 produced. The result, including each observation's snapshot text (the sampled file content),
 crosses the child's IPC channel in full; there is no separate size cap beyond the source's own
-whole-file reads. In-process callers such as `daemon once` and `monitor test` call the source
+whole-file reads. `daemon once` uses the same child, because it holds the workspace database open
+([002 §3.1](./002-runtime-delivery.md)). `monitor test` opens no database and calls the source
 directly.
 
 ### 3.3 Change kinds
