@@ -308,14 +308,33 @@ Validates all `MONITOR.md` files found in a directory: checks that each monitor 
 agentmonitors validate [path] [options]
 ```
 
-| Argument / Flag     | Type                  | Default            | Description                   |
-| ------------------- | --------------------- | ------------------ | ----------------------------- |
-| `[path]`            | positional (optional) | `.claude/monitors` | Path to monitors directory    |
-| `--format <format>` | option (choices)      | `text`             | Output format: `text`, `json` |
+| Argument / Flag     | Type                  | Default            | Description                               |
+| ------------------- | --------------------- | ------------------ | ----------------------------------------- |
+| `[path]`            | positional (optional) | `.claude/monitors` | Monitors directory, or one monitor folder |
+| `--format <format>` | option (choices)      | `text`             | Output format: `text`, `json`             |
 
 Monitor admission follows [001](./001-monitor-definition.md#monitor-input-admission-current):
 at most 1 MiB of UTF-8 content, 256 tags, and 128 derive rules. Oversized monitors
 are invalid and produce a bounded diagnostic naming `INPUT_LIMIT_EXCEEDED`.
+
+### Which monitors are checked (_current_, issue #837)
+
+`validate` and `scan` discover and check monitors the same way, so `scan` reports every monitor
+`validate` rejects.
+
+- A **monitors directory** is scanned as [001](./001-monitor-definition.md) describes.
+- A **single monitor folder** (it holds its own `MONITOR.md`, is not named `monitors`, and no monitor
+  is discovered beneath it) checks that one monitor. Other markdown files beside it are ignored.
+- A bare `MONITOR.md` in a directory named `monitors` with no monitor discovered in it is an error
+  that says to move it to `<id>/MONITOR.md`.
+
+### Not-enabled notice (_current_, issue #837)
+
+`init <name>`, `validate`, `scan` and `daemon once` print one line on **stderr** when the project is
+not enabled (no `enabled: true` in `.claude/agentmonitors.local.md`), naming
+`agentmonitors init --enable-only`. It changes neither stdout nor the exit code. The project is the
+one holding the `.claude`/`.codex` directory of the path given (`--workspace` for `daemon once`),
+otherwise the current directory.
 
 ### Output
 
@@ -341,6 +360,10 @@ If the ID cannot be derived from the path (unusual), the full file path is used 
 The optional **Warnings** section carries soft, non-fatal advisories about monitors that are
 otherwise **valid** — it never changes the valid/invalid counts or the exit code, and is omitted when
 there are none. Current warnings:
+
+- **Globs match no files (issue #837):** a `file-fingerprint` monitor whose `watch.globs`, after
+  `watch.ignore` and `watch.cwd`, currently match no file. Relative globs resolve against the project
+  described under "Not-enabled notice". The files may simply not exist yet, so the monitor stays valid.
 
 - **Untouched command-poll scaffold (issue #388):** a `command-poll` monitor whose `watch.command`
   still equals the exact `init --type command-poll` default (`git ls-remote origin refs/heads/main`)
@@ -405,7 +428,8 @@ Exits with code 1 if any monitor is invalid. Exits 0 if all monitors pass (or if
 
 ### Purpose
 
-Finds and lists all `MONITOR.md` files in a directory without performing validation.
+Lists the monitors at a path and reports the ones `validate` would reject
+([§3](#3-validate--validate-monitor-files), issue #837).
 
 ### Usage
 
@@ -420,7 +444,7 @@ agentmonitors scan [dir] [options]
 
 ### Output
 
-**Text format:** a columnar table with headers `ID`, `Name`, `Source`, `Urgency` (column widths 30, 40, 20, open). If parse errors occurred, appends `<n> file(s) failed to parse.`
+**Text format:** a columnar table with headers `ID`, `Name`, `Source`, `Urgency` (column widths 30, 40, 20, open). Rejected monitors are left out of the table; if there are any, appends `<n> file(s) failed validation:` and one `<path>: <error>` line each. `errors` in the structured formats lists the same monitors.
 
 If no monitors and no errors: prints `No monitors found.`
 
@@ -451,7 +475,7 @@ Note: `tags` defaults to `[]` when absent; `notify` defaults to `null` when abse
 
 Exits **0** on a clean scan — any number of valid monitors, or none — with an empty `errors` and
 empty `duplicateIds`, regardless of `--format` (issue #420). Exits **1** when the scan surfaces a
-genuine problem: a `MONITOR.md` that failed to parse (`errors` non-empty) or a duplicate monitor id
+genuine problem: a monitor that `validate` rejects (`errors` non-empty) or a duplicate monitor id
 (`duplicateIds` non-empty). This makes `scan && <next-step>` scripts meaningful — a non-zero exit
 signals a real config defect, not "scan ran." A missing or non-directory `[dir]` argument is caught
 earlier by the shared directory check and also exits 1. The parse/duplicate details are still
@@ -2476,6 +2500,10 @@ currently open for the workspace (e.g. right after the `setup-monitors` skill's 
 tears down its throwaway daemon and session, §"Verify It Fires"); its `detail` text names this
 explicitly — "expected when no agent session is currently open" — and its remediation is still shown,
 since opening a session is still a useful next step for a user who wants one.
+
+A `monitor:<id>` that would otherwise pass is `idle` with a `Warning:` detail when it is a
+`file-fingerprint` monitor whose globs currently match no files (issue #837, the same check as
+`validate`, resolved against the diagnosed workspace).
 
 `idle` also carries advisory warnings, whose `detail` starts with `Warning:`. They name something
 that may need attention but does not prove the diagnosed workspace's setup broken, so they never

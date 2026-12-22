@@ -3,6 +3,7 @@
  * must distinguish healthy silence from failed observations or rejected config
  * so an operator can act on a paused monitor.
  */
+import { noteIfMonitoringDisabled } from '../enable-notice.js';
 import path from 'node:path';
 import { Command, Option } from 'commander';
 import type {
@@ -770,6 +771,7 @@ daemonCommand
         const result = await daemonTickClient(monitorsDir, workspace, dbPath, {
           force: options.force === true,
         });
+        noteIfMonitoringDisabled(workspace);
         if (options.format === 'json') {
           console.log(JSON.stringify(result, null, 2));
           return;
