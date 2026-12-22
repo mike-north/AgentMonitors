@@ -31,7 +31,7 @@ sources without `watch()` (NP4, 002 §2.3). No bundled source implements `watch(
 
 ### 2.1 TypeScript types
 
-A third-party plugin author implements the `ObservationSource` interface and uses the supporting types `ObservationContext`, `ObservationResult`, `Observation`, and `JsonSchema`. All five are exported from `@agentmonitors/core` (verified: `libs/core/src/index.ts` lines 39–45).
+A third-party plugin author implements the `ObservationSource` interface and uses the supporting types `ObservationContext`, `ObservationResult`, `Observation`, and `JsonSchema`. All five are exported from `@agentmonitors/core` (verified: `libs/core/src/index.ts`).
 
 ```typescript
 import type {
@@ -367,7 +367,7 @@ in that position conveys nothing and crowds out what does.
 
 ## 3. Bundled Source: `file-fingerprint`
 
-Source name: `"file-fingerprint"` (verified: `plugins/source-file-fingerprint/src/index.ts` line 278).
+Source name: `"file-fingerprint"` (verified: `plugins/source-file-fingerprint/src/index.ts` — `source`).
 
 ### 3.1 Scope
 
@@ -477,7 +477,7 @@ nothing changed" without opening `MONITOR.md`. Verified: `apps/cli/src/commands/
 
 Current fingerprints are stored in `nextState.fingerprints` (a `Record<string, string>` keyed by absolute file path). On each call, the source compares each file's current hash against `context.previousState.fingerprints[filePath]`.
 
-When a previously seen file's hash changes, the source emits one `Observation` per changed file (verified: `plugins/source-file-fingerprint/src/index.ts` lines 317–335):
+When a previously seen file's hash changes, the source emits one `Observation` per changed file (verified: `plugins/source-file-fingerprint/src/index.ts` — `buildPresentObservation()`):
 
 - `title`: `"File changed: <absolute-file-path>"`
 - `summary`: `"File changed: <absolute-file-path>"`
@@ -916,7 +916,7 @@ admitted changes, so this contract does not promise exactly-once acquisition or 
 
 ## 4. Bundled Source: `api-poll`
 
-Source name: `"api-poll"` (verified: `plugins/source-api-poll/src/index.ts` line 147).
+Source name: `"api-poll"` (verified: `plugins/source-api-poll/src/index.ts` — `source`).
 
 ### 4.1 Scope
 
@@ -1024,13 +1024,13 @@ Auth is configured via the `auth.type` field.
 
 > `Bearer auth requires a token. Set the <VAR> environment variable or add auth.token to your monitor's scope config.`
 
-(Verified: `plugins/source-api-poll/src/index.ts` lines 52–59.)
+(Verified: `plugins/source-api-poll/src/index.ts` — `resolveAuth()`.)
 
 **Basic:** uses `auth.username` and `auth.password` (both default to empty string if absent), Base64-encodes `username:password`, and sets `Authorization: Basic <encoded>`.
 
 ### 4.4 Observation identity
 
-When a change is detected, the source emits one observation (verified: `plugins/source-api-poll/src/index.ts` lines 175–196):
+When a change is detected, the source emits one observation (verified: `plugins/source-api-poll/src/index.ts` — `source.observe()`):
 
 - `title`: `"API response changed: <url>"` — `<url>` is **redacted** (userinfo, query, and fragment
   stripped, the same treatment warning text gets) and then bounded per
@@ -1282,7 +1282,7 @@ misconfigured/compromised MONITOR.md) declares.
 
 ## 5. Bundled Source: `schedule`
 
-Source name: `"schedule"` (verified: `plugins/source-schedule/src/index.ts` line 47).
+Source name: `"schedule"` (verified: `plugins/source-schedule/src/index.ts` — `source`).
 
 ### 5.1 Scope
 
@@ -1305,7 +1305,7 @@ the historical observation metadata. A `cadence` block takes precedence over the
 
 The `schedule` source does **not** declare `stateful`, so it defaults to stateless.
 
-The source does not decide when it is due — that is the runtime's responsibility. Whenever `observe()` is called, it emits **exactly one observation** (verified: `plugins/source-schedule/src/index.ts` lines 59–77):
+The source does not decide when it is due — that is the runtime's responsibility. Whenever `observe()` is called, it emits **exactly one observation** (verified: `plugins/source-schedule/src/index.ts` — `source.observe()`):
 
 With legacy `watch.cron`:
 
