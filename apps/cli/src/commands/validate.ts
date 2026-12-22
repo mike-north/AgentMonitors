@@ -12,6 +12,7 @@ import {
   COMMAND_POLL_SCAFFOLD_WARNING,
   isUntouchedCommandPollDefault,
 } from './scaffold-defaults.js';
+import { commandPollArgvWarning } from './command-argv-warning.js';
 
 /**
  * Derive the monitor ID from a file path, mirroring the logic in parseMonitor
@@ -135,6 +136,13 @@ export const validateCommand = new Command('validate')
           id: m.monitor.id,
           warning: COMMAND_POLL_SCAFFOLD_WARNING,
         });
+      }
+      const argvWarning =
+        sourceName === 'command-poll'
+          ? commandPollArgvWarning(watchConfig['command'])
+          : undefined;
+      if (argvWarning) {
+        warnings.push({ id: m.monitor.id, warning: argvWarning });
       }
       return true;
     });

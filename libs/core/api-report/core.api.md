@@ -423,6 +423,7 @@ export interface DoctorMonitorRollup {
     materializationRetries?: MaterializationRetrySummary;
     neverObserved: boolean;
     nextDueAt?: Date;
+    sourceHealth?: SourceHealthProblem;
     // (undocumented)
     sourceName: string;
     unretainedObservationLoss?: UnretainedObservationLoss;
@@ -1451,6 +1452,17 @@ export interface ObservationContext {
     workspacePath?: string;
 }
 
+// @public
+export interface ObservationExecution {
+    error?: string;
+    exitCode?: number;
+    failed: boolean;
+    // (undocumented)
+    stderrExcerpt: string;
+    // (undocumented)
+    stdoutExcerpt: string;
+}
+
 // @public (undocumented)
 export interface ObservationHistoryQuery {
     // (undocumented)
@@ -1482,6 +1494,7 @@ export type ObservationOutcome = 'triggered' | 'suppressed' | 'no-change' | 'no-
 
 // @public
 export interface ObservationResult {
+    execution?: ObservationExecution;
     nextState?: unknown;
     observations: Observation[];
     outcome?: 'rebaselined' | 'no-files-matched';
@@ -1491,6 +1504,7 @@ export interface ObservationResult {
 // @public
 export interface ObservationSource {
     readonly defaultPollMs?: number;
+    describeHealth?(config: Record<string, unknown>, state: unknown): SourceHealthProblem | undefined;
     readonly name: string;
     observe(config: Record<string, unknown>, context: ObservationContext): Promise<ObservationResult>;
     readonly scopeSchema: JsonSchema;
@@ -2225,6 +2239,13 @@ export type SkippedMonitor = {
     nextDueAt?: never;
     waitingForCron?: never;
 };
+
+// @public
+export interface SourceHealthProblem {
+    // (undocumented)
+    message: string;
+    severity: 'failure' | 'warning';
+}
 
 // @public
 export class SourceRegistry {

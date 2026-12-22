@@ -81,7 +81,7 @@ import {
  * rather than a genuine problem. Only `fail` drives a non-zero exit code — an
  * idle-only report exits 0, same as an all-`pass` one.
  */
-type DoctorCheckStatus = 'pass' | 'fail' | 'skip' | 'idle';
+type DoctorCheckStatus = 'pass' | 'fail' | 'warn' | 'skip' | 'idle';
 
 interface DoctorCheck {
   name: string;
@@ -207,6 +207,8 @@ const STATUS_GLYPH: Record<DoctorCheckStatus, string> = {
   pass: '✓',
   fail: '✗',
   skip: '○',
+  // Something looks wrong but may be intended: no pass, and no non-zero exit.
+  warn: '!',
   // Distinct from both `fail` (✗) and `skip` (○): the check ran and found the
   // expected-when-idle state described in its `detail`, not a genuine problem
   // (issue #373).
@@ -515,6 +517,13 @@ function buildChecks(
         status: 'fail',
         detail: `materialization retry pending  ${rollup}`,
         remediation: `Inspect this monitor with \`${explainCommand(report, monitor.id)}\` and investigate the retained work before advancing source state. This command diagnoses retained work; it does not retry it.`,
+      });
+    } else if (monitor.sourceHealth) {
+      checks.push({
+        name,
+        status: monitor.sourceHealth.severity === 'failure' ? 'fail' : 'warn',
+        detail: `${monitor.sourceHealth.message}  ${rollup}`,
+        remediation: `Run \`agentmonitors monitor test\` on this monitor to see the output, or inspect \`${historyCommand(report, monitor.id)}\`.`,
       });
     } else if (monitor.neverObserved) {
       checks.push({
@@ -1103,9 +1112,10 @@ function renderText(
   const failed = checks.filter((check) => check.status === 'fail').length;
   const skipped = checks.filter((check) => check.status === 'skip').length;
   const idle = checks.filter((check) => check.status === 'idle').length;
+  const warned = checks.filter((check) => check.status === 'warn').length;
   lines.push('');
   lines.push(
-    `Summary: ${String(passed)} passed, ${String(failed)} failed, ${String(skipped)} skipped, ${String(idle)} idle.`,
+    `Summary: ${String(passed)} passed, ${String(failed)} failed, ${String(skipped)} skipped, ${String(idle)} idle${warned > 0 ? `, ${String(warned)} warned` : ''}.`,
   );
   return lines.join('\n');
 }
@@ -1128,6 +1138,7 @@ function toJson(
   const failed = checks.filter((check) => check.status === 'fail').length;
   const skipped = checks.filter((check) => check.status === 'skip').length;
   const idle = checks.filter((check) => check.status === 'idle').length;
+  const warned = checks.filter((check) => check.status === 'warn').length;
   const codexDelivery = codexSessions(health, report);
   const payload = {
     ok: failed === 0,
@@ -1222,7 +1233,13 @@ function toJson(
           }
         : null,
     })),
-    summary: { passed, failed, skipped, idle },
+    summary: {
+      passed,
+      failed,
+      skipped,
+      idle,
+      ...(warned > 0 ? { warned } : {}),
+    },
   };
   return JSON.stringify(payload, null, 2);
 }

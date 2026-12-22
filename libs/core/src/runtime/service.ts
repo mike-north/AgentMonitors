@@ -35,6 +35,7 @@ import type {
   Observation,
   ObservationSource,
   ObservationResult,
+  SourceHealthProblem,
 } from '../observation/types.js';
 import type { SourceRegistry } from '../observation/registry.js';
 import { claudeCodeAdapter } from '../adapter/claude.js';
@@ -3153,6 +3154,24 @@ export class AgentMonitorRuntime {
     };
   }
 
+  /** The source's own verdict on its persisted state; a diagnostic never throws. */
+  private sourceHealthFor(
+    monitor: MonitorDefinition,
+    workspacePath: string,
+  ): SourceHealthProblem | undefined {
+    const { type, ...config } = monitor.frontmatter.watch;
+    try {
+      return this.registry
+        .get(type)
+        ?.describeHealth?.(
+          config,
+          this.store.getMonitorState(monitor.id, workspacePath).sourceState,
+        );
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Produce a workspace-wide, durable-state health report — the read-only
    * diagnosis behind `agentmonitors doctor` (005 §"doctor", issue #267). Unlike
@@ -3317,7 +3336,13 @@ export class AgentMonitorRuntime {
             workspacePath,
           );
 
+      const sourceHealth =
+        valid && !duplicateMonitorIds.has(monitor.id)
+          ? this.sourceHealthFor(monitor, workspacePath)
+          : undefined;
+
       monitors.push({
+        ...(sourceHealth ? { sourceHealth } : {}),
         id: monitor.id,
         displayName: monitor.displayName,
         sourceName,

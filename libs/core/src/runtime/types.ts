@@ -5,7 +5,7 @@ import type {
   Urgency,
 } from '../schema/types.js';
 import type { ephemeralMonitorStatus } from '../storage/schema.js';
-import type { Observation } from '../observation/types.js';
+import type { Observation, SourceHealthProblem } from '../observation/types.js';
 import type { HostProcessEvidence } from '../process/host-process.js';
 import type { ExternalEventEnvelope } from '../external-ingress/contract.js';
 import type { DuplicateMonitorId } from '../parser/scan-monitors.js';
@@ -681,6 +681,11 @@ export interface DoctorMonitorRollup {
    * report's orphaned groups, like their retained work.
    */
   unretainedObservationLoss?: UnretainedObservationLoss;
+  /**
+   * What the source says is wrong with its latest observation (003 §2.9), e.g. a
+   * failing command; absent when healthy and in reports from older daemons.
+   */
+  sourceHealth?: SourceHealthProblem;
 }
 
 /** A parse-level failure attributed to a monitor id (or file path fallback). */
