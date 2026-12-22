@@ -329,7 +329,14 @@ directory or the parent directory of a file or metadata lookup. It accepts at mo
 jobs per directory and 128 across the pool. Directory keys use the requested absolute spelling.
 For example, a scan stalled through a symlink leaves scans of sibling directories eligible.
 
-An admitted job starts its one-second inactivity deadline when assigned to a child. The deadline
+**Start-up and inactivity limits (_current_, issue #873).** The daemon starts each child with an
+argument asking it to report, in its first message, that it has started. A child started without
+the argument, as by a daemon of an earlier release still running after an in-place package upgrade,
+sends nothing but what its requests ask for. A job assigned to a child that has not sent it has a separate 30-second start-up
+limit, and its inactivity deadline starts at that message. A job assigned to a started child starts
+its one-second inactivity deadline at assignment. Starting a Node process on a loaded or
+CPU-throttled host therefore does not count as a stalled lookup, while a stalled lookup is still
+bounded by the inactivity deadline. Both limits apply to every pool. The inactivity deadline
 uses elapsed time independently of monitor cadence, debounce, and the daemon wake interval. Monitor
 discovery reports progress as directory entries, file reads, and parses complete, and streams
 parsed results with backpressure. A scan is accepted in full when its child completes, including
@@ -367,7 +374,7 @@ pattern into another mount is therefore keyed by that mount's path: a child stal
 unreaped, does not hold sibling monitors of the same workspace. The child reports progress after
 each glob or ignore expansion, each matched file's sample and each departed file's existence
 check, at most every 100 ms. An observation fails after 10 seconds without progress, measured
-from assignment and reset by each report. There is no total elapsed bound, since each report is a
+from assignment (or from a new child's first message, above) and reset by each report. There is no total elapsed bound, since each report is a
 completed step over a finite match set; one glob expansion or one file read must still finish
 within the window. A timeout, refused admission, child failure or source error rejects the call;
 a source error keeps its message, `code` and stack. The runtime treats
@@ -386,7 +393,7 @@ without cleanup (SIGKILL, OOM): `process.exit()` would wait for a threadpool thr
 **Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory scopes, glob-base keys,
 replacement, incremental discovery, inactivity deadlines with progress, and error codes),
 `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
-(FIFO isolation and SIGTERM, including a `file-fingerprint` read of a writerless FIFO, and a
+(FIFO isolation and SIGTERM, including a `file-fingerprint` read stalled in a FIFO open, and a
 helper blocked in a FIFO open exiting after its daemon is SIGKILLed),
 `plugins/source-file-fingerprint/src/index.test.ts` (progress reports), `apps/cli/src/transport-heartbeat.test.ts` (binding budgets),
 `apps/cli/src/commands/daemon.test.ts` (fresh unresolved leases), and
@@ -932,7 +939,8 @@ uniquely named owner entry; a stale owner is displaced by removing that entry an
 populated directory over the emptied one, so two contenders cannot both take it over. Where the
 start identity cannot be read, and for a bare `pid` file left by an older release, liveness falls
 back to the PID. The spawn lock is also stale after 30 seconds, whatever its owner. Proven by
-`apps/cli/src/owner-lock.test.ts`.
+`apps/cli/src/owner-lock.test.ts`. An armed source reservation names its process the same way, with
+its own fallback ([002 §2.2](./002-runtime-delivery.md), #886).
 
 A launched starter that never reaches the spawn lock holds no lock to go stale. The launching hook
 records the launch in the start-attempt record, and a launch unclaimed after 8 seconds counts as a

@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { workspacePaths } from './workspace-paths.js';
+import { resolveDataRootInfo, workspacePaths } from './workspace-paths.js';
 
 describe('workspacePaths', () => {
   it('derives a stable per-workspace socket + db under the data dir', () => {
@@ -18,6 +18,13 @@ describe('workspacePaths', () => {
     // XDG_DATA_HOME, which is set in many CI environments and would break a
     // `startsWith(os.homedir())` assertion.
     expect(a.dir).toContain(path.join('agentmonitors', 'workspaces'));
+  });
+
+  it('treats an empty XDG_DATA_HOME as unset', () => {
+    expect(resolveDataRootInfo({ XDG_DATA_HOME: '' }, '/home/u')).toEqual({
+      path: path.join('/home/u', '.local', 'share'),
+      source: 'default',
+    });
   });
 
   it('honours XDG_DATA_HOME when set', () => {

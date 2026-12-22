@@ -104,6 +104,7 @@ Each `Observation` **MAY** include the following fields (verified: `libs/core/sr
 | `queryScope`   | `Record<string, string \| string[]>?` | Source-defined query metadata used for read-time scoping.                                                                                                                                                                                                                 |
 | `changeKind`   | `ChangeKind?`                         | The lifecycle transition this observation reports (see below).                                                                                                                                                                                                            |
 | `salience`     | `Urgency?`                            | Source-classified per-observation salience (`low` \| `normal` \| `high`).                                                                                                                                                                                                 |
+| `health`       | `'failing' \| 'recovered'?`           | Set when the observation reports the source's own health instead of content (§11.5). The runtime does not shape or gate it ([002 §1.1.6](./002-runtime-delivery.md)).                                                                                                     |
 | `snapshot`     | `unknown?`                            | Point-in-time snapshot metadata captured at fire time.                                                                                                                                                                                                                    |
 
 `ChangeKind` is a **source-agnostic** vocabulary so consumers reason about change uniformly across
@@ -472,14 +473,21 @@ would attempt to `fs.readFile` that directory entry and crash with `EISDIR`. The
 This applies identically to `ignore` patterns. However, `nodir` is `lstat`-based: a symlink whose
 target is a directory (e.g. `docs/generated -> ../build/docs`) reports as a symlink, not a
 directory, so it survives `nodir` and would still reach `fs.readFile` and crash with the same
-`EISDIR`. The second layer, a `stat`-based (i.e. symlink-following) directory check, runs
-immediately before hashing each surviving path and skips it if the real target is a directory. Only
+`EISDIR`. The second layer, a `stat`-based (i.e. symlink-following) regular-file check, runs
+immediately before hashing each surviving path and skips it if the real target is not a regular file. Only
 with both layers does the source never crash with `EISDIR` on a directory-shaped glob match.
 Verified: `plugins/source-file-fingerprint/src/index.ts` (`expandGlob` for the `nodir` layer;
-`isDirectory` for the follow-symlink layer) and `plugins/source-file-fingerprint/src/index.test.ts`,
+`entryKind` for the follow-symlink layer) and `plugins/source-file-fingerprint/src/index.test.ts`,
 describe block "directory entries in glob matches (issue #377)" — tests "fingerprints only files
 under docs/\*\*, never the directory itself", "ignores directory entries matched by an ignore glob
 the same way", and "skips a symlink whose target is a directory, without crashing".
+
+**Only regular files are sampled** (_current_, issue #870). A matched entry that cannot be read as
+a file is skipped, and the other files are still observed: a dangling or looping symlink, a socket,
+a FIFO or device, and a name that is not valid UTF-8. A permission error (`EACCES`, `EPERM`) is not
+a skip: it still fails the whole observation, so the prior fingerprints are kept and nothing is
+reported `deleted`. Verified: `plugins/source-file-fingerprint/src/index.test.ts`, "entries that
+cannot be read as a file".
 
 If a run matches zero files — including a glob that matches **only** directory entries, e.g.
 `empty-dir/**` on a directory with no files in it — the source returns no observations and sets
@@ -513,8 +521,8 @@ retry or settling timer. A stable empty or partial file is legitimate input: thi
 infer a writer's future intent, and does not promise atomicity against undetectable concurrent
 writes. Verified: `plugins/source-file-fingerprint/src/read-consistency.test.ts`.
 
-**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount or a FIFO
-with no writer. The daemon therefore runs this source's observation in a killable child
+**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount, and a
+matched file can be replaced by a FIFO between its type check and its read. The daemon therefore runs this source's observation in a killable child
 ([008 §3.4](./008-reliability-process-hygiene.md)). The child calls the package's exported
 `observeFileFingerprint()`, which is the source's `observe()` plus a progress callback after each
 glob or ignore expansion, each matched file's sample and each departed file's existence check. The
@@ -534,9 +542,10 @@ After the baseline run, the source classifies every observed transition and sets
 
 - **`created`** — a glob-matched path with no prior fingerprint (a new file after baseline).
 - **`modified`** — a matched path whose hash changed (the original behavior).
-- **`deleted`** — a previously-tracked path that is **gone from disk** (a `stat` of the absolute
-  path fails). Information is lost.
-- **`descoped`** — a previously-tracked path that **still exists on disk** but is no longer matched
+- **`deleted`** — a previously-tracked path that can no longer be read as a file: it is **gone from
+  disk** (a `stat` of the absolute path reports it missing), or it is now a dangling or looping
+  symlink, a directory, a socket or another non-regular entry (§3.2). Information is lost.
+- **`descoped`** — a previously-tracked path that **is still a file on disk** but is no longer matched
   by the globs (only reachable when the monitor's `globs` are edited). No information is lost; the
   file is simply no longer observed.
 
@@ -985,6 +994,25 @@ For example, `{"items":[{"b":2,"a":1}]}` and `{"items":[{"a":1,"b":2}]}` compare
 Changing `[1,2]` to `[2,1]` counts as a change. Core verifies these ordering rules in
 `libs/core/src/observation/json-comparison.test.ts`.
 
+**Reading the body** (_current_, issue #892). `api-poll` chooses the encoding in this order, and drops
+a byte-order mark:
+
+1. A UTF-8 or UTF-16 byte-order mark decides.
+2. A body that is valid UTF-8 is read as UTF-8, even when its label says otherwise, because a wrong
+   label can map different text to the same characters. Bodies labelled UTF-16 or ISO-2022-JP that
+   contain NUL or escape bytes, respectively, keep their label.
+3. Otherwise the charset in `Content-Type` decides, and UTF-8 when it is missing or unknown.
+
+`json-diff`, keyed collections (§12) and the runtime's structural `diffText` compare an integer
+literal that a number cannot hold by its digits, so `9007199254740992` and `9007199254740993`
+differ and are distinct collection keys. Other numbers compare by value, so `1`, `1.0` and `1e0`
+are equal; non-integer literals keep double precision. A body equal to the saved one is not parsed for
+comparison, and only a body with a run of 16 or more digits takes the slower exact parse. State saved
+by an earlier version, which read every body as UTF-8 and rounded large keys, is compared with the
+new body read the same way, so only a difference in content is reported.
+`command-poll` change detection still rounds large integers (_target_: the same rule). Verified:
+`plugins/source-api-poll/src/index.test.ts`, "reading response bodies".
+
 **`json-diff` renders a structural `diffText`, not a text line diff (issue #437).** This `strategy`
 value is read by the runtime's diff renderer (the source-agnostic `change-detection.strategy` this
 row and §11.3 describe) to choose how `diffText` is rendered, not only whether a change occurred:
@@ -1074,6 +1102,14 @@ This treats the polled URL as the source-defined object identity (SP3).
 against `context.previousState` and emit an observation only when `hasChanged` returns `true`.
 
 A **non-2xx** response is not a valid baseline for body-diffing strategies — see §4.8.
+
+**A baseline belongs to one target** (_current_, issue #890). `nextState` also records a digest of
+what is watched: `url`, `method`, whether the strategy is `status-code` (which stores no body), and
+the `collection` block; in composite mode (§2.6), `method` and the parts' ids and URLs. When it
+differs, the next successful call takes a new baseline and emits nothing. `auth`, `headers` and
+`timeout` are not part of it, so rotating a credential does not discard a change; a token carried in
+the URL itself is part of the URL. State saved before the digest was recorded is compared as before,
+and records it. Verified: `plugins/source-api-poll/src/index.test.ts`, "editing what is watched".
 
 ### 4.8 Non-2xx responses → errored observation
 
@@ -1934,6 +1970,13 @@ Mirrors `api-poll` (§4.4–4.5):
 `{ stdout, exitCode }` as `nextState` and emits nothing; subsequent executions diff against
 `context.previousState` under the configured strategy.
 
+**A baseline belongs to one command** (_current_, issue #890). The state also records a digest of
+`command`, `cwd` as configured and the `collection` block. When it differs, the next successful run
+takes a new baseline and reports no output change; the health edges of §11.5 are unaffected. `env` is
+not part of it, because its values are never persisted (§11.1). State saved before the digest was
+recorded is compared as before, and records it. Verified:
+`plugins/source-command-poll/src/index.test.ts`, "editing what is watched".
+
 ### 11.5 Failure semantics (fail-open as a health signal)
 
 An **execution failure** is: spawn failure (`ENOENT`, `EACCES`, …), lifetime-bound arming failure, shutdown cancellation, or `timeout` expiry. Per #81's
@@ -1948,6 +1991,8 @@ framing, a failure is information, not something to silently swallow — but it 
   - `failing → ok`: one observation, `title: "Command recovered: <objectKey>"`. If the recovery
     result also differs from the pre-failure baseline under the configured strategy, the ordinary
     output-changed observation is emitted **as well** (two observations on that tick).
+- Both observations **MUST** set `health` (`'failing'` or `'recovered'`), so the monitor's `shape` and
+  `payload` transform, which are written for the command's output, do not apply to them.
 - A failing first run establishes **no baseline**; the first successful run after it baselines
   silently as usual.
 

@@ -346,6 +346,14 @@ describe('durable equal-time event order', () => {
   it('uses persisted candidate artifacts instead of caller-modified fields', () => {
     const { store } = open(databasePath());
     const session = lead(store, 'authoritative');
+    store.seedSessionObjectCursor({
+      sessionId: session,
+      monitorId: 'monitor',
+      objectKey: 'object',
+      workspacePath: '/workspace',
+      baselineSnapshotId: null,
+      baselineContent: 'seen',
+    });
     const first = store.insertEvent(eventInput('A', epoch));
     const last = store.insertEvent(eventInput('B', epoch));
     const result = store.collapseNetForClaim(session, [
@@ -355,7 +363,7 @@ describe('durable equal-time event order', () => {
     expect(result.map((event) => event.title)).toEqual(['B']);
     expect(
       store.perRecipientDiffsForSession(session, [last.id]).get(last.id),
-    ).toBe('- 1: A\n+ 1: B');
+    ).toBe('- 1: seen\n+ 1: B');
   });
 
   it('preserves legacy IDs, projections, snapshots and cursors through migration and maintenance', () => {

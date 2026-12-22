@@ -67,7 +67,7 @@ The base daemon socket path is resolved in this priority order (implemented in `
 2. `AGENTMONITORS_SOCKET` environment variable
 3. `<dbDir>/agentmonitors.sock` (defaults to `~/.local/share/agentmonitors/agentmonitors.sock`)
 
-If the resolved path exceeds 100 characters (Unix socket limit), it falls back to `/tmp/agentmonitors-<uid>/agentmonitors-<sha256-prefix>.sock` in an owner-only directory ([002 §10.3](./002-runtime-delivery.md#103-socket-path-resolution)).
+If the resolved path exceeds 100 bytes (Unix socket limit), it falls back to `/tmp/agentmonitors-<uid>/agentmonitors-<sha256-prefix>.sock` in an owner-only directory ([002 §10.3](./002-runtime-delivery.md#103-socket-path-resolution)).
 
 Manual daemon commands that operate on the active project — `session open`, `session close`,
 `session list`, `events list`, `events ack`, `hook claim`, `doctor`, `daemon status`, `daemon
@@ -121,7 +121,7 @@ fallback, and `session start`'s lazy boot):
 2. An enabled workspace (`.claude/agentmonitors.local.md` has `enabled: true`): the persisted `db:`
    value if one has been written, else the derived per-workspace db (`workspacePaths()` — SHA-256 hash
    of `resolve(workspacePath)`, at `agentmonitors/workspaces/<hash>/inbox.db` under
-   `XDG_DATA_HOME` or `~/.local/share`)
+   `XDG_DATA_HOME` when set and not empty, else `~/.local/share`)
 3. A not-enabled workspace (no project-scoped daemon to isolate to): the shared global default,
    `~/.local/share/agentmonitors/inbox.db`
 
@@ -559,6 +559,10 @@ agentmonitors monitor test <path> [options]
 **Text format:**
 
 - Prints `Testing monitor "<name>" (source: <sourceName>)...`
+- A reader that closes the pipe early (`monitor test … | head`) MUST NOT crash the command: the
+  remaining output is dropped and the dry-run finishes with its usual exit status (_current_).
+- For `api-poll`, the baseline line reports the HTTP status and, except under the `status-code`
+  strategy (which never reads the body), the response size in bytes (_current_).
 - If a source reports `outcome: "no-files-matched"` (currently `file-fingerprint` when its
   scope expands to zero files), prints an error naming `watch.globs` / `watch.cwd` and does not
   establish a baseline or run the second observation.
@@ -669,7 +673,8 @@ auto-discovering the **same per-workspace socket** `doctor`/`daemon status`/`ses
 (issue #374, `resolveManualDaemonSocketPath()` — see "Socket path resolution" in §1) — no `--socket`
 flag is required to reach a daemon already running for the current workspace.
 
-Text output for daemon replies MUST render observation timestamps as ISO UTC.
+Text output MUST render observation timestamps as ISO UTC (_current_), both for daemon replies and
+for the no-daemon fallback.
 For example, `2026-01-02T03:04:05.000Z` displays the same way under
 `TZ=America/Los_Angeles`. This case is covered in
 `apps/cli/src/daemon-client-compat.integration.test.ts`.
@@ -1670,10 +1675,19 @@ No flags. Like `hook deliver`, this command is hook-invoked and reads its contex
 Code hook payload on stdin** (a JSON object — there is **no `CLAUDE_CODE_SESSION_ID` env var**; see
 006 §5.0). If stdin is a TTY or empty/unparseable, the payload is `{}`.
 
-| Payload field | Description                                                               |
-| ------------- | ------------------------------------------------------------------------- |
-| `session_id`  | Host session id (required; quiet no-op if absent — not a Claude session)  |
-| `cwd`         | Workspace path (falls back to `CLAUDE_PROJECT_DIR`, then `process.cwd()`) |
+| Payload field | Description                                                              |
+| ------------- | ------------------------------------------------------------------------ |
+| `session_id`  | Host session id (required; quiet no-op if absent — not a Claude session) |
+| `cwd`         | Workspace path when `CLAUDE_PROJECT_DIR` is unset, then `process.cwd()`  |
+
+**Workspace (_current_, issue #876):** for Claude Code, `CLAUDE_PROJECT_DIR` wins over the payload's
+`cwd`, which follows the agent after `cd`. Codex uses the payload's `cwd`
+([006 §5.0](./006-agent-integration.md#50-input-contract-stdin-json)). `session end` and
+`hook deliver` choose the workspace the same way.
+
+**Normalization (_current_, issue #877):** all three resolve that path to an absolute, normalized
+form, as `session open` does, because events are projected by exact path match. Symlinks are not
+resolved.
 
 **Behavior:**
 
@@ -1681,7 +1695,7 @@ Code hook payload on stdin** (a JSON object — there is **no `CLAUDE_CODE_SESSI
 1. Reads `.claude/agentmonitors.local.md` in the workspace. If absent or `enabled: false`, exits silently (quick-exit).
 2. Derives per-workspace socket/db paths via `workspacePaths()` (overridden by `socket`/`db` fields in the local state file if present).
 3. Pings the socket once. A daemon on another protocol version gets no write: the command reports it on stderr and stops ([002 §10.4](./002-runtime-delivery.md#104-ipc-wire-protocol)). With no daemon, it starts or joins one through the shared start-or-join path ([002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)): a detached `daemon run` with the derived socket/db paths, the monitors dir and `reap-after-ms` from the local state, at most one start per backoff interval, waiting up to 8 seconds. If that does not end ready, it writes `lastBootFailureAt` and one stderr line naming the reason (pending, backoff, failed or uncertain) and `agentmonitors doctor`, and does not open the session.
-4. Persists the resolved socket/db paths back to `.claude/agentmonitors.local.md` (so sibling hooks can use them without re-deriving).
+4. Persists the resolved socket/db paths back to `.claude/agentmonitors.local.md` (so sibling hooks can use them without re-deriving). Derived paths are recorded with the workspace they belong to, and a copy of the file in another directory ignores them ([002 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)).
 5. Opens a session via the `session.open` IPC method (`claudeCodeAdapter.createSessionInput()` with `hostSessionId` and `workspacePath`) and the hook's start time as `registeredAt`. If the daemon reports the session ended after that time, it is not reopened and stderr says so ([002 §6.1](./002-runtime-delivery.md#61-session-identity)).
 6. **Surfaces the post-compact recap in the same process.** `session start` reads the hook payload
    once and uses it to reserve, render, and write the `SessionStart` hook JSON for that session when
@@ -1726,8 +1740,8 @@ the command. Transcript content is never read here.
 agentmonitors session end
 ```
 
-No flags. Reads the same stdin hook payload as `session start` (`session_id` + `cwd`; **not** env
-vars).
+No flags. Reads the same stdin hook payload as `session start` (`session_id` + `cwd`; the session id
+never comes from the environment) and chooses the workspace as `session start` does (§10.4).
 
 **Behavior:**
 
@@ -1836,7 +1850,8 @@ in the same way.
 
 **JSON output (`--format json`):** `MonitorEventRecord[]` array. Each element carries a
 `acquiredAt` field: an ISO-8601 source-return timestamp for a poll with recorded acquisition,
-or `null` for legacy and non-poll events. TOON carries the same value. For a poll event,
+or `null` for legacy events and for non-poll events, except a watched batch that follows a clock step
+(002 §1.1.7). TOON carries the same value. For a poll event,
 `createdAt` remains the observation's tick provenance; other producers keep their own
 `createdAt` rules.
 
@@ -1848,7 +1863,7 @@ session's state to report and leaves the field `undefined`.
 Direct posts also carry `messageState` ([002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current)).
 The text format uses that value in the delivery-state column for a post.
 
-**Scope parsing:** the `--scope` value is split on `,`, then each segment is split on `=` to build a `Record<string, string>`. Segments that cannot be parsed as `key=value` are silently dropped.
+**Scope parsing:** the `--scope` value is split on `,`, then each segment is split at its first `=` to build a `Record<string, string>`, so a value may contain `=` (_current_, issue #889). Segments that cannot be parsed as `key=value` are silently dropped.
 
 **Note on `--tag`:** this flag is repeatable (using a custom `collectTag` accumulator). Example: `--tag foo --tag bar` filters for events tagged with both `foo` and `bar`.
 
@@ -2036,7 +2051,7 @@ or the workspace/session is not configured.
 
 1. Read stdin as a JSON hook payload (TTY/empty/unparseable → `{}`; Codex also bounds incomplete input). If `session_id` is absent → exit 0, print nothing on stdout; ALSO write a one-line malformed-payload diagnostic to **stderr** (see §12.2.1).
 2. Derive the lifecycle from `hook_event_name` (unless `--lifecycle` is passed). Claude treats `PreToolUse` and `Stop` as unmapped and warns on stderr. Codex silently returns on any event outside its four measured context events, even with an override.
-3. Read `.claude/agentmonitors.local.md` from payload `cwd`, then `CLAUDE_PROJECT_DIR` for Claude only, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
+3. Read `.claude/agentmonitors.local.md` from `CLAUDE_PROJECT_DIR` for Claude only, then payload `cwd`, then process cwd. If `!enabled` → exit 0, print nothing. If enabled but there is no explicit socket → exit 0 and warn on stderr.
 4. Check daemon availability. If unreachable → exit 0, print nothing.
 5. List sessions, find the one matching `session_id` and the selected adapter. If not found → exit 0, print nothing on
    stdout; ALSO write `hook deliver: no session registered for host session id "<id>"` to
@@ -3600,7 +3615,8 @@ with those values to recover the ID. The CLI uses `messages.postScoped`, which r
 that supports workspace-pinned posts. The compiled CLI integration tests withhold a reply past
 the IPC timeout and verify that moving the recipient to another workspace cannot duplicate the post.
 
-Both timing options require `--require-ack`. Use `events list --session <id>` to inspect a post's
+Both timing options require `--require-ack`; without it the command exits 1 with an error naming the
+option (_current_). Use `events list --session <id>` to inspect a post's
 state and `events ack --session <id> --event-ids <event-id>` to acknowledge it. Use the same
 `--socket` option for each command when targeting an explicit daemon. See
 [002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current) for the
