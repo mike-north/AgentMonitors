@@ -873,6 +873,12 @@ function recipientSummary(
 }
 
 /**
+ * Sources whose snapshot is the observed value itself, so a `high` delivery
+ * with no diff can show it (002 §9.1).
+ */
+const VALUE_FALLBACK_SOURCES = new Set(['command-poll', 'api-poll']);
+
+/**
  * Map a delivered {@link MonitorEventRecord} into the {@link DeliveryEventSummary}
  * a transport receives. Kept in one place so the claim path and the delivery
  * preview (issue #299) emit byte-identical event summaries.
@@ -915,6 +921,32 @@ function toDeliveryEventSummary(
     // it before rendering (issue #436). Prefer `undefined` over `null` on the
     // delivery summary (optional-field convention), so omit it for a null diff.
     ...(diffText ? { diffText } : {}),
+    ...(!diffText &&
+    event.urgency === 'high' &&
+    VALUE_FALLBACK_SOURCES.has(event.sourceName) &&
+    event.snapshotText !== null
+      ? boundCurrentValue(event.snapshotText)
+      : {}),
+  };
+}
+
+/** Bound on `DeliveryEventSummary.currentValue`, in UTF-16 code units. */
+const MAX_CURRENT_VALUE = 4096;
+
+/** A source can return megabytes, which must not ride every claim reply. */
+function boundCurrentValue(
+  value: string,
+): Pick<DeliveryEventSummary, 'currentValue' | 'currentValueTruncated'> {
+  if (value.length <= MAX_CURRENT_VALUE) return { currentValue: value };
+  // Do not split a surrogate pair at the cut.
+  const last = value.charCodeAt(MAX_CURRENT_VALUE - 1);
+  const end =
+    last >= 0xd800 && last <= 0xdbff
+      ? MAX_CURRENT_VALUE - 1
+      : MAX_CURRENT_VALUE;
+  return {
+    currentValue: value.slice(0, end),
+    currentValueTruncated: true,
   };
 }
 
@@ -3189,8 +3221,8 @@ export class AgentMonitorRuntime {
         (acc, projection) => {
           // A row the per-recipient net collapse suppressed was consumed with
           // its endpoint but never shown to the session, so it gets its own
-          // count whatever its acknowledgement state (an ack by event ID can
-          // still reach it). It keys on the same `net_suppressed_at` marker
+          // count whatever its acknowledgement state (an acknowledgement, scoped
+          // or bulk, can still reach it). It keys on the same `net_suppressed_at` marker
           // delivery's `notNetSuppressed()` excludes.
           const key = deliveryCountKey(projection);
           if (key !== undefined) acc[key] = (acc[key] ?? 0) + 1;
@@ -3708,7 +3740,8 @@ export class AgentMonitorRuntime {
 
   /**
    * Acknowledge events for a session. Omitting `eventIds` acknowledges every
-   * unread event for the session **except all rows** currently leased by an
+   * unacknowledged event for the session, including net-suppressed and
+   * Interpret-suppressed ones, **except all rows** currently leased by an
    * outstanding delivery reservation (issue #300) — `reservedEventIds`
    * returns every candidate held by every live reservation for this session,
    * so more than one row can be excluded at once. Those rows are left unread
@@ -3734,7 +3767,7 @@ export class AgentMonitorRuntime {
       // it actually saw and is NOT filtered here.
       const reserved = this.reservations.reservedEventIds(sessionId);
       ids = this.store
-        .unreadEventIdsForSession(sessionId)
+        .unacknowledgedEventIdsForSession(sessionId)
         .filter((id) => !reserved.has(id));
     }
     const acknowledged = this.store.acknowledgeEvents(sessionId, ids);

@@ -62,6 +62,7 @@ import {
   describeDaemonUnreachable,
   describeDiagnosisFailure,
   describeHolds,
+  holdsAfterEmission,
   describeInternalError,
   describeLifecycle,
   describeNoSessionId,
@@ -949,7 +950,9 @@ Diagnosis:
 
           // Read current workspace holds only after the delivery attempt so a
           // slow diagnosis cannot spend time needed to write or commit work.
-          const debugDiagnosis = async (): Promise<void> => {
+          const debugDiagnosis = async (
+            emitted?: DeliveryClaim,
+          ): Promise<void> => {
             try {
               const diagnosis = await deadlineWait(
                 diagnoseHookDeliveryClient(
@@ -960,7 +963,10 @@ Diagnosis:
                 ),
               );
               debug(describeUnreadCounts(diagnosis));
-              for (const holdLine of describeHolds(diagnosis)) debug(holdLine);
+              for (const holdLine of describeHolds(
+                holdsAfterEmission(diagnosis, emitted),
+              ))
+                debug(holdLine);
             } catch (diagnosisError) {
               debug(describeDiagnosisFailure(diagnosisError));
             }
@@ -1066,7 +1072,7 @@ Diagnosis:
               ...(output !== null ? { lastDeliveryAt: new Date() } : {}),
             });
             if (debugEnabled) {
-              await debugDiagnosis();
+              await debugDiagnosis(output !== null ? reservedClaim : undefined);
               // Claim and cap evidence comes from the delivery replies. An
               // omitted workspace on an older reply cannot establish scope.
               const inScope = (eventWorkspace: string | null | undefined) =>

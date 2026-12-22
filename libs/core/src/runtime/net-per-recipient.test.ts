@@ -76,13 +76,17 @@ function freshStore(): RuntimeStore {
 
 /** Open a lead session and return its id (the store-level helpers key on id). */
 function openLead(store: RuntimeStore, hostSessionId: string): string {
+  // The workspace is only a label, but acknowledging writes the hook-state file,
+  // so that path has to be somewhere writable.
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'agentmon-netpr-state-'));
+  tempDirs.push(stateDir);
   return store.openSession({
     adapter: 'claude-code',
     hostSessionId,
     agentIdentity: hostSessionId,
     role: 'lead',
     workspacePath: WORKSPACE,
-    hookStatePath: path.join(WORKSPACE, `${hostSessionId}.json`),
+    hookStatePath: path.join(stateDir, `${hostSessionId}.json`),
   }).id;
 }
 
@@ -788,5 +792,39 @@ describe('Interpret per distinct delta on the per-recipient seam (G10 PR-B, 002 
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// Issue #856: `events list --unread` shows every unacknowledged projection, so a
+// bare acknowledge must clear every one of them (002 §7).
+describe('session-wide acknowledge after a net collapse (issue #856)', () => {
+  it('acknowledges the net-suppressed intermediate of an A→B→A span', () => {
+    const store = freshStore();
+    const sessionId = openLead(store, 'sess-ack-all');
+    const bystander = openLead(store, 'sess-bystander');
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry(), [
+      claudeCodeAdapter,
+    ]);
+    materialize(store, 'A', 'net');
+    claimNet(store, sessionId);
+    runtime.acknowledgeSession(sessionId);
+    const toB = materialize(store, 'B', 'net');
+    const backToA = materialize(store, 'A', 'net');
+    expect(claimNet(store, sessionId).map((event) => event.id)).toEqual([
+      backToA,
+    ]);
+
+    const listed = () =>
+      store
+        .listEvents({ sessionId, unreadOnly: true })
+        .map((event) => event.id);
+    expect(listed().sort()).toEqual([toB, backToA].sort());
+
+    expect(runtime.acknowledgeSession(sessionId)).toBe(2);
+    expect(listed()).toEqual([]);
+    // Another session's rows are untouched.
+    expect(
+      store.listEvents({ sessionId: bystander, unreadOnly: true }),
+    ).toHaveLength(3);
   });
 });

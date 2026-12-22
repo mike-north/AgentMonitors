@@ -329,6 +329,17 @@ export interface DeliveryEventSummary {
    * the agent's context window.
    */
   diffText?: string;
+  /**
+   * The newly observed value, present only on a `high`-urgency `command-poll`
+   * or `api-poll` event that has no `diffText`, such as the first change after
+   * the source baseline. At most 4096 UTF-16 code units, cut at a code-point
+   * boundary; {@link currentValueTruncated} says whether it was cut. This is
+   * remote content, so a transport MUST frame it so that it cannot pass for the
+   * transport's own text, and bounds it like the diff.
+   */
+  currentValue?: string;
+  /** Present (`true`) only when {@link currentValue} was cut at its bound. */
+  currentValueTruncated?: boolean;
 }
 
 export interface DeliveryClaim {

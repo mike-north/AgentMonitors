@@ -3183,9 +3183,15 @@ the push within one shared deadline. Otherwise it releases the reservation witho
 monitor claim fields ([006 §4.5.2](./006-agent-integration.md)). Direct-post offers have their own
 claim transition during durable preparation ([006 §4.5.1](./006-agent-integration.md)).
 
-Bulk acknowledgement selects eligible unread projection IDs without reading event contents.
-It therefore acknowledges projections for malformed tags as well as readable siblings, while
-preserving the existing exclusions for active reservations and suppressed projections.
+Bulk acknowledgement selects every unacknowledged projection of the session, without reading
+event contents, and excludes only rows held by an active reservation. It therefore acknowledges
+projections for malformed tags as well as readable siblings, and **MUST** include net-suppressed
+(§1.1.7) and Interpret-suppressed (§1.1.8) projections: no transport surfaces them, but
+`events list --unread` shows them, so the caller must be able to clear them (issue #856). For
+example, after a `net` monitor's value goes A → B → A, one bulk acknowledgement clears both the
+delivered A event and the suppressed B event. Verified:
+`libs/core/src/runtime/net-per-recipient.test.ts` and
+`apps/cli/src/commands/delivery-state.integration.test.ts`.
 
 Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/storage/schema.ts` — `sessionEventState` columns (lines 86–96).
 
@@ -3369,7 +3375,18 @@ For a poll with a recorded acquisition time, the age window starts when `observe
 
 An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `poll-admission.test.ts` checks this boundary for two recipients after reopening; `delivery-clock.test.ts` covers the legacy boundary and the shared decision surfaces.
 
-Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, and `diffText`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
+Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, `diffText`, `currentValue`, and `currentValueTruncated`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
+
+**New value when there is no diff (_current_, issue #856).** The first change after a source
+baseline has no earlier runtime snapshot, so it carries no `diffText`. For a `high`-urgency event
+from `command-poll` or `api-poll` with no non-empty `diffText` and a stored snapshot, the summary
+**MUST** carry that snapshot as `currentValue`, so the recipient can see what changed. It is absent
+otherwise. `currentValue` is at most 4096 UTF-16 code units, cut at a code-point boundary, and
+`currentValueTruncated: true` marks a cut value. A transport that renders it **MUST** bound it like
+the diff and **MUST** frame it so it cannot pass for the transport's own text
+([006 §4.2.1](./006-agent-integration.md)). It holds the same text a
+later diff would be computed from (stdout or the response body), and no additional redaction
+applies to it. Verified: `libs/core/src/runtime/high-urgency-value.test.ts`.
 
 Verified: `libs/core/src/runtime/service.ts` — `claimDelivery()` turn-interruptible high branch: `settledHigh` filters by age, payload includes `summarizeEvents(...)` and a full `events` array with `body: event.body` and the recipient-specific `diffText` (`perRecipientDiffsForSession`, falling back to `MonitorEventRecord.diffText`).
 

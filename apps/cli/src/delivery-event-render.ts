@@ -35,6 +35,9 @@ export const MAX_EVENT_DIFF = 800;
  */
 export const DIFF_ELISION_MARKER = '\n… (change summary truncated)';
 
+/** Appended when a new value shown in place of a diff exceeds the same bound. */
+export const VALUE_ELISION_MARKER = '\n… (new value truncated)';
+
 /**
  * Bytes that need no escaping at all inside {@link escapeShellPath}'s output —
  * deliberately conservative (alphanumerics plus the handful of characters a
@@ -137,6 +140,31 @@ export function truncateWithMarker(
  */
 function boundDiff(diff: string): string {
   return truncateWithMarker(diff, MAX_EVENT_DIFF, DIFF_ELISION_MARKER);
+}
+
+/** Every character or pair a reader could take as ending a line. */
+const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
+
+/**
+ * Prefix every line of a remotely supplied value with `| `, so that none of its
+ * lines can pass for an event heading, an acknowledge instruction or any other
+ * line the transport writes. The result, including {@link VALUE_ELISION_MARKER}
+ * when the value was cut here or upstream, is at most {@link MAX_EVENT_DIFF}.
+ */
+function frameValue(
+  value: string,
+  cutUpstream: boolean | undefined,
+  sanitize: (value: string) => string,
+): string {
+  const framed = sanitize(
+    value
+      .split(LINE_BREAK)
+      .map((line) => `| ${line}`)
+      .join('\n'),
+  );
+  return cutUpstream || framed.length > MAX_EVENT_DIFF
+    ? appendMarkerWithinCap(framed, MAX_EVENT_DIFF, VALUE_ELISION_MARKER)
+    : framed;
 }
 
 /**
@@ -255,6 +283,11 @@ export function buildEventBlock(
   if (event.diffText && event.diffText.trim().length > 0) {
     const diff = sanitize(boundDiff(event.diffText));
     block += `\n\nChanges:\n${diff}`;
+  } else if (event.currentValue !== undefined) {
+    const value = event.currentValue.trim()
+      ? frameValue(event.currentValue, event.currentValueTruncated, sanitize)
+      : '(empty)';
+    block += `\n\nNew value:\n${value}`;
   }
   return block;
 }

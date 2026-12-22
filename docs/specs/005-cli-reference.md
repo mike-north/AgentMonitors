@@ -947,7 +947,7 @@ reopened as a subagent leave the tally. Each counted projection falls under exac
 - `netSuppressed` — an older intermediate of a `baseline-strategy: net` catch-up span that the
   per-recipient net collapse folded into a newer endpoint before any claim surfaced it (002
   §1.1.7). The session was never shown it. It stays under this count whether or not it is
-  later acknowledged (an ack by event ID can reach it), so it is never counted as `claimed` or
+  later acknowledged (an acknowledgement, scoped or bulk, can reach it), so it is never counted as `claimed` or
   `acknowledged`. A row an older version marked suppressed after it had already been shown keeps
   that marker and still counts here.
 - `unread` — unsuppressed and unacknowledged, with no current claim. This includes an expired claim.
@@ -1864,7 +1864,10 @@ exits 1 with
 naming each such id, and acknowledges none of the ids, including the valid ones. An `--event-ids`
 value that names no id at all (`""` or `,`) exits 1 with `--event-ids named no event ids`.
 
-Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
+Bulk acknowledgement covers every event `events list --unread` shows for the session, including
+net-suppressed and Interpret-suppressed ones that were never delivered to a transport
+([002 §7](./002-runtime-delivery.md)), and events whose tags are malformed. The one exception is
+below.
 
 **Exception — rows leased by an in-flight delivery reservation:** omitting `--event-ids`
 acknowledges every unread row for the session **except** any currently held by outstanding
