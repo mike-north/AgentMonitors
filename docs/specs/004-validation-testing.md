@@ -110,7 +110,8 @@ although an already-established first baseline remains a truthful text statement
 Required regression scenarios for Refs #305 / decision #555:
 
 - Real Git non-repo/missing cwd, missing Git, unknown/option-looking/non-commit refs reject with
-  the exact 003 §6.5 diagnostic; child stderr is quiet. Commit and annotated commit-tag controls
+  the exact 003 §6.5 diagnostic, naming the ref and repository; an authored value with control
+  characters stays one bounded line. Child stderr is quiet. Commit and annotated commit-tag controls
   baseline successfully; absent old SHA rebaselines and failed show omits only the snapshot.
 - In both SHA-1 and SHA-256 repositories, source and built-source tests MUST reject
   `HEAD:payload` even when `payload^{commit}` is also a tracked blob. They MUST preserve

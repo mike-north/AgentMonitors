@@ -215,13 +215,13 @@ describe('buildEventBlock', () => {
     const block = buildEventBlock(
       makeEvent({
         summary: 'The status page reported a brief outage.', // Interpret digest
-        objectDetail: 'Incoming change: docs/specs/001.md (modified)',
+        objectDetail: 'Git ref change: docs/specs/001.md (modified)',
       }),
       identity,
     );
     // Object identity (deterministic, never digest-replaced) renders first...
     expect(block).toBe(
-      '### m1 (high)\nt1\nIncoming change: docs/specs/001.md (modified)\nThe status page reported a brief outage.\n\na body',
+      '### m1 (high)\nt1\nGit ref change: docs/specs/001.md (modified)\nThe status page reported a brief outage.\n\na body',
     );
     // ...and the digest is NOT dropped: a named multi-object prose delivery
     // must not silently discard a successful Interpret summarization.
@@ -264,13 +264,13 @@ describe('buildEventBlock', () => {
     expect(
       buildEventBlock(
         makeEvent({
-          objectDetail: 'Incoming change: docs/specs/001.md (modified)',
-          summary: 'Incoming change: docs/specs/001.md (modified)',
+          objectDetail: 'Git ref change: docs/specs/001.md (modified)',
+          summary: 'Git ref change: docs/specs/001.md (modified)',
         }),
         identity,
       ),
     ).toBe(
-      '### m1 (high)\nt1\nIncoming change: docs/specs/001.md (modified)\n\na body',
+      '### m1 (high)\nt1\nGit ref change: docs/specs/001.md (modified)\n\na body',
     );
   });
 });

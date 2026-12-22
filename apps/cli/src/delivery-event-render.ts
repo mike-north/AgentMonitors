@@ -243,7 +243,7 @@ export function buildEventBlock(
   const body = sanitize(event.body);
   // The title is the monitor's authored name (002 §5.4, issue #449) — it says
   // what the monitor is FOR, but not which object moved. `objectDetail` carries
-  // the source's deterministic per-object text ("Incoming change:
+  // the source's deterministic per-object text ("Git ref change:
   // docs/specs/001.md (modified)"), so it is rendered on its own line whenever
   // it adds something the title does not already say. Without it a per-object
   // source's delivery would name no object at all, which is exactly the

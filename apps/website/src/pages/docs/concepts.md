@@ -40,7 +40,7 @@ Current bundled source types:
 | `file-fingerprint` | Local file changes via SHA-256 hashing |
 | `api-poll` | HTTP endpoint response changes |
 | `schedule` | Cron-based time triggers |
-| `incoming-changes` | Files changed by an incoming `git pull` |
+| `incoming-changes` | Files changed by a git ref movement (pull, commit, reset, checkout) |
 
 ## Urgency
 
