@@ -393,6 +393,21 @@ function describeTick(result: RuntimeTickResult): LastTickReport {
   };
 }
 
+/** Longest reason or message `daemon status` prints per monitor in text. */
+const STATUS_DETAIL_LIMIT = 120;
+
+/**
+ * One line of bounded length. The middle is elided because a diagnostic names
+ * the problem at its start and often the cause or position at its end.
+ */
+function statusDetail(text: string): string {
+  const chars = Array.from(text.replace(/\s*\n\s*/g, ' '));
+  if (chars.length <= STATUS_DETAIL_LIMIT) return chars.join('');
+  const head = Math.ceil((STATUS_DETAIL_LIMIT - 1) / 2);
+  const tail = STATUS_DETAIL_LIMIT - 1 - head;
+  return `${chars.slice(0, head).join('')}…${chars.slice(-tail).join('')}`;
+}
+
 /** The `daemon status` text line, or nothing when the last tick was clean. */
 function lastTickLine(report: LastTickReport): string | undefined {
   const oneLine = (text: string) => text.replace(/\s*\n\s*/g, ' ');
@@ -403,13 +418,13 @@ function lastTickLine(report: LastTickReport): string | undefined {
   const count = (n: number) => `${String(n)} monitor${n === 1 ? '' : 's'}`;
   if (report.skipped.length > 0) {
     const details = report.skipped
-      .map((entry) => `${entry.monitorId}: ${oneLine(entry.reason)}`)
+      .map((entry) => `${entry.monitorId}: ${statusDetail(entry.reason)}`)
       .join('; ');
     parts.push(`${count(report.skipped.length)} skipped (${details})`);
   }
   if (report.errored.length > 0) {
     const details = report.errored
-      .map((entry) => `${entry.monitorId}: ${oneLine(entry.message)}`)
+      .map((entry) => `${entry.monitorId}: ${statusDetail(entry.message)}`)
       .join('; ');
     parts.push(`${count(report.errored.length)} errored (${details})`);
   }
@@ -695,6 +710,9 @@ async function runOwnedLoop(
       console.error(`AgentMon watch setup failed: ${message}`);
     }
 
+    // Rejections already logged, so a file left broken is not repeated on every
+    // poll. `daemon status` still reports it from `lastTick`.
+    let loggedRejections = new Set<string>();
     while (!isStoppingRequested()) {
       try {
         const result = await runtime.tick(monitorsDir, workspacePath);
@@ -702,12 +720,18 @@ async function runOwnedLoop(
         // Log events, observation failures, and validation skips: a silent
         // `emitted 0` must not hide a broken source or rejected config
         // (issue #117). A clean no-change tick still logs nothing.
+        const rejections = new Set<string>();
+        const toLog = result.skippedMonitors.filter((entry) => {
+          if (entry.validationError === undefined) return true;
+          const key = JSON.stringify([entry.monitorId, entry.validationError]);
+          rejections.add(key);
+          return !loggedRejections.has(key);
+        });
+        loggedRejections = rejections;
         if (
           result.emittedEventIds.length > 0 ||
           result.erroredObservations.length > 0 ||
-          result.skippedMonitors.some(
-            (entry) => entry.validationError !== undefined,
-          )
+          toLog.some((entry) => entry.validationError !== undefined)
         ) {
           const summary = appendErroredLines(
             `Emitted ${String(result.emittedEventIds.length)} event(s) from ${String(result.evaluatedMonitors.length)} monitor(s)${
@@ -717,9 +741,7 @@ async function runOwnedLoop(
             }`,
             result.erroredObservations,
           );
-          console.log(
-            appendSkippedSuffix(summary, result.skippedMonitors, new Date()),
-          );
+          console.log(appendSkippedSuffix(summary, toLog, new Date()));
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

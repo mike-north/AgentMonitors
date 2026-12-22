@@ -111,6 +111,7 @@ interface RunResult {
 }
 
 interface DaemonHandle {
+  output: () => string;
   stop: () => void;
   waitForExit: () => Promise<void>;
 }
@@ -481,6 +482,7 @@ async function startDaemon(
       stdout.includes('AgentMon daemon listening')
     ) {
       return {
+        output: () => stdout,
         stop: () => {
           child.kill('SIGTERM');
         },
@@ -14601,6 +14603,57 @@ body
       expect(JSON.parse(status('--format', 'json'))).toMatchObject({
         lastTick: { failure: expect.stringContaining('Duplicate monitor ids') },
       });
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  it('logs a rejection once until it changes, and caps it on the status line', async () => {
+    const { dir, monitorsRoot, env } = workspaceWith({ broken: unknownSource });
+    const socket = path.join(dir, 'd.sock');
+    const daemon = await startDaemon(monitorsRoot, dir, env, socket);
+    try {
+      const status = (...extra: string[]) =>
+        runWithEnv(['daemon', 'status', '--socket', socket, ...extra], env, dir)
+          .stdout;
+      const logged = () => daemon.output().match(/broken: skipped — .*/g) ?? [];
+      const completedAt = () =>
+        (
+          JSON.parse(status('--format', 'json')) as {
+            lastTick?: { completedAt: string };
+          }
+        ).lastTick?.completedAt;
+
+      await expect
+        .poll(() => logged().length, { timeout: 10_000, interval: 100 })
+        .toBe(1);
+      // Let at least two further ticks finish with the file still broken.
+      for (let ticks = 0; ticks < 2; ticks++) {
+        const previous = completedAt();
+        await expect
+          .poll(completedAt, { timeout: 10_000, interval: 100 })
+          .not.toBe(previous);
+      }
+      expect(logged()).toHaveLength(1);
+
+      const longName = `start-${'x'.repeat(300)}-end`;
+      writeFileSync(
+        path.join(monitorsRoot, 'broken', 'MONITOR.md'),
+        unknownSource.replace('nope', longName),
+      );
+      await expect
+        .poll(() => logged().length, { timeout: 10_000, interval: 100 })
+        .toBe(2);
+      const line = status()
+        .split('\n')
+        .find((entry) => entry.startsWith('Last tick:'));
+      expect(line).toContain('broken: unknown source "start-');
+      expect(line).toContain('…');
+      expect(line).toContain('-end"');
+      expect(line?.length).toBeLessThan(200);
+      expect(status('--format', 'json')).toContain(longName);
     } finally {
       daemon.stop();
       await daemon.waitForExit();

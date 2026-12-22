@@ -1372,7 +1372,8 @@ For monitors without an authored cadence, the runtime uses the source's default 
 **Monitors that cannot run:** a monitor file that does not parse, fails the schema, names an unknown
 source or has invalid source config does not stop the tick. Each is printed as
 `<monitorId>: skipped — <reason>` and listed in `skippedMonitors` with a `validationError`
-([002 §2.5](./002-runtime-delivery.md#25-tick-result)). The exit code stays `0`.
+([002 §2.5](./002-runtime-delivery.md#25-tick-result)). The exit code stays `0`. `daemon run` logs
+a rejection when it first appears or its reason changes, not on every poll.
 
 **JSON output (`--format json`):** the raw `RuntimeTickResult` object:
 
@@ -1515,7 +1516,8 @@ Last tick: failed (<message>)
 
 A running daemon prints at most one of the two `Last tick:` lines, and only when its last finished
 tick threw, skipped a monitor that cannot run as written, or had an errored observation. Monitors
-that are only waiting for their cadence are not counted. JSON output carries the same facts as
+that are only waiting for their cadence are not counted. The text line caps each monitor's reason or
+message at 120 characters, eliding the middle; JSON output keeps it whole. JSON output carries the same facts as
 `lastTick`: `{ completedAt, failure?, skipped: [{ monitorId, reason }], errored: [{ monitorId,
 message }] }`, present once the daemon has finished a tick, with empty arrays after a clean one. The
 report lives in the daemon process, so the no-daemon fallback has none and `daemon once` does not

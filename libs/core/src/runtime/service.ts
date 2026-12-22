@@ -4589,14 +4589,27 @@ export class AgentMonitorRuntime {
 
     const invalidCadencePaths = new Set<string>();
     // Every file the scan rejected is a monitor this tick does not run, so
-    // each one is reported (002 §2.5).
+    // each one is reported (002 §2.5). A file whose id another monitor file also
+    // claims (`foo.md` beside `foo/MONITOR.md`) is labelled by its path.
+    const idClaims = new Map<string, number>();
+    for (const filePath of [
+      ...result.monitors.map(({ monitor }) => monitor.filePath),
+      ...result.errors.map((error) => error.filePath),
+    ]) {
+      const id = monitorIdFromPath(filePath);
+      idClaims.set(id, (idClaims.get(id) ?? 0) + 1);
+    }
     for (const { filePath, error } of result.errors) {
       // Only an invalid cadence also retires a live watcher below.
       if (/(?:^|; )cadence(?:[.:])/.test(error)) {
         invalidCadencePaths.add(filePath);
       }
+      const id = monitorIdFromPath(filePath);
       acc.skippedMonitors.push({
-        monitorId: monitorIdFromPath(filePath),
+        monitorId:
+          (idClaims.get(id) ?? 0) > 1
+            ? path.relative(path.resolve(monitorsDir), filePath)
+            : id,
         validationError: error,
       });
     }

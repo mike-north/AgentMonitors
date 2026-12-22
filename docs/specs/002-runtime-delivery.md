@@ -1189,6 +1189,8 @@ The runtime **MUST** surface `erroredObservations` so a caller (e.g. the CLI tic
 A monitor that cannot run as written **MUST NOT** stop the other monitors: the tick evaluates every
 valid monitor and reports the rest, on every tick until the file is corrected. An unknown-source
 monitor that holds accepted notify work keeps it and is also listed in `erroredObservations`.
+When a rejected file's id is also claimed by another monitor file (`foo.md` beside
+`foo/MONITOR.md`), the rejected file's `monitorId` is its path relative to the monitors directory.
 Watcher startup skips an unknown source the same way, reporting it through `onError`. Duplicate
 monitor ids still fail the whole tick, because runtime state is keyed by id. Verified by
 `apps/cli/src/commands/cli.integration.test.ts` ("monitors the tick cannot run").
