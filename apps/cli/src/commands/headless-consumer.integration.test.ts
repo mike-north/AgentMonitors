@@ -255,7 +255,7 @@ describe('headless consumer without a resident daemon (issue #802)', () => {
       first[0]?.id ?? '',
     ]);
     expect(ack.exitCode, ack.stderr).toBe(0);
-    expect(ack.stdout).toContain('Acknowledged events.');
+    expect(ack.stdout).toContain('Acknowledged 1 event.');
     expect(ack.stderr).toContain(NOTICE);
     expect(await unread(sessionId)).toEqual([]);
 

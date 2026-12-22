@@ -16,7 +16,11 @@ import {
   createDb,
   validateScope,
 } from '@agentmonitors/core';
-import source, { isNotFoundError, observeFileFingerprint } from './index.js';
+import source, {
+  hasFileFingerprintMatches,
+  isNotFoundError,
+  observeFileFingerprint,
+} from './index.js';
 
 const dirs: string[] = [];
 
@@ -943,5 +947,24 @@ When the file changes, act on it.
     // … and the snapshot the runtime persisted is the source's current-state
     // whole, verbatim — not a delta.
     expect(latest?.snapshotText).toBe('alpha\nbeta v3\n');
+  });
+});
+
+describe('hasFileFingerprintMatches', () => {
+  it('applies cwd, ignore and directory exclusion as observation does', async () => {
+    const dir = makeTempDir();
+    mkdirSync(path.join(dir, 'sub', 'target'), { recursive: true });
+    symlinkSync(path.join(dir, 'sub', 'target'), path.join(dir, 'sub', 'link'));
+    writeFileSync(path.join(dir, 'sub', 'a.log'), 'x');
+    const matches = (config: Record<string, unknown>) =>
+      hasFileFingerprintMatches(config, dir);
+
+    await expect(matches({ globs: 'sub/*.log' })).resolves.toBe(true);
+    await expect(matches({ globs: '*.log', cwd: 'sub' })).resolves.toBe(true);
+    await expect(matches({ globs: '*.log' })).resolves.toBe(false);
+    await expect(
+      matches({ globs: 'sub/*.log', ignore: '**/*.log' }),
+    ).resolves.toBe(false);
+    await expect(matches({ globs: 'sub/link' })).resolves.toBe(false);
   });
 });
