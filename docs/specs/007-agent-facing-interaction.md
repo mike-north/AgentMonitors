@@ -177,14 +177,14 @@ computes a textual diff of one observed object **between two stored points in ti
 > Verified:
 > `libs/core/src/storage/schema.ts` (`ephemeral_monitors` table) ·
 > `libs/core/src/runtime/service.ts` (`declareEphemeralMonitor`, `listEphemeralMonitors`,
-> `cancelEphemeralMonitor`, `ephemeralRecordToMonitor`, `reapDormantSessions`, the ephemeral pass of
+> `cancelEphemeralMonitor`, `ephemeralRecordToMonitor`, `sweepSessionLiveness`, the ephemeral pass of
 > `tick()` via `evaluateMonitorOnTick`, and reap-on-`closeSession`) ·
 > `libs/core/src/runtime/store.ts` (`insertEphemeralMonitor`, `listActiveEphemeralMonitors`,
 > `listEphemeralMonitorsForSession`, `reapEphemeralMonitor`, `reapEphemeralMonitorsForSession`,
 > `staleActiveSessions`, and the `restrictToSessionId` projection gate in `insertEvent` — which also
 > re-checks the ephemeral monitor is still `active` at insert so a `watch cancel`/close that races an
 > in-flight tick projects nothing, and keeps ephemeral events out of an unscoped `listEvents`) ·
-> `apps/cli/src/commands/watch.ts` + `apps/cli/src/daemon-ipc.ts` (`watch.declare|list|cancel`) ·
+> `apps/cli/src/commands/watch.ts` + `apps/cli/src/daemon-methods.ts` (`watch.declare|list|cancel`) ·
 > `libs/core/src/runtime/ephemeral-monitors.test.ts` and the
 > `describe('ephemeral monitors: watch declare/list/cancel (007 §4 / 005 §14.4)')` suite in
 > `apps/cli/src/commands/cli.integration.test.ts`.
