@@ -486,30 +486,48 @@ printf '{"session_id":"claude-abc123","cwd":"%s"}' "$PWD" | agentmonitors sessio
 
 ## `events` — query or acknowledge runtime events
 
-With the daemon running, use `events list --session <id> --unread` and `events ack --session <id>`
-to review and acknowledge pending deliveries. Get the session ID from `agentmonitors session list`.
+Use `events list` to read what the workspace's monitors found. Use
+`events list --session <id> --unread` and `events ack --session <id>` to review and acknowledge a
+session's pending deliveries. Get the session ID from `agentmonitors session list`.
 After upgrading, rows from the retired `InboxService` API are available in SQLite with
 `SELECT * FROM legacy_inbox_items;`.
 
 ### `events list`
 
 ```bash
-agentmonitors events list --session <id> [options]
+agentmonitors events list [--session <id>] [options]
 ```
 
-| Flag                    | Default      | Description                                    |
-| -------------------------- | -------------- | -------------------------------------------------- |
-| `--session <id>`          | required        | AgentMon session id                              |
-| `--socket <path>`         | resolved default | Unix domain socket path                          |
-| `--monitor <id>`          | —               | Filter by monitor id                             |
-| `--urgency <urgency>`     | —               | `low`, `normal`, `high`                          |
-| `--tag <tag>`             | `[]`             | Repeatable — `--tag foo --tag bar`                |
-| `--scope <pairs>`         | —               | `key=value,key2=value2`                          |
-| `--unread`                | —               | Only unread events                               |
-| `--since-baseline`        | —               | Only events since the session baseline           |
-| `--format <format>`       | auto-detect      | `toon`, `json`, `text`                           |
+Without `--session`, lists every event the workspace's monitors have produced, newest first. This is
+read-only and needs no agent session, so a cron job, shell user or CI step can see what
+`daemon once` found. It shows and changes no delivery state (unread, claimed, acknowledged), because
+that is per session.
+
+With `--session <id>`, lists the events projected into that session, with its delivery state.
+
+Both work with or without a running daemon.
+
+| Flag                  | Default            | Description                                              |
+| --------------------- | ------------------ | -------------------------------------------------------- |
+| `--session <id>`      | —                  | AgentMon session id; lists that session's events         |
+| `--workspace <path>`  | current directory  | Workspace to read (`$CLAUDE_PROJECT_DIR` wins if set)    |
+| `--socket <path>`     | resolved default   | Unix domain socket path                                  |
+| `--monitor <id>`      | —                  | Filter by monitor id                                     |
+| `--urgency <urgency>` | —                  | `low`, `normal`, `high`                                  |
+| `--tag <tag>`         | `[]`               | Repeatable — `--tag foo --tag bar`                       |
+| `--scope <pairs>`     | —                  | `key=value,key2=value2`                                  |
+| `--since <iso>`       | —                  | Only events created after this ISO-8601 date or time     |
+| `--limit <n>`         | —                  | Only the newest `n` events                               |
+| `--unread`            | —                  | Only unread events (needs `--session`)                   |
+| `--since-baseline`    | —                  | Only events since the session baseline (needs `--session`) |
+| `--format <format>`   | auto-detect        | `toon`, `json`, `text`, `id`                             |
 
 ```bash
+# What did my monitors find?
+agentmonitors daemon once
+agentmonitors events list --since 2026-01-01 --limit 20
+
+# What does this session still have to handle?
 agentmonitors events list --session 01hz3k9x2pabcdefg --unread
 ```
 

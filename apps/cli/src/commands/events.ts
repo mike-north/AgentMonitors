@@ -1,11 +1,20 @@
 import path from 'node:path';
 import { Command, Option } from 'commander';
-import { shellSingleQuote } from '@agentmonitors/core';
+import { scanMonitors, shellSingleQuote } from '@agentmonitors/core';
+import type { EventQuery, MonitorEventRecord } from '@agentmonitors/core';
 import { renderToon, resolveFormat } from '../toon-format.js';
 import {
   acknowledgeEventsClient,
   listEventsClient,
+  listObservationHistoryClient,
 } from '../runtime-client.js';
+import {
+  DIFF_ELISION_MARKER,
+  MAX_EVENT_DIFF,
+  truncateWithMarker,
+} from '../delivery-event-render.js';
+import { parseIntegerOption } from '../integer-option.js';
+import { reportError } from '../output.js';
 import {
   reportManualDaemonError,
   resolveManualDaemonSocketPath,
@@ -28,10 +37,9 @@ function resolveCommandWorkspace(workspace?: string): string {
 }
 
 /**
- * Both `events list` and `events ack` require `--session`, an id the user has
- * no obvious way to discover from the bare `error: required option ...` line
- * (issue #420 P2). Point them at `session list`, and note the same in
- * `--help`.
+ * `events ack` requires `--session` (and `events list` takes it to read one
+ * session), an id the user has no obvious way to discover (issue #420 P2).
+ * Point them at `session list` in `--help`, and on the missing-option error.
  */
 const SESSION_DISCOVERY_HINT =
   'Run `agentmonitors session list` to find a session id.';
@@ -90,20 +98,123 @@ export function singleLineSafe(value: string): string {
     );
 }
 
+/**
+ * ISO-8601 date or date-time. A date alone is UTC midnight and a date-time with
+ * no zone is local time (the `Date` rules).
+ */
+const ISO_8601 =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+function parseSince(raw: string): Date {
+  const match = ISO_8601.exec(raw);
+  const value = new Date(raw);
+  // `Date` rolls an impossible day such as 02-30 into the next month.
+  const [, year, month, day] = match ?? [];
+  const calendar = new Date(
+    Date.UTC(Number(year), Number(month) - 1, Number(day)),
+  );
+  if (
+    !match ||
+    Number.isNaN(value.getTime()) ||
+    calendar.getUTCDate() !== Number(day)
+  ) {
+    throw new Error(
+      `--since must be an ISO-8601 date or date-time (got ${JSON.stringify(raw)}).`,
+    );
+  }
+  return value;
+}
+
+function parseLimit(raw: string): number {
+  const parsed = parseIntegerOption('--limit', raw, {
+    min: 1,
+    max: Number.MAX_SAFE_INTEGER,
+  });
+  if (!parsed.ok) throw new Error(parsed.message);
+  return parsed.value;
+}
+
+/**
+ * Ids defined in the workspace's default monitors directory, including
+ * definitions that currently fail to parse.
+ */
+async function definedMonitorIds(monitorsDir: string): Promise<Set<string>> {
+  const { monitors, errors } = await scanMonitors(monitorsDir);
+  return new Set([
+    ...monitors.map((entry) => entry.monitor.id),
+    ...errors.map(({ filePath }) =>
+      path.basename(filePath) === 'MONITOR.md'
+        ? path.basename(path.dirname(filePath))
+        : path.basename(filePath, '.md'),
+    ),
+  ]);
+}
+
+/**
+ * The change summary under a workspace-listing row, bounded like the delivery
+ * transports' one. Every line is indented and control-escaped, so untrusted
+ * diff text cannot start a line that reads as another event row.
+ */
+function indentedDiff(diffText: string): string {
+  return truncateWithMarker(diffText, MAX_EVENT_DIFF, DIFF_ELISION_MARKER)
+    .replace(/\r?\n$/, '')
+    .split(/\r\n|[\r\n\u2028\u2029]/)
+    .map((line) => `    ${singleLineSafe(line.replaceAll('\t', '  '))}`)
+    .join('\n');
+}
+
+/**
+ * One `--format text` record. A session row carries that session's delivery
+ * state; a workspace row has none, and carries the created time and the change
+ * summary instead.
+ */
+function textRow(event: MonitorEventRecord, inWorkspace: boolean): string {
+  // `title` is the monitor's authored name (002 §5.4, issue #449): it says what
+  // the monitor is FOR, not which object moved. A multi-object source emits one
+  // row per object under that shared title, so append the per-object `summary`
+  // whenever it says something the title doesn't. Unlike `buildEventBlock`'s
+  // detail line, `summary === body` does not suppress it: these rows never
+  // render `body`, so it would drop the only per-object detail.
+  const detail =
+    event.summary && event.summary !== event.title
+      ? `  ${singleLineSafe(event.summary)}`
+      : '';
+  const diagnostic = event.tagsError
+    ? `  ${singleLineSafe(event.tagsError)}`
+    : '';
+  // `monitorId`, `title` and `summary` are untrusted, hence `singleLineSafe`;
+  // the comparison above uses the raw values.
+  const head = `${event.id}  ${singleLineSafe(event.monitorId)}  ${event.urgency}`;
+  const tail = `${singleLineSafe(event.title)}${detail}${diagnostic}`;
+  if (!inWorkspace) {
+    return `${head}  ${event.messageState ?? event.deliveryState ?? 'unread'}  ${tail}`;
+  }
+  const row = `${head}  ${new Date(event.createdAt).toISOString()}  ${tail}`;
+  return event.diffText?.trim()
+    ? `${row}\n${indentedDiff(event.diffText)}`
+    : row;
+}
+
 export const eventsCommand = new Command('events').description(
   'Query or acknowledge runtime events',
 );
 
-const eventsListCommand = eventsCommand
+eventsCommand
   .command('list')
-  // The summary itself names the required option (issue #389 P3): `events
-  // --help` renders only this line per subcommand, so without it the
-  // requirement is discoverable only by running the command and reading
-  // commander's `error: required option '--session <id>' not specified`.
-  .description('List events for a session (requires --session <id>)')
-  .requiredOption('--session <id>', 'AgentMon session id (required)')
+  // `events --help` renders only this line per subcommand, so it names both
+  // modes.
+  .description(
+    "List the workspace's events, or one session's with --session <id>",
+  )
+  .option(
+    '--session <id>',
+    "AgentMon session id; lists that session's events with their delivery state",
+  )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
-  .option('--workspace <path>', WORKSPACE_OPTION_DESCRIPTION)
+  .option(
+    '--workspace <path>',
+    'Workspace to list, or whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
+  )
   .option('--monitor <id>', 'Filter by monitor id')
   .addOption(
     new Option('--urgency <urgency>', 'Filter by urgency').choices([
@@ -114,120 +225,167 @@ const eventsListCommand = eventsCommand
   )
   .option('--tag <tag>', 'Filter by tag (repeatable)', collectTag, [])
   .option('--scope <pairs>', 'Scope filters like key=value,key2=value2')
-  .option('--unread', 'Only unread events')
-  .option('--since-baseline', 'Only include events since the session baseline')
+  .option(
+    '--since <iso>',
+    'Only events created after this ISO-8601 date or date-time',
+  )
+  .option('--limit <n>', 'Only the newest n matching events')
+  .option('--unread', 'Only unread events (requires --session)')
+  .option(
+    '--since-baseline',
+    'Only include events since the session baseline (requires --session)',
+  )
   .addOption(
     new Option(
       '--format <format>',
-      'Output format; text is compact, one line per event',
+      'Output format; text is compact, one line per event (without --session, followed by indented change lines); id prints only event ids',
     )
-      .choices(['toon', 'json', 'text'])
+      .choices(['toon', 'json', 'text', 'id'])
 
       .default(undefined, 'auto (toon for agents, text for humans)'),
   )
   .action(
     async (options: {
-      session: string;
+      session?: string;
       socket?: string;
       workspace?: string;
       monitor?: string;
       urgency?: 'low' | 'normal' | 'high';
       tag: string[];
       scope?: string;
+      since?: string;
+      limit?: string;
       unread?: boolean;
       sinceBaseline?: boolean;
       format: string | undefined;
     }) => {
-      const format = resolveFormat(options.format);
+      const format =
+        options.format === 'id' ? 'id' : resolveFormat(options.format);
       try {
+        // An empty `--session` is an unknown session, not the workspace mode.
+        const inWorkspace = options.session === undefined;
+        if (inWorkspace && (options.unread || options.sinceBaseline)) {
+          reportError(
+            `${options.unread ? '--unread' : '--since-baseline'} is per session and needs --session <id>. ${SESSION_DISCOVERY_HINT}`,
+            format === 'json',
+          );
+          return;
+        }
         const scope = parseScope(options.scope);
+        const since =
+          options.since === undefined ? undefined : parseSince(options.since);
+        const limit =
+          options.limit === undefined ? undefined : parseLimit(options.limit);
         const workspace = resolveCommandWorkspace(options.workspace);
-        const query = {
-          sessionId: options.session,
+        const query: EventQuery = {
+          ...(options.session === undefined
+            ? { workspacePath: workspace }
+            : { sessionId: options.session }),
           ...(options.monitor ? { monitorId: options.monitor } : {}),
           ...(options.urgency ? { urgency: options.urgency } : {}),
           ...(options.tag.length > 0 ? { tags: options.tag } : {}),
           ...(scope ? { scope } : {}),
+          ...(since ? { since } : {}),
           ...(options.unread ? { unreadOnly: true } : {}),
           ...(options.sinceBaseline ? { sinceBaseline: true } : {}),
         };
+        // An empty workspace listing for one monitor may mean a mistyped id:
+        // ask whether the store has ever recorded anything under it.
+        const checkedMonitor = inWorkspace ? options.monitor : undefined;
+        const recordQuery =
+          checkedMonitor === undefined
+            ? undefined
+            : { monitorId: checkedMonitor, workspacePath: workspace };
         // With no daemon running, read the workspace's persisted store
-        // directly (issue #802), so a headless consumer can list what
-        // `daemon once` projected into its session.
-        const { result: events } = await withInProcessStoreFallback(
+        // directly (issue #802).
+        const {
+          result: { events, recorded },
+        } = await withInProcessStoreFallback(
           {
             workspacePath: workspace,
             explicitWorkspace: options.workspace !== undefined,
             explicitSocket: options.socket,
           },
-          () =>
-            listEventsClient(
-              query,
-              resolveManualDaemonSocketPath(options.socket, workspace),
-            ),
-          (runtime) => runtime.listEvents(query),
+          async () => {
+            const socket = resolveManualDaemonSocketPath(
+              options.socket,
+              workspace,
+            );
+            const listed = await listEventsClient(query, socket);
+            return {
+              events: listed,
+              recorded:
+                listed.length > 0 ||
+                (recordQuery !== undefined &&
+                  ((await listEventsClient(recordQuery, socket)).length > 0 ||
+                    (
+                      await listObservationHistoryClient(
+                        { ...recordQuery, limit: 1 },
+                        socket,
+                      )
+                    ).length > 0)),
+            };
+          },
+          (runtime) => {
+            const listed = runtime.listEvents(query);
+            return {
+              events: listed,
+              recorded:
+                listed.length > 0 ||
+                (recordQuery !== undefined &&
+                  (runtime.listEvents(recordQuery).length > 0 ||
+                    runtime.listObservationHistory({
+                      ...recordQuery,
+                      limit: 1,
+                    }).length > 0)),
+            };
+          },
         );
+        if (checkedMonitor !== undefined && !recorded) {
+          const monitorsDir = path.join(workspace, '.claude', 'monitors');
+          if (!(await definedMonitorIds(monitorsDir)).has(checkedMonitor)) {
+            throw new Error(
+              `Unknown monitor: ${checkedMonitor}. ${monitorsDir} defines no monitor with this id, and workspace ${workspace} has no events or observations recorded for it.`,
+            );
+          }
+        }
+        // Newest first, so the limit keeps the latest events.
+        const shown = events.slice(0, limit);
+        if (format === 'id') {
+          for (const event of shown) console.log(event.id);
+          return;
+        }
         if (format === 'json') {
-          console.log(JSON.stringify(events, null, 2));
+          console.log(JSON.stringify(shown, null, 2));
           return;
         }
         if (format === 'toon') {
-          console.log(renderToon(events));
+          console.log(renderToon(shown));
           return;
         }
         // text format
-        if (events.length === 0) {
+        if (shown.length === 0) {
           console.log('No events found.');
           return;
         }
-        for (const event of events) {
-          // deliveryState (issue #338, 002 §7) is always present here: this
-          // query is always session-scoped (`--session` is required). It's
-          // printed as its own column so `--unread` output doesn't read as
-          // "never seen" -- --unread matches acknowledgedAt IS NULL, which
-          // INCLUDES claimed-but-unacknowledged events.
-          //
-          // `event.title` is the monitor's authored name (002 §5.4, issue
-          // #449) -- it says what the monitor is FOR, not which object moved.
-          // A multi-object source (e.g. file-fingerprint watching a glob)
-          // emits one row per object, all sharing that same title, so without
-          // the per-object `summary` those rows would render as
-          // indistinguishable duplicates. Append `summary` whenever it says
-          // something the title doesn't already -- i.e. differs from `title`.
-          //
-          // Deliberately NOT also suppressed when `summary === body`, unlike
-          // `buildEventBlock`'s detail line (delivery-event-render.ts): that
-          // guard exists there because the block template also renders `body`
-          // on its own line below, so an equal summary/body would duplicate
-          // it. This `--format text` row never renders `event.body` at all, so
-          // there is no duplicate to guard against -- suppressing on
-          // `summary === body` here would just drop the only per-object
-          // detail a `{ title, body }`-only observation has (issue #449
-          // review).
-          const detail =
-            event.summary && event.summary !== event.title
-              ? `  ${singleLineSafe(event.summary)}`
-              : '';
-          const diagnostic = event.tagsError
-            ? `  ${singleLineSafe(event.tagsError)}`
-            : '';
-          // Every human-text field below is untrusted (title, monitorId) --
-          // sanitized via `singleLineSafe` so a hostile payload cannot forge an
-          // extra row or emit a raw terminal escape sequence (issue #449
-          // review). The equality checks above compare the RAW values (dedup
-          // logic must not be fooled by two distinct strings that happen to
-          // collapse to the same sanitized text).
-          console.log(
-            `${event.id}  ${singleLineSafe(event.monitorId)}  ${event.urgency}  ${event.messageState ?? event.deliveryState ?? 'unread'}  ${singleLineSafe(event.title)}${detail}${diagnostic}`,
-          );
+        for (const event of shown) {
+          console.log(textRow(event, inWorkspace));
         }
       } catch (error) {
         reportManualDaemonError(error, format === 'json');
       }
     },
   )
-  .addHelpText('after', `\n${SESSION_DISCOVERY_HINT}`);
-appendErrorHints(eventsListCommand, [REQUIRED_SESSION_ERROR_HINT]);
+  .addHelpText(
+    'after',
+    `
+Without --session, lists every event the workspace's monitors have produced,
+read-only. It shows and changes no delivery state (unread, claimed or
+acknowledged), because that is per session.
+
+With --session <id>, lists the events projected into that session, with its
+delivery state. ${SESSION_DISCOVERY_HINT}`,
+  );
 
 const eventsAckCommand = eventsCommand
   .command('ack')

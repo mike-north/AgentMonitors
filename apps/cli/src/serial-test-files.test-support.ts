@@ -30,4 +30,5 @@ export const serialTestFiles = [
   'src/commands/delivery-liveness.integration.test.ts',
   // A real daemon plus many CLI subprocesses need the serial budget.
   'src/commands/events-unknown-ids.integration.test.ts',
+  'src/commands/events-workspace.integration.test.ts',
 ];

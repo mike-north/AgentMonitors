@@ -151,6 +151,7 @@ for scripts, CI, or just seeing what changed:
 ```bash
 agentmonitors daemon run      # long-running: tick on an interval and serve queries
 agentmonitors daemon once     # single tick (good for CI / cron)
+agentmonitors events list     # what the monitors found (no session needed)
 agentmonitors events list --session <session-id> --unread   # inspect a session's pending events
 ```
 

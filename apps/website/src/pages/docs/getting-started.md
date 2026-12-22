@@ -145,6 +145,13 @@ For a single tick (useful in CI or scripts):
 agentmonitors daemon once
 ```
 
+To see what your monitors found, list the workspace's events. No agent session is needed, and it
+works with or without a running daemon:
+
+```bash
+agentmonitors events list
+```
+
 ## Get notified in an agent session
 
 The daemon records durable events, but an agent is notified only after a session is registered and a
