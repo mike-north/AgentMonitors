@@ -403,6 +403,16 @@ describe('object-event suppression safety guards (issue #418)', () => {
     expect(
       isVerifyScratchObjectKey('/ws/agentmonitors-verify-aabbccddeeff'),
     ).toBe(true);
+    // Literal text around the marker, so the file can match the glob (#839).
+    expect(
+      isVerifyScratchObjectKey(
+        '/ws/foo-agentmonitors-verify-0a1b2c3d4e5f_test.go',
+      ),
+    ).toBe(true);
+    // The marker in a directory name does not make a real file a scratch key.
+    expect(
+      isVerifyScratchObjectKey('/ws/agentmonitors-verify-0a1b2c3d4e5f/app.ts'),
+    ).toBe(false);
     // A real watched file never matches — even one that merely mentions the token.
     expect(isVerifyScratchObjectKey('/ws/src/app.ts')).toBe(false);
     expect(

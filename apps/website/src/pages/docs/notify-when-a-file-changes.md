@@ -72,10 +72,9 @@ watch:
 
 The other safe option is to write generated notes outside the watched tree entirely.
 
-> **Why `high`:** mid-session delivery fires for `high`-urgency changes. A `normal` (the scaffold
-> default) or `low` change is a quieter signal that may only surface in the recap when a new
-> session starts. If you want the agent interrupted *during* a turn when the file changes, use
-> `high`.
+> **Why `high`:** only a `high`-urgency change is delivered mid-session with its content. A `normal`
+> (the scaffold default) change sends just a generic reminder that changes are pending, at the next
+> turn boundary. A `low` change sends the same reminder once the agent is idle.
 
 Validate:
 

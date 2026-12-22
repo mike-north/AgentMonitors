@@ -1,14 +1,54 @@
 # agentmonitors
 
-Short-name installer for the [Agent Monitors](https://agentmonitors.io) CLI.
+[Agent Monitors](https://agentmonitors.io) watches files, endpoints, command output, git updates and
+schedules, and tells your AI coding agent when they change.
 
-This package re-exports the `agentmonitors` binary from [`@agentmonitors/cli`](https://www.npmjs.com/package/@agentmonitors/cli) under the unscoped name so that the standard global install command works:
+Requires Node.js 24 or later on macOS or Linux. Native Windows is not supported; on Windows, use
+[WSL 2](https://learn.microsoft.com/windows/wsl/install).
+
+## Quick start
+
+Run these in your project directory.
 
 ```sh
-npm i -g agentmonitors
-agentmonitors --help
+npm install -g agentmonitors
+agentmonitors init                    # enable monitoring in this project
+agentmonitors init config-watch       # scaffold .claude/monitors/config-watch/MONITOR.md
 ```
 
-Requires Node.js 24 or later on macOS or Linux. Native Windows is not supported; on Windows, use [WSL 2](https://learn.microsoft.com/windows/wsl/install).
+Replace `.claude/monitors/config-watch/MONITOR.md` with:
 
-All functionality lives in `@agentmonitors/cli`. See the [Agent Monitors documentation](https://agentmonitors.io) for usage.
+```markdown
+---
+name: Config file watcher
+watch:
+  type: file-fingerprint
+  globs:
+    - 'config/**/*.json'
+urgency: high
+---
+
+A config file changed. Review the diff and check whether the build is affected.
+```
+
+Then prove that a change reaches an agent session, start the workspace daemon, and check the
+workspace:
+
+```sh
+agentmonitors verify config-watch     # prints PASS or FAIL; takes about a minute
+agentmonitors daemon run --detach     # stops after 5 minutes with no agent session
+sleep 5                               # give it time for the first check
+agentmonitors doctor
+```
+
+`verify` runs its own temporary daemon and writes a scratch file under `config/`, so `doctor` needs
+the workspace daemon to have run. With the
+[plugin](https://agentmonitors.io/docs/agent-integration) installed, opening a Claude Code session
+starts that daemon for you.
+
+## About this package
+
+This is the package to install. It launches the `agentmonitors` binary from
+[`@agentmonitors/cli`](https://www.npmjs.com/package/@agentmonitors/cli), the library behind it.
+
+See the [Agent Monitors documentation](https://agentmonitors.io) for usage.

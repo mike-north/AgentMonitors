@@ -91,7 +91,7 @@ async function acknowledgeFromWire(wire: string): Promise<void> {
   const exitCode = process.exitCode;
   try {
     await eventsCommand.parseAsync(['ack', ...args], { from: 'user' });
-    expect(log).toHaveBeenCalledWith('Acknowledged events.');
+    expect(log).toHaveBeenCalledWith('Acknowledged 1 event.');
   } finally {
     process.exitCode = exitCode;
     log.mockRestore();
