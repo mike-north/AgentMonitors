@@ -909,7 +909,9 @@ the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
 3. Derive the lifecycle from `payload.hook_event_name` (§5.4) unless `--lifecycle` is explicitly
    passed. If the event is not a context event (no mapping) → exit 0, print nothing.
 4. Read `.claude/agentmonitors.local.md` via `readLocalState(payload.cwd ?? CLAUDE_PROJECT_DIR ?? cwd)`.
-   If `!enabled` or no socket → exit 0, print nothing.
+   If `!enabled` or no socket → exit 0, print nothing on stdout (the no-socket case warns on
+   stderr, §5.2.1). `session start` and `daemon run --detach` record the socket
+   ([005 §9.2](./005-cli-reference.md#92-daemon-run--continuous-loop)).
 5. Resolve the socket path via `resolveSocketPath` (flag → `.local.md` socket). Require an explicit
    per-workspace socket — do **not** fall back to the global default (that could cross workspaces).
    Ping the daemon once. If it answers with this CLI's protocol, continue at step 6 with **no**

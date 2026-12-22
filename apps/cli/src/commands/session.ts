@@ -106,6 +106,29 @@ export async function deliverSessionStartRecap(
   return writeAndCommitHookDelivery(flow, write);
 }
 
+function describeMissingSessionId(command: string, outcome: string): string {
+  return (
+    `AgentMon: ${command}: no session_id in the stdin payload (it is missing or ` +
+    `not a JSON object); no session was ${outcome}. Pipe a hook payload, as \`agentmonitors ${command} --help\` shows.`
+  );
+}
+
+/** Help for a command that reads a host hook payload on stdin. */
+function stdinPayloadHelp(command: string, eventName: string): string {
+  return `
+Input:
+  Reads a host hook payload, one JSON object, from stdin. \`session_id\` (the
+  host's session id) is required; \`cwd\` is the workspace (default:
+  $CLAUDE_PROJECT_DIR, else the current directory). With a missing or
+  unreadable payload it writes one line to stderr, nothing to stdout, and
+  exits 0, so a hook never interrupts the host.
+
+Example:
+  echo '{"session_id":"h1","cwd":"/abs/path/to/project","hook_event_name":"${eventName}"}' \\
+    | agentmonitors ${command}
+`;
+}
+
 /** Lock errors leave lifecycle actions on their existing best-effort path. */
 async function acquireLifecycleLock(
   workspacePath: string,
@@ -457,7 +480,13 @@ export async function runSessionStartAction(
   );
   if (host === 'codex' && payload.hook_event_name !== 'SessionStart') return;
   const hostSessionId = payload.session_id;
-  if (!hostSessionId) return; // Session lifecycle work requires a host identity.
+  if (!hostSessionId) {
+    // Session lifecycle work requires a host identity. Say so on stderr;
+    // stdout and the exit code stay as the hook contract requires (005 §10.4).
+    if (host === 'claude')
+      console.error(describeMissingSessionId('session start', 'registered'));
+    return;
+  }
 
   const workspacePath =
     payload.cwd ??
@@ -739,6 +768,7 @@ sessionCommand
   .description(
     'Lazy-boot the project daemon (if needed) and register this session',
   )
+  .addHelpText('after', stdinPayloadHelp('session start', 'SessionStart'))
   .action(() => runSessionStartAction());
 
 /** Close the session identified by a host hook without affecting other hosts. */
@@ -752,7 +782,11 @@ export async function runSessionEndAction(
   );
   if (host === 'codex' && payload.hook_event_name !== 'SessionEnd') return;
   const hostSessionId = payload.session_id;
-  if (!hostSessionId) return;
+  if (!hostSessionId) {
+    if (host === 'claude')
+      console.error(describeMissingSessionId('session end', 'ended'));
+    return;
+  }
   const workspacePath =
     payload.cwd ??
     (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
@@ -808,4 +842,5 @@ export async function runSessionEndAction(
 sessionCommand
   .command('end')
   .description('Deregister this session (lets the idle daemon reap itself)')
+  .addHelpText('after', stdinPayloadHelp('session end', 'SessionEnd'))
   .action(() => runSessionEndAction());

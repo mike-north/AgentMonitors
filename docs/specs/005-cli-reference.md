@@ -1407,6 +1407,15 @@ Getting Started guide's own documented usage, with no flags beyond `[monitorsDir
 
 **Startup check:** refuses to start if another daemon is already listening at the resolved socket path (exits with error message and code 1). This check runs before `--detach` backgrounds anything, so `--detach` can never spawn a second daemon onto a bound socket.
 
+**Recording the endpoint (_current_, issue #908):** in an enabled workspace, `daemon run --detach`
+writes its socket and database to `.claude/agentmonitors.local.md`, as `session start` does, so that
+`hook deliver` can reach a daemon started by hand. It does so after the started daemon is verified,
+and also in the refusal above when the answering daemon is on the workspace's **derived** socket (the
+refusal still exits 1, and says the socket was recorded). A socket already recorded is never
+replaced, so a second daemon on another `--socket` does not redirect the workspace's hooks. A
+database chosen through `AGENTMONITORS_DB` is not recorded. A foreground `daemon run` records
+nothing.
+
 **Background mode (`--detach`, issue #389 P1):** without it the daemon runs in the foreground and
 occupies the terminal until `Ctrl-C` or `daemon stop` — but `init`'s "what happens next" summary
 tells manual/non-plugin users to start the daemon themselves ([§3](#3-init--scaffold-a-monitor)),
@@ -1447,7 +1456,8 @@ which left them to discover `& disown` and their own log redirection. With `--de
    false — an unowned daemon would keep serving, indefinitely under `--reap-after-ms 0`, and the
    retry the error message suggests would collide with the process that invocation orphaned. The
    error message states whether the cleanup succeeded.
-6. On success, prints the pid, the socket, the log path, and whether idle reaping is active.
+6. On success, prints the pid, the socket, the log path, whether it recorded the socket for hooks,
+   and whether idle reaping is active.
 
 `--detach` composes with `--reap-after-ms 0`: that pair is the supported way to run a daemon that
 stays up while **no** agent session is open (so a monitor can raise work for an idle agent), and the
@@ -1672,8 +1682,11 @@ Code hook payload on stdin** (a JSON object — there is **no `CLAUDE_CODE_SESSI
 daemon at <socket>` (issue #420 P3). Silent success was a dead end that forced a hand-wiring user
   to run a second `session list` just to confirm it worked. stderr keeps stdout wire-clean (the
   Claude Code host never reads hook stderr), so this never disturbs the recap JSON. Not emitted on
-  the quick-exit paths (no `session_id`, monitoring not enabled) — only when a session is actually
-  registered.
+  the quick-exit paths — only when a session is actually registered.
+- **stderr, missing or unreadable payload** (issue #908) — when stdin yields no string `session_id`
+  (a terminal, empty input, invalid JSON, `{}`, a misspelled field), `session start` and
+  `hook session-start` for `--host claude` write one line saying so and naming `--help`. stdout stays
+  empty and the exit code is 0. The not-enabled quick-exit stays silent.
 
 **Exit code (two layers):**
 
@@ -1696,19 +1709,20 @@ agentmonitors session end
 ```
 
 No flags. Reads the same stdin hook payload as `session start` (`session_id` + `cwd`; **not** env
-vars).
+vars). `--help` on both commands documents the payload with an example.
 
 **Behavior:**
 
-0. Reads the hook payload from stdin. `hostSessionId = session_id`; if absent, exits silently.
+0. Reads the hook payload from stdin. `hostSessionId = session_id`; if absent, `--host claude` writes
+   one line to stderr and exits 0 (issue #908).
 1. Reads `.claude/agentmonitors.local.md`. If absent, `enabled: false`, or no `socket` field, exits silently.
 2. If the daemon is unreachable or on another protocol version, exits silently.
 3. Calls `session.list` to find the runtime session whose `hostSessionId` matches the payload's `session_id`, then calls `session.close` on it with the hook's start time as `endedAt`. The daemon ignores an end older than the session's latest registration ([002 §6.1](./002-runtime-delivery.md#61-session-identity)); stderr then reports that the session was kept open.
 
 **Output:** stdout is always empty (this command has no wire output). On a successful close, a
 one-line ack `AgentMon: session <id> ended` is written to **stderr** (issue #420 P3), symmetric with
-`session start`'s registration ack. The quiet-return paths above (no `session_id`, not enabled, no
-socket, unreachable daemon, or no matching session) stay fully silent.
+`session start`'s registration ack. The other quiet-return paths above (not enabled, no socket,
+unreachable daemon, or no matching session) stay fully silent.
 
 After all sessions for a workspace are closed, a channel that keeps refreshing its heartbeat can
 keep the daemon running. If its heartbeat is removed, the next idle check can start the idle
@@ -1736,6 +1750,10 @@ no AgentMon session, including a host session id or an empty string, makes eithe
 with `Session not found: <value>` on stderr, on both the daemon and the no-daemon store path. A
 session with no events still lists `[]` and exits 0. (A bare `events ack` with no daemon reachable
 is refused for the missing `--event-ids` before the session is looked up.)
+
+**Every `Session not found` error carries a hint** (issue #908) that points to `agentmonitors session
+list` (`--format json` shows each `id` beside its `hostSessionId`): a `Hint:` line on stderr in text
+mode, and a `hint` field beside the unchanged `error` in JSON.
 
 | Flag                  | Type                | Default                                               | Description                                                              |
 | --------------------- | ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
@@ -1868,7 +1886,7 @@ and `hook deliver` accept `--host claude|codex` (default `claude`). Codex hook
 stdin supplies `session_id`, `cwd`, and `hook_event_name`. Session start opens a
 lead session with the `codex` adapter, without a transport binding; verification
 against the shared control socket belongs to the daemon-side transport (§006 11.8).
-Compaction commands are no-ops. Codex delivery uses hook-specific JSON only at
+Compaction commands are no-ops. Every `hook` subcommand has a `--help` description. Codex delivery uses hook-specific JSON only at
 SessionStart, UserPromptSubmit, PreToolUse, and PostToolUse; other events do not
 reserve work, even with a lifecycle override. See 006 §11.3 for probe evidence.
 When the daemon is cold, Codex session registration continues in a detached
@@ -1921,6 +1939,11 @@ agentmonitors hook claim --session <id> --lifecycle <lifecycle> [options]
 | `--format <format>`       | choices            | `json`           | `text`, `json` — **default is `json`** (unique among commands) |
 
 Claims a pending delivery payload for a session at the specified lifecycle point (`hook.claim` IPC method). Returns `null` if no delivery is pending.
+
+**Unknown ids fail (_current_, issue #908).** A `--session` value that names no AgentMon session
+exits 1 with `Session not found: <value>`, as `events list` does (§11.1); `null` only means nothing
+is pending. A host session id is not accepted: when the value matches one, the hint names the AgentMon
+id or ids to pass instead.
 
 Unacknowledged claims return to pending after **30 minutes** by default, then follow their
 urgency's next delivery point. Expiry never acknowledges. Configure the shipped runtime in the
