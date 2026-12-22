@@ -123,12 +123,12 @@ Each monitor frontmatter object **MUST** contain:
 | `watch`             | object   | yes      | Intent-first observation config: `type` names the source; remaining keys are per-source config                                           |
 | `urgency`           | string   | no       | A level (`low`/`normal`/`high`) **or** an authored band `lo..hi` (see [§3.2](#32-urgency)); **defaults to `normal`** when omitted        |
 | `notify`            | object   | no       | Explicit debounce/throttle policy                                                                                                        |
-| `shape`             | object   | no       | Deterministic Shape declaration: derived facts + render (see [§5.1](#51-shape-declaration-current))                                      |
-| `payload`           | object   | no       | Author-declared payload form + transform (see [§5.2](#52-payload-form-current))                                                          |
+| `shape`             | object   | no       | Deterministic Shape declaration: derived facts + render (see [§5.1](#51-shape-declaration-target))                                       |
+| `payload`           | object   | no       | Author-declared payload form + transform (see [§5.2](#52-payload-form-target))                                                           |
 | `baseline-strategy` | string   | no       | How the per-recipient Diff spans a catch-up span — `net` (default) or `incremental` (see [§3.7](#37-baseline-strategy-current))          |
 | `cadence`           | object   | no       | Observation interval or cron schedule, shared across source types (see §3.1)                                                             |
 | `wake-on-delivery`  | boolean  | no       | Current authoring and event permission; defaults to `false`. Idle wake behavior remains target (see [§3.8](#38-wake-on-delivery-target)) |
-| `tags`              | string[] | no       | Tags for later filtering                                                                                                                 |
+| `tags`              | string[] | no       | Labels copied onto each event for filtering (see [§3.5](#35-tags))                                                                       |
 
 > Verified: `libs/core/src/schema/monitor-schema.ts` — the `monitorFrontmatterSchema` Zod object requires only `watch`; `urgency`, `name`, `notify`, `tags`, `shape`, and `payload` are optional. An omitted `urgency` flattens to the degenerate band `normal..normal` (i.e. `urgency: 'normal'`, `urgencyMax: 'normal'`) in the frontmatter transform, so the minimal valid monitor is a `watch:` block plus a body (`libs/core/src/schema/monitor-schema.test.ts` — "defaults a missing urgency to normal"). The `shape` and `payload` fields are **current** (G15): `shapeSchema`/`payloadSchema` accept the §5.1/§5.2 authoring surface and reject malformed CEL/jq transforms (`libs/core/src/schema/monitor-schema.test.ts`). `baseline-strategy` is also **current** (G13) — an optional `z.enum(['incremental', 'net'])` defaulting to `net` (see [§3.7](#37-baseline-strategy-current)).
 
@@ -228,7 +228,7 @@ If `notify` is omitted, default delivery behavior is defined in [002-runtime-del
 
 ### 3.5 `tags`
 
-If present, `tags` **MUST** be an array of strings. Tags have no runtime semantics in the current implementation and are intended for future filtering.
+If present, `tags` **MUST** be an array of strings. Tags do not affect observation, pacing, or delivery. Each materialized event records its monitor's tags, and `agentmonitors events list --tag <tag>` filters on them.
 
 > Verified: `libs/core/src/schema/monitor-schema.ts` — `monitorFrontmatterSchema` declares `tags` as an optional string array (`boundedMonitorArray(z.string(), MAX_MONITOR_TAGS)`).
 
@@ -264,7 +264,7 @@ notify:
   timezone: America/Los_Angeles # optional; defaults to UTC
 ```
 
-**Field semantics (target):**
+**Field semantics (current):**
 
 | Field      | Type   | Required | Meaning                                                                                                                                                                                              |
 | ---------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -272,16 +272,18 @@ notify:
 | `window`   | string | yes      | Five-field cron expression defining the recurring delivery time; same grammar as `schedule` source                                                                                                   |
 | `timezone` | string | no       | IANA timezone for `window` evaluation; defaults to `UTC`. A present value **MUST** be a name `Intl.DateTimeFormat` accepts — rejected at `validate`/parse time otherwise (issue #297; see 002 §2.2). |
 
-**Interaction with observation cadence (target):** a `rollup` monitor does **not** need to observe
+**Interaction with observation cadence (current, except the tooling hint):** a `rollup` monitor does **not** need to observe
 at low latency — if delivery is once daily there is no benefit to polling every 30 seconds. Authors
 **SHOULD** pair a `rollup` notify with a relaxed `watch.interval` (e.g. `1h`), which reduces both
 observation cost and token cost without changing the delivery outcome. The runtime **MUST NOT**
 enforce this coupling — relaxing cadence remains the author's choice — but tooling **SHOULD** surface
-a hint when a rollup monitor's `interval` is set tighter than its delivery window.
+a hint when a rollup monitor's `interval` is set tighter than its delivery window (_target_: no command
+emits this hint today).
 
-**Accumulation semantics (target):** all observations produced since the last window opening are
+**Accumulation semantics (current):** all observations produced since the last window opening are
 held in durable accumulation state in `monitorState.notifyState`. On the next window opening the
-runtime flushes the entire accumulated batch as a single composite delivery, then clears the batch.
+runtime flushes the entire accumulated batch together (one event per accumulated observation,
+[002 §4.4](./002-runtime-delivery.md)), then clears the batch.
 If no observations accumulated, the window opening produces no delivery (no empty pings).
 
 **Cross-references:** [002 §4.4](./002-runtime-delivery.md) for runtime semantics; [002 §4.5](./002-runtime-delivery.md)
@@ -382,7 +384,7 @@ or reused after release or expiry. See [002 §11.5](./002-runtime-delivery.md#11
 
 Monitor IDs **MUST** be unique within a scanned monitor tree (SP2). The runtime stores monitor state by `monitorId`, so two monitors deriving the same ID would alias each other's persisted source and notify state — a durable-state correctness hazard, not a cosmetic one.
 
-This is enforced (current behavior): `scanMonitors` reports folder-name collisions in `ScanResult.duplicateIds` (a `DuplicateMonitorId[]` of `{ id, filePaths }`). The runtime tick **MUST** refuse to run when any duplicate is present, and `agentmonitors validate` **MUST** fail (non-zero exit) while `scan` reports the collisions.
+This is enforced (current behavior): `scanMonitors` reports ID collisions (including between a flat and a folder monitor) in `ScanResult.duplicateIds` (a `DuplicateMonitorId[]` of `{ id, filePaths }`). The runtime tick **MUST** refuse to run when any duplicate is present, and `agentmonitors validate` **MUST** fail (non-zero exit) while `scan` reports the collisions.
 
 > Verified: `libs/core/src/parser/scan-monitors.ts` — the scan groups parsed monitors by `id` and populates `duplicateIds`; `libs/core/src/runtime/service.ts` `tick()` throws when `duplicateIds` is non-empty; `apps/cli/src/commands/validate.ts` adds duplicates to its error set and exits non-zero.
 
@@ -424,9 +426,9 @@ shape:
     - name: past-due
       when: 'due < now' # a deterministic predicate over the shaped snapshot + injected `now`
     - name: due-soon
-      when: 'now <= due && due <= now + 48h'
+      when: 'now <= due && due <= now + 172800000' # 48 hours in milliseconds
     - name: urgent
-      when: "priority == 'high' && due <= now + 24h"
+      when: "priority == 'high' && due <= now + 86400000" # 24 hours in milliseconds
   render: rendered # produce the stable, diffable text artifact (capability C42/C43)
 ```
 
@@ -448,7 +450,8 @@ Authoring rules:
 - **`shape.derive`** is an ordered list of named derived facts. Each entry has a `name` (the marker
   surfaced in the rendered artifact) and a deterministic `when` **CEL boolean predicate** evaluated
   over `(snapshot, now)` — the shaped snapshot plus the runtime-injected `now` (never an ambient
-  clock — see [002 §1.1.4](./002-runtime-delivery.md#114-shape-deterministic-derived-facts)). CEL is
+  clock — see [002 §1.1.4](./002-runtime-delivery.md#114-shape-deterministic-derived-facts)). `now`
+  is epoch milliseconds, and duration literals such as `48h` are not part of the predicate grammar. CEL is
   used here specifically because `when` is a _condition_ (boolean selection), not a reshaping
   expression; jq is reserved for extraction/reshaping (§5.2 `payload.transform`). The predicate is a
   constrained declarative expression, **not** arbitrary code.
@@ -499,8 +502,7 @@ payload:
 
 > The bundled `jq` evaluator is `jq-in-the-browser` (chosen for CSP/Workers safety — no `Function`
 > constructor or `eval`). It implements a practical subset of `jq`: object construction requires
-> explicit keys (`{weight: .weight}`, not the `{weight}` shorthand), and array collection is via
-> `map(...)` rather than `[ … ]` around a pipe. `cel` predicates are evaluated by `cel-js` (also
+> explicit keys (`{weight: .weight}`, not the `{weight}` shorthand). `cel` predicates are evaluated by `cel-js` (also
 > `Function`/`eval`-free).
 
 Authoring rules:
@@ -514,9 +516,10 @@ Authoring rules:
   **`cel`**, and its `expression` is evaluated over the **canonical JSON** form of the shaped snapshot
   (predicate semantics are defined on JSON regardless of the chosen `encoding`). The transform is a
   constrained declarative expression — a turnkey affordance, **not** arbitrary user code.
-- **`payload.encoding`** selects the output serialization (`json` default; `yaml` / `toon` / `toml`
+- **`payload.encoding`** names the output serialization (`json` default; `yaml` / `toon` / `toml`
   also permitted) and is a downstream concern that does not change the transform's predicate
-  semantics.
+  semantics. Validating the value is _current_; applying the selected serialization is _target_ — no
+  runtime stage reads it today.
 - **Validation.** A `payload.transform` under any `form` other than `structured` is rejected; a
   malformed `jq`/`cel` expression is rejected; an unknown `form`, `language`, or `encoding` is
   rejected (current — see [004 §2.2](./004-validation-testing.md)).
@@ -539,7 +542,7 @@ This means scope precedence, override order, and multi-root composition are outs
 
 > **Status: target.** The sigil syntax and the home-relative `~` expansion described here are
 > the intended authoring contract for user-level monitors using the `file-fingerprint` source.
-> The **project-level** bare-relative behavior (§3.1 below) is **current** today. The
+> The **project-level** bare-relative behavior (the _Project-relative_ row below) is **current** today. The
 > user-level absolute/home forms are **target** pending implementation. The bare-relative
 > rejection for user-level monitors is also **target** (it requires a guard in
 > `agentmonitors validate`). Fan-out of bare-relative user-level globs across all workspaces
@@ -549,11 +552,11 @@ The `globs` and `ignore` fields of a `file-fingerprint` monitor carry path patte
 resolution scope is determined by **sigil-based pattern syntax** — the leading character of each
 pattern — not by a separate `scope:` discriminator field:
 
-| Leading character | Scope class      | Resolved as                                                                                                         |
-| ----------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `/`               | Absolute         | Interpreted as an absolute filesystem path. No expansion. Used as-is by `globSync`.                                 |
-| `~`               | Home-relative    | `~` or `~/…` is expanded to `os.homedir()` before glob expansion. `~user` (other users) is **not** supported.       |
-| _(bare relative)_ | Project-relative | Resolved against the workspace/config root (`context.workspacePath`). This is the current project-monitor behavior. |
+| Leading character | Scope class      | Resolved as                                                                                                                                                    |
+| ----------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/`               | Absolute         | Interpreted as an absolute filesystem path. No expansion. Used as-is by `globSync`.                                                                            |
+| `~`               | Home-relative    | `~` or `~/…` is expanded to `os.homedir()` before glob expansion. `~user` (other users) is **not** supported.                                                  |
+| _(bare relative)_ | Project-relative | Resolved against the workspace/config root (`context.workspacePath`), or against the `watch.cwd` field when set. This is the current project-monitor behavior. |
 
 **No mixing within a single monitor:** all patterns within one monitor's `globs` array MUST
 belong to the same scope class (all absolute, all home-relative, or all project-relative). A
@@ -574,7 +577,7 @@ clear error: _"~user home expansion is not supported; use an absolute path or ~/
 (i.e., the global config root rather than a project `.claude/monitors/` directory) uses either
 absolute or home-relative `globs`. Such a monitor **MUST NOT** use bare-relative `globs` —
 there is no single well-defined workspace to resolve them against without project-relative
-fan-out (see [003 §3.5](#) and issue #258). If bare-relative `globs` appear in a user-level
+fan-out (see [003 §3.5](./003-source-plugins.md#35-glob-scope-resolution-sigil-based-syntax-for-user-level-monitors-target) and issue #258). If bare-relative `globs` appear in a user-level
 monitor, `agentmonitors validate` **MUST** reject them with a clear error:
 _"Bare-relative globs in a user-level monitor are not supported until project-relative fan-out
 lands (Refs #258). Use an absolute path (/) or a home-relative path (~/) instead."_
@@ -728,7 +731,7 @@ tags: [digest, daily]
 Summarize all updates since the last digest and surface any action items.
 ```
 
-**What this example illustrates (target):**
+**What this example illustrates (_current_):**
 
 - `strategy: rollup` is the third Pace mode, alongside `debounce` and `throttle`
 - `window` is a cron expression defining when the accumulated batch is delivered
@@ -817,7 +820,7 @@ At minimum, monitor authoring validation should be able to prove:
 - the selected source exists in the source registry
 - required source-specific scope fields are present
 
-The `agentmonitors validate` command enforces all of the above, including full per-source JSON Schema validation of the `watch` config (the `watch` block minus `type`) against each source's `scopeSchema` (via the exported core helper `validateScope`). See [004-validation-testing.md](./004-validation-testing.md) §2.2.
+The `agentmonitors validate` command enforces all of the above, including full per-source JSON Schema validation of the `watch` config (the `watch` block minus `type`) against each source's `scopeSchema` (via the exported core helper `validateWatchScope`). See [004-validation-testing.md](./004-validation-testing.md) §2.2.
 
 **Additional validation obligations for glob scope (§6.1 — target):**
 
