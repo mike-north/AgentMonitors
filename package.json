@@ -25,7 +25,7 @@
     "publish:packages:dry-run": "node scripts/publish-release-packages.mjs --dry-run",
     "release": "pnpm build && pnpm publish:packages",
     "test": "echo 'Partial test run: omits test:serial, test:docker-smoke, test:scripts, test:standalone-consumer, test:e2e-fresh-install-hooks and other validation; preset jq reductions report skips without local jq (required in CI); run pnpm verify for the pre-push gate.' && NX_TUI=false nx run-many --target=test --exclude=agentmonitors-workspace",
-    "test:docker-smoke": "NX_TUI=false nx run @agentmonitors/cli:test:docker-smoke",
+    "test:docker-smoke": "NX_TUI=false nx run-many --target=test:docker-smoke --projects=@agentmonitors/cli,@agentmonitors/source-command-poll --parallel=1",
     "test:scripts": "vitest run --config scripts/vitest.config.ts",
     "test:serial": "NX_TUI=false nx run @agentmonitors/cli:test:serial",
     "test:standalone-consumer": "node scripts/test-standalone-consumer.mjs",

@@ -76,13 +76,17 @@ function freshStore(): RuntimeStore {
 
 /** Open a lead session and return its id (the store-level helpers key on id). */
 function openLead(store: RuntimeStore, hostSessionId: string): string {
+  // The workspace is only a label, but acknowledging writes the hook-state file,
+  // so that path has to be somewhere writable.
+  const stateDir = mkdtempSync(path.join(tmpdir(), 'agentmon-netpr-state-'));
+  tempDirs.push(stateDir);
   return store.openSession({
     adapter: 'claude-code',
     hostSessionId,
     agentIdentity: hostSessionId,
     role: 'lead',
     workspacePath: WORKSPACE,
-    hookStatePath: path.join(WORKSPACE, `${hostSessionId}.json`),
+    hookStatePath: path.join(stateDir, `${hostSessionId}.json`),
   }).id;
 }
 

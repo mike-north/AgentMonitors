@@ -266,7 +266,7 @@ describe('source config execution preflight', () => {
       { globs: ['aaa-invalid.txt'], interval: 'bad' },
       fileFingerprintSource.scopeSchema,
     ).join('; ');
-    expect(diagnostic).toContain('scope/interval');
+    expect(diagnostic).toContain('watch.interval');
     const history = runtime.listObservationHistory({ workspacePath: f.root });
     const events = runtime.listEvents({ workspacePath: f.root });
     // Diagnostics must remain read-only even when invalid source config would

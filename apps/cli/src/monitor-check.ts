@@ -162,7 +162,7 @@ export async function checkMonitors(
     const errors = source
       ? validateWatchScope(watchConfig, source.scopeSchema, source.name)
       : [
-          `Unknown source "${sourceName}". Available sources: ${registry.names().join(', ')}`,
+          `watch.type: Unknown source "${sourceName}". Available sources: ${registry.names().join(', ')}`,
         ];
     if (errors.length === 0) return true;
     scopeErrors.push({

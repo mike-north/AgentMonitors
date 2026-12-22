@@ -402,9 +402,8 @@ export function registerChannelToolHandlers(
  */
 async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // Reject a bad interval before anything else runs. Socket resolution reads
-  // local state, can warn on stderr about an overlong --socket path, and can
-  // probe a legacy daemon socket, so it must come after this check; so must
-  // the MCP handshake. Commander supplies the default as a string, so an
+  // local state and can warn on stderr about an overlong --socket path, so it
+  // must come after this check; so must the MCP handshake. Commander supplies the default as a string, so an
   // omitted flag parses as DEFAULT_POLL_MS here too.
   const parsedPollMs = parseIntegerOption(
     '--poll-ms',

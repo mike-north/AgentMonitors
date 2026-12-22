@@ -12,6 +12,7 @@ import type {
   OrphanedMonitorWork,
   UnretainedObservationLoss,
 } from '@agentmonitors/core';
+import { shellArg } from '@agentmonitors/core';
 import {
   describeUnretainedObservation,
   retryRecordLines,
@@ -86,7 +87,7 @@ import {
  * rather than a genuine problem. Only `fail` drives a non-zero exit code — an
  * idle-only report exits 0, same as an all-`pass` one.
  */
-type DoctorCheckStatus = 'pass' | 'fail' | 'skip' | 'idle';
+type DoctorCheckStatus = 'pass' | 'fail' | 'warn' | 'skip' | 'idle';
 
 interface DoctorCheck {
   name: string;
@@ -221,6 +222,8 @@ const STATUS_GLYPH: Record<DoctorCheckStatus, string> = {
   pass: '✓',
   fail: '✗',
   skip: '○',
+  // Something looks wrong but may be intended: no pass, and no non-zero exit.
+  warn: '!',
   // Distinct from both `fail` (✗) and `skip` (○): the check ran and found the
   // expected-when-idle state described in its `detail`, not a genuine problem
   // (issue #373).
@@ -274,6 +277,24 @@ function deliveryCountsForOutput({ delivery }: DoctorMonitorRollup) {
  * last-observed, next-due, cadence, last-event, and per-lead-session delivery
  * counts — or the explicit "no lead session" marker when the workspace has none.
  */
+/**
+ * The verdict comes from the last run's persisted state, which may predate an
+ * edit to the definition, so say when that was and how to check the current one.
+ */
+function sourceHealthRemediation(
+  report: MonitorDoctorReport,
+  monitor: DoctorMonitorRollup,
+): string {
+  const test =
+    monitor.filePath === undefined
+      ? '`agentmonitors monitor test` on this monitor'
+      : `\`${['agentmonitors', 'monitor', 'test', monitor.filePath].map(shellArg).join(' ')}\``;
+  const observed = monitor.lastObservedAt
+    ? ` at ${monitor.lastObservedAt.toISOString()}`
+    : '';
+  return `This reflects the last run${observed}, which may predate your latest edit. Run ${test} to check the current definition and see the output, or inspect \`${historyCommand(report, monitor.id)}\`.`;
+}
+
 function rollupLine(
   report: MonitorDoctorReport,
   monitor: DoctorMonitorRollup,
@@ -562,6 +583,15 @@ function buildChecks(
         detail: `materialization retry pending  ${rollup}`,
         remediation: `Inspect this monitor with \`${explainCommand(report, monitor.id)}\` and investigate the retained work before advancing source state. This command diagnoses retained work; it does not retry it.`,
       });
+    } else if (monitor.sourceHealth) {
+      // Ahead of the pending state: a run that reported a problem is a finding
+      // even when it left no observation history.
+      checks.push({
+        name,
+        status: monitor.sourceHealth.severity === 'failure' ? 'fail' : 'warn',
+        detail: `${monitor.sourceHealth.message}  ${rollup}`,
+        remediation: sourceHealthRemediation(report, monitor),
+      });
     } else if (
       monitor.neverObserved &&
       !daemonRunning &&
@@ -570,7 +600,11 @@ function buildChecks(
       checks.push({
         name,
         status: 'idle',
-        detail: `pending first observation (no daemon is running)  ${rollup}`,
+        detail: `${
+          zeroMatchIds.has(monitor.id)
+            ? `Warning: ${ZERO_MATCH_GLOB_WARNING} `
+            : ''
+        }pending first observation (no daemon is running)  ${rollup}`,
         remediation: pendingObservationRemediation(monitor.id),
       });
     } else if (monitor.neverObserved) {
@@ -1169,10 +1203,11 @@ function renderText(
   const failed = checks.filter((check) => check.status === 'fail').length;
   const skipped = checks.filter((check) => check.status === 'skip').length;
   const idle = checks.filter((check) => check.status === 'idle').length;
+  const warned = checks.filter((check) => check.status === 'warn').length;
   lines.push('');
   lines.push(LEGEND);
   lines.push(
-    `Summary: ${String(passed)} passed, ${String(failed)} failed, ${String(skipped)} skipped, ${String(idle)} idle.`,
+    `Summary: ${String(passed)} passed, ${String(failed)} failed, ${String(skipped)} skipped, ${String(idle)} idle${warned > 0 ? `, ${String(warned)} warned` : ''}.`,
   );
   lines.push(
     verdictLine(checks, daemonRunning, hasLeadSession, health, environment),
@@ -1198,6 +1233,7 @@ function toJson(
   const failed = checks.filter((check) => check.status === 'fail').length;
   const skipped = checks.filter((check) => check.status === 'skip').length;
   const idle = checks.filter((check) => check.status === 'idle').length;
+  const warned = checks.filter((check) => check.status === 'warn').length;
   const codexDelivery = codexSessions(health, report);
   const payload = {
     ok: failed === 0,
@@ -1292,7 +1328,13 @@ function toJson(
           }
         : null,
     })),
-    summary: { passed, failed, skipped, idle },
+    summary: {
+      passed,
+      failed,
+      skipped,
+      idle,
+      ...(warned > 0 ? { warned } : {}),
+    },
   };
   return JSON.stringify(payload, null, 2);
 }

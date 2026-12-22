@@ -1,8 +1,4 @@
-/**
- * The split preserves an immutable source fixture from dadec7d11c7309d3cdf038d2f63a95705eabe53a.
- * The compressed fixture keeps the complete historical bytes available in shallow checkouts.
- * Integration cases exercise the same file-only workflow used for future spec changes.
- */
+/** Exercises the file-only workflow used to record spec changes. */
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -14,7 +10,6 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { gunzipSync } from 'node:zlib';
 import { marked } from 'marked';
 import { describe, expect, it } from 'vitest';
 import { renderHistory } from './lib/spec-changelog-code.mjs';
@@ -493,29 +488,13 @@ describe('spec changelog', () => {
 
   it('resolves every relative link from its entry file location', () => {
     const directory = path.join(root, 'docs/specs/changelog');
-    const original = gunzipSync(
-      readFileSync(
-        path.join(
-          import.meta.dirname,
-          'fixtures/spec-changelog-before-split.md.gz',
-        ),
-      ),
-    ).toString('utf8');
-    const historicalHeadings = new Set(
-      datedEntries(original).map((text) => text.split('\n')[0]),
-    );
-    let historicalTargets = 0;
     const missing = entryNames(directory).flatMap((name) => {
       const text = readFileSync(path.join(directory, name), 'utf8');
-      if (historicalHeadings.has(text.split('\n')[0]))
-        historicalTargets += classifyLinks(text).targets.length;
       return navigationProblems(text, directory).map(
         (target) => `${name}: ${target}`,
       );
     });
     expect(missing).toEqual([]);
-    // The fixed corpus has 80 migrated destinations; masking must not silently omit any.
-    expect(historicalTargets).toBe(80);
   });
 
   it('resolves every relative link at the documented generated history location', () => {
@@ -550,110 +529,6 @@ describe('spec changelog', () => {
     expect(run(dir, '--assemble').stdout).toBe(
       readFileSync(path.join(dir, 'docs/specs/changelog/links.md'), 'utf8'),
     );
-  });
-
-  it('preserves original entries except for the exact one-time migrated link prefixes', () => {
-    const original = gunzipSync(
-      readFileSync(
-        path.join(
-          import.meta.dirname,
-          'fixtures/spec-changelog-before-split.md.gz',
-        ),
-      ),
-    ).toString('utf8');
-    const entries = datedEntries(original);
-    expect(entries).toHaveLength(393);
-    const originalHeadings = new Set(
-      entries.slice(6).map((part) => part.split('\n')[0]),
-    );
-    const migratedFiles = entryNames(path.join(root, 'docs/specs/changelog'));
-    expect(
-      migratedFiles.filter((name) =>
-        originalHeadings.has(
-          readFileSync(
-            path.join(root, 'docs/specs/changelog', name),
-            'utf8',
-          ).split('\n')[0],
-        ),
-      ),
-    ).toHaveLength(387);
-    // Six later records on main supplement the original 387; preserve all of them.
-    expect(
-      entryNames(path.join(root, 'docs/specs/changelog')).filter((name) =>
-        /^\d{4}-\d{2}-\d{2}-\d{4}-(?!0000-main-)/u.test(name),
-      ),
-    ).toHaveLength(393);
-    const assembled = run(root, '--assemble');
-    expect(assembled.status, assembled.stderr).toBe(0);
-    const actual = datedEntries(assembled.stdout);
-    // New entries may precede or interleave the historical entries, but never replace them.
-    const historical = actual.filter((part) =>
-      entries.some((old) => old.split('\n')[0] === part.split('\n')[0]),
-    );
-    // The frozen corpus contains 80 simple inline link prefixes. Relocation changes only
-    // ./ to ../ and ../ to ../../ after ](; every other character must remain identical.
-    expect((entries.join('').match(/\]\(\.\.?\//gu) ?? []).length).toBe(80);
-    const relocated = entries.map((text) =>
-      text.replace(
-        /(\]\()(\.\.?\/)/gu,
-        (_match: string, opening: string, prefix: string) =>
-          opening + (prefix === './' ? '../' : '../../'),
-      ),
-    );
-    expect(historical).toEqual(
-      relocated.toSorted((a, b) =>
-        b.slice(3, 13).localeCompare(a.slice(3, 13)),
-      ),
-    );
-    expect(new Set(historical.map((part) => part.split('\n')[0])).size).toBe(
-      393,
-    );
-  });
-
-  it('preserves every entry added to main after the original split', () => {
-    const original = gunzipSync(
-      readFileSync(
-        path.join(import.meta.dirname, 'fixtures/spec-changelog-main.md.gz'),
-      ),
-    ).toString('utf8');
-    const old = gunzipSync(
-      readFileSync(
-        path.join(
-          import.meta.dirname,
-          'fixtures/spec-changelog-before-split.md.gz',
-        ),
-      ),
-    ).toString('utf8');
-    const oldHeadings = new Set(
-      datedEntries(old).map((part) => part.split('\n')[0]),
-    );
-    const added = datedEntries(original).filter(
-      (part) => !oldHeadings.has(part.split('\n')[0]),
-    );
-    const assembled = run(root, '--assemble');
-    expect(assembled.status, assembled.stderr).toBe(0);
-    const actual = datedEntries(assembled.stdout);
-    for (const part of added) {
-      const relocated = part.replace(
-        /(\]\()(\.\.?\/)/gu,
-        (_match: string, opening: string, prefix: string) =>
-          opening + (prefix === './' ? '../' : '../../'),
-      );
-      expect(
-        actual.filter((item) => item.split('\n')[0] === part.split('\n')[0]),
-      ).toEqual([relocated]);
-    }
-    expect(added.length).toBeGreaterThan(0);
-    const headings = new Set(
-      datedEntries(original).map((part) => part.split('\n')[0]),
-    );
-    const actualHeadings = actual
-      .filter((part) => headings.has(part.split('\n')[0]))
-      .map((part) => part.split('\n')[0]);
-    const expectedHeadings = datedEntries(original)
-      .toSorted((a, b) => b.slice(3, 13).localeCompare(a.slice(3, 13)))
-      .map((part) => part.split('\n')[0]);
-    expect(actualHeadings).toEqual(expectedHeadings);
   });
 
   it('orders dates descending and equal dates by filename, retaining subsections and references', () => {

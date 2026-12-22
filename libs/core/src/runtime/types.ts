@@ -5,7 +5,7 @@ import type {
   Urgency,
 } from '../schema/types.js';
 import type { ephemeralMonitorStatus } from '../storage/schema.js';
-import type { Observation } from '../observation/types.js';
+import type { Observation, SourceHealthProblem } from '../observation/types.js';
 import type { HostProcessEvidence } from '../process/host-process.js';
 import type { ExternalEventEnvelope } from '../external-ingress/contract.js';
 import type { DuplicateMonitorId } from '../parser/scan-monitors.js';
@@ -406,18 +406,6 @@ export interface DeliveryReservation {
   expiresAt: number;
 }
 
-export interface SessionEventFilter {
-  sessionId: string;
-  monitorId?: string;
-  urgency?: Urgency;
-  tags?: string[];
-  scope?: Record<string, string>;
-  unreadOnly?: boolean;
-  sinceBaseline?: boolean;
-  sinceLastRecap?: boolean;
-  limit?: number;
-}
-
 export interface EventQuery {
   sessionId?: string;
   monitorId?: string;
@@ -652,6 +640,11 @@ export interface DoctorMonitorRollup {
   /** The joined validation error(s); present only when `valid` is `false`. */
   validationError?: string;
   /**
+   * The monitor definition's path, present only alongside `sourceHealth` so a
+   * remediation can name it. Absent in reports from older daemons.
+   */
+  filePath?: string;
+  /**
    * Timestamp of the most recent completed observation tick for this monitor;
    * `undefined` when the monitor has never been observed.
    */
@@ -692,6 +685,11 @@ export interface DoctorMonitorRollup {
    * report's orphaned groups, like their retained work.
    */
   unretainedObservationLoss?: UnretainedObservationLoss;
+  /**
+   * What the source says is wrong with its latest observation (003 §2.9), e.g. a
+   * failing command; absent when healthy and in reports from older daemons.
+   */
+  sourceHealth?: SourceHealthProblem;
 }
 
 /** A parse-level failure attributed to a monitor id (or file path fallback). */
