@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import type { Database } from 'better-sqlite3';
-import { createDb } from './db.js';
+import { createDb, resetSqliteArtifactModeCacheForTest } from './db.js';
 
 /** Resolve the same SQLite binding for independently owned child processes. */
 const sqliteModule = createRequire(import.meta.url).resolve('better-sqlite3');
@@ -26,6 +26,7 @@ const sqliteModule = createRequire(import.meta.url).resolve('better-sqlite3');
 it.each([
   'first-open',
   'equivalent-path',
+  'second-module-copy',
   ...(process.platform === 'win32'
     ? []
     : ['symlinked-directory', 'file-symlink-first', 'file-symlink-later']),
@@ -65,6 +66,10 @@ it.each([
         }
         if (scenario === 'file-symlink-later') {
           symlinkSync(dbPath, fileAlias);
+        }
+        // A second loaded copy of this package starts with an empty cache.
+        if (scenario === 'second-module-copy') {
+          resetSqliteArtifactModeCacheForTest();
         }
         const alternatePath =
           scenario === 'file-symlink-later'
