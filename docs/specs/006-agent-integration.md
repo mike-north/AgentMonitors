@@ -698,7 +698,9 @@ command never hangs waiting for input).
 enters a worktree, while the documented hook environment variable `CLAUDE_PROJECT_DIR` stays at the
 directory the session started in (<https://code.claude.com/docs/en/hooks>). For Claude Code the
 workspace is `CLAUDE_PROJECT_DIR`, then `cwd`, then the process cwd. For Codex it is `cwd`, then the
-process cwd.
+process cwd. The chosen path is made absolute and normalized, without resolving symlinks
+(_current_, issue #877). `channel serve` normalizes its `--workspace` or `CLAUDE_PROJECT_DIR` value the
+same way.
 
 This stdin contract is shared by **all hook-invoked commands** — `hook deliver` **and** the lifecycle
 commands `session start` / `session end` (§5.6). All three derive the host session id from

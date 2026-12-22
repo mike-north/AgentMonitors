@@ -18,3 +18,11 @@ it('uses the payload cwd, then the process cwd, without CLAUDE_PROJECT_DIR', () 
   expect(hookWorkspacePath('claude', payload)).toBe('/ws/src');
   expect(hookWorkspacePath('claude', {})).toBe(process.cwd());
 });
+
+it.each(['claude', 'codex'] as const)(
+  'normalizes the %s workspace the way session open does',
+  (host) => {
+    vi.stubEnv('CLAUDE_PROJECT_DIR', undefined);
+    expect(hookWorkspacePath(host, { cwd: '/ws/a/../' })).toBe('/ws');
+  },
+);

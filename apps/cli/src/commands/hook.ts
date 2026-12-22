@@ -1,5 +1,4 @@
 /** Hook commands resolve host sessions and surface reserved work through host wire formats. */
-import path from 'node:path';
 import { Command, Option } from 'commander';
 import {
   guardCodexStderr,
@@ -788,9 +787,7 @@ Diagnosis:
           );
 
           // Resolve the socket: explicit flag → .local.md socket → give up.
-          const workspacePath = path.resolve(
-            hookWorkspacePath(options.host, payload),
-          );
+          const workspacePath = hookWorkspacePath(options.host, payload);
           const state = readLocalState(workspacePath);
           debug(describeWorkspace(workspacePath, state.enabled, state.socket));
           if (!state.enabled) {

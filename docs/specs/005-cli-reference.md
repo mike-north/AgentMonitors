@@ -1639,6 +1639,10 @@ Code hook payload on stdin** (a JSON object — there is **no `CLAUDE_CODE_SESSI
 ([006 §5.0](./006-agent-integration.md#50-input-contract-stdin-json)). `session end` and
 `hook deliver` choose the workspace the same way.
 
+**Normalization (_current_, issue #877):** all three resolve that path to an absolute, normalized
+form, as `session open` does, because events are projected by exact path match. Symlinks are not
+resolved.
+
 **Behavior:**
 
 0. Reads the hook payload from stdin. `hostSessionId = session_id`; if absent, exits silently (not a Claude session).

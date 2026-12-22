@@ -395,3 +395,24 @@ describe('Claude hooks after the agent changes directory', () => {
     expect(ended.stderr).toContain(`session ${session?.id ?? ''} ended`);
   }, 60_000);
 });
+
+/** Events are projected by exact path, so every spelling must store one form. */
+describe('session start with an unnormalized workspace path', () => {
+  it('registers the normalized path', async () => {
+    const f = fixture();
+    delete f.env['CLAUDE_PROJECT_DIR'];
+    const started = await hook(f, ['session', 'start'], {
+      cwd: `${f.workspace}/`,
+      hook_event_name: 'SessionStart',
+    });
+    expect(started.code, started.stderr).toBe(0);
+    const { socket } = endpoint(f);
+    await daemonPid(socket);
+    const sessions = await callDaemon(
+      'session.list',
+      {},
+      { socketPath: socket },
+    );
+    expect(sessions.map((s) => s.workspacePath)).toEqual([f.workspace]);
+  }, 60_000);
+});
