@@ -123,7 +123,7 @@ describe('public external envelope contract', () => {
       '// @public\nexport const EXTERNAL_EVENT_SCHEMA',
     );
     const end = report.indexOf(
-      '// @public (undocumented)\nexport function fingerprintText',
+      '// @public\nexport function generateMonitorSchema',
       start,
     );
     expect(start).toBeGreaterThan(0);

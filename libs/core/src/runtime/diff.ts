@@ -1,14 +1,9 @@
-import { createHash } from 'node:crypto';
 import { canonicalizeJson } from '../observation/json-comparison.js';
 import {
   computeDerivedFacts,
   renderArtifact,
   type DerivedFactRule,
 } from './shape.js';
-
-export function fingerprintText(content: string): string {
-  return createHash('sha256').update(content).digest('hex');
-}
 
 export function buildTextDiff(previous: string, current: string): string {
   if (previous === current) return '';

@@ -93,23 +93,20 @@ project so a broken site never reaches production.
 - **Trigger:** push to `main` touching `apps/website/**`, the workflow file itself, or a root/shared
   input that can change the resolved site (`pnpm-lock.yaml`, `pnpm-workspace.yaml`, root
   `package.json`) — or a manual `workflow_dispatch`.
-- **Validate gate:** the `validate` job must pass, against the exact commit being deployed, before
-  the `deploy` job — which `needs: validate` — is allowed to run:
+- **Validation gate:** these steps must pass, against the exact commit being deployed, before the
+  deploy step runs in the same job:
   - `pnpm --filter @agentmonitors/website check` (`tsc --noEmit`)
   - `pnpm --filter @agentmonitors/website test` (the website's own vitest suite, including
     `next.config.test.ts`, which guards deployment-specific tracing behavior)
-  - `vercel build --prod --yes --cwd apps/website` — a production build of the exact commit
-- **Deploy:** `validate` uploads its `vercel build` output (`.vercel/output`) as a workflow
-  artifact; the `deploy` job downloads that exact artifact and runs
-  `vercel deploy --prebuilt --prod --yes --cwd apps/website` against the `site` Vercel project
-  (`agentmonitors.io`) — promoting the already-typechecked-and-tested build rather than triggering
-  a second, independent remote build. The only secret involved is `VERCEL_TOKEN`; the org and
-  project IDs are non-sensitive and inlined in the workflow.
+- **Deploy:** `vercel deploy --prod --yes --cwd apps/website` builds the site remotely in the `site`
+  Vercel project (`agentmonitors.io`). Vercel switches the production domain only after that build
+  succeeds. Don't deploy `vercel build` output with `--prebuilt`: in this pnpm workspace it refers to
+  files outside `.vercel/output` and the deploy fails. The only secret involved is `VERCEL_TOKEN`;
+  the org and project IDs are non-sensitive and inlined in the workflow.
 - **Concurrency:** deploys are queued (`cancel-in-progress: false`) so two production deploys
   never race.
-- **Workflow-shape guard:** `scripts/deploy-website-workflow-shape.test.ts` parses the workflow
-  YAML and asserts `deploy` still `needs: validate` and `validate` still runs typecheck, test, and
-  a production build — so this gate can't be silently weakened without a failing test.
+- **Workflow-shape guard:** `scripts/deploy-website-workflow-shape.test.ts` asserts the exact order of
+  the workflow's commands, so this gate can't be silently weakened without a failing test.
 
 The domain, DNS, and Vercel project itself are one-time setup already completed for
 `agentmonitors.io` — this section only covers how *changes* reach production. To re-run a deploy

@@ -1,6 +1,6 @@
 {
   "name": "@agentmonitors/cli",
-  "description": "CLI for Agent Monitors — validate, scan, query, and manage observation inboxes",
+  "description": "CLI for Agent Monitors — validate monitors, run the daemon, and query events",
   "version": "0.13.1",
   "engines": {
     "node": ">=24"

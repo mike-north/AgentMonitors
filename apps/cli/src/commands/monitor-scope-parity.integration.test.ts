@@ -107,7 +107,7 @@ describe('monitor test / validate scope parity', () => {
     {
       name: 'invalid enum',
       watch: () => ({ type: 'api-poll', url, method: 'DELETE' }),
-      details: ['scope/method', '"GET"', '"POST"'],
+      details: ['watch.method', '"GET"', '"POST"'],
     },
     {
       name: 'unknown property',
@@ -115,7 +115,7 @@ describe('monitor test / validate scope parity', () => {
         ...commandWatch(sentinel),
         'change-detection': { strategy: 'text-diff', typo: true },
       }),
-      details: ['scope/change-detection', 'additional', 'typo'],
+      details: ['watch.change-detection.typo', 'unknown field'],
     },
     {
       name: 'wrong type',
@@ -123,12 +123,12 @@ describe('monitor test / validate scope parity', () => {
         ...commandWatch(sentinel),
         command: 42,
       }),
-      details: ['scope/command', 'number', 'array'],
+      details: ['watch.command', 'number', 'array'],
     },
     {
       name: 'missing required field',
       watch: () => ({ type: 'command-poll' }),
-      details: ['scope', 'required', 'command'],
+      details: ['watch.command', 'required'],
     },
     {
       name: 'nested collection item',
@@ -139,7 +139,7 @@ describe('monitor test / validate scope parity', () => {
           collection: { path: 'items', key: 'id', 'ignore-paths': [42] },
         },
       }),
-      details: ['scope/change-detection/collection/ignore-paths/0', 'string'],
+      details: ['watch.change-detection.collection.ignore-paths[0]', 'string'],
     },
     {
       name: 'nested collection required field',
@@ -150,7 +150,7 @@ describe('monitor test / validate scope parity', () => {
           collection: { path: 'items' },
         },
       }),
-      details: ['scope/change-detection/collection', 'required', 'key'],
+      details: ['watch.change-detection.collection.key', 'required'],
     },
     {
       name: 'collection strategy constraint',
@@ -177,7 +177,7 @@ describe('monitor test / validate scope parity', () => {
           },
         },
       }),
-      details: ['scope/change-detection/composite/parts/1/id', 'string'],
+      details: ['watch.change-detection.composite.parts[1].id', 'string'],
     },
   ];
 
@@ -216,7 +216,7 @@ describe('monitor test / validate scope parity', () => {
           }
         } else {
           expect(validate.stdout).toBe(
-            `\nInvalid monitors: 1\n  ${name.replaceAll(' ', '-')}: ${diagnosis}\n`,
+            `\nInvalid monitors: 1\n  ${name.replaceAll(' ', '-')}: ${diagnosis}\n    file: ${file}\n`,
           );
         }
         expect(requests).toBe(0);
@@ -233,12 +233,12 @@ describe('monitor test / validate scope parity', () => {
         if (format === 'json') {
           expect(exercise.stderr).toBe('');
           expect(JSON.parse(exercise.stdout)).toEqual({
-            error: `Invalid monitor scope: ${diagnosis}`,
+            error: `Invalid watch config: ${diagnosis}`,
           });
         } else {
           expect(exercise.stdout).toBe('');
           expect(exercise.stderr).toBe(
-            `Error: Invalid monitor scope: ${diagnosis}\n`,
+            `Error: Invalid watch config: ${diagnosis}\n`,
           );
         }
       }

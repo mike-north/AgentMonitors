@@ -402,7 +402,7 @@ If a file path (rather than a directory) is passed: prints an error to stderr na
   ],
   "duplicateIds": [{ "id": "<string>", "filePaths": ["<string>"] }],
   "errors": [
-    { "filePath": "<string>", "error": "<string>" }
+    { "filePath": "<string>", "file": "<string>", "error": "<string>" }
   ],
   "warnings": [{ "id": "<string>", "warning": "<string>" }]
 }
@@ -412,11 +412,13 @@ If a file path (rather than a directory) is passed: prints an error to stderr na
 when none apply. It never affects `valid`/`invalid` or the exit code. Consumers that ignore unknown
 keys are unaffected.
 
-(In text output, each invalid monitor is labelled by its monitor ID. In JSON output, the
-`errors[].filePath` field carries the monitor ID as its value; the key name `filePath` is
+(In text output, each invalid monitor is labelled by its monitor ID, followed by an indented
+`file: <absolute path>` line. In JSON output, `errors[].file` carries that absolute path, while
+`errors[].filePath` carries the monitor ID as its value; the key name `filePath` is
 preserved for backward compatibility with existing JSON consumers. `duplicateIds` is the raw
 scan-level collision list — same shape as `scan`'s `duplicateIds` (§4) — and is `[]` when there are
-no collisions; each duplicate ID is additionally folded into `errors` as an invalid-monitor entry,
+no collisions; each duplicate ID is additionally folded into `errors` as an invalid-monitor entry
+(its `filePath` is the comma-joined file paths, and it has no `file`),
 so `invalid`/`errors` already reflect the duplicate without requiring a consumer to cross-reference
 `duplicateIds`.)
 
@@ -426,7 +428,10 @@ so `invalid`/`errors` already reflect the duplicate without requiring a consumer
 2. Checks each monitor's `watch.type` field against the built-in `SourceRegistry`; unknown sources produce an error listing available sources.
 3. Validates each monitor's `watch` config (minus `type`) against the source's full `scopeSchema` (draft-07) via the exported core `validateWatchScope` helper (wrapping `validateScope`) — types, enums, `required`, `items`, and other keywords, plus actionable collection-strategy and timezone diagnostics.
 4. Rejects duplicate monitor IDs within the scanned tree (see [001 §4](./001-monitor-definition.md)).
-5. If a parse failure appears to use the pre-migration top-level `source:` + `scope:` shape, appends a hint to rewrite it as `watch: { type, ... }`.
+5. Words each message for the author (004 §2.2): fields are named by YAML path, such as
+   `watch.command` or `watch.globs[0]`; a YAML syntax error reads
+   `Failed to parse YAML frontmatter at <file>:<line>:<column>: <reason>`.
+6. If a parse failure appears to use the pre-migration top-level `source:` + `scope:` shape, appends a hint to rewrite it as `watch: { type, ... }`.
 
 ### Exit codes
 
@@ -526,7 +531,7 @@ Reads a single `MONITOR.md` file (given directly or as the monitor's folder), re
 Before calling `source.observe()`, validates `watch` minus `type` through the same
 `validateWatchScope` helper as `validate` (§3). Invalid source configuration exits 1 before any
 source network request or command execution. Rejection details match `validate`; the command adds
-an `Invalid monitor scope: ` prefix. Text errors go only to stderr as `Error: <message>`; JSON errors
+an `Invalid watch config: ` prefix. Text errors go only to stderr as `Error: <message>`; JSON errors
 go only to stdout as `{ "error": "<message>" }`. `validate` retains its stdout summary/error-list
 contract in both formats.
 
@@ -2323,7 +2328,8 @@ scopes, e.g. `--scope '{"globs":["src/**"]}'`). The scope is validated by the **
 helper (`validateWatchScope` — the `validateScope` schema check plus the BP3
 `change-detection.collection` friendly wrapper) as `agentmonitors validate` (§3), so an ephemeral
 monitor cannot express a config a persistent one could not, and an invalid scope is rejected with the
-identical diagnosis (including the keyed-collection case). `--session` is the declaring AgentMon
+identical diagnosis (including the keyed-collection case), except that fields are rooted at `scope.`
+(what `--scope` supplies) rather than `watch.`. `--session` is the declaring AgentMon
 session id and **MUST** name a **lead** session; an unbindable or non-lead declaration is
 **rejected**, never silently made global (its events would never deliver — [007 §4.6](./007-agent-facing-interaction.md)).
 The declaration **performs no watching**: it registers intent and returns; the daemon does all
@@ -2535,7 +2541,8 @@ Each `monitor:<id>` line embeds the per-monitor rollup (below).
 
 A valid monitor with no observation history and no other finding is `idle` when no daemon is
 running and no lead session is active: the detail starts `pending first observation (no daemon is running)` and the remediation
-says nothing is wrong yet and how to get the first observation. With a daemon running it is `fail`
+says nothing is wrong yet and how to get the first observation. A pending `file-fingerprint` monitor
+whose globs match no files keeps that state, with its detail prefixed by the `Warning:` zero-match note. With a daemon running it is `fail`
 (`never observed`), and likewise with an active lead session and no daemon. A pending monitor alone never makes `doctor` exit 1.
 
 **Verdict and legend (text output, issue #841).** The report ends with three lines: a legend

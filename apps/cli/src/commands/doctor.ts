@@ -600,7 +600,11 @@ function buildChecks(
       checks.push({
         name,
         status: 'idle',
-        detail: `pending first observation (no daemon is running)  ${rollup}`,
+        detail: `${
+          zeroMatchIds.has(monitor.id)
+            ? `Warning: ${ZERO_MATCH_GLOB_WARNING} `
+            : ''
+        }pending first observation (no daemon is running)  ${rollup}`,
         remediation: pendingObservationRemediation(monitor.id),
       });
     } else if (monitor.neverObserved) {
