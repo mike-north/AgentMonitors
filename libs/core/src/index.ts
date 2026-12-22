@@ -39,6 +39,7 @@ export type {
 } from './schema/monitor-schema.js';
 
 // Parser
+export { monitorKeyWarnings } from './schema/unknown-keys.js';
 export { parseMonitor, parseMonitorFile } from './parser/parse-monitor.js';
 export { readMonitorFileSync } from './parser/read-monitor-file.js';
 export type {

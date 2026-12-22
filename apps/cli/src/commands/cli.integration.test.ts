@@ -2927,7 +2927,7 @@ describe('scan', () => {
           '---',
           'watch:',
           '  type: schedule',
-          '  every: 1h',
+          "  cron: '0 * * * *'",
           'urgency: normal',
           '---',
           '# dup',
@@ -3662,14 +3662,13 @@ This monitor has a typo'd timezone.
 });
 
 describe('schedule adapter cadence', () => {
-  it('accepts default, interval, and legacy cron with an explicit interval', () => {
+  it('accepts cadence cron and legacy cron with an explicit interval', () => {
     const workspace = mkdtempSync(
       path.join(shortOwnedTempParent(), 'am-schedule-'),
     );
     try {
       const definitions = [
-        ['default', ''],
-        ['interval', 'cadence:\n  interval: 1m\n'],
+        ['cadence', "cadence:\n  cron: '* * * * *'\n"],
         ['legacy', "  cron: '* * * * *'\n  timezone: UTC\n  interval: 5m\n"],
       ] as const;
       for (const [id, settings] of definitions) {
@@ -3693,12 +3692,8 @@ describe('schedule adapter cadence', () => {
       );
       expect(tick.exitCode, tick.stderr).toBe(0);
       expect(JSON.parse(tick.stdout)).toMatchObject({
-        evaluatedMonitors: ['default', 'interval', 'legacy'],
-        emittedEventIds: [
-          expect.any(String),
-          expect.any(String),
-          expect.any(String),
-        ],
+        evaluatedMonitors: ['cadence', 'legacy'],
+        emittedEventIds: [expect.any(String), expect.any(String)],
       });
     } finally {
       rmSync(workspace, { recursive: true, force: true });

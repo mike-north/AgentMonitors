@@ -9,8 +9,12 @@ import {
   yamlPath,
 } from '../schema/diagnostics.js';
 import { MAX_MONITOR_BYTES } from '../schema/input-limits.js';
-import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
+import {
+  FRONTMATTER_KEYS,
+  monitorFrontmatterSchema,
+} from '../schema/monitor-schema.js';
 import type { MonitorDefinition } from '../schema/types.js';
+import { topLevelKeyWarning } from '../schema/unknown-keys.js';
 import { readMonitorFileSync } from './read-monitor-file.js';
 
 export interface ParseResult {
@@ -124,10 +128,17 @@ export function parseMonitor(content: string, filePath: string): ParseOutcome {
   }
 
   const result = monitorFrontmatterSchema.safeParse(parsed.data);
+  const data: unknown = parsed.data;
+  const unknownKeys =
+    data !== null && typeof data === 'object' && !Array.isArray(data)
+      ? Object.keys(data).filter((key) => !FRONTMATTER_KEYS.includes(key))
+      : [];
   if (!result.success) {
-    const messages = result.error.issues
-      .map((issue) => describeIssue(issue, parsed.data))
-      .join('; ');
+    // A misspelled key often explains the failure, so name it alongside.
+    const messages = [
+      ...result.error.issues.map((issue) => describeIssue(issue, parsed.data)),
+      ...unknownKeys.map((key) => topLevelKeyWarning(key)),
+    ].join('; ');
     return {
       ok: false,
       filePath,
@@ -149,6 +160,7 @@ export function parseMonitor(content: string, filePath: string): ParseOutcome {
       frontmatter: result.data,
       instructions: parsed.content.trim(),
       filePath,
+      ...(unknownKeys.length > 0 ? { unknownKeys } : {}),
     },
   };
 }

@@ -1557,6 +1557,10 @@ export const initCommand = new Command('init')
       if (name !== undefined) {
         if (options.host)
           throw new Error('--host is only supported for project bootstrap');
+        if (options.enableOnly)
+          throw new Error(
+            '--enable-only is only supported for project bootstrap',
+          );
         // `urgency`/`globs`/`name` are all built conditionally (not `field:
         // value ?? undefined`) because `exactOptionalPropertyTypes` treats an
         // explicit `undefined` value differently from an absent key.

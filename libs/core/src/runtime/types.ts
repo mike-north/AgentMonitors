@@ -640,6 +640,8 @@ export interface DoctorMonitorRollup {
   valid: boolean;
   /** The joined validation error(s); present only when `valid` is `false`. */
   validationError?: string;
+  /** Unknown-key advisories (001 §3); they never make the monitor invalid. */
+  warnings?: string[];
   /**
    * Timestamp of the most recent completed observation tick for this monitor;
    * `undefined` when the monitor has never been observed.

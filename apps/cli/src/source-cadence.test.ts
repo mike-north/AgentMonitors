@@ -51,7 +51,6 @@ describe.each([
   { name: 'api-poll', scope: '  url: https://example.com\n', seconds: 300 },
   { name: 'command-poll', scope: '  command: [echo, ready]\n', seconds: 30 },
   { name: 'incoming-changes', scope: '  paths: [src/]\n', seconds: 30 },
-  { name: 'schedule', scope: '', seconds: 300 },
 ])('$name cadence', ({ name, scope, seconds }) => {
   it.each([
     { mode: 'source default', frontmatter: '', intervalSeconds: seconds },
@@ -145,13 +144,19 @@ it.each(['api-poll', 'legacy-api-alias'])(
   },
 );
 
-it('emits bare schedule triggers at startup and every five minutes', async () => {
+it('reports a schedule without a cron as skipped instead of firing it', async () => {
   const registry = new SourceRegistry();
   registerCoreSources(registry);
   const { tickAt } = cadenceFixture(registry, 'watch:\n  type: schedule\n');
 
-  expect((await tickAt(0)).emittedEventIds).toHaveLength(1);
-  expect((await tickAt(60_000)).emittedEventIds).toEqual([]);
-  expect((await tickAt(299_999)).emittedEventIds).toEqual([]);
-  expect((await tickAt(300_000)).emittedEventIds).toHaveLength(1);
+  const result = await tickAt(0);
+  expect(result.emittedEventIds).toEqual([]);
+  expect(result.skippedMonitors).toMatchObject([
+    {
+      monitorId: 'cadence',
+      validationError: expect.stringContaining(
+        'cadence.cron: a schedule monitor needs a cron expression',
+      ) as string,
+    },
+  ]);
 });

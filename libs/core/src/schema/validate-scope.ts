@@ -5,7 +5,8 @@
  */
 import { Validator, type OutputUnit, type Schema } from '@cfworker/json-schema';
 import type { JsonSchema } from '../observation/types.js';
-import { isValidLegacyCron } from '../runtime/cron.js';
+import { isValidLegacyCron, legacyCronHasDate } from '../runtime/cron.js';
+import { NEVER_MATCHING_CRON } from './monitor-schema.js';
 import {
   typeMismatchMessage,
   valueAt,
@@ -374,6 +375,14 @@ export function validateWatchScope(
       errors.push(
         withValue(
           'watch.cron: must be a five-field cron expression with a matching value in each field.',
+          ['watch', 'cron'],
+          cron,
+        ),
+      );
+    else if (cron !== undefined && !legacyCronHasDate(cron))
+      errors.push(
+        withValue(
+          `watch.cron: ${NEVER_MATCHING_CRON}`,
           ['watch', 'cron'],
           cron,
         ),

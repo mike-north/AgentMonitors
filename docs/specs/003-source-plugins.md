@@ -1295,9 +1295,9 @@ watch:
 ```
 
 Optional source field: `label` (string). The source emits a tick when called. Its monitor
-can set an interval or cron through `cadence`, and defaults to a five-minute interval. Legacy
-`watch.cron` and `watch.timezone` remain supported by the runtime and carry through to
-the historical observation metadata.
+**MUST** set a cron, through `cadence.cron` or the legacy `watch.cron`
+([001 §3.1](./001-monitor-definition.md#31-watch)). Legacy `watch.cron` and `watch.timezone`
+remain supported by the runtime and carry through to the historical observation metadata.
 
 ### 5.2 Behavior
 

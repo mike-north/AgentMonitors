@@ -14,7 +14,13 @@ import {
   validatePayloadTransform,
   type TransformLanguage,
 } from '../runtime/transform.js';
-import { isValidCron } from '../runtime/cron.js';
+import {
+  cronHasDate,
+  isValidCron,
+  isValidLegacyCron,
+  legacyCronHasDate,
+} from '../runtime/cron.js';
+import { closestKey } from './unknown-keys.js';
 import { isValidIanaTimeZone } from './validate-scope.js';
 
 const durationPattern = /^\d+[smhd]$/;
@@ -46,6 +52,10 @@ const throttleNotifySchema = z.object({
 // matching how the schedule source treats `scope.cron`. See 001 §3.6.
 const cronPattern = /^\s*\S+(?:\s+\S+){4}\s*$/;
 
+/** Wording shared by every authored cron expression (001 §3.1). @internal */
+export const NEVER_MATCHING_CRON =
+  'Can never match, so it would never fire: check each field, e.g. February has no day 30.';
+
 /**
  * The third Pace mode (G12 / 001 §3.6, 002 §4.4): the runtime accumulates
  * observations between delivery windows and flushes them as a single composite
@@ -60,6 +70,12 @@ const rollupNotifySchema = z.object({
     .regex(
       cronPattern,
       'Must be a five-field cron expression (e.g., "0 9 * * 1-5")',
+    )
+    .refine(
+      (value) =>
+        !cronPattern.test(value) ||
+        (isValidLegacyCron(value) && legacyCronHasDate(value)),
+      NEVER_MATCHING_CRON,
     ),
   timezone: z
     .string()
@@ -183,7 +199,11 @@ const cadenceSchema = z.union([
   z.strictObject({
     cron: z
       .string()
-      .refine(isValidCron, 'Must be a valid five-field cron expression.'),
+      .refine(isValidCron, 'Must be a valid five-field cron expression.')
+      .refine(
+        (value) => !isValidCron(value) || cronHasDate(value),
+        NEVER_MATCHING_CRON,
+      ),
     timezone: z
       .string()
       .refine(isValidIanaTimeZone, 'Must be a valid IANA time zone name.')
@@ -359,38 +379,58 @@ const payloadSchema = z
     }
   });
 
-export const monitorFrontmatterSchema = z
-  .object({
-    name: z
-      .string()
-      .min(1, 'Monitor name must be non-empty when present')
-      .refine(
-        (value) => value.trim().length > 0,
-        'Monitor name must contain non-whitespace characters when present',
-      )
-      .optional(),
-    watch: watchSchema,
-    cadence: cadenceSchema.optional(),
-    // Optional: an omitted `urgency` defaults to the degenerate band
-    // `normal..normal` (see the transform below). Keeping the simplest monitor to
-    // `watch:` + body is the gradual-reveal floor; an author opts into `high`
-    // (interrupt) or a `lo..hi` escalation band only when they need it (PP5 — the
-    // default never escalates on its own). 001 §3.2.
-    urgency: urgencyBandSchema.optional(),
-    notify: notifySchema.optional(),
-    // Author-declared baseline strategy for the per-recipient Diff stage. The
-    // YAML key is kebab-case (`baseline-strategy`); it is renamed to the
-    // camelCase `baselineStrategy` in the transform below so consumers read a
-    // stable, defaulted value. Omitting the field yields `net` (the
-    // `.default()`), the standard per-object consolidation behavior (2026-06-19
-    // decision, Refs #110, 001 §3.7 / 002 §1.1.7). An unknown value (anything
-    // other than `incremental`/`net`) is rejected by the enum.
-    'baseline-strategy': baselineStrategySchema,
-    // Explicit permission to start an idle turn for this monitor's events.
-    'wake-on-delivery': z.boolean().default(false),
-    tags: boundedMonitorArray(z.string(), MAX_MONITOR_TAGS).optional(),
-    shape: shapeSchema.optional(),
-    payload: payloadSchema.optional(),
+const frontmatterMappingSchema = z.object({
+  name: z
+    .string()
+    .min(1, 'Monitor name must be non-empty when present')
+    .refine(
+      (value) => value.trim().length > 0,
+      'Monitor name must contain non-whitespace characters when present',
+    )
+    .optional(),
+  watch: watchSchema,
+  cadence: cadenceSchema.optional(),
+  // Optional: an omitted `urgency` defaults to the degenerate band
+  // `normal..normal` (see the transform below). Keeping the simplest monitor to
+  // `watch:` + body is the gradual-reveal floor; an author opts into `high`
+  // (interrupt) or a `lo..hi` escalation band only when they need it (PP5 — the
+  // default never escalates on its own). 001 §3.2.
+  urgency: urgencyBandSchema.optional(),
+  notify: notifySchema.optional(),
+  // Author-declared baseline strategy for the per-recipient Diff stage. The
+  // YAML key is kebab-case (`baseline-strategy`); it is renamed to the
+  // camelCase `baselineStrategy` in the transform below so consumers read a
+  // stable, defaulted value. Omitting the field yields `net` (the
+  // `.default()`), the standard per-object consolidation behavior (2026-06-19
+  // decision, Refs #110, 001 §3.7 / 002 §1.1.7). An unknown value (anything
+  // other than `incremental`/`net`) is rejected by the enum.
+  'baseline-strategy': baselineStrategySchema,
+  // Explicit permission to start an idle turn for this monitor's events.
+  'wake-on-delivery': z.boolean().default(false),
+  tags: boundedMonitorArray(z.string(), MAX_MONITOR_TAGS).optional(),
+  shape: shapeSchema.optional(),
+  payload: payloadSchema.optional(),
+});
+
+/** The top-level keys a monitor may author. @internal */
+export const FRONTMATTER_KEYS: readonly string[] = Object.keys(
+  frontmatterMappingSchema.shape,
+);
+
+export const monitorFrontmatterSchema = frontmatterMappingSchema
+  .superRefine(({ watch, cadence }, ctx) => {
+    // Without a cron a schedule would silently fire on the default interval.
+    if (watch.type !== 'schedule' || watch['cron'] !== undefined) return;
+    if (cadence !== undefined && 'cron' in cadence) return;
+    const typo = closestKey(
+      Object.keys(watch).filter((key) => key !== 'type'),
+      'cron',
+    );
+    ctx.addIssue({
+      code: 'custom',
+      path: ['cadence', 'cron'],
+      message: `a schedule monitor needs a cron expression. Add it as a top-level block, cadence: { cron: "0 9 * * 1-5" }, or as watch.cron${typo === undefined ? '' : ` (found watch.${typo}: did you mean "cron"?)`}.`,
+    });
   })
   .transform(
     ({

@@ -4,6 +4,7 @@ import {
   scanMonitors,
   readMonitorFileSync,
   SourceRegistry,
+  monitorKeyWarnings,
   validateWatchScope,
 } from '@agentmonitors/core';
 import { registerCoreSources } from '../sources.js';
@@ -97,6 +98,10 @@ export const validateCommand = new Command('validate')
     const validMonitors = result.monitors.filter((m) => {
       const sourceName = m.monitor.frontmatter.watch.type;
       const source = registry.get(sourceName);
+      // Unknown keys are advisory, and often explain a scope error below.
+      for (const warning of monitorKeyWarnings(m.monitor, source)) {
+        warnings.push({ id: m.monitor.id, warning });
+      }
       if (!source) {
         scopeErrors.push({
           id: m.monitor.id,

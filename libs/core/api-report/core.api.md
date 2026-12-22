@@ -430,6 +430,7 @@ export interface DoctorMonitorRollup {
     urgency: Urgency;
     valid: boolean;
     validationError?: string;
+    warnings?: string[];
 }
 
 // @public
@@ -1028,6 +1029,7 @@ export interface MonitorDefinition {
     frontmatter: MonitorFrontmatter;
     id: string;
     instructions: string;
+    unknownKeys?: string[];
 }
 
 // @public (undocumented)
@@ -1372,6 +1374,9 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
         encoding?: "json" | "yaml" | "toon" | "toml" | undefined;
     } | undefined;
 }>>;
+
+// @public
+export function monitorKeyWarnings(monitor: MonitorDefinition, source?: Pick<ObservationSource, 'name' | 'scopeSchema'>): string[];
 
 // @public (undocumented)
 export interface MonitorRuntimeState {

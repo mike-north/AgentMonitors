@@ -165,7 +165,7 @@ agentmonitors init [name] [options]
 | `--name <name>`     | option                | derived from `[name]` | Scaffold form only. Seeds the frontmatter `name:` field, value-preserving (distinct from the positional `[name]`, which sets the directory). Omit to derive a readable form of `[name]` (see below) instead of the template's literal placeholder. |
 | `--urgency <level>` | option (choices)      | —                     | Scaffold form only. Seeds the frontmatter `urgency:` field: `low`, `normal`, `high`                                                                                                                                                                |
 
-`--enable-only` and `--yes` are only meaningful for the bootstrap form; when a `<name>` is given, `init` takes the scaffold path and those two flags are ignored. `--type` applies to both forms: it selects the scaffolded monitor's source type in the scaffold path, and (when `--yes` scaffolds a starter monitor) overrides the bootstrap form's default source type. `--glob`/`--command`/`--name`/`--urgency` are consumed only by the scaffold form; the bootstrap form accepts but ignores them (non-goal — bootstrap behavior is unchanged, issues #330, #388).
+`--enable-only` and `--yes` are only meaningful for the bootstrap form; when a `<name>` is given, `init` takes the scaffold path. `--enable-only` is then rejected with a non-zero exit, like `--host`, and nothing is scaffolded; `--yes` is ignored. `--type` applies to both forms: it selects the scaffolded monitor's source type in the scaffold path, and (when `--yes` scaffolds a starter monitor) overrides the bootstrap form's default source type. `--glob`/`--command`/`--name`/`--urgency` are consumed only by the scaffold form; the bootstrap form accepts but ignores them (non-goal — bootstrap behavior is unchanged, issues #330, #388).
 
 `init --host codex` writes absolute paths to the Node executable and the CLI entry, quoted for
 Codex's default POSIX hook shell (`$SHELL -lc`, falling back to `/bin/sh`), so hooks use that
@@ -338,10 +338,13 @@ Warnings: <n>
 Both valid and invalid monitor lines use the monitor ID (the folder/stem name) as the identifier.
 If the ID cannot be derived from the path (unusual), the full file path is used as a fallback.
 
-The optional **Warnings** section carries soft, non-fatal advisories about monitors that are
-otherwise **valid** — it never changes the valid/invalid counts or the exit code, and is omitted when
+The optional **Warnings** section carries soft, non-fatal advisories — it never changes the valid/invalid counts or the exit code, and is omitted when
 there are none. Current warnings:
 
+- **Unknown keys ([001 §3](./001-monitor-definition.md#3-monitor-frontmatter-schema)):** a
+  top-level or `watch` key that nothing reads, with a did-you-mean suggestion when one is close, e.g.
+  `watch.ignroe: unknown key for source "file-fingerprint", ignored. Did you mean "ignore"?`.
+  Reported for invalid monitors too, since a misspelled key often explains the failure.
 - **Untouched command-poll scaffold (issue #388):** a `command-poll` monitor whose `watch.command`
   still equals the exact `init --type command-poll` default (`git ls-remote origin refs/heads/main`)
   is flagged, because it validates and runs but silently watches the wrong thing for any intent other
@@ -372,7 +375,7 @@ If a file path (rather than a directory) is passed: prints an error to stderr na
 }
 ```
 
-`warnings` is additive (issue #388): an array of `{ id, warning }` for otherwise-valid monitors, `[]`
+`warnings` is additive (issue #388): an array of `{ id, warning }`, `[]`
 when none apply. It never affects `valid`/`invalid` or the exit code. Consumers that ignore unknown
 keys are unaffected.
 
@@ -425,7 +428,7 @@ agentmonitors scan [dir] [options]
 
 ### Output
 
-**Text format:** a columnar table with headers `ID`, `Name`, `Source`, `Urgency` (column widths 30, 40, 20, open). If parse errors occurred, appends `<n> file(s) failed to parse.`
+**Text format:** a columnar table with headers `ID`, `Name`, `Source`, `Urgency` (column widths 30, 40, 20, open). Unknown-key warnings (§3) are listed under `Warnings: <n>`. If parse errors occurred, appends `<n> file(s) failed to parse.`
 
 If no monitors and no errors: prints `No monitors found.`
 
@@ -446,9 +449,12 @@ If no monitors and no errors: prints `No monitors found.`
     }
   ],
   "errors": [{ "filePath": "<string>", "error": "<string>" }],
-  "duplicateIds": [{ "id": "<string>", "filePaths": ["<string>"] }]
+  "duplicateIds": [{ "id": "<string>", "filePaths": ["<string>"] }],
+  "warnings": [{ "id": "<string>", "warning": "<string>" }]
 }
 ```
+
+`warnings` holds the unknown-key advisories of §3; they never change the exit code.
 
 Note: `tags` defaults to `[]` when absent; `notify` defaults to `null` when absent; `duplicateIds` is `[]` when no collisions exist. Each entry carries the colliding monitor `id` (derived from the folder name) and the `filePaths` of all `MONITOR.md` files that derive that id (at least two).
 
@@ -2428,7 +2434,7 @@ or a failed refresh connection revokes the earlier reachability result.
 | -------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `project-enabled`    | `.claude/agentmonitors.local.md` has `enabled: true`                                                  | Run `agentmonitors init --enable-only`, or create `.claude/agentmonitors.local.md` with `enabled: true` yourself — the **same** enable step the `SessionStart` monitors-found-but-disabled advisory names (006 §5.6, §2), so all three surfaces agree                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `monitors-directory` | the monitors directory exists                                                                         | Create the directory and scaffold a monitor with `agentmonitors init`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `monitors-valid`     | every discovered monitor validates (no scope/parse/dup errors)                                        | Run `agentmonitors validate <dir>` and fix the reported errors (`skip` when there are no monitors)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `monitors-valid`     | every discovered monitor validates (no scope/parse/dup errors); `detail` also lists unknown keys (§3) | Run `agentmonitors validate <dir>` and fix the reported errors (`skip` when there are no monitors)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `daemon-reachable`   | the daemon answered the report and subsequent required requests                                       | Start it with `agentmonitors daemon run`, or let a Claude Code session start it automatically — `idle` when it doesn't and no lead session is registered (nothing is actually broken); **`fail`** when it doesn't but a lead session IS registered (issue #382 — an agent session is open with no daemon serving it, almost certainly a mid-session crash), see below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `lead-session`       | a lead session is registered for this workspace                                                       | Open a Claude Code session (the `SessionStart` hook runs `agentmonitors session start`, which lazy-boots the daemon and registers a lead session automatically); to do it by hand with no plugin, pipe a hook payload to that same command — `echo '{"session_id":"manual-cli-session","cwd":"<path>"}' \| agentmonitors session start`. It recommends `session start`, **not** `session open`, because `session open`'s `--host-session-id` is a required option with no meaningful value for a manual CLI user — a copy-pasted `session open` fails with `error: required option '--host-session-id' not specified` (issue #387). The failure `detail` and remediation both **name the exact workspace path searched** (issue #335), so a future db/socket-derivation mismatch is self-diagnosing: compare it directly against `agentmonitors session list`'s workspace column; `idle` (not `fail`) when no lead session is registered, see below |
 | `transport:<name>`   | the transport (`hook` / `channel`) is within its heartbeat lease and bound to this workspace's daemon | Reported per problem code (006 §12). A known installation or data root mismatch always fails. Other route defects are evaluated for active leads. A transport that has never reported in is usually `idle` with an active lead and `skip` otherwise.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -2943,6 +2949,7 @@ remediation on failures), and a closing `Summary: <n> passed, <n> failed, <n> sk
       "urgency": "low|normal|high",
       "valid": true,
       "validationError": "<string | null>",
+      "warnings": ["<unknown-key advisory>"],
       "lastObservedAt": "<iso8601 | null>",
       "neverObserved": false,
       "nextDueAt": "<iso8601 | null>",

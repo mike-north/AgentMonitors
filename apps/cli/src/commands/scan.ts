@@ -1,5 +1,10 @@
 import { Command, Option } from 'commander';
-import { scanMonitors } from '@agentmonitors/core';
+import {
+  monitorKeyWarnings,
+  scanMonitors,
+  SourceRegistry,
+} from '@agentmonitors/core';
+import { registerCoreSources } from '../sources.js';
 import { requireDirectory } from '../validation.js';
 import { renderToon, resolveFormat } from '../toon-format.js';
 
@@ -27,6 +32,15 @@ export const scanCommand = new Command('scan')
       process.exitCode = 1;
     }
 
+    const registry = new SourceRegistry();
+    registerCoreSources(registry);
+    const warnings = result.monitors.flatMap(({ monitor }) =>
+      monitorKeyWarnings(
+        monitor,
+        registry.get(monitor.frontmatter.watch.type),
+      ).map((warning) => ({ id: monitor.id, warning })),
+    );
+
     if (format === 'json' || format === 'toon') {
       const output = {
         monitors: result.monitors.map((m) => ({
@@ -42,6 +56,7 @@ export const scanCommand = new Command('scan')
           error: e.error,
         })),
         duplicateIds: result.duplicateIds,
+        warnings,
       };
       if (format === 'json') {
         console.log(JSON.stringify(output, null, 2));
@@ -74,6 +89,13 @@ export const scanCommand = new Command('scan')
           frontmatter.urgency,
         ].join('  '),
       );
+    }
+
+    if (warnings.length > 0) {
+      console.log(`\nWarnings: ${String(warnings.length)}`);
+      for (const w of warnings) {
+        console.log(`  ${w.id}: ${w.warning}`);
+      }
     }
 
     if (result.errors.length > 0) {

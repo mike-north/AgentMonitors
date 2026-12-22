@@ -177,6 +177,7 @@ import {
 import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 import { cronMatchesDate, monitorCronMatchesDate } from './cron.js';
+import { monitorKeyWarnings } from '../schema/unknown-keys.js';
 import {
   resolveMonitorCadenceForSource,
   type MonitorCadence,
@@ -3271,6 +3272,7 @@ export class AgentMonitorRuntime {
             )
           : undefined;
       const validationErrors = scopeErrors;
+      const warnings = monitorKeyWarnings(monitor, source);
       const valid = validationErrors.length === 0;
       if (!valid) invalidCount += 1;
 
@@ -3327,6 +3329,7 @@ export class AgentMonitorRuntime {
         urgency: monitor.frontmatter.urgency,
         valid,
         ...(valid ? {} : { validationError: validationErrors.join('; ') }),
+        ...(warnings.length > 0 ? { warnings } : {}),
         ...(lastObservedAt ? { lastObservedAt } : {}),
         neverObserved,
         due: valid && (schedule?.due ?? false),
