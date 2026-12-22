@@ -506,11 +506,7 @@ function workspaceOrGlobal(
 
 function eventWorkspaceCondition(workspacePath?: string | null) {
   if (workspacePath === undefined) return undefined;
-  if (workspacePath === null) return isNull(monitorEvents.workspacePath);
-  return or(
-    eq(monitorEvents.workspacePath, workspacePath),
-    isNull(monitorEvents.workspacePath),
-  );
+  return workspaceOrGlobal(monitorEvents.workspacePath, workspacePath);
 }
 
 /**

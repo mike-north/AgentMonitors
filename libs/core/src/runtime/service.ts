@@ -6347,7 +6347,10 @@ export class AgentMonitorRuntime {
     }
   }
 
-  /** Best-effort `errored` audit row; a failed write cannot change committed work. */
+  /**
+   * Best-effort `errored` audit row. A failed write cannot undo committed work,
+   * release held work, or turn a rolled-back admission into success.
+   */
   private recordErroredHistory(
     monitorId: string,
     workspacePath: string,
