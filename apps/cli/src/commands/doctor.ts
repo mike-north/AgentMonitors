@@ -605,8 +605,8 @@ function buildChecks(
  * which decides what the user can do about it: a `MONITOR.md` definition that
  * is invalid, removed, unparseable or duplicated; a live ephemeral monitor
  * (no definition file, owned by its declaring session); or a retired
- * (cancelled or reaped) ephemeral monitor, which has nothing to repair and
- * will never observe again.
+ * (cancelled or reaped) ephemeral monitor, which has no definition to repair
+ * and will never observe again, though its retained work may need repair.
  */
 type WorkOwner =
   | { kind: 'definition' }
@@ -629,7 +629,7 @@ function ownerPrefix(owner: WorkOwner): string {
 const LIVE_EPHEMERAL =
   'It is an ephemeral monitor declared by that session with `agentmonitors watch`, so it has no MONITOR.md definition.';
 const RETIRED_EPHEMERAL =
-  'It was an ephemeral monitor declared by an agent session and has since been cancelled or reaped: it never had a MONITOR.md definition, so there is nothing to repair, and it will not observe again.';
+  'It was an ephemeral monitor declared by an agent session and has since been cancelled or reaped: it never had a MONITOR.md definition, so there is no definition to repair, and it will not observe again.';
 
 /**
  * A live ephemeral watch whose persisted scope its source now rejects: every
@@ -710,7 +710,7 @@ function retainedWorkRemediation(
   const repairs = retryRepairCommands(report, monitorId, summary);
   const drains =
     owner.kind === 'retired-ephemeral'
-      ? 'Each tick still attempts its pending retries; the events they produce are recorded but delivered to no session. A terminal retry stops the drain until it is re-armed or skipped.'
+      ? 'Its pending retries are still attempted when due, but only while a daemon ticks this workspace; the events they produce go to the declaring session only, and to no session once that session has ended or expired. A terminal retry stops the drain until it is re-armed or skipped.'
       : 'Retained work drains only while this monitor is ticked with a valid definition.';
   return repairs
     ? `${inspect} ${drains} Re-arm the terminal retry with \`${repairs.rearm}\`, or give it up as a recorded loss with \`${repairs.skip}\`.`

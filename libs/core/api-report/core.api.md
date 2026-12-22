@@ -1793,7 +1793,9 @@ export class RuntimeStore {
     }): void;
     // @internal
     claimPostOffers(sessionId: string, eventIds: string[], lifecycle: string, reservedAtMs: number): boolean;
-    closeSession(sessionId: string): AgentSessionRecord;
+    closeSession(sessionId: string, options?: {
+        expired?: boolean;
+    }): AgentSessionRecord;
     collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[]): MonitorEventRecord[];
     // @internal
     completeMaterializationRetry(id: string, input: Omit<MonitorEventRecord, 'id'>, baseline?: {

@@ -1307,8 +1307,14 @@ accepted and **MUST** still be attempted. After evaluating monitors, each tick d
 every retired ephemeral monitor that has rows in the ticked workspace, with steps 1–4, the same
 attempt budget and backoff, and the same reports as above. The stored envelope is self-contained,
 so no definition, source, source-config preflight or live session is needed, and the source is
-never called. A completed event is recorded but projected to no session, neither the declaring one
-nor a sibling ([007 §4.6](./007-agent-facing-interaction.md)), so no Interpret call runs for it. A
+never called. A retry completion, here or on a tick that evaluates the monitor, **MUST** project to
+the declaring session if it has not ended ([§6.1](#61-session-identity)) or expired
+([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)), whether it is active,
+suspended or dormant, and even if the watch has since been cancelled. Once that session has ended or
+expired the event is recorded but projected to nobody. It **MUST NOT** reach a sibling or later
+session ([007 §4.6](./007-agent-facing-interaction.md)). A terminal row is reported (an `errored`
+history row and a tick-result entry) once, not on every tick: again only after the monitor's newest
+history row changes ([008 §8](./008-reliability-process-hygiene.md)). A
 terminal row is re-armed or skipped like any other; a re-armed row is attempted on a later tick. A
 suspended session's monitors are not retired, so their rows wait for a resume or for expiry to
 retire them. Retirement itself writes nothing to the outbox, and the drain reads the retirement
@@ -4471,7 +4477,7 @@ One row per known agent session. Upserted on open (via `hostSessionId` + `adapte
 | `host_process_observed_at` | INTEGER nullable | When a hook last recorded the evidence (ms)                              |
 | `host_process_surface`     | TEXT nullable    | Host surface that recorded the evidence (migration 7)                    |
 | `suspended_at`             | INTEGER nullable | When the session was suspended for host loss, ms (migration 7)           |
-| `suspension_expires_at`    | INTEGER nullable | Fixed expiry of the suspension, ms (migration 7)                         |
+| `suspension_expires_at`    | INTEGER nullable | Fixed expiry of the suspension, ms (migration 7); kept once it expires   |
 
 `registration_sequence` is the position a session reserved in the `monitor_events` materialization
 order (that table's AUTOINCREMENT counter, the counter a retry's `admission_sequence` comes from)

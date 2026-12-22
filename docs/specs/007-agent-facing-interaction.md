@@ -280,8 +280,8 @@ An ephemeral monitor's lifetime is **bound to its declaring session's lifetime**
   the declaring session goes _dormant_ (not deleted), so an event materialized just before reap stays
   unread/deliverable and inspectable (PP1). Retention also makes resurrection structurally
   impossible: a reaped record is never re-armed on a later restart. Observations accepted before the
-  reap but still awaiting a materialization retry are still attempted, and the resulting events are
-  retained and projected to nobody
+  reap but still awaiting a materialization retry are still attempted. The resulting events are
+  retained and projected to the declaring session, unless it has ended or expired
   ([002 §2.7](./002-runtime-delivery.md#27-retained-work-drains-before-newer-source-input-current)).
 
 ### 4.5 Deterministic work stays daemon-owned
@@ -335,7 +335,8 @@ ephemeral monitors before `observe()` yields, a `watch cancel` (or session close
 races the observation could otherwise still project into the (possibly still-active) declaring
 session. Delivery therefore re-checks, at materialization/insert time, that the ephemeral monitor is
 still `active` and its declaring session is still `active`; if either has been reaped, the observed
-event is retained (§4.4) but projected to **nobody**.
+event is retained (§4.4) but projected to **nobody**. A materialization retry is not in-flight
+work in this sense: its observation was already accepted, and it follows §4.4.
 
 ### 4.7 Composition with dependent chains and per-binding fan-out
 

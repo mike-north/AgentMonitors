@@ -237,7 +237,8 @@ function rowToSession(
     ...(row.lastRecapAt ? { lastRecapAt: row.lastRecapAt } : {}),
     ...(row.dormantAt ? { dormantAt: row.dormantAt } : {}),
     ...(row.suspendedAt ? { suspendedAt: row.suspendedAt } : {}),
-    ...(row.suspensionExpiresAt
+    // A retired expired suspension keeps its expiry on the row only.
+    ...(row.status === 'suspended' && row.suspensionExpiresAt
       ? { suspensionExpiresAt: row.suspensionExpiresAt }
       : {}),
     ...(row.closedAt ? { endedAt: row.closedAt } : {}),
@@ -988,8 +989,15 @@ export class RuntimeStore {
       .immediate();
   }
 
-  /** Mark a session dormant without ending it; activity can resume it. */
-  closeSession(sessionId: string): AgentSessionRecord {
+  /**
+   * Mark a session dormant without ending it; activity can resume it.
+   * `expired` retires an expired suspension: its expiry stays on the row, which
+   * tells it apart from dormancy by inactivity (002 §6.3).
+   */
+  closeSession(
+    sessionId: string,
+    options?: { expired?: boolean },
+  ): AgentSessionRecord {
     const now = new Date();
     asInternalDb(this.db)
       .update(agentSessions)
@@ -997,7 +1005,7 @@ export class RuntimeStore {
         status: 'dormant',
         dormantAt: now,
         suspendedAt: null,
-        suspensionExpiresAt: null,
+        ...(options?.expired ? {} : { suspensionExpiresAt: null }),
         lastActiveAt: now,
         updatedAt: now,
       })
@@ -2241,6 +2249,24 @@ export class RuntimeStore {
     });
   }
 
+  /** An explicit end, or a suspension that reached its expiry (002 §6). */
+  private hasEndedOrExpired(sessionId: string): boolean {
+    const row = asInternalDb(this.db)
+      .select({
+        closedAt: agentSessions.closedAt,
+        suspensionExpiresAt: agentSessions.suspensionExpiresAt,
+      })
+      .from(agentSessions)
+      .where(eq(agentSessions.id, sessionId))
+      .get();
+    return (
+      // A missing row also counts: its `closedAt` is not null.
+      row?.closedAt !== null ||
+      (row.suspensionExpiresAt !== null &&
+        row.suspensionExpiresAt.getTime() <= Date.now())
+    );
+  }
+
   /**
    * {@link RuntimeStore.insertEvent}, optionally limited to recipients that
    * were registered before the event's observation was admitted. Retry
@@ -2298,8 +2324,12 @@ export class RuntimeStore {
         // so an in-flight observation from a just-reaped watch projects to nobody —
         // "reaping stops further observation / delivery." Only the ephemeral path
         // (restrictToSessionId set) is re-checked; a persistent event is unaffected.
+        // A retry completion (`admittedAt`) is different: its observation was
+        // accepted while the watch was live, so a later cancel or dormancy does
+        // not take it from the declaring session (007 §4.4).
         const ephemeralStillActive =
           options?.restrictToSessionId === undefined ||
+          admittedAt !== undefined ||
           this.findEphemeralMonitorById(event.monitorId)?.status === 'active';
         // Projection target (002 §6). For a persistent monitor, every matching LEAD
         // session (workspace match or global). For an EPHEMERAL monitor (007 §4.6),
@@ -2308,9 +2338,11 @@ export class RuntimeStore {
         // isolation invariant). `restrictToSessionId` names that session; it is still
         // filtered to a lead role (the declaring session is a lead by construction,
         // 007 §4.6), so a stray non-lead binding projects to nobody rather than
-        // leaking. The declaring session must also still be `active`: a session reaped
-        // mid-tick (its close raced this observation) must not receive a projection
-        // (007 §4.4). The event row itself is still retained for durability.
+        // leaking. For an event materialized in its admitting span, the declaring
+        // session must also still be `active`: a session reaped mid-tick (its close
+        // raced this observation) must not receive a projection (007 §4.4). A retry
+        // reaches it unless it has ended or expired. The event row itself is still
+        // retained for durability.
         const message = options?.message;
         const recipientId = message?.sessionId ?? options?.restrictToSessionId;
         const candidates = ephemeralStillActive
@@ -2319,7 +2351,9 @@ export class RuntimeStore {
                 candidate.role === 'lead' &&
                 (recipientId === undefined ||
                   (candidate.id === recipientId &&
-                    candidate.status === 'active')),
+                    (admittedAt === undefined
+                      ? candidate.status === 'active'
+                      : !this.hasEndedOrExpired(candidate.id)))),
             )
           : [];
         if (message && candidates.length !== 1) {

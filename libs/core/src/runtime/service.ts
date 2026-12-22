@@ -1682,7 +1682,7 @@ export class AgentMonitorRuntime {
   private retireSession(
     sessionId: string,
     now: Date,
-    end: { endedAt: Date | undefined } | undefined,
+    end: { endedAt: Date | undefined } | 'expired' | undefined,
     stillDue?: () => boolean,
   ): AgentSessionRecord {
     // Commit owner liveness, declaration retirement and accepted-work accounting
@@ -1696,14 +1696,16 @@ export class AgentMonitorRuntime {
         session = this.store.getSessionById(sessionId);
         return { session, ephemerals, applied: false };
       }
-      if (end) {
+      if (typeof end === 'object') {
         const result = this.store.endSession(sessionId, end.endedAt);
         // A stale end leaves the newer registration and its watches alone.
         if (!result.ended)
           return { session: result.session, ephemerals, applied: false };
         session = result.session;
       } else {
-        session = this.store.closeSession(sessionId);
+        session = this.store.closeSession(sessionId, {
+          expired: end === 'expired',
+        });
       }
       for (const record of ephemerals) {
         this.discardRetiringNotifyWork(
@@ -2019,7 +2021,12 @@ export class AgentMonitorRuntime {
       // Only an explicit close records an end, so a later resume or activity
       // can still revive a session retired here.
       try {
-        this.retireSession(session.id, now, undefined, stillDue);
+        this.retireSession(
+          session.id,
+          now,
+          due === expired ? 'expired' : undefined,
+          stillDue,
+        );
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
         // The close transaction rolled back for this owner. Its watches stay
@@ -4646,8 +4653,9 @@ export class AgentMonitorRuntime {
    * Keep attempting the retained work of retired (cancelled or reaped)
    * ephemeral monitors, which no evaluation reaches (002 §2.7). The stored
    * envelopes need no definition, source or live session. Completion stays
-   * restricted to the declaring session and finds the declaration retired, so
-   * the event is recorded and projected to nobody (007 §4.6).
+   * restricted to the declaring session, which receives the event unless it
+   * has ended or expired (007 §4.4). A terminal row is reported once, not on
+   * every tick (008 §8).
    */
   private async drainRetiredEphemeralWork(
     now: Date,
@@ -4680,6 +4688,16 @@ export class AgentMonitorRuntime {
           if (drained.attempted) acc.evaluated.push(monitorId);
           if (drained.blocked) {
             this.recordDrainedHistory(history);
+            if (
+              drained.blocked.kind === 'terminal' &&
+              this.isLatestError(
+                monitorId,
+                workspacePath,
+                drained.blocked.message,
+              )
+            ) {
+              continue;
+            }
             this.reportBlockedDrain(
               monitorId,
               sourceName,
@@ -4698,6 +4716,26 @@ export class AgentMonitorRuntime {
         });
       }
     }
+  }
+
+  /**
+   * Whether the newest history row already records this error. The history is
+   * durable, so a restarted daemon does not report it again.
+   */
+  private isLatestError(
+    monitorId: string,
+    workspacePath: string,
+    message: string,
+  ): boolean {
+    const [latest] = this.store.listObservationHistory({
+      monitorId,
+      workspacePath,
+      limit: 1,
+    });
+    return (
+      latest?.result === 'errored' &&
+      latest.observationData['error'] === message
+    );
   }
 
   /** Hold membership can change across source/Interpret awaits; only this scope's live state counts. */

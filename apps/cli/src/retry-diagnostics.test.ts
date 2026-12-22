@@ -2226,7 +2226,7 @@ it('attributes a live ephemeral drop to its monitor and reports a cancelled one 
       /^retired ephemeral monitor; observation dropped/,
     ),
     remediation: expect.stringContaining(
-      'has since been cancelled or reaped: it never had a MONITOR.md definition, so there is nothing to repair',
+      'has since been cancelled or reaped: it never had a MONITOR.md definition, so there is no definition to repair',
     ),
   });
   expect(retiredCheck.remediation).not.toContain('repair the definition');
@@ -2236,7 +2236,7 @@ it('attributes a live ephemeral drop to its monitor and reports a cancelled one 
   expect(retiredText.stdout).toContain(
     `✗ ${checkName}: retired ephemeral monitor; observation dropped`,
   );
-  expect(retiredText.stdout).toContain('there is nothing to repair');
+  expect(retiredText.stdout).toContain('there is no definition to repair');
 }, 30_000);
 
 /**
@@ -2690,7 +2690,7 @@ it('says a retired ephemeral monitor still has its pending retries attempted', a
     ({ name }: { name: string }) => name === `retry-outbox:${monitorId}`,
   );
   expect(check.remediation).toContain(
-    'Each tick still attempts its pending retries',
+    'still attempted when due, but only while a daemon ticks this workspace',
   );
   expect(check.remediation).not.toContain('with a valid definition');
 }, 30_000);

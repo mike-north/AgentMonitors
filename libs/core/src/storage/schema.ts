@@ -75,7 +75,8 @@ export const agentSessions = sqliteTable('agent_sessions', {
   /**
    * When the daemon suspended the session for host loss, and when the
    * suspension expires (schema version 7, 002 §6.3). Both NULL unless
-   * `status = 'suspended'`. The expiry is fixed at suspension, so what
+   * `status = 'suspended'`, except that retiring an expired suspension keeps
+   * the expiry on the dormant row. The expiry is fixed at suspension, so what
    * `session list` advertises is what the sweep applies.
    */
   suspendedAt: integer('suspended_at', { mode: 'timestamp_ms' }),

@@ -1,8 +1,9 @@
 /**
  * A retired (cancelled or reaped) ephemeral monitor's retained retries are
  * still attempted, although no evaluation reaches that monitor again
- * (002 §2.7, issue #830). Their events are recorded and projected to no
- * session (007 §4.6), and a terminal one is repaired like any other.
+ * (002 §2.7, issue #830). Their events reach only the declaring session, and
+ * none once it has ended or expired (007 §4.4). A terminal one is reported
+ * once and repaired like any other.
  *
  * Faults are real SQLite triggers on `monitor_events`.
  *
@@ -18,6 +19,7 @@ import {
   eventSummaries,
   stubClock,
 } from './retry-fixture.test-support.js';
+import { suspendUntil } from './session-liveness-test-support.js';
 import { AgentMonitorRuntime } from './service.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -92,15 +94,26 @@ async function retainedEphemeralWork() {
   return { clock, f, first, owner, monitor, scope, retries };
 }
 
+const recipients = (client: BetterSQLiteClient) =>
+  (projections(client) as { session_id: string }[]).map((r) => r.session_id);
+
 describe('retained work of a retired ephemeral monitor', () => {
-  it.each(['cancel', 'session close'] as const)(
-    'is completed after %s and a restart, and reaches no session',
+  it.each(['cancel', 'dormant', 'suspended'] as const)(
+    'reaches only the declaring session after %s and a restart',
     async (retirement) => {
       const { clock, f, first, owner, monitor, retries } =
         await retainedEphemeralWork();
-      if (retirement === 'cancel')
-        first.runtime.cancelEphemeralMonitor(owner.id, monitor.id);
-      else first.runtime.closeSession(owner.id);
+      if (retirement === 'dormant') first.store.closeSession(owner.id);
+      if (retirement === 'suspended')
+        suspendUntil(
+          first.store,
+          owner.id,
+          new Date(),
+          new Date(Date.now() + DAY_MS),
+        );
+      // A suspended or dormant owner can have cancelled, or been reaped.
+      first.runtime.cancelEphemeralMonitor(owner.id, monitor.id);
+      openSession(first.runtime, f.root, 'later');
       repairWrites(first.client);
       first.client.close();
       clock.advance(2_000);
@@ -112,13 +125,40 @@ describe('retained work of a retired ephemeral monitor', () => {
       expect(tick.evaluatedMonitors).toEqual([monitor.id]);
       expect(tick.erroredObservations).toEqual([]);
       expect(eventSummaries(reopened.client, monitor.id)).toEqual(['A']);
-      expect(projections(reopened.client)).toEqual([]);
+      expect(recipients(reopened.client)).toEqual([owner.id]);
       expect(retries(reopened.store)).toMatchObject({
         pending: 0,
         terminal: 0,
       });
       // The retired watch is never observed again.
       expect(f.observeCalls()).toBe(1);
+    },
+  );
+
+  it.each(['ended', 'expired'] as const)(
+    'is recorded but reaches nobody once the declaring session has %s',
+    async (end) => {
+      const { clock, f, first, owner, monitor, retries } =
+        await retainedEphemeralWork();
+      if (end === 'ended') first.runtime.closeSession(owner.id);
+      else
+        suspendUntil(
+          first.store,
+          owner.id,
+          new Date(Date.now() - DAY_MS),
+          new Date(Date.now()),
+        );
+      repairWrites(first.client);
+      clock.advance(2_000);
+
+      await first.runtime.tick(f.monitorsDir, f.root);
+
+      expect(first.store.findEphemeralMonitorById(monitor.id)?.status).toBe(
+        'reaped',
+      );
+      expect(eventSummaries(first.client, monitor.id)).toEqual(['A']);
+      expect(projections(first.client)).toEqual([]);
+      expect(retries(first.store)).toMatchObject({ pending: 0 });
     },
   );
 
@@ -143,6 +183,22 @@ describe('retained work of a retired ephemeral monitor', () => {
         },
       ]);
 
+      // Reported once: later ticks, and a restarted daemon, add nothing.
+      const rows = () =>
+        store.listObservationHistory({ monitorId: monitor.id, limit: 100 })
+          .length;
+      const reported = rows();
+      const restarted = f.open();
+      for (let i = 0; i < 3; i += 1) {
+        clock.advance(2_000);
+        for (const daemon of [runtime, restarted.runtime]) {
+          const later = await daemon.tick(f.monitorsDir, f.root);
+          expect(later.erroredObservations).toEqual([]);
+        }
+      }
+      expect(rows()).toBe(reported);
+      restarted.client.close();
+
       repairWrites(client);
       const retryId = retries(store)?.records[0]?.id ?? '';
       if (repairVerb === 'rearm') {
@@ -158,7 +214,9 @@ describe('retained work of a retired ephemeral monitor', () => {
         expect(eventSummaries(client)).toEqual([]);
       }
       expect(retries(store)).toMatchObject({ pending: 0, terminal: 0 });
-      expect(projections(client)).toEqual([]);
+      expect(recipients(client)).toEqual(
+        repairVerb === 'rearm' ? [owner.id] : [],
+      );
     },
   );
 });
