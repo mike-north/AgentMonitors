@@ -5,7 +5,7 @@ import type {
   Urgency,
 } from '../schema/types.js';
 import type { ephemeralMonitorStatus } from '../storage/schema.js';
-import type { Observation } from '../observation/types.js';
+import type { Observation, SourceHealthProblem } from '../observation/types.js';
 import type { HostProcessEvidence } from '../process/host-process.js';
 import type { ExternalEventEnvelope } from '../external-ingress/contract.js';
 import type { DuplicateMonitorId } from '../parser/scan-monitors.js';
@@ -198,7 +198,7 @@ export interface PostMessageInput {
 }
 
 export interface MonitorEventRecord {
-  /** Source acquisition instant for pacing, absent on legacy and non-poll events. */
+  /** Source acquisition instant for pacing. Absent on legacy events, and on non-poll events unless they follow a clock step (002 §1.1.7). */
   acquiredAt?: Date | null;
   /** Permission captured from the monitor revision; absent permission is false. */
   wakeOnDelivery?: boolean;
@@ -329,6 +329,17 @@ export interface DeliveryEventSummary {
    * the agent's context window.
    */
   diffText?: string;
+  /**
+   * The newly observed value, present only on a `high`-urgency `command-poll`
+   * or `api-poll` event that has no `diffText`, such as the first change after
+   * the source baseline. At most 4096 UTF-16 code units, cut at a code-point
+   * boundary; {@link currentValueTruncated} says whether it was cut. This is
+   * remote content, so a transport MUST frame it so that it cannot pass for the
+   * transport's own text, and bounds it like the diff.
+   */
+  currentValue?: string;
+  /** Present (`true`) only when {@link currentValue} was cut at its bound. */
+  currentValueTruncated?: boolean;
 }
 
 export interface DeliveryClaim {
@@ -393,18 +404,6 @@ export interface DeliveryReservation {
   canWake: boolean;
   /** Epoch milliseconds when the reservation ceases to exclude competing surfaces. */
   expiresAt: number;
-}
-
-export interface SessionEventFilter {
-  sessionId: string;
-  monitorId?: string;
-  urgency?: Urgency;
-  tags?: string[];
-  scope?: Record<string, string>;
-  unreadOnly?: boolean;
-  sinceBaseline?: boolean;
-  sinceLastRecap?: boolean;
-  limit?: number;
 }
 
 export interface EventQuery {
@@ -640,6 +639,13 @@ export interface DoctorMonitorRollup {
   valid: boolean;
   /** The joined validation error(s); present only when `valid` is `false`. */
   validationError?: string;
+  /** Unknown-key advisories (001 §3); they never make the monitor invalid. */
+  warnings?: string[];
+  /**
+   * The monitor definition's path, present only alongside `sourceHealth` so a
+   * remediation can name it. Absent in reports from older daemons.
+   */
+  filePath?: string;
   /**
    * Timestamp of the most recent completed observation tick for this monitor;
    * `undefined` when the monitor has never been observed.
@@ -659,6 +665,13 @@ export interface DoctorMonitorRollup {
    * `cron '0 9 * * 1-5'` (schedule sources).
    */
   cadence: string;
+  /**
+   * Present only when the poll loop makes this monitor's effective cadence
+   * longer than its interval: {@link DoctorReportInput.pollMs} is longer than
+   * the interval, or does not divide it. `effectiveMs` is the interval rounded
+   * up to a whole number of polls, and `nextDueAt` and `due` follow it.
+   */
+  pollLimit?: { intervalMs: number; pollMs: number; effectiveMs: number };
   /**
    * Timestamp of the most recent materialized event for this monitor in the
    * report's workspace; `undefined` when nothing has materialized.
@@ -681,6 +694,11 @@ export interface DoctorMonitorRollup {
    * report's orphaned groups, like their retained work.
    */
   unretainedObservationLoss?: UnretainedObservationLoss;
+  /**
+   * What the source says is wrong with its latest observation (003 §2.9), e.g. a
+   * failing command; absent when healthy and in reports from older daemons.
+   */
+  sourceHealth?: SourceHealthProblem;
 }
 
 /** A parse-level failure attributed to a monitor id (or file path fallback). */
@@ -704,6 +722,11 @@ export interface DoctorReportInput {
   now?: Date;
   /** Observation-history rows to inspect per monitor when detecting activity. Default `1`. */
   historyLimit?: number;
+  /**
+   * The observing daemon's poll interval in milliseconds, when one is running.
+   * An interval monitor cannot be observed more often than this (002 §2.1).
+   */
+  pollMs?: number;
 }
 
 /**

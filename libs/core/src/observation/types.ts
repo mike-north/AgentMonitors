@@ -114,6 +114,16 @@ export interface Observation {
    * @see docs/specs/002-runtime-delivery.md §4.1
    */
   salience?: Urgency;
+  /**
+   * Set when this observation reports the source's own health instead of the
+   * watched content: it started `failing`, or it `recovered`. The runtime
+   * delivers it as it stands, without the monitor's `shape` or `payload`
+   * transform, which are written for the content.
+   *
+   * @see docs/specs/002-runtime-delivery.md §1.1.6
+   * @see docs/specs/003-source-plugins.md §11.5
+   */
+  health?: 'failing' | 'recovered';
   /** Point-in-time snapshot metadata captured at fire time */
   snapshot?: unknown;
 }
@@ -180,6 +190,34 @@ export interface ObservationResult {
    * a dry-run instead of getting quietly wrong diffing in production.
    */
   warnings?: string[];
+  /**
+   * Optional report of the one-shot execution behind this result, for sources
+   * that run something (`command-poll`). `agentmonitors monitor test` shows it.
+   * The runtime never persists it (003 §2.9).
+   */
+  execution?: ObservationExecution;
+}
+
+/** What a source's one-shot execution produced, with bounded output excerpts. */
+export interface ObservationExecution {
+  /** The source's verdict: this run is a failure, not data. */
+  failed: boolean;
+  /** Exit status, when the program ran to completion. */
+  exitCode?: number;
+  /** Why no exit status exists (not spawned, timed out, signalled). */
+  error?: string;
+  stdoutExcerpt: string;
+  stderrExcerpt: string;
+}
+
+/** A problem with a source's latest observation, as `doctor` reports it. */
+export interface SourceHealthProblem {
+  /**
+   * `failure` fails `doctor`; `warning` withholds the pass without failing it.
+   * Later releases may add values: treat an unrecognized one as `warning`.
+   */
+  severity: 'failure' | 'warning';
+  message: string;
 }
 
 /**
@@ -206,6 +244,15 @@ export interface ObservationSource {
    * (002 §2.3). The default is push for existing watch sources.
    */
   readonly watchMode?: 'pull' | 'push';
+  /**
+   * Explain what is wrong with the latest observation, judged from the source's
+   * own persisted {@link ObservationResult.nextState} (003 §2.9). `undefined`
+   * means healthy, or that the state says nothing.
+   */
+  describeHealth?(
+    config: Record<string, unknown>,
+    state: unknown,
+  ): SourceHealthProblem | undefined;
   /**
    * Continuous finite batches of observations and their associated restart state.
    * Use the same result shape as observe(); an empty observations array can

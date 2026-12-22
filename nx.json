@@ -26,12 +26,6 @@
       {
         "runtime": "node scripts/nx-test-environment.mjs"
       }
-    ],
-    "dockerEnvironment": [
-      "{workspaceRoot}/scripts/nx-test-environment.mjs",
-      {
-        "runtime": "node scripts/nx-test-environment.mjs --docker"
-      }
     ]
   },
   "targetDefaults": {

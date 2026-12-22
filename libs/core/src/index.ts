@@ -39,6 +39,7 @@ export type {
 } from './schema/monitor-schema.js';
 
 // Parser
+export { monitorKeyWarnings } from './schema/unknown-keys.js';
 export { parseMonitor, parseMonitorFile } from './parser/parse-monitor.js';
 export { readMonitorFileSync } from './parser/read-monitor-file.js';
 export type {
@@ -147,13 +148,18 @@ export type {
 export { SourceRegistry } from './observation/registry.js';
 export { generateMonitorSchema } from './observation/schema-generator.js';
 export { displayObjectKey } from './observation/display.js';
-export { canonicalizeJson } from './observation/json-comparison.js';
+export {
+  canonicalizeJson,
+  parseJsonExactIntegers,
+} from './observation/json-comparison.js';
 export type {
   ChangeKind,
   JsonSchema,
   Observation,
   ObservationContext,
   ObservationResult,
+  ObservationExecution,
+  SourceHealthProblem,
   ObservationSource,
 } from './observation/types.js';
 export {
@@ -174,15 +180,12 @@ export {
   DEFAULT_OPERATION_TIMEOUT_MS,
   OPERATION_TIMEOUT_PATTERN,
   MAX_OPERATION_TIMEOUT_MS,
-  createImmediateNotifier,
-  createDebounceNotifier,
-  createThrottleNotifier,
 } from './notify/notifier.js';
-export type { Notifier, NotifyCallback } from './notify/types.js';
 
 // Runtime
 export {
   AgentMonitorRuntime,
+  DEFAULT_SESSION_DORMANCY_MS,
   DEFAULT_SUSPENSION_RETENTION_MS,
   isVerifyScratchObjectKey,
 } from './runtime/service.js';
@@ -211,7 +214,6 @@ export {
 export {
   buildDiff,
   buildTextDiff,
-  fingerprintText,
   renderShapeArtifact,
 } from './runtime/diff.js';
 export type { ChangeDetectionStrategy } from './runtime/diff.js';
@@ -321,7 +323,6 @@ export type {
   RuntimeStatus,
   RuntimeTickOptions,
   RuntimeTickResult,
-  SessionEventFilter,
   SessionObjectCursorRecord,
   SessionUnreadCounts,
   SessionHookState,

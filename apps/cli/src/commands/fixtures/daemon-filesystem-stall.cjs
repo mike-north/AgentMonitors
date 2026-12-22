@@ -50,3 +50,13 @@ if (AM_STALL_KIND === 'heartbeat') {
     return resolve(file, ...args);
   };
 }
+
+if (AM_STALL_KIND === 'observe') {
+  // Unlike the synchronous stalls above, this blocks a threadpool thread, as
+  // the source's asynchronous read of a file on a hung mount does.
+  const read = fsPromises.readFile;
+  fsPromises.readFile = async (file, ...args) => {
+    if (file === AM_STALL_PATH) await fsPromises.open(AM_STALL_FIFO, 'r');
+    return read(file, ...args);
+  };
+}

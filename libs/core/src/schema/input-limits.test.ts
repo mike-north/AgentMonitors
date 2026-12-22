@@ -31,7 +31,10 @@ describe('monitor input admission (001)', () => {
       label: 'tags',
       path: ['tags'],
       schema: monitorFrontmatterSchema,
-      wrap: (value: unknown) => ({ watch: { type: 'schedule' }, tags: value }),
+      wrap: (value: unknown) => ({
+        watch: { type: 'schedule', cron: '* * * * *' },
+        tags: value,
+      }),
       limit: 256,
       element: 'tag',
     },
@@ -48,7 +51,7 @@ describe('monitor input admission (001)', () => {
       path: ['shape', 'derive'],
       schema: monitorFrontmatterSchema,
       wrap: (value: unknown) => ({
-        watch: { type: 'schedule' },
+        watch: { type: 'schedule', cron: '* * * * *' },
         shape: { derive: value },
       }),
       limit: 128,

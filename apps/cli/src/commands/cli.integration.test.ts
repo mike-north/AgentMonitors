@@ -831,6 +831,42 @@ describe('init', () => {
     expect(parsed.monitors[0]?.source).toBe('incoming-changes');
   });
 
+  // Issue #855: the scaffold must work as generated in a repo without `main`.
+  it('scaffolds an incoming-changes monitor that observes a master repo', () => {
+    const dir = path.join(tempDir, 'init-incoming-master');
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'master'], { cwd: dir });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '-q',
+        '--allow-empty',
+        '--no-gpg-sign',
+        '-m',
+        'init',
+      ],
+      { cwd: dir },
+    );
+    const created = run(
+      ['init', 'repo-watch', '--dir', 'monitors', '--type', 'incoming-changes'],
+      dir,
+    );
+    expect(created.exitCode).toBe(0);
+    const file = path.join(dir, 'monitors', 'repo-watch', 'MONITOR.md');
+    const scaffold = readFileSync(file, 'utf-8');
+    expect(scaffold).toContain("    - 'path/to/watch/**'");
+    expect(scaffold).not.toMatch(/^\s*branch:/m);
+
+    const tested = run(['monitor', 'test', file, '--format', 'json'], dir);
+    expect(tested.exitCode).toBe(0);
+    expect(JSON.parse(tested.stdout)).toMatchObject({ baseline: true });
+  });
+
   // AC7 — the scaffolded command-poll template validates against the registered
   // source's scopeSchema (`command` required), proving registration + the template.
   it('scaffolds a command-poll monitor that passes validate', () => {
@@ -858,59 +894,15 @@ describe('init', () => {
     expect(parsed.invalid).toBe(0);
     expect(parsed.monitors[0]?.source).toBe('command-poll');
 
-    // Issue #244: the default command-poll scaffold should be safe for
-    // upstream-branch watching. `ls-remote` asks the remote directly, so it is
-    // always current — no prior fetch needed.
+    // The default command must work in any directory, including one that is
+    // not a git repository (issue #838).
     const monitor = readFileSync(
       path.join(monitorsDir, 'cmd-watch', 'MONITOR.md'),
       'utf-8',
     );
-    expect(monitor).toContain('git');
-    expect(monitor).toContain('ls-remote');
-    expect(monitor).toContain('origin');
-    expect(monitor).toContain('refs/heads/main');
-    // Scope the "not git status" check to the actual `command:` argv array —
-    // issue #375 intentionally names "git status --porcelain" inside the
-    // explanatory comment (contrasting it with the remote-ref caveat), so a
-    // whole-file substring check would false-positive on that comment.
-    const commandBlockMatch = /command:\n(?:( +)- .*\n)+/.exec(monitor);
-    expect(commandBlockMatch).not.toBeNull();
-    const commandBlock = commandBlockMatch?.[0] ?? '';
-    expect(commandBlock).not.toContain('- status');
-    expect(commandBlock).not.toContain('--porcelain');
-  });
-
-  // Issue #375 AC2: the command-poll scaffold's inline comment previously
-  // warned that local commands "such as \"git status\"" can stay stale until
-  // a fetch — backwards advice that contradicts skill.md's own recommended
-  // minimal command-poll example (`git status --porcelain`, Phase 3). The
-  // fetch-staleness caveat applies ONLY to a local read of a remote-tracking
-  // ref (e.g. `git rev-parse origin/main`); the scaffold's own `git ls-remote`
-  // queries the remote live and is always current, and a local working-tree
-  // command like `git status --porcelain` has no fetch lag either.
-  it('command-poll scaffold comment describes ls-remote as live and scopes the staleness caveat to local remote-tracking refs (AC2, AC3)', () => {
-    const dir = path.join(tempDir, 'init-command-poll-comment');
-    mkdirSync(dir, { recursive: true });
-    const monitorsDir = path.join(dir, 'monitors');
-    const created = run(
-      ['init', 'cmd-comment', '--dir', monitorsDir, '--type', 'command-poll'],
-      dir,
-    );
-    expect(created.exitCode).toBe(0);
-
-    const monitor = readFileSync(
-      path.join(monitorsDir, 'cmd-comment', 'MONITOR.md'),
-      'utf-8',
-    );
-    // The old, self-contradicting wording must be gone entirely.
-    expect(monitor).not.toContain('local commands such as "git status"');
-    expect(monitor).not.toContain('can stay stale until you fetch');
-    // ls-remote must be described as live/always-current, NOT fetch-stale
-    // (the earlier fix attempt wrongly grouped it with rev-parse as lagging).
-    expect(monitor).toContain('always current');
-    expect(monitor).not.toMatch(/ls-remote[^\n]*lag/);
-    // The staleness caveat must still exist, scoped to the local remote-ref read.
-    expect(monitor).toContain('git rev-parse origin/main');
+    expect(monitor).toContain('  command:\n    - ls\n');
+    expect(monitor).toContain('command: [git, status, --porcelain]');
+    expect(monitor).toContain("command: [sh, -c, '");
   });
 
   it('rejects invalid --type value', () => {
@@ -1140,7 +1132,7 @@ describe('init', () => {
       'utf-8',
     );
     expect(monitor).toContain("    - 'docs/**'");
-    expect(monitor).not.toContain("    - 'docs/specs/**'");
+    expect(monitor).not.toContain('path/to/watch');
 
     const validated = run(['validate', monitorsDir, '--format', 'json'], dir);
     expect(validated.exitCode).toBe(0);
@@ -1601,15 +1593,14 @@ describe('init', () => {
       "  command:\n    - 'git'\n    - 'status'\n    - '--porcelain'\n",
     );
     // The stock ls-remote default must be replaced, not appended alongside.
-    expect(monitor).not.toContain('    - ls-remote');
-    expect(monitor).not.toContain('    - refs/heads/main');
+    expect(monitor).not.toContain('    - ls\n');
     // The comment's source-contract clause survives seeding, but its
     // example-specific narrative (which described the untouched ls-remote
     // default, not the seeded git-status command) must not.
     expect(monitor).toContain(
-      '  # command is an argv array, run directly (no shell).\n',
+      '  # command is an argv array, run directly (no shell)',
     );
-    expect(monitor).not.toContain('This example watches the');
+    expect(monitor).not.toContain('This example lists');
 
     const validated = run(['validate', monitorsDir, '--format', 'json'], dir);
     expect(validated.exitCode).toBe(0);
@@ -2397,7 +2388,7 @@ This monitor has a typo'd timezone.
 
   // Issue #153 item 1: invalid monitors must display the monitor ID (like valid
   // monitors do) rather than the full file path.
-  it('invalid monitors display the monitor ID, not the full file path', () => {
+  it('invalid monitors label errors with the monitor ID, then the file path', () => {
     const dir = path.join(tempDir, 'validate-error-id-test');
     const monitorDir = path.join(dir, 'monitors', 'my-broken-monitor');
     mkdirSync(monitorDir, { recursive: true });
@@ -2416,9 +2407,11 @@ This monitor has a typo'd timezone.
 
     const result = run(['validate', path.join(dir, 'monitors')]);
     expect(result.exitCode).toBe(1);
-    // The error must show the monitor ID, not the absolute path to MONITOR.md
-    expect(result.stdout).toContain('my-broken-monitor');
-    expect(result.stdout).not.toContain('/MONITOR.md');
+    // The entry is labelled by ID; the path follows on its own line (005 §3).
+    expect(result.stdout).toContain('  my-broken-monitor: watch.type:');
+    expect(result.stdout).toContain(
+      `    file: ${path.join(monitorDir, 'MONITOR.md')}`,
+    );
   });
 
   // Copilot review fix (id=3416005973): monitorIdFromPath must mirror parseMonitor's
@@ -2701,9 +2694,7 @@ This monitor has a typo'd timezone.
     expect(parsed.invalid).toBe(0);
     expect(parsed.warnings).toHaveLength(1);
     expect(parsed.warnings[0]?.id).toBe('upstream');
-    expect(parsed.warnings[0]?.warning).toContain(
-      'git ls-remote origin refs/heads/main',
-    );
+    expect(parsed.warnings[0]?.warning).toContain('scaffold default (ls,');
   });
 
   // Issue #388: the warning is scoped precisely to the untouched default — a
@@ -2967,7 +2958,7 @@ describe('scan', () => {
           '---',
           'watch:',
           '  type: schedule',
-          '  every: 1h',
+          "  cron: '0 * * * *'",
           'urgency: normal',
           '---',
           '# dup',
@@ -3693,7 +3684,7 @@ This monitor has a typo'd timezone.
     // The valid sibling still fires — the tick was NOT aborted.
     expect(result.stdout).toContain('emitted 1 event(s)');
     expect(result.stdout).toContain(
-      'aaa-bad-timezone: skipped — scope.timezone:',
+      'aaa-bad-timezone: skipped — watch.timezone:',
     );
     expect(result.stdout).not.toContain('1 errored:');
     expect(result.stdout).toContain('aaa-bad-timezone:');
@@ -3702,14 +3693,13 @@ This monitor has a typo'd timezone.
 });
 
 describe('schedule adapter cadence', () => {
-  it('accepts default, interval, and legacy cron with an explicit interval', () => {
+  it('accepts cadence cron and legacy cron with an explicit interval', () => {
     const workspace = mkdtempSync(
       path.join(shortOwnedTempParent(), 'am-schedule-'),
     );
     try {
       const definitions = [
-        ['default', ''],
-        ['interval', 'cadence:\n  interval: 1m\n'],
+        ['cadence', "cadence:\n  cron: '* * * * *'\n"],
         ['legacy', "  cron: '* * * * *'\n  timezone: UTC\n  interval: 5m\n"],
       ] as const;
       for (const [id, settings] of definitions) {
@@ -3733,12 +3723,8 @@ describe('schedule adapter cadence', () => {
       );
       expect(tick.exitCode, tick.stderr).toBe(0);
       expect(JSON.parse(tick.stdout)).toMatchObject({
-        evaluatedMonitors: ['default', 'interval', 'legacy'],
-        emittedEventIds: [
-          expect.any(String),
-          expect.any(String),
-          expect.any(String),
-        ],
+        evaluatedMonitors: ['cadence', 'legacy'],
+        emittedEventIds: [expect.any(String), expect.any(String)],
       });
     } finally {
       rmSync(workspace, { recursive: true, force: true });
@@ -5600,8 +5586,9 @@ This monitor has a typo'd timezone.
       'No daemon running — showing persisted state from the last tick.',
     );
     expect(text.stdout).toContain('fires');
+    // UTC, as with a daemon, whatever the reader's time zone (005 §6).
     expect(text.stdout).toMatch(
-      /GMT-0[78]00 \(Pacific (?:Standard|Daylight) Time\) {2}\S+\s+fires {2}\(schedule\)$/m,
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z {2}\S+\s+fires {2}\(schedule\)$/m,
     );
     expect(text.stderr).not.toContain('ENOENT');
 
@@ -7889,7 +7876,7 @@ This monitor has a typo'd timezone.
       path.join(monitorsDir, 'MONITOR.md'),
     ]);
     expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain('Invalid monitor scope');
+    expect(result.stderr).toContain('Invalid watch config');
     expect(result.stderr).toContain('Not/AZone');
     expect(result.stderr).toContain('valid IANA time zone name');
 
@@ -8397,7 +8384,7 @@ Summarize what changed in the spec/standard docs and whether it affects current 
       // Acceptance: the delivered signal must be concrete and actionable —
       // it names the changed spec file and the nature of the change, not just
       // "something changed". incoming-changes emits a per-path observation
-      // titled `Incoming change: <path> (<changeKind>)`.
+      // titled `Git ref change: <path> (<changeKind>) in <range>: ...`.
       const [event] = unreadEvents;
       expect(event?.monitorId).toBe('spec-changes');
       // The headline is the monitor's authored name (002 §5.4, issue #449); the
@@ -8493,7 +8480,7 @@ Summarize what changed in the spec/standard docs and whether it affects current 
       }[];
       expect(nestedEvents).toHaveLength(1);
       // The event must name the deeply-nested path, not just a top-level file.
-      // incoming-changes summaries: `Incoming change: <path> (<changeKind>)`
+      // incoming-changes summaries: `Git ref change: <path> (<changeKind>) in <range>: ...`
       // (the title is the monitor's authored name, 002 §5.4).
       expect(nestedEvents[0]?.summary).toContain('docs/specs/design/nested.md');
       expect(nestedEvents[0]?.summary).toContain('created');
@@ -11770,8 +11757,8 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
     }
   }, 40_000);
 
-  // Criterion 2, branch: cwd/workspace mismatch. The hook payload's cwd
-  // points at a workspace that was never enabled — stdout stays empty, stderr
+  // Criterion 2, branch: workspace mismatch. CLAUDE_PROJECT_DIR and the hook
+  // payload's cwd point at a workspace that was never enabled — stdout stays empty, stderr
   // names the workspace path and its enabled=false state.
   it('cwd mismatch (disabled workspace): stdout stays empty, stderr names the workspace and its enabled state', async () => {
     const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-334-cwd-a-'));
@@ -11820,11 +11807,11 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
       );
       expect(sessionOpen.exitCode).toBe(0);
 
-      // A VALID session id, but the payload's cwd is the OTHER (disabled)
+      // A VALID session id, but the hook runs for the OTHER (disabled)
       // workspace — the mismatch a misconfigured hook command produces.
       const result = runWithStdinCapture(
         ['hook', 'deliver', '--debug'],
-        env,
+        { ...env, CLAUDE_PROJECT_DIR: otherWs },
         JSON.stringify({
           session_id: hostSessionId,
           hook_event_name: 'UserPromptSubmit',
@@ -14275,9 +14262,10 @@ Bad schedule scope.
         dir,
       );
       expect(declare.exitCode).toBe(1);
-      // The SAME validateScope diagnosis surfaces in both paths.
+      // The SAME validateScope diagnosis surfaces in both paths; `watch
+      // declare` roots the field at the `--scope` the caller typed.
       expect(`${declare.stdout}${declare.stderr}`).toContain(
-        scopeError as string,
+        (scopeError as string).replace('watch.timezone:', 'scope.timezone:'),
       );
     } finally {
       daemon.stop();
@@ -14399,5 +14387,127 @@ describe('events help names the required --session option (issue #389 P3)', () =
     expect(`${result.stdout}${result.stderr}`).toContain(
       "required option '--session <id>'",
     );
+  });
+});
+
+// Issue #838: command-poll commands that fail must not pass silently.
+describe('command-poll failures are visible', { timeout: 60_000 }, () => {
+  /** A fresh project (not a git repository) with one command-poll monitor. */
+  function project(name: string, command: string[], strategy?: string) {
+    const dir = path.join(tempDir, `failing-command-${name}`);
+    const monitorDir = path.join(dir, '.claude', 'monitors', 'm');
+    mkdirSync(monitorDir, { recursive: true });
+    writeFileSync(
+      path.join(monitorDir, 'MONITOR.md'),
+      [
+        '---',
+        'name: M',
+        'watch:',
+        '  type: command-poll',
+        `  command: ${JSON.stringify(command)}`,
+        ...(strategy
+          ? ['  change-detection:', `    strategy: ${strategy}`]
+          : []),
+        'urgency: normal',
+        '---',
+        'Review.',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    return { dir, monitorDir };
+  }
+
+  function doctor(dir: string, env: Record<string, string>) {
+    const result = runWithEnv(['doctor', '--format', 'json'], env, dir);
+    return (
+      JSON.parse(result.stdout) as {
+        checks: {
+          name: string;
+          status: string;
+          detail: string;
+          remediation?: string;
+        }[];
+      }
+    ).checks.find((check) => check.name === 'monitor:m');
+  }
+
+  it('monitor test shows the exit status and output and exits non-zero', () => {
+    const { dir, monitorDir } = project('exit', [
+      'sh',
+      '-c',
+      'echo out-text; echo err-text >&2; exit 3',
+    ]);
+    const text = run(['monitor', 'test', monitorDir], dir);
+    expect(text.exitCode).toBe(1);
+    expect(text.stdout).toContain('exit status 3');
+    expect(text.stdout).toContain('out-text');
+    expect(text.stdout).toContain('err-text');
+    expect(text.stdout).not.toContain('configured correctly');
+    expect(text.stderr).toContain('Command failed (exit status 3)');
+
+    const json = run(['monitor', 'test', monitorDir, '--format', 'json'], dir);
+    expect(json.exitCode).toBe(1);
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      baseline: false,
+      execution: { failed: true, exitCode: 3 },
+    });
+  });
+
+  it('monitor test treats a non-zero exit as data under exit-code', () => {
+    const { dir, monitorDir } = project(
+      'data',
+      ['sh', '-c', 'exit 3'],
+      'exit-code',
+    );
+    const result = run(['monitor', 'test', monitorDir], dir);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain('exit status 3');
+    expect(result.stdout).toContain('is data under the exit-code strategy');
+  });
+
+  it('flags a shell pipeline in one argv element in validate, monitor test and doctor', () => {
+    const { dir, monitorDir } = project('pipeline', ['cat a.txt | wc -l']);
+    const env = { AGENTMONITORS_DB: path.join(dir, 'runtime.db') };
+
+    const validated = run(['validate', path.join(dir, '.claude/monitors')]);
+    expect(validated.exitCode).toBe(0);
+    expect(validated.stdout).toContain('["sh","-c","cat a.txt | wc -l"]');
+
+    const tested = run(['monitor', 'test', monitorDir], dir);
+    expect(tested.exitCode).toBe(1);
+    expect(tested.stderr).toContain('ENOENT');
+
+    expect(
+      runWithEnv(['daemon', 'once', '.claude/monitors'], env, dir).exitCode,
+    ).toBe(0);
+    expect(doctor(dir, env)).toMatchObject({ status: 'fail' });
+    expect(doctor(dir, env)?.detail).toContain('command failing');
+  });
+
+  it('doctor does not pass a command that exits non-zero', () => {
+    const { dir } = project('doctor-exit', ['sh', '-c', 'exit 3']);
+    const env = { AGENTMONITORS_DB: path.join(dir, 'runtime.db') };
+    expect(
+      runWithEnv(['daemon', 'once', '.claude/monitors'], env, dir).exitCode,
+    ).toBe(0);
+    expect(doctor(dir, env)).toMatchObject({ status: 'warn' });
+    expect(doctor(dir, env)?.detail).toContain('exited with status 3');
+    // The verdict is from the last run, so it names that and the exact command.
+    expect(doctor(dir, env)?.remediation).toContain(
+      'reflects the last run at ',
+    );
+    expect(doctor(dir, env)?.remediation).toMatch(
+      /agentmonitors monitor test \S*MONITOR\.md/u,
+    );
+  });
+
+  it('the default scaffold passes monitor test outside a git repository', () => {
+    const dir = path.join(tempDir, 'failing-command-scaffold');
+    mkdirSync(dir, { recursive: true });
+    expect(run(['init', 'd', '--type', 'command-poll'], dir).exitCode).toBe(0);
+    const result = run(['monitor', 'test', '.claude/monitors/d'], dir);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain('exit status 0');
   });
 });

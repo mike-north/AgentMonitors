@@ -33,6 +33,7 @@ export type JsonSchema = Record<string, unknown>;
 export interface Observation {
     body?: string;
     changeKind?: ChangeKind;
+    health?: 'failing' | 'recovered';
     objectKey?: string;
     payload?: unknown;
     queryScope?: Record<string, string | string[]>;
@@ -52,7 +53,19 @@ export interface ObservationContext {
 }
 
 // @public
+export interface ObservationExecution {
+    error?: string;
+    exitCode?: number;
+    failed: boolean;
+    // (undocumented)
+    stderrExcerpt: string;
+    // (undocumented)
+    stdoutExcerpt: string;
+}
+
+// @public
 export interface ObservationResult {
+    execution?: ObservationExecution;
     nextState?: unknown;
     observations: Observation[];
     outcome?: 'rebaselined' | 'no-files-matched';
@@ -62,6 +75,7 @@ export interface ObservationResult {
 // @public
 export interface ObservationSource {
     readonly defaultPollMs?: number;
+    describeHealth?(config: Record<string, unknown>, state: unknown): SourceHealthProblem | undefined;
     readonly name: string;
     observe(config: Record<string, unknown>, context: ObservationContext): Promise<ObservationResult>;
     readonly scopeSchema: JsonSchema;
@@ -73,6 +87,13 @@ export interface ObservationSource {
 // @public (undocumented)
 const source: ObservationSource;
 export default source;
+
+// @public
+export interface SourceHealthProblem {
+    // (undocumented)
+    message: string;
+    severity: 'failure' | 'warning';
+}
 
 // @public (undocumented)
 export type Urgency = 'low' | 'normal' | 'high';

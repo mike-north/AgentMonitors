@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, fork, spawn } from 'node:child_process';
 import {
   closeSync,
   constants,
@@ -117,6 +117,97 @@ function processGone(pid: number): boolean {
 describe.skipIf(process.platform === 'win32')(
   'daemon filesystem isolation',
   () => {
+    // A daemon from an earlier release forks the upgraded worker file without
+    // the flag and treats any unrequested message as a broken reply.
+    it.each([
+      ['without', [], [{ ok: true, value: 'directory' }]],
+      [
+        'with',
+        ['--announce-start'],
+        [{ started: true }, { ok: true, value: 'directory' }],
+      ],
+    ])(
+      'sends only what was asked %s the start-up flag',
+      async (_name, args, expected) => {
+        const worker = fork(
+          path.join(path.dirname(cli), 'daemon-filesystem-worker.cjs'),
+          args,
+          {
+            execArgv: [],
+            env: {},
+            serialization: 'advanced',
+            stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+          },
+        );
+        onTestFinished(() => {
+          worker.kill('SIGKILL');
+        });
+        const messages: unknown[] = [];
+        const replied = new Promise<void>((resolve) => {
+          worker.on('message', (message) => {
+            messages.push(message);
+            if ('ok' in (message as object)) resolve();
+          });
+        });
+        worker.send({ kind: 'stat', path: import.meta.dirname });
+        await replied;
+        expect(messages).toEqual(expected);
+      },
+    );
+
+    it('scans when every helper takes longer than the inactivity limit to start', async () => {
+      const root = mkdtempSync(path.join(tmpdir(), 'am-fs-slow-'));
+      onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+      const monitorsDir = path.join(root, 'monitors');
+      const socketPath = path.join(root, 'daemon.sock');
+      writeMonitor(root, monitorsDir);
+      const child = spawn(
+        process.execPath,
+        [
+          '--require',
+          path.join(
+            import.meta.dirname,
+            'fixtures/daemon-filesystem-slow-start.cjs',
+          ),
+          cli,
+          'daemon',
+          'run',
+          monitorsDir,
+          '--workspace',
+          root,
+          '--socket',
+          socketPath,
+          '--poll-ms',
+          '60000',
+          '--reap-after-ms',
+          '0',
+        ],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            AGENTMONITORS_DB: path.join(root, 'daemon.db'),
+          },
+          stdio: 'ignore',
+        },
+      );
+      const exited = () => child.exitCode !== null || child.signalCode !== null;
+      onTestFinished(async () => {
+        if (!exited()) child.kill('SIGKILL');
+        await waitFor(exited, 'daemon exit at cleanup', 5_000);
+      });
+      await waitFor(() => existsSync(socketPath), 'daemon readiness', 10_000);
+
+      const tick = await callDaemon(
+        'daemon.tick',
+        { monitorsDir, workspacePath: root },
+        { socketPath, timeoutMs: 20_000 },
+      );
+
+      expect(tick.evaluatedMonitors).toContain('sample');
+      expect(tick.erroredObservations).toEqual([]);
+    }, 30_000);
+
     it.each(['scan', 'parse', 'heartbeat'] as const)(
       'keeps scheduled ticks running and exits while %s is stalled in a FIFO open',
       async (kind) => {
@@ -306,10 +397,11 @@ describe.skipIf(process.platform === 'win32')(
         }
       },
     );
-    // Source observation (#790): file-fingerprint opens a writerless FIFO
-    // matched by its own globs. No interception: the real read blocks.
+    // Source observation (#790): the preload sends the read of one matched
+    // regular file to a writerless FIFO, so a threadpool thread really blocks.
+    // The source itself skips a FIFO its globs match.
     it.skipIf(process.platform !== 'linux')(
-      'keeps scheduled ticks running and exits while a file-fingerprint observation reads a FIFO',
+      'keeps scheduled ticks running and exits while a file-fingerprint read is stalled in a FIFO open',
       async () => {
         const root = mkdtempSync(path.join(tmpdir(), 'am-fs-'));
         onTestFinished(() => rmSync(root, { recursive: true, force: true }));
@@ -319,17 +411,19 @@ describe.skipIf(process.platform === 'win32')(
         const otherMonitors = path.join(otherWorkspace, 'monitors');
         const socketPath = path.join(root, 'daemon.sock');
         const dbPath = path.join(root, 'daemon.db');
-        const fifo = path.join(otherWorkspace, 'stall.fifo');
+        const fifo = path.join(root, 'stall.fifo');
+        const stalledFile = path.join(otherWorkspace, 'stall.txt');
         writeMonitor(workspace, monitorsDir);
         mkdirSync(otherMonitors, { recursive: true });
         execFileSync('mkfifo', [fifo]);
+        writeFileSync(stalledFile, 'content\n');
         writeFileSync(
           path.join(otherMonitors, 'sample.md'),
           [
             '---',
             'watch:',
             '  type: file-fingerprint',
-            '  globs: [stall.fifo]',
+            '  globs: [stall.txt]',
             '  interval: 0s',
             'urgency: normal',
             '---',
@@ -346,6 +440,8 @@ describe.skipIf(process.platform === 'win32')(
         const child = spawn(
           process.execPath,
           [
+            '--require',
+            preload,
             cli,
             'daemon',
             'run',
@@ -366,6 +462,9 @@ describe.skipIf(process.platform === 'win32')(
               XDG_DATA_HOME: path.join(root, 'data'),
               AGENTMONITORS_DB: dbPath,
               AGENTMONITORS_SOCKET: socketPath,
+              AM_STALL_KIND: 'observe',
+              AM_STALL_PATH: stalledFile,
+              AM_STALL_FIFO: fifo,
             },
             stdio: ['ignore', 'pipe', 'pipe'],
           },
@@ -473,16 +572,18 @@ describe.skipIf(process.platform === 'win32')(
         const monitorsDir = path.join(workspace, 'monitors');
         const socketPath = path.join(root, 'daemon.sock');
         const dbPath = path.join(root, 'daemon.db');
-        const fifo = path.join(workspace, 'stall.fifo');
+        const fifo = path.join(root, 'stall.fifo');
+        const stalledFile = path.join(workspace, 'stall.txt');
         mkdirSync(monitorsDir, { recursive: true });
         execFileSync('mkfifo', [fifo]);
+        writeFileSync(stalledFile, 'content\n');
         writeFileSync(
           path.join(monitorsDir, 'sample.md'),
           [
             '---',
             'watch:',
             '  type: file-fingerprint',
-            '  globs: [stall.fifo]',
+            '  globs: [stall.txt]',
             '  interval: 0s',
             'urgency: normal',
             '---',
@@ -498,6 +599,8 @@ describe.skipIf(process.platform === 'win32')(
         const child = spawn(
           process.execPath,
           [
+            '--require',
+            preload,
             cli,
             'daemon',
             'run',
@@ -518,6 +621,9 @@ describe.skipIf(process.platform === 'win32')(
               XDG_DATA_HOME: path.join(root, 'data'),
               AGENTMONITORS_DB: dbPath,
               AGENTMONITORS_SOCKET: socketPath,
+              AM_STALL_KIND: 'observe',
+              AM_STALL_PATH: stalledFile,
+              AM_STALL_FIFO: fifo,
             },
             stdio: ['ignore', 'pipe', 'pipe'],
           },

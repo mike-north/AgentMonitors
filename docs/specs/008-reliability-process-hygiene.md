@@ -321,14 +321,22 @@ The daemon MUST run monitor discovery, file reads and revalidation, and native
 workspace and socket lookups for channel heartbeat matching in child processes.
 A stalled lookup for one workspace leaves other workspace ticks runnable and
 cannot keep the daemon process open on shutdown. The daemon also runs the bundled
-`file-fingerprint` source's whole `observe()` in a child (#790), as described below.
+`file-fingerprint` source's whole `observe()` in a child (#790), as described below; so does
+`daemon once` ([002 §10.1](./002-runtime-delivery.md)).
 
 Monitor work uses up to four reusable children. Admission groups jobs by the requested scan
 directory or the parent directory of a file or metadata lookup. It accepts at most 32 pending
 jobs per directory and 128 across the pool. Directory keys use the requested absolute spelling.
 For example, a scan stalled through a symlink leaves scans of sibling directories eligible.
 
-An admitted job starts its one-second inactivity deadline when assigned to a child. The deadline
+**Start-up and inactivity limits (_current_, issue #873).** The daemon starts each child with an
+argument asking it to report, in its first message, that it has started. A child started without
+the argument, as by a daemon of an earlier release still running after an in-place package upgrade,
+sends nothing but what its requests ask for. A job assigned to a child that has not sent it has a separate 30-second start-up
+limit, and its inactivity deadline starts at that message. A job assigned to a started child starts
+its one-second inactivity deadline at assignment. Starting a Node process on a loaded or
+CPU-throttled host therefore does not count as a stalled lookup, while a stalled lookup is still
+bounded by the inactivity deadline. Both limits apply to every pool. The inactivity deadline
 uses elapsed time independently of monitor cadence, debounce, and the daemon wake interval. Monitor
 discovery reports progress as directory entries, file reads, and parses complete, and streams
 parsed results with backpressure. A scan is accepted in full when its child completes, including
@@ -366,7 +374,7 @@ pattern into another mount is therefore keyed by that mount's path: a child stal
 unreaped, does not hold sibling monitors of the same workspace. The child reports progress after
 each glob or ignore expansion, each matched file's sample and each departed file's existence
 check, at most every 100 ms. An observation fails after 10 seconds without progress, measured
-from assignment and reset by each report. There is no total elapsed bound, since each report is a
+from assignment (or from a new child's first message, above) and reset by each report. There is no total elapsed bound, since each report is a
 completed step over a finite match set; one glob expansion or one file read must still finish
 within the window. A timeout, refused admission, child failure or source error rejects the call;
 a source error keeps its message, `code` and stack. The runtime treats
@@ -385,7 +393,7 @@ without cleanup (SIGKILL, OOM): `process.exit()` would wait for a threadpool thr
 **Verified by:** `apps/cli/src/daemon-filesystem.test.ts` (directory scopes, glob-base keys,
 replacement, incremental discovery, inactivity deadlines with progress, and error codes),
 `apps/cli/src/commands/daemon-filesystem.integration.test.ts`
-(FIFO isolation and SIGTERM, including a `file-fingerprint` read of a writerless FIFO, and a
+(FIFO isolation and SIGTERM, including a `file-fingerprint` read stalled in a FIFO open, and a
 helper blocked in a FIFO open exiting after its daemon is SIGKILLed),
 `plugins/source-file-fingerprint/src/index.test.ts` (progress reports), `apps/cli/src/transport-heartbeat.test.ts` (binding budgets),
 `apps/cli/src/commands/daemon.test.ts` (fresh unresolved leases), and
@@ -426,6 +434,13 @@ recovery work.
 
 Proven through real processes by `apps/cli/src/commands/delivery-liveness.integration.test.ts`.
 
+### 4.1.2 Visible daemons (current — #857)
+
+A daemon left on the global socket by enabling its workspace is reported with its stop command
+([002 §10.3](./002-runtime-delivery.md#103-socket-path-resolution)). `daemon stop` with nothing
+listening is a success, and a hand-started daemon still idle-reaps unless `--reap-after-ms 0`
+([005 §9](./005-cli-reference.md)).
+
 ### 4.2 The restart sweep (current Linux and macOS cleanup for command-poll; adjacent hygiene remains target — #426)
 
 Before its first tick, the daemon reconciles command work from dead previous lives in its
@@ -446,6 +461,36 @@ member present, preventing completed empty groups from accumulating throughout a
 Unavailable discovery retains hints. Spawn/exit bookkeeping during a read retains that refreshed
 hint; older unchanged empty hints can still retire under continuous unrelated admissions. An
 earlier snapshot cannot retire refreshed work. The life nonce remains available for marked detached work.
+
+Another daemon can write the same journal while a sweep runs: process sampling is asynchronous and
+happens outside any journal transaction. The sweep therefore re-validates the journal inside a
+short write transaction (`BEGIN IMMEDIATE`) at each irreversible act, and never holds the write
+lock while it samples processes:
+
+- **Signals.** After the final identity reading and before a signal (or one batch of signals), the
+  sweep locks the workspace journal and any open legacy journal, and reads the lives admitted since
+  its snapshot. It holds the locks only until those synchronous signals have been sent. An owner
+  admitted since the snapshot MUST NOT be signalled, even when its process carries a stale life's
+  mark, and MUST NOT anchor its group. An admission therefore commits either before the check, which
+  protects its owner, or after the signals. Signals are withheld, with a recorded reason, if a
+  journal stays locked by another writer for 50 ms, if a new life has no known owner identity, or if
+  a legacy journal appeared after the snapshot.
+- **Retirement.** A life is retired only if every PID hint it has at that moment was accounted for
+  by this sweep. Otherwise the life and its hints stay for a later sweep, with an abstention.
+  Discharging hints during discovery likewise deletes only the hints the sweep considered.
+- **PID hints.** A sweep records a hint only while its life row exists, in the same statement, so it
+  cannot leave a hint that no later sweep enumerates. A live daemon commits its own life row, if
+  another daemon retired it, together with the hint, so its commands are always recorded. Retiring a
+  life also removes hints without a life row that earlier releases left in that journal.
+
+A daemon that Agent Monitors starts in the background does not inherit the marks of a monitor
+command that started it, so a sweep in any workspace leaves it alone (`detached-spawn.test.ts`).
+A daemon that a command runs directly (`daemon run` without `--detach`) still carries that command's
+mark. It is protected only once it is a registered owner in the journal being swept; until then, or
+in another workspace, it is cleaned up like the rest of the command's work.
+
+**Verified:** `libs/core/src/process/command-journal-concurrency.test.ts` runs these interleavings
+against both the workspace and the legacy journal.
 
 Migration 3 creates the workspace journal tables (002 §3.2). Opening the workspace performs no
 legacy journal I/O. New lives and sweep receipts go to the workspace journal. Each sweep looks up
@@ -551,9 +596,10 @@ and all restart signals remain positive per-PID SIGKILL, never a stored or negat
 All preservation abstentions from a signal batch are committed together after its per-PID
 signal gates settle and before any terminal query or later asynchronous evidence query.
 The gates use only the already-read final snapshot; their resolved-Promise handoff issues
-no additional evidence query or journal operation. Journal I/O MUST NOT block between that final identity snapshot
-and the signal batch: a FULL-sync save can age the identity evidence while the kernel
-recycles a PID. Linux post-signal terminal queries remain serialized, retaining the
+no additional process evidence query. Receipt and hint writes MUST NOT run between that final identity
+snapshot and the signal batch: a FULL-sync save can age the identity evidence while the kernel
+recycles a PID. The only journal operation in that interval is the admission check above, which
+writes nothing and waits at most 50 ms for each journal's lock. Linux post-signal terminal queries remain serialized, retaining the
 process-table reader's 32-descriptor bound independently of survivor count. macOS retains
 shared bounded terminal evidence queries.
 
@@ -847,7 +893,7 @@ Keep this table current when a signal site is added.
 | Daemon filesystem helper channel loss (`apps/cli/src/daemon-filesystem-worker.ts`, `stop`)                                                                                                                                               | `SIGKILL` to itself (`process.kill(process.pid, …)`) when its IPC channel closes or a send fails | its own live pid                                                                                                                                                                                                                                                    | identity-safe by construction; no stored PID target; `process.exit()` would wait for a threadpool thread blocked in `open()`                                      |
 | `verify` isolated-daemon teardown (`apps/cli/src/commands/verify.ts`)                                                                                                                                                                    | `SIGTERM`, then `SIGKILL`, to its daemon child                                                   | live child handle                                                                                                                                                                                                                                                   | verified                                                                                                                                                          |
 | Node-internal timeouts: `verify --trigger-cmd` (`execSync` `timeout`), the interpret adapter (`execFile` `timeout`, `libs/core/src/adapter/interpret.ts`), the legacy-socket probe (`spawnSync` `timeout`, `apps/cli/src/daemon-ipc.ts`) | `SIGKILL`/`SIGTERM` to the child Node is running                                                 | Node signals through its own child before reaping it                                                                                                                                                                                                                | identity-safe by construction; not routed through the gate                                                                                                        |
-| Restart command sweep (`libs/core/src/process/command-process-journal.ts`, `CommandProcessJournal.sweep`)                                                                                                                                | `SIGKILL` to each confirmed process PID                                                          | committed daemon-life nonce (or group membership observed beside a marked anchor), matching boot, dead owner and fresh start-time identity; required nonce and boot checked again inside the gate                                                                   | verified; uncertainty is a durable abstention, never a group signal                                                                                               |
+| Restart command sweep (`libs/core/src/process/command-process-journal.ts`, `CommandProcessJournal.sweep`)                                                                                                                                | `SIGKILL` to each confirmed process PID                                                          | committed daemon-life nonce (or group membership observed beside a marked anchor), matching boot, dead owner, no owner admitted since the snapshot, and fresh start-time identity; required nonce and boot checked again inside the gate                            | verified; uncertainty is a durable abstention, never a group signal                                                                                               |
 | Ownership readers (`libs/core/src/process/command-process-marks.ts`, `systemRead`)                                                                                                                                                       | Node's `execFile` timeout sends `SIGKILL` to its own `ps` or `sysctl` child                      | unreaped child handle held internally by Node                                                                                                                                                                                                                       | identity-safe by construction; not a cleanup of stored identifiers                                                                                                |
 | Self-bounding POSIX watchdog (`plugins/source-command-poll/src/self-bound.ts`, `WATCHDOG_PROGRAM`)                                                                                                                                       | `SIGTERM`, then `SIGKILL`, or immediate shutdown `SIGKILL`, to its current group (`kill(0, …)`)  | own uninterrupted group membership; the program never changes group                                                                                                                                                                                                 | identity-safe by construction; no stored PID/PGID target                                                                                                          |
 | Command shutdown (`plugins/source-command-poll/src/index.ts`, `cancel`)                                                                                                                                                                  | `SIGKILL` to each in-flight group (Windows: `taskkill /T /F`)                                    | live command target through the existing verification gate                                                                                                                                                                                                          | verified; no unverified numeric kill                                                                                                                              |
@@ -893,7 +939,8 @@ uniquely named owner entry; a stale owner is displaced by removing that entry an
 populated directory over the emptied one, so two contenders cannot both take it over. Where the
 start identity cannot be read, and for a bare `pid` file left by an older release, liveness falls
 back to the PID. The spawn lock is also stale after 30 seconds, whatever its owner. Proven by
-`apps/cli/src/owner-lock.test.ts`.
+`apps/cli/src/owner-lock.test.ts`. An armed source reservation names its process the same way, with
+its own fallback ([002 §2.2](./002-runtime-delivery.md), #886).
 
 A launched starter that never reaches the spawn lock holds no lock to go stale. The launching hook
 records the launch in the start-attempt record, and a launch unclaimed after 8 seconds counts as a

@@ -10,6 +10,10 @@ import { readLocalState } from '../local-state.js';
 import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
 import { validateCommand } from './validate.js';
+import {
+  describePreEnableDaemon,
+  findPreEnableDaemon,
+} from '../pre-enable-daemon.js';
 
 const yaml = String.raw;
 const md = String.raw;
@@ -20,25 +24,26 @@ const md = String.raw;
  * used by {@link TEMPLATES} and by `seedCommand` below) so the two can never
  * drift apart: when `--command` replaces the scaffolded command, the
  * example-specific narrative (which explains the fetch-lag semantics of the
- * illustrative `git ls-remote` default) no longer describes what's seeded, so
+ * illustrative default) no longer describes what's seeded, so
  * `seedCommand` swaps this exact text for the generalized contract-only
  * comment.
  */
+const COMMAND_POLL_ARGV_COMMENT =
+  '  # command is an argv array, run directly (no shell): one element per word,\n' +
+  '  #   command: [git, status, --porcelain]\n' +
+  '  # For pipes, &&, redirects or other shell syntax, run a shell explicitly:\n' +
+  "  #   command: [sh, -c, 'git status --porcelain | wc -l']\n";
+
 const COMMAND_POLL_EXAMPLE_COMMENT =
-  '  # command is an argv array, run directly (no shell). This example queries the\n' +
-  '  # remote branch tip live: "git ls-remote" hits the network on every run, so it\n' +
-  '  # is always current — no prior fetch needed. Only a LOCAL read of a\n' +
-  '  # remote-tracking ref, such as "git rev-parse origin/main", reflects just your\n' +
-  '  # last fetch and can lag until you fetch again. A local working-tree command\n' +
-  '  # such as "git status --porcelain" has no fetch lag either.\n';
+  COMMAND_POLL_ARGV_COMMENT +
+  '  # This example lists the project root, so it works in any directory.\n';
 
 /**
  * The generalized replacement for {@link COMMAND_POLL_EXAMPLE_COMMENT} once a
  * `--command` seed has overwritten the illustrative default: only the
  * source-contract clause applies to an arbitrary seeded command.
  */
-const COMMAND_POLL_CONTRACT_COMMENT =
-  '  # command is an argv array, run directly (no shell).\n';
+const COMMAND_POLL_CONTRACT_COMMENT = COMMAND_POLL_ARGV_COMMENT;
 
 /**
  * The `command-poll` template's illustrative `command:` list, rendered
@@ -693,7 +698,7 @@ When the page changes, review the differences and take appropriate action.
 
   'command-poll': yaml`
 ---
-name: Upstream branch monitor
+name: Command output monitor
 watch:
   type: command-poll
 ${COMMAND_POLL_EXAMPLE_COMMENT}  command:
@@ -704,8 +709,8 @@ ${COMMAND_POLL_DEFAULT_COMMAND_BLOCK}
 urgency: normal
 ---
 
-When the upstream branch changes, review the new commits and decide whether they
-affect this workspace.
+When this command's output changes, review what changed and decide whether it
+affects your work.
 `.trimStart(),
 
   'pr-review': yaml`
@@ -835,17 +840,17 @@ This monitor fires on a schedule. Review and take appropriate action.
 
   'incoming-changes': yaml`
 ---
-name: Spec changes from upstream
+name: Committed file changes
 watch:
   type: incoming-changes
   paths:
-    - 'docs/specs/**'
-  branch: main
+    - 'path/to/watch/**' # replace with the paths you depend on
+  # branch: <name>  # optional; omit to follow whatever is checked out (HEAD)
 urgency: normal
 ---
 
-The spec documents changed in the latest pull. Summarize what changed and
-whether it affects what I'm currently working on.
+Watched files changed in git (a pull, merge, commit, reset or checkout).
+Summarize what changed and whether it affects what I'm currently working on.
 `.trimStart(),
 };
 
@@ -1015,7 +1020,7 @@ function seedGlobs(template: string, type: string, globs: string[]): string {
  * If the template's `command:` block ever drifts out of the shape
  * `blockPattern` expects, `String.replace` would otherwise return the
  * template unchanged with no error — silently shipping the untouched
- * `ls-remote` default under a `--command` seed that looks like it applied.
+ * illustrative default under a `--command` seed that looks like it applied.
  * That is exactly the wrong-intent trap this flag exists to prevent (issue
  * #388), so a non-matching template throws {@link InitSeedError} instead of
  * silently no-op'ing.
@@ -1383,6 +1388,11 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     }
   }
 
+  // Enabling moves this workspace's commands to a per-workspace socket, so a
+  // daemon already running for it would otherwise be left behind.
+  const stray = await findPreEnableDaemon(cwd);
+  if (stray) console.log(describePreEnableDaemon(stray));
+
   const nothingChanged =
     enableStatus === 'already-enabled' &&
     gitignoreStatus === 'present' &&
@@ -1568,6 +1578,10 @@ export const initCommand = new Command('init')
       if (name !== undefined) {
         if (options.host)
           throw new Error('--host is only supported for project bootstrap');
+        if (options.enableOnly)
+          throw new Error(
+            '--enable-only is only supported for project bootstrap',
+          );
         // `urgency`/`globs`/`name` are all built conditionally (not `field:
         // value ?? undefined`) because `exactOptionalPropertyTypes` treats an
         // explicit `undefined` value differently from an absent key.

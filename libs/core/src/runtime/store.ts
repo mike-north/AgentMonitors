@@ -10,7 +10,6 @@ import {
   eq,
   gt,
   gte,
-  inArray,
   isNotNull,
   isNull,
   lt,
@@ -20,6 +19,7 @@ import {
   notLike,
   or,
   sql,
+  type AnyColumn,
 } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
@@ -434,6 +434,14 @@ export class MaterializationRetryCapacityError extends Error {
   }
 }
 
+/**
+ * `column IN ids` with one bound variable for any number of ids. A variable per
+ * id fails past SQLite's limit, which a large backlog reaches (002 §9).
+ */
+function inIdList(column: AnyColumn, ids: readonly string[]) {
+  return sql`${column} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`;
+}
+
 /** Initial claims and deadline-based reoffers share this eligibility check. */
 function isPendingPost(nowMs: number) {
   return or(
@@ -586,6 +594,63 @@ export function computeNetCollapseView(
     else suppressedIds.push(event.id);
   }
   return { delivered, suppressedIds, groupKeyByEventId, netGroupSizeByKey };
+}
+
+/** A place in the stable event order (002 §1.1.7). */
+interface EventOrderPosition {
+  createdAt: Date;
+  sequence: number;
+}
+
+function isLaterEvent(a: EventOrderPosition, b: EventOrderPosition): boolean {
+  const byTime = a.createdAt.getTime() - b.createdAt.getTime();
+  return byTime > 0 || (byTime === 0 && a.sequence > b.sequence);
+}
+
+/** One object's delta state while a delivery's events are walked in order. */
+interface ObjectSpan {
+  cursor: Pick<
+    SessionObjectCursorRecord,
+    'baselineSnapshotId' | 'baselineContent'
+  > | null;
+  position: EventOrderPosition | null;
+  /** True while the span would start from content never shown. */
+  unseen: boolean;
+  /** Content of the latest event surfaced so far. */
+  previous?: { content: string; afterCursor: boolean };
+}
+
+/** The recipient-independent part of a cursor's key, which both baseline strategies share. */
+function cursorKey(
+  monitorId: string,
+  objectKey: string,
+  workspacePath: string | null,
+): string {
+  return [monitorId, objectKey, workspacePath ?? ''].join('\0');
+}
+
+/** The delta one surfaced event is delivered with. */
+interface DiffPlan {
+  eventId: string;
+  diff: string | null;
+  /** The delta recorded before this delivery. */
+  stored: string | null;
+  /** True when an earlier claim already surfaced the event. */
+  claimed: boolean;
+}
+
+function rowToCursor(
+  row: typeof sessionObjectCursor.$inferSelect,
+): SessionObjectCursorRecord {
+  return {
+    sessionId: row.sessionId,
+    monitorId: row.monitorId,
+    objectKey: row.objectKey,
+    workspacePath: row.workspacePath ?? null,
+    baselineSnapshotId: row.baselineSnapshotId ?? null,
+    baselineContent: row.baselineContent,
+    updatedAt: row.updatedAt,
+  };
 }
 
 /**
@@ -1123,6 +1188,50 @@ export class RuntimeStore {
         and(eq(agentSessions.id, sessionId), isNull(agentSessions.closedAt)),
       )
       .run();
+  }
+
+  /**
+   * Record that a session's consumer read or acknowledged its events (002
+   * §6.2). Unlike {@link touchSession} this never changes a suspended session or
+   * one retired with an expired suspension: a read is no evidence that a lost
+   * host process is back. A row already stamped this second is not rewritten.
+   *
+   * Never waits for the writer lock: a held lock throws `SQLITE_BUSY` at once,
+   * because the next read retries and a wait would stall the daemon.
+   */
+  touchSessionOnRead(sessionId: string): void {
+    const now = new Date();
+    const db = asInternalDb(this.db);
+    const busyTimeout = db.$client.pragma('busy_timeout', {
+      simple: true,
+    }) as number;
+    const update = db
+      .update(agentSessions)
+      .set({
+        status: 'active',
+        dormantAt: null,
+        lastActiveAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(agentSessions.id, sessionId),
+          isNull(agentSessions.closedAt),
+          isNull(agentSessions.suspensionExpiresAt),
+          ne(agentSessions.status, 'suspended'),
+          // Both columns hold whole seconds, so this skips only a no-op.
+          or(
+            ne(agentSessions.status, 'active'),
+            lt(agentSessions.lastActiveAt, now),
+          ),
+        ),
+      );
+    db.$client.pragma('busy_timeout = 0');
+    try {
+      update.run();
+    } finally {
+      db.$client.pragma(`busy_timeout = ${String(busyTimeout)}`);
+    }
   }
 
   // ── Ephemeral monitors (007 §4) ─────────────────────────────────────────────
@@ -2532,7 +2641,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
         ),
       )
       .all();
@@ -2564,7 +2673,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
         ),
       )
       .all();
@@ -2601,7 +2710,7 @@ export class RuntimeStore {
       .from(sessionEventState)
       .where(
         and(
-          inArray(sessionEventState.sessionId, sessionIds),
+          inIdList(sessionEventState.sessionId, sessionIds),
           eq(sessionEventState.eventId, eventId),
         ),
       )
@@ -2611,6 +2720,16 @@ export class RuntimeStore {
       if (row.diffText !== null) result.set(row.sessionId, row.diffText);
     }
     return result;
+  }
+
+  /** Which of `eventIds` still name a stored event. @internal */
+  retainedEventIds(eventIds: string[]): Set<string> {
+    const rows = asInternalDb(this.db)
+      .select({ id: monitorEvents.id })
+      .from(monitorEvents)
+      .where(inIdList(monitorEvents.id, eventIds))
+      .all();
+    return new Set(rows.map((row) => row.id));
   }
 
   getEventById(id: string): MonitorEventRecord {
@@ -2794,7 +2913,22 @@ export class RuntimeStore {
     objectKey: string,
     workspacePath?: string | null,
   ): SessionObjectCursorRecord | null {
-    const row = asInternalDb(this.db)
+    const row = this.sessionObjectCursorRow(
+      sessionId,
+      monitorId,
+      objectKey,
+      workspacePath,
+    );
+    return row ? rowToCursor(row) : null;
+  }
+
+  private sessionObjectCursorRow(
+    sessionId: string,
+    monitorId: string,
+    objectKey: string,
+    workspacePath?: string | null,
+  ): typeof sessionObjectCursor.$inferSelect | undefined {
+    return asInternalDb(this.db)
       .select()
       .from(sessionObjectCursor)
       .where(
@@ -2808,16 +2942,6 @@ export class RuntimeStore {
         ),
       )
       .get();
-    if (!row) return null;
-    return {
-      sessionId: row.sessionId,
-      monitorId: row.monitorId,
-      objectKey: row.objectKey,
-      workspacePath: row.workspacePath ?? null,
-      baselineSnapshotId: row.baselineSnapshotId ?? null,
-      baselineContent: row.baselineContent,
-      updatedAt: row.updatedAt,
-    };
   }
 
   /**
@@ -2866,7 +2990,7 @@ export class RuntimeStore {
    */
   private eventOrderPosition(
     eventId: string | null,
-  ): { createdAt: Date; sequence: number } | null {
+  ): EventOrderPosition | null {
     if (eventId === null) return null;
     const row = asInternalDb(this.db)
       .select({
@@ -3046,7 +3170,7 @@ export class RuntimeStore {
         })
         .from(agentSessions)
         .where(
-          inArray(
+          inIdList(
             agentSessions.id,
             candidates.map(({ id }) => id),
           ),
@@ -3512,12 +3636,22 @@ export class RuntimeStore {
       .filter((event) => event !== undefined);
   }
 
-  /** Select acknowledgement candidates using only the recipient's projections. @internal */
-  unreadEventIdsForSession(sessionId: string): string[] {
+  /**
+   * Select every unacknowledged projection, the set `events list --unread`
+   * shows. Delivery suppression does not apply: a row that is never surfaced to
+   * a transport is still listed as unread and must be clearable (#856).
+   * @internal
+   */
+  unacknowledgedEventIdsForSession(sessionId: string): string[] {
     return asInternalDb(this.db)
       .select({ eventId: sessionEventState.eventId })
       .from(sessionEventState)
-      .where(unreadProjection(sessionId))
+      .where(
+        and(
+          eq(sessionEventState.sessionId, sessionId),
+          isNull(sessionEventState.acknowledgedAt),
+        ),
+      )
       .all()
       .map(({ eventId }) => eventId);
   }
@@ -3585,7 +3719,7 @@ export class RuntimeStore {
     const db = asInternalDb(this.db);
     const named = and(
       eq(sessionEventState.sessionId, sessionId),
-      inArray(sessionEventState.eventId, eventIds),
+      inIdList(sessionEventState.eventId, eventIds),
     );
     return db.$client
       .transaction(() => {
@@ -3655,7 +3789,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(monitorEvents.monitorId, input.monitorId),
-          inArray(monitorEvents.id, input.eventIds),
+          inIdList(monitorEvents.id, input.eventIds),
           eventWorkspaceCondition(input.workspacePath),
         ),
       )
@@ -3724,19 +3858,19 @@ export class RuntimeStore {
         db
           .select({ sessionId: sessionEventState.sessionId })
           .from(sessionEventState)
-          .where(inArray(sessionEventState.eventId, removedEventIds))
+          .where(inIdList(sessionEventState.eventId, removedEventIds))
           .all()
           .map((row) => row.sessionId),
       ),
     ];
     db.delete(sessionEventState)
-      .where(inArray(sessionEventState.eventId, removedEventIds))
+      .where(inIdList(sessionEventState.eventId, removedEventIds))
       .run();
     db.delete(monitorSnapshots)
-      .where(inArray(monitorSnapshots.eventId, removedEventIds))
+      .where(inIdList(monitorSnapshots.eventId, removedEventIds))
       .run();
     db.delete(monitorEvents)
-      .where(inArray(monitorEvents.id, removedEventIds))
+      .where(inIdList(monitorEvents.id, removedEventIds))
       .run();
     // Cursors are keyed by object, not event id: drop only the cursors the
     // retracted events' projection seeded — i.e. those of the AFFECTED sessions
@@ -3748,7 +3882,7 @@ export class RuntimeStore {
       const cursorConditions = [
         eq(sessionObjectCursor.monitorId, input.monitorId),
         eq(sessionObjectCursor.objectKey, input.objectKey),
-        inArray(sessionObjectCursor.sessionId, affectedSessionIds),
+        inIdList(sessionObjectCursor.sessionId, affectedSessionIds),
       ];
       if (input.workspacePath !== undefined) {
         const workspaceCondition =
@@ -4114,7 +4248,7 @@ export class RuntimeStore {
           eq(sessionEventState.sessionId, sessionId),
         ),
       )
-      .where(inArray(monitorEvents.id, ids))
+      .where(inIdList(monitorEvents.id, ids))
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
     if (rows.length !== ids.length) {
@@ -4164,19 +4298,17 @@ export class RuntimeStore {
    * used by {@link advanceCursorsForClaimedEvents} and the
    * `session_object_cursor` UNIQUE index — and keep only the NEWEST event of
    * each group as DELIVERED — "where things stand now" against this
-   * recipient's own baseline cursor. The newest delivered event's per-recipient
-   * `session_event_state.diff_text` is RECOMPUTED as
-   * `buildDiff(cursor.baselineContent, newestArtifact, strategy)` (issue #437:
-   * strategy-aware — structural for `json-diff`, line-based otherwise) so the
-   * delta spans the recipient's cursor → endpoint (not the shared snapshot
-   * baseline). An endpoint an earlier claim already surfaced keeps the delta it
+   * recipient's own baseline cursor. Each surfaced event's per-recipient
+   * `session_event_state.diff_text` becomes the delta it is delivered with
+   * ({@link planDiffs}): cursor → endpoint for `net`, one step per event for
+   * `incremental`. An event an earlier claim already surfaced keeps the delta it
    * was first claimed with. The older same-object events that no earlier claim surfaced are
    * recorded CLAIMED-BUT-SUPPRESSED (`net_suppressed_at`): retained for
    * `monitor explain` but excluded from delivery (unread/pending/recap). An
    * older sibling an earlier claim already showed (a recap can collapse over
    * those) is not suppressed; it stays claimed and unread.
    *
-   * `incremental` (default / NULL) events always pass through unchanged, in
+   * `incremental` (default / NULL) events are always all delivered, in
    * order. Events without a `snapshotText`/`objectKey` (snapshot-less) cannot be
    * net-collapsed and pass through. A `net` group with a single event is a
    * no-op (`net` ≡ `incremental` in the degenerate single-observation span).
@@ -4185,6 +4317,8 @@ export class RuntimeStore {
    * @param candidates - a unique set of persisted candidate event identities.
    *   Stored content and canonical delivery order are authoritative. Unknown or
    *   duplicate IDs fail before mutation.
+   * @param renderedDiffs - the deltas this claim already rendered, stored as
+   *   they are; deltas for other surfaced candidates are computed here.
    * @returns the events to actually deliver (suppressed intermediates removed),
    *   in persisted observation-time/materialization order. The caller still
    *   passes the FULL candidate set (delivered + suppressed) to {@link markClaimed} so the cursor advances to
@@ -4194,6 +4328,7 @@ export class RuntimeStore {
   collapseNetForClaim(
     sessionId: string,
     candidates: MonitorEventRecord[],
+    renderedDiffs?: ReadonlyMap<string, string | null>,
   ): MonitorEventRecord[] {
     // The DECISION half (which events survive as delivered vs which older `net`
     // siblings are suppressed) is the pure, side-effect-free
@@ -4202,52 +4337,13 @@ export class RuntimeStore {
     const canonical = this.canonicalEventCandidates(sessionId, candidates);
     const view = computeNetCollapseView(canonical);
 
-    // No `net` group present → nothing to re-anchor or suppress.
-    if (view.netGroupSizeByKey.size === 0) return canonical;
-
-    // The MUTATION half. For each surviving delivered event whose group ACTUALLY
-    // collapsed (>1 net event), recompute its per-recipient diff_text against
-    // THIS recipient's cursor → endpoint artifact (002 §1.1.7), so the delivered
-    // delta spans the whole catch-up, not just the last step. A single-event
-    // group ("missed nothing") is left byte-identical to what materialization
-    // recorded — the degenerate case where `net` ≡ `incremental`, so a baseline
-    // event with a NULL delta is not rewritten to an empty diff.
-    //
-    // An endpoint this recipient already claimed (a recap re-showing it before
-    // acknowledgement) keeps the delta it was first claimed with: that claim
-    // moved the cursor to this endpoint, so recomputing now would span nothing.
-    // Read before {@link markClaimed} stamps the current claim.
-    const alreadyClaimed = this.claimedEventIds(
-      sessionId,
-      view.delivered.map((event) => event.id),
-    );
-    for (const event of view.delivered) {
-      if (
-        event.baselineStrategy !== 'net' ||
-        event.snapshotText === null ||
-        event.objectKey === null ||
-        alreadyClaimed.has(event.id)
-      )
-        continue;
-      const key = view.groupKeyByEventId.get(event.id);
-      const groupSize = key ? (view.netGroupSizeByKey.get(key) ?? 1) : 1;
-      if (groupSize <= 1) continue;
-      const cursor = this.getSessionObjectCursor(
-        sessionId,
-        event.monitorId,
-        event.objectKey,
-        event.workspacePath,
-      );
-      if (cursor) {
-        this.setPerRecipientDiff(
-          sessionId,
-          event.id,
-          buildDiff(
-            cursor.baselineContent,
-            event.snapshotText,
-            changeDetectionStrategyOf(event.snapshotMetadata),
-          ),
-        );
+    // The MUTATION half. Persist the delta each surfaced event is delivered with:
+    // the one the decision already rendered, or one planned now for rows a
+    // reminder represents. Runs before {@link markClaimed} stamps the current
+    // claim, so an event an earlier claim surfaced keeps its first delta.
+    for (const plan of this.planDiffs(sessionId, canonical, renderedDiffs)) {
+      if (!plan.claimed && plan.diff !== null && plan.diff !== plan.stored) {
+        this.setPerRecipientDiff(sessionId, plan.eventId, plan.diff);
       }
     }
 
@@ -4258,23 +4354,204 @@ export class RuntimeStore {
   }
 
   /**
-   * The subset of `eventIds` this recipient has already claimed
-   * (`first_notified_at` set), i.e. surfaced by an earlier claim.
+   * The delta each surfaced event of one delivery is shown with (002 §1.1.2,
+   * §1.1.7), or `null` when the recipient has none recorded and none can be
+   * computed. Read-only, so previews, claims and reservations share it. The
+   * caller renders these values and passes the same map to
+   * {@link collapseNetForClaim}, which keeps the stored delta identical to the
+   * rendered one even when another claim commits in between.
+   * @internal
    */
-  private claimedEventIds(sessionId: string, eventIds: string[]): Set<string> {
-    if (eventIds.length === 0) return new Set();
+  deliveryDiffs(
+    sessionId: string,
+    candidates: MonitorEventRecord[],
+  ): Map<string, string | null> {
+    return new Map(
+      this.planDiffs(sessionId, candidates).map((plan) => [
+        plan.eventId,
+        plan.diff,
+      ]),
+    );
+  }
+
+  /**
+   * Walk each object's candidates in stable event order. An event later than
+   * the recipient's cursor spans from the nearest earlier event surfaced by the
+   * same delivery, or from the cursor when there is none. An event the cursor
+   * has already passed spans from the nearest earlier event in the delivery, or
+   * keeps its materialized delta: the cursor holds newer content than it does.
+   * Events an earlier claim surfaced always keep their delta.
+   *
+   * A span that would start from content the recipient was never shown has the
+   * delta `''`: no change is claimed, and the shared delta is not a fallback
+   * (issue #882). That content is a cursor seeded from an object's first event,
+   * until that event is surfaced, or a first change folded away before
+   * recipient deltas were recorded.
+   */
+  private planDiffs(
+    sessionId: string,
+    candidates: MonitorEventRecord[],
+    rendered: ReadonlyMap<string, string | null> = new Map(),
+  ): DiffPlan[] {
+    if (candidates.length === 0) return [];
+    const byId = new Map(candidates.map((event) => [event.id, event]));
+    // One bound parameter, whatever the size of the pending backlog.
+    const ids = JSON.stringify([...byId.keys()]);
     const rows = asInternalDb(this.db)
-      .select({ eventId: sessionEventState.eventId })
+      .select({
+        eventId: monitorEvents.id,
+        createdAt: monitorEvents.createdAt,
+        sequence: monitorEvents.sequence,
+        stored: sessionEventState.diffText,
+        firstNotifiedAt: sessionEventState.firstNotifiedAt,
+      })
       .from(sessionEventState)
+      .innerJoin(monitorEvents, eq(sessionEventState.eventId, monitorEvents.id))
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
-          isNotNull(sessionEventState.firstNotifiedAt),
+          sql`${sessionEventState.eventId} IN (SELECT value FROM json_each(${ids}))`,
         ),
       )
-      .all();
-    return new Set(rows.map((row) => row.eventId));
+      .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
+      .all()
+      .flatMap((row) => {
+        const event = byId.get(row.eventId);
+        return event ? [{ ...row, event }] : [];
+      });
+    const surfaced = new Set(
+      computeNetCollapseView(rows.map((row) => row.event)).delivered.map(
+        (event) => event.id,
+      ),
+    );
+
+    const spans = this.objectSpans(sessionId, ids);
+    const plans: DiffPlan[] = [];
+    for (const row of rows) {
+      const { event, stored } = row;
+      const claimed = row.firstNotifiedAt !== null;
+      const { snapshotText, objectKey } = event;
+      if (snapshotText === null || objectKey === null) {
+        plans.push({ eventId: event.id, diff: stored, stored, claimed });
+        continue;
+      }
+      const key = cursorKey(event.monitorId, objectKey, event.workspacePath);
+      let span = spans.get(key);
+      if (!span) {
+        span = { cursor: null, position: null, unseen: false };
+        spans.set(key, span);
+      }
+      const { cursor, position, previous } = span;
+      const afterCursor =
+        !claimed &&
+        cursor !== null &&
+        (position === null || isLaterEvent(row, position));
+      const isBaseline = event.id === cursor?.baselineSnapshotId;
+      if (surfaced.has(event.id)) {
+        const fromCursor = afterCursor && !previous?.afterCursor;
+        const base = fromCursor ? cursor.baselineContent : previous?.content;
+        const unseen =
+          span.unseen && !isBaseline && (fromCursor || base === undefined);
+        const fixed = rendered.get(event.id);
+        let diff = stored;
+        if (!claimed) {
+          if (fixed !== undefined) diff = fixed;
+          else if (unseen) diff = '';
+          else if (base !== undefined)
+            diff = buildDiff(
+              base,
+              snapshotText,
+              changeDetectionStrategyOf(event.snapshotMetadata),
+            );
+        }
+        plans.push({ eventId: event.id, diff, stored, claimed });
+        if (isBaseline) span.unseen = false;
+      } else if (!claimed && stored === null) {
+        span.unseen = true;
+      }
+      if (claimed || surfaced.has(event.id)) {
+        span.previous = { content: snapshotText, afterCursor };
+      }
+    }
+    return plans;
+  }
+
+  /**
+   * The recipient's cursor for each object of the events in `eventIdsJson`, with
+   * its place in the stable event order, by {@link cursorKey}. One statement
+   * reads them all: a delivery preview covers the whole pending backlog and runs
+   * under a hook deadline (002 §9). The position is taken from the baseline event
+   * while that event is retained, as {@link advanceSessionObjectCursor} does.
+   * `unseen` is true when the baseline event was projected to this recipient but
+   * neither claimed nor acknowledged.
+   */
+  private objectSpans(
+    sessionId: string,
+    eventIdsJson: string,
+  ): Map<string, ObjectSpan> {
+    const rows = asInternalDb(this.db)
+      .$client.prepare<
+        [string, string, string],
+        {
+          monitorId: string;
+          objectKey: string;
+          workspacePath: string | null;
+          baselineSnapshotId: string | null;
+          baselineContent: string;
+          createdAt: number | null;
+          sequence: number | null;
+          unseen: 0 | 1;
+        }
+      >(
+        `WITH objects AS MATERIALIZED (
+           SELECT DISTINCT monitor_id, object_key, workspace_path
+           FROM json_each(?) AS ids
+           CROSS JOIN monitor_events ON monitor_events.id = ids.value
+           WHERE object_key IS NOT NULL
+         )
+         SELECT cursor.monitor_id AS monitorId,
+                cursor.object_key AS objectKey,
+                cursor.workspace_path AS workspacePath,
+                cursor.baseline_snapshot_id AS baselineSnapshotId,
+                cursor.baseline_content AS baselineContent,
+                iif(baseline.id IS NULL, cursor.baseline_event_created_at,
+                    baseline.created_at) AS createdAt,
+                iif(baseline.id IS NULL, cursor.baseline_event_sequence,
+                    baseline.sequence) AS sequence,
+                EXISTS (
+                  SELECT 1 FROM session_event_state AS state
+                  WHERE state.event_id = cursor.baseline_snapshot_id
+                    AND state.session_id = ?
+                    AND state.first_notified_at IS NULL
+                    AND state.acknowledged_at IS NULL
+                ) AS unseen
+         FROM objects
+         CROSS JOIN session_object_cursor AS cursor
+           ON cursor.session_id = ?
+           AND cursor.monitor_id = objects.monitor_id
+           AND cursor.object_key = objects.object_key
+           AND coalesce(cursor.workspace_path, '') =
+               coalesce(objects.workspace_path, '')
+         LEFT JOIN monitor_events AS baseline
+           ON baseline.id = cursor.baseline_snapshot_id`,
+      )
+      .all(eventIdsJson, sessionId, sessionId);
+    return new Map(
+      rows.map((row) => [
+        cursorKey(row.monitorId, row.objectKey, row.workspacePath),
+        {
+          cursor: row,
+          position:
+            row.createdAt === null || row.sequence === null
+              ? null
+              : {
+                  createdAt: new Date(row.createdAt * 1_000),
+                  sequence: row.sequence,
+                },
+          unseen: row.unseen === 1,
+        },
+      ]),
+    );
   }
 
   /**
@@ -4299,7 +4576,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
           isNull(sessionEventState.firstNotifiedAt),
         ),
       )
@@ -4308,8 +4585,7 @@ export class RuntimeStore {
 
   /**
    * Overwrite the per-recipient delta (`session_event_state.diff_text`) for one
-   * projection. Used by the `net` collapse to re-anchor the surviving delta to
-   * the recipient's cursor → endpoint span at claim time (G10 PR-B, 002 §1.1.7).
+   * projection with the one its first claim delivers (002 §1.1.7).
    */
   private setPerRecipientDiff(
     sessionId: string,
@@ -4355,7 +4631,7 @@ export class RuntimeStore {
         .where(
           and(
             eq(sessionEventState.sessionId, sessionId),
-            inArray(sessionEventState.eventId, eventIds),
+            inIdList(sessionEventState.eventId, eventIds),
             isNotNull(sessionEventState.messageRetryMs),
             isNull(sessionEventState.acknowledgedAt),
             // A stale reservation cannot consume a later offer.
@@ -4419,7 +4695,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
           or(
             isNull(sessionEventState.messageRetryMs),
             and(
@@ -4445,7 +4721,7 @@ export class RuntimeStore {
     const rows = asInternalDb(this.db)
       .select()
       .from(monitorEvents)
-      .where(inArray(monitorEvents.id, eventIds))
+      .where(inIdList(monitorEvents.id, eventIds))
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
 

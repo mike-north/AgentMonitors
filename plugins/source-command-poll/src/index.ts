@@ -1,5 +1,6 @@
 /** Execute finite, self-bounding command observations with optional durable ownership and shutdown cancellation. */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { Socket } from 'node:net';
 import path from 'node:path';
 import { Duplex } from 'node:stream';
@@ -11,9 +12,11 @@ import type {
   KeyedSnapshot,
   Observation,
   ObservationContext,
+  ObservationExecution,
   ObservationResult,
   ObservationSource,
   SignalTarget,
+  SourceHealthProblem,
 } from '@agentmonitors/core';
 import {
   OPERATION_TIMEOUT_PATTERN,
@@ -46,8 +49,10 @@ export type {
   JsonSchema,
   Observation,
   ObservationContext,
+  ObservationExecution,
   ObservationResult,
   ObservationSource,
+  SourceHealthProblem,
   Urgency,
 } from '@agentmonitors/core';
 
@@ -56,6 +61,9 @@ export type {
  * is first-class in v1.
  */
 type ChangeStrategy = 'text-diff' | 'json-diff' | 'exit-code';
+
+/** Longest stdout/stderr excerpt in an execution report (003 §11.5). */
+const EXCERPT_CHARS = 500;
 
 /** Grace period between SIGTERM and SIGKILL on timeout (003 §11.2). */
 const SIGKILL_GRACE_MS = 5_000;
@@ -119,12 +127,35 @@ interface CommandState {
    * pre-failure keyed baseline.
    */
   keyedSnapshot?: KeyedSnapshot;
+  /**
+   * {@link targetIdentity} of the command that produced the baseline. Absent in
+   * state written before it was recorded, which is compared as it stands.
+   */
+  target?: string;
+}
+
+/**
+ * A digest of what a monitor runs, so that one command's output is never
+ * compared with another's (003 §11.4). Hashed because argv can carry secrets.
+ * `env` is left out: its values are never persisted (003 §11.1).
+ */
+function targetIdentity(scope: ScopeConfig): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        scope.command,
+        scope.cwd ?? null,
+        scope.collection ?? null,
+      ]),
+    )
+    .digest('hex');
 }
 
 interface ExecResult {
   stdout: string;
   exitCode: number;
   truncated: boolean;
+  stderrTail: string;
 }
 
 /** Outcome of one spawn: either a result (003 §11.2) or an execution failure (003 §11.5). */
@@ -766,6 +797,7 @@ async function runCommand(
           stdout: Buffer.concat(stdoutChunks).toString('utf8'),
           exitCode: code ?? 0,
           truncated,
+          stderrTail: stderrTailString(),
         },
       });
     }
@@ -1171,6 +1203,32 @@ const scopeSchema: JsonSchema = {
   required: ['command'],
 };
 
+/** A nonzero exit reads as failure to diagnostics unless exit codes are the data. */
+function isFailingExit(strategy: unknown, exitCode: number): boolean {
+  return exitCode !== 0 && strategy !== 'exit-code';
+}
+
+/** `doctor`'s view of the latest run (003 §11.5); runtime delivery is unaffected. */
+function describeHealth(
+  config: Record<string, unknown>,
+  state: unknown,
+): SourceHealthProblem | undefined {
+  if (!isCommandState(state)) return undefined;
+  if (state.health === 'failing') {
+    return {
+      severity: 'failure',
+      message: 'command failing on its last run',
+    };
+  }
+  const { strategy } = parseScopeConfig(config);
+  return isFailingExit(strategy, state.exitCode)
+    ? {
+        severity: 'warning',
+        message: `command exited with status ${String(state.exitCode)} on its last run`,
+      }
+    : undefined;
+}
+
 /**
  * Compose finite command bounds with optional durable crash ownership. Daemon
  * users supply a precommitted owner; in-process users need no ownership journal.
@@ -1187,6 +1245,7 @@ export function createCommandPollSource(
     defaultPollMs: 30_000,
     stateful: true,
     scopeSchema,
+    describeHealth,
     observe(
       config: Record<string, unknown>,
       context: ObservationContext = { now: new Date() },
@@ -1223,19 +1282,37 @@ async function observeCommand(
       truncated: prev?.truncated ?? false,
       health: 'failing',
       baselined: prev?.baselined ?? false,
+      // The kept baseline still belongs to the command that produced it.
+      ...(prev?.target ? { target: prev.target } : {}),
       // Carry the keyed baseline forward untouched so recovery diffs against it.
       ...(prev?.keyedSnapshot ? { keyedSnapshot: prev.keyedSnapshot } : {}),
     };
     return {
       observations: wasFailing ? [] : [failingObservation(scope, outcome)],
       nextState,
+      execution: {
+        failed: true,
+        error: outcome.error,
+        stdoutExcerpt: '',
+        stderrExcerpt: outcome.stderrTail.slice(-EXCERPT_CHARS),
+      },
     };
   }
 
   // ---- Successful execution path ----------------------------------------------
   const result = outcome.result;
   const recovered = prev?.health === 'failing';
-  const hadBaseline = prev?.baselined ?? false;
+  const execution: ObservationExecution = {
+    failed: isFailingExit(scope.strategy, result.exitCode),
+    exitCode: result.exitCode,
+    stdoutExcerpt: result.stdout.slice(0, EXCERPT_CHARS),
+    stderrExcerpt: result.stderrTail.slice(-EXCERPT_CHARS),
+  };
+  const target = targetIdentity(scope);
+  // A baseline taken for a different command is not one for this command.
+  const hadBaseline =
+    (prev?.baselined ?? false) &&
+    (prev?.target === undefined || prev.target === target);
 
   const observations: Observation[] = [];
   // A failing → ok edge always emits the recovery health observation (003 §11.5).
@@ -1249,8 +1326,19 @@ async function observeCommand(
   // run records the snapshot, emits nothing). A failing-first-run leaves no keyed
   // baseline, so the first success after it baselines silently too.
   if (scope.collection) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.stdout);
+    } catch (error) {
+      // Name the exit status: a failed command usually prints no JSON at all.
+      if (result.exitCode === 0) throw error;
+      throw new Error(
+        `Command exited with status ${String(result.exitCode)} and stdout is not JSON`,
+        { cause: error },
+      );
+    }
     const result2 = diffKeyedCollection(
-      JSON.parse(result.stdout),
+      parsed,
       scope.collection,
       scope.objectKey,
       hadBaseline ? prev?.keyedSnapshot : undefined,
@@ -1267,8 +1355,9 @@ async function observeCommand(
       health: 'ok',
       baselined: true,
       keyedSnapshot: result2.snapshot,
+      target,
     };
-    return { observations, nextState };
+    return { observations, nextState, execution };
   }
 
   const nextState: CommandState = {
@@ -1277,6 +1366,7 @@ async function observeCommand(
     truncated: result.truncated,
     health: 'ok',
     baselined: true,
+    target,
   };
 
   // The output-changed observation requires a real pre-failure/prior baseline to
@@ -1290,7 +1380,7 @@ async function observeCommand(
     observations.push(changedObservation(scope, result));
   }
 
-  return { observations, nextState };
+  return { observations, nextState, execution };
 }
 
 const source = createCommandPollSource();
@@ -1311,6 +1401,7 @@ function failingObservation(
     objectKey: scope.objectKey,
     queryScope: { command: scope.objectKey },
     changeKind: 'modified',
+    health: 'failing',
   };
 }
 
@@ -1323,6 +1414,7 @@ function recoveredObservation(scope: ScopeConfig): Observation {
     objectKey: scope.objectKey,
     queryScope: { command: scope.objectKey },
     changeKind: 'modified',
+    health: 'recovered',
   };
 }
 

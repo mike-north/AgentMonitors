@@ -134,9 +134,9 @@ describe('AgentMonitorRuntime', () => {
       const saDir = path.dirname(sa.hookStatePath);
       rmSync(saDir, { recursive: true });
       if (!recovers) writeFileSync(saDir, 'in the way');
-      const stderr = vi
-        .spyOn(process.stderr, 'write')
-        .mockImplementation(() => true);
+      const warning = vi
+        .spyOn(process, 'emitWarning')
+        .mockImplementation(() => undefined);
       fire = true;
 
       await runtime.tick(monitors, root);
@@ -150,13 +150,14 @@ describe('AgentMonitorRuntime', () => {
       expect(unread(sb.hookStatePath)).toBe(1);
       if (recovers) expect(unread(sa.hookStatePath)).toBe(1);
       else {
-        expect(stderr).toHaveBeenCalledWith(
+        expect(warning).toHaveBeenCalledWith(
           expect.stringContaining(
-            `Hook state refresh failed for session "${sa.id}"`,
+            `Hook state for session ${sa.id} was not refreshed`,
           ),
+          'AgentMonitorsHookStateWarning',
         );
       }
-      stderr.mockRestore();
+      warning.mockRestore();
     },
   );
 
@@ -4721,8 +4722,9 @@ Handle it.
       );
 
       // Tick 1: establish the baseline snapshot (one observation, no prior
-      // snapshot → no diff). This is the recipient's baseline.
+      // snapshot → no diff). Claiming it makes it the recipient's baseline.
       await runtime.tick(monitorsDir, rootDir);
+      runtime.claimDelivery(session.id, 'turn-interruptible');
       // The interval is 1s; advance past it so tick 2 is due.
       await new Promise((resolve) => setTimeout(resolve, 1_100));
       // Tick 2: deliver the 3-observation catch-up span in one shot.

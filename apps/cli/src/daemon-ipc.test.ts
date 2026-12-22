@@ -1,11 +1,11 @@
 import net from 'node:net';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import {
   chmodSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -930,72 +930,63 @@ describe('resolveSocketPath — explicit substitution warning (issue #337)', () 
 });
 
 // ---------------------------------------------------------------------------
-// resolveSocketPath: legacy long-path fallback migration (issue #292 review)
-//
-// The over-limit fallback location moved from /tmp/agentmonitors-<hash>.sock to
-// the per-uid /tmp/agentmonitors-<uid>/agentmonitors-<hash>.sock. If a live
-// pre-upgrade daemon still answers at the legacy path, upgraded clients must
-// keep talking to it (no split-brain second daemon); otherwise they use the new
-// per-uid path.
-// ---------------------------------------------------------------------------
+describe.skipIf(process.platform === 'win32')(
+  'createDaemonServer close() — socket ownership',
+  () => {
+    it('leaves a file that replaced its socket', async () => {
+      const socketPath = tempSocketPath('replaced');
+      const server = createDaemonServer({
+        runtime: createRuntime(':memory:'),
+        socketPath,
+      });
+      await server.listen();
+      rmSync(socketPath);
+      writeFileSync(socketPath, 'successor');
 
-/**
- * A DISTINCT over-limit candidate (its own hash) so the live legacy socket we
- * plant here never leaks into the other over-limit tests, which expect the new
- * per-uid path.
- */
-const MIGRATION_CANDIDATE = `/tmp/${'m'.repeat(130)}/agentmon.sock`;
+      await server.close();
 
-/** The legacy (pre-#292) fallback path for a candidate. Mirrors daemon-ipc. */
-function legacyFallbackPath(candidate: string): string {
-  const hash = createHash('sha256')
-    .update(candidate)
-    .digest('hex')
-    .slice(0, 16);
-  return path.join('/tmp', `agentmonitors-${hash}.sock`);
-}
+      expect(existsSync(socketPath)).toBe(true);
+    });
+
+    it('removes its own socket and leaves no staging file', async () => {
+      const socketPath = tempSocketPath('owned');
+      const server = createDaemonServer({
+        runtime: createRuntime(':memory:'),
+        socketPath,
+      });
+      await server.listen();
+      expect(readdirSync(path.dirname(socketPath))).toEqual(['owned.sock']);
+
+      await server.close();
+
+      expect(readdirSync(path.dirname(socketPath))).toEqual([]);
+    });
+  },
+);
 
 describe.skipIf(process.platform === 'win32')(
-  'resolveSocketPath — legacy fallback migration (issue #292)',
+  'resolveSocketPath — the limit is in bytes (issue #872)',
   () => {
-    let liveLegacy: net.Server | undefined;
+    /** A socket path of exactly `bytes` bytes and two fewer characters. */
+    function multibyteSocketPath(bytes: number): string {
+      const root = mkdtempSync('/tmp/am-mb-');
+      tempRoots.push(root);
+      const padding = bytes - Buffer.byteLength(`${root}/éé.sock`);
+      return `${root}/éé${'s'.repeat(padding)}.sock`;
+    }
 
-    afterEach(async () => {
-      if (liveLegacy) {
-        await new Promise<void>((resolve) => {
-          liveLegacy?.close(() => {
-            resolve();
-          });
-        });
-        liveLegacy = undefined;
-      }
-      rmSync(legacyFallbackPath(MIGRATION_CANDIDATE), { force: true });
+    it('keeps a path of 100 bytes', () => {
+      const candidate = multibyteSocketPath(100);
+      expect(resolveSocketPath(candidate)).toBe(candidate);
     });
 
-    it('routes to the legacy path when a live daemon still answers there', async () => {
-      const legacy = legacyFallbackPath(MIGRATION_CANDIDATE);
-      rmSync(legacy, { force: true });
-      liveLegacy = net.createServer();
-      await new Promise<void>((resolve, reject) => {
-        liveLegacy?.once('error', reject);
-        liveLegacy?.listen(legacy, () => {
-          resolve();
-        });
-      });
+    it('substitutes a path within 100 characters but over 100 bytes', () => {
+      const candidate = multibyteSocketPath(102);
+      expect(candidate.length).toBe(100);
 
-      // A pre-upgrade daemon is listening at the legacy path → keep using it.
-      expect(resolveSocketPath(MIGRATION_CANDIDATE)).toBe(legacy);
-    });
-
-    it('routes to the new per-uid path when no live legacy daemon is present', () => {
-      // No listener (also covers a stale socket file: a dead listener fails the
-      // liveness probe and we fall through to the new per-uid path).
-      rmSync(legacyFallbackPath(MIGRATION_CANDIDATE), { force: true });
-
-      const resolved = resolveSocketPath(MIGRATION_CANDIDATE);
-      expect(resolved).not.toBe(legacyFallbackPath(MIGRATION_CANDIDATE));
-      expect(path.dirname(resolved)).toBe(expectedFallbackDir());
-      expect(resolved.endsWith('.sock')).toBe(true);
+      expect(path.dirname(resolveSocketPath(candidate))).toBe(
+        expectedFallbackDir(),
+      );
     });
   },
 );

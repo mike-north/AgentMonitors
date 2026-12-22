@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
 import { Command } from 'commander';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -402,9 +403,8 @@ export function registerChannelToolHandlers(
  */
 async function runChannelServe(options: ChannelServeOptions): Promise<void> {
   // Reject a bad interval before anything else runs. Socket resolution reads
-  // local state, can warn on stderr about an overlong --socket path, and can
-  // probe a legacy daemon socket, so it must come after this check; so must
-  // the MCP handshake. Commander supplies the default as a string, so an
+  // local state and can warn on stderr about an overlong --socket path, so it
+  // must come after this check; so must the MCP handshake. Commander supplies the default as a string, so an
   // omitted flag parses as DEFAULT_POLL_MS here too.
   const parsedPollMs = parseIntegerOption(
     '--poll-ms',
@@ -419,7 +419,10 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
 
   const hostSessionId =
     options.hostSessionId ?? process.env['CLAUDE_CODE_SESSION_ID'];
-  const workspace = options.workspace ?? process.env['CLAUDE_PROJECT_DIR'];
+  // Normalized because reopening a session replaces its stored workspace path,
+  // and events are projected by exact path match.
+  const named = options.workspace ?? process.env['CLAUDE_PROJECT_DIR'];
+  const workspace = named ? path.resolve(named) : undefined;
   const socketPath = resolveChannelSocketPath(options.socket, workspace);
 
   // The low-level Server is the correct API for a channel: it exposes the custom

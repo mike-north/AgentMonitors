@@ -22,8 +22,8 @@ import incoming from '@agentmonitors/source-incoming-changes';
 import { createDaemonServer } from '../daemon-ipc.js';
 import { decodeToon } from '../toon-format.js';
 
-const DIAGNOSTIC =
-  'incoming-changes: could not resolve the configured ref to a commit. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.';
+const diagnostic = (branch: string, cwd: string) =>
+  `incoming-changes: could not resolve the configured ref ${JSON.stringify(branch)} to a commit in ${JSON.stringify(cwd)}. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.`;
 const CLI = path.resolve(import.meta.dirname, '../../dist/index.cjs');
 const roots: string[] = [];
 afterEach(() => {
@@ -155,7 +155,7 @@ describe('incoming-changes unavailable diagnosis', () => {
         expect(result.code).toBe(1);
         if (format === 'json') {
           expect(JSON.parse(result.stdout)).toEqual({
-            error: `Observation failed: ${DIAGNOSTIC}`,
+            error: `Observation failed: ${diagnostic(branch, cwd)}`,
           });
           expect(result.stderr).toBe('');
         } else {
@@ -163,7 +163,7 @@ describe('incoming-changes unavailable diagnosis', () => {
             'Testing monitor "Incoming" (source: incoming-changes)...\n',
           );
           expect(result.stderr).toBe(
-            `Error: Observation failed: ${DIAGNOSTIC}\n`,
+            `Error: Observation failed: ${diagnostic(branch, cwd)}\n`,
           );
         }
         expect(existsSync(path.join(f.root, 'state.db'))).toBe(false);
@@ -206,7 +206,7 @@ describe('incoming-changes unavailable diagnosis', () => {
         expect(result.code, result.stdout).toBe(1);
         if (output === 'json') {
           expect(JSON.parse(result.stdout)).toEqual({
-            error: `Observation failed: ${DIAGNOSTIC}`,
+            error: `Observation failed: ${diagnostic('HEAD:payload', f.repo)}`,
           });
           expect(result.stderr).toBe('');
         } else {
@@ -214,7 +214,7 @@ describe('incoming-changes unavailable diagnosis', () => {
             'Testing monitor "Incoming" (source: incoming-changes)...\n',
           );
           expect(result.stderr).toBe(
-            `Error: Observation failed: ${DIAGNOSTIC}\n`,
+            `Error: Observation failed: ${diagnostic('HEAD:payload', f.repo)}\n`,
           );
         }
         expect(existsSync(path.join(f.root, 'state.db'))).toBe(false);
@@ -271,7 +271,7 @@ describe('incoming-changes unavailable diagnosis', () => {
       vi.setSystemTime(new Date('2026-06-01T12:00:01Z'));
       const failed = await owned.runtime.tick(f.monitorsDir, f.root);
       expect(failed.erroredObservations).toEqual([
-        { monitorId: 'incoming', message: DIAGNOSTIC },
+        { monitorId: 'incoming', message: diagnostic('watched', f.repo) },
       ]);
       expect(failed.emittedEventIds).toHaveLength(1);
       expect(owned.store.getMonitorState('incoming', f.root)).toEqual(baseline);
@@ -287,7 +287,7 @@ describe('incoming-changes unavailable diagnosis', () => {
       vi.setSystemTime(new Date('2026-06-01T12:00:02Z'));
       const repeated = await owned.runtime.tick(f.monitorsDir, f.root);
       expect(repeated.erroredObservations).toEqual([
-        { monitorId: 'incoming', message: DIAGNOSTIC },
+        { monitorId: 'incoming', message: diagnostic('watched', f.repo) },
       ]);
       expect(
         owned.store
@@ -298,8 +298,8 @@ describe('incoming-changes unavailable diagnosis', () => {
           .slice(0, 2)
           .map((row) => ({ result: row.result, data: row.observationData })),
       ).toEqual([
-        { result: 'errored', data: { error: DIAGNOSTIC } },
-        { result: 'errored', data: { error: DIAGNOSTIC } },
+        { result: 'errored', data: { error: diagnostic('watched', f.repo) } },
+        { result: 'errored', data: { error: diagnostic('watched', f.repo) } },
       ]);
       writeFileSync(path.join(f.repo, 'a.txt'), 'B after outage\n');
       git(f.repo, ['add', '.']);
@@ -321,6 +321,13 @@ describe('incoming-changes unavailable diagnosis', () => {
         fromRef:
           baseline.sourceState && Reflect.get(baseline.sourceState, 'ref'),
         toRef: git(f.repo, ['rev-parse', 'HEAD']),
+        commits: [
+          {
+            sha: git(f.repo, ['rev-parse', '--short', 'HEAD']),
+            author: 'Mike North',
+            subject: 'Recovery fixture',
+          },
+        ],
       });
       const report = await owned.runtime.explainMonitor({
         monitorId: 'incoming',
@@ -344,18 +351,20 @@ describe('incoming-changes unavailable diagnosis', () => {
       const legacy = `\u001b[31mlegacy\u001b[0m\r\n  error\t${'😀'.repeat(520)}`;
       const safe = `legacy error ${'😀'.repeat(496)}...`;
       const cases = [
-        [DIAGNOSTIC, DIAGNOSTIC],
+        [diagnostic('watched', f.repo), diagnostic('watched', f.repo)],
         [legacy, safe],
       ] as const;
       let server: ReturnType<typeof createDaemonServer> | undefined;
       try {
         for (const [raw, displayed] of cases) {
-          if (raw === DIAGNOSTIC) {
+          if (raw === diagnostic('watched', f.repo)) {
             git(f.repo, ['branch', '-D', 'watched']);
             expect(
               (await owned.runtime.tick(f.monitorsDir, f.root))
                 .erroredObservations,
-            ).toEqual([{ monitorId: 'incoming', message: DIAGNOSTIC }]);
+            ).toEqual([
+              { monitorId: 'incoming', message: diagnostic('watched', f.repo) },
+            ]);
           } else {
             owned.store.recordObservationHistory({
               monitorId: 'incoming',

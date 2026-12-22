@@ -12,6 +12,7 @@ import {
   type MonitorExplainStageId,
   type MonitorExplainStageStatus,
   type ObservationContext,
+  type ObservationExecution,
   type ObservationResult,
   type ObservationSource,
   type Observation,
@@ -128,16 +129,22 @@ function displayObservationError(value: unknown): string | undefined {
     : line || undefined;
 }
 
+/**
+ * A reader that stops early (`monitor test … | head`) closes the pipe, and the
+ * next write fails asynchronously with `EPIPE`. Drop that output instead of
+ * crashing; the dry-run still finishes, so a source child is not orphaned.
+ */
+function ignoreClosedPipe(error: NodeJS.ErrnoException): void {
+  if (error.code !== 'EPIPE') throw error;
+}
+
 /** History's human view includes the failure reason already present in its audit row. */
-function formatHistoryText(
-  record: ObservationHistoryRecord,
-  timestamp = String(record.createdAt),
-): string {
+function formatHistoryText(record: ObservationHistoryRecord): string {
   const error =
     record.result === 'errored'
       ? displayObservationError(record.observationData['error'])
       : undefined;
-  return `${timestamp}  ${record.result.padEnd(10)}  ${record.monitorId}  (${record.sourceName})${error ? `  ${error}` : ''}`;
+  return `${record.createdAt.toISOString()}  ${record.result.padEnd(10)}  ${record.monitorId}  (${record.sourceName})${error ? `  ${error}` : ''}`;
 }
 
 function printExplainText(report: MonitorExplainReport): void {
@@ -172,6 +179,8 @@ function printJsonResult(
   baseline: boolean,
   observations: Observation[],
   warnings: string[] = [],
+  execution?: ObservationExecution,
+  error?: string,
 ): void {
   console.log(
     JSON.stringify(
@@ -186,6 +195,8 @@ function printJsonResult(
         // Only present non-empty warnings so unaffected monitors keep a clean
         // JSON shape; consumers treat absence as "no warnings".
         ...(warnings.length > 0 ? { warnings } : {}),
+        ...(execution ? { execution } : {}),
+        ...(error !== undefined ? { error } : {}),
       },
       null,
       2,
@@ -204,6 +215,67 @@ function printWarnings(warnings: string[] | undefined): void {
   for (const warning of warnings) {
     console.error(`Warning: ${warning}`);
   }
+}
+
+/**
+ * Show what a one-shot execution produced (005 `monitor test`). Command output
+ * is untrusted, so terminal control sequences are removed before printing.
+ */
+function printExecution(execution: ObservationExecution): void {
+  console.log(
+    execution.exitCode === undefined
+      ? `\nBaseline run: ${displayObservationError(execution.error) ?? 'no result'}`
+      : `\nBaseline run: exit status ${String(execution.exitCode)}`,
+  );
+  if (execution.exitCode !== 0 && !execution.failed) {
+    console.log(
+      '  A non-zero exit is data under the exit-code strategy, not a failure.',
+    );
+  }
+  for (const [label, excerpt] of [
+    ['stdout', execution.stdoutExcerpt],
+    ['stderr', execution.stderrExcerpt],
+  ] as const) {
+    const text = stripVTControlCharacters(excerpt)
+      // eslint-disable-next-line no-control-regex -- Remove literal terminal control bytes from command output.
+      .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, ' ')
+      .trimEnd();
+    console.log(
+      text
+        ? `  ${label}:\n${text.replace(/^/gmu, '    ')}`
+        : `  ${label}: (empty)`,
+    );
+  }
+}
+
+/** Report a failed execution and mark the dry-run unsuccessful. */
+function reportExecutionFailure(
+  monitorName: string,
+  sourceName: string,
+  result: ObservationResult,
+  execution: ObservationExecution,
+  json: boolean,
+): void {
+  const reason =
+    execution.exitCode === undefined
+      ? (execution.error ?? 'no result')
+      : `exit status ${String(execution.exitCode)}`;
+  const message = `Command failed (${reason}). Fix watch.command before relying on this monitor.`;
+  if (json) {
+    printJsonResult(
+      monitorName,
+      sourceName,
+      false,
+      result.observations,
+      result.warnings ?? [],
+      execution,
+      message,
+    );
+  } else {
+    printExecution(execution);
+    console.error(`Error: ${message}`);
+  }
+  process.exitCode = 1;
 }
 
 /** Print observations in human-readable text format. */
@@ -335,6 +407,7 @@ function reportNoFilesMatched(
  */
 function printApiPollBaselineSummary(
   baselineState: unknown,
+  scope: Record<string, unknown>,
   json: boolean,
 ): void {
   if (json) return; // JSON output is handled by the caller via printJsonResult
@@ -350,8 +423,15 @@ function printApiPollBaselineSummary(
   if (status === null) return;
   // Use Buffer.byteLength for the UTF-8 byte count, not body.length (which is
   // UTF-16 code units and would undercount multi-byte characters). Issue #153.
+  // The `status-code` strategy never reads the body (003 §4.2), so the empty
+  // string in its state is not a measured size.
+  const detection = scope['change-detection'] as
+    | { strategy?: unknown }
+    | undefined;
   const sizeStr =
-    body !== null ? ` (${String(Buffer.byteLength(body, 'utf8'))} bytes)` : '';
+    body !== null && detection?.strategy !== 'status-code'
+      ? ` (${String(Buffer.byteLength(body, 'utf8'))} bytes)`
+      : '';
   console.log(`  HTTP ${String(status)}${sizeStr}`);
 }
 
@@ -362,8 +442,10 @@ async function handleStatefulSource(
   monitorName: string,
   json: boolean,
   context: ObservationContext,
+  baselineExecution?: ObservationExecution,
 ): Promise<void> {
   if (!json) {
+    if (baselineExecution) printExecution(baselineExecution);
     console.log(
       `\nBaseline established. The "${source.name}" source requires a prior baseline before it can detect changes.`,
     );
@@ -371,7 +453,7 @@ async function handleStatefulSource(
     // so authors can spot bad URLs before they silently baseline on error
     // responses. Issue #153 (item 5).
     if (source.name === 'api-poll') {
-      printApiPollBaselineSummary(context.previousState, json);
+      printApiPollBaselineSummary(context.previousState, scope, json);
     }
     console.log(
       'Running a second observation to demonstrate change detection...\n',
@@ -385,6 +467,18 @@ async function handleStatefulSource(
   );
   const secondObservations = secondResult.observations;
 
+  if (secondResult.execution?.failed) {
+    if (!json) console.log('The second run failed:');
+    reportExecutionFailure(
+      monitorName,
+      source.name,
+      secondResult,
+      secondResult.execution,
+      json,
+    );
+    return;
+  }
+
   if (json) {
     printJsonResult(
       monitorName,
@@ -392,6 +486,7 @@ async function handleStatefulSource(
       true,
       secondObservations,
       secondResult.warnings ?? [],
+      baselineExecution,
     );
     return;
   }
@@ -424,6 +519,8 @@ monitorTestCommand
       .default('text'),
   )
   .action(async (pathArg: string, options: { format: string }) => {
+    process.stdout.on('error', ignoreClosedPipe);
+    process.stderr.on('error', ignoreClosedPipe);
     const json = options.format === 'json';
 
     const filePath = resolveMonitorFile(pathArg, json);
@@ -454,7 +551,7 @@ monitorTestCommand
     const source = registry.get(result.monitor.frontmatter.watch.type);
     if (!source) {
       reportError(
-        `Unknown source: "${result.monitor.frontmatter.watch.type}". Available: ${registry.names().join(', ')}`,
+        `watch.type: Unknown source "${result.monitor.frontmatter.watch.type}". Available: ${registry.names().join(', ')}`,
         json,
       );
       return;
@@ -477,7 +574,7 @@ monitorTestCommand
       source.name,
     );
     if (scopeErrors.length > 0) {
-      reportError(`Invalid monitor scope: ${scopeErrors.join('; ')}`, json);
+      reportError(`Invalid watch config: ${scopeErrors.join('; ')}`, json);
       return;
     }
 
@@ -508,6 +605,14 @@ monitorTestCommand
           json,
           formatGlobsForMessage(monitorWatchConfig),
         );
+      } else if (firstResult.execution?.failed) {
+        reportExecutionFailure(
+          monitorName,
+          source.name,
+          firstResult,
+          firstResult.execution,
+          json,
+        );
       } else if (observations.length === 0 && source.stateful) {
         // State is source-owned and may be a primitive. Only nullish absence
         // disproves an initial baseline; scope diagnostics take precedence above.
@@ -525,6 +630,7 @@ monitorTestCommand
           monitorName,
           json,
           context,
+          firstResult.execution,
         );
       } else if (json) {
         printJsonResult(
@@ -864,9 +970,7 @@ const monitorHistoryCommand = monitorTestCommand
           return;
         }
         for (const record of records) {
-          console.log(
-            formatHistoryText(record, record.createdAt.toISOString()),
-          );
+          console.log(formatHistoryText(record));
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

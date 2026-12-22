@@ -13,14 +13,17 @@ import { spawn } from 'node:child_process';
 import {
   claudeCodeAdapter,
   codexAdapter,
+  DEFAULT_SESSION_DORMANCY_MS,
   detectClaudeCodeHostProcess,
   scanMonitors,
+  shellSingleQuote,
   type AgentSessionRecord,
   type DeliveryClaim,
 } from '@agentmonitors/core';
 import { reportError } from '../output.js';
 import {
   closeSessionClient,
+  daemonStatusClient,
   listSessionsClient,
   openSessionClient,
 } from '../runtime-client.js';
@@ -33,10 +36,15 @@ import {
   START_LAUNCH_ENV,
   startOrJoinDaemon,
 } from '../daemon-start.js';
-import { readLocalState, writeLocalState } from '../local-state.js';
+import {
+  readLocalState,
+  writeLocalState,
+  type LocalState,
+} from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
+import { hookWorkspacePath } from '../hook-workspace.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
   renderMonitoringDisabledAdvisory,
@@ -103,13 +111,20 @@ export async function deliverSessionStartRecap(
   return writeAndCommitHookDelivery(flow, write);
 }
 
+/**
+ * How long the advisory host observation waits for the lifecycle lock. Kept
+ * short so an orphaned lock does not spend the time registration needs.
+ */
+const HOST_OBSERVATION_LOCK_WAIT_MS = 100;
+
 /** Lock errors leave lifecycle actions on their existing best-effort path. */
 async function acquireLifecycleLock(
   workspacePath: string,
   hostSessionId: string,
+  waitMs?: number,
 ): Promise<(() => void) | undefined> {
   try {
-    return await acquireCodexSessionLock(workspacePath, hostSessionId);
+    return await acquireCodexSessionLock(workspacePath, hostSessionId, waitMs);
   } catch {
     return undefined;
   }
@@ -131,6 +146,50 @@ export function describeSuspension(session: AgentSessionRecord): string {
   if (session.status !== 'suspended') return '';
   const expires = session.suspensionExpiresAt?.toISOString() ?? 'unknown';
   return `  suspended since ${session.suspendedAt?.toISOString() ?? 'unknown'}, expires ${expires}`;
+}
+
+/**
+ * What a person opening a session by hand needs to know about losing it (002
+ * §6.2, §10.2, issue #808). `reapAfterMs` is the running daemon's setting, or
+ * `undefined` when none can say. Nothing is returned when that daemon has idle
+ * reaping off.
+ * @internal
+ */
+export function describeDormancyRisk(input: {
+  reapAfterMs: number | undefined;
+  daemonRunning: boolean;
+  workspacePath: string;
+  explicitSocket?: string | undefined;
+}): string | undefined {
+  if (input.reapAfterMs === 0) return undefined;
+  const socket =
+    input.explicitSocket === undefined
+      ? ''
+      : ` --socket ${shellSingleQuote(input.explicitSocket)}`;
+  // `daemon run` and `daemon stop` resolve their defaults from the directory
+  // they run in.
+  const cd =
+    input.workspacePath === process.cwd()
+      ? ''
+      : `cd ${shellSingleQuote(input.workspacePath)} && `;
+  const stop = input.daemonRunning
+    ? `\`${cd}agentmonitors daemon stop${socket}\`, then `
+    : '';
+  const reaping =
+    input.reapAfterMs === undefined
+      ? 'A daemon with idle reaping on (the default) then stops'
+      : `This daemon has idle reaping on (--reap-after-ms ${String(input.reapAfterMs)}), so it then stops`;
+  // Nothing tells an older daemon apart, and it would ignore the reads.
+  const olderDaemon = input.daemonRunning
+    ? ', but not on a daemon started by an earlier release'
+    : '';
+  return (
+    `Note: this session goes dormant after ${String(DEFAULT_SESSION_DORMANCY_MS / 60_000)} minutes without activity ` +
+    `(\`events list\` or \`events ack\` for it counts as activity${olderDaemon}). ` +
+    `${reaping} if nothing else keeps it up. To keep it running: ${stop}` +
+    `\`${cd}agentmonitors daemon run --detach --reap-after-ms 0${socket}\` ` +
+    '(add your monitors directory if it is not `.claude/monitors`).'
+  );
 }
 
 export const sessionCommand = new Command('session').description(
@@ -202,7 +261,7 @@ sessionCommand
         // With no daemon running, register the session in the workspace's
         // persisted store (issue #802): the next `daemon once` (or a daemon
         // started later) projects into it like any other lead session.
-        const { result: session } = await withInProcessStoreFallback(
+        const { result: session, via } = await withInProcessStoreFallback(
           {
             workspacePath: workspace,
             explicitWorkspace: options.workspace !== undefined,
@@ -217,11 +276,27 @@ sessionCommand
         }
         if (options.format === 'id') {
           console.log(session.id);
-          return;
+        } else {
+          console.log(`Opened session: ${session.id}`);
+          console.log(`Agent identity: ${session.agentIdentity}`);
+          console.log(`Hook state: ${session.hookStatePath}`);
         }
-        console.log(`Opened session: ${session.id}`);
-        console.log(`Agent identity: ${session.agentIdentity}`);
-        console.log(`Hook state: ${session.hookStatePath}`);
+        const daemonRunning = via === 'daemon';
+        const note = describeDormancyRisk({
+          // The session is already open, so a failed status read only loses
+          // the daemon's own setting.
+          reapAfterMs: daemonRunning
+            ? await daemonStatusClient(socket).then(
+                (status) => status.reapAfterMs,
+                () => undefined,
+              )
+            : undefined,
+          daemonRunning,
+          workspacePath: workspace,
+          explicitSocket: options.socket,
+        });
+        // stderr, so stdout stays the id or the three documented lines.
+        if (note !== undefined) console.error(note);
       } catch (error) {
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Session open',
@@ -396,10 +471,7 @@ export async function runSessionStartAction(
   const hostSessionId = payload.session_id;
   if (!hostSessionId) return; // Session lifecycle work requires a host identity.
 
-  const workspacePath =
-    payload.cwd ??
-    (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
-    process.cwd();
+  const workspacePath = hookWorkspacePath(host, payload);
 
   const state = readLocalState(workspacePath);
   if (!state.enabled) {
@@ -445,7 +517,11 @@ export async function runSessionStartAction(
   if (host === 'codex' && !background && startedAt !== undefined) {
     try {
       const observation = await deadlineWait(observeCodexHost(process.ppid));
-      const release = await acquireLifecycleLock(workspacePath, hostSessionId);
+      const release = await acquireLifecycleLock(
+        workspacePath,
+        hostSessionId,
+        HOST_OBSERVATION_LOCK_WAIT_MS,
+      );
       if (release) {
         try {
           const endedAt = readCodexSessionEndMarker(
@@ -479,6 +555,17 @@ export async function runSessionStartAction(
   const diagnostic = (message: string): void => {
     if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
     else console.error(message);
+  };
+  // The state file helps sibling hooks find the daemon; failing to write it
+  // must not stop this session from registering.
+  const persistState = (next: LocalState): void => {
+    try {
+      writeLocalState(workspacePath, next);
+    } catch (error) {
+      diagnostic(
+        `AgentMon: could not update .claude/agentmonitors.local.md: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   };
 
   const probe = await deadlineWait(probeDaemon(socket));
@@ -542,7 +629,7 @@ export async function runSessionStartAction(
       // `describeBootFailedNoSocketWarning` in `hook-deliver-warnings.ts`).
       // `socket`/`db` are NOT persisted here — only a successful boot earns
       // that (see the success path below).
-      writeLocalState(workspacePath, {
+      persistState({
         ...state,
         lastBootFailureAt: new Date().toISOString(),
       });
@@ -556,7 +643,7 @@ export async function runSessionStartAction(
   // deliver` sees a clean, fully-booted workspace, not a leftover "the last
   // boot failed" note from a prior session (issue #389 review finding 6).
   const { lastBootFailureAt: _staleBootFailure, ...clearedState } = state;
-  writeLocalState(workspacePath, { ...clearedState, socket, db });
+  persistState({ ...clearedState, socket, db });
 
   try {
     const open = async () => {
@@ -690,10 +777,7 @@ export async function runSessionEndAction(
   if (host === 'codex' && payload.hook_event_name !== 'SessionEnd') return;
   const hostSessionId = payload.session_id;
   if (!hostSessionId) return;
-  const workspacePath =
-    payload.cwd ??
-    (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
-    process.cwd();
+  const workspacePath = hookWorkspacePath(host, payload);
   const release =
     host === 'codex'
       ? await acquireLifecycleLock(workspacePath, hostSessionId)

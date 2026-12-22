@@ -71,8 +71,8 @@ function socketInspectionCommand(command: string, socket: string): string {
   // Preserve the kernel's path traversal, including symlinks followed by `..`.
   const separator = cwd.endsWith(path.sep) ? '' : path.sep;
   const absolute = `${cwd}${separator}${socket}`;
-  // The CLI limits characters and Unix sockets limit bytes. Keep the original
-  // relative spelling when its absolute spelling could change the endpoint.
+  // Keep the original relative spelling when its absolute spelling is over the
+  // byte limit, which would change the endpoint.
   if (Buffer.byteLength(absolute) <= MAX_UNIX_SOCKET_PATH_LENGTH) {
     return `${command} --socket ${shellSingleQuote(absolute)}`;
   }

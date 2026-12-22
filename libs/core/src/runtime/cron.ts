@@ -109,6 +109,30 @@ export function isValidLegacyCron(cron: string): boolean {
   );
 }
 
+/** February counts 29: over the calendar cycle a leap day falls on every weekday. */
+const MONTH_DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/** Whether any real calendar date satisfies both the day and month predicates. */
+function hasCalendarDate(
+  day: (value: number) => boolean,
+  month: (value: number) => boolean,
+): boolean {
+  return MONTH_DAYS.some(
+    (length, index) =>
+      month(index + 1) &&
+      Array.from({ length }, (_, offset) => offset + 1).some(day),
+  );
+}
+
+/** Whether a legacy expression that has a value in every field can ever fire. @internal */
+export function legacyCronHasDate(cron: string): boolean {
+  const [, , day = '', month = ''] = cron.trim().split(/\s+/);
+  return hasCalendarDate(
+    (value) => matchCronField(day, value),
+    (value) => matchCronField(month, value),
+  );
+}
+
 const fields = bounds.map(([min, max]) => {
   const number = `0*(?:${Array.from({ length: max - min + 1 }, (_, i) => min + i).join('|')})`;
   const step = '(?:/0*[1-9][0-9]*)?';
@@ -139,6 +163,20 @@ export function isValidCron(cron: string): boolean {
       ({ start, end, step }) => start <= end && Number.isSafeInteger(step),
     ),
   );
+}
+
+/** Whether an expression accepted by {@link isValidCron} can ever fire. @internal */
+export function cronHasDate(cron: string): boolean {
+  const [, , day = '', month = ''] = cron.trim().split(/\s+/);
+  const matches = (field: string, min: number, max: number) => {
+    const segments = cronSegments(field, min, max);
+    return (value: number) =>
+      segments.some(
+        ({ start, end, step }) =>
+          value >= start && value <= end && (value - start) % step === 0,
+      );
+  };
+  return hasCalendarDate(matches(day, 1, 31), matches(month, 1, 12));
 }
 
 /** Match the validated monitor cadence grammar (001 §3.1). */

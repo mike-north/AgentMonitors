@@ -5,6 +5,7 @@
 import { statSync } from 'node:fs';
 import path from 'node:path';
 import {
+  monitorKeyWarnings,
   parseMonitor,
   readMonitorFileSync,
   scanMonitors,
@@ -33,7 +34,7 @@ export interface MonitorCheckResult {
   /** Parsed monitors rejected for their source name or scope. */
   scopeErrors: { id: string; filePath: string; error: string }[];
   duplicateIds: ScanResult['duplicateIds'];
-  /** Non-fatal notes about files that were found but not checked. */
+  /** Non-fatal notes: files found but not checked, and unknown monitor keys. */
   warnings: { id: string; warning: string }[];
 }
 
@@ -153,16 +154,21 @@ export async function checkMonitors(
   registerCoreSources(registry);
 
   const scopeErrors: MonitorCheckResult['scopeErrors'] = [];
+  const warnings = [...result.warnings];
   const monitors = result.monitors.filter(({ monitor }) => {
     const sourceName = monitor.frontmatter.watch.type;
     const source = registry.get(sourceName);
+    // Unknown keys are advisory, and often explain a scope error below.
+    for (const warning of monitorKeyWarnings(monitor, source)) {
+      warnings.push({ id: monitor.id, warning });
+    }
     // `validateWatchScope` is the shared core helper (schema check plus
     // friendlier diagnoses), also used by `watch declare` (005 §14.4).
     const { type: _type, ...watchConfig } = monitor.frontmatter.watch;
     const errors = source
       ? validateWatchScope(watchConfig, source.scopeSchema, source.name)
       : [
-          `Unknown source "${sourceName}". Available sources: ${registry.names().join(', ')}`,
+          `watch.type: Unknown source "${sourceName}". Available sources: ${registry.names().join(', ')}`,
         ];
     if (errors.length === 0) return true;
     scopeErrors.push({
@@ -178,7 +184,7 @@ export async function checkMonitors(
     parseErrors: result.errors,
     scopeErrors,
     duplicateIds: result.duplicateIds,
-    warnings: result.warnings,
+    warnings,
   };
 }
 
