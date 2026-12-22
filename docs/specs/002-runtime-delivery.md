@@ -26,11 +26,11 @@ The repository's most important behavior lives here: not merely detecting change
 
 ## 1.1 Post-Processing Pipeline Model
 
-> **Status: target.** Every rule in this section is **target**, not current behavior. It names the
+> **Status: target.** Every rule in this section is **target**, not current behavior, except where a
+> subsection below is marked current. It names the
 > conceptual stages an observation passes through on its way to delivery and fixes their order and
 > the one structural seam between them. The current runtime (§2–§9) implements a subset of this
-> model — `Observe → Notify (≈ Pace) → Materialize/Diff → Project → Deliver` — under different
-> names and with the diff computed once per object rather than per recipient (§5.2). This section is
+> model, as the current subsections below describe; **[React]** is not built. This section is
 > the vocabulary the follow-on pipeline work builds on; individual stages are specified in detail by
 > later target work and are introduced here only to lock the names, responsibilities, and order.
 > This formalizes already-resolved decisions from the monitoring capability study
@@ -143,7 +143,10 @@ turn-boundary (§9). None of the three is derivable from the others.
 
 ### 1.1.4 Shape: deterministic derived facts
 
-> **Status: current (G15).** This section is **current** behavior. It details the
+> **Status: current (G15).** This section is **current** behavior. Derived facts are computed only
+> when the monitor also declares `shape.render: rendered`. Each rule is evaluated once per
+> observation over the whole snapshot, and the artifact lists the names of the rules that held;
+> per-item markers, as in the example below, are **target**. It details the
 > **Shape** stage of [§1.1.1](#111-the-locked-stage-order): the deterministic computation the runtime
 > performs on a shared, post-Compose snapshot **before** Pace and **before** Diff. It is on the
 > **shared** (left) side of the seam ([§1.1.2](#112-the-shared--per-recipient-seam)), so it runs
@@ -211,7 +214,8 @@ Rules for the derived-facts step:
 
 ### 1.1.5 Shape: render to a stable artifact, then diff the artifact
 
-> **Status: current (G15).** This section is **current** behavior when a monitor declares `shape`. It
+> **Status: current (G15).** This section is **current** behavior when a monitor declares
+> `shape.render: rendered`. It
 > details the **render** half of Shape and pins its relationship to the **Diff** stage. Formalizes
 > resolved decisions from the monitoring capability study
 > ([`docs/product/monitoring-capability-exercises.md`](../product/monitoring-capability-exercises.md)
@@ -246,7 +250,7 @@ Rules for the render-then-diff step:
   downstream as phantom diffs (a delta with no real change), so determinism is a hard requirement, not
   a nicety. (This is the same stability the composite snapshot already requires,
   [003 §2.6](./003-source-plugins.md).)
-- **The rendered artifact is the diff input.** The Diff stage (§5.2, and the per-recipient target Diff
+- **The rendered artifact is the diff input.** The Diff stage (§5.2, and the per-recipient Diff
   of §1.1.2) compares **this artifact** against the consumer's baseline. Because the artifact is shaped
   to diff cleanly, semantic deltas fall out as line-level changes for free: a newly-`revealed` task is
   a **new line**, a task becoming `urgent` is a **changed line**, a `past due` marker **appears** — all
@@ -276,7 +280,9 @@ Rules for the render-then-diff step:
 
 ### 1.1.6 Author-declared payload form
 
-> **Status: current (G15).** This section is **current** behavior. It names the
+> **Status: current (G15).** This section is **current** behavior, with one exception: declaring
+> `artifact` or `rendered` changes nothing at runtime. Delivering an artifact handle is **target**,
+> and the rendered artifact comes from `shape.render: rendered` (§1.1.5). It names the
 > **payload form** an author declares for a monitor — the form the shaped/diffed output takes when it
 > is delivered — and the deterministic transform surface that produces a `structured` payload.
 > Formalizes a resolved decision from the monitoring capability study
@@ -339,14 +345,15 @@ Rules for the payload-form step:
 > **Example (E6 vs E8 — the two poles).** A workout monitor declares `payload: structured` with a `jq`
 > transform that projects each set's `{ weight, reps, rpe }` and the session `heartRate` — the trainer
 > agent receives the **numbers** it must compute weight adjustments from, never a prose digest that
-> would destroy them. The OmniFocus overview monitor (E8) declares `payload: rendered` — its recipient
+> would destroy them. The OmniFocus overview monitor (E8) declares `payload: rendered` with
+> `shape.render: rendered` — its recipient
 > watches the diffable artifact and wants only the changed lines. Same pipeline, opposite declared
 > forms, chosen by "compute precisely on it" vs. "monitor it for change."
 >
 > **Test implication.** A monitor declaring `payload: structured` with a `jq` projection, evaluated
 > against a fixed shaped snapshot, yields exactly the projected fields (and a malformed transform
 > fails validation, [001 §5.2](./001-monitor-definition.md#52-payload-form-target)); the same snapshot
-> under `payload: rendered` yields the §1.1.5 text artifact instead.
+> under `payload: rendered` with `shape.render: rendered` yields the §1.1.5 text artifact instead.
 
 ### 1.1.7 Baseline strategy: per-recipient Diff semantics (_current_)
 
@@ -519,7 +526,8 @@ this degenerate case (no intermediate steps to collapse).
 > `payload.form: prose` ([001 §5.2](./001-monitor-definition.md#52-payload-form-target),
 > [§1.1.6](#116-author-declared-payload-form)); the other three forms skip it. The stage is disabled
 > unless an `InterpretAdapter` is injected into `AgentMonitorRuntime`, so the default (no adapter)
-> behavior is the degenerate, fully-backward-compatible case. Formalizes a resolved
+> behavior is the degenerate, fully-backward-compatible case. The `agentmonitors` CLI and daemon
+> inject no adapter, so a `prose` monitor run through them gets no Interpret call. Formalizes a resolved
 > decision from the monitoring capability study
 > ([`docs/product/monitoring-capability-exercises.md`](../product/monitoring-capability-exercises.md)
 > §S4, resolved §S5 item 3; ledger rows **C45/C10/C11/C38/C12**, with E5 as the flagship — the first
@@ -662,14 +670,14 @@ tool-throws→rendered-fallback-recorded, no-adapter→no-AI-call) and
 
 For each runtime tick, the implementation **MUST**:
 
-1. scan the supplied monitors directory for `**/MONITOR.md`
+1. scan the supplied monitors directory for folder (`<id>/MONITOR.md`) and flat (`<id>.md`) monitors ([001](./001-monitor-definition.md))
 2. parse valid monitor definitions and collect parse errors separately
 3. resolve each parsed monitor's `source` name against the source registry
-4. fail the tick if a parsed monitor references an unknown source
+4. fail the tick if a parsed monitor references an unknown source, unless that monitor has held notify work, which is retained and reported instead (§4.6)
 5. validate the source-specific `watch` config (minus `type`) with `validateWatchScope`; skip invalid config before scheduling, observation, notify processing, or admission, so a rejected config records no drop and queues no retry
    5a. drain the monitor's retained materialization work oldest admission first, and skip the rest of the monitor's evaluation while any of it remains (§2.7)
 6. determine whether the monitor is due to run
-7. call the source's `observe()` method with: the monitor's `scope`, the monitor's previously persisted source state if any, the runtime-supplied `now` timestamp
+7. call the source's `observe()` method with: the monitor's `scope`, the monitor's previously persisted source state if any, the runtime-supplied `now` timestamp, the workspace path
 8. route returned observations through notify dispatch
 9. materialize emitted observations as durable events, queue failed envelopes, and persist updated source/notify state in one immediate transaction
 10. report emitted ids and errors from the committed result
@@ -679,8 +687,8 @@ A materialization failure rolls back that envelope's event/projection/cursor/sna
 Earlier successful siblings remain events; the failed envelope and every later sibling enter the
 bounded outbox before source/notify state advances, when the outbox can retain that whole ordered
 suffix (below). If the outbox write or the state write fails, the outer transaction rolls back the
-batch and retains the prior source baseline. Interpret and the audit rows other than an
-unretained failure's `errored` outcome run best-effort only after that durable boundary.
+batch and retains the prior source baseline. Interpret and the audit rows other than drop rows
+(below) run best-effort only after that durable boundary.
 
 #### Admission outcomes when the outbox cannot retain a suffix
 
@@ -1181,6 +1189,7 @@ and replacement exclusion, workspace/monitor isolation and independent SQLite re
   `{ monitorId, nextDueAt }` for an interval monitor or a retained retry waiting for its due time
   (§2.7), or `{ monitorId, waitingForCron: true }` while waiting for an eligible cron minute.
   An active watcher owns its cadence and can still have its definition rejected by a scan.
+  A monitor file rejected for an invalid `cadence` is also listed with its `validationError`.
 
 The runtime **MUST** surface `erroredObservations` so a caller (e.g. the CLI tick output, §10.1/§10.2) can report a failed observation rather than print a clean `emitted 0` that an author cannot distinguish from a genuine no-change.
 
