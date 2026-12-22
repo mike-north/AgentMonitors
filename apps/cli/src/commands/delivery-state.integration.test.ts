@@ -189,6 +189,6 @@ describe('delivery state (issue #856)', () => {
     await new Promise((resolve) => setTimeout(resolve, 16_000));
 
     const emitted = await deliver();
-    expect(emitted.stdout).toContain('New value:\\ndeploy-failed');
+    expect(emitted.stdout).toContain('New value:\\n| deploy-failed');
   }, 60_000);
 });

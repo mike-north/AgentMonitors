@@ -325,6 +325,7 @@ export interface DeliveryEventSummary {
     // (undocumented)
     createdAt: string;
     currentValue?: string;
+    currentValueTruncated?: boolean;
     diffText?: string;
     // (undocumented)
     eventId: string;

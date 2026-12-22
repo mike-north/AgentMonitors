@@ -768,8 +768,28 @@ function toDeliveryEventSummary(
     event.urgency === 'high' &&
     VALUE_FALLBACK_SOURCES.has(event.sourceName) &&
     event.snapshotText !== null
-      ? { currentValue: event.snapshotText }
+      ? boundCurrentValue(event.snapshotText)
       : {}),
+  };
+}
+
+/** Bound on `DeliveryEventSummary.currentValue`, in UTF-16 code units. */
+const MAX_CURRENT_VALUE = 4096;
+
+/** A source can return megabytes, which must not ride every claim reply. */
+function boundCurrentValue(
+  value: string,
+): Pick<DeliveryEventSummary, 'currentValue' | 'currentValueTruncated'> {
+  if (value.length <= MAX_CURRENT_VALUE) return { currentValue: value };
+  // Do not split a surrogate pair at the cut.
+  const last = value.charCodeAt(MAX_CURRENT_VALUE - 1);
+  const end =
+    last >= 0xd800 && last <= 0xdbff
+      ? MAX_CURRENT_VALUE - 1
+      : MAX_CURRENT_VALUE;
+  return {
+    currentValue: value.slice(0, end),
+    currentValueTruncated: true,
   };
 }
 
@@ -3002,8 +3022,8 @@ export class AgentMonitorRuntime {
         (acc, projection) => {
           // A row the per-recipient net collapse suppressed was consumed with
           // its endpoint but never shown to the session, so it gets its own
-          // count whatever its acknowledgement state (an ack by event ID can
-          // still reach it). It keys on the same `net_suppressed_at` marker
+          // count whatever its acknowledgement state (an acknowledgement, scoped
+          // or bulk, can still reach it). It keys on the same `net_suppressed_at` marker
           // delivery's `notNetSuppressed()` excludes.
           const key = deliveryCountKey(projection);
           if (key !== undefined) acc[key] = (acc[key] ?? 0) + 1;

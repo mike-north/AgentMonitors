@@ -270,7 +270,9 @@ content the hook path injects**, not a lesser summary. Two claim shapes render d
   ```
 
   When the event has `currentValue` instead of a diff (002 §9.1), the block ends with `New value:`
-  and that value, bounded to the same 800 chars with `… (new value truncated)`; an empty or
+  and that value with **every line prefixed `| `**, so remote content cannot pass for an event
+  heading or an acknowledge instruction. The framed value is bounded to the same 800 chars with
+  `… (new value truncated)`, also added when `currentValueTruncated` is set; an empty or
   whitespace-only value renders as `(empty)`.
 
   The detail line is `DeliveryEventSummary.objectDetail` — the source's **deterministic** per-object

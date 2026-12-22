@@ -4,7 +4,9 @@
 `events list --unread` still showed. It now acknowledges every unacknowledged row except those
 held by an active reservation. `hook deliver --debug` no longer reports the band it just emitted as
 held for having no new work. A `high`-urgency `command-poll` or `api-poll` delivery with no diff now
-carries the new value (`DeliveryEventSummary.currentValue`), rendered bounded to 800 characters.
+carries the new value (`DeliveryEventSummary.currentValue`), rendered with each line prefixed `| ` and bounded to 800 characters. `currentValue` is capped at
+4096 code units (`currentValueTruncated`), and 003 warns against `high` monitors on output that
+carries credentials.
 
 Validated by `libs/core/src/runtime/net-per-recipient.test.ts`,
 `libs/core/src/runtime/high-urgency-value.test.ts` and

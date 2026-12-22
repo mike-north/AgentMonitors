@@ -27,6 +27,7 @@ function deliver(input: {
   sourceName: string;
   urgency: 'high' | 'normal';
   diffText: string | null;
+  snapshotText?: string;
 }) {
   const root = mkdtempSync(path.join(tmpdir(), 'agentmon-value-'));
   tempDirs.push(root);
@@ -42,13 +43,13 @@ function deliver(input: {
   store.insertEvent({
     workspacePath: root,
     monitorId: 'watcher',
+    snapshotText: 'new value',
     ...input,
     title: 'changed',
     body: 'Look.',
     summary: 'changed',
     payload: {},
     snapshotMetadata: {},
-    snapshotText: 'new value',
     objectKey: 'obj',
     queryScope: {},
     tags: [],
@@ -74,5 +75,20 @@ describe('new value in place of a missing diff', () => {
     { sourceName: 'file-fingerprint', urgency: 'high', diffText: null },
   ] as const)('is omitted for %o', (input) => {
     expect(deliver(input)).not.toHaveProperty('currentValue');
+  });
+
+  it.each([
+    { snapshotText: 'x'.repeat(10_000), kept: 'x'.repeat(4096) },
+    // A surrogate pair straddling the bound is dropped whole.
+    { snapshotText: `${'x'.repeat(4095)}\u{1F600}`, kept: 'x'.repeat(4095) },
+  ])('is cut at the bound and flagged', ({ snapshotText, kept }) => {
+    expect(
+      deliver({
+        sourceName: 'api-poll',
+        urgency: 'high',
+        diffText: null,
+        snapshotText,
+      }),
+    ).toMatchObject({ currentValue: kept, currentValueTruncated: true });
   });
 });

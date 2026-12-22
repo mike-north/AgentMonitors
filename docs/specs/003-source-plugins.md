@@ -1050,6 +1050,10 @@ This treats the polled URL as the source-defined object identity (SP3).
 At `high` urgency, a change with no diff yet (the first one after the source baseline) delivers the
 response body as the new value ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)).
 
+> **Warning:** at `high` urgency the start of the response body is shown verbatim to the agent and
+> recorded in the host transcript, including fields that never change. Do not point a `high` monitor
+> at an endpoint that returns credentials.
+
 **Note:** Unlike `file-fingerprint`, `api-poll` always sets `snapshotText` to the response body without a binary check. The `snapshot` field records `bodyLength` and `strategy` rather than full body content.
 
 ### 4.5 Stateful behavior
@@ -1548,6 +1552,11 @@ Source-level tests SHOULD verify:
 managers) can be monitored purely through `MONITOR.md` config, with **zero domain-specific source
 code in this repo** (non-goal reaffirmed from #81). The driving example is a local productivity CLI
 (`ofocus today --json`), but nothing below is specific to it.
+
+> **Warning:** at `high` urgency the start of the command's stdout is shown verbatim to the agent
+> and recorded in the host transcript
+> ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)). Do not use a `high` monitor on a command
+> that prints credentials.
 
 ### 11.1 Scope
 
