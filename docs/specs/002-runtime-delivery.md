@@ -154,7 +154,7 @@ turn-boundary (§9). None of the three is derivable from the others.
 > the source/observation surface ([003 §2.7](./003-source-plugins.md)).
 >
 > Verified: `libs/core/src/runtime/shape.ts` (`computeDerivedFacts` — pure over `(snapshot, now)`,
-> `now` injected, never an ambient clock) wired inside `materializeObservation`
+> `now` injected, never an ambient clock) wired inside `renderObservationEvent()`
 > (`libs/core/src/runtime/service.ts` via `libs/core/src/runtime/shape-stage.ts`) before Diff. Proven
 > by `libs/core/src/runtime/shape.test.ts` (fixed-`now` purity: a crossed threshold yields exactly
 > `revealed`, one minute earlier none) and `libs/core/src/runtime/shape-stage.test.ts`.
@@ -221,7 +221,7 @@ Rules for the derived-facts step:
 >
 > Verified: `libs/core/src/runtime/shape.ts` (`renderArtifact` — byte-stable, sorted keys, facts in
 > authored order) and `libs/core/src/runtime/diff.ts` (`renderShapeArtifact`); when `shape` is
-> declared, `materializeObservation` (`libs/core/src/runtime/service.ts`) diffs the rendered artifact, not
+> declared, `renderObservationEvent()` (`libs/core/src/runtime/service.ts`) diffs the rendered artifact, not
 > the raw source. Proven by `libs/core/src/runtime/shape.test.ts` (same shaped state → byte-identical
 > artifact → no phantom diff; one crossed threshold → exactly one added `revealed` line) and
 > `libs/core/src/runtime/shape-stage.test.ts` (the same, end-to-end through a runtime tick: identical
@@ -288,7 +288,7 @@ Rules for the render-then-diff step:
 >
 > Verified: `libs/core/src/runtime/transform.ts` (`applyPayloadTransform` — `jq` reshapes the
 > delivered payload, a `cel` gate of `false` suppresses delivery entirely) wired into
-> `materializeObservation` (`libs/core/src/runtime/service.ts`), and the stable exported `PayloadForm`
+> `renderObservationEvent()` and `ingest()` (`libs/core/src/runtime/service.ts`), and the stable exported `PayloadForm`
 > type (`prose | structured | artifact | rendered`). Both evaluators are CSP/Workers-safe (no
 > `Function`/`eval`): `jq-in-the-browser` and `cel-js`. Proven by
 > `libs/core/src/runtime/transform.test.ts` (a `jq` projection yields the projected fields; a `cel`
@@ -1186,7 +1186,7 @@ The runtime **MUST** surface `erroredObservations` so a caller (e.g. the CLI tic
 
 The runtime **MUST** surface `skippedMonitors` so a caller can distinguish "monitors exist but are not yet due" from "no monitors found" — two situations that previously produced identical CLI output (issue #152).
 
-Verified: `libs/core/src/runtime/types.ts` — `RuntimeTickResult`, `ErroredObservation`, `SkippedMonitor`; `libs/core/src/runtime/service.ts` — `tick()` populates `erroredObservations` in both the `observe()` and `ingest()` error branches alongside the `recordObservationHistory({ result: 'errored' })` write; populates `skippedMonitors` in the `!schedule.due` branch from the same scheduling decision.
+Verified: `libs/core/src/runtime/types.ts` — `RuntimeTickResult`, `ErroredObservation`, `SkippedMonitor`; `libs/core/src/runtime/service.ts` — `evaluateMonitorTickOutcome()` populates `erroredObservations` in both the `observe()` and `ingest()` error branches alongside the `recordObservationHistory({ result: 'errored' })` write; populates `skippedMonitors` when the scheduling decision is not due.
 
 ### 2.6 Held notify work while the source fails (_current_)
 
