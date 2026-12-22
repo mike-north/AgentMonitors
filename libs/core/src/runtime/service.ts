@@ -19,6 +19,7 @@ import {
   sourceAdmissionFor,
   type AdmissionIdentity,
   type AdmissionScope,
+  type PrecedingWork,
 } from './source-admission.js';
 import {
   parseMonitorFile,
@@ -26,7 +27,10 @@ import {
   type ParseOutcome,
 } from '../parser/parse-monitor.js';
 import type { MonitorDefinition, Urgency } from '../schema/types.js';
-import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
+import {
+  monitorFrontmatterSchema,
+  storedFrontmatterSchema,
+} from '../schema/monitor-schema.js';
 import {
   sourceDeclaresInterval,
   validateWatchScope,
@@ -45,6 +49,7 @@ import {
   readHostAncestryEntry,
   type HostAncestryReader,
 } from '../process/host-process.js';
+import { readProcessStartIdentity } from '../process/process-table.js';
 import type { AgentRuntimeAdapter } from '../adapter/types.js';
 import type { InterpretAdapter } from '../adapter/interpret.js';
 import { buildDiff, changeDetectionStrategyOf } from './diff.js';
@@ -76,6 +81,8 @@ import {
   withStoreWriter,
   learnNotifyPolicyIdentity,
   commitNotifyPolicyEdit,
+  latestEventSequence,
+  latestObjectEventMs,
   deleteMonitorAcquisition,
   monitorAcquisition,
   writeMonitorAcquisition,
@@ -172,6 +179,7 @@ import {
   MATERIALIZATION_RETRY_SKIP_REASON_MAX_LENGTH,
   type NotifyDispatchResult,
   type NotHeldObservation,
+  type MonitorRuntimeState,
   type NotifyRuntimeState,
   type DeliveryLifecycle,
   type SessionHookState,
@@ -179,6 +187,7 @@ import {
 import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 import { cronMatchesDate, monitorCronMatchesDate } from './cron.js';
+import { monitorKeyWarnings } from '../schema/unknown-keys.js';
 import {
   resolveMonitorCadenceForSource,
   type MonitorCadence,
@@ -515,21 +524,56 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
-/** Record starts whose final write failed so the owning process can recover them (002 §2.1). */
-const interruptedSourceStarts = new Set<string>();
+/** Reservations this process armed and has not settled yet (002 §2.2). */
+const armedSourceStarts = new Set<string>();
 
+/**
+ * How long a reservation without comparable identity evidence is trusted while
+ * its PID is in use (002 §2.2). A start is armed for one definition reread, which
+ * takes milliseconds, and its token is checked again before the source call, so
+ * a slower owner that loses it does not start the source twice.
+ */
+const UNIDENTIFIED_RESERVATION_TTL_MS = 10 * 60_000;
+
+/** This process's start identity; null once it is known to be unreadable. */
+let ownStartIdentity: string | null | undefined;
+
+/**
+ * A unique reservation token that also names this process's start identity
+ * (008 §5.3). Older versions compare tokens only for equality.
+ */
+function createSourceReservation(): string {
+  if (ownStartIdentity === undefined)
+    ownStartIdentity = readProcessStartIdentity(process.pid) ?? null;
+  return ownStartIdentity === null ? ulid() : `${ulid()}@${ownStartIdentity}`;
+}
+
+/** Whether the process that armed a reservation can still resume it (002 §2.2). */
 function sourceDispatcherIsAlive(
   pid: number,
   reservation: string | null,
+  armedAtMs: number,
+  nowMs: number,
 ): boolean {
+  // Another process can have used this PID before a restart, so only a
+  // reservation made here is live.
   if (pid === process.pid)
-    return reservation === null || !interruptedSourceStarts.has(reservation);
+    return reservation !== null && armedSourceStarts.has(reservation);
+  const current = readProcessStartIdentity(pid);
+  if (current === null) return false;
+  const recorded = reservation?.split('@')[1];
+  if (recorded !== undefined && current !== undefined)
+    return recorded === current;
+  // Written by an older version, or no identity evidence on this platform.
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
   }
+  return (
+    nowMs - armedAtMs < UNIDENTIFIED_RESERVATION_TTL_MS &&
+    !clockSteppedBackSince(armedAtMs, nowMs)
+  );
 }
 
 /** Interval changes only scheduling; cron and timezone can also shape source output (002 §5.4). */
@@ -596,17 +640,27 @@ function definitionFingerprint(monitor: MonitorDefinition): string {
   return createHash('sha256').update(material).digest('hex').slice(0, 16);
 }
 
+/**
+ * Capture an arriving observation. `precedingMs` is the latest observation time
+ * among its object's work that was admitted before it was observed
+ * ({@link AgentMonitorRuntime.precedingObservationMs}). An observation dated
+ * before that follows a clock step, so it takes that time and orders last
+ * (002 §1.1.7); `acquiredAtMs` then keeps the clock's own reading.
+ */
 function serializeObservation(
   monitor: MonitorDefinition,
   observation: Observation,
   observedAt: Date,
   acquiredAtMs?: number,
+  precedingMs = -Infinity,
 ): StoredObservationEnvelope {
+  const stepped = precedingMs > observedAt.getTime();
+  const readAtMs = acquiredAtMs ?? (stepped ? observedAt.getTime() : undefined);
   return {
     monitor,
     observation,
-    observedAt,
-    ...(acquiredAtMs !== undefined ? { acquiredAtMs } : {}),
+    observedAt: stepped ? new Date(precedingMs) : observedAt,
+    ...(readAtMs !== undefined ? { acquiredAtMs: readAtMs } : {}),
     effectiveUrgency: effectiveObservationUrgency(monitor, observation),
   };
 }
@@ -705,11 +759,97 @@ function latestEventObservationMs(event: MonitorEventRecord): number {
   return event.acquiredAt?.getTime() ?? event.createdAt.getTime() + 999;
 }
 
-/** A direct post is eligible as soon as it is pending; monitor events wait from the conservative timestamp. */
+/**
+ * How far a recorded instant may lead the current time before it shows that the
+ * system clock stepped back (002 §2.1). Legacy instants stored in whole seconds
+ * are read as the end of their second, so they can lead by just under this.
+ */
+const CLOCK_STEP_TOLERANCE_MS = 1_000;
+
+/** Whether the clock stepped back since `recordedMs` was recorded (issue #885). */
+function clockSteppedBackSince(recordedMs: number, nowMs: number): boolean {
+  return recordedMs - nowMs > CLOCK_STEP_TOLERANCE_MS;
+}
+
+/**
+ * After the clock steps back, cap stored notify deadlines at `nowMs` plus their
+ * policy's window (002 §2.1). The proof of a step is a recorded observation in
+ * the future: a guard is set by the same write as `lastObservationAt`. A long
+ * deadline alone proves nothing, because a guard saved before policies were
+ * recorded can come from an earlier, longer one (002 §4.6). Returns the stored
+ * state itself when nothing changed. Callers persist a changed state, so the
+ * capped deadline is fixed. `nowMs` is the current time, never an earlier tick
+ * start, which a deadline set since then could legitimately exceed.
+ */
+function capNotifyDeadlines(
+  monitor: MonitorDefinition,
+  stored: Pick<MonitorRuntimeState, 'notifyState' | 'lastObservationAt'>,
+  nowMs: number,
+): NotifyRuntimeState {
+  const state = stored.notifyState;
+  const recordedMs = [
+    stored.lastObservationAt?.getTime() ?? 0,
+    ...(state.pendingDebounce?.observations ?? []).map(
+      (envelope) =>
+        envelope.acquiredAtMs ?? new Date(envelope.observedAt).getTime(),
+    ),
+  ];
+  if (!recordedMs.some((ms) => clockSteppedBackSince(ms, nowMs))) return state;
+  // The policy that holds: authored, or the `high` default. A changed policy
+  // has already drained its holds and cleared its guards (002 §4.6).
+  const notify = defaultNotifyConfigForUrgency(
+    'high',
+    monitor.frontmatter.notify,
+  );
+  const cap = (deadline: string, window: string): string => {
+    const latest = nowMs + parseDuration(window);
+    return Date.parse(deadline) > latest
+      ? new Date(latest).toISOString()
+      : deadline;
+  };
+  if (notify?.strategy === 'debounce' && state.pendingDebounce) {
+    const dueAt = cap(state.pendingDebounce.dueAt, notify['settle-for']);
+    if (dueAt !== state.pendingDebounce.dueAt)
+      return { ...state, pendingDebounce: { ...state.pendingDebounce, dueAt } };
+  }
+  if (notify?.strategy === 'throttle' && state.suppressedUntil) {
+    const suppressedUntil = cap(state.suppressedUntil, notify['suppress-for']);
+    if (suppressedUntil !== state.suppressedUntil)
+      return { ...state, suppressedUntil };
+  }
+  return state;
+}
+
+/**
+ * Whether a retained retry's backoff has not elapsed (002 §2.7). A deadline
+ * further ahead than its own backoff allows was set before the clock stepped
+ * back, so the retry is due.
+ */
+function isBackingOff(
+  retry: MaterializationRetryRecord,
+  now: Date,
+): retry is MaterializationRetryRecord & { nextAttemptAt: Date } {
+  if (retry.nextAttemptAt === null) return false;
+  const nextMs = retry.nextAttemptAt.getTime();
+  const backoffMs = MATERIALIZATION_RETRY_DELAYS_MS[retry.attemptCount] ?? 0;
+  return (
+    nextMs > now.getTime() &&
+    // Stored deadlines are rounded up to a whole second.
+    !clockSteppedBackSince(nextMs - backoffMs, Date.now())
+  );
+}
+
+/**
+ * A direct post is eligible as soon as it is pending; monitor events wait from
+ * the conservative timestamp. An event acquired before the clock stepped back
+ * is settled: its real age is unknown and must not depend on the step's size.
+ */
 function isSettledHigh(event: MonitorEventRecord, nowMs: number): boolean {
+  const observedMs = latestEventObservationMs(event);
   return (
     event.monitorId === POST_MONITOR_ID ||
-    nowMs - latestEventObservationMs(event) >= DEFAULT_HIGH_URGENCY_SETTLE_MS
+    nowMs - observedMs >= DEFAULT_HIGH_URGENCY_SETTLE_MS ||
+    clockSteppedBackSince(observedMs, nowMs)
   );
 }
 
@@ -737,25 +877,31 @@ function recipientSummary(
 }
 
 /**
+ * Sources whose snapshot is the observed value itself, so a `high` delivery
+ * with no diff can show it (002 §9.1).
+ */
+const VALUE_FALLBACK_SOURCES = new Set(['command-poll', 'api-poll']);
+
+/**
  * Map a delivered {@link MonitorEventRecord} into the {@link DeliveryEventSummary}
  * a transport receives. Kept in one place so the claim path and the delivery
  * preview (issue #299) emit byte-identical event summaries.
  *
  * `perRecipientDiffs` maps each surfaced event id → the delta THIS recipient
- * computed against its OWN baseline cursor (`session_event_state.diff_text`,
- * G10 / 002 §1.1.2). Surfacing the per-recipient delta — not the shared
+ * is delivered, computed from its OWN baseline cursor
+ * ({@link RuntimeStore.deliveryDiffs}, 002 §1.1.2). Surfacing the per-recipient delta — not the shared
  * latest-snapshot delta on `MonitorEventRecord.diffText` — is what keeps the
  * change summary correct under divergent recipient cursors: a session last seen
  * at `a1` receives the full `a1→a3` span, while a session already caught up to
  * `a2` receives only `a2→a3` from the same shared observation (session isolation,
  * issue #436). The shared `MonitorEventRecord.diffText` is used only as the
  * legacy fallback for pre-G10 rows whose per-recipient column is NULL (mirroring
- * `perRecipientDiffsForSession`'s own contract and the explain projection).
+ * the explain projection).
  */
 function toDeliveryEventSummary(
   event: MonitorEventRecord,
   digests: Map<string, string>,
-  perRecipientDiffs: Map<string, string>,
+  perRecipientDiffs: ReadonlyMap<string, string | null>,
 ): DeliveryEventSummary {
   // Per-recipient delta (this session's own baseline span) when present; the
   // shared latest-snapshot delta only for legacy NULL rows (issue #436).
@@ -779,6 +925,32 @@ function toDeliveryEventSummary(
     // it before rendering (issue #436). Prefer `undefined` over `null` on the
     // delivery summary (optional-field convention), so omit it for a null diff.
     ...(diffText ? { diffText } : {}),
+    ...(!diffText &&
+    event.urgency === 'high' &&
+    VALUE_FALLBACK_SOURCES.has(event.sourceName) &&
+    event.snapshotText !== null
+      ? boundCurrentValue(event.snapshotText)
+      : {}),
+  };
+}
+
+/** Bound on `DeliveryEventSummary.currentValue`, in UTF-16 code units. */
+const MAX_CURRENT_VALUE = 4096;
+
+/** A source can return megabytes, which must not ride every claim reply. */
+function boundCurrentValue(
+  value: string,
+): Pick<DeliveryEventSummary, 'currentValue' | 'currentValueTruncated'> {
+  if (value.length <= MAX_CURRENT_VALUE) return { currentValue: value };
+  // Do not split a surrogate pair at the cut.
+  const last = value.charCodeAt(MAX_CURRENT_VALUE - 1);
+  const end =
+    last >= 0xd800 && last <= 0xdbff
+      ? MAX_CURRENT_VALUE - 1
+      : MAX_CURRENT_VALUE;
+  return {
+    currentValue: value.slice(0, end),
+    currentValueTruncated: true,
   };
 }
 
@@ -1544,15 +1716,16 @@ class SuffixRetention {
  * DeliveryClaim} plus the candidate rows a commit must mark claimed. Produced by
  * `decideDelivery` WITHOUT touching the store, so it can back either an
  * immediate `claimDelivery` (decide → apply) or a deferred `reserveDelivery`
- * (decide → lease → …push… → commit applies). The rendered claim reads only
- * event fields + interpret digests, never the re-anchored per-recipient delta
- * the commit persists, so a reserved claim renders identically to a directly
- * claimed one.
+ * (decide → lease → …push… → commit applies). The decision carries the deltas
+ * it rendered, so the commit persists exactly those even if another claim moved
+ * the recipient's cursor in between.
  */
 interface DeliveryDecision {
   sessionId: string;
   /** Rows represented by concrete endpoints or selected reminder batches, including net intermediates. */
   candidates: MonitorEventRecord[];
+  /** The delta rendered for each concrete event; empty for a reminder. */
+  renderedDiffs: ReadonlyMap<string, string | null>;
   /** True for the post-compact recap branch (commit also advances the recap cursor). */
   isRecap: boolean;
   claim: DeliveryClaim;
@@ -1594,6 +1767,8 @@ function localMonitorStat(filePath: string): 'directory' | 'absent' | 'other' {
 
 export class AgentMonitorRuntime {
   private readonly admission = sourceAdmissionFor(this);
+  /** Sessions whose hook-state failure has been reported, by failure kind. */
+  private readonly hookStateFailures = new Map<string, string>();
   private readonly monitorFiles: MonitorFileAccess | undefined;
   private readonly watchControllers = new Map<
     AbortController,
@@ -1683,7 +1858,7 @@ export class AgentMonitorRuntime {
 
   openSession(input: OpenSessionInput): AgentSessionRecord {
     const session = this.store.openSession(input);
-    this.refreshHookState(session.id);
+    this.refreshHookStateAfterCommit(session.id);
     return session;
   }
 
@@ -1757,7 +1932,7 @@ export class AgentMonitorRuntime {
     // (the session record goes dormant, not deleted) so a late delivery is never
     // silently dropped (007 §4.4 default retention, PP1).
     for (const record of ephemerals) this.retirePollAdmissions(record.id);
-    this.refreshHookState(session.id);
+    this.refreshHookStateAfterCommit(session.id);
     return session;
   }
 
@@ -1990,7 +2165,7 @@ export class AgentMonitorRuntime {
     // a persisted scope key named `type` must never override the source name the
     // monitor is keyed and scheduled by (identity/scheduling stay consistent with
     // `record.sourceName`). Mirrors the same guard at declaration time.
-    const frontmatter = monitorFrontmatterSchema.parse({
+    const frontmatter = storedFrontmatterSchema.parse({
       watch: { ...record.scope, type: record.sourceName },
       urgency: urgencyBand,
       // An explicit `--display-name` IS the authored name for an ephemeral
@@ -2137,7 +2312,7 @@ export class AgentMonitorRuntime {
     )) {
       this.retirePollAdmissions(record.id);
     }
-    this.refreshHookState(sessionId);
+    this.refreshHookStateAfterCommit(sessionId);
     return true;
   }
 
@@ -2232,7 +2407,7 @@ export class AgentMonitorRuntime {
       return { artifact, ...retracted };
     });
     for (const sessionId of result.affectedSessionIds) {
-      this.refreshHookState(sessionId);
+      this.refreshHookStateAfterCommit(sessionId);
     }
     return {
       artifact: result.artifact,
@@ -3050,8 +3225,8 @@ export class AgentMonitorRuntime {
         (acc, projection) => {
           // A row the per-recipient net collapse suppressed was consumed with
           // its endpoint but never shown to the session, so it gets its own
-          // count whatever its acknowledgement state (an ack by event ID can
-          // still reach it). It keys on the same `net_suppressed_at` marker
+          // count whatever its acknowledgement state (an acknowledgement, scoped
+          // or bulk, can still reach it). It keys on the same `net_suppressed_at` marker
           // delivery's `notNetSuppressed()` excludes.
           const key = deliveryCountKey(projection);
           if (key !== undefined) acc[key] = (acc[key] ?? 0) + 1;
@@ -3336,20 +3511,48 @@ export class AgentMonitorRuntime {
       // validation diagnostic and leave its due time unknown until correction.
       // Valid scopes retain the existing scheduler and its timezone diagnostic;
       // unrelated scheduling failures are not swallowed by this boundary.
-      const schedule =
-        scopeErrors.length === 0 && !invalidNotifyIds.has(monitor.id)
-          ? this.scheduleForMonitor(
-              monitor,
-              now,
-              monitorAcquisition(
-                this.store,
-                workspacePath,
-                monitor.id,
-                this.targetAcquisitionKey(monitor),
-              )?.attempted_at_ms,
-            )
-          : undefined;
+      const schedulable =
+        scopeErrors.length === 0 && !invalidNotifyIds.has(monitor.id);
+      const lastAttemptMs = schedulable
+        ? monitorAcquisition(
+            this.store,
+            workspacePath,
+            monitor.id,
+            this.targetAcquisitionKey(monitor),
+          )?.attempted_at_ms
+        : undefined;
+      let schedule = schedulable
+        ? this.scheduleForMonitor(monitor, now, lastAttemptMs)
+        : undefined;
+      // A watcher paces its own pulls, so the poll loop does not limit it.
+      let pollLimit: DoctorMonitorRollup['pollLimit'];
+      if (schedule && input.pollMs !== undefined && !source?.watch) {
+        const cadence = this.cadenceForMonitor(monitor);
+        if (cadence.kind === 'interval') {
+          // A monitor is acquired on the first tick at or after it is due.
+          const effectiveMs =
+            Math.max(1, Math.ceil(cadence.intervalMs / input.pollMs)) *
+            input.pollMs;
+          if (effectiveMs > cadence.intervalMs) {
+            pollLimit = {
+              intervalMs: cadence.intervalMs,
+              pollMs: input.pollMs,
+              effectiveMs,
+            };
+            const nextMs =
+              lastAttemptMs === undefined
+                ? now.getTime()
+                : lastAttemptMs + effectiveMs;
+            schedule = {
+              ...schedule,
+              due: now.getTime() >= nextMs,
+              nextDueAt: new Date(Math.min(nextMs, 8.64e15)),
+            };
+          }
+        }
+      }
       const validationErrors = scopeErrors;
+      const warnings = monitorKeyWarnings(monitor, source);
       const valid = validationErrors.length === 0;
       if (!valid) invalidCount += 1;
 
@@ -3412,11 +3615,13 @@ export class AgentMonitorRuntime {
         urgency: monitor.frontmatter.urgency,
         valid,
         ...(valid ? {} : { validationError: validationErrors.join('; ') }),
+        ...(warnings.length > 0 ? { warnings } : {}),
         ...(lastObservedAt ? { lastObservedAt } : {}),
         neverObserved,
         due: valid && (schedule?.due ?? false),
         ...(nextDueAt ? { nextDueAt } : {}),
         cadence: describeCadence(this.cadenceForMonitor(monitor)),
+        ...(pollLimit ? { pollLimit } : {}),
         ...(lastEventAt ? { lastEventAt } : {}),
         delivery,
         ...(materializationRetries ? { materializationRetries } : {}),
@@ -3569,7 +3774,8 @@ export class AgentMonitorRuntime {
 
   /**
    * Acknowledge events for a session. Omitting `eventIds` acknowledges every
-   * unread event for the session **except all rows** currently leased by an
+   * unacknowledged event for the session, including net-suppressed and
+   * Interpret-suppressed ones, **except all rows** currently leased by an
    * outstanding delivery reservation (issue #300) — `reservedEventIds`
    * returns every candidate held by every live reservation for this session,
    * so more than one row can be excluded at once. Those rows are left unread
@@ -3595,12 +3801,12 @@ export class AgentMonitorRuntime {
       // it actually saw and is NOT filtered here.
       const reserved = this.reservations.reservedEventIds(sessionId);
       ids = this.store
-        .unreadEventIdsForSession(sessionId)
+        .unacknowledgedEventIdsForSession(sessionId)
         .filter((id) => !reserved.has(id));
     }
     const acknowledged = this.store.acknowledgeEvents(sessionId, ids);
     this.recordConsumerRead(session);
-    this.refreshHookState(sessionId);
+    this.refreshHookStateAfterCommit(sessionId);
     return acknowledged;
   }
 
@@ -3629,7 +3835,7 @@ export class AgentMonitorRuntime {
     const { removedEventIds, affectedSessionIds } =
       this.store.retractObjectEvents(input);
     for (const sessionId of affectedSessionIds) {
-      this.refreshHookState(sessionId);
+      this.refreshHookStateAfterCommit(sessionId);
     }
     return removedEventIds.length;
   }
@@ -3695,7 +3901,7 @@ export class AgentMonitorRuntime {
         workspacePath,
       });
     for (const sessionId of affectedSessionIds) {
-      this.refreshHookState(sessionId);
+      this.refreshHookStateAfterCommit(sessionId);
     }
     return removedEventIds.length;
   }
@@ -3720,7 +3926,7 @@ export class AgentMonitorRuntime {
         workspacePath: suppression.workspacePath,
       });
       for (const sessionId of affectedSessionIds) {
-        this.refreshHookState(sessionId);
+        this.refreshHookStateAfterCommit(sessionId);
       }
     }
     this.store.purgeExpiredObjectSuppressions(now);
@@ -3823,6 +4029,7 @@ export class AgentMonitorRuntime {
     const { reservationId, expiresAt } = this.reservations.add({
       sessionId: decision.sessionId,
       candidates: decision.candidates,
+      renderedDiffs: decision.renderedDiffs,
       isRecap: decision.isRecap,
       claim: decision.claim,
       reservedAtMs: now.getTime(),
@@ -3933,7 +4140,7 @@ export class AgentMonitorRuntime {
     // Refresh the hook-state projection so the released rows are advertised as
     // pending again immediately (they returned to the hook path) — the mirror of
     // the refresh `reserveDelivery` does when the lease is taken (issue #300).
-    if (plan) this.refreshHookState(plan.sessionId);
+    if (plan) this.refreshHookStateAfterCommit(plan.sessionId);
   }
 
   /**
@@ -4120,9 +4327,9 @@ export class AgentMonitorRuntime {
           sessionId,
           surfacedIds,
         );
-        const perRecipientDiffs = this.store.perRecipientDiffsForSession(
+        const renderedDiffs = this.store.deliveryDiffs(
           sessionId,
-          surfacedIds,
+          surfacedCandidates,
         );
         const highMessage = summarizeEvents(
           surfacedHigh.map((event) => ({
@@ -4142,6 +4349,7 @@ export class AgentMonitorRuntime {
           candidates: normalReminderDue
             ? [...surfacedCandidates, ...normalPending]
             : surfacedCandidates,
+          renderedDiffs,
           isRecap: false,
           claim: {
             sessionId,
@@ -4153,7 +4361,7 @@ export class AgentMonitorRuntime {
               ? `${highMessage}${COALESCED_NORMAL_SUFFIX}`
               : highMessage,
             events: surfacedHigh.map((event) =>
-              toDeliveryEventSummary(event, digests, perRecipientDiffs),
+              toDeliveryEventSummary(event, digests, renderedDiffs),
             ),
             // Surfaced separately from `message` (PR #456 review finding 2):
             // `events` and `message` carry no representation of the coalesced
@@ -4184,6 +4392,7 @@ export class AgentMonitorRuntime {
         return {
           sessionId,
           candidates: normalPending,
+          renderedDiffs: new Map(),
           isRecap: false,
           claim: {
             sessionId,
@@ -4208,6 +4417,7 @@ export class AgentMonitorRuntime {
       return {
         sessionId,
         candidates: lowUnread,
+        renderedDiffs: new Map(),
         isRecap: false,
         claim: {
           sessionId,
@@ -4251,9 +4461,9 @@ export class AgentMonitorRuntime {
         sessionId,
         recapIds,
       );
-      const perRecipientDiffs = this.store.perRecipientDiffsForSession(
+      const renderedDiffs = this.store.deliveryDiffs(
         sessionId,
-        recapIds,
+        recapCandidates,
       );
       const message = [
         'Recap of recent AgentMon activity since your last recap:',
@@ -4269,6 +4479,7 @@ export class AgentMonitorRuntime {
       return {
         sessionId,
         candidates: recapCandidates,
+        renderedDiffs,
         isRecap: true,
         claim: {
           sessionId,
@@ -4277,7 +4488,7 @@ export class AgentMonitorRuntime {
           unreadCounts: sessionUnreadCounts,
           message,
           events: recapSlice.map((event) =>
-            toDeliveryEventSummary(event, digests, perRecipientDiffs),
+            toDeliveryEventSummary(event, digests, renderedDiffs),
           ),
         },
       };
@@ -4309,7 +4520,7 @@ export class AgentMonitorRuntime {
 
   /**
    * Persist the mutation a {@link DeliveryDecision} deferred (issue #300): the
-   * per-recipient `net` collapse (re-anchor the surviving delta + record
+   * per-recipient `net` collapse (persist the rendered deltas + record
    * net-suppression for the intermediates) over the full candidate set, then mark
    * that set claimed (`first_notified_at` = "was surfaced", BP2 — NOT
    * acknowledged), advance the recap cursor for a recap, and end resurfacing
@@ -4321,6 +4532,7 @@ export class AgentMonitorRuntime {
   private applyDelivery(decision: {
     sessionId: string;
     candidates: MonitorEventRecord[];
+    renderedDiffs: ReadonlyMap<string, string | null>;
     isRecap: boolean;
     claim: DeliveryClaim;
     /** Presentation consumed this post's offer and makes later offers unnecessary. */
@@ -4331,16 +4543,35 @@ export class AgentMonitorRuntime {
       if (truncatedPostId !== undefined) {
         this.store.endPostResurfacing(sessionId, truncatedPostId);
       }
-      this.store.collapseNetForClaim(sessionId, candidates);
+      // A retraction can remove events while their delivery is reserved; the
+      // rest of the delivery was still surfaced.
+      const retained = this.store.retainedEventIds(
+        candidates.map((event) => event.id),
+      );
+      // Without the endpoint that was rendered, the older events of its `net`
+      // group were never shown, so the whole group stays pending.
+      const lostGroups = new Set(
+        candidates
+          .filter(
+            (event) =>
+              decision.renderedDiffs.has(event.id) && !retained.has(event.id),
+          )
+          .map(netCollapseGroupKey),
+      );
+      const stored = candidates.filter(
+        (event) =>
+          retained.has(event.id) && !lostGroups.has(netCollapseGroupKey(event)),
+      );
+      this.store.collapseNetForClaim(sessionId, stored, decision.renderedDiffs);
       this.store.markClaimed(
         sessionId,
-        candidates.map((event) => event.id),
+        stored.map((event) => event.id),
         claim.lifecycle,
       );
       if (decision.isRecap) this.store.updateSessionRecap(sessionId);
     });
     // Hook state is a derived file and cannot participate in the database transaction.
-    this.refreshHookState(sessionId);
+    this.refreshHookStateAfterCommit(sessionId);
   }
 
   /**
@@ -4373,12 +4604,9 @@ export class AgentMonitorRuntime {
       sessionId,
       deliveredIds,
     );
-    const perRecipientDiffs = this.store.perRecipientDiffsForSession(
-      sessionId,
-      deliveredIds,
-    );
+    const renderedDiffs = this.store.deliveryDiffs(sessionId, settledHigh);
     return delivered.map((event) =>
-      toDeliveryEventSummary(event, digests, perRecipientDiffs),
+      toDeliveryEventSummary(event, digests, renderedDiffs),
     );
   }
 
@@ -5354,6 +5582,7 @@ export class AgentMonitorRuntime {
                   workspacePath,
                   acquiredAtMs: pending.acquiredAtMs,
                   expectedSourceState: pending.expectedSourceState,
+                  precedingWork: pending.precedingWork,
                   ...(pending.result.nextState !== undefined
                     ? { nextSourceState: { value: pending.result.nextState } }
                     : {}),
@@ -5603,6 +5832,7 @@ export class AgentMonitorRuntime {
     if (!identity) return;
     let attempt;
     let expectedSourceState = '';
+    let precedingWork: PrecedingWork | undefined;
     try {
       const acquisition = this.acquireSourceAttempt(
         current,
@@ -5615,11 +5845,16 @@ export class AgentMonitorRuntime {
             current,
           ),
         () => {
-          const { sourceState } = this.store.getMonitorState(
+          const { sourceState, notifyState } = this.store.getMonitorState(
             monitor.id,
             workspacePath,
           );
           expectedSourceState = sourceStateToken(sourceState);
+          precedingWork = this.admittedWork(
+            monitor.id,
+            workspacePath,
+            notifyState,
+          );
           return (now) =>
             source.observe(watchConfig(current.frontmatter.watch), {
               previousState: sourceState,
@@ -5735,6 +5970,7 @@ export class AgentMonitorRuntime {
         result: observationResult,
         acquiredAtMs,
         expectedSourceState,
+        precedingWork,
         ...(ephemeralSessionId !== undefined ? { ephemeralSessionId } : {}),
       });
       this.reportNotifyEditFailure(
@@ -5764,6 +6000,7 @@ export class AgentMonitorRuntime {
           workspacePath,
           acquiredAtMs,
           expectedSourceState,
+          precedingWork,
           ...(observationResult.nextState !== undefined
             ? { nextSourceState: { value: observationResult.nextState } }
             : {}),
@@ -5871,10 +6108,7 @@ export class AgentMonitorRuntime {
           },
         };
       }
-      if (
-        retry.nextAttemptAt !== null &&
-        retry.nextAttemptAt.getTime() > now.getTime()
-      ) {
+      if (isBackingOff(retry, now)) {
         return {
           ...result,
           blocked: { kind: 'backoff', nextAttemptAt: retry.nextAttemptAt },
@@ -6217,6 +6451,11 @@ export class AgentMonitorRuntime {
       acquiredAtMs?: number | undefined;
       /** Immutable baseline captured before source code acquires the batch. */
       expectedSourceState: string;
+      /**
+       * Work admitted when a poll started. A watched batch omits it: the batch
+       * is observed as it is admitted, after everything already stored.
+       */
+      precedingWork?: PrecedingWork | undefined;
       nextSourceState?: { value: unknown };
       sourceOutcome?: 'rebaselined' | 'no-files-matched';
       /**
@@ -6289,11 +6528,31 @@ export class AgentMonitorRuntime {
         passedObservations,
         (observation) => observation.objectKey,
       );
+      const preceding =
+        options.precedingWork ??
+        this.admittedWork(
+          monitor.id,
+          options.workspacePath,
+          monitorState.notifyState,
+        );
       const dispatch = this.dispatchNotify(
         monitor,
-        admittedObservations,
+        admittedObservations.map((observation) =>
+          serializeObservation(
+            monitor,
+            observation,
+            now,
+            options.acquiredAtMs,
+            this.precedingObservationMs(
+              monitor.id,
+              options.workspacePath,
+              observation.objectKey ?? monitor.id,
+              preceding,
+            ),
+          ),
+        ),
         now,
-        monitorState.notifyState,
+        monitorState,
         options.acquiredAtMs,
         options.releaseHeldDebounce === true,
       );
@@ -6371,12 +6630,16 @@ export class AgentMonitorRuntime {
     ephemeralSessionId?: string,
     force = acc.force,
   ): Promise<void> {
-    const pending = this.store.getMonitorState(
+    const stored = this.store.getMonitorState(
       scope.monitorId,
       scope.workspacePath,
-    ).notifyState.pendingDebounce;
+    );
+    const { notifyState } = stored;
+    const pending = notifyState.pendingDebounce;
     if (
       monitor.frontmatter.notify?.strategy !== 'rollup' &&
+      // A deadline left behind by a clock step is capped by the flush below.
+      capNotifyDeadlines(monitor, stored, Date.now()) === notifyState &&
       (!pending || (!force && new Date(pending.dueAt) > now))
     )
       return;
@@ -6430,7 +6693,7 @@ export class AgentMonitorRuntime {
         monitor,
         [],
         now,
-        current.notifyState,
+        current,
         undefined,
         releaseHeldDebounce,
       );
@@ -6860,7 +7123,7 @@ export class AgentMonitorRuntime {
   /** Refresh projections only after the workspace's deterministic admission has settled. */
   private refreshWorkspaceSessions(workspacePath: string): void {
     for (const session of this.store.sessionsForWorkspace(workspacePath)) {
-      this.refreshHookState(session.id);
+      this.refreshHookStateAfterCommit(session.id);
     }
   }
 
@@ -6891,6 +7154,9 @@ export class AgentMonitorRuntime {
    * it is never driven twice. A source without `watch()` creates no factory:
    * only already-owned scopes reconcile here, and unowned polling state remains
    * untouched for the tick loop.
+   *
+   * If startup fails part-way, the watchers this call started are aborted and
+   * awaited before it rejects, because the caller gets no handle for them.
    *
    * Restart-safety: every accepted batch commits its associated source state.
    * Re-established watchers receive that baseline as previousState.
@@ -6928,6 +7194,14 @@ export class AgentMonitorRuntime {
 
     const controllers = new Map<string, AbortController>();
     const tasks: Promise<void>[] = [];
+    const stopStarted = async () => {
+      for (const controller of controllers.values()) controller.abort();
+      // Each watcher task releases its OWN active-watcher slot in its `finally`
+      // (token-guarded), so by the time every task settles the slots are freed
+      // without an unconditional delete here that could evict a newer watcher
+      // that re-established the id after this one exited.
+      await Promise.allSettled(tasks);
+    };
 
     for (const parsed of result.monitors) {
       try {
@@ -7083,9 +7357,15 @@ export class AgentMonitorRuntime {
           throw error;
         }
       } catch (error) {
-        if (!(error instanceof InvalidNotifyStateError)) throw error;
-        if (this.recordInvalidNotifyState(startup, error)) {
-          reportInvalidState(error.monitorId, error);
+        try {
+          if (!(error instanceof InvalidNotifyStateError)) throw error;
+          if (this.recordInvalidNotifyState(startup, error)) {
+            reportInvalidState(error.monitorId, error);
+          }
+        } catch (fatal) {
+          // The caller gets no handle, so nothing else could stop these.
+          await stopStarted();
+          throw fatal;
         }
       }
     }
@@ -7097,12 +7377,7 @@ export class AgentMonitorRuntime {
       stop: async () => {
         if (stopped) return;
         stopped = true;
-        for (const controller of controllers.values()) controller.abort();
-        // Each watcher task releases its OWN active-watcher slot in its `finally`
-        // (token-guarded), so by the time every task settles the slots are freed
-        // without an unconditional delete here that could evict a newer watcher
-        // that re-established the id after this one exited.
-        await Promise.allSettled(tasks);
+        await stopStarted();
       },
     };
   }
@@ -7344,6 +7619,28 @@ export class AgentMonitorRuntime {
     return this.store.status();
   }
 
+  /**
+   * Refresh hook state once the durable change it reflects has committed (002
+   * §8). The file is a projection a later refresh rebuilds, so a failure must
+   * not fail the operation or reach another session. It is reported as a
+   * process warning, once per session until the kind of failure changes.
+   */
+  private refreshHookStateAfterCommit(sessionId: string): void {
+    try {
+      this.refreshHookState(sessionId);
+      this.hookStateFailures.delete(sessionId);
+    } catch (error) {
+      // Messages can carry a different temporary file name on each attempt.
+      const kind = (error as NodeJS.ErrnoException).code ?? errorMessage(error);
+      if (this.hookStateFailures.get(sessionId) === kind) return;
+      this.hookStateFailures.set(sessionId, kind);
+      process.emitWarning(
+        `Hook state for session ${sessionId} was not refreshed: ${errorMessage(error)}`,
+        'AgentMonitorsHookStateWarning',
+      );
+    }
+  }
+
   refreshHookState(sessionId: string): SessionHookState {
     // Lease-aware pending (issue #300): a row reserved by an in-flight channel
     // push is not independently claimable, so it must not be advertised as
@@ -7401,15 +7698,24 @@ export class AgentMonitorRuntime {
     if (cadence.kind === 'cron') {
       const minute = schedulingDefaults.scheduleTickMs;
       const matches = cadence.legacy ? cronMatchesDate : monitorCronMatchesDate;
+      const minutesSinceAttempt =
+        lastAttemptMs === undefined
+          ? undefined
+          : Math.floor(nowMs / minute) - Math.floor(lastAttemptMs / minute);
       return {
+        // An attempt in the next minute can follow a small clock correction, so
+        // its minute is not repeated. A later one precedes a larger step back.
         due:
-          (lastAttemptMs === undefined ||
-            Math.floor(nowMs / minute) > Math.floor(lastAttemptMs / minute)) &&
+          (minutesSinceAttempt === undefined ||
+            minutesSinceAttempt > 0 ||
+            minutesSinceAttempt < -1) &&
           matches(cadence.cron, now, cadence.timezone),
       };
     }
     const nextDueMs =
-      lastAttemptMs === undefined || cadence.intervalMs === 0
+      lastAttemptMs === undefined ||
+      cadence.intervalMs === 0 ||
+      clockSteppedBackSince(lastAttemptMs, nowMs)
         ? nowMs
         : lastAttemptMs + cadence.intervalMs;
     return {
@@ -7465,6 +7771,8 @@ export class AgentMonitorRuntime {
     const snapshot = decide();
     if (!snapshot.schedule.due) return snapshot;
 
+    // Outside the transaction: the first identity read can spawn `ps` on macOS.
+    const reservation = createSourceReservation();
     const armed = db
       .transaction(() => {
         if (
@@ -7478,7 +7786,14 @@ export class AgentMonitorRuntime {
         if (!schedule.due) return { now, schedule };
         if (row?.dispatching) {
           // A stopped dispatcher may have entered the source before it stopped.
-          if (!sourceDispatcherIsAlive(row.dispatching, row.reservation)) {
+          if (
+            !sourceDispatcherIsAlive(
+              row.dispatching,
+              row.reservation,
+              row.attempted_at_ms,
+              now.getTime(),
+            )
+          )
             writeMonitorAcquisition(
               this.store,
               workspacePath,
@@ -7487,9 +7802,6 @@ export class AgentMonitorRuntime {
               now,
               null,
             );
-            if (row.reservation)
-              interruptedSourceStarts.delete(row.reservation);
-          }
           return {
             now,
             schedule: this.scheduleForMonitor(monitor, now, now.getTime()),
@@ -7497,7 +7809,6 @@ export class AgentMonitorRuntime {
         }
 
         const start = prepare();
-        const reservation = ulid();
         writeMonitorAcquisition(
           this.store,
           workspacePath,
@@ -7512,6 +7823,7 @@ export class AgentMonitorRuntime {
       .immediate();
     if (!armed) return undefined;
     if (!armed.start) return { now: armed.now, schedule: armed.schedule };
+    armedSourceStarts.add(armed.reservation);
 
     const cadence = this.cadenceForMonitor(monitor);
     const cron = cadence.kind === 'cron';
@@ -7550,9 +7862,9 @@ export class AgentMonitorRuntime {
     const settle = (attemptedAt?: Date) => {
       try {
         finish.immediate(attemptedAt);
-      } catch (error) {
-        interruptedSourceStarts.add(armed.reservation);
-        throw error;
+      } finally {
+        // If this write failed, the next check recovers the armed row.
+        armedSourceStarts.delete(armed.reservation);
       }
     };
     const dispatch = (parsed?: ParseOutcome): SourceAttempt<T> => {
@@ -7639,11 +7951,63 @@ export class AgentMonitorRuntime {
     })();
   }
 
+  /**
+   * Record what the monitor has already admitted, to order a later observation
+   * after it (002 §1.1.7). Read it under the writer lock before the source is
+   * called: work another process admits during a slow poll is not included, so
+   * that poll's older result keeps its own time.
+   */
+  private admittedWork(
+    monitorId: string,
+    workspacePath: string,
+    notifyState: NotifyRuntimeState,
+  ): PrecedingWork {
+    const heldMs = new Map<string, number>();
+    for (const envelope of [
+      ...(notifyState.pendingDebounce?.observations ?? []),
+      ...(notifyState.pendingRollup?.observations ?? []),
+      // A watched source can yield while earlier work waits for a retry.
+      ...this.store
+        .listMaterializationRetries({ monitorId, workspacePath })
+        .map((retry) => retry.envelope),
+    ]) {
+      const key = envelope.observation.objectKey ?? monitorId;
+      const observedMs = new Date(envelope.observedAt).getTime();
+      if (observedMs > (heldMs.get(key) ?? -Infinity))
+        heldMs.set(key, observedMs);
+    }
+    return { eventSequence: latestEventSequence(this.store), heldMs };
+  }
+
+  /** The latest observation time of one object in `preceding`. */
+  private precedingObservationMs(
+    monitorId: string,
+    workspacePath: string,
+    objectKey: string,
+    preceding: PrecedingWork,
+  ): number {
+    return Math.max(
+      preceding.heldMs.get(objectKey) ?? -Infinity,
+      latestObjectEventMs(
+        this.store,
+        monitorId,
+        workspacePath,
+        objectKey,
+        preceding.eventSequence,
+      ),
+    );
+  }
+
+  /**
+   * Decide what `arrived` and held observations emit now. `observedAt` and
+   * `acquiredAtMs` are the clock's own readings and drive every deadline; an
+   * envelope's `observedAt` only orders its event (002 §1.1.7).
+   */
   private dispatchNotify(
     monitor: MonitorDefinition,
-    observations: Observation[],
+    arrived: StoredObservationEnvelope[],
     observedAt: Date,
-    state: NotifyRuntimeState,
+    stored: Pick<MonitorRuntimeState, 'notifyState' | 'lastObservationAt'>,
     acquiredAtMs?: number,
     releaseHeldDebounce = false,
   ): NotifyDispatchResult {
@@ -7654,7 +8018,9 @@ export class AgentMonitorRuntime {
     // refusal, so if an escalation later in this dispatch flushes the batch,
     // the refusal's place moves to just after them (002 §2).
     let refusedBehindHeld: { refusal: NotHeldObservation; held: number }[] = [];
-    const nextState: NotifyRuntimeState = { ...state };
+    const nextState: NotifyRuntimeState = {
+      ...capNotifyDeadlines(monitor, stored, Date.now()),
+    };
 
     // Scheduled-rollup Pace mode (002 §4.4). A `rollup` monitor accumulates
     // every observation in durable `notifyState.pendingRollup` and delivers
@@ -7665,13 +8031,7 @@ export class AgentMonitorRuntime {
     // Effective edits drain captured holds atomically before this dispatcher
     // runs. Dispatch never owns cancellation of a different strategy's work.
     if (monitor.frontmatter.notify?.strategy === 'rollup') {
-      return this.dispatchRollup(
-        monitor,
-        observations,
-        observedAt,
-        nextState,
-        acquiredAtMs,
-      );
+      return this.dispatchRollup(monitor, arrived, observedAt, nextState);
     }
 
     if (nextState.pendingDebounce) {
@@ -7686,13 +8046,25 @@ export class AgentMonitorRuntime {
       }
     }
 
-    for (const observation of observations) {
-      const envelope = serializeObservation(
-        monitor,
-        observation,
-        observedAt,
-        acquiredAtMs,
+    // Release the whole held batch ahead of its deadline, so nothing newer is
+    // emitted before it (002 §4.1). The batch keeps arrival order, so a refusal
+    // made while `held` observations were waiting belongs right after those
+    // `held` envelopes and before the newer ones held after it.
+    const releaseBatch = () => {
+      if (!nextState.pendingDebounce) return;
+      for (const { refusal, held } of refusedBehindHeld) {
+        refusal.emittedBefore = emitted.length + held;
+      }
+      refusedBehindHeld = [];
+      emitted.push(
+        ...nextState.pendingDebounce.observations.map(
+          hydrateStoredObservationEnvelope,
+        ),
       );
+      delete nextState.pendingDebounce;
+    };
+
+    for (const envelope of arrived) {
       // Notify timing is evaluated against the observation's *effective*
       // urgency (salience clamped into the monitor's band), not the monitor's
       // base urgency — so a source can escalate a single observation onto the
@@ -7712,27 +8084,17 @@ export class AgentMonitorRuntime {
       // Whole-batch early flush (002 §4.1): an escalated observation landing in
       // a held debounce batch flushes the ENTIRE batch — the already-held
       // observations plus this one — immediately, rather than splitting the
-      // batch (splitting risks ordering confusion). This is the only path that
-      // can short-circuit a settling debounce window before its `dueAt`.
+      // batch (splitting risks ordering confusion).
       if (isEscalated && nextState.pendingDebounce) {
-        // The flushed batch keeps arrival order, so a refusal made while `held`
-        // observations were waiting belongs right after those `held` flushed
-        // envelopes and before the newer ones held after it.
-        for (const { refusal, held } of refusedBehindHeld) {
-          refusal.emittedBefore = emitted.length + held;
-        }
-        refusedBehindHeld = [];
-        emitted.push(
-          ...nextState.pendingDebounce.observations.map(
-            hydrateStoredObservationEnvelope,
-          ),
-          envelope,
-        );
-        delete nextState.pendingDebounce;
+        releaseBatch();
+        emitted.push(envelope);
         continue;
       }
 
+      // An immediate observation cannot overtake older held work (002 §4.1,
+      // issue #883): the held batch would materialize later with older state.
       if (!notify) {
+        releaseBatch();
         emitted.push(envelope);
         continue;
       }
@@ -7767,7 +8129,7 @@ export class AgentMonitorRuntime {
       const notHeldMessage = notHeldReason(envelope, 'debounce');
       if (notHeldMessage !== undefined) {
         const refusal: NotHeldObservation = {
-          observation,
+          observation: envelope.observation,
           message: notHeldMessage,
           emittedBefore: emitted.length,
         };
@@ -7807,19 +8169,8 @@ export class AgentMonitorRuntime {
 
     // Forced release (issue #801): the batch this dispatch built or extended
     // materializes now rather than at `dueAt`, exactly as the escalation flush
-    // above would release it. A refusal made while observations were held
-    // keeps its place right after them.
-    if (releaseHeldDebounce && nextState.pendingDebounce) {
-      for (const { refusal, held } of refusedBehindHeld) {
-        refusal.emittedBefore = emitted.length + held;
-      }
-      emitted.push(
-        ...nextState.pendingDebounce.observations.map(
-          hydrateStoredObservationEnvelope,
-        ),
-      );
-      delete nextState.pendingDebounce;
-    }
+    // above would release it.
+    if (releaseHeldDebounce) releaseBatch();
 
     return { emitted, nextState, notHeld };
   }
@@ -7848,10 +8199,9 @@ export class AgentMonitorRuntime {
    */
   private dispatchRollup(
     monitor: MonitorDefinition,
-    observations: Observation[],
+    arrived: StoredObservationEnvelope[],
     observedAt: Date,
     nextState: NotifyRuntimeState,
-    acquiredAtMs?: number,
   ): NotifyDispatchResult {
     const notify = monitor.frontmatter.notify;
     // Defensive: this method is only reached for rollup monitors, but narrow
@@ -7866,9 +8216,6 @@ export class AgentMonitorRuntime {
     // new observations.
     const held = (nextState.pendingRollup?.observations ?? []).map(
       hydrateStoredObservationEnvelope,
-    );
-    const arrived = observations.map((observation) =>
-      serializeObservation(monitor, observation, observedAt, acquiredAtMs),
     );
 
     // 2. Evaluate the delivery window with a once-per-minute deduplication
@@ -7964,7 +8311,15 @@ export class AgentMonitorRuntime {
     // the derived facts computed at the injected `now`) into a stable, diffable
     // artifact, and diff THAT artifact — never the raw source. The injected
     // `now` is the tick clock (`observedAt`); no ambient `Date.now()` is read.
-    const shaped = shapeObservation(input.observation, input.observedAt, {
+    // An `observedAt` moved up after a clock step can pass the acquisition, which
+    // then is the clock's own reading (002 §1.1.7).
+    const now = new Date(
+      Math.min(
+        input.observedAt.getTime(),
+        input.acquiredAtMs ?? input.observedAt.getTime(),
+      ),
+    );
+    const shaped = shapeObservation(input.observation, now, {
       shape: input.monitor.frontmatter.shape,
       payload: input.monitor.frontmatter.payload,
     });

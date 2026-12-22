@@ -48,8 +48,9 @@ function parseScope(scope?: string): Record<string, string> | undefined {
     .map((segment) => segment.trim())
     .filter(Boolean)
     .map((segment) => {
-      const [key, value] = segment.split('=');
-      return [key?.trim(), value?.trim()] as const;
+      // The value may itself contain `=`, as a URL or command line can.
+      const [key, ...value] = segment.split('=');
+      return [key?.trim(), value.join('=').trim()] as const;
     })
     .filter(([key, value]) => key && value) as [string, string][];
   return Object.fromEntries(entries);

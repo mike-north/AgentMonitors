@@ -151,7 +151,7 @@ describe('session registration and end are judged by the daemon', () => {
     const raw = new Database(file);
     restoreVersionSevenDatabase(raw);
     raw.exec(`
-      UPDATE agent_sessions SET dormant_at = 5000;
+      UPDATE agent_sessions SET dormant_at = 5;
       ALTER TABLE agent_sessions DROP COLUMN registered_at;
       ALTER TABLE agent_sessions DROP COLUMN closed_at;
       ALTER TABLE agent_sessions DROP COLUMN host_process_kind;
@@ -168,6 +168,10 @@ describe('session registration and end are judged by the daemon', () => {
     store.touchSession(session.id);
     expect(store.getSessionById(session.id).status).toBe('dormant');
     expect(store.getSessionById(session.id).endedAt).toEqual(new Date(5_000));
+    // A registration that predates the end leaves it in force.
+    expect(
+      store.openSession({ ...input, registeredAt: new Date(4_000) }).status,
+    ).toBe('dormant');
     // A genuine resume registers after the end and still reopens it.
     const resumed = store.openSession({
       ...input,

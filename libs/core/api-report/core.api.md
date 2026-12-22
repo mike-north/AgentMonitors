@@ -318,6 +318,8 @@ export interface DeliveryEventSummary {
     body: string;
     // (undocumented)
     createdAt: string;
+    currentValue?: string;
+    currentValueTruncated?: boolean;
     diffText?: string;
     // (undocumented)
     eventId: string;
@@ -417,6 +419,11 @@ export interface DoctorMonitorRollup {
     materializationRetries?: MaterializationRetrySummary;
     neverObserved: boolean;
     nextDueAt?: Date;
+    pollLimit?: {
+        intervalMs: number;
+        pollMs: number;
+        effectiveMs: number;
+    };
     sourceHealth?: SourceHealthProblem;
     // (undocumented)
     sourceName: string;
@@ -425,6 +432,7 @@ export interface DoctorMonitorRollup {
     urgency: Urgency;
     valid: boolean;
     validationError?: string;
+    warnings?: string[];
 }
 
 // @public
@@ -439,6 +447,7 @@ export interface DoctorReportInput {
     historyLimit?: number;
     monitorsDir: string;
     now?: Date;
+    pollMs?: number;
     workspacePath: string;
 }
 
@@ -1020,6 +1029,7 @@ export interface MonitorDefinition {
     frontmatter: MonitorFrontmatter;
     id: string;
     instructions: string;
+    unknownKeys?: string[];
 }
 
 // @public (undocumented)
@@ -1365,6 +1375,9 @@ export const monitorFrontmatterSchema: z.ZodPipe<z.ZodObject<{
     } | undefined;
 }>>;
 
+// @public
+export function monitorKeyWarnings(monitor: MonitorDefinition, source?: Pick<ObservationSource, 'name' | 'scopeSchema'>): string[];
+
 // @public (undocumented)
 export interface MonitorRuntimeState {
     // (undocumented)
@@ -1416,6 +1429,7 @@ export type NotifyStrategy = 'debounce' | 'throttle' | 'rollup';
 export interface Observation {
     body?: string;
     changeKind?: ChangeKind;
+    health?: 'failing' | 'recovered';
     objectKey?: string;
     payload?: unknown;
     queryScope?: Record<string, string | string[]>;
@@ -1538,6 +1552,9 @@ export interface ParseError {
     // (undocumented)
     ok: false;
 }
+
+// @public
+export function parseJsonExactIntegers(text: string): unknown;
 
 // @public
 export function parseKeyedCollectionConfig(changeDetection: unknown): KeyedCollectionConfig | undefined;
@@ -1791,13 +1808,15 @@ export class RuntimeStore {
     closeSession(sessionId: string, options?: {
         expired?: boolean;
     }): AgentSessionRecord;
-    collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[]): MonitorEventRecord[];
+    collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[], renderedDiffs?: ReadonlyMap<string, string | null>): MonitorEventRecord[];
     // @internal
     completeMaterializationRetry(id: string, input: Omit<MonitorEventRecord, 'id'>, baseline?: {
         previousContent: string | null;
     }, options?: {
         restrictToSessionId?: string;
     }): MonitorEventRecord;
+    // @internal
+    deliveryDiffs(sessionId: string, candidates: MonitorEventRecord[]): Map<string, string | null>;
     // @internal
     discardRetiredVerifyArtifactRetry(id: string): boolean;
     // @internal
@@ -1932,6 +1951,8 @@ export class RuntimeStore {
         objectKey: string;
         registeredAt: Date;
     }): VerifyArtifactRecord;
+    // @internal
+    retainedEventIds(eventIds: string[]): Set<string>;
     retractObjectEvents(input: {
         workspacePath?: string | null;
         monitorId: string;
@@ -2002,7 +2023,7 @@ export class RuntimeStore {
     touchSession(sessionId: string): void;
     touchSessionOnRead(sessionId: string): void;
     // @internal
-    unreadEventIdsForSession(sessionId: string): string[];
+    unacknowledgedEventIdsForSession(sessionId: string): string[];
     unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high', workspacePath?: string): MonitorEventRecord[];
     // @internal
     unretainedObservationMonitorIds(workspacePath: string): string[];

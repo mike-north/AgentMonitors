@@ -94,6 +94,55 @@ function onArm(store: RuntimeStore, callback: () => void): void {
 const everyMinute = "cadence:\n  cron: '* * * * *'\n";
 const noon = "cadence:\n  cron: '0 12 * * *'\n";
 
+describe('doctor report under a slower poll loop', () => {
+  const report = async (
+    source: Partial<ObservationSource>,
+    interval = '5s',
+  ) => {
+    define('fast', '', `cadence:\n  interval: ${interval}\n`);
+    const { runtime } = open(source);
+    await runtime.tick(monitors, workspace);
+    const [rollup] = (
+      await runtime.doctorReport({
+        monitorsDir: monitors,
+        workspacePath: workspace,
+        pollMs: 30_000,
+      })
+    ).monitors;
+    return rollup;
+  };
+
+  it('reports the poll interval as the effective cadence', async () => {
+    expect(await report({})).toMatchObject({
+      pollLimit: { intervalMs: 5_000, pollMs: 30_000, effectiveMs: 30_000 },
+      due: false,
+      nextDueAt: new Date('2026-06-01T12:01:25Z'),
+    });
+  });
+
+  it('rounds an interval that is not a whole number of polls up', async () => {
+    expect(await report({}, '45s')).toMatchObject({
+      pollLimit: { intervalMs: 45_000, pollMs: 30_000, effectiveMs: 60_000 },
+      due: false,
+      nextDueAt: new Date('2026-06-01T12:01:55Z'),
+    });
+  });
+
+  it('says nothing when the poll divides the interval', async () => {
+    const rollup = await report({}, '60s');
+    expect(rollup?.pollLimit).toBeUndefined();
+    expect(rollup?.nextDueAt).toEqual(new Date('2026-06-01T12:01:55Z'));
+  });
+
+  it('leaves a watching source on its own cadence', async () => {
+    const rollup = await report({
+      watch: vi.fn(),
+    });
+    expect(rollup?.pollLimit).toBeUndefined();
+    expect(rollup?.nextDueAt).toEqual(new Date('2026-06-01T12:01:00Z'));
+  });
+});
+
 describe('durable monitor cadence', () => {
   it('dispatches the due poll when an unchanged rescan completes during its definition read', async () => {
     define('hourly', '', 'cadence:\n  interval: 1h\n');

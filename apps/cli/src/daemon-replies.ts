@@ -40,8 +40,10 @@ export interface DaemonStatusResult extends RuntimeStatus {
   /** Process answering the request and its configured reap window (0 disables it). */
   pid?: number;
   reapAfterMs?: number;
-  /** Workspace the daemon observes for; absent from older daemons. */
+  /** Workspace the daemon's observation loop serves. */
   workspacePath?: string;
+  /** Database the daemon opened at startup. */
+  dbPath?: string;
 }
 
 /** @internal */
@@ -56,6 +58,7 @@ export const statusReply: z.ZodType<DaemonStatusResult> = z.looseObject({
   pid: z.number().exactOptional(),
   reapAfterMs: z.number().exactOptional(),
   workspacePath: z.string().exactOptional(),
+  dbPath: z.string().exactOptional(),
 });
 
 /** @internal */
@@ -176,6 +179,8 @@ export const deliveryEventReply: z.ZodType<DeliveryEventSummary> =
     body: z.string(),
     objectDetail: z.string().exactOptional(),
     diffText: z.string().exactOptional(),
+    currentValue: z.string().exactOptional(),
+    currentValueTruncated: z.boolean().exactOptional(),
     wakeOnDelivery: z.boolean().exactOptional(),
   });
 /** @internal */
@@ -499,6 +504,13 @@ export const doctorReply: z.ZodType<DoctorWireReport> = z.looseObject({
         due: z.boolean(),
         nextDueAt: timestamp.exactOptional(),
         cadence: z.string(),
+        pollLimit: z
+          .looseObject({
+            intervalMs: z.number(),
+            pollMs: z.number(),
+            effectiveMs: z.number(),
+          })
+          .exactOptional(),
         lastEventAt: timestamp.exactOptional(),
         delivery: deliveryCounts,
         filePath: z.string().exactOptional(),

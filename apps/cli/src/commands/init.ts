@@ -11,6 +11,10 @@ import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
 import { validateCommand } from './validate.js';
 import { describeSharedStoreEvents } from '../shared-store-report.js';
+import {
+  describePreEnableDaemon,
+  findPreEnableDaemon,
+} from '../pre-enable-daemon.js';
 
 const yaml = String.raw;
 const md = String.raw;
@@ -837,17 +841,17 @@ This monitor fires on a schedule. Review and take appropriate action.
 
   'incoming-changes': yaml`
 ---
-name: Spec changes from upstream
+name: Committed file changes
 watch:
   type: incoming-changes
   paths:
-    - 'docs/specs/**'
-  branch: main
+    - 'path/to/watch/**' # replace with the paths you depend on
+  # branch: <name>  # optional; omit to follow whatever is checked out (HEAD)
 urgency: normal
 ---
 
-The spec documents changed in the latest pull. Summarize what changed and
-whether it affects what I'm currently working on.
+Watched files changed in git (a pull, merge, commit, reset or checkout).
+Summarize what changed and whether it affects what I'm currently working on.
 `.trimStart(),
 };
 
@@ -1385,6 +1389,11 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     }
   }
 
+  // Enabling moves this workspace's commands to a per-workspace socket, so a
+  // daemon already running for it would otherwise be left behind.
+  const stray = await findPreEnableDaemon(cwd);
+  if (stray) console.log(describePreEnableDaemon(stray));
+
   const nothingChanged =
     enableStatus === 'already-enabled' &&
     gitignoreStatus === 'present' &&
@@ -1570,6 +1579,10 @@ export const initCommand = new Command('init')
       if (name !== undefined) {
         if (options.host)
           throw new Error('--host is only supported for project bootstrap');
+        if (options.enableOnly)
+          throw new Error(
+            '--enable-only is only supported for project bootstrap',
+          );
         // `urgency`/`globs`/`name` are all built conditionally (not `field:
         // value ?? undefined`) because `exactOptionalPropertyTypes` treats an
         // explicit `undefined` value differently from an absent key.

@@ -74,7 +74,7 @@ The other safe option is to write generated notes outside the watched tree entir
 
 > **Why `high`:** only a `high`-urgency change is delivered mid-session with its content. A `normal`
 > (the scaffold default) change sends just a generic reminder that changes are pending, at the next
-> turn boundary. A `low` change sends the same reminder once the agent is idle.
+> turn boundary. A `low` change sends nothing on an ordinary turn and appears only in a recap.
 
 Validate:
 

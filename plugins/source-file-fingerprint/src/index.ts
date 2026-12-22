@@ -126,40 +126,25 @@ export function isNotFoundError(err: unknown): boolean {
 }
 
 /**
- * True if the path exists, false if it is confirmed gone. Rethrows on any other
- * `stat` failure so an ambiguous error surfaces rather than silently becoming a
- * spurious `deleted` observation.
+ * What `filePath` holds, following symlinks. Only a regular `file` is sampled:
+ * a directory (including one reached through a symlink, which glob's
+ * `lstat`-based `nodir` lets through, issue #377) cannot be read, a socket fails
+ * the read, and a FIFO blocks it. `missing` covers a dangling or looping symlink
+ * and a name that is not valid UTF-8, which glob can only return lossily. Any
+ * other `stat` failure (`EACCES`, `EPERM`, transient IO) is rethrown so it never
+ * becomes a spurious `deleted` observation.
  */
-async function fileExists(filePath: string): Promise<boolean> {
+async function entryKind(
+  filePath: string,
+): Promise<'file' | 'other' | 'missing'> {
   try {
-    await stat(filePath);
-    return true;
+    return (await stat(filePath)).isFile() ? 'file' : 'other';
   } catch (err) {
-    if (isNotFoundError(err)) {
-      return false;
-    }
-    throw err;
-  }
-}
-
-/**
- * True if `filePath` resolves — following symlinks — to a directory. Catches
- * the case `nodir: true` on `globSync` cannot: glob's `nodir` filter is
- * `lstat`-based, so a symlink whose target is a directory still reports as a
- * symlink (not a directory) and passes the filter unfiltered. `stat` (unlike
- * `lstat`) follows the symlink to its real target, so a matched entry that is
- * really a directory is caught here before `sampleFile` would `readFile` it and
- * crash with `EISDIR` (issue #377). A path that vanished between glob and
- * this check is treated as "not a directory" — `sampleFile` will surface the
- * more specific error for that race.
- */
-async function isDirectory(filePath: string): Promise<boolean> {
-  try {
-    const stats = await stat(filePath);
-    return stats.isDirectory();
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      return false;
+    if (
+      isNotFoundError(err) ||
+      (err as NodeJS.ErrnoException).code === 'ELOOP'
+    ) {
+      return 'missing';
     }
     throw err;
   }
@@ -336,7 +321,7 @@ function resolveGlobCwd(
  * natural reading of the pattern. This is a cheap first pass, not a complete
  * filter: `nodir` is `lstat`-based, so a symlink whose target is a directory
  * still passes through here and must be caught separately (see
- * `isDirectory`) before the observe loop hashes it and crashes with `EISDIR`
+ * `entryKind`) before the observe loop hashes it and crashes with `EISDIR`
  * (issue #377).
  */
 function expandGlob(pattern: string, cwd: string | undefined): string[] {
@@ -388,13 +373,16 @@ export async function observeFileFingerprint(
   }
 
   const currentHashes = new Map<string, string>();
+  // Matched entries that cannot be read as a file. A tracked one is `deleted`.
+  const unreadable = new Set<string>();
   for (const pattern of globs) {
     const files = expandGlob(pattern, globCwd);
     onProgress();
     for (const filePath of files) {
       if (ignoredFiles.has(filePath)) continue;
       if (currentHashes.has(filePath)) continue;
-      if (await isDirectory(filePath)) {
+      if ((await entryKind(filePath)) !== 'file') {
+        unreadable.add(filePath);
         onProgress();
         continue;
       }
@@ -417,16 +405,17 @@ export async function observeFileFingerprint(
     }
   }
 
-  // Previously-tracked files no longer matched: deleted (gone from disk) vs
-  // descoped (still on disk, but the globs no longer match it).
+  // Previously-tracked files not sampled: deleted (no longer readable as a
+  // file) vs descoped (still a file, but the globs no longer match it).
   if (!isBaseline) {
     for (const [filePath, previousHash] of Object.entries(
       previous.fingerprints,
     )) {
       if (currentHashes.has(filePath)) continue;
-      const changeKind: 'deleted' | 'descoped' = (await fileExists(filePath))
-        ? 'descoped'
-        : 'deleted';
+      const changeKind: 'deleted' | 'descoped' =
+        !unreadable.has(filePath) && (await entryKind(filePath)) === 'file'
+          ? 'descoped'
+          : 'deleted';
       onProgress();
       observations.push(
         buildAbsentObservation(filePath, changeKind, previousHash),
@@ -445,7 +434,7 @@ export async function observeFileFingerprint(
 
 /**
  * Whether a monitor's `watch` scope currently matches at least one file, under
- * the same `cwd`, `ignore` and directory rules as observation. No file is read,
+ * the same `cwd`, `ignore` and regular-file rules as observation. No file is read,
  * so authoring checks can ask this without sampling the matched set.
  * @param config - The monitor's `watch` scope, as for `observe()`.
  * @param workspacePath - The workspace root relative globs resolve against.
@@ -462,7 +451,8 @@ export async function hasFileFingerprintMatches(
   );
   for (const pattern of globs) {
     for (const filePath of expandGlob(pattern, globCwd)) {
-      if (!ignored.has(filePath) && !(await isDirectory(filePath))) return true;
+      if (ignored.has(filePath)) continue;
+      if ((await entryKind(filePath)) === 'file') return true;
     }
   }
   return false;

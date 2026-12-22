@@ -45,6 +45,9 @@ import { doctorTestEnv } from './doctor-environment.test-support.js';
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 const execute = promisify(execFile);
+// Most cases start several CLI processes, each bounded at 30 s. The test budget
+// stays above that bound, so a slow process fails with its own output (004 §2.9).
+vi.setConfig({ testTimeout: 60_000 });
 const MONITOR = 'watcher';
 
 let root: string;

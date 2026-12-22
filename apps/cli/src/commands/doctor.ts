@@ -427,17 +427,22 @@ function buildChecks(
         (duplicate) => `${duplicate.id}: duplicate monitor id`,
       ),
     ];
+    const warnings = report.monitors.flatMap((monitor) =>
+      (monitor.warnings ?? []).map((warning) => `${monitor.id}: ${warning}`),
+    );
+    const warningDetail =
+      warnings.length > 0 ? ` Warnings: ${warnings.join('; ')}` : '';
     checks.push(
       problemIds.length === 0
         ? {
             name: 'monitors-valid',
             status: 'pass',
-            detail: `All ${String(report.monitors.length)} monitor(s) validate.`,
+            detail: `All ${String(report.monitors.length)} monitor(s) validate.${warningDetail}`,
           }
         : {
             name: 'monitors-valid',
             status: 'fail',
-            detail: `${String(problemIds.length)} monitor(s) failed validation: ${problemIds.join(', ')}. ${problemDetails.join('; ')}`,
+            detail: `${String(problemIds.length)} monitor(s) failed validation: ${problemIds.join(', ')}. ${problemDetails.join('; ')}${warningDetail}`,
             remediation: `Run \`agentmonitors validate ${report.monitorsDir}\` and fix the reported errors.`,
           },
     );
@@ -1327,6 +1332,7 @@ function toJson(
       urgency: monitor.urgency,
       valid: monitor.valid,
       validationError: monitor.validationError ?? null,
+      warnings: monitor.warnings ?? [],
       lastObservedAt: monitor.lastObservedAt
         ? monitor.lastObservedAt.toISOString()
         : null,

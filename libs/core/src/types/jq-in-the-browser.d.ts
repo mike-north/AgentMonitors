@@ -13,7 +13,9 @@ declare module 'jq-in-the-browser' {
    * @param expression - A jq filter expression.
    * @returns A function that evaluates the compiled filter against an input.
    */
-  export default function jqInTheBrowser(
-    expression: string,
-  ): (input: unknown) => unknown;
+  type CompileJq = (expression: string) => (input: unknown) => unknown;
+
+  /** The factory, or the CommonJS exports object that holds it. */
+  const jqModule: CompileJq | { default: CompileJq };
+  export default jqModule;
 }

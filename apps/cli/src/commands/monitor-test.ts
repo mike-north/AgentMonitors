@@ -133,16 +133,22 @@ function displayObservationError(value: unknown): string | undefined {
     : line || undefined;
 }
 
+/**
+ * A reader that stops early (`monitor test … | head`) closes the pipe, and the
+ * next write fails asynchronously with `EPIPE`. Drop that output instead of
+ * crashing; the dry-run still finishes, so a source child is not orphaned.
+ */
+function ignoreClosedPipe(error: NodeJS.ErrnoException): void {
+  if (error.code !== 'EPIPE') throw error;
+}
+
 /** History's human view includes the failure reason already present in its audit row. */
-function formatHistoryText(
-  record: ObservationHistoryRecord,
-  timestamp = String(record.createdAt),
-): string {
+function formatHistoryText(record: ObservationHistoryRecord): string {
   const error =
     record.result === 'errored'
       ? displayObservationError(record.observationData['error'])
       : undefined;
-  return `${timestamp}  ${record.result.padEnd(10)}  ${record.monitorId}  (${record.sourceName})${error ? `  ${error}` : ''}`;
+  return `${record.createdAt.toISOString()}  ${record.result.padEnd(10)}  ${record.monitorId}  (${record.sourceName})${error ? `  ${error}` : ''}`;
 }
 
 function printExplainText(report: MonitorExplainReport): void {
@@ -405,6 +411,7 @@ function reportNoFilesMatched(
  */
 function printApiPollBaselineSummary(
   baselineState: unknown,
+  scope: Record<string, unknown>,
   json: boolean,
 ): void {
   if (json) return; // JSON output is handled by the caller via printJsonResult
@@ -420,8 +427,15 @@ function printApiPollBaselineSummary(
   if (status === null) return;
   // Use Buffer.byteLength for the UTF-8 byte count, not body.length (which is
   // UTF-16 code units and would undercount multi-byte characters). Issue #153.
+  // The `status-code` strategy never reads the body (003 §4.2), so the empty
+  // string in its state is not a measured size.
+  const detection = scope['change-detection'] as
+    | { strategy?: unknown }
+    | undefined;
   const sizeStr =
-    body !== null ? ` (${String(Buffer.byteLength(body, 'utf8'))} bytes)` : '';
+    body !== null && detection?.strategy !== 'status-code'
+      ? ` (${String(Buffer.byteLength(body, 'utf8'))} bytes)`
+      : '';
   console.log(`  HTTP ${String(status)}${sizeStr}`);
 }
 
@@ -443,7 +457,7 @@ async function handleStatefulSource(
     // so authors can spot bad URLs before they silently baseline on error
     // responses. Issue #153 (item 5).
     if (source.name === 'api-poll') {
-      printApiPollBaselineSummary(context.previousState, json);
+      printApiPollBaselineSummary(context.previousState, scope, json);
     }
     console.log(
       'Running a second observation to demonstrate change detection...\n',
@@ -509,6 +523,8 @@ monitorTestCommand
       .default('text'),
   )
   .action(async (pathArg: string, options: { format: string }) => {
+    process.stdout.on('error', ignoreClosedPipe);
+    process.stderr.on('error', ignoreClosedPipe);
     const json = options.format === 'json';
 
     const filePath = resolveMonitorFile(pathArg, json);
@@ -963,9 +979,7 @@ const monitorHistoryCommand = monitorTestCommand
           return;
         }
         for (const record of records) {
-          console.log(
-            formatHistoryText(record, record.createdAt.toISOString()),
-          );
+          console.log(formatHistoryText(record));
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
