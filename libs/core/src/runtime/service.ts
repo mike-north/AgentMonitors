@@ -2474,6 +2474,9 @@ export class AgentMonitorRuntime {
           workspacePath,
           notify,
           persistent?.filePath,
+          // A tick can take over admission while this read waits. That does not
+          // make the definition invalid, and a report admits nothing.
+          { acceptSuperseded: true },
         ));
       } catch (error) {
         // A competing admitted path is a definition barrier, not a failed
@@ -4821,6 +4824,7 @@ export class AgentMonitorRuntime {
     id: string,
     workspacePath: string,
     candidatePath?: string,
+    options: { acceptSuperseded?: boolean } = {},
   ): DefinitionRead | Promise<DefinitionRead> {
     const scope = { workspacePath, monitorId: id };
     const candidateError = (candidate: ParseOutcome | undefined) =>
@@ -4869,18 +4873,19 @@ export class AgentMonitorRuntime {
     }
     return (async () => {
       const revision = this.admission.definitionRevision(scope);
+      const superseded = () =>
+        !options.acceptSuperseded &&
+        revision !== this.admission.definitionRevision(scope);
       const candidate = candidatePath
         ? await files.parse(candidatePath, workspacePath)
         : undefined;
-      if (revision !== this.admission.definitionRevision(scope))
-        return SUPERSEDED_DEFINITION;
+      if (superseded()) return SUPERSEDED_DEFINITION;
       const wrongId = candidateError(candidate);
       if (wrongId) return wrongId;
       const admittedPath = this.admission.currentPath(scope);
       if (!admittedPath || admittedPath === candidatePath) return candidate;
       const parsed = await files.parse(admittedPath, workspacePath);
-      if (revision !== this.admission.definitionRevision(scope))
-        return SUPERSEDED_DEFINITION;
+      if (superseded()) return SUPERSEDED_DEFINITION;
       const current = select(candidate, parsed, admittedPath);
       const selected =
         candidate?.ok &&
@@ -4888,9 +4893,7 @@ export class AgentMonitorRuntime {
         (await files.stat(admittedPath, workspacePath)) === 'absent'
           ? candidate
           : current;
-      return revision === this.admission.definitionRevision(scope)
-        ? selected
-        : SUPERSEDED_DEFINITION;
+      return superseded() ? SUPERSEDED_DEFINITION : selected;
     })();
   }
 
@@ -4930,6 +4933,7 @@ export class AgentMonitorRuntime {
     workspacePath: string,
     held: NotifyRuntimeState,
     candidatePath?: string,
+    options: { acceptSuperseded?: boolean } = {},
   ): Promise<{
     captured: ReturnType<typeof capturedNotifyRoute>;
     current: DefinitionRead;
@@ -4942,6 +4946,7 @@ export class AgentMonitorRuntime {
       id,
       workspacePath,
       candidatePath ?? captured.filePath,
+      options,
     );
     return { captured, current };
   }

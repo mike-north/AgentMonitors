@@ -3763,6 +3763,9 @@ If the scan finds a second valid same-id file, both reports retain the accepted
 count and classify that ambiguity as `definition-rejected`; neither report aborts.
 The next tick still refuses the ambiguity and retains its held work. Other errors
 from reading the current definition propagate normally.
+A tick can overlap either report in the daemon. The report **MUST NOT** hold a query open while it
+waits for a definition, since that fails the tick's writes, and a tick that takes over the monitor's
+admission meanwhile does not make its definition `definition-rejected`.
 Both report methods expose the first known prerequisite as `releaseBarrier`:
 
 | Value                 | Derivation and remedy                                                                                                                                                                                                                         |
