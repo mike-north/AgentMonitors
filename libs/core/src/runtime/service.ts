@@ -716,6 +716,12 @@ function recipientSummary(
 }
 
 /**
+ * Sources whose snapshot is the observed value itself, so a `high` delivery
+ * with no diff can show it (002 §9.1).
+ */
+const VALUE_FALLBACK_SOURCES = new Set(['command-poll', 'api-poll']);
+
+/**
  * Map a delivered {@link MonitorEventRecord} into the {@link DeliveryEventSummary}
  * a transport receives. Kept in one place so the claim path and the delivery
  * preview (issue #299) emit byte-identical event summaries.
@@ -758,6 +764,12 @@ function toDeliveryEventSummary(
     // it before rendering (issue #436). Prefer `undefined` over `null` on the
     // delivery summary (optional-field convention), so omit it for a null diff.
     ...(diffText ? { diffText } : {}),
+    ...(!diffText &&
+    event.urgency === 'high' &&
+    VALUE_FALLBACK_SOURCES.has(event.sourceName) &&
+    event.snapshotText !== null
+      ? { currentValue: event.snapshotText }
+      : {}),
   };
 }
 
@@ -3485,7 +3497,8 @@ export class AgentMonitorRuntime {
 
   /**
    * Acknowledge events for a session. Omitting `eventIds` acknowledges every
-   * unread event for the session **except all rows** currently leased by an
+   * unacknowledged event for the session, including net-suppressed and
+   * Interpret-suppressed ones, **except all rows** currently leased by an
    * outstanding delivery reservation (issue #300) — `reservedEventIds`
    * returns every candidate held by every live reservation for this session,
    * so more than one row can be excluded at once. Those rows are left unread
@@ -3510,7 +3523,7 @@ export class AgentMonitorRuntime {
       // it actually saw and is NOT filtered here.
       const reserved = this.reservations.reservedEventIds(sessionId);
       ids = this.store
-        .unreadEventIdsForSession(sessionId)
+        .unacknowledgedEventIdsForSession(sessionId)
         .filter((id) => !reserved.has(id));
     }
     const acknowledged = this.store.acknowledgeEvents(sessionId, ids);

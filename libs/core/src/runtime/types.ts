@@ -329,6 +329,12 @@ export interface DeliveryEventSummary {
    * the agent's context window.
    */
   diffText?: string;
+  /**
+   * The newly observed value, present only on a `high`-urgency `command-poll`
+   * or `api-poll` event that has no `diffText`, such as the first change after
+   * the source baseline. Unbounded here; a transport bounds it like the diff.
+   */
+  currentValue?: string;
 }
 
 export interface DeliveryClaim {

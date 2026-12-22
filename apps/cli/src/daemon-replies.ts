@@ -173,6 +173,7 @@ export const deliveryEventReply: z.ZodType<DeliveryEventSummary> =
     body: z.string(),
     objectDetail: z.string().exactOptional(),
     diffText: z.string().exactOptional(),
+    currentValue: z.string().exactOptional(),
     wakeOnDelivery: z.boolean().exactOptional(),
   });
 /** @internal */

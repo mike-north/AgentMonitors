@@ -791,3 +791,37 @@ describe('Interpret per distinct delta on the per-recipient seam (G10 PR-B, 002 
     }
   });
 });
+
+// Issue #856: `events list --unread` shows every unacknowledged projection, so a
+// bare acknowledge must clear every one of them (002 §7).
+describe('session-wide acknowledge after a net collapse (issue #856)', () => {
+  it('acknowledges the net-suppressed intermediate of an A→B→A span', () => {
+    const store = freshStore();
+    const sessionId = openLead(store, 'sess-ack-all');
+    const bystander = openLead(store, 'sess-bystander');
+    const runtime = new AgentMonitorRuntime(store, new SourceRegistry(), [
+      claudeCodeAdapter,
+    ]);
+    materialize(store, 'A', 'net');
+    claimNet(store, sessionId);
+    runtime.acknowledgeSession(sessionId);
+    const toB = materialize(store, 'B', 'net');
+    const backToA = materialize(store, 'A', 'net');
+    expect(claimNet(store, sessionId).map((event) => event.id)).toEqual([
+      backToA,
+    ]);
+
+    const listed = () =>
+      store
+        .listEvents({ sessionId, unreadOnly: true })
+        .map((event) => event.id);
+    expect(listed().sort()).toEqual([toB, backToA].sort());
+
+    expect(runtime.acknowledgeSession(sessionId)).toBe(2);
+    expect(listed()).toEqual([]);
+    // Another session's rows are untouched.
+    expect(
+      store.listEvents({ sessionId: bystander, unreadOnly: true }),
+    ).toHaveLength(3);
+  });
+});

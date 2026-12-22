@@ -1778,7 +1778,10 @@ exits 1 with
 naming each such id, and acknowledges none of the ids, including the valid ones. An `--event-ids`
 value that names no id at all (`""` or `,`) exits 1 with `--event-ids named no event ids`.
 
-Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
+Bulk acknowledgement covers every event `events list --unread` shows for the session, including
+net-suppressed and Interpret-suppressed ones that were never delivered to a transport
+([002 §7](./002-runtime-delivery.md)), and events whose tags are malformed. The one exception is
+below.
 
 **Exception — rows leased by an in-flight delivery reservation:** omitting `--event-ids`
 acknowledges every unread row for the session **except** any currently held by outstanding

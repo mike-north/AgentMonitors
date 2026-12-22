@@ -324,6 +324,7 @@ export interface DeliveryEventSummary {
     body: string;
     // (undocumented)
     createdAt: string;
+    currentValue?: string;
     diffText?: string;
     // (undocumented)
     eventId: string;
@@ -2004,7 +2005,7 @@ export class RuntimeStore {
     }, now: Date, expiresAt: Date): boolean;
     touchSession(sessionId: string): void;
     // @internal
-    unreadEventIdsForSession(sessionId: string): string[];
+    unacknowledgedEventIdsForSession(sessionId: string): string[];
     unreadEventsForSession(sessionId: string, urgency?: 'low' | 'normal' | 'high', workspacePath?: string): MonitorEventRecord[];
     // @internal
     unretainedObservationMonitorIds(workspacePath: string): string[];

@@ -35,6 +35,9 @@ export const MAX_EVENT_DIFF = 800;
  */
 export const DIFF_ELISION_MARKER = '\n… (change summary truncated)';
 
+/** Appended when a new value shown in place of a diff exceeds the same bound. */
+export const VALUE_ELISION_MARKER = '\n… (new value truncated)';
+
 /**
  * Bytes that need no escaping at all inside {@link escapeShellPath}'s output —
  * deliberately conservative (alphanumerics plus the handful of characters a
@@ -255,6 +258,15 @@ export function buildEventBlock(
   if (event.diffText && event.diffText.trim().length > 0) {
     const diff = sanitize(boundDiff(event.diffText));
     block += `\n\nChanges:\n${diff}`;
+  } else if (event.currentValue !== undefined) {
+    const value = sanitize(
+      truncateWithMarker(
+        event.currentValue,
+        MAX_EVENT_DIFF,
+        VALUE_ELISION_MARKER,
+      ),
+    );
+    block += `\n\nNew value:\n${value.trim() ? value : '(empty)'}`;
   }
   return block;
 }
