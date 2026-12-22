@@ -41,6 +41,10 @@ export class AgentMonitorRuntime {
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     openSession(input: OpenSessionInput): AgentSessionRecord;
+    pendingBaselines(monitorsDir: string, workspacePath?: string): Promise<{
+        pending: string[];
+        failed: string[];
+    }>;
     postMessage(input: PostMessageInput): {
         eventId: string;
         hookStateRefreshError?: string;

@@ -40,6 +40,7 @@ import { readLocalState, writeLocalState } from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
+import { waitForBaselines } from '../baseline-wait.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
   renderMonitoringDisabledAdvisory,
@@ -727,6 +728,17 @@ export async function runSessionStartAction(
     await deliverSessionStartRecap(opened.id, socket, (toWrite) =>
       writeStreamChunk(process.stdout, serializeHookOutput(toWrite, host)),
     );
+
+    // A change made before a monitor's first observation becomes its baseline
+    // and is never delivered, so return only once the baselines are recorded,
+    // within a bound (002 §2.9). Codex's foreground deadline cannot cover it.
+    if (host === 'claude') {
+      const notice = await waitForBaselines(
+        path.resolve(workspacePath),
+        socket,
+      );
+      if (notice) diagnostic(notice);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (host === 'codex') writeCodexDiagnostic(`Error: ${message}\n`);

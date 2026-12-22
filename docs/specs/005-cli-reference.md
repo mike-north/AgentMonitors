@@ -1661,6 +1661,10 @@ Code hook payload on stdin** (a JSON object — there is **no `CLAUDE_CODE_SESSI
    including a post shown with a truncated body. Posts omitted by the 4,000-character cap keep
    their current offer, including a final needs-attention offer. Later recaps can show unread
    monitor events and posts eligible under the retry policy in 002 §7.2.
+7. **Waits for first baselines.** Returns once the daemon has observed each monitor at least once,
+   so a change made afterwards is delivered. The wait is bounded at 5 seconds; a monitor still
+   without a baseline, or whose first observation failed, is named on stderr
+   ([002 §2.9](./002-runtime-delivery.md#29-first-baseline-at-session-start-current)).
 
 **Output:**
 
