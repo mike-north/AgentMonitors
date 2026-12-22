@@ -33,7 +33,11 @@ import {
   START_LAUNCH_ENV,
   startOrJoinDaemon,
 } from '../daemon-start.js';
-import { readLocalState, writeLocalState } from '../local-state.js';
+import {
+  readLocalState,
+  writeLocalState,
+  type LocalState,
+} from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
@@ -489,6 +493,17 @@ export async function runSessionStartAction(
     if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
     else console.error(message);
   };
+  // The state file helps sibling hooks find the daemon; failing to write it
+  // must not stop this session from registering.
+  const persistState = (next: LocalState): void => {
+    try {
+      writeLocalState(workspacePath, next);
+    } catch (error) {
+      diagnostic(
+        `AgentMon: could not update .claude/agentmonitors.local.md: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  };
 
   const probe = await deadlineWait(probeDaemon(socket));
   if (probe.state === 'incompatible') {
@@ -551,7 +566,7 @@ export async function runSessionStartAction(
       // `describeBootFailedNoSocketWarning` in `hook-deliver-warnings.ts`).
       // `socket`/`db` are NOT persisted here — only a successful boot earns
       // that (see the success path below).
-      writeLocalState(workspacePath, {
+      persistState({
         ...state,
         lastBootFailureAt: new Date().toISOString(),
       });
@@ -565,7 +580,7 @@ export async function runSessionStartAction(
   // deliver` sees a clean, fully-booted workspace, not a leftover "the last
   // boot failed" note from a prior session (issue #389 review finding 6).
   const { lastBootFailureAt: _staleBootFailure, ...clearedState } = state;
-  writeLocalState(workspacePath, { ...clearedState, socket, db });
+  persistState({ ...clearedState, socket, db });
 
   try {
     const open = async () => {

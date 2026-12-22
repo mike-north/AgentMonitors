@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   chmodSync,
+  chownSync,
   closeSync,
   lstatSync,
   mkdtempSync,
@@ -23,7 +24,11 @@ import { workspacePaths } from './workspace-paths.js';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+  return {
+    ...actual,
+    chownSync: vi.fn(actual.chownSync),
+    renameSync: vi.fn(actual.renameSync),
+  };
 });
 
 // DEFAULT_REAP_AFTER_MS is 5 * 60 * 1000 = 300_000 — keep in sync with the module.
@@ -317,6 +322,70 @@ describe('state file replacement', () => {
       expect(lstatSync(file).isSymbolicLink()).toBe(true);
       expect(readFileSync(real, 'utf8')).toContain('socket: /x/a.sock');
       expect(readdirSync(path.dirname(real))).toEqual(['state.md']);
+    });
+  });
+
+  const fail = (code: string) => () => {
+    throw Object.assign(new Error(code), { code });
+  };
+
+  it.each(['EACCES', 'EPERM', 'EROFS', 'EBUSY'])(
+    'writes in place when the rename fails with %s',
+    (code) => {
+      withWorkspace((ws, file) => {
+        writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+        const inode = statSync(file).ino;
+        vi.mocked(renameSync).mockImplementationOnce(fail(code));
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+        expect(readLocalState(ws).socket).toBe('/x/b.sock');
+        expect(statSync(file).ino).toBe(inode);
+        expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+      });
+    },
+  );
+
+  // Only root can give a file to another owner.
+  describe.runIf(process.getuid?.() === 0)('another user’s file', () => {
+    const writeAsOther = (ws: string, file: string): void => {
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      chownSync(file, 999, 998);
+    };
+
+    it('keeps the owner and group', () => {
+      withWorkspace((ws, file) => {
+        writeAsOther(ws, file);
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+        expect(statSync(file)).toMatchObject({ uid: 999, gid: 998 });
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      });
+    });
+
+    it('writes in place when the owner cannot be kept', () => {
+      withWorkspace((ws, file) => {
+        writeAsOther(ws, file);
+        const inode = statSync(file).ino;
+        vi.mocked(chownSync).mockImplementationOnce(fail('EPERM'));
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+        expect(statSync(file)).toMatchObject({ ino: inode, uid: 999 });
+        expect(readLocalState(ws).socket).toBe('/x/b.sock');
+        expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+      });
+    });
+  });
+
+  it('resolves a relative link from the directory that really holds it', () => {
+    withWorkspace((root, _file) => {
+      const ws = path.join(root, 'ws');
+      const dot = path.join(root, 'dot', 'claude');
+      mkdirSync(ws);
+      mkdirSync(dot, { recursive: true });
+      symlinkSync(dot, path.join(ws, '.claude'));
+      const real = path.join(root, 'dot', 'state.md');
+      writeFileSync(real, '---\nenabled: true\n---\n');
+      symlinkSync('../state.md', path.join(dot, 'agentmonitors.local.md'));
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      expect(readFileSync(real, 'utf8')).toContain('socket: /x/a.sock');
+      expect(readdirSync(ws)).toEqual(['.claude']);
     });
   });
 

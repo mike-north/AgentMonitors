@@ -1,10 +1,12 @@
 /** Workspace coordination shared by daemon startup, hooks and offline CLI readers. */
 import { randomUUID } from 'node:crypto';
 import {
+  chownSync,
   lstatSync,
   mkdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -167,7 +169,13 @@ function writeTarget(file: string): string {
   for (let hop = 0; hop < 40; hop++) {
     try {
       if (!lstatSync(current).isSymbolicLink()) return current;
-      current = path.resolve(path.dirname(current), readlinkSync(current));
+      const link = readlinkSync(current);
+      // A relative link starts at the directory that really holds it, which a
+      // symlinked `.claude/` makes differ from the spelled one. It is joined
+      // unnormalized so `..` is followed as the kernel follows it.
+      current = path.isAbsolute(link)
+        ? link
+        : `${realpathSync.native(path.dirname(current))}/${link}`;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return current;
       throw error;
@@ -176,10 +184,37 @@ function writeTarget(file: string): string {
   throw new Error(`Too many symbolic links: ${file}`);
 }
 
+/** Rename failures after which writing the existing file can still work. */
+const IN_PLACE_ERROR_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'EBUSY']);
+
+/** Rewrite `target` itself. Not atomic, but keeps its owner and group. */
+function writeInPlace(target: string, content: string): void {
+  writeFileSync(target, content, {
+    encoding: 'utf-8',
+    mode: PRIVATE_FILE_MODE,
+  });
+  restrictExistingPathMode(target, PRIVATE_FILE_MODE);
+}
+
+/** Give `file` the owner of `target`; false when that is not permitted. */
+function takeOwner(file: string, target: string): boolean {
+  const wanted = statSync(target);
+  const actual = statSync(file);
+  if (wanted.uid === actual.uid && wanted.gid === actual.gid) return true;
+  try {
+    chownSync(file, wanted.uid, wanted.gid);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Replace `target` by renaming a complete owner-only file over it, so a
- * concurrent reader sees the old content or the new, never a partial file. An
- * unchanged file is not rewritten.
+ * concurrent reader sees the old content or the new, never a partial file. The
+ * new file keeps the old one's owner and group. Where the directory or the
+ * owner does not allow that, the file is rewritten in place. An unchanged file
+ * is not rewritten.
  */
 function replaceFile(target: string, content: string): void {
   let current: string | undefined;
@@ -202,7 +237,13 @@ function replaceFile(target: string, content: string): void {
     });
     // The creation mode is subject to the umask.
     restrictExistingPathMode(temporary, PRIVATE_FILE_MODE);
-    renameSync(temporary, target);
+    if (current !== undefined && !takeOwner(temporary, target))
+      writeInPlace(target, content);
+    else renameSync(temporary, target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (!IN_PLACE_ERROR_CODES.has(code)) throw error;
+    writeInPlace(target, content);
   } finally {
     rmSync(temporary, { force: true });
   }

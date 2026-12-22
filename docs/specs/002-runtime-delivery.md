@@ -3643,8 +3643,14 @@ coordination file `.claude/agentmonitors.local.md` holds `enabled`, `socket`, `d
 
 **Atomic replacement (_current_, issue #874):** concurrent hooks read this file, so a writer replaces
 it by renaming a complete owner-only (`0600`) temporary file from the same directory over it, and
-removes the temporary file if that fails. A symlinked file stays a symlink: the writer replaces the
-file it points to. A write that would not change the content leaves the file in place.
+removes the temporary file if that fails. The new file keeps the old one's owner and group. Where
+that is not possible, because the rename fails with `EACCES`, `EPERM`, `EROFS` or `EBUSY` (such as a
+read-only directory holding a writable file) or the owner cannot be set, the writer rewrites the
+existing file in place, and a concurrent reader can then see it partly written. A symlinked file
+stays a symlink: the writer replaces the file it points to, resolving a relative link from the
+directory that really holds it. A write that would not change the content leaves the file unwritten.
+If the file cannot be written at all, `session start` reports it on stderr and still registers the
+session.
 
 **Copied workspaces (_current_, issue #875):** when the persisted `db` is the default derived from
 the workspace path, the writer also records `workspace: <absolute workspace path>`. Every reader
