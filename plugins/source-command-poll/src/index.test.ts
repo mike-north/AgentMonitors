@@ -673,6 +673,7 @@ describe('source-command-poll', () => {
       const fail1 = await source.observe(badBinary, ctx(baseline.nextState));
       expect(fail1.observations).toHaveLength(1);
       expect(fail1.observations[0]?.title).toContain('Command failing');
+      expect(fail1.observations[0]?.health).toBe('failing');
       // Prior baseline is kept untouched (no state loss).
       expect(fail1.nextState).toMatchObject({
         stdout: 'output-A',
@@ -712,6 +713,7 @@ describe('source-command-poll', () => {
       const recovered = await source.observe(good, ctx(failing.nextState));
       expect(recovered.observations).toHaveLength(1);
       expect(recovered.observations[0]?.title).toContain('Command recovered');
+      expect(recovered.observations[0]?.health).toBe('recovered');
     });
 
     it('timeout: a hung child fails with one ok→failing observation', async () => {
@@ -755,6 +757,7 @@ describe('source-command-poll', () => {
       );
       expect(recovered.observations).toHaveLength(1);
       expect(recovered.observations[0]?.title).toContain('Command recovered');
+      expect(recovered.observations[0]?.health).toBe('recovered');
       expect(recovered.nextState).toMatchObject({
         stdout: 'hello',
         health: 'ok',

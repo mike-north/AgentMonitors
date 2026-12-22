@@ -336,11 +336,12 @@ Rules for the render-then-diff step:
 > suppression end-to-end through a tick). The optional **Interpret** stage that `prose` invokes
 > remains **target** ([§1.1.8](#118-interpret-a-cheap-agentic-digest-via-the-users-own-ai-tool), G14).
 
-_Current_ (issue #891): an observation that carries neither `snapshot` nor `snapshotText`, such as a
-source health signal ([003 §11.5](./003-source-plugins.md#115-failure-semantics-fail-open-as-a-health-signal)),
-has nothing to shape. It is not rendered (§1.1.5) and no `jq`/`cel` transform or gate is applied to
-it: it is delivered as it stands. Verified: `libs/core/src/runtime/shape-stage.test.ts`,
-"observations with no snapshot".
+_Current_ (issue #891): an observation with `health` set is a source health signal
+([003 §11.5](./003-source-plugins.md#115-failure-semantics-fail-open-as-a-health-signal)) and has no
+content to shape. It is not rendered (§1.1.5) and no `jq`/`cel` transform or gate is applied to it: it
+is delivered as it stands. A missing snapshot alone does not exempt an observation: a keyed-collection
+change (003 §12) carries none, and the transform is applied to it with `null` as its input. Verified:
+`libs/core/src/runtime/shape-stage.test.ts`, "source health signals".
 
 _Current_ (issue #868): both transform languages load and run in the built CLI and in the built ESM
 and CommonJS core, not only under a test runner's module interop. Verified:

@@ -104,6 +104,7 @@ Each `Observation` **MAY** include the following fields (verified: `libs/core/sr
 | `queryScope`   | `Record<string, string \| string[]>?` | Source-defined query metadata used for read-time scoping.                                                                                                                                                                                                                 |
 | `changeKind`   | `ChangeKind?`                         | The lifecycle transition this observation reports (see below).                                                                                                                                                                                                            |
 | `salience`     | `Urgency?`                            | Source-classified per-observation salience (`low` \| `normal` \| `high`).                                                                                                                                                                                                 |
+| `health`       | `'failing' \| 'recovered'?`           | Set when the observation reports the source's own health instead of content (§11.5). The runtime does not shape or gate it ([002 §1.1.6](./002-runtime-delivery.md)).                                                                                                     |
 | `snapshot`     | `unknown?`                            | Point-in-time snapshot metadata captured at fire time.                                                                                                                                                                                                                    |
 
 `ChangeKind` is a **source-agnostic** vocabulary so consumers reason about change uniformly across
@@ -1980,6 +1981,8 @@ framing, a failure is information, not something to silently swallow — but it 
   - `failing → ok`: one observation, `title: "Command recovered: <objectKey>"`. If the recovery
     result also differs from the pre-failure baseline under the configured strategy, the ordinary
     output-changed observation is emitted **as well** (two observations on that tick).
+- Both observations **MUST** set `health` (`'failing'` or `'recovered'`), so the monitor's `shape` and
+  `payload` transform, which are written for the command's output, do not apply to them.
 - A failing first run establishes **no baseline**; the first successful run after it baselines
   silently as usual.
 

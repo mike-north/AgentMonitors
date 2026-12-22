@@ -1401,6 +1401,7 @@ function failingObservation(
     objectKey: scope.objectKey,
     queryScope: { command: scope.objectKey },
     changeKind: 'modified',
+    health: 'failing',
   };
 }
 
@@ -1413,6 +1414,7 @@ function recoveredObservation(scope: ScopeConfig): Observation {
     objectKey: scope.objectKey,
     queryScope: { command: scope.objectKey },
     changeKind: 'modified',
+    health: 'recovered',
   };
 }
 

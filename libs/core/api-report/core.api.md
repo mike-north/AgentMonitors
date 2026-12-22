@@ -1413,6 +1413,7 @@ export type NotifyStrategy = 'debounce' | 'throttle' | 'rollup';
 export interface Observation {
     body?: string;
     changeKind?: ChangeKind;
+    health?: 'failing' | 'recovered';
     objectKey?: string;
     payload?: unknown;
     queryScope?: Record<string, string | string[]>;
