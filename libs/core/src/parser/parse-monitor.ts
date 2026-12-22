@@ -3,14 +3,19 @@ import path from 'node:path';
 import matter from 'gray-matter';
 import type { z } from 'zod';
 import {
+  closestKey,
   typeMismatchMessage,
   valueAt,
   withValue,
   yamlPath,
 } from '../schema/diagnostics.js';
 import { MAX_MONITOR_BYTES } from '../schema/input-limits.js';
-import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
+import {
+  FRONTMATTER_KEYS,
+  monitorFrontmatterSchema,
+} from '../schema/monitor-schema.js';
 import type { MonitorDefinition } from '../schema/types.js';
+import { topLevelKeyWarning } from '../schema/unknown-keys.js';
 import { readMonitorFileSync } from './read-monitor-file.js';
 
 /**
@@ -156,9 +161,28 @@ export function parseMonitor(content: string, filePath: string): ParseOutcome {
   }
 
   const result = monitorFrontmatterSchema.safeParse(parsed.data);
+  const data: unknown = parsed.data;
+  const unknownKeys =
+    data !== null && typeof data === 'object' && !Array.isArray(data)
+      ? Object.keys(data).filter((key) => !FRONTMATTER_KEYS.includes(key))
+      : [];
   if (!result.success) {
-    const messages = result.error.issues
-      .map((issue) => describeIssue(issue, parsed.data))
+    // A misspelled key often explains the failure, so name it alongside.
+    const cadenceTypo = closestKey(unknownKeys, 'cadence');
+    const parts = [
+      ...result.error.issues.map((issue) => {
+        const message = describeIssue(issue, parsed.data);
+        return cadenceTypo !== undefined &&
+          issue.code === 'custom' &&
+          issue.params?.['scheduleTiming'] === true
+          ? `${message} (found ${cadenceTypo}: did you mean "cadence"?)`
+          : message;
+      }),
+      ...unknownKeys.map((key) => topLevelKeyWarning(key)),
+    ];
+    // Sentence periods would double up with the separator.
+    const messages = parts
+      .map((part, i) => (i < parts.length - 1 ? part.replace(/\.$/, '') : part))
       .join('; ');
     return {
       ok: false,
@@ -181,6 +205,7 @@ export function parseMonitor(content: string, filePath: string): ParseOutcome {
       frontmatter: result.data,
       instructions: parsed.content.trim(),
       filePath,
+      ...(unknownKeys.length > 0 ? { unknownKeys } : {}),
     },
   };
 }

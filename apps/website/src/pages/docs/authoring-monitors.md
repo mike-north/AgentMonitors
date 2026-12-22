@@ -279,12 +279,13 @@ Set cadence in a top-level block alongside `watch`. Use `cadence.interval` for a
 `cadence.cron` for a five-field schedule with optional `cadence.timezone` (default `UTC`). This is
 the one documented placement for `cron` and `timezone`.
 When the monitor omits cadence, the source supplies the default interval. `file-fingerprint`,
-`command-poll`, and `incoming-changes` check every 30 seconds. `api-poll` and bare `schedule`
-monitors run every five minutes. Existing `watch.interval` settings and legacy `schedule`
-definitions still work: `watch.cron` and `watch.timezone` on a `schedule` monitor are still
-accepted, and if a monitor also has a `cadence` block, `cadence` wins. When you move a legacy
-`watch.cron` into `cadence`, check any stepped range: `cadence` counts steps from the start of the
-range, so `10-50/15` fires at minutes 10, 25 and 40 instead of 15, 30 and 45.
+`command-poll`, and `incoming-changes` check every 30 seconds, and `api-poll` every five minutes.
+A `schedule` monitor needs a cron (in `cadence.cron` or `watch.cron`) or an explicit interval; a
+bare one is rejected. Existing `watch.interval` settings and legacy `schedule` definitions still
+work: `watch.cron` and `watch.timezone` on a `schedule` monitor are still accepted, and if a monitor
+also has a `cadence` block, `cadence` wins. When you move a legacy `watch.cron` into `cadence`,
+check any stepped range: `cadence` counts steps from the start of the range, so `10-50/15` fires at
+minutes 10, 25 and 40 instead of 15, 30 and 45.
 
 ### `schedule`
 

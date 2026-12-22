@@ -1357,10 +1357,11 @@ cadence:
 ```
 
 Optional source field: `label` (string). The source emits a tick when called. Its monitor
-can set an interval or cron through `cadence`, and defaults to a five-minute interval. Legacy
-`watch.cron` and `watch.timezone` remain supported by the runtime and carry through to
-the historical observation metadata. A `cadence` block takes precedence over them. `init
---type schedule` scaffolds the `cadence` form.
+**MUST** set a cron, through `cadence.cron` or the legacy `watch.cron`, or an explicit interval,
+through `cadence.interval` or the legacy `watch.interval`
+([001 §3.1](./001-monitor-definition.md#31-watch)). Legacy `watch.cron` and `watch.timezone`
+remain supported by the runtime and carry through to the historical observation metadata. A
+`cadence` block takes precedence over them. `init --type schedule` scaffolds the `cadence` form.
 
 ### 5.2 Behavior
 

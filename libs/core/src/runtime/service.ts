@@ -27,7 +27,10 @@ import {
   type ParseOutcome,
 } from '../parser/parse-monitor.js';
 import type { MonitorDefinition, Urgency } from '../schema/types.js';
-import { monitorFrontmatterSchema } from '../schema/monitor-schema.js';
+import {
+  monitorFrontmatterSchema,
+  storedFrontmatterSchema,
+} from '../schema/monitor-schema.js';
 import {
   sourceDeclaresInterval,
   validateWatchScope,
@@ -184,6 +187,7 @@ import {
 import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 import { cronMatchesDate, monitorCronMatchesDate } from './cron.js';
+import { monitorKeyWarnings } from '../schema/unknown-keys.js';
 import {
   resolveMonitorCadenceForSource,
   type MonitorCadence,
@@ -2161,7 +2165,7 @@ export class AgentMonitorRuntime {
     // a persisted scope key named `type` must never override the source name the
     // monitor is keyed and scheduled by (identity/scheduling stay consistent with
     // `record.sourceName`). Mirrors the same guard at declaration time.
-    const frontmatter = monitorFrontmatterSchema.parse({
+    const frontmatter = storedFrontmatterSchema.parse({
       watch: { ...record.scope, type: record.sourceName },
       urgency: urgencyBand,
       // An explicit `--display-name` IS the authored name for an ephemeral
@@ -3548,6 +3552,7 @@ export class AgentMonitorRuntime {
         }
       }
       const validationErrors = scopeErrors;
+      const warnings = monitorKeyWarnings(monitor, source);
       const valid = validationErrors.length === 0;
       if (!valid) invalidCount += 1;
 
@@ -3610,6 +3615,7 @@ export class AgentMonitorRuntime {
         urgency: monitor.frontmatter.urgency,
         valid,
         ...(valid ? {} : { validationError: validationErrors.join('; ') }),
+        ...(warnings.length > 0 ? { warnings } : {}),
         ...(lastObservedAt ? { lastObservedAt } : {}),
         neverObserved,
         due: valid && (schedule?.due ?? false),

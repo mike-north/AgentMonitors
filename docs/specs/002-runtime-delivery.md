@@ -1059,7 +1059,7 @@ Monitors are scheduled independently by workspace, monitor id, and source scope.
 can start on its own cadence immediately. Returning to a previous target preserves that target's
 acquisition clock. `apps/cli/src/source-cadence.test.ts` checks default and authored intervals for
 each bundled source, HTTP requests from an older API source registered under different names, and
-emissions from a bare schedule. `libs/core/src/runtime/monitor-cadence.test.ts` covers invalid and
+rejection of a bare schedule. `libs/core/src/runtime/monitor-cadence.test.ts` covers invalid and
 fractional defaults in acquisition and explain output. `apps/cli/src/source-cadence.type-test.ts`
 checks that consumers can pass `resolveMonitorCadence` directly to `Array.map`.
 

@@ -639,6 +639,8 @@ export interface DoctorMonitorRollup {
   valid: boolean;
   /** The joined validation error(s); present only when `valid` is `false`. */
   validationError?: string;
+  /** Unknown-key advisories (001 §3); they never make the monitor invalid. */
+  warnings?: string[];
   /**
    * The monitor definition's path, present only alongside `sourceHealth` so a
    * remediation can name it. Absent in reports from older daemons.
