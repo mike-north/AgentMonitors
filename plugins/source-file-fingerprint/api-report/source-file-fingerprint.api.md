@@ -8,6 +8,9 @@
 export type ChangeKind = 'created' | 'modified' | 'deleted' | 'descoped';
 
 // @public
+export function hasFileFingerprintMatches(config: Record<string, unknown>, workspacePath?: string): Promise<boolean>;
+
+// @public
 export function isNotFoundError(err: unknown): boolean;
 
 // @public

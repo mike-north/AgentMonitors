@@ -58,9 +58,14 @@ export type AckParseResult =
  * `libs/core/src/runtime/service.ts`), so the result text must say so rather
  * than claiming it acknowledged "all unread" unconditionally.
  */
-export function buildAckResultText(eventIds?: string[]): string {
+export function buildAckResultText(
+  eventIds?: string[],
+  acknowledged?: number,
+): string {
   return eventIds
-    ? `Requested acknowledgement of ${String(eventIds.length)} event(s); ids not projected to this session are ignored.`
+    ? acknowledged === undefined
+      ? `Requested acknowledgement of ${String(eventIds.length)} event(s).`
+      : `Acknowledged ${String(acknowledged)} event(s).`
     : `Acknowledged all unread events for this session, ${LEASED_ROW_EXCEPTION}.`;
 }
 

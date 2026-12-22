@@ -197,7 +197,10 @@ describe('monitor test / validate scope parity', () => {
           dir,
         );
         expect(validate.exitCode).toBe(1);
-        expect(validate.stderr).toBe('');
+        // The fixture project is not enabled, so only that notice is allowed.
+        expect(validate.stderr).toMatch(
+          /^Notice: monitoring is not enabled for .*\n$/,
+        );
         if (format === 'json') {
           const report = JSON.parse(validate.stdout) as {
             valid: number;
