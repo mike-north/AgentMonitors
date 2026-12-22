@@ -44,6 +44,7 @@ import {
   readHostAncestryEntry,
   type HostAncestryReader,
 } from '../process/host-process.js';
+import { readProcessStartIdentity } from '../process/process-table.js';
 import type { AgentRuntimeAdapter } from '../adapter/types.js';
 import type { InterpretAdapter } from '../adapter/interpret.js';
 import { buildDiff, changeDetectionStrategyOf } from './diff.js';
@@ -495,21 +496,56 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
-/** Record starts whose final write failed so the owning process can recover them (002 §2.1). */
-const interruptedSourceStarts = new Set<string>();
+/** Reservations this process armed and has not settled yet (002 §2.2). */
+const armedSourceStarts = new Set<string>();
 
+/**
+ * How long a reservation without comparable identity evidence is trusted while
+ * its PID is in use (002 §2.2). A start is armed for one definition reread, which
+ * takes milliseconds, and its token is checked again before the source call, so
+ * a slower owner that loses it does not start the source twice.
+ */
+const UNIDENTIFIED_RESERVATION_TTL_MS = 10 * 60_000;
+
+/** This process's start identity; null once it is known to be unreadable. */
+let ownStartIdentity: string | null | undefined;
+
+/**
+ * A unique reservation token that also names this process's start identity
+ * (008 §5.3). Older versions compare tokens only for equality.
+ */
+function createSourceReservation(): string {
+  if (ownStartIdentity === undefined)
+    ownStartIdentity = readProcessStartIdentity(process.pid) ?? null;
+  return ownStartIdentity === null ? ulid() : `${ulid()}@${ownStartIdentity}`;
+}
+
+/** Whether the process that armed a reservation can still resume it (002 §2.2). */
 function sourceDispatcherIsAlive(
   pid: number,
   reservation: string | null,
+  armedAtMs: number,
+  nowMs: number,
 ): boolean {
+  // Another process can have used this PID before a restart, so only a
+  // reservation made here is live.
   if (pid === process.pid)
-    return reservation === null || !interruptedSourceStarts.has(reservation);
+    return reservation !== null && armedSourceStarts.has(reservation);
+  const current = readProcessStartIdentity(pid);
+  if (current === null) return false;
+  const recorded = reservation?.split('@')[1];
+  if (recorded !== undefined && current !== undefined)
+    return recorded === current;
+  // Written by an older version, or no identity evidence on this platform.
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
   }
+  return (
+    nowMs - armedAtMs < UNIDENTIFIED_RESERVATION_TTL_MS &&
+    !clockSteppedBackSince(armedAtMs, nowMs)
+  );
 }
 
 /** Interval changes only scheduling; cron and timezone can also shape source output (002 §5.4). */
@@ -7522,6 +7558,8 @@ export class AgentMonitorRuntime {
     const snapshot = decide();
     if (!snapshot.schedule.due) return snapshot;
 
+    // Outside the transaction: the first identity read can spawn `ps` on macOS.
+    const reservation = createSourceReservation();
     const armed = db
       .transaction(() => {
         if (
@@ -7535,7 +7573,14 @@ export class AgentMonitorRuntime {
         if (!schedule.due) return { now, schedule };
         if (row?.dispatching) {
           // A stopped dispatcher may have entered the source before it stopped.
-          if (!sourceDispatcherIsAlive(row.dispatching, row.reservation)) {
+          if (
+            !sourceDispatcherIsAlive(
+              row.dispatching,
+              row.reservation,
+              row.attempted_at_ms,
+              now.getTime(),
+            )
+          )
             writeMonitorAcquisition(
               this.store,
               workspacePath,
@@ -7544,9 +7589,6 @@ export class AgentMonitorRuntime {
               now,
               null,
             );
-            if (row.reservation)
-              interruptedSourceStarts.delete(row.reservation);
-          }
           return {
             now,
             schedule: this.scheduleForMonitor(monitor, now, now.getTime()),
@@ -7554,7 +7596,6 @@ export class AgentMonitorRuntime {
         }
 
         const start = prepare();
-        const reservation = ulid();
         writeMonitorAcquisition(
           this.store,
           workspacePath,
@@ -7569,6 +7610,7 @@ export class AgentMonitorRuntime {
       .immediate();
     if (!armed) return undefined;
     if (!armed.start) return { now: armed.now, schedule: armed.schedule };
+    armedSourceStarts.add(armed.reservation);
 
     const cadence = this.cadenceForMonitor(monitor);
     const cron = cadence.kind === 'cron';
@@ -7607,9 +7649,9 @@ export class AgentMonitorRuntime {
     const settle = (attemptedAt?: Date) => {
       try {
         finish.immediate(attemptedAt);
-      } catch (error) {
-        interruptedSourceStarts.add(armed.reservation);
-        throw error;
+      } finally {
+        // If this write failed, the next check recovers the armed row.
+        armedSourceStarts.delete(armed.reservation);
       }
     };
     const dispatch = (parsed?: ParseOutcome): SourceAttempt<T> => {

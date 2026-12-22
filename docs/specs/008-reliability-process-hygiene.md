@@ -893,7 +893,8 @@ uniquely named owner entry; a stale owner is displaced by removing that entry an
 populated directory over the emptied one, so two contenders cannot both take it over. Where the
 start identity cannot be read, and for a bare `pid` file left by an older release, liveness falls
 back to the PID. The spawn lock is also stale after 30 seconds, whatever its owner. Proven by
-`apps/cli/src/owner-lock.test.ts`.
+`apps/cli/src/owner-lock.test.ts`. An armed source reservation names its process the same way, with
+its own fallback ([002 §2.2](./002-runtime-delivery.md), #886).
 
 A launched starter that never reaches the spawn lock holds no lock to go stale. The launching hook
 records the launch in the start-attempt record, and a launch unclaimed after 8 seconds counts as a

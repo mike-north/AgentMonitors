@@ -1093,6 +1093,22 @@ An armed reservation excludes competing starts while its process can resume. A s
 records its clock at millisecond precision. If a process dies while a reservation is armed, the
 next eligible check starts a fresh cooldown because the previous process may have called the source.
 
+**Which process armed it (_current_).** A PID can be used again: a daemon in a container often has the
+same PID on every start, and a reboot assigns PIDs anew. The reservation therefore records its
+process's start identity ([008 §5.3](./008-reliability-process-hygiene.md)) with the PID. The check
+treats a reservation as dead when:
+
+- it names the checking process's own PID, but that process did not make it, or could not write its
+  outcome;
+- no process has the recorded PID, or the process with that PID has a different start identity.
+
+A reservation written by an older version has no start identity, and some platforms cannot read one.
+Such a reservation under another live PID is trusted for ten minutes from when it was armed, then
+treated as dead. A start is normally armed for milliseconds, and a process that resumes later finds its
+reservation gone and does not call the source. For example, a daemon that runs as PID 1 is killed while
+it arms a poll. The new daemon, also PID 1, starts a fresh cooldown at the next due check and then
+polls as usual. Verified by `runtime/armed-reservation-recovery.test.ts`.
+
 A failed request or rejected result consumes its attempt. The successful observation timestamp,
 source checkpoint, and notify state advance through their usual admission path. An older store can
 use its last successful observation as the initial route clock until the first target acquisition
