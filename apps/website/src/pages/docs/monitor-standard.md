@@ -170,7 +170,7 @@ relevance pre-filtering — is **implementation quality, not conformance**.
 1. **Frontmatter key names.** The `watch:` block with an explicit `type` tag is locked. The
    remaining key names — `when`, `deliver`, `until`, and each type's config keys — are
    provisional.
-2. **Filters over `appeared`.** Whether richer, source-agnostic filtering belongs in the
+2. **Filters over `created`.** Whether richer, source-agnostic filtering belongs in the
    standard as a first-class predicate, or stays inside sources, is open.
 3. **The post-condition language (§6).** Expressing a re-observable predicate generically
    without it growing into a full query language is the deepest unsolved problem.

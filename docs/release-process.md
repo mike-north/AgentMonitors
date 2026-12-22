@@ -11,8 +11,9 @@ publish recovers. This documents the _actual_ behavior of
 [`scripts/publish-release-packages.mjs`](../scripts/publish-release-packages.mjs)
 is the **one authoritative list** of publishable packages. The publisher, the
 release-work gate, the standalone-consumer coverage check, and the collateral
-dry-run all derive from it — there is no second hand-maintained list to drift
-out of sync. `scripts/release-gate.test.ts` asserts `PACKAGE_DIRS` still matches
+dry-run all derive from it. The two places that do keep their own list (CI's
+release-collateral path filter and `SOURCE_PLUGINS` in the standalone-consumer
+check) are checked against it, so they cannot drift silently. `scripts/release-gate.test.ts` asserts `PACKAGE_DIRS` still matches
 the non-private packages actually present in the workspace, so a newly added
 publishable package that isn't added to `PACKAGE_DIRS` fails CI. Adding a
 package to `PACKAGE_DIRS` also means registering its npm trusted-publisher
@@ -94,7 +95,7 @@ registry-driven gate:
 
 `publish-release-packages.mjs` is idempotent: `releaseCandidates()` filters out
 any package whose current version already exists on its registry
-(`alreadyPublished()`), and only the remaining candidates are published. This
+(`alreadyPublishedOrThrow()`), and only the remaining candidates are published. This
 means:
 
 - Re-running the publisher never republishes an existing version.
@@ -103,8 +104,10 @@ means:
   versions, and publishes exactly those. A merged Version PR therefore cannot
   leave packages permanently unpublished.
 
-To force a reconciliation attempt without a new commit, re-run the CI workflow on
-`main` (`workflow_dispatch`); its success re-triggers the Release workflow.
+To force a reconciliation attempt without a new commit, re-run the latest
+push-triggered CI run on `main`; its success re-triggers the Release workflow.
+A manually dispatched (`workflow_dispatch`) CI run does not: the Release job only
+runs for CI runs that a push to `main` started.
 
 ## Authentication: npm trusted publishing (OIDC), with a token fallback
 

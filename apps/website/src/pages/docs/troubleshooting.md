@@ -24,7 +24,7 @@ The five symptoms below cover the situations `explain` alone doesn't fully resol
 ```
 Monitor watch-file
 ✓ Definition: Monitor definition is valid.
-✓ Scheduling: Last tick completed at 2026-07-12T20:55:32.000Z; next due 2026-07-12T20:55:37.000Z.
+✓ Scheduling: every 5s; next due 2026-07-12T20:55:37.000Z.
 ○ Observation: Source ran, observed 0 changes — your watched target genuinely hasn't changed (not a bug).
 ✓ Notify state: No debounce, rollup, or throttle hold is currently active.
 ✓ Materialization: 1 recent monitor_events row(s) found.
@@ -54,17 +54,17 @@ Read the verdict stage, not just its glyph:
    ```
 
    ```
-   Error: No files matched this monitor's globs. Check watch.globs and watch.cwd relative to workspace: /path/to/project
+   Error: No files matched this monitor's globs (globs: **/*.ts). Check watch.globs and watch.cwd relative to workspace: /path/to/project
    ```
 
 4. **Notify state** — `pending` (`⏳`) means a `debounce`/`throttle`/`rollup` hold is intentionally
    suppressing delivery. This is normal, not stuck:
 
    ```
-   ⏳ Notify state: debounce is holding 1 observation(s) until 2026-07-12T21:17:29.880Z.
-   ⏳ Materialization: No monitor_events rows yet — the notify layer is holding the batch until the debounce settle window elapses.
+   ⏳ Notify state: debounce is holding 1 observation(s); its stored settle window ends at 2026-07-12T21:17:29.880Z.
+   ⏳ Materialization: No monitor_events rows yet — debounce is holding 1 observation(s); its stored settle window ends at 2026-07-12T21:17:29.880Z.
    ⏳ Projection and delivery: Delivery has not started because no event has materialized yet.
-   Verdict: pending at Notify state - debounce is holding 1 observation(s) until 2026-07-12T21:17:29.880Z.
+   Verdict: pending at Notify state - debounce is holding 1 observation(s); its stored settle window ends at 2026-07-12T21:17:29.880Z.
    ```
 
    Re-run `explain` after the reported time passes.
@@ -115,7 +115,8 @@ row's `deliveryState` field tells you which of the three states it's actually in
   don't mix an explicit `--workspace` flag on one command with the default on another.
 - **Urgency vs. delivery point.** Only settled `high`-urgency events inject a body into the current
   turn (`turn-interruptible`, after a 15 s settle window). `normal` events surface as a coalesced
-  reminder at turn boundaries and `low` events only when the session is idle; full bodies for both
+  reminder at turn boundaries and `low` events only at turn-idle, which the plugin hooks do not
+  call; full bodies for both
   arrive in the recap emitted at `post-compact` — which fires within the **same** session after a
   context compaction, not only when a new session starts. Check the event's `urgency` field before
   concluding delivery is broken.
@@ -171,11 +172,11 @@ seconds ago legitimately hasn't been delivered yet. Wait out the reported settle
 `explain`'s notify-state stage above) before concluding delivery stopped.
 
 **3. `command-poll`, `api-poll`, and `file-fingerprint` use baseline-then-detect.** The **first**
-observation after a daemon restart, or after a monitor is newly picked up, only establishes a
-fresh baseline — a baseline observation cannot itself be a fire. A **second** tick against that
-baseline is required to detect a change. If the daemon (re)started recently and you triggered the
-change before its first tick ran, that tick baselines instead of firing; the following tick
-detects it.
+observation after a monitor is newly picked up only establishes a baseline — a baseline
+observation cannot itself be a fire. A **second** tick against that baseline is required to detect
+a change. If you added the monitor recently and triggered the change before its first tick ran,
+that change is folded into the baseline; make another one. Baselines are persisted, so a daemon
+restart does not reset them.
 
 **Traces to:** [002 §10.2](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)
 (idle reaping, lazy boot) and [002 §4.1](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/002-runtime-delivery.md#41-default-notify-behavior)
@@ -216,7 +217,7 @@ printf '{"session_id":"verify-1","cwd":"%s","hook_event_name":"SessionStart"}' "
 ```
 
 ```json
-{"continue":true,"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"AgentMon: monitoring is disabled for this project (1 monitor definition found under .claude/monitors/, but none of them are being watched). To enable it, create `.claude/agentmonitors.local.md` in this project with `enabled: true`."}}
+{"continue":true,"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"AgentMon: monitoring is disabled for this project (1 monitor definition found under .claude/monitors/, but none of them are being watched). To enable it, create `.claude/agentmonitors.local.md` in this project with `enabled: true`. Run `agentmonitors doctor` any time for the full workspace-health picture."}}
 ```
 
 A project with **zero** monitor definitions stays fully silent either way — the advisory fires only

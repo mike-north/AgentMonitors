@@ -46,8 +46,9 @@ specific need calls for it. An omitted `urgency` defaults to `normal`.
 
 ## The body: handling instructions
 
-The Markdown body after the frontmatter is delivered verbatim to the agent when the monitor
-fires. Write it as a prompt fragment that tells the agent what to do with the signal:
+The Markdown body after the frontmatter is delivered verbatim with the monitor's events in `high`
+deliveries and session recaps; a `normal` or `low` reminder does not carry it. Write it as a prompt
+fragment that tells the agent what to do with the signal:
 
 ```markdown
 ---
@@ -85,8 +86,8 @@ printf '{"session_id":"verify-1","cwd":"%s","hook_event_name":"SessionStart"}' "
   | agentmonitors session start
 ```
 
-Make the watched thing change, wait for the source interval and any settle window, then ask the hook
-for pending delivery:
+Give the daemon a few seconds to take its baseline, make the watched thing change, wait for the
+source interval and any settle window, then ask the hook for pending delivery:
 
 ```bash
 printf '{"session_id":"verify-1","cwd":"%s","hook_event_name":"UserPromptSubmit"}' "$PWD" \
@@ -347,14 +348,15 @@ want a source to be able to raise urgency on its own.
 
 ## `wake-on-delivery`
 
-`wake-on-delivery` is an optional boolean that defaults to `false`. Setting it to `true`
-permits a supported delivery transport to start an idle session's turn to deliver the
-monitor's events. `wake-on-delivery` has no effect on Codex 0.172.0. Idle Codex delivery
+`wake-on-delivery` is an optional boolean that defaults to `false`. AgentMon
+records the setting with each event, but no transport acts on it yet: setting it to `true` does not
+start an idle session's turn. `wake-on-delivery` has no effect on Codex 0.172.0. Idle Codex delivery
 goes through hooks.
 
 ## Notify strategies
 
-The `notify:` block controls delivery timing. Omit it for immediate delivery.
+The `notify:` block controls delivery timing. Omit it for the default: `high` events wait
+for a 15 s settle window, and `normal` and `low` events have no settle window.
 
 ### Debounce
 

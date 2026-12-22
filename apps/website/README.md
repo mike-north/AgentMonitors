@@ -56,6 +56,8 @@ Every doc page is available as plain `.md` at its URL plus the `.md` extension:
 | `/docs/notify-when-a-file-changes` | `/docs/notify-when-a-file-changes.md` |
 | `/docs/agent-integration` | `/docs/agent-integration.md` |
 | `/docs/troubleshooting` | `/docs/troubleshooting.md` |
+| `/docs/persistent-daemon` | `/docs/persistent-daemon.md` |
+| `/docs/cli-reference` | `/docs/cli-reference.md` |
 
 The raw endpoint returns `Content-Type: text/markdown` — usable from `curl`, LLM agents,
 or any HTTP client that wants the plain source.
@@ -79,6 +81,8 @@ or any HTTP client that wants the plain source.
 | `/docs/notify-when-a-file-changes` | `src/pages/docs/notify-when-a-file-changes.md` | End-to-end: notified mid-session when a file changes |
 | `/docs/agent-integration` | `src/pages/docs/agent-integration.md` | Delivery transports, urgency timing, running without MCP |
 | `/docs/troubleshooting` | `src/pages/docs/troubleshooting.md` | Symptom-first fixes for monitors that don't fire or notify |
+| `/docs/persistent-daemon` | `src/pages/docs/persistent-daemon.md` | Keeping a daemon running between sessions |
+| `/docs/cli-reference` | `src/pages/docs/cli-reference.md` | CLI commands and flags |
 
 `public/skill.md` (served at `/skill.md`, linked from the landing page and Getting Started) is a
 separate, static, agent-readable setup guide — it has no paired HTML route, so it isn't a "page"

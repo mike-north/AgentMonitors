@@ -91,7 +91,7 @@ contract (which root configs, cross-project files and host facilities each targe
 [`004`](docs/specs/004-validation-testing.md) §2.14 and guarded by `scripts/nx-cache-contract.test.ts`.
 `pnpm affected` does not run `test:serial`, `test:docker-smoke`, `test:scripts`, lint/format or packaging checks. Run
 `pnpm test:serial` too when you touch daemon, process, IPC, preset or command-lifetime code (see the
-include list in `apps/cli/vitest.serial.config.ts`), and `pnpm test:scripts` (after `pnpm build`) when you touch `scripts/`.
+include list in `apps/cli/src/serial-test-files.test-support.ts`), and `pnpm test:scripts` (after `pnpm build`) when you touch `scripts/`.
 The Nx daemon is disabled (`nx.json`) so host-facility fingerprints are re-checked on every run. Escalate to `pnpm verify` when you change shared compiler, test, lint, dependency, generator or
 package-export configuration (`tsconfig.base.json`, `api-extractor.*.json`, `nx.json`, `project.json`,
 `vitest*.config.ts`, `scripts/test-isolation/`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`),

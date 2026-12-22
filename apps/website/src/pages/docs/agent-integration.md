@@ -85,7 +85,7 @@ own hook mechanism:
 | `SessionEnd`        | `agentmonitors session end`   | Deregisters the session so an idle daemon can reap itself         |
 
 Each command is guarded so an environment without the `agentmonitors` binary on `PATH` degrades to
-a silent no-op (with a one-time onboarding hint on `SessionStart`) rather than a visible error on
+a silent no-op (with an onboarding hint on `SessionStart`) rather than a visible error on
 every prompt.
 
 _Governing spec: [`docs/specs/006-agent-integration.md`](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/006-agent-integration.md)
@@ -176,8 +176,8 @@ surfaced) — those rows are left unread until the push resolves. See the CLI re
 `,` (and each id trimmed), so space-separated ids (`--event-ids 01J...A 01J...B`) are **not**
 recognized as two ids.
 
-Both columns drive the **identical daemon IPC calls** (`hook.claim`, `events.ack`) — the channel is
-a thin push/ack front-end over the same connection the CLI uses, so there is no capability gap, only
+Both columns drive the **identical daemon IPC calls** (`hook.reserve`/`hook.commit`, `events.ack`)
+— the channel is a thin push/ack front-end over the same connection the CLI uses, so there is no capability gap, only
 a different surface.
 
 Copy-runnable, once a session is registered (see

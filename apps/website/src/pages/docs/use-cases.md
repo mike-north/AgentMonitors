@@ -101,6 +101,9 @@ untouched:
 | "This actually has to get reconciled, reliably" | Reliable reaction | `until:` |
 | "Interrupt me now vs. whenever" | Urgency | top-level field |
 
+The `when:`, `deliver:`, and `until:` blocks are not implemented: the runtime does not act on
+them. Of the rows above, only urgency works today.
+
 The power user version of Case B, fully annotated:
 
 ```yaml

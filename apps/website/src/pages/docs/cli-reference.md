@@ -156,7 +156,7 @@ agentmonitors monitor test <path> [options]
 
 | Flag                 | Default | Description                        |
 | --------------------- | ------- | ------------------------------------ |
-| `<path>`               | —        | Path to a single `MONITOR.md` file  |
+| `<path>`               | —        | A monitor's folder or its `MONITOR.md` |
 | `--format <format>`   | `text`   | `text`, `json`                      |
 
 ```bash
@@ -360,7 +360,7 @@ agentmonitors doctor [--dir <path>] [--workspace <path>] [--socket <path>] [--fo
 | ----------------------- | ------------------------------- | ------------------------------------------------------------ |
 | `--dir <path>`          | `<workspace>/.claude/monitors`  | Directory containing monitor definitions                    |
 | `--workspace <path>`   | current working dir             | Workspace to diagnose                                       |
-| `--socket <path>`      | resolved default                 | Only used for the `daemon-reachable` ping                    |
+| `--socket <path>`      | resolved default                 | Unix domain socket of the daemon to query                   |
 | `--format <format>`    | `text`                           | `text`, `json`                                               |
 
 ```bash
@@ -369,9 +369,11 @@ agentmonitors doctor --format json
 
 Answers "is my monitoring working, and if not, where?" in one command: `project-enabled` →
 `monitors-directory` → `monitors-valid` → `daemon-reachable` → `lead-session` → one
-`monitor:<id>` rollup line per discovered monitor. Diagnoses only — never mutates state, and
-never needs a running daemon (it reads the persisted store directly; the socket is used only for
-the reachability ping). Exits `0` only when every check passes.
+`monitor:<id>` rollup line per discovered monitor → `codex-workspace-hooks` → `transport:hook` →
+`transport:channel` → `delivery-verdict`. Diagnoses only — never mutates state, and never needs a
+running daemon (it asks the daemon over the socket when one is up, and otherwise reads the persisted
+store).
+Exits `1` when any check fails; idle and skipped checks do not fail the run.
 
 ---
 
@@ -408,7 +410,8 @@ failed, and exits non-zero on failure.
 
 ## `session` — manage agent sessions
 
-All subcommands route through the daemon socket except `start`/`end`, which lazy-boot the daemon.
+`open`, `close`, and `list` use the daemon when one is running and otherwise fall back to the
+persisted store. `start` lazy-boots the daemon; `end` never boots one.
 
 ### `session open`
 
@@ -598,7 +601,7 @@ printf '{"session_id":"claude-abc123","cwd":"%s","hook_event_name":"UserPromptSu
 ### `channel serve`
 
 ```bash
-agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-id <id>] [--workspace <path>]
+agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-id <id>] [--host-server-name <name>] [--workspace <path>]
 ```
 
 | Flag                       | Default                    | Description                                |
@@ -606,6 +609,7 @@ agentmonitors channel serve [--socket <path>] [--poll-ms <ms>] [--host-session-i
 | `--socket <path>`             | resolved default               | Daemon Unix domain socket path                   |
 | `--poll-ms <ms>`              | `3000`                         | Delivery poll interval in milliseconds           |
 | `--host-session-id <id>`      | `$CLAUDE_CODE_SESSION_ID`      | Host session id                                  |
+| `--host-server-name <name>`   | `agentmonitors`                | Host-assigned channel server identity            |
 | `--workspace <path>`          | `$CLAUDE_PROJECT_DIR`          | Workspace path                                   |
 
 ```bash
@@ -710,12 +714,16 @@ for the target contract.
 | -------------------------------------- | ----------- | -------------------------------------------------------- |
 | Success                               | `0`          | —                                                        |
 | Validation/argument error             | `1`          | stderr (text) or stdout (`{ "error": "..." }` in JSON) |
-| Daemon socket unavailable / timeout   | `1`          | stderr                                                   |
+| Daemon not reachable                  | `1`          | stderr                                                   |
+| Daemon got the request but no reply   | `3`          | stderr                                                   |
 | Unknown source / parse failure        | `1`          | stderr or JSON error                                     |
 | Placeholder command invoked           | `1`          | stderr                                                   |
 
-`hook deliver` is the one exception — it **always** exits `0` so a delivery-check failure can
-never block a Claude Code tool call. All other commands set `process.exitCode = 1` rather than
+The hook entry points (`hook deliver`, `session start`, `session end`, and `hook session-start` /
+`session-end` / `pre-compact` / `post-compact`) are the exception — they **always** exit `0` so a
+failure there can never block the host. When no daemon is running, `session open|close|list` and
+`events ack|list` use the workspace's saved data instead and can still exit `0`. Exit `3` means the
+request may have been applied, so check before you run it again. All other commands set `process.exitCode = 1` rather than
 calling `process.exit(1)`, so in-flight async work and cleanup handlers still complete. The daemon
 socket timeout is 2000 ms (`callDaemon()`); the reachability ping (`doctor`'s
 `daemon-reachable` check, `daemon status`) uses 500 ms.

@@ -26,11 +26,11 @@ The repository's most important behavior lives here: not merely detecting change
 
 ## 1.1 Post-Processing Pipeline Model
 
-> **Status: target.** Every rule in this section is **target**, not current behavior. It names the
+> **Status: target.** Every rule in this section is **target**, not current behavior, except where a
+> subsection below is marked current. It names the
 > conceptual stages an observation passes through on its way to delivery and fixes their order and
 > the one structural seam between them. The current runtime (§2–§9) implements a subset of this
-> model — `Observe → Notify (≈ Pace) → Materialize/Diff → Project → Deliver` — under different
-> names and with the diff computed once per object rather than per recipient (§5.2). This section is
+> model, as the current subsections below describe; **[React]** is not built. This section is
 > the vocabulary the follow-on pipeline work builds on; individual stages are specified in detail by
 > later target work and are introduced here only to lock the names, responsibilities, and order.
 > This formalizes already-resolved decisions from the monitoring capability study
@@ -143,7 +143,10 @@ turn-boundary (§9). None of the three is derivable from the others.
 
 ### 1.1.4 Shape: deterministic derived facts
 
-> **Status: current (G15).** This section is **current** behavior. It details the
+> **Status: current (G15).** This section is **current** behavior. Derived facts are computed only
+> when the monitor also declares `shape.render: rendered`. Each rule is evaluated over
+> the observation's whole snapshot, and the artifact lists the names of the rules that held;
+> per-item markers, as in the example below, are **target**. It details the
 > **Shape** stage of [§1.1.1](#111-the-locked-stage-order): the deterministic computation the runtime
 > performs on a shared, post-Compose snapshot **before** Pace and **before** Diff. It is on the
 > **shared** (left) side of the seam ([§1.1.2](#112-the-shared--per-recipient-seam)), so it runs
@@ -154,7 +157,7 @@ turn-boundary (§9). None of the three is derivable from the others.
 > the source/observation surface ([003 §2.7](./003-source-plugins.md)).
 >
 > Verified: `libs/core/src/runtime/shape.ts` (`computeDerivedFacts` — pure over `(snapshot, now)`,
-> `now` injected, never an ambient clock) wired inside `materializeObservation`
+> `now` injected, never an ambient clock) wired inside `renderObservationEvent()`
 > (`libs/core/src/runtime/service.ts` via `libs/core/src/runtime/shape-stage.ts`) before Diff. Proven
 > by `libs/core/src/runtime/shape.test.ts` (fixed-`now` purity: a crossed threshold yields exactly
 > `revealed`, one minute earlier none) and `libs/core/src/runtime/shape-stage.test.ts`.
@@ -190,7 +193,7 @@ Rules for the derived-facts step:
   so a tick is reproducible and testable with a fixed clock.
 - **Author-declared.** Which facts to compute, and their thresholds (the "soon" horizon, the urgency
   proximity bound), are author configuration, not built-in policy — the rule set is part of the
-  monitor definition's Shape declaration ([001 §5.1](./001-monitor-definition.md#51-shape-declaration-target)).
+  monitor definition's Shape declaration ([001 §5.1](./001-monitor-definition.md#51-shape-declaration-current)).
   A monitor that declares no derived facts gets none; this stage is **optional**.
 - **Runs before Diff (and before Pace).** Derived facts are computed on the **shared** snapshot and
   baked into the rendered artifact (§1.1.5) **before** the per-recipient Diff, so that a fact
@@ -211,7 +214,8 @@ Rules for the derived-facts step:
 
 ### 1.1.5 Shape: render to a stable artifact, then diff the artifact
 
-> **Status: current (G15).** This section is **current** behavior when a monitor declares `shape`. It
+> **Status: current (G15).** This section is **current** behavior when a monitor declares
+> `shape.render: rendered`. It
 > details the **render** half of Shape and pins its relationship to the **Diff** stage. Formalizes
 > resolved decisions from the monitoring capability study
 > ([`docs/product/monitoring-capability-exercises.md`](../product/monitoring-capability-exercises.md)
@@ -220,8 +224,8 @@ Rules for the derived-facts step:
 > this names the artifact that `snapshotText` becomes once Shape renders it.
 >
 > Verified: `libs/core/src/runtime/shape.ts` (`renderArtifact` — byte-stable, sorted keys, facts in
-> authored order) and `libs/core/src/runtime/diff.ts` (`renderShapeArtifact`); when `shape` is
-> declared, `materializeObservation` (`libs/core/src/runtime/service.ts`) diffs the rendered artifact, not
+> authored order) and `libs/core/src/runtime/diff.ts` (`renderShapeArtifact`); when `shape.render: rendered`
+> is declared, `renderObservationEvent()` (`libs/core/src/runtime/service.ts`) diffs the rendered artifact, not
 > the raw source. Proven by `libs/core/src/runtime/shape.test.ts` (same shaped state → byte-identical
 > artifact → no phantom diff; one crossed threshold → exactly one added `revealed` line) and
 > `libs/core/src/runtime/shape-stage.test.ts` (the same, end-to-end through a runtime tick: identical
@@ -246,7 +250,7 @@ Rules for the render-then-diff step:
   downstream as phantom diffs (a delta with no real change), so determinism is a hard requirement, not
   a nicety. (This is the same stability the composite snapshot already requires,
   [003 §2.6](./003-source-plugins.md).)
-- **The rendered artifact is the diff input.** The Diff stage (§5.2, and the per-recipient target Diff
+- **The rendered artifact is the diff input.** The Diff stage (§5.2, and the per-recipient Diff
   of §1.1.2) compares **this artifact** against the consumer's baseline. Because the artifact is shaped
   to diff cleanly, semantic deltas fall out as line-level changes for free: a newly-`revealed` task is
   a **new line**, a task becoming `urgent` is a **changed line**, a `past due` marker **appears** — all
@@ -276,26 +280,28 @@ Rules for the render-then-diff step:
 
 ### 1.1.6 Author-declared payload form
 
-> **Status: current (G15).** This section is **current** behavior. It names the
+> **Status: current (G15).** This section is **current** behavior, with one exception: declaring
+> `artifact` or `rendered` does not change what is delivered. Delivering an artifact handle is **target**,
+> and the rendered artifact comes from `shape.render: rendered` (§1.1.5). It names the
 > **payload form** an author declares for a monitor — the form the shaped/diffed output takes when it
 > is delivered — and the deterministic transform surface that produces a `structured` payload.
 > Formalizes a resolved decision from the monitoring capability study
 > ([`docs/product/monitoring-capability-exercises.md`](../product/monitoring-capability-exercises.md)
 > §S5 item 5, §S2 areas C/G, E5/E8; ledger row **C46**). The authoring field is specified in
-> [001 §5.2](./001-monitor-definition.md#52-payload-form-target); this section specifies its runtime
+> [001 §5.2](./001-monitor-definition.md#52-payload-form-current); this section specifies its runtime
 > meaning. It does not contradict any _current_ rule: today every monitor effectively delivers a
 > `rendered`/`prose` payload (the textual diff + monitor body); the declared form generalizes that.
 >
 > Verified: `libs/core/src/runtime/transform.ts` (`applyPayloadTransform` — `jq` reshapes the
 > delivered payload, a `cel` gate of `false` suppresses delivery entirely) wired into
-> `materializeObservation` (`libs/core/src/runtime/service.ts`), and the stable exported `PayloadForm`
+> `renderObservationEvent()` and `ingest()` (`libs/core/src/runtime/service.ts`), and the stable exported `PayloadForm`
 > type (`prose | structured | artifact | rendered`). Both evaluators are CSP/Workers-safe (no
 > `Function`/`eval`): `jq-in-the-browser` and `cel-js`. Proven by
 > `libs/core/src/runtime/transform.test.ts` (a `jq` projection yields the projected fields; a `cel`
 > gate suppresses; a malformed transform fails validation) and
 > `libs/core/src/runtime/shape-stage.test.ts` (the `structured`/`jq` reshape and `cel`-gate
 > suppression end-to-end through a tick). The optional **Interpret** stage that `prose` invokes
-> remains **target** ([§1.1.8](#118-interpret-a-cheap-agentic-digest-via-the-users-own-ai-tool), G14).
+> is specified in [§1.1.8](#118-interpret-a-cheap-agentic-digest-via-the-users-own-ai-tool) (G14).
 
 A monitor's author **MAY** declare the **payload form** — the shape of what the Shape/Deliver pipeline
 hands the recipient. The four forms are:
@@ -310,7 +316,7 @@ hands the recipient. The four forms are:
 Rules for the payload-form step:
 
 - **Form is author-declared, not inferred.** The form is part of the monitor definition
-  ([001 §5.2](./001-monitor-definition.md#52-payload-form-target)); the runtime does not guess it from
+  ([001 §5.2](./001-monitor-definition.md#52-payload-form-current)); the runtime does not guess it from
   the source. Omitting it preserves today's behavior (a `rendered`/`prose` textual delivery).
 - **`prose` ⇒ Interpret may run; the other forms may skip it.** `structured`, `artifact`, and
   `rendered` are deterministic-floor forms that do **not** require the Interpret stage. `prose` is the
@@ -339,14 +345,15 @@ Rules for the payload-form step:
 > **Example (E6 vs E8 — the two poles).** A workout monitor declares `payload: structured` with a `jq`
 > transform that projects each set's `{ weight, reps, rpe }` and the session `heartRate` — the trainer
 > agent receives the **numbers** it must compute weight adjustments from, never a prose digest that
-> would destroy them. The OmniFocus overview monitor (E8) declares `payload: rendered` — its recipient
+> would destroy them. The OmniFocus overview monitor (E8) declares `payload: rendered` with
+> `shape.render: rendered` — its recipient
 > watches the diffable artifact and wants only the changed lines. Same pipeline, opposite declared
 > forms, chosen by "compute precisely on it" vs. "monitor it for change."
 >
 > **Test implication.** A monitor declaring `payload: structured` with a `jq` projection, evaluated
 > against a fixed shaped snapshot, yields exactly the projected fields (and a malformed transform
-> fails validation, [001 §5.2](./001-monitor-definition.md#52-payload-form-target)); the same snapshot
-> under `payload: rendered` yields the §1.1.5 text artifact instead.
+> fails validation, [001 §5.2](./001-monitor-definition.md#52-payload-form-current)); the same snapshot
+> under `payload: rendered` with `shape.render: rendered` yields the §1.1.5 text artifact instead.
 
 ### 1.1.7 Baseline strategy: per-recipient Diff semantics (_current_)
 
@@ -516,10 +523,11 @@ this degenerate case (no intermediate steps to collapse).
 > agentic reading of the **per-recipient delta** that runs **after** the per-recipient Diff and before
 > Deliver, on the **per-recipient** (right) side of the seam
 > ([§1.1.2](#112-the-shared--per-recipient-seam)). It is invoked **only** when the author declares
-> `payload.form: prose` ([001 §5.2](./001-monitor-definition.md#52-payload-form-target),
+> `payload.form: prose` ([001 §5.2](./001-monitor-definition.md#52-payload-form-current),
 > [§1.1.6](#116-author-declared-payload-form)); the other three forms skip it. The stage is disabled
 > unless an `InterpretAdapter` is injected into `AgentMonitorRuntime`, so the default (no adapter)
-> behavior is the degenerate, fully-backward-compatible case. Formalizes a resolved
+> behavior is the degenerate, fully-backward-compatible case. The `agentmonitors` CLI and daemon
+> inject no adapter, so a `prose` monitor run through them gets no Interpret call. Formalizes a resolved
 > decision from the monitoring capability study
 > ([`docs/product/monitoring-capability-exercises.md`](../product/monitoring-capability-exercises.md)
 > §S4, resolved §S5 item 3; ledger rows **C45/C10/C11/C38/C12**, with E5 as the flagship — the first
@@ -662,14 +670,14 @@ tool-throws→rendered-fallback-recorded, no-adapter→no-AI-call) and
 
 For each runtime tick, the implementation **MUST**:
 
-1. scan the supplied monitors directory for `**/MONITOR.md`
+1. scan the supplied monitors directory for folder (`<id>/MONITOR.md`) and flat (`<id>.md`) monitors ([001](./001-monitor-definition.md))
 2. parse valid monitor definitions and collect parse errors separately
 3. resolve each parsed monitor's `source` name against the source registry
-4. fail the tick if a parsed monitor references an unknown source
+4. fail the tick if a parsed monitor references an unknown source, unless that monitor has held notify work, which is retained and reported instead (§4.6)
 5. validate the source-specific `watch` config (minus `type`) with `validateWatchScope`; skip invalid config before scheduling, observation, notify processing, or admission, so a rejected config records no drop and queues no retry
    5a. drain the monitor's retained materialization work oldest admission first, and skip the rest of the monitor's evaluation while any of it remains (§2.7)
 6. determine whether the monitor is due to run
-7. call the source's `observe()` method with: the monitor's `scope`, the monitor's previously persisted source state if any, the runtime-supplied `now` timestamp
+7. call the source's `observe()` method with: the monitor's `scope`, the monitor's previously persisted source state if any, the runtime-supplied `now` timestamp, the workspace path
 8. route returned observations through notify dispatch
 9. materialize emitted observations as durable events, queue failed envelopes, and persist updated source/notify state in one immediate transaction
 10. report emitted ids and errors from the committed result
@@ -679,8 +687,8 @@ A materialization failure rolls back that envelope's event/projection/cursor/sna
 Earlier successful siblings remain events; the failed envelope and every later sibling enter the
 bounded outbox before source/notify state advances, when the outbox can retain that whole ordered
 suffix (below). If the outbox write or the state write fails, the outer transaction rolls back the
-batch and retains the prior source baseline. Interpret and the audit rows other than an
-unretained failure's `errored` outcome run best-effort only after that durable boundary.
+batch and retains the prior source baseline. Interpret and the audit rows other than drop rows
+(below) run best-effort only after that durable boundary.
 
 #### Admission outcomes when the outbox cannot retain a suffix
 
@@ -1181,12 +1189,13 @@ and replacement exclusion, workspace/monitor isolation and independent SQLite re
   `{ monitorId, nextDueAt }` for an interval monitor or a retained retry waiting for its due time
   (§2.7), or `{ monitorId, waitingForCron: true }` while waiting for an eligible cron minute.
   An active watcher owns its cadence and can still have its definition rejected by a scan.
+  A monitor file rejected for an invalid `cadence` is also listed with its `validationError`.
 
 The runtime **MUST** surface `erroredObservations` so a caller (e.g. the CLI tick output, §10.1/§10.2) can report a failed observation rather than print a clean `emitted 0` that an author cannot distinguish from a genuine no-change.
 
 The runtime **MUST** surface `skippedMonitors` so a caller can distinguish "monitors exist but are not yet due" from "no monitors found" — two situations that previously produced identical CLI output (issue #152).
 
-Verified: `libs/core/src/runtime/types.ts` — `RuntimeTickResult`, `ErroredObservation`, `SkippedMonitor`; `libs/core/src/runtime/service.ts` — `tick()` populates `erroredObservations` in both the `observe()` and `ingest()` error branches alongside the `recordObservationHistory({ result: 'errored' })` write; populates `skippedMonitors` in the `!schedule.due` branch from the same scheduling decision.
+Verified: `libs/core/src/runtime/types.ts` — `RuntimeTickResult`, `ErroredObservation`, `SkippedMonitor`; `libs/core/src/runtime/service.ts` — `evaluateMonitorTickOutcome()` populates `erroredObservations` in both the `observe()` and `ingest()` error branches alongside the `recordObservationHistory({ result: 'errored' })` write; populates `skippedMonitors` when the scheduling decision is not due.
 
 ### 2.6 Held notify work while the source fails (_current_)
 
@@ -1455,7 +1464,9 @@ path). Registration **MUST** be refused when:
 - the key is not a verify scratch path, or its token differs from `runId` (a real watched path can
   never acquire by-key authority; a verify that edits a real file keeps the exact-event-id cleanup of
   005 §16 step 9);
-- the owner session does not exist, is not `active`, or belongs to another workspace;
+- the owner session does not exist, is `dormant` (it has ended or been retired), or belongs to another
+  workspace. A `suspended` owner ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget))
+  is still present, here and in the proof phase below;
 - the same workspace, monitor and key are already owned by another run;
 - the `runId` is already registered for a different owner, workspace, monitor or key.
 
@@ -1463,7 +1474,7 @@ Repeating an identical registration (a retry, including after a crash or daemon 
 that returns the existing record, so one run never holds more than one record. Only verify
 registration creates these records.
 
-**Proof phase.** While the owner session is `active` and has not requested cleanup, the artifact's
+**Proof phase.** While the owner session is `active` or `suspended` and has not requested cleanup, the artifact's
 observations are ordinary work: they materialize and project normally, so the run can observe its
 own proof delivery.
 
@@ -1715,7 +1726,7 @@ the watch path, and `explain`/`doctor` all thread it
 through). See the [`monitor_state` schema](#monitor_state) for the key, the
 NULL-safe uniqueness, and the one-time re-baseline migration.
 
-**Restart-safety / upgrade backfill (issue #109):** When a persisted `notifyState.pendingDebounce` or `notifyState.pendingRollup` batch is hydrated on daemon restart, envelopes written before the range-urgency upgrade may lack an `effectiveUrgency` field. The runtime **MUST** backfill it on hydration using `effectiveObservationUrgency(monitor, observation)` so that the materialized `monitor_events.urgency` row is never written with an undefined value. `effectiveObservationUrgency` degrades cleanly when the hydrated monitor snapshot itself lacks `urgencyMax` (old monitor): the `URGENCY_BY_RANK[NaN] ?? lo` fallback returns the monitor's base urgency. The `pendingRollup` batch survives daemon restarts and flushes on the next window opening (BP1; [§4.4](#44-scheduled-rollup-pace-mode-current)).
+**Restart-safety / upgrade backfill (issue #109):** When a persisted `notifyState.pendingDebounce` or `notifyState.pendingRollup` batch is hydrated on daemon restart, envelopes written before the range-urgency upgrade may lack an `effectiveUrgency` field. The runtime **MUST** backfill it on hydration using `effectiveObservationUrgency(monitor, observation)` so that the materialized `monitor_events.urgency` row is never written with an undefined value. `effectiveObservationUrgency` degrades cleanly when the hydrated monitor snapshot itself lacks `urgencyMax` (old monitor): it treats the band as degenerate (`urgencyMax` equal to `urgency`) and returns the monitor's base urgency. The `pendingRollup` batch survives daemon restarts and flushes on the next window opening (BP1; [§4.4](#44-scheduled-rollup-pace-mode-current)).
 
 **Malformed notify state (_current_).** A state read **MUST** validate the persisted runtime-owned
 fields, including the structure of held batches and each held observation's title and timestamp.
@@ -1735,7 +1746,7 @@ to treat plugin-owned `sourceState` as opaque JSON.
 Verified by `libs/core/src/runtime/persisted-json-columns.test.ts` and
 `libs/core/src/runtime/persisted-json-isolation.test.ts`.
 
-Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState` (lines 131–135); `libs/core/src/storage/schema.ts` — `monitorState` table (lines 98–105).
+Verified: `libs/core/src/runtime/types.ts` — `MonitorRuntimeState`; `libs/core/src/storage/schema.ts` — `monitorState`.
 
 ### 3.1 Local data permission model — the local trust boundary (_current_)
 
@@ -1874,6 +1885,10 @@ under a different name, preserving any dependents, then reopen the database.
 Rows written through the removed `InboxService` API stay in the archive with their original
 lifecycle state and acknowledgement timestamps. Open the upgraded database in SQLite to read them.
 
+Migration 5 adds `registered_at` and `closed_at` to `agent_sessions`, so the daemon can order
+session registration and end itself ([§6.1](#61-session-identity)). It sets `closed_at` on sessions
+that are already `dormant`, so a late hook cannot reactivate them.
+
 Migration 6 appends the host-process evidence columns of [§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)
 to `agent_sessions` (`host_process_kind`, `host_process_pid`, `host_process_start_time`,
 `host_process_detail`, `host_process_observed_at`). Every existing session keeps `NULL` in all five:
@@ -1890,7 +1905,8 @@ SELECT * FROM legacy_inbox_items;
 ```
 
 The archive is outside the runtime delivery pipeline. The replacement session and event commands
-require a running daemon and work with runtime deliveries (§12).
+work with runtime deliveries (§12), through the daemon or, when none is running, the workspace's
+persisted store ([005](./005-cli-reference.md)).
 
 **Mixed-version limitation.** A pre-ledger release can open a migrated database and recreate
 an empty `inbox_items` table. That release's `InboxService` API can write rows to the recreated
@@ -1911,8 +1927,8 @@ Concurrent openers resume at the last committed version. Opening a current datab
 migrations. Opening a newer database MUST report the path and both version numbers.
 
 For example, a version 0 database remains at version 0 if the second table rebuild in migration 1
-fails. A later successful open commits both rebuilds with version 1 before applying migrations 2,
-3, and 4. `storage/db.migration.test.ts` checks rollback, fresh and current opens, concurrent opens
+fails. A later successful open commits both rebuilds with version 1 before applying the later
+migrations in order. `storage/db.migration.test.ts` checks rollback, fresh and current opens, concurrent opens
 from versions 0 and 3, future-version refusal, archival of queued and acknowledged rows, journal
 creation, receipt schema creation, and pre-ledger startup DDL after archival.
 `storage/db.released-shapes.test.ts` exercises released schemas and their retained rows.
@@ -1969,19 +1985,19 @@ Verified: `libs/core/src/runtime/types.ts` — `defaultNotifyConfigForUrgency()`
 
 For `throttle`: the first observation after any suppression window emits immediately; further observations inside the suppression window are dropped; `suppressedUntil` is updated from the emitted observation time.
 
-Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle branch (lines 523–536).
+Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle branch.
 
 ### 4.3 Debounce semantics
 
-For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation (§4.1) and policy edits (§4.6) may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
+For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation (§4.1), policy edits (§4.6) and a forced tick (`daemon once --force`, §10.1) may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
 
-Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush path (lines 499–508) and accumulation paths (lines 540–561).
+Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush and accumulation paths.
 
 For example, a source returning at 12:00:05.123 with a 15-second debounce has a natural deadline of 12:00:20.123, regardless of when its tick began. `poll-admission.test.ts` checks delayed acquisition, the deadline, and reopening the store.
 
 The pending debounce state uses the `PendingDebounceState` shape: `{ observations: StoredObservationEnvelope[]; dueAt: string }`.
 
-Verified: `libs/core/src/runtime/types.ts` — `PendingDebounceState` (lines 137–140).
+Verified: `libs/core/src/runtime/types.ts` — `PendingDebounceState`.
 
 ### 4.4 Scheduled-rollup Pace mode (_current_)
 
@@ -2011,7 +2027,7 @@ three clocks especially visible:
 
 - **Observation clock** — how often the source polls (e.g. every hour). Can be as slow as the
   delivery window or slower; there is no requirement to poll at low latency when delivery is a daily
-  digest. This is the key cost advantage of rollup: the author **SHOULD** relax `watch.interval`
+  digest. This is the key cost advantage of rollup: the author **SHOULD** relax `cadence.interval`
   to match the delivery frequency (see [001 §3.6](./001-monitor-definition.md)), reducing both
   observation cost and token cost without changing the delivery outcome.
 - **Pace clock** — the rollup window schedule (e.g. `0 9 * * 1-5`). Determines _when_ the
@@ -2020,7 +2036,7 @@ three clocks especially visible:
   lands in session projection and is picked up at the next appropriate lifecycle, independent of
   when the window opened.
 
-**Runtime semantics (target):**
+**Runtime semantics (_current_):**
 
 1. **Accumulation.** Each observation produced since the last window flush is appended to a durable
    accumulation batch in `monitorState.notifyState` (analogous to `pendingDebounce` but without a
@@ -2450,7 +2466,7 @@ If an emitted observation omits fields, the runtime **MUST** derive them as foll
   `queryScope` so the source-agnostic lifecycle is filterable without each source duplicating it.
 - `snapshotMetadata`: observation `snapshot`, otherwise `{}`
 
-Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`.
+Verified: `libs/core/src/runtime/service.ts` — `renderObservationEvent()`, `effectiveObservationUrgency()`.
 
 ### 5.2 Snapshots and diffs
 
@@ -2525,7 +2541,7 @@ What the rebuild preserves, loses and refuses:
   silently admit rows the table rejected, so the open stops with a `SchemaMigrationError`
   instead. The message names the table, and the column when one is identifiable (a `CHECK`
   that mentions no column is reported as "the table has a table-level CHECK constraint", and
-  a `STRICT` table likewise names no column), and ends with the remedy: SQLite
+  a `STRICT` table likewise names no column), and states the remedy: SQLite
   cannot drop a column or table constraint in place, so rebuild the table by hand without it (or
   restore the database), and the open will then proceed.
 
@@ -2555,7 +2571,7 @@ frontiers are unchanged by these sequences.
 
 The renderer is chosen by the object's `change-detection.strategy` (003 §4.2/§11.3), via `buildDiff(previous, current, strategy)`:
 
-- **Default** (`strategy` omitted, `text-diff`, `exit-code`, or anything else `buildDiff` does not recognize): a line-level unified-style representation capped at 20 changed lines, produced by `buildTextDiff`. If previous and current text are identical, `buildTextDiff` returns the empty string.
+- **Default** (`strategy` omitted, `text-diff`, `exit-code`, or anything else `buildDiff` does not recognize): a line-level unified-style representation produced by `buildTextDiff`, which stops after the line pair that brings the output to 20 `-`/`+` lines (so at most 21; a line changed in place renders as two). If previous and current text are identical, `buildTextDiff` returns the empty string.
 - **`strategy: json-diff`**: a **structural** diff — added/removed/changed elements or key paths, e.g. `- removed[number=430]: {"number":430,"title":"..."}` — produced by `buildJsonDiff`, capped at 20 diff entries with an explicit `… N more changes elided` marker (the `json-diff` analog of `buildTextDiff`'s line cap), and each rendered value truncated at 300 characters. This avoids `buildTextDiff` degrading a compact single-line JSON snapshot into a whole-line remove-all/add-all when one array element changes (issue #437) — the json-diff strategy already detects the change structurally; the rendered `diffText` no longer throws that structure away. Arrays of objects are diffed by element identity where feasible: a stable-key heuristic (trying `id`, `key`, `uuid`, `_id`, `slug`, `sha`, `number`, `name`, in that order, for a field that is a unique scalar on every element of both sides) first, then whole-element deep-equality matching (order-insensitive; added/removed only — no reliable identity to report a `changed` element against) when no such field exists; arrays of non-object elements diff positionally by index. Both identity-based matchers are themselves order-insensitive, but `hasChanged` is array-order-**sensitive** (it sorts object keys, never array elements) — so a pure element reorder renders an explicit `reordered` entry rather than an empty diff, preserving "change detected ⟺ non-empty `diffText`". `buildJsonDiff` falls back to `undefined` — and `buildDiff` then falls back to `buildTextDiff` — whenever either side fails to parse as JSON, identical to each `json-diff` source's own `hasChanged` fallback (003 §11.3/§4.2): this specific parse-fallback decision never disagrees between the two.
 
 > **Known gap (not yet fixed): `command-poll`'s `ignore-paths` is not carried through to the renderer.**
@@ -2568,7 +2584,7 @@ The renderer is chosen by the object's `change-detection.strategy` (003 §4.2/§
 > Fixing this (carrying `ignore-paths` through the persisted snapshot metadata and stripping the
 > same fields before rendering) is a follow-up, not implemented as part of issue #437.
 
-Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`; `libs/core/src/runtime/store.ts` — `insertEvent()`, `collapseNetForClaim()`, `saveSnapshot()`/`latestSnapshot()` (private SQLite snapshot sequence); `libs/core/src/runtime/diff.ts` — `buildDiff()`, `buildTextDiff()` (cap at 20 lines), `buildJsonDiff()` (cap at 20 entries); `libs/core/src/runtime/transactional-materialization.test.ts` (rollback after cursor and snapshot failures).
+Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`, `renderObservationEvent()`; `libs/core/src/runtime/store.ts` — `insertEvent()`, `collapseNetForClaim()`, `saveSnapshot()`/`latestSnapshot()` (private SQLite snapshot sequence); `libs/core/src/runtime/diff.ts` — `buildDiff()`, `buildTextDiff()` (stops at 20 output lines), `buildJsonDiff()` (cap at 20 entries); `libs/core/src/runtime/transactional-materialization.test.ts` (rollback after cursor and snapshot failures).
 
 This makes snapshot history an object-level concern rather than a monitor-level or session-level concern (SP5).
 
@@ -2596,7 +2612,7 @@ because the batch stores the whole definition snapshot with each observation.
 
 This holds because of how the runtime is built, not because of a special case:
 
-- `processObservation` writes `urgency`, `title` and `body` onto the `monitor_events` row from the
+- `renderObservationEvent` sets the `monitor_events` row's `urgency`, `title` and `body` from the
   observation's stored definition snapshot, and no code path updates those columns afterwards.
 - Every delivery surface (the `turn-interruptible`/`turn-idle`/`post-compact` claims, the hook and
   channel renderers, hook state, `events` output) renders the stored row, its stored digests and its
@@ -2638,7 +2654,7 @@ is read-only and never gates, delays or alters delivery.
 
 > **Status: current.** Resolves issue [#449](https://github.com/mike-north/AgentMonitors/issues/449).
 >
-> Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`;
+> Verified: `libs/core/src/runtime/service.ts` — `renderObservationEvent()`;
 > `libs/core/src/runtime/event-title.test.ts` (the core rule) and
 > `apps/cli/src/commands/event-title-transports.test.ts` (the same title on both transports).
 
@@ -2684,11 +2700,11 @@ and remain unbounded.
 
 Persisted events are not directly tied to one session. They are projected into matching sessions via `session_event_state`. When an event is inserted, the runtime **MUST** project it into matching **lead** sessions only.
 
-Current projection rules: an event in workspace `W` projects into lead sessions whose `workspacePath` matches `W` **and** into lead sessions whose `workspacePath` is `null`, representing global visibility. Subagent sessions are tracked but do not receive automatic event projection.
+Current projection rules: an event in workspace `W` projects into lead sessions whose `workspacePath` matches `W` **and** into lead sessions whose `workspacePath` is `null`, representing global visibility. Subagent sessions are tracked but do not receive automatic event projection. Three cases narrow this set: an ephemeral monitor's event projects only into its declaring session ([007 §4.6](./007-agent-facing-interaction.md)), a direct post only into its recipient ([§7.2](#72-direct-posts-and-required-acknowledgement-current)), and an event completed from the retry outbox only into sessions registered before its observation was admitted ([§2.7](#27-retained-work-drains-before-newer-source-input-current)).
 
 As of G10 PR-A, the projection step also computes each recipient's **per-recipient delta** — the shared event's shaped artifact diffed against that session's own baseline cursor (`session_object_cursor`, [§1.1.2](#112-the-shared--per-recipient-seam)) — and records it on `session_event_state.diff_text`. A session's first projection of an object seeds its cursor to the pre-event state (so a late joiner hears only changes after it registered); `markClaimed` advances the cursor to the artifact the recipient was shown. Legacy rows (materialized before G10) carry a `NULL` `session_event_state.diff_text` and fall back to the shared `monitor_events.diff_text`.
 
-Verified: `libs/core/src/runtime/store.ts` — `insertEvent()` filters `sessionsForWorkspace(event.workspacePath)` with `.filter(candidate => candidate.role === 'lead')` and computes/records the per-recipient `diff_text` in the same projection loop (durable before any Interpret await). `sessionsForWorkspace()` returns sessions matching the workspace path **or** sessions with a `null` workspace path. Proven by `libs/core/src/runtime/per-recipient-diff.test.ts`.
+Verified: `libs/core/src/runtime/store.ts` — `writeEvent()` (called by `insertEvent()`) filters `sessionsForWorkspace(event.workspacePath)` with `.filter(candidate => candidate.role === 'lead')` and computes/records the per-recipient `diff_text` in the same projection loop (durable before any Interpret await). `sessionsForWorkspace()` returns sessions matching the workspace path **or** sessions with a `null` workspace path. Proven by `libs/core/src/runtime/per-recipient-diff.test.ts`.
 
 ### 6.1 Session identity
 
@@ -2729,7 +2745,7 @@ explicitly ended session when recovery restarts the daemon" in
 
 > **Status: current** (Refs #312, #396). This is the interim bound for a session whose liveness
 > cannot be verified, which today is every session, because no host surface is verified
-> ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttargettarget)). Inactivity does not
+> ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)). Inactivity does not
 > show that a session has gone, so a session on a verified surface is exempt.
 
 §6.1 makes a session dormant on an **explicit** close (the `session close` verb, driven by the host's
@@ -2842,8 +2858,8 @@ comparison treats a pid whose start identity differs as gone.
 
 - The hook walks up its own ancestry. It climbs only through processes it recognises as wrappers:
   shells and package-runner launchers. It identifies the first `claude` process it reaches. An
-  npm-installed `claude` shows its interpreter (`node`) as its command name, so for `node`, `npm`
-  and `npx` the walk also reads the command line (`/proc/<pid>/cmdline` on Linux, `ps -o args=` on
+  npm-installed `claude` shows its interpreter (`node`) as its command name, so for `node`,
+  `nodejs`, `npm` and `npx` the walk also reads the command line (`/proc/<pid>/cmdline` on Linux, `ps -o args=` on
   macOS); one that runs the Claude Code entrypoint counts as a `claude` process.
 - It records `unknown` whenever the answer is uncertain: a parent exits during the walk, the walk
   reaches pid 1 or its depth cap, an unrecognised process sits between the hook and `claude`, a
@@ -2855,8 +2871,8 @@ comparison treats a pid whose start identity differs as gone.
   internal environment variable, `AGENTMONITORS_INTERNAL_VERIFIED_HOST_SURFACES`, adds surfaces to
   the list for that trace. It is not a user setting, but any process can set it through inherited
   environment, so it is not a trusted source: it **MUST NOT** become an authority for retiring or
-  suspending sessions. Step 2 (suspension on host loss) needs a trusted source for the verified
-  list, such as a constant shipped in the release after a live trace confirms the surface.
+  suspending sessions. Suspension on host loss (step 2) takes its verified list from a constant
+  shipped in the code, to which a surface is added only after a live trace confirms it.
 - A refresh that carries no evidence keeps what an earlier hook recorded. A headless
   `session open` records nothing: such a session is logical only, its liveness is unknown, and it
   is never retired for host loss.
@@ -2964,7 +2980,7 @@ and interrupted-close atomicity, plus real-hold diagnosis beside an existing rec
 For each projected event, the runtime tracks session-specific delivery state via `session_event_state`. These concepts are distinct (SP4):
 
 - **Unread:** `acknowledgedAt IS NULL` in `session_event_state`. The session has not acknowledged the event.
-- **Claimed (pending → notified) for monitor events:** `claim_started_at_ms IS NOT NULL` and the claim TTL has not elapsed. The event has been surfaced at least once at a delivery lifecycle. Implemented as `pendingEventsForSession()` (unacknowledged events with no claim-cycle start or a start at or before `now − claimTtlMs`). `firstNotifiedAt` records the **first** claim and is never overwritten: a repeat claim within a live cycle updates only `lastClaimAt` and `lastClaimLifecycle`; a claim after expiry also starts a new cycle. Every claim, first or repeat, advances the recipient's object cursor only forward (§1.1.2).
+- **Claimed (pending → notified) for monitor events:** `claim_started_at_ms IS NOT NULL` and the claim TTL has not elapsed. The event has been surfaced at least once at a delivery lifecycle. `pendingEventsForSession()` selects the complement: unacknowledged monitor events with no claim-cycle start, or one at or before `now − claimTtlMs`. `firstNotifiedAt` records the **first** claim and is never overwritten: a repeat claim within a live cycle updates only `lastClaimAt` and `lastClaimLifecycle`; a claim after expiry also starts a new cycle. Every claim, first or repeat, advances the recipient's object cursor only forward (§1.1.2).
 - **Acknowledged:** `acknowledgedAt IS NOT NULL`. The session explicitly marked the event read.
 
 This distinction matters because a claimed event may still need user or agent attention later.
@@ -2980,7 +2996,7 @@ Bulk acknowledgement selects eligible unread projection IDs without reading even
 It therefore acknowledges projections for malformed tags as well as readable siblings, while
 preserving the existing exclusions for active reservations and suppressed projections.
 
-Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()` (lines 435–452) and `pendingEventsForSession()` (lines 454–476); `libs/core/src/storage/schema.ts` — `sessionEventState` columns (lines 86–96).
+Verified: `libs/core/src/runtime/store.ts` — `unreadEventsForSession()`, `pendingEventsForSession()`; `libs/core/src/storage/schema.ts` — `sessionEventState`.
 
 ### 7.1 Claim expiry (_current_)
 
@@ -3082,7 +3098,7 @@ covers legacy projections and keyed replay across database connections.
 
 Each session has a hook-state JSON file on disk. The file is written atomically (write to `.tmp`, then `rename`) to prevent partial reads.
 
-Verified: `libs/core/src/runtime/service.ts` — `writeJsonAtomic()` (lines 45–50).
+Verified: `libs/core/src/runtime/service.ts` — `writeJsonAtomic()`; `libs/core/src/security/local-permissions.ts` — `writePrivateFileAtomic()`.
 
 The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unread counts for `low`, `normal`, `high`, and `total`, `hasPendingHigh`, `hasPendingNormal`, `hasPendingLow`, `latestHighTitles`.
 
@@ -3090,21 +3106,22 @@ The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unr
 
 `latestHighTitles` contains the titles of up to the 5 most recent eligible high-urgency events.
 
-Verified: `libs/core/src/runtime/service.ts` — `refreshHookState()` (lines 426–447): settle window check at line 430–432; `highUnread.slice(-5)` at line 441. `libs/core/src/runtime/types.ts` — `SessionHookState` (lines 121–129).
+Verified: `libs/core/src/runtime/service.ts` — `refreshHookState()`, `isSettledHigh()`; `libs/core/src/runtime/types.ts` — `SessionHookState`.
 
 ## 9. Delivery Lifecycles
 
 The runtime supports three delivery lifecycles as the `DeliveryLifecycle` union type: `turn-interruptible`, `turn-idle`, `post-compact`.
 
-Verified: `libs/core/src/runtime/types.ts` — `DeliveryLifecycle` (lines 18–22).
+Verified: `libs/core/src/runtime/types.ts` — `DeliveryLifecycle`.
 
-The runtime may receive a delivery-decision clock for deterministic evaluation. It applies to
-eligibility previews, claims, reservations and diagnosis; reservation expiry still uses wall time.
-When no clock is supplied, delivery eligibility uses the current time.
+The runtime may receive a delivery-decision clock for deterministic evaluation. It sets the time
+for the high-urgency settle window (§9.1) in eligibility previews, claims, reservations, hook state
+and diagnosis. Claim expiry (§7.1), post deadlines (§7.2) and reservation expiry still use wall
+time. When no clock is supplied, the settle window also uses the current time.
 
 `AgentLifecycleEvent` is a broader union that also includes `session-opened`, `session-dormant`, `turn-ended`, and `pre-compact`. These additional events are used by the adapter hook map but do not correspond to delivery claim points.
 
-Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent` (lines 9–16).
+Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent`.
 
 **Claimed set equals rendered set (current).** For every delivery lifecycle, the runtime
 **MUST** derive rendering and the committed candidate set from the same selected net-collapse
@@ -3140,7 +3157,7 @@ An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `p
 
 Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, and `diffText`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
 
-Verified: `libs/core/src/runtime/service.ts` — `claimDelivery()` turn-interruptible high branch: `settledHigh` filters by age, payload includes `summarizeEvents(...)` and a full `events` array with `body: event.body` and the recipient-specific `diffText` (`perRecipientDiffsForSession`, falling back to `MonitorEventRecord.diffText`).
+Verified: `libs/core/src/runtime/service.ts` — `decideDelivery()` turn-interruptible high branch: `settledHigh` filters by age, payload includes `summarizeEvents(...)` and a full `events` array with `body: event.body` and the recipient-specific `diffText` (`perRecipientDiffsForSession`, falling back to `MonitorEventRecord.diffText`).
 
 #### 9.1.1 Cross-monitor coalescing window (issue #441)
 
@@ -3172,17 +3189,18 @@ reminder to a later call:
   **This field exists because neither `events` nor `message` is, on its own, enough for a
   length-bounded (events-rendering) transport to notice the coalesced reminder**: the hook-deliver
   and channel transports render `events` as concrete per-event blocks and never consult `message`
-  once `events` is non-empty (§5.1, §5.5, §6). Before `coalescedReminder` existed, `claimDelivery`
+  once `events` is non-empty ([006 §4.2.1 and §5.5](./006-agent-integration.md)). Before `coalescedReminder` existed, `claimDelivery`
   claimed the coalesced normal rows alongside the surfaced high events, but neither bounded
   transport rendered them anywhere — a claimed-but-unrendered violation of the claimed-set-equals-
-  rendered-set invariant (§5.5). Both bounded transports **MUST** render `coalescedReminder`,
+  rendered-set invariant ([006 §5.5](./006-agent-integration.md)). Both bounded transports **MUST** render `coalescedReminder`,
   sanitized, as a footer appended AFTER the packed event block(s), **and MUST append their own
   transport-owned acknowledge action step to that footer** — exactly as the standalone reminder of
   §9.2 does (the hook transport's `agentmonitors events ack`, the channel transport's `agentmon_ack`
   tool; [006 §5.1.1](006-agent-integration.md#511-attribution-is-transport-owned-delivered-text-is-self-sufficient-issues-438-434)).
   The runtime's `coalescedReminder` carries only the transport-neutral body, so without this the
   coalesced reminder would be self-insufficient (a "changes are pending" line with no way to act),
-  the exact trap §9.2's self-sufficiency contract exists to prevent. See §5.1 and §6 for the exact
+  the exact trap §9.2's self-sufficiency contract exists to prevent. See
+  [006 §4.2.1 and §5.5](./006-agent-integration.md) for the exact
   rendering and cap-sizing contract. A transport that renders `message` directly instead of `events`
   (e.g. `hook claim --format text`) needs no separate handling — the reminder is already part of
   `message` there.
@@ -3209,7 +3227,8 @@ reminder to a later call:
 - A length-bounded transport sizing how many whole high-urgency event blocks fit under its cap
   **MUST** also account for a pending coalesced reminder — its own doc comment/API
   (`previewCoalescedReminder`/`previewCoalescedReminderClient`) exists precisely so sizing can
-  reserve room for it BEFORE packing event blocks, not just after (see §5.1/§5.5).
+  reserve room for it BEFORE packing event blocks, not just after (see
+  [006 §4.2.1 and §5.5](./006-agent-integration.md)).
 - **Scope note:** this coalescing is specific to `turn-interruptible` (high + normal). Low-urgency
   reminders fire at the separate `turn-idle` lifecycle (§9.3) and are not folded in — a lifecycle
   boundary, not a settle-window artifact, separates them, so there is no equivalent "same call"
@@ -3318,7 +3337,7 @@ claimed (`firstNotifiedAt` set). Claiming **MUST NOT** acknowledge them (`acknow
 null) (BP2). Bounded hook recaps consume only the post offers represented in the rendered context
 (006 §5.5).
 
-Verified: `libs/core/src/runtime/service.ts` selects the `post-compact` claim.
+Verified: `libs/core/src/runtime/service.ts` — `decideDelivery()` selects the `post-compact` claim.
 `store.markClaimed()` records claim metadata, starts a monitor cycle when needed (§7.1), and
 advances the post schedule (§7.2) while leaving acknowledgement state intact. The mixed recap regression in
 `libs/core/src/runtime/claim-ttl.test.ts` covers independent post deadlines and monitor claim expiry
@@ -3333,7 +3352,7 @@ The CLI exposes two operational modes for the runtime:
 
 `agentmonitors daemon once [monitorsDir]` creates a local `AgentMonitorRuntime` in-process and calls `runtime.tick()` once without starting a socket server. It does not go through the daemon IPC socket.
 
-In `text` format the command prints `Evaluated N monitor(s), emitted M event(s).`. When the tick has one or more errored observations (§2.5), the trailing period is replaced by `, K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — so a broken source is visible without any verbose flag. When `K` is zero the output is unchanged (the genuine no-change case stays clean — the command must not "cry wolf"). In `json` format the full `RuntimeTickResult`, including `erroredObservations`, is printed verbatim.
+In `text` format the command prints `Evaluated N monitor(s), emitted M event(s).`. When the tick has one or more errored observations (§2.5), the trailing period is replaced by `, K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — so a broken source is visible without any verbose flag. When `K` is zero no errored lines are added (the genuine no-change case stays clean — the command must not "cry wolf"). Skipped monitors are reported too (issue #152): monitors not yet due add ` (N not yet due — next due in Xs)` to the summary line, and a monitor skipped for invalid source config or an invalid `cadence`, or waiting for a matching cron minute, gets its own indented line. In `json` format the full `RuntimeTickResult`, including `erroredObservations`, is printed verbatim.
 
 _Current:_ `daemon once --force` passes `{ force: true }` to `runtime.tick()` (`RuntimeTickOptions`, issue #801). A forced tick treats every monitor's cadence (§2.1) as due — an interval that has not elapsed and a cron window that has not opened are both ignored — and releases each evaluated monitor's held debounce batch (§4.1), including observations the same tick adds or a retained poll result it resumes, instead of holding it until `dueAt`; a watched monitor's held batch is released by the same tick's deadline check. It changes nothing else: the acquisition is still reserved and recorded, so the next unforced tick waits a full interval from the forced one (for cron cadence, the current minute's window counts as consumed); a source dispatch still in flight in another process is not overlapped, and that monitor is reported as skipped with its held batch left to its own deadline; rollup windows (§4.4) and throttle suppression keep their own timing; and held work is not released for a monitor whose config is rejected or whose observe() fails. `daemon run` never forces.
 
@@ -3350,7 +3369,7 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 5. Handles `SIGINT` and `SIGTERM` to stop cleanly
 6. Refuses to start if the socket is already in use (another daemon is running)
 
-**Tick logging:** after each tick the loop logs a line when the tick emitted events **or** had one or more errored observations (§2.5); a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
+**Tick logging:** after each tick the loop logs a line when the tick emitted events, had one or more errored observations (§2.5), **or** skipped a monitor for invalid source config or an invalid `cadence`; a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
 
 **Idle reaping:** after each tick the daemon counts sessions with `status === 'active'` in its
 workspace. The first check with zero active sessions and no attached channel starts the idle
@@ -3487,7 +3506,7 @@ The socket path is resolved by `resolveSocketPath()`. Priority order:
 
 1. Caller-supplied `overridePath`
 2. `AGENTMONITORS_SOCKET` environment variable
-3. `<dbDir>/agentmonitors.sock` (where `<dbDir>` is the directory containing the SQLite file, or `~/.local/share/agentmonitors` for `:memory:` databases)
+3. `<dbDir>/agentmonitors.sock` (where `<dbDir>` is the directory containing the SQLite file named by `AGENTMONITORS_DB`, by default `~/.local/share/agentmonitors/inbox.db`; for `:memory:` databases it is `agentmonitors` under `XDG_DATA_HOME ?? ~/.local/share`)
 
 If the resolved path exceeds 100 characters (the Unix socket path length limit in use), the path is hashed (SHA-256, first 16 hex chars) and placed at `/tmp/agentmonitors-<uid>/agentmonitors-<hash>.sock` — inside an **owner-only (`0700`) per-uid directory**, not directly under the shared, world-writable `/tmp` (issue #292; the pre-#292 fallback wrote a predictable `/tmp/agentmonitors-<hash>.sock` any local user could connect to). The per-uid directory is created with an atomic owner-only `mkdir` and, if it already exists, is refused unless it is a real (non-symlink) directory owned by the current user, so the daemon fails closed rather than binding inside a directory another user could have planted. The base is `/tmp` (not the platform temp root) deliberately: on macOS the per-user temp root (`/var/folders/…/T`) would push the substituted socket back over the 100-char limit — privacy comes from the owner-only per-uid subdirectory, not the shared base ([§3.1](#31-local-data-permission-model--the-local-trust-boundary-current)).
 
@@ -3597,7 +3616,7 @@ The daemon socket exposes the following commands from the method table:
 | Method                           | Description                                                                                                        |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `ping`                           | Health check; returns `{ ok: true, protocol }` (§10.4)                                                             |
-| `status`                         | Returns `RuntimeStatus` (session counts, event count)                                                              |
+| `status`                         | Returns `RuntimeStatus` (session counts, event count) plus the daemon's `pid` and `reapAfterMs`                    |
 | `stop`                           | Requests graceful daemon shutdown                                                                                  |
 | `session.open`                   | Opens or resumes a session, ordered against an explicit end by `registeredAt` (§6.1); returns `AgentSessionRecord` |
 | `session.close`                  | Ends a session at `endedAt` (§6.1); returns `AgentSessionRecord`                                                   |
@@ -3664,15 +3683,21 @@ route, so `verify` uses the compatibility budget described in [005 §16](./005-c
 
 ### 10.6 CLI commands that round-trip through the socket
 
-The `session`, `events`, and `hook` CLI subcommands call the daemon socket via the `runtime-client.ts` helpers rather than constructing a local runtime:
+The `session`, `events`, and `hook` CLI subcommands call the daemon socket via the `runtime-client.ts` helpers:
 
 - `agentmonitors session open/close/list` → `session.open` / `session.close` / `session.list`
-- `agentmonitors events list` / `events.ack` → `events.list` / `events.ack`
+- `agentmonitors events list` / `events ack` → `events.list` / `events.ack`
 - `agentmonitors hook claim` → `hook.claim`
 - `agentmonitors monitor history` → `history.list`
 - `agentmonitors monitor explain` → `monitor.explain`
 
-Verified: `apps/cli/src/runtime-client.ts` — `openSessionClient`, `closeSessionClient`, `listSessionsClient`, `listEventsClient`, `acknowledgeEventsClient`, `claimDeliveryClient` (lines 14–82); `apps/cli/src/commands/session.ts`, `hook.ts`.
+When no daemon accepted the connection, `session open`/`close`/`list` and `events list`/`ack` run
+the same operation in-process against the workspace's persisted store and say so on stderr
+(_current_, issue #802; guards and exceptions in [005](./005-cli-reference.md)). `monitor history`
+and `monitor explain` also read the store (§10.7). The implementation is
+`apps/cli/src/manual-store-fallback.ts` — `withInProcessStoreFallback()`.
+
+Verified: `apps/cli/src/runtime-client.ts` — `openSessionClient`, `closeSessionClient`, `listSessionsClient`, `listEventsClient`, `acknowledgeEventsClient`, `claimDeliveryClient`; `apps/cli/src/commands/session.ts`, `hook.ts`.
 
 ### 10.7 Monitor pipeline diagnosis
 
@@ -3681,7 +3706,8 @@ Verified: `apps/cli/src/runtime-client.ts` — `openSessionClient`, `closeSessio
 monitor through the persisted pipeline state and returns stages for:
 
 1. Definition: scanned `MONITOR.md`, source resolution, and source scope validation
-2. Scheduling: persisted `monitor_state.last_observation_at`, due state, and next due time
+2. Scheduling: cadence, due state, and next due time, paced from the last recorded source acquisition
+   (§2.1)
 3. Observation: the newest `observation_history` row that describes a source call, or the pause
    while retained work remains (005 §6, "Which history rows each stage reads")
 4. Notify state: accepted debounce/rollup batches and active throttle suppression in
@@ -3830,7 +3856,8 @@ CLI runs the **same** method in-process against the local SQLite DB (`explainMon
 returns the real per-stage diagnosis built from the last persisted tick (#150). A monitor that fired
 before the daemon stopped is therefore diagnosed truthfully — never reported as a false scheduling
 failure. Only when the daemon is unreachable **and** the store holds no persisted state for the
-monitor (no `observation_history` and no `monitor_events` rows) does the CLI emit an actionable
+monitor (no `observation_history` rows, no `monitor_events` rows and no retained retries) and the
+definition is valid and schedulable does the CLI emit an actionable
 remediation message instead of a report ([005 §6](./005-cli-reference.md)). The in-process fallback
 fires **only** when a connection failure prevents the request from being sent (socket refused or
 absent, or connection timeout). If no reply arrives after sending, the command exits 1
@@ -4004,11 +4031,11 @@ Every host integration is defined as an `AgentRuntimeAdapter` object with five m
 - `createSessionInput(input): OpenSessionInput` — builds the `OpenSessionInput` to pass to `runtime.openSession()`
 - `materializeHookState(state): Record<string, unknown>` — serializes `SessionHookState` to a JSON-serializable object for writing to disk
 
-Verified: `libs/core/src/adapter/types.ts` — `AgentRuntimeAdapter` interface (lines 7–22).
+Verified: `libs/core/src/adapter/types.ts` — `AgentRuntimeAdapter` interface.
 
 ### 11.2 The `claudeCodeAdapter`
 
-The built-in exports are `claudeCodeAdapter` (name: `'claude-code'`) and `codexAdapter` (name: `'codex'`). `claudeCodeAdapter` is registered by default in `AgentMonitorRuntime` and is the adapter used by the current CLI commands.
+The built-in exports are `claudeCodeAdapter` (name: `'claude-code'`) and `codexAdapter` (name: `'codex'`). `claudeCodeAdapter` is registered by default in `AgentMonitorRuntime`. The CLI registers both adapters, and `--host codex` commands use `codexAdapter`.
 
 The `hookEventMap` maps delivery and session lifecycle events to Claude Code hook names:
 
@@ -4022,9 +4049,13 @@ The `hookEventMap` maps delivery and session lifecycle events to Claude Code hoo
 | `pre-compact`         | `PreCompact`          |
 | `post-compact`        | `PostCompact`         |
 
-Verified: `libs/core/src/adapter/claude.ts` — `claudeCodeAdapter.hookEventMap` (lines 31–39).
+Verified: `libs/core/src/adapter/claude.ts` — `claudeCodeAdapter.hookEventMap`.
 
-The delivery lifecycles (`turn-interruptible` → `PreToolUse`, `turn-idle` → `TeammateIdle`, `post-compact` → `PostCompact`) are the events at which Claude Code will invoke the corresponding hooks, causing the CLI to call `hook.claim`.
+The map is bookkeeping (§11.1); it does not install hooks. The bundled Claude Code plugin wires
+`SessionStart`, `UserPromptSubmit` and `SessionEnd`. `agentmonitors hook deliver` chooses the
+delivery lifecycle from the firing event and reserves and commits the delivery
+([006 §5](./006-agent-integration.md#5-hook-deliver-transport-current--plan-d)). The `hook.claim`
+method backs the separate `agentmonitors hook claim` command.
 
 ### 11.3 Hook-state path derivation
 
@@ -4040,7 +4071,7 @@ Codex uses the separate `.agentmonitors/codex-sessions/` directory with the
 same encoded ID and filename. The directories keep projections isolated when
 both hosts use the same session ID. Explicit hook-state paths remain caller-owned.
 
-`<encoded-host-session-id>` is the `hostSessionId` with each character that is not in `[A-Za-z0-9_-]` replaced by `~<hex-codepoint>` (zero-padded to 2 digits). The strings `.` and `..` are additionally escaped to prevent path traversal. An empty encoded result becomes `_empty`.
+`<encoded-host-session-id>` is the `hostSessionId` with each character that is not in `[A-Za-z0-9_-]` replaced by `~<hex-codepoint>` (zero-padded to 2 digits). Because `.` is outside that set, `.` and `..` are escaped too, which prevents path traversal. An empty encoded result becomes `_empty`.
 
 Verified: `libs/core/src/adapter/hook-state-path.ts` and the host adapters.
 
@@ -4127,7 +4158,7 @@ Verified by `cli.integration.test.ts` — "catches up on events emitted while do
 
 1. a low-urgency event is persisted and projected into a session
 2. `turn-interruptible` returns `null` (low urgency is not delivered here)
-3. `turn-idle` evaluates `shouldSendLow`: `pendingEventsForSession(sessionId, 'low').length > 0` and no low-urgency reservation is active → returns a `DeliveryClaim` with `message: reminderMessage()` (§9.2's wording contract); the delivering transport then appends its own session-scoped action step
+3. `turn-idle` evaluates `shouldSendLow`: `pendingForClaim(sessionId, 'low').length > 0` and no low-urgency reservation is active → returns a `DeliveryClaim` with `message: reminderMessage()` (§9.2's wording contract); the delivering transport then appends its own session-scoped action step
 4. the event remains unread until explicitly acknowledged
 
 **What this example proves:** `low` urgency is real runtime behavior, not schema-only metadata; idle-time delivery differs intentionally from interruptible delivery.
@@ -4149,8 +4180,8 @@ Runtime and persistence tests should be able to prove:
 - schedule matching respects configured timezone via `Intl.DateTimeFormat`
 - high-urgency delivery waits for the 15-second settle window before `claimDelivery` returns a payload
 - fresh normal/low batches surface despite older unacknowledged claims, while repeated claims without new work stay quiet
-- low-urgency delivery happens only at `turn-idle` lifecycle points
-- events project only into matching lead sessions (role filter in `insertEvent`)
+- the low-urgency reminder is delivered only at `turn-idle`; a `post-compact` recap also includes unread low events
+- events project only into matching lead sessions (role filter in `writeEvent`)
 - scope filters query `queryScope` rather than source payload internals (post-query filter in `listEvents`)
 - snapshot diffs are keyed by `(workspacePath, monitorId, objectKey)`
 - claimed events remain unread until acknowledged (`markClaimed` does not set `acknowledgedAt`)
@@ -4158,9 +4189,9 @@ Runtime and persistence tests should be able to prove:
 
 ## 15. Persistence Schema (Appendix)
 
-This section is normative. Column names use the SQLite snake_case form as defined in `libs/core/src/storage/schema.ts`. All IDs are ULIDs. All timestamps are SQLite `INTEGER` columns stored as Unix epoch seconds (via Drizzle's `{ mode: 'timestamp' }`).
+This section is normative. Column names use the SQLite snake_case form as defined in `libs/core/src/storage/schema.ts`. Generated row ids are ULIDs unless a table says otherwise. Timestamps are SQLite `INTEGER` columns stored as Unix epoch seconds (via Drizzle's `{ mode: 'timestamp' }`), except the `_ms` columns and the `agent_sessions` columns noted as `ms`, which hold epoch milliseconds. `_ms` columns that hold a duration say so. `monitor_acquisition` is defined only in `db.ts`. The migration ledger and `legacy_inbox_items` are described in §3.2, and the command journal tables in [008 §4.2](./008-reliability-process-hygiene.md#42-the-restart-sweep-current-linux-and-macos-cleanup-for-command-poll-adjacent-hygiene-remains-target--426).
 
-Verified: `libs/core/src/storage/schema.ts` (entire file); `libs/core/src/storage/db.ts` (DDL, lines 50–156).
+Verified: `libs/core/src/storage/schema.ts` (entire file); `libs/core/src/storage/db.ts` — `createDb()`, `buildSchema()` and the `migrations` list.
 
 ### `monitor_events`
 
@@ -4182,6 +4213,8 @@ Corresponds to the `monitorEvents` Drizzle table. One row per materialized obser
 | `snapshot_text`          | TEXT nullable            | Full snapshot content if provided                                                                              |
 | `diff_text`              | TEXT nullable            | Line-level diff vs. previous snapshot                                                                          |
 | `object_key`             | TEXT nullable            | Snapshot and diff keying                                                                                       |
+| `baseline_strategy`      | TEXT nullable            | `incremental \| net` (§1.1.7); `NULL` on legacy rows means `incremental`                                       |
+| `wake_on_delivery`       | INTEGER NOT NULL         | Boolean, the event revision's `wake-on-delivery` permission; defaults to `0`                                   |
 | `query_scope`            | TEXT NOT NULL            | JSON; defaults to `{}`                                                                                         |
 | `tags`                   | TEXT NOT NULL            | JSON array; defaults to `[]`                                                                                   |
 | `created_at`             | INTEGER NOT NULL         | Observation timestamp                                                                                          |
@@ -4408,10 +4441,11 @@ Per-session delivery tracking for each projected event. Drives the unread/claime
 | Column                   | Type             | Notes                                                                               |
 | ------------------------ | ---------------- | ----------------------------------------------------------------------------------- |
 | `id`                     | TEXT PK          | ULID                                                                                |
-| `session_id`             | TEXT NOT NULL    | FK to `agent_sessions.id`                                                           |
-| `event_id`               | TEXT NOT NULL    | FK to `monitor_events.id`                                                           |
+| `session_id`             | TEXT NOT NULL    | Logical reference to `agent_sessions.id`                                            |
+| `event_id`               | TEXT NOT NULL    | Logical reference to `monitor_events.id`                                            |
 | `first_notified_at`      | INTEGER nullable | Permanent first-surfaced history; `NULL` = never claimed                            |
 | `acknowledged_at`        | INTEGER nullable | Set by explicit ack; `NULL` = unread                                                |
+| `net_suppressed_at`      | INTEGER nullable | When net collapse claimed this row without rendering it (§1.1.7)                    |
 | `claim_started_at_ms`    | INTEGER nullable | Durable monitor claim-cycle start in Unix milliseconds                              |
 | `last_claim_at`          | INTEGER nullable | Time of most recent claim                                                           |
 | `last_claim_lifecycle`   | TEXT nullable    | Lifecycle at most recent claim                                                      |
@@ -4433,7 +4467,7 @@ The per-recipient baseline cursor (G10, [§1.1.2](#112-the-shared--per-recipient
 | Column                      | Type             | Notes                                                 |
 | --------------------------- | ---------------- | ----------------------------------------------------- |
 | `id`                        | TEXT PK          | ULID                                                  |
-| `session_id`                | TEXT NOT NULL    | FK to `agent_sessions.id`                             |
+| `session_id`                | TEXT NOT NULL    | Logical reference to `agent_sessions.id`              |
 | `monitor_id`                | TEXT NOT NULL    |                                                       |
 | `object_key`                | TEXT NOT NULL    |                                                       |
 | `workspace_path`            | TEXT nullable    | `NULL` = global                                       |
@@ -4454,7 +4488,7 @@ Verified: `libs/core/src/storage/schema.ts` (`sessionObjectCursor`), `libs/core/
 
 ### `agent_sessions`
 
-One row per known agent session. Upserted on open (via `hostSessionId` + `adapter` uniqueness).
+One row per known agent session. Upserted on open, looked up by `adapter` and `host_session_id`.
 
 | Column                     | Type             | Notes                                                                    |
 | -------------------------- | ---------------- | ------------------------------------------------------------------------ |
@@ -4465,11 +4499,15 @@ One row per known agent session. Upserted on open (via `hostSessionId` + `adapte
 | `role`                     | TEXT NOT NULL    | `lead \| subagent`; default `lead`                                       |
 | `workspace_path`           | TEXT nullable    | `NULL` = global session                                                  |
 | `hook_state_path`          | TEXT NOT NULL    | Absolute path to the hook-state JSON file                                |
+| `control_socket_path`      | TEXT nullable    | Verified transport binding (§11.5)                                       |
+| `thread_id`                | TEXT nullable    | Verified transport binding (§11.5)                                       |
+| `registered_at`            | INTEGER nullable | Host time of the latest explicit registration, ms (§6.1)                 |
+| `closed_at`                | INTEGER nullable | Host time of an explicit end, ms (§6.1)                                  |
 | `status`                   | TEXT NOT NULL    | `active \| suspended \| dormant`                                         |
 | `baseline_at`              | INTEGER NOT NULL | Session open time; used for event baseline filtering                     |
 | `last_active_at`           | INTEGER NOT NULL | Updated on each `touchSession()`                                         |
 | `last_recap_at`            | INTEGER nullable | Set by `updateSessionRecap()`                                            |
-| `dormant_at`               | INTEGER nullable | Set when session is closed                                               |
+| `dormant_at`               | INTEGER nullable | Set when the session is closed or made dormant                           |
 | `created_at`               | INTEGER NOT NULL |                                                                          |
 | `updated_at`               | INTEGER NOT NULL |                                                                          |
 | `registration_sequence`    | INTEGER nullable | Materialization-order position reserved at first registration; see below |
@@ -4501,16 +4539,16 @@ surrogate `id` PK plus a UNIQUE index on `(monitor_id, COALESCE(workspace_path, 
 keeps each scope single-rowed, including the global (`NULL`-workspace) scope — the
 same NULL-safe pattern as `session_object_cursor`.
 
-| Column                | Type             | Notes                                          |
-| --------------------- | ---------------- | ---------------------------------------------- |
-| `id`                  | TEXT PK          | ULID surrogate key                             |
-| `monitor_id`          | TEXT NOT NULL    | Unique with `workspace_path`                   |
-| `workspace_path`      | TEXT nullable    | `NULL` = global scope                          |
-| `last_observation_at` | INTEGER nullable | Used for due-interval computation              |
-| `last_fingerprint`    | TEXT nullable    | Reserved; not currently written by the runtime |
-| `source_state`        | TEXT NOT NULL    | JSON; owned by the source plugin               |
-| `notify_state`        | TEXT NOT NULL    | JSON; `NotifyRuntimeState` shape               |
-| `updated_at`          | INTEGER NOT NULL |                                                |
+| Column                | Type             | Notes                                                        |
+| --------------------- | ---------------- | ------------------------------------------------------------ |
+| `id`                  | TEXT PK          | ULID surrogate key                                           |
+| `monitor_id`          | TEXT NOT NULL    | Unique with `workspace_path`                                 |
+| `workspace_path`      | TEXT nullable    | `NULL` = global scope                                        |
+| `last_observation_at` | INTEGER nullable | Pacing uses `monitor_acquisition`; this only seeds it (§2.1) |
+| `last_fingerprint`    | TEXT nullable    | Reserved; not currently written by the runtime               |
+| `source_state`        | TEXT NOT NULL    | JSON; owned by the source plugin                             |
+| `notify_state`        | TEXT NOT NULL    | JSON; `NotifyRuntimeState` shape                             |
+| `updated_at`          | INTEGER NOT NULL |                                                              |
 
 **Migration — one-time re-baseline (issue #345 / #307).** A `monitor_state` table
 created before workspace namespacing keyed rows by `monitor_id` alone (it was the
@@ -4545,7 +4583,7 @@ An audit trail of each due monitor's outcome per tick. For every evaluated monit
 - `suppressed` — observations were returned but none emitted this tick (throttled or held in a debounce batch). `observationData` is `{ observed, emitted }`, plus `notHeld: <n>` when a hold refused some of the observations (§4.7). Refused observations count in `observed`, carry their own `errored` drop rows, and are not what makes the span `suppressed`; a span whose only observations were refused writes no batch row. `notHeld` stays separate from `notRetainedCount` (§4.7), but either one marks a span that dropped observations, so its row supersedes no drop (§2).
 - `no-change` — the source returned no observations and signalled no special outcome. `observationData` is `{ observed: 0, emitted: 0 }`.
 - `no-files-matched` — the source returned zero observations and signalled that its file-system scope matched zero files. This is distinct from `no-change` because no watched target was actually observed. `observationData` is `{ observed: 0, emitted: 0 }`.
-- `errored` — a failure occurred and was **isolated** so the tick (or watcher) continued. Three sub-cases:
+- `errored` — a failure occurred and was **isolated** so the tick (or watcher) continued. The main sub-cases:
   - `observe()` threw or rejected in the tick loop: `ingest()` was never called, so the monitor's persisted `sourceState` is left exactly as it was and no subsequent delta is dropped. Held notify work that comes due still flushes (§2.6; never ahead of retained work, §2.7); its `triggered` row is written first, so this `errored` row stays the newest.
   - A dispatched observation failed to materialize. The same rows are written whether the span
     came from `ingest()` (tick or watch path) or from the held-work flush
@@ -4602,7 +4640,8 @@ An audit trail of each due monitor's outcome per tick. For every evaluated monit
   An unavailable `incoming-changes` repository/ref uses this existing source-error path (003 §6.5,
   decision #555, Refs #305). Source state, notify state and `lastObservationAt` remain unchanged,
   including across reopening the store, except that held notify work still flushes on its own
-  timing (§2.6). Once due, rejection is retried on each daemon tick; #559 tracks that retry cost.
+  timing (§2.6). The attempt still consumes its cadence slot (§2.1), so the source is tried again
+  when it is next due, not on each daemon tick.
   Other monitors continue, and already-materialized events remain deliverable.
 
 - `rebaselined` — the source advanced its persisted baseline to the current point but could not compute a delta (e.g. a force-pushed or gc'd prior ref). The source returned zero observations and set `ObservationResult.outcome: 'rebaselined'`; the runtime maps this to `rebaselined` rather than `no-change`. The runtime enforces the zero-observation invariant: `rebaselined` is recorded **only** when the tick emitted nothing **and** returned zero observations — if a source sets the diagnostic while also returning observations (which are then held/suppressed), the tick is recorded as `suppressed`, not `rebaselined`. This outcome is distinct from `no-change` (genuinely nothing changed) and from `errored` (the source threw). `observationData` is `{ observed: 0, emitted: 0 }`.
@@ -4618,17 +4657,19 @@ the `workspace_path` column existed keep `NULL` and fall out of any
 workspace-scoped query (a soft one-time reset consistent with the `monitor_state`
 re-baseline above).
 
-| Column             | Type             | Notes                                                                                |
-| ------------------ | ---------------- | ------------------------------------------------------------------------------------ |
-| `id`               | TEXT PK          | ULID                                                                                 |
-| `monitor_id`       | TEXT NOT NULL    |                                                                                      |
-| `workspace_path`   | TEXT nullable    | Observing workspace; `NULL` on pre-namespacing legacy rows                           |
-| `source_name`      | TEXT NOT NULL    |                                                                                      |
-| `observation_data` | TEXT NOT NULL    | JSON                                                                                 |
-| `result`           | TEXT NOT NULL    | `triggered \| suppressed \| no-change \| no-files-matched \| errored \| rebaselined` |
-| `created_at`       | INTEGER NOT NULL |                                                                                      |
+| Column                       | Type             | Notes                                                                                |
+| ---------------------------- | ---------------- | ------------------------------------------------------------------------------------ |
+| `id`                         | TEXT PK          | ULID                                                                                 |
+| `monitor_id`                 | TEXT NOT NULL    |                                                                                      |
+| `workspace_path`             | TEXT nullable    | Observing workspace; `NULL` on pre-namespacing legacy rows                           |
+| `source_name`                | TEXT NOT NULL    |                                                                                      |
+| `observation_data`           | TEXT NOT NULL    | JSON                                                                                 |
+| `result`                     | TEXT NOT NULL    | `triggered \| suppressed \| no-change \| no-files-matched \| errored \| rebaselined` |
+| `unretained_object_key`      | TEXT nullable    | Drop rows only: the raw `objectKey` (§2)                                             |
+| `unretained_event_watermark` | INTEGER nullable | Drop rows only: materialization-order high-water mark (§2); marks the row as a drop  |
+| `created_at`                 | INTEGER NOT NULL |                                                                                      |
 
-Verified: `libs/core/src/storage/schema.ts` lines 104–113; `libs/core/src/storage/db.ts` lines 98–107; `libs/core/src/runtime/service.ts` `tick()` catch blocks (including the not-due rollup flush catch), `admitSpan()` unretained-failure rows, `finishMaterializationSpan()` failure rows and result classification, and `consumeWatch()`'s outer catch block.
+Verified: `libs/core/src/storage/schema.ts` — `observationHistory`; `libs/core/src/storage/db.ts` — `buildSchema()`; `libs/core/src/runtime/service.ts` `tick()` catch blocks (including the not-due rollup flush catch), `admitSpan()` unretained-failure rows, `finishMaterializationSpan()` failure rows and result classification, and `consumeWatch()`'s outer catch block.
 
 ### `verify_artifacts`
 
@@ -4651,6 +4692,55 @@ Indexes: unique `idx_verify_artifacts_object (workspace_path, monitor_id, object
 lookup, and refusal of a key owned by another run); partial
 `idx_verify_artifacts_awaiting_cleanup (workspace_path, owner_session_id) WHERE cleanup_requested_at IS NULL`
 (per-tick reconciliation reads only records still awaiting cleanup).
+
+### `monitor_acquisition`
+
+The source acquisition clock and in-flight dispatch reservation that pace pull monitors (§2.1). The
+primary key is `(workspace_path, monitor_id, target_key)`.
+
+| Column            | Type             | Notes                                                                                   |
+| ----------------- | ---------------- | --------------------------------------------------------------------------------------- |
+| `workspace_path`  | TEXT NOT NULL    |                                                                                         |
+| `monitor_id`      | TEXT NOT NULL    |                                                                                         |
+| `target_key`      | TEXT NOT NULL    | SHA-256 of the canonical watch target; `''` is a clock carried over from an older store |
+| `attempted_at_ms` | INTEGER NOT NULL | Epoch milliseconds                                                                      |
+| `reservation`     | TEXT nullable    | ULID of the dispatch that holds the row                                                 |
+| `dispatching`     | INTEGER NOT NULL | Process id of the dispatcher, or `0`; defaults to `0`                                   |
+
+### `ephemeral_monitors`
+
+Agent-declared, session-scoped monitors ([007 §4](./007-agent-facing-interaction.md)).
+
+| Column           | Type             | Notes                                 |
+| ---------------- | ---------------- | ------------------------------------- |
+| `id`             | TEXT PK          | `ephemeral:<sessionId>/<ulid>`        |
+| `session_id`     | TEXT NOT NULL    | Declaring session (logical reference) |
+| `workspace_path` | TEXT nullable    |                                       |
+| `source_name`    | TEXT NOT NULL    |                                       |
+| `scope`          | TEXT NOT NULL    | JSON; defaults to `{}`                |
+| `urgency`        | TEXT NOT NULL    | Low bound of the urgency band         |
+| `urgency_max`    | TEXT NOT NULL    | High bound of the urgency band        |
+| `instruction`    | TEXT NOT NULL    | Defaults to `''`                      |
+| `display_name`   | TEXT nullable    |                                       |
+| `status`         | TEXT NOT NULL    | `active \| reaped`; default `active`  |
+| `created_at`     | INTEGER NOT NULL |                                       |
+| `updated_at`     | INTEGER NOT NULL |                                       |
+| `reaped_at`      | INTEGER nullable |                                       |
+
+### `object_event_suppressions`
+
+Expiring tombstones written by `events.suppressObject` (§2.8). Each tick retracts matching events
+and purges expired rows.
+
+| Column           | Type             | Notes                    |
+| ---------------- | ---------------- | ------------------------ |
+| `id`             | TEXT PK          | ULID                     |
+| `monitor_id`     | TEXT NOT NULL    |                          |
+| `object_key`     | TEXT NOT NULL    |                          |
+| `workspace_path` | TEXT nullable    |                          |
+| `reason`         | TEXT NOT NULL    | Default `verify-scratch` |
+| `created_at`     | INTEGER NOT NULL |                          |
+| `expires_at`     | INTEGER NOT NULL |                          |
 
 ### External ingress receipts
 

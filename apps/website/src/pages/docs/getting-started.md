@@ -49,7 +49,7 @@ This creates `.claude/monitors/my-first-monitor/MONITOR.md`. By default it scaff
 
 ```yaml
 ---
-name: My monitor
+name: 'My first monitor'
 watch:
   type: file-fingerprint
   globs:

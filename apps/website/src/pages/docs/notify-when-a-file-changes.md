@@ -97,7 +97,8 @@ printf '{"session_id":"verify-1","cwd":"%s","hook_event_name":"SessionStart"}' "
   | agentmonitors session start
 ```
 
-**b. Change the watched file:**
+**b. Change the watched file.** Give the daemon a few seconds to take its baseline first; a change
+made before the first check is folded into it:
 
 ```bash
 printf '\n## a change\n' >> notes.md

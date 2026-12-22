@@ -266,7 +266,7 @@ otherwise commit monitor definitions so the team shares them.
 
    | Intent | `urgency` | When delivered |
    | --- | --- | --- |
-   | Interrupt mid-turn the moment it happens ("stop me if the build breaks") | `high` | At the next prompt/tool boundary, after the change has settled for ~15s |
+   | Interrupt mid-turn the moment it happens ("stop me if the build breaks") | `high` | At the next prompt (Codex: also the next tool call), after the change has settled for ~15s |
    | Surface at the next natural pause; don't interrupt an in-progress turn | `normal` (default) | A brief reminder at turn boundaries; full detail at session recap |
    | Only worth mentioning when idle or at session start | `low` | Session recap only |
 
@@ -274,8 +274,9 @@ otherwise commit monitor definitions so the team shares them.
    only a short reminder mid-turn, not the full body — the details arrive at the next
    `SessionStart` recap instead. If the user wants to be interrupted, `high` is correct.
 
-   Detection latency is **at least 30–45s** in the default configuration — see the fast-test
-   setup in Phase 5 for shortening this while you verify.
+   Delivery is not instant: with the default 30s interval, detection takes up to about 30s, and
+   `high` adds about 30s of settling — see the fast-test setup in Phase 5 for shortening this
+   while you verify.
 
 5. Ask only for the fields the chosen source requires; default everything else. Add `notify:`
    only if the user wants specific batching/throttling behavior.
@@ -316,8 +317,8 @@ registers a throwaway session, triggers a real change, waits for the event to ma
 claims it through the same delivery path a live hook uses — then tears everything down. Check the
 exit code: `0` means PASS, non-zero means FAIL with the failing stage named directly. Prefer
 `--format json` if you want to branch on the result programmatically instead of parsing text (spec
-005 §16 documents the stable JSON shape: `ok`, `monitorId`, `stages`, `failure`, `additionalContext`,
-`daemonStderr`, `elapsedMs`).
+005 §16 documents the stable JSON shape: `ok`, `monitorId`, `stages`, `failure`, `channelRoute`,
+`additionalContext`, `daemonStderr`, `elapsedMs`).
 
 **Auto-trigger only covers `file-fingerprint`.** For a literal single-file glob (e.g.
 `docs/notes.md`), it edits the watched file itself and restores it on exit. For a pattern glob, it
@@ -436,8 +437,8 @@ and, when delivery is currently blocked, which of these it is — each with its 
 - **`workspace-mismatch`** — the transport is bound to a *different workspace* than the monitors
   you're waiting on. Usually means the session was launched from somewhere other than the repo.
   Start a session from the repo directory.
-- **`reminders-suppressed`** — everything is up, but reminders are **muted**: an earlier unread
-  event is already claimed, so new ones won't surface (`coalesced-until-ack`). `doctor`'s own
+- **`reminders-suppressed`** — reported only against an older running daemon, which **mutes**
+  reminders while an earlier unread event is claimed (`coalesced-until-ack`). `doctor`'s own
   `remediation[]` names the exact fix — `agentmonitors events ack --session <id> --event-ids
   <ids> --socket <socket>`, scoped to precisely the claimed events holding the reminder back and
   the daemon `doctor` diagnosed. Don't run a bare `--session <id>` yourself: with no `--event-ids`
@@ -473,12 +474,12 @@ This reads persisted runtime state (recent observations, materialized events, se
   unread/claimed/acknowledged.
 
 If `monitor explain`'s delivery verdict disagrees with what you expect, the authoritative check is
-`events list` — but note that **`events list` needs a reachable daemon** (unlike `monitor
-explain`, it has no offline fallback and errors if none is running):
+`events list`. Without `--socket` it falls back to the persisted store when no daemon is running;
+with an explicit `--socket` it errors if no daemon is listening there:
 
 ```bash
 agentmonitors session list                                            # find the AgentMon session id
-agentmonitors events list --session <agentmon-session-id> --unread    # requires a live daemon
+agentmonitors events list --session <agentmon-session-id> --unread
 ```
 
 Non-empty output confirms the event reached the session and is pending delivery — the `monitor
@@ -548,8 +549,8 @@ happened.
 
 ### The recipe
 
-Use an explicit socket so every step talks to the same daemon, independent of whether the project
-has an enabled `.claude/agentmonitors.local.md`:
+Use an explicit socket so every step talks to the same daemon. The project must still have an
+enabled `.claude/agentmonitors.local.md`, or `hook deliver` prints nothing:
 
 ```bash
 CWD=$(pwd)
@@ -740,8 +741,9 @@ then restore the real cron afterward. `agentmonitors monitor test <path>` confir
 parses. No baseline race here — just make sure the cron is set *before* starting the daemon, so
 its first eligible tick can catch the matching minute.
 
-**`incoming-changes`** — advance the tracked ref by committing to a watched path, then trigger a
-fetch/merge that advances it (or simulate with `git pull`):
+**`incoming-changes`** — advance the tracked ref by committing to a watched path. The commit itself
+advances it when the monitor tracks the checked-out branch (the default, `HEAD`); if `watch.branch`
+names another ref, such as `origin/main`, update that ref (e.g. `git fetch`):
 
 ```bash
 touch docs/scratch-verify.txt
