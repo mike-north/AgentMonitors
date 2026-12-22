@@ -213,7 +213,7 @@ describe('doctor channel-workspace check (issue #824)', () => {
     const result = doctor(repo);
 
     const check = channelWorkspace(result.checks);
-    expect(check?.status).toBe('idle');
+    expect(check?.status).toBe('warn');
     expect(check?.detail).toContain(`bound to workspace "${home}"`);
     expect(check?.detail).toContain('your home directory');
     expect(check?.detail).toContain('has no enabled project');
@@ -272,7 +272,7 @@ describe('doctor channel-workspace check (issue #824)', () => {
     const result = doctor(repo);
 
     expect(channelWorkspace(result.checks)).toMatchObject({
-      status: 'idle',
+      status: 'warn',
       detail: expect.stringContaining('which has no monitors.'),
       remediation: expect.stringContaining('agentmonitors init <name>'),
     });
@@ -284,7 +284,7 @@ describe('doctor channel-workspace check (issue #824)', () => {
     await startDaemon();
     const sessionId = openSession('lead');
     await channelServe(repo, 'lead');
-    expect(channelWorkspace(doctor(repo).checks)?.status).toBe('idle');
+    expect(channelWorkspace(doctor(repo).checks)?.status).toBe('warn');
 
     declareWatch(sessionId);
 

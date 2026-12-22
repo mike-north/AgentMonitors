@@ -3310,8 +3310,15 @@ export class AgentMonitorRuntime {
       // it is not "never observed" even though `lastObservationAt` is unset —
       // and its `lastObservedAt` falls back to the newest history row's
       // timestamp so the rollup never prints "never" for a monitor that ran.
+      // An errored run does not advance `lastObservationAt`, which would leave
+      // the report dating a failure to the last run that worked.
+      const completedAt = lastObservations.get(monitor.id);
+      const [newest] = history;
       const lastObservedAt =
-        lastObservations.get(monitor.id) ?? history[0]?.createdAt;
+        newest?.result === 'errored' &&
+        (!completedAt || newest.createdAt > completedAt)
+          ? newest.createdAt
+          : (completedAt ?? newest?.createdAt);
       const neverObserved = lastObservedAt === undefined;
 
       const nextDueAt = schedule?.due ? now : schedule?.nextDueAt;

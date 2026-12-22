@@ -15,7 +15,7 @@ import {
 /** A `doctor` check: the failing form, or the `idle` warning form. @internal */
 export interface ChannelWorkspaceCheck {
   name: 'channel-workspace';
-  status: 'fail' | 'idle';
+  status: 'fail' | 'warn';
   detail: string;
   remediation: string;
 }
@@ -145,7 +145,7 @@ export async function checkChannelWorkspaces(
   return [
     {
       name: 'channel-workspace',
-      status: failing.length > 0 ? 'fail' : 'idle',
+      status: failing.length > 0 ? 'fail' : 'warn',
       detail: [
         ...sentences(
           failing,

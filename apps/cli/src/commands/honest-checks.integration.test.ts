@@ -254,7 +254,7 @@ describe('a file-fingerprint monitor that matches no files', () => {
     const check = (name: string) => checks.find((c) => c.name === name);
     expect(check('monitor:matching')?.status).toBe('pass');
     expect(check('monitor:empty')).toMatchObject({
-      status: 'idle',
+      status: 'warn',
       detail: expect.stringMatching(/^Warning: .*match no files/) as string,
     });
     expect(doctor.status).toBe(0);
@@ -268,7 +268,7 @@ describe('a file-fingerprint monitor that matches no files', () => {
     const { checks } = JSON.parse(doctor.stdout) as Doctor;
 
     expect(checks.find((c) => c.name === 'monitor:empty')).toMatchObject({
-      status: 'idle',
+      status: 'warn',
       detail: expect.stringMatching(
         /^Warning: .*match no files.*pending first observation/,
       ) as string,
