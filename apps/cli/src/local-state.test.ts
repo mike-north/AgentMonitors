@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readLocalState, writeLocalState } from './local-state.js';
 import { workspacePaths } from './workspace-paths.js';
+import { resolveSocketPath } from './daemon-ipc.js';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -448,6 +449,53 @@ describe('copied state file', () => {
       writeLocalState(link, state);
       expect(readLocalState(original)).toEqual(state);
     });
+  });
+
+  it.each([
+    ['socket', 'db'],
+    ['db', 'socket'],
+  ] as const)(
+    'keeps a hand-written %s in a copy and drops the derived %s',
+    (custom, derived) => {
+      withCopy(
+        (ws) => {
+          writeLocalState(ws, {
+            enabled: true,
+            ...workspacePaths(ws),
+            [custom]: '/x/custom',
+          });
+        },
+        (original, copy) => {
+          expect(readLocalState(original)[derived]).toBe(
+            workspacePaths(original)[derived],
+          );
+          expect(readLocalState(copy)[custom]).toBe('/x/custom');
+          expect(readLocalState(copy)[derived]).toBeUndefined();
+        },
+      );
+    },
+  );
+
+  it('drops a derived socket that was shortened to fit the limit', () => {
+    vi.stubEnv('XDG_DATA_HOME', path.join(tmpdir(), 'x'.repeat(100)));
+    try {
+      withCopy(
+        (ws) => {
+          writeLocalState(ws, {
+            enabled: true,
+            socket: resolveSocketPath(workspacePaths(ws).socket),
+            db: '/x/i.db',
+          });
+        },
+        (original, copy) => {
+          expect(readLocalState(original).socket).toBeDefined();
+          expect(readLocalState(copy).socket).toBeUndefined();
+          expect(readLocalState(copy).db).toBe('/x/i.db');
+        },
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('keeps hand-written paths, in a copy too', () => {

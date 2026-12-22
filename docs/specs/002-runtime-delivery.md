@@ -3652,15 +3652,16 @@ directory that really holds it. A write that would not change the content leaves
 If the file cannot be written at all, `session start` reports it on stderr and still registers the
 session.
 
-**Copied workspaces (_current_, issue #875):** when the persisted `db` is the default derived from
-the workspace path, the writer also records `workspace: <absolute workspace path>`. Every reader
-ignores `socket` and `db` when `workspace` names a different directory (compared by filesystem
-identity, so a symlinked spelling is the same directory), so a copied or moved workspace derives its
-own paths. Hand-written `socket`/`db` values get no `workspace` field and stay in force. A file
-without the field, as earlier versions wrote it, is trusted; the next `session start` in the
-original directory adds it. A copy made from such a file cannot be told apart and keeps the
-original's paths until the copy's `socket:` and `db:` lines, or the file, are removed and monitoring
-is enabled again.
+**Copied workspaces (_current_, issue #875):** when the persisted `socket` or `db` is the default
+derived from the workspace path (the socket either as spelled or as its §10.3 replacement), the
+writer also records `workspace: <absolute workspace path>`. When `workspace` names a different
+directory (compared by filesystem identity, so a symlinked spelling is the same directory), every
+reader judges the two values separately: it ignores each one that is derived for that workspace and
+keeps each one that is not. A copied or moved workspace therefore derives its own paths, and
+hand-written `socket`/`db` values stay in force, also when the other value is derived. A file without
+the field, as earlier versions wrote it, is trusted; the next `session start` in the original
+directory adds it. A copy made from such a file cannot be told apart and keeps the original's paths
+until the copy's `socket:` and `db:` lines, or the file, are removed and monitoring is enabled again.
 
 Verified: `apps/cli/src/daemon-start.ts` (`startOrJoinDaemon`, `startBackoff`,
 `resolveStartTarget`), `apps/cli/src/hook-recovery.ts`; proven by `apps/cli/src/daemon-start.test.ts`,

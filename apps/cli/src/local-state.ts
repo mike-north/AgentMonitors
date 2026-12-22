@@ -17,15 +17,17 @@ import {
   PRIVATE_FILE_MODE,
   restrictExistingPathMode,
 } from '@agentmonitors/core';
-import { workspaceHash } from './workspace-paths.js';
+import { resolveSocketPath } from './daemon-ipc.js';
+import { workspaceHash, workspacePaths } from './workspace-paths.js';
 
 export interface LocalState {
   enabled: boolean;
   socket?: string;
   db?: string;
   /**
-   * The workspace `socket`/`db` were derived for, recorded only with derived
-   * paths. A copy of the file in another directory reads without them.
+   * The workspace a derived `socket` or `db` was derived for, recorded only when
+   * one of them is derived. A copy of the file in another directory reads
+   * without the paths derived for that workspace.
    */
   workspace?: string;
   reapAfterMs?: number;
@@ -102,19 +104,39 @@ function isSameDirectory(recorded: string, workspacePath: string): boolean {
   }
 }
 
-/** Whether `db` is the default derived from this workspace's path. */
-function isDerivedDb(workspacePath: string, db: string): boolean {
+/** Whether `file` is this workspace's `name`, whatever data root it is under. */
+function isWorkspaceData(
+  workspacePath: string,
+  file: string,
+  name: string,
+): boolean {
   return path
-    .resolve(db)
+    .resolve(file)
     .endsWith(
       path.join(
         path.sep,
         'agentmonitors',
         'workspaces',
         workspaceHash(workspacePath),
-        'inbox.db',
+        name,
       ),
     );
+}
+
+/** Whether `db` is the default derived from this workspace's path. */
+function isDerivedDb(workspacePath: string, db: string): boolean {
+  return isWorkspaceData(workspacePath, db, 'inbox.db');
+}
+
+/**
+ * Whether `socket` is the default derived from this workspace's path, either as
+ * spelled or as the shorter path that replaces one over the socket limit.
+ */
+function isDerivedSocket(workspacePath: string, socket: string): boolean {
+  return (
+    isWorkspaceData(workspacePath, socket, 'agentmonitors.sock') ||
+    socket === resolveSocketPath(workspacePaths(workspacePath).socket)
+  );
 }
 
 /** Read coordination only. Absent/unparseable → disabled; claim policy remains unapplied raw text. */
@@ -135,17 +157,31 @@ export function readLocalState(workspacePath: string): LocalState {
   const reap = data['reap-after-ms'];
   const recorded = data['workspace'];
   const owner = typeof recorded === 'string' ? recorded : undefined;
-  // Paths recorded for another directory came with a copy of this file.
-  const copied = owner !== undefined && !isSameDirectory(owner, workspacePath);
-  const endpoint = copied
-    ? {}
-    : {
-        ...(typeof data['socket'] === 'string'
-          ? { socket: data['socket'] }
-          : {}),
-        ...(typeof data['db'] === 'string' ? { db: data['db'] } : {}),
-        ...(owner !== undefined ? { workspace: owner } : {}),
-      };
+  // A record for another directory came with a copy of this file. Each path
+  // derived for that directory is dropped; a hand-written one stays.
+  const copiedFrom =
+    owner !== undefined && !isSameDirectory(owner, workspacePath)
+      ? owner
+      : undefined;
+  const saved = (
+    key: 'socket' | 'db',
+    isDerived: (workspace: string, value: string) => boolean,
+  ): string | undefined => {
+    const value = data[key];
+    if (typeof value !== 'string') return undefined;
+    return copiedFrom !== undefined && isDerived(copiedFrom, value)
+      ? undefined
+      : value;
+  };
+  const socket = saved('socket', isDerivedSocket);
+  const db = saved('db', isDerivedDb);
+  const endpoint = {
+    ...(socket !== undefined ? { socket } : {}),
+    ...(db !== undefined ? { db } : {}),
+    ...(owner !== undefined && copiedFrom === undefined
+      ? { workspace: owner }
+      : {}),
+  };
   return {
     enabled: data['enabled'] === true,
     ...(typeof data['claim-ttl-ms'] === 'string'
@@ -265,7 +301,8 @@ export function writeLocalState(
   // wherever the file is.
   const owner =
     state.workspace ??
-    (state.db && isDerivedDb(workspacePath, state.db)
+    ((state.db && isDerivedDb(workspacePath, state.db)) ||
+    (state.socket && isDerivedSocket(workspacePath, state.socket))
       ? path.resolve(workspacePath)
       : undefined);
   const lines = [
