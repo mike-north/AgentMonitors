@@ -65,6 +65,26 @@ export interface VerifyResult {
   elapsedMs: number;
 }
 
+/**
+ * The warning for a monitor whose globs matched no file before verify changed
+ * anything (issue #905): a PASS then rests only on the file verify made.
+ * `target` is what the auto-trigger writes, if verify chose one.
+ */
+export function zeroMatchGlobWarning(
+  triggered: boolean,
+  target: 'scratch' | 'literal' | undefined,
+): string {
+  let testFile = '';
+  if (triggered && target === 'scratch') {
+    testFile =
+      ' The scratch file was created only for this test, so this run does not show that any of your files would be noticed.';
+  } else if (triggered && target === 'literal') {
+    testFile =
+      ' verify created the watched file only for this test, so this run does not show that the file you mean is at that path.';
+  }
+  return `watch.globs matched none of the project's files when verify started.${testFile} Check watch.globs, watch.ignore and watch.cwd.`;
+}
+
 const CHANNEL_ROUTE_TEXT: Record<VerifyChannelRoute, string> = {
   unavailable: 'unavailable (could not read the transport registry)',
   'not-running': 'not running',

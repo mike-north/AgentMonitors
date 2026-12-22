@@ -60,8 +60,17 @@ export const scanCommand = new Command('scan')
       return;
     }
 
+    const printWarnings = (): void => {
+      if (warnings.length === 0) return;
+      console.log('\nWarnings:');
+      for (const w of warnings) {
+        console.log(`  ${w.id}: ${w.warning}`);
+      }
+    };
+
     if (result.monitors.length === 0 && errors.length === 0) {
       console.log('No monitors found.');
+      printWarnings();
       return;
     }
 
@@ -101,10 +110,5 @@ export const scanCommand = new Command('scan')
       }
     }
 
-    if (warnings.length > 0) {
-      console.log('\nWarnings:');
-      for (const w of warnings) {
-        console.log(`  ${w.id}: ${w.warning}`);
-      }
-    }
+    printWarnings();
   });

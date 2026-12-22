@@ -82,6 +82,7 @@ import {
   type StageName,
   type VerifyChannelRoute,
   type VerifyResult,
+  zeroMatchGlobWarning,
 } from '../verify-report.js';
 import {
   isHeartbeatStale,
@@ -227,28 +228,6 @@ function resolveAutoTarget(
     };
   }
   return target;
-}
-
-/**
- * The warning for a monitor whose globs matched no file before verify changed
- * anything (issue #905): a PASS then rests only on the file verify made.
- */
-function zeroMatchGlobWarning(
-  result: VerifyResult,
-  target: AutoTarget | undefined,
-): string {
-  const triggered = result.stages.some(
-    (stage) => stage.name === 'trigger' && stage.status === 'pass',
-  );
-  let testFile = '';
-  if (triggered && target?.kind === 'scratch') {
-    testFile =
-      ' The scratch file was created only for this test, so this run does not show that any of your files would be noticed.';
-  } else if (triggered && target?.kind === 'literal') {
-    testFile =
-      ' verify created the watched file only for this test, so this run does not show that the file you mean is at that path.';
-  }
-  return `watch.globs matched none of the project's files when verify started.${testFile} Check watch.globs, watch.ignore and watch.cwd.`;
 }
 
 /** What verify will do to the filesystem, stated before it does it (issue #839). */
@@ -790,6 +769,8 @@ async function resolveMonitor(
 type TriggerMode = 'auto' | 'command' | 'manual';
 
 interface RunOptions {
+  /** Called once the trigger has made its change. */
+  onTriggered: () => void;
   monitor: MonitorDefinition;
   workspace: string;
   daemon: IsolatedDaemon;
@@ -822,7 +803,7 @@ interface RunOptions {
 async function runVerification(opts: RunOptions): Promise<VerifyResult> {
   const { monitor, workspace, daemon, budget, detectCapMs, manual } = opts;
   const { useWorkspaceDaemon, triggerCmd, timeoutOverridden } = opts;
-  const { token, autoTarget } = opts;
+  const { token, autoTarget, onTriggered } = opts;
   const mode: TriggerMode = manual
     ? 'manual'
     : triggerCmd !== undefined
@@ -1036,6 +1017,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
         if (registration.kind === 'registered') ownedArtifactRunId = token;
       }
       trigger.fire();
+      onTriggered();
       observeFrom = Date.now();
       stages.push({
         name: 'trigger',
@@ -1709,6 +1691,9 @@ export const verifyCommand = new Command('verify')
       let daemon: IsolatedDaemon | undefined;
       // Set before anything is created, so verify's own file cannot hide it.
       let matchesNoFiles = false;
+      let resolvedMonitorId: string | undefined;
+      // Whether a trigger ran, for the error path, which has no stage list.
+      let triggerFired = false;
       let autoTarget: AutoTarget | undefined;
       const withWarnings = (result: VerifyResult): VerifyResult =>
         matchesNoFiles
@@ -1717,13 +1702,20 @@ export const verifyCommand = new Command('verify')
               warnings: [
                 {
                   id: result.monitorId,
-                  warning: zeroMatchGlobWarning(result, autoTarget),
+                  warning: zeroMatchGlobWarning(
+                    result.stages.some(
+                      (stage) =>
+                        stage.name === 'trigger' && stage.status === 'pass',
+                    ),
+                    autoTarget?.kind,
+                  ),
                 },
               ],
             }
           : result;
       try {
         const monitor = await resolveMonitor(monitorsDir, monitorArg);
+        resolvedMonitorId = monitor.id;
 
         // The source must be registered (else the daemon can never observe it).
         const registry = new SourceRegistry();
@@ -1808,6 +1800,9 @@ export const verifyCommand = new Command('verify')
           triggerCmd: options.triggerCmd,
           token,
           autoTarget,
+          onTriggered: () => {
+            triggerFired = true;
+          },
         });
 
         const reported = withWarnings({
@@ -1823,7 +1818,7 @@ export const verifyCommand = new Command('verify')
           // Boot-time crash: surface the daemon's own error (issue #398).
           const result: VerifyResult = {
             ok: false,
-            monitorId: monitorArg ?? '(unresolved)',
+            monitorId: resolvedMonitorId ?? monitorArg ?? '(unresolved)',
             stages: [
               { name: 'daemon', status: 'fail', detail: 'failed to boot' },
             ],
@@ -1842,7 +1837,23 @@ export const verifyCommand = new Command('verify')
         } else {
           const message =
             error instanceof Error ? error.message : String(error);
-          reportError(message, json);
+          // The warning may explain the error itself (e.g. a literal path in
+          // a directory that does not exist), so it must not be lost here.
+          reportError(
+            message,
+            json,
+            matchesNoFiles && resolvedMonitorId !== undefined
+              ? [
+                  {
+                    id: resolvedMonitorId,
+                    warning: zeroMatchGlobWarning(
+                      triggerFired,
+                      autoTarget?.kind,
+                    ),
+                  },
+                ]
+              : undefined,
+          );
         }
       } finally {
         if (daemon) await daemon.teardown();

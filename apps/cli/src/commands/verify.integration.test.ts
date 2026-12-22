@@ -41,6 +41,7 @@ import {
   beforeAll,
   afterAll,
   onTestFinished,
+  vi,
 } from 'vitest';
 import {
   createDb,
@@ -2066,5 +2067,53 @@ describe('agentmonitors verify with globs that match no files (#905)', () => {
     const report = JSON.parse(result.stdout) as Report;
     expect(report.ok).toBe(true);
     expect(report.warnings).toEqual([]);
+  });
+
+  // A literal path in a missing directory: the trigger's write throws ENOENT.
+  it.each(['text', 'json'])(
+    'keeps the warning when verify ends in an unexpected error (%s)',
+    (format) => {
+      const ws = project('config/app.json');
+      onTestFinished(() => {
+        rmSync(ws, { recursive: true, force: true });
+      });
+
+      const result = run(['verify', '--workspace', ws, '--format', format], ws);
+
+      expect(result.exitCode).toBe(1);
+      const warning =
+        "watch.globs matched none of the project's files when verify started. Check watch.globs, watch.ignore and watch.cwd.";
+      if (format === 'text') {
+        expect(result.stderr).toContain(`Warning: ${warning}\nError: ENOENT`);
+      } else {
+        const report = JSON.parse(result.stdout) as Report & { error: string };
+        expect(report.error).toContain('ENOENT');
+        expect(report.warnings).toEqual([{ id: 'typo', warning }]);
+      }
+    },
+  );
+
+  it('names the resolved monitor when the daemon fails to boot', () => {
+    const ws = project('srcc/**/*.ts');
+    onTestFinished(() => {
+      rmSync(ws, { recursive: true, force: true });
+    });
+    // Preloaded into every node process: exits only the `daemon run` child.
+    const preload = path.join(ws, 'fail-daemon.cjs');
+    writeFileSync(
+      preload,
+      "if (process.argv.includes('daemon')) process.exit(1);\n",
+      'utf-8',
+    );
+    vi.stubEnv('NODE_OPTIONS', `--require ${JSON.stringify(preload)}`);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const result = run(['verify', '--workspace', ws, '--format', 'json'], ws);
+
+    const report = JSON.parse(result.stdout) as Report & { monitorId: string };
+    expect(report.monitorId).toBe('typo');
+    expect(report.warnings.map((w) => w.id)).toEqual(['typo']);
   });
 });

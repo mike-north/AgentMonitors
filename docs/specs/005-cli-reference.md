@@ -3442,6 +3442,10 @@ own delivery session.
 failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
 code.
 
+If a zero-match monitor's run ends in an error that produces no report, the warning **MUST** still be
+given: a `Warning: <warning>` line on stderr before `Error: <message>`, or a `warnings` array beside
+`error` in the JSON object.
+
 ### Exit codes
 
 `0` on **PASS**; `1` on any genuine **FAIL** (`no-change`, `no-files-matched`, `budget-exceeded`,

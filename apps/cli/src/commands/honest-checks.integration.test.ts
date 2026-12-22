@@ -347,4 +347,16 @@ describe('scan reports the warnings validate reports (#905)', () => {
       expect(text).toContain(`  ${id}: ${warning}`);
     }
   });
+
+  it('prints text warnings when no monitor parsed', () => {
+    const p = project();
+    writeFileSync(path.join(p.monitors, 'MONITOR.md'), 'x', 'utf-8');
+    writeFileSync(path.join(p.monitors, 'notes.md'), 'x', 'utf-8');
+
+    const scan = p.run('scan', '.claude/monitors', '--format', 'text');
+
+    expect(scan.status).toBe(1);
+    expect(scan.stdout).toContain('1 file(s) failed validation');
+    expect(scan.stdout).toContain('Warnings:\n  MONITOR.md: ');
+  });
 });
