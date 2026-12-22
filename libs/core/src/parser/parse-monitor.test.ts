@@ -379,3 +379,40 @@ it('sets displayName to the id when name is omitted', () => {
   expect(outcome.monitor.frontmatter.name).toBeUndefined();
   expect(outcome.monitor.displayName).toBe(outcome.monitor.id);
 });
+
+describe('frontmatter language', () => {
+  const probe = globalThis as { __monitorFrontmatterRan?: boolean };
+
+  it.each([
+    '---js',
+    '---javascript',
+    '--- js',
+    '---JS',
+    '\uFEFF---js',
+    '---coffee',
+    '---json',
+    '---\rjs',
+  ])('never evaluates a monitor that opens with %j', (fence) => {
+    delete probe.__monitorFrontmatterRan;
+    const outcome = parseMonitor(
+      `${fence}\n(globalThis.__monitorFrontmatterRan = true, { watch: { type: 'schedule' } })\n---\nBody\n`,
+      '/repo/.claude/monitors/probe.md',
+    );
+    expect(probe.__monitorFrontmatterRan).toBeUndefined();
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('must be YAML') as string,
+    });
+  });
+
+  it.each(['---', '---yaml', '--- yml', '\uFEFF---', '---\r'])(
+    'accepts YAML that opens with %j',
+    (fence) => {
+      const outcome = parseMonitor(
+        `${fence}\nwatch:\n  type: schedule\n---\nBody\n`,
+        '/repo/.claude/monitors/probe.md',
+      );
+      expect(outcome.ok).toBe(true);
+    },
+  );
+});
