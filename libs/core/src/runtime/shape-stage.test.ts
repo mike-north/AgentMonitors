@@ -293,3 +293,96 @@ describe('Shape stage wired through the runtime tick (G15)', () => {
     expect(event?.payload).toEqual([{ weight: 100, reps: 5, rpe: 8 }]);
   });
 });
+
+// A source health signal carries no snapshot (003 §11.5). Issue #891.
+describe('Shape stage: observations with no snapshot', () => {
+  function scripted(name: string): ObservationSource {
+    const content = (snapshotText: string) => ({
+      title: snapshotText,
+      objectKey: 'job',
+      snapshotText,
+    });
+    const ticks = [
+      content('{"state":"one"}'),
+      content('{"state":"two"}'),
+      { title: 'Command failing', objectKey: 'job' },
+    ];
+    return {
+      name,
+      scopeSchema: { type: 'object', properties: {} },
+      observe: () =>
+        Promise.resolve({
+          observations: ticks.splice(0, 1),
+          nextState: {},
+        }),
+    };
+  }
+
+  it.each([
+    ['a rendered shape', 'shape:\n  render: rendered\n'],
+    [
+      'a CEL gate',
+      "payload:\n  form: structured\n  transform:\n    language: cel\n    expression: 'exitCode != 0'\n",
+    ],
+  ])('delivers a failure under %s', async (_label, frontmatter) => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'agentmon-shape-'));
+    tempDirs.push(rootDir);
+    const monitorsDir = writeMonitor(rootDir, 'health', frontmatter);
+    const runtime = createRuntime(path.join(rootDir, 'agentmon.db'), {
+      name: 'health',
+      scopeSchema: { type: 'object', properties: {} },
+      observe: () =>
+        Promise.resolve({
+          observations: [{ title: 'Command failing', objectKey: 'job' }],
+        }),
+    });
+    vi.setSystemTime(NOW);
+
+    const tick = await runtime.tick(monitorsDir, rootDir);
+
+    expect(tick.erroredObservations).toEqual([]);
+    expect(tick.emittedEventIds).toHaveLength(1);
+  });
+
+  it('does not let a failure hide the output change before it', async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'agentmon-shape-'));
+    tempDirs.push(rootDir);
+    const monitorsDir = writeMonitor(
+      rootDir,
+      'health-net',
+      'shape:\n  render: rendered\n',
+    );
+    const store = new RuntimeStore(createDb(path.join(rootDir, 'agentmon.db')));
+    const registry = new SourceRegistry();
+    registry.register(scripted('health-net'));
+    const runtime = new AgentMonitorRuntime(store, registry, [
+      claudeCodeAdapter,
+    ]);
+    vi.setSystemTime(NOW);
+    await runtime.tick(monitorsDir, rootDir);
+    const session = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'reader',
+        workspacePath: rootDir,
+      }),
+    );
+    for (const minute of [1, 2]) {
+      vi.setSystemTime(NOW + minute * ONE_MINUTE);
+      await runtime.tick(monitorsDir, rootDir);
+    }
+
+    const delivered = store.collapseNetForClaim(
+      session.id,
+      store.unreadEventsForSession(session.id),
+    );
+
+    expect(delivered.map((event) => event.title)).toEqual([
+      'Shape monitor',
+      'Shape monitor',
+    ]);
+    expect(delivered.map((event) => event.summary)).toEqual([
+      '{"state":"two"}',
+      'Command failing',
+    ]);
+  });
+});

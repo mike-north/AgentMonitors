@@ -81,6 +81,16 @@ export function shapeObservation(
     snapshotText: observation.snapshotText,
   };
 
+  // An observation with no snapshot, such as a source health signal (003
+  // §11.5), has nothing to shape or gate. Rendering it as `null` would let net
+  // collapse hide the change before it, and a gate would drop it.
+  if (
+    observation.snapshot === undefined &&
+    observation.snapshotText === undefined
+  ) {
+    return result;
+  }
+
   // (a/b) Derived facts + render-then-diff: ONLY when `shape.render: rendered`
   // is the explicit opt-in (§1.1.5). A monitor that declares `shape.derive`
   // without `render: rendered` computes facts (for future use) but keeps the
