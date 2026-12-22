@@ -41,8 +41,6 @@ const SHARED_BUILD_CONFIG = [
   'file:api-extractor.build.json',
 ];
 const TEST_ENVIRONMENT = 'runtime:node scripts/nx-test-environment.mjs';
-const DOCKER_ENVIRONMENT =
-  'runtime:node scripts/nx-test-environment.mjs --docker';
 const CI_TEST_RUN = 'env:AGENTMONITORS_CI_TEST_RUN';
 
 let inspector: Inspector;
@@ -155,41 +153,52 @@ describe('test inputs outside the owning project', () => {
   });
 });
 
-it('resolves the live Docker install smoke to cache: false', () => {
-  const project = JSON.parse(
-    execFileSync(
-      'pnpm',
-      ['nx', 'show', 'project', '@agentmonitors/cli', '--json'],
-      {
+it.each(['@agentmonitors/cli', '@agentmonitors/source-command-poll'])(
+  'resolves %s:test:docker-smoke to cache: false',
+  (name) => {
+    const project = JSON.parse(
+      execFileSync('pnpm', ['nx', 'show', 'project', name, '--json'], {
         cwd: REPO_ROOT,
         encoding: 'utf8',
-      },
+      }),
+    ) as {
+      targets: Record<
+        string,
+        {
+          cache?: boolean;
+          executor?: string;
+          options?: { script?: string };
+          defaultConfiguration?: string;
+          configurations?: Record<string, { script?: string }>;
+        }
+      >;
+    };
+    expect(project.targets['test:docker-smoke']?.cache).toBe(false);
+    const smoke = project.targets['test:docker-smoke'];
+    expect(smoke?.executor).toBe('nx:run-script');
+    expect(smoke?.options?.script).toBe('test:docker-smoke');
+    for (const configuration of Object.values(smoke?.configurations ?? {})) {
+      expect(configuration.script ?? smoke?.options?.script).toBe(
+        'test:docker-smoke',
+      );
+    }
+    if (smoke?.defaultConfiguration) {
+      expect(smoke.configurations?.[smoke.defaultConfiguration]).toBeDefined();
+    }
+  },
+  30_000,
+);
+
+it('keeps the CLI serial suite cacheable', () => {
+  expect(
+    JSON.parse(
+      execFileSync(
+        'pnpm',
+        ['nx', 'show', 'project', '@agentmonitors/cli', '--json'],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      ),
     ),
-  ) as {
-    targets: Record<
-      string,
-      {
-        cache?: boolean;
-        executor?: string;
-        options?: { script?: string };
-        defaultConfiguration?: string;
-        configurations?: Record<string, { script?: string }>;
-      }
-    >;
-  };
-  expect(project.targets['test:docker-smoke']?.cache).toBe(false);
-  const smoke = project.targets['test:docker-smoke'];
-  expect(smoke?.executor).toBe('nx:run-script');
-  expect(smoke?.options?.script).toBe('test:docker-smoke');
-  for (const configuration of Object.values(smoke?.configurations ?? {})) {
-    expect(configuration.script ?? smoke?.options?.script).toBe(
-      'test:docker-smoke',
-    );
-  }
-  if (smoke?.defaultConfiguration) {
-    expect(smoke.configurations?.[smoke.defaultConfiguration]).toBeDefined();
-  }
-  expect(project.targets['test:serial']?.cache).toBe(true);
+  ).toMatchObject({ targets: { 'test:serial': { cache: true } } });
 }, 30_000);
 
 describe('host facilities that change what a suite exercises', () => {
@@ -212,22 +221,24 @@ describe('host facilities that change what a suite exercises', () => {
     );
   });
 
-  it('serial CLI tests hash the host fingerprint without Docker or install inputs', () => {
+  it('serial CLI tests hash the host fingerprint without install inputs', () => {
     const serialPlan = plan('@agentmonitors/cli', 'test:serial');
     expect(serialPlan).toContain(TEST_ENVIRONMENT);
     expect(serialPlan).toContain(CI_TEST_RUN);
-    expect(serialPlan).not.toContain(DOCKER_ENVIRONMENT);
     expect(serialPlan).not.toContain('file:pnpm-lock.yaml');
   });
 
-  it('command-poll tests hash Docker reachability for the watchdog suite', () => {
-    expect(plan('@agentmonitors/source-command-poll', 'test')).toEqual(
+  it('command-poll tests hash the host fingerprint without Docker', () => {
+    const items = plan('@agentmonitors/source-command-poll', 'test');
+    expect(items).toEqual(
       expect.arrayContaining([
         'file:scripts/test-isolation/config.mjs',
-        DOCKER_ENVIRONMENT,
+        TEST_ENVIRONMENT,
         CI_TEST_RUN,
       ]),
     );
+    // The watchdog suite is the only Docker user and is never cached.
+    expect(items.filter((item) => item.includes('--docker'))).toEqual([]);
   });
 });
 
@@ -263,10 +274,9 @@ describe('host fingerprint script', () => {
         git: 'unavailable',
         perl: 'unavailable',
       });
-      expect(run(['--docker'], { ...env, CI: 'true' })).toMatchObject({
+      expect(run([], { ...env, CI: 'true' })).toMatchObject({
         jq: 'unavailable',
         ci: 'set',
-        docker: 'unavailable',
       });
     } finally {
       rmSync(bin, { recursive: true, force: true });

@@ -30,7 +30,7 @@ alias agentmonitors="node \"$(pwd)/apps/cli/dist/index.cjs\""
 pnpm + Nx monorepo (version pinned via package.json#packageManager). Package targets run through Nx with caching and dependency ordering; root scripts also run workspace and packaging checks directly.
 
 ```bash
-pnpm test:docker-smoke # live Docker install smoke (uncached; skips without Docker)
+pnpm test:docker-smoke # live Docker install smoke and watchdog suite (uncached; skips without Docker)
 pnpm verify         # pre-push gate: CI portable checks/suites and publish dry-run
 pnpm build          # build all publishable packages (excludes workspace root + website)
 pnpm test           # fast package suites only; prints omitted suites (not the pre-push gate)
@@ -46,7 +46,7 @@ pnpm clean          # run each project's clean target (dist/, API Extractor temp
 
 Use `pnpm verify` before pushing from macOS/Linux (POSIX shell), after `pnpm install --frozen-lockfile` with Node 24 and
 the pinned pnpm. It sequentially runs build, check, API-report validation, fast tests,
-serial daemon tests, Docker install smoke, script tests, standalone-consumer tests, fresh-install hook E2E,
+serial daemon tests, Docker suites, script tests, standalone-consumer tests, fresh-install hook E2E,
 and publish dry-run. The packaging tests require registry network access; the dry-run
 does not publish. Nx caching still applies; `NX_SKIP_NX_CACHE=true pnpm verify` requests
 fresh execution evidence. Sequential execution keeps daemon suites isolated and prevents
@@ -54,9 +54,10 @@ concurrent packaging/API-report builds from writing the same outputs.
 
 CI-only coverage consists of GitHub checkout/toolchain setup and change filters, an install check
 on a Windows runner (native Windows is not a supported platform; Windows users run under WSL 2, see
-the README), and the separately filtered website build/link job. Docker smoke is
-run by the uncached `pnpm test:docker-smoke` and records a skip if the Docker reachability probe
-fails or exceeds its five-second deadline, which terminates the client with SIGKILL.
+the README), and the separately filtered website build/link job. The Docker suites (the CLI install
+smoke and the command-poll PID 1 watchdog) are run by the uncached `pnpm test:docker-smoke` and
+record a skip if the Docker reachability probe fails or exceeds its five-second deadline, which
+terminates the client with SIGKILL.
 Report the skip as unverified Docker coverage. `apps/website` stays excluded from root
 build/check/format/lint. Its existing CI link check does not prove copy-paste commands or
 semantic documentation correctness. For a website change, build it with

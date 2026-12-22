@@ -183,7 +183,12 @@ export function recordMonitorAcquisition(
     writeMonitorAcquisition(store, workspacePath, monitorId, '', now, null);
 }
 
-/** Decode each route independently, including routes with no authored definition. @internal */
+/**
+ * Decode each route independently, including routes with no authored definition.
+ * All rows are read up front: a caller can await between routes, and an open
+ * query makes every write on this connection fail until it finishes.
+ * @internal
+ */
 export function* workspaceNotifyStates(
   store: object,
   workspacePath: string,
@@ -196,11 +201,11 @@ export function* workspaceNotifyStates(
     .prepare(
       'SELECT monitor_id, notify_state, last_observation_at FROM monitor_state WHERE workspace_path = ? ORDER BY monitor_id',
     )
-    .iterate(workspacePath) as Iterable<{
+    .all(workspacePath) as {
     monitor_id: string;
     notify_state: string;
     last_observation_at: number | null;
-  }>;
+  }[];
   for (const row of rows) {
     let state: PolicyNotifyState | InvalidNotifyStateError;
     try {

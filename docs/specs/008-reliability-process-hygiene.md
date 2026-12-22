@@ -454,6 +454,36 @@ Unavailable discovery retains hints. Spawn/exit bookkeeping during a read retain
 hint; older unchanged empty hints can still retire under continuous unrelated admissions. An
 earlier snapshot cannot retire refreshed work. The life nonce remains available for marked detached work.
 
+Another daemon can write the same journal while a sweep runs: process sampling is asynchronous and
+happens outside any journal transaction. The sweep therefore re-validates the journal inside a
+short write transaction (`BEGIN IMMEDIATE`) at each irreversible act, and never holds the write
+lock while it samples processes:
+
+- **Signals.** After the final identity reading and before a signal (or one batch of signals), the
+  sweep locks the workspace journal and any open legacy journal, and reads the lives admitted since
+  its snapshot. It holds the locks only until those synchronous signals have been sent. An owner
+  admitted since the snapshot MUST NOT be signalled, even when its process carries a stale life's
+  mark, and MUST NOT anchor its group. An admission therefore commits either before the check, which
+  protects its owner, or after the signals. Signals are withheld, with a recorded reason, if a
+  journal stays locked by another writer for 50 ms, if a new life has no known owner identity, or if
+  a legacy journal appeared after the snapshot.
+- **Retirement.** A life is retired only if every PID hint it has at that moment was accounted for
+  by this sweep. Otherwise the life and its hints stay for a later sweep, with an abstention.
+  Discharging hints during discovery likewise deletes only the hints the sweep considered.
+- **PID hints.** A sweep records a hint only while its life row exists, in the same statement, so it
+  cannot leave a hint that no later sweep enumerates. A live daemon commits its own life row, if
+  another daemon retired it, together with the hint, so its commands are always recorded. Retiring a
+  life also removes hints without a life row that earlier releases left in that journal.
+
+A daemon that Agent Monitors starts in the background does not inherit the marks of a monitor
+command that started it, so a sweep in any workspace leaves it alone (`detached-spawn.test.ts`).
+A daemon that a command runs directly (`daemon run` without `--detach`) still carries that command's
+mark. It is protected only once it is a registered owner in the journal being swept; until then, or
+in another workspace, it is cleaned up like the rest of the command's work.
+
+**Verified:** `libs/core/src/process/command-journal-concurrency.test.ts` runs these interleavings
+against both the workspace and the legacy journal.
+
 Migration 3 creates the workspace journal tables (002 §3.2). Opening the workspace performs no
 legacy journal I/O. New lives and sweep receipts go to the workspace journal. Each sweep looks up
 `<configured-db>.commands.sqlite` from the working directory captured at open. It verifies the
@@ -558,9 +588,10 @@ and all restart signals remain positive per-PID SIGKILL, never a stored or negat
 All preservation abstentions from a signal batch are committed together after its per-PID
 signal gates settle and before any terminal query or later asynchronous evidence query.
 The gates use only the already-read final snapshot; their resolved-Promise handoff issues
-no additional evidence query or journal operation. Journal I/O MUST NOT block between that final identity snapshot
-and the signal batch: a FULL-sync save can age the identity evidence while the kernel
-recycles a PID. Linux post-signal terminal queries remain serialized, retaining the
+no additional process evidence query. Receipt and hint writes MUST NOT run between that final identity
+snapshot and the signal batch: a FULL-sync save can age the identity evidence while the kernel
+recycles a PID. The only journal operation in that interval is the admission check above, which
+writes nothing and waits at most 50 ms for each journal's lock. Linux post-signal terminal queries remain serialized, retaining the
 process-table reader's 32-descriptor bound independently of survivor count. macOS retains
 shared bounded terminal evidence queries.
 
@@ -854,7 +885,7 @@ Keep this table current when a signal site is added.
 | Daemon filesystem helper channel loss (`apps/cli/src/daemon-filesystem-worker.ts`, `stop`)                                                                                                                                               | `SIGKILL` to itself (`process.kill(process.pid, …)`) when its IPC channel closes or a send fails | its own live pid                                                                                                                                                                                                                                                    | identity-safe by construction; no stored PID target; `process.exit()` would wait for a threadpool thread blocked in `open()`                                      |
 | `verify` isolated-daemon teardown (`apps/cli/src/commands/verify.ts`)                                                                                                                                                                    | `SIGTERM`, then `SIGKILL`, to its daemon child                                                   | live child handle                                                                                                                                                                                                                                                   | verified                                                                                                                                                          |
 | Node-internal timeouts: `verify --trigger-cmd` (`execSync` `timeout`), the interpret adapter (`execFile` `timeout`, `libs/core/src/adapter/interpret.ts`), the legacy-socket probe (`spawnSync` `timeout`, `apps/cli/src/daemon-ipc.ts`) | `SIGKILL`/`SIGTERM` to the child Node is running                                                 | Node signals through its own child before reaping it                                                                                                                                                                                                                | identity-safe by construction; not routed through the gate                                                                                                        |
-| Restart command sweep (`libs/core/src/process/command-process-journal.ts`, `CommandProcessJournal.sweep`)                                                                                                                                | `SIGKILL` to each confirmed process PID                                                          | committed daemon-life nonce (or group membership observed beside a marked anchor), matching boot, dead owner and fresh start-time identity; required nonce and boot checked again inside the gate                                                                   | verified; uncertainty is a durable abstention, never a group signal                                                                                               |
+| Restart command sweep (`libs/core/src/process/command-process-journal.ts`, `CommandProcessJournal.sweep`)                                                                                                                                | `SIGKILL` to each confirmed process PID                                                          | committed daemon-life nonce (or group membership observed beside a marked anchor), matching boot, dead owner, no owner admitted since the snapshot, and fresh start-time identity; required nonce and boot checked again inside the gate                            | verified; uncertainty is a durable abstention, never a group signal                                                                                               |
 | Ownership readers (`libs/core/src/process/command-process-marks.ts`, `systemRead`)                                                                                                                                                       | Node's `execFile` timeout sends `SIGKILL` to its own `ps` or `sysctl` child                      | unreaped child handle held internally by Node                                                                                                                                                                                                                       | identity-safe by construction; not a cleanup of stored identifiers                                                                                                |
 | Self-bounding POSIX watchdog (`plugins/source-command-poll/src/self-bound.ts`, `WATCHDOG_PROGRAM`)                                                                                                                                       | `SIGTERM`, then `SIGKILL`, or immediate shutdown `SIGKILL`, to its current group (`kill(0, …)`)  | own uninterrupted group membership; the program never changes group                                                                                                                                                                                                 | identity-safe by construction; no stored PID/PGID target                                                                                                          |
 | Command shutdown (`plugins/source-command-poll/src/index.ts`, `cancel`)                                                                                                                                                                  | `SIGKILL` to each in-flight group (Windows: `taskkill /T /F`)                                    | live command target through the existing verification gate                                                                                                                                                                                                          | verified; no unverified numeric kill                                                                                                                              |

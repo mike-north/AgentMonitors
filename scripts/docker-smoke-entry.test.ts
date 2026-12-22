@@ -14,12 +14,30 @@ const cliProject = JSON.parse(
   readFileSync(resolve(root, 'apps/cli/project.json'), 'utf8'),
 );
 
+const commandPoll = resolve(root, 'plugins/source-command-poll');
+const commandPollPackage = JSON.parse(
+  readFileSync(resolve(commandPoll, 'package.json'), 'utf8'),
+);
+const commandPollProject = JSON.parse(
+  readFileSync(resolve(commandPoll, 'project.json'), 'utf8'),
+);
+
 it('selects the dedicated configuration through the root target', () => {
   expect(rootPackage.scripts['test:docker-smoke']).toBe(
-    'NX_TUI=false nx run @agentmonitors/cli:test:docker-smoke',
+    'NX_TUI=false nx run-many --target=test:docker-smoke --projects=@agentmonitors/cli,@agentmonitors/source-command-poll --parallel=1',
   );
   expect(cliPackage.scripts['test:docker-smoke']).toBe(
     'vitest run --config vitest.docker-smoke.config.ts',
   );
   expect(cliProject.targets['test:docker-smoke']).toEqual({ cache: false });
+});
+
+it('runs the command-poll watchdog suite uncached against built output', () => {
+  expect(commandPollPackage.scripts['test:docker-smoke']).toBe(
+    'vitest run --config vitest.docker-smoke.config.ts',
+  );
+  expect(commandPollProject.targets['test:docker-smoke']).toEqual({
+    cache: false,
+    dependsOn: ['^build', 'build'],
+  });
 });
