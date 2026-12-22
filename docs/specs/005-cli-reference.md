@@ -8,7 +8,7 @@
 
 ## §1 Overview
 
-The binary is named **`agentmonitors`** and is described as _"Durable observation and event delivery for AI agents"_. `--version` is never a hardcoded literal — `apps/cli/src/index.ts`'s `getVersion()` reads it from the CLI package's own `package.json` at runtime, so it always tracks the published release. Do not record a specific version value here; it will drift.
+The binary is named **`agentmonitors`** and is described as _"Durable observation and event delivery for AI agents"_. `--version` is never a hardcoded literal — `apps/cli/src/cli-version.ts`'s `getCliVersion()` reads it from the CLI package's own `package.json` at runtime, so it always tracks the published release. Do not record a specific version value here; it will drift.
 
 Per AP6, all public CLI behaviour must be derivable from core contracts. The CLI wraps `@agentmonitors/core` and five bundled source packages (`@agentmonitors/source-file-fingerprint`, `@agentmonitors/source-api-poll`, `@agentmonitors/source-command-poll`, `@agentmonitors/source-schedule`, `@agentmonitors/source-incoming-changes`).
 
@@ -182,7 +182,7 @@ POSIX workspace. Existing equivalent bare AgentMon hooks are updated in place. I
 duplicate would shift a user hook's approval position, init refuses and asks for manual resolution.
 Other hooks and metadata are preserved. Changing a command requires approving the hooks again in the Codex TUI. Init also
 refuses invalid JSON or event arrays and prints the folder-trust step. `--host` is rejected in the
-named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-target).
+named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-server-transport-current--target).
 
 ### Scaffold form (`init <name>`)
 
@@ -1389,14 +1389,14 @@ Getting Started guide's own documented usage, with no flags beyond `[monitorsDir
 
 **Background mode (`--detach`, issue #389 P1):** without it the daemon runs in the foreground and
 occupies the terminal until `Ctrl-C` or `daemon stop` — but `init`'s "what happens next" summary
-tells manual/non-plugin users to start the daemon themselves ([§3](#3-init--scaffold-a-monitor)),
+tells manual/non-plugin users to start the daemon themselves ([§2](#2-init--bootstrap-the-project-or-scaffold-a-monitor)),
 which left them to discover `& disown` and their own log redirection. With `--detach`, the command:
 
 1. Resolves every value exactly as the foreground path does (monitors dir, workspace, socket, db,
    `--poll-ms`, `--reap-after-ms`) and passes them **explicitly** to the child, so the backgrounded
    daemon is the same daemon a foreground run would have been.
 2. Re-invokes itself as a detached, `unref`'d child running plain `daemon run` (no `--detach`) — the
-   same `spawnDetachedDaemon()` path a hook-driven lazy boot takes ([§10.1](#101-session-start)) —
+   same `spawnDetachedDaemon()` path a hook-driven lazy boot takes ([§10.4](#104-session-start--lazy-boot-daemon-and-register-session)) —
    with the child's stdout+stderr appended (never truncated) to `--log`.
 3. Polls the socket until SOMETHING answers, up to 15s, racing that poll against the spawned child's
    own `error` event (issue #389 review finding 2): a synchronous OS-level spawn failure (bad
