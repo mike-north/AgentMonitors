@@ -299,6 +299,18 @@ const migrations = [
       `);
     },
   },
+  {
+    version: 9,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Delivery looks up one projection per candidate event. Without this
+      // index each lookup scans the table, so a claim over a large backlog
+      // takes time proportional to its square (002 §9).
+      sqlite.exec(`
+        CREATE INDEX IF NOT EXISTS idx_session_event_state_event
+          ON session_event_state (event_id, session_id)
+      `);
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';

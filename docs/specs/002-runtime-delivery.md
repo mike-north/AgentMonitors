@@ -1892,6 +1892,10 @@ is too small to be a millisecond time, and leaves every other value alone. It th
 database that already recorded migration 5 and one that runs both in the same open. Verified by the
 `session end time repair` case in `libs/core/src/storage/db.migration.test.ts`.
 
+Migration 9 (_current_) indexes `session_event_state` by `(event_id, session_id)`, so that the
+per-event projection lookups of delivery and acknowledgement do not scan the table
+([§9](#9-delivery-lifecycle)). Rows are unchanged.
+
 ```sql
 SELECT * FROM legacy_inbox_items;
 ```
@@ -3112,6 +3116,11 @@ When no clock is supplied, delivery eligibility uses the current time.
 `AgentLifecycleEvent` is a broader union that also includes `session-opened`, `session-dormant`, `turn-ended`, and `pre-compact`. These additional events are used by the adapter hook map but do not correspond to delivery claim points.
 
 Verified: `libs/core/src/runtime/types.ts` — `AgentLifecycleEvent` (lines 9–16).
+
+**Backlog size (current).** Claiming, reserving, committing, acknowledging and retracting **MUST
+NOT** fail because of the number of pending events. An id list of any length binds as one SQLite
+parameter, within the same transaction and ordering as before. Verified by
+`libs/core/src/runtime/large-backlog.test.ts`.
 
 **Claimed set equals rendered set (current).** For every delivery lifecycle, the runtime
 **MUST** derive rendering and the committed candidate set from the same selected net-collapse

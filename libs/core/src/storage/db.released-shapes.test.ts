@@ -367,7 +367,7 @@ describe('opening a database written by a released version (#569)', () => {
 
     const migrated = openWithCurrentCode(dbPath);
     expect(recordedMigrationVersions(migrated)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8,
+      1, 2, 3, 4, 5, 6, 7, 8, 9,
     ]);
 
     // Every seeded value survives in its own column; the only additions are the
@@ -413,7 +413,7 @@ describe('opening a database written by a released version (#569)', () => {
     // Reopening is a no-op: nothing is rebuilt twice.
     const reopened = openWithCurrentCode(dbPath);
     expect(recordedMigrationVersions(reopened)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8,
+      1, 2, 3, 4, 5, 6, 7, 8, 9,
     ]);
     expect(rowsByRowid(reopened, 'monitor_events')).toHaveLength(
       shape.events.length + 1,
@@ -444,7 +444,7 @@ describe('opening a database written by a released version (#569)', () => {
       );
       const persisted = rawClient(dbPath);
       expect(recordedMigrationVersions(persisted)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8,
+        1, 2, 3, 4, 5, 6, 7, 8, 9,
       ]);
       expect(persisted.pragma('user_version', { simple: true })).toBe(
         headerVersion,

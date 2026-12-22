@@ -10,7 +10,6 @@ import {
   eq,
   gt,
   gte,
-  inArray,
   isNotNull,
   isNull,
   lt,
@@ -20,6 +19,7 @@ import {
   notLike,
   or,
   sql,
+  type AnyColumn,
 } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
@@ -432,6 +432,14 @@ export class MaterializationRetryCapacityError extends Error {
     this.name = 'MaterializationRetryCapacityError';
     this.monitorId = monitorId;
   }
+}
+
+/**
+ * `column IN ids` with one bound variable for any number of ids. A variable per
+ * id fails past SQLite's limit, which a large backlog reaches (002 §9).
+ */
+function inIdList(column: AnyColumn, ids: readonly string[]) {
+  return sql`${column} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`;
 }
 
 /** Initial claims and deadline-based reoffers share this eligibility check. */
@@ -2532,7 +2540,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
         ),
       )
       .all();
@@ -2564,7 +2572,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
         ),
       )
       .all();
@@ -2601,7 +2609,7 @@ export class RuntimeStore {
       .from(sessionEventState)
       .where(
         and(
-          inArray(sessionEventState.sessionId, sessionIds),
+          inIdList(sessionEventState.sessionId, sessionIds),
           eq(sessionEventState.eventId, eventId),
         ),
       )
@@ -3046,7 +3054,7 @@ export class RuntimeStore {
         })
         .from(agentSessions)
         .where(
-          inArray(
+          inIdList(
             agentSessions.id,
             candidates.map(({ id }) => id),
           ),
@@ -3585,7 +3593,7 @@ export class RuntimeStore {
     const db = asInternalDb(this.db);
     const named = and(
       eq(sessionEventState.sessionId, sessionId),
-      inArray(sessionEventState.eventId, eventIds),
+      inIdList(sessionEventState.eventId, eventIds),
     );
     return db.$client
       .transaction(() => {
@@ -3655,7 +3663,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(monitorEvents.monitorId, input.monitorId),
-          inArray(monitorEvents.id, input.eventIds),
+          inIdList(monitorEvents.id, input.eventIds),
           eventWorkspaceCondition(input.workspacePath),
         ),
       )
@@ -3724,19 +3732,19 @@ export class RuntimeStore {
         db
           .select({ sessionId: sessionEventState.sessionId })
           .from(sessionEventState)
-          .where(inArray(sessionEventState.eventId, removedEventIds))
+          .where(inIdList(sessionEventState.eventId, removedEventIds))
           .all()
           .map((row) => row.sessionId),
       ),
     ];
     db.delete(sessionEventState)
-      .where(inArray(sessionEventState.eventId, removedEventIds))
+      .where(inIdList(sessionEventState.eventId, removedEventIds))
       .run();
     db.delete(monitorSnapshots)
-      .where(inArray(monitorSnapshots.eventId, removedEventIds))
+      .where(inIdList(monitorSnapshots.eventId, removedEventIds))
       .run();
     db.delete(monitorEvents)
-      .where(inArray(monitorEvents.id, removedEventIds))
+      .where(inIdList(monitorEvents.id, removedEventIds))
       .run();
     // Cursors are keyed by object, not event id: drop only the cursors the
     // retracted events' projection seeded — i.e. those of the AFFECTED sessions
@@ -3748,7 +3756,7 @@ export class RuntimeStore {
       const cursorConditions = [
         eq(sessionObjectCursor.monitorId, input.monitorId),
         eq(sessionObjectCursor.objectKey, input.objectKey),
-        inArray(sessionObjectCursor.sessionId, affectedSessionIds),
+        inIdList(sessionObjectCursor.sessionId, affectedSessionIds),
       ];
       if (input.workspacePath !== undefined) {
         const workspaceCondition =
@@ -4114,7 +4122,7 @@ export class RuntimeStore {
           eq(sessionEventState.sessionId, sessionId),
         ),
       )
-      .where(inArray(monitorEvents.id, ids))
+      .where(inIdList(monitorEvents.id, ids))
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
     if (rows.length !== ids.length) {
@@ -4269,7 +4277,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
           isNotNull(sessionEventState.firstNotifiedAt),
         ),
       )
@@ -4299,7 +4307,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
           isNull(sessionEventState.firstNotifiedAt),
         ),
       )
@@ -4355,7 +4363,7 @@ export class RuntimeStore {
         .where(
           and(
             eq(sessionEventState.sessionId, sessionId),
-            inArray(sessionEventState.eventId, eventIds),
+            inIdList(sessionEventState.eventId, eventIds),
             isNotNull(sessionEventState.messageRetryMs),
             isNull(sessionEventState.acknowledgedAt),
             // A stale reservation cannot consume a later offer.
@@ -4419,7 +4427,7 @@ export class RuntimeStore {
       .where(
         and(
           eq(sessionEventState.sessionId, sessionId),
-          inArray(sessionEventState.eventId, eventIds),
+          inIdList(sessionEventState.eventId, eventIds),
           or(
             isNull(sessionEventState.messageRetryMs),
             and(
@@ -4445,7 +4453,7 @@ export class RuntimeStore {
     const rows = asInternalDb(this.db)
       .select()
       .from(monitorEvents)
-      .where(inArray(monitorEvents.id, eventIds))
+      .where(inIdList(monitorEvents.id, eventIds))
       .orderBy(asc(monitorEvents.createdAt), asc(monitorEvents.sequence))
       .all();
 
