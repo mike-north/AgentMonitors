@@ -816,7 +816,7 @@ explain` reports that drop as a `failure` materialization stage after the defini
   and retained work stay reported under its retired id, as below. The field is absent while the
   scope is accepted. Once it is cancelled or reaped it is _retired_: its outstanding loss and
   retained work stay visible in `orphanedMonitorWork` with `monitorKind: "ephemeral"`, as a
-  removed definition's do. A retired
+  removed definition's do, the retained work until it completes or is skipped (§2.7). A retired
   ephemeral monitor never observes again, so nothing supersedes its drop; it stays outstanding.
 - `doctor` fails a `dropped-observation:<id>` check for each of these cases, so the loss never
   disappears with its definition or its declaration.
@@ -1300,6 +1300,26 @@ Each tick that leaves retained work in place reports it:
 - a row backing off: a `skippedMonitors` entry whose `nextDueAt` is the row's next attempt time.
 
 Other monitors are unaffected: each monitor drains and pauses on its own outbox.
+
+**Retired ephemeral monitors (current).** A cancelled or reaped ephemeral monitor
+([007 §4.4](./007-agent-facing-interaction.md)) is never evaluated again, but its retained work was
+accepted and **MUST** still be attempted. After evaluating monitors, each tick drains the outbox of
+every retired ephemeral monitor that has rows in the ticked workspace, with steps 1–4, the same
+attempt budget and backoff, and the same reports as above. The stored envelope is self-contained,
+so no definition, source, source-config preflight or live session is needed, and the source is
+never called. A retry completion, here or on a tick that evaluates the monitor, **MUST** project to
+the declaring session if it has not ended ([§6.1](#61-session-identity)) or expired
+([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)), whether it is active,
+suspended or dormant, and even if the watch has since been cancelled. Once that session has ended or
+expired the event is recorded but projected to nobody. It **MUST NOT** reach a sibling or later
+session ([007 §4.6](./007-agent-facing-interaction.md)). A terminal row is reported (an `errored`
+history row and a tick-result entry) once, not on every tick: again only after the monitor's newest
+history row changes ([008 §8](./008-reliability-process-hygiene.md)). A
+terminal row is re-armed or skipped like any other; a re-armed row is attempted on a later tick. A
+suspended session's monitors are not retired, so their rows wait for a resume or for expiry to
+retire them. Retirement itself writes nothing to the outbox, and the drain reads the retirement
+from the durable declaration, so a restart between the two changes nothing. Verified by
+`libs/core/src/runtime/retry-retired-ephemeral.test.ts`.
 
 **History.** The retries a tick's drain completes are that tick's emissions, and the tick records
 them in the monitor's one outcome row in `observation_history` (§15), never in a row of their own
@@ -4457,7 +4477,7 @@ One row per known agent session. Upserted on open (via `hostSessionId` + `adapte
 | `host_process_observed_at` | INTEGER nullable | When a hook last recorded the evidence (ms)                              |
 | `host_process_surface`     | TEXT nullable    | Host surface that recorded the evidence (migration 7)                    |
 | `suspended_at`             | INTEGER nullable | When the session was suspended for host loss, ms (migration 7)           |
-| `suspension_expires_at`    | INTEGER nullable | Fixed expiry of the suspension, ms (migration 7)                         |
+| `suspension_expires_at`    | INTEGER nullable | Fixed expiry of the suspension, ms (migration 7); kept once it expires   |
 
 `registration_sequence` is the position a session reserved in the `monitor_events` materialization
 order (that table's AUTOINCREMENT counter, the counter a retry's `admission_sequence` comes from)

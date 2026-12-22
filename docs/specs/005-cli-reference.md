@@ -2788,7 +2788,7 @@ the per-monitor checks and with any `retry-outbox:<id>` check for that id, whose
 failure, and gives the same clearing rule.
 
 An ephemeral monitor (`agentmonitors watch`, 007 §4) has no `MONITOR.md`, so it has no monitor row
-and nothing to repair. While it is live, its drop and retained work are reported in
+and no definition to repair. While it is live, its drop and retained work are reported in
 `ephemeralMonitorWork` and its `dropped-observation:<id>` / `retry-outbox:<id>` checks begin
 `ephemeral monitor of session <sessionId>; ` and say it has no MONITOR.md definition; the drop
 check keeps the clearing rule above. When the group carries `validationError` (its persisted
@@ -2829,6 +2829,10 @@ for both locations. Retained-work remediation names the exact `monitor explain` 
 says retained work drains only while the monitor is ticked with a valid definition and, while the
 outbox holds a terminal retry, names `monitor retry rearm` and `monitor retry skip` for the oldest
 one, scoped as above; skipping is the way to clear terminal work whose monitor will not run again.
+For a retired ephemeral monitor it instead says that its pending retries are still attempted when
+due while a daemon ticks the workspace, that their events go to the declaring session only (to no
+session once it has ended or expired), and that a terminal retry stops the drain until it is
+re-armed or skipped ([002 §2.7](./002-runtime-delivery.md#27-retained-work-drains-before-newer-source-input-current)).
 Parse and duplicate
 errors remain visible even when no valid monitor row exists; doctor JSON includes `parseErrors`
 and `duplicateIds` as well as the health checks.

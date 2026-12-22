@@ -1682,7 +1682,7 @@ export class AgentMonitorRuntime {
   private retireSession(
     sessionId: string,
     now: Date,
-    end: { endedAt: Date | undefined } | undefined,
+    end: { endedAt: Date | undefined } | 'expired' | undefined,
     stillDue?: () => boolean,
   ): AgentSessionRecord {
     // Commit owner liveness, declaration retirement and accepted-work accounting
@@ -1696,14 +1696,16 @@ export class AgentMonitorRuntime {
         session = this.store.getSessionById(sessionId);
         return { session, ephemerals, applied: false };
       }
-      if (end) {
+      if (typeof end === 'object') {
         const result = this.store.endSession(sessionId, end.endedAt);
         // A stale end leaves the newer registration and its watches alone.
         if (!result.ended)
           return { session: result.session, ephemerals, applied: false };
         session = result.session;
       } else {
-        session = this.store.closeSession(sessionId);
+        session = this.store.closeSession(sessionId, {
+          expired: end === 'expired',
+        });
       }
       for (const record of ephemerals) {
         this.discardRetiringNotifyWork(
@@ -2019,7 +2021,12 @@ export class AgentMonitorRuntime {
       // Only an explicit close records an end, so a later resume or activity
       // can still revive a session retired here.
       try {
-        this.retireSession(session.id, now, undefined, stillDue);
+        this.retireSession(
+          session.id,
+          now,
+          due === expired ? 'expired' : undefined,
+          stillDue,
+        );
       } catch (error) {
         if (!(error instanceof InvalidNotifyStateError)) throw error;
         // The close transaction rolled back for this owner. Its watches stay
@@ -4623,6 +4630,8 @@ export class AgentMonitorRuntime {
       }
     }
 
+    await this.drainRetiredEphemeralWork(now, workspacePath, acc);
+
     // Object-event suppression sweep (issue #414): retract any events whose key
     // is under an active tombstone — crucially a scratch file's deletion event,
     // materialized above in THIS tick, is erased before the tick returns (so no
@@ -4638,6 +4647,95 @@ export class AgentMonitorRuntime {
       erroredObservations: acc.erroredObservations,
       skippedMonitors: acc.skippedMonitors,
     };
+  }
+
+  /**
+   * Keep attempting the retained work of retired (cancelled or reaped)
+   * ephemeral monitors, which no evaluation reaches (002 §2.7). The stored
+   * envelopes need no definition, source or live session. Completion stays
+   * restricted to the declaring session, which receives the event unless it
+   * has ended or expired (007 §4.4). A terminal row is reported once, not on
+   * every tick (008 §8).
+   */
+  private async drainRetiredEphemeralWork(
+    now: Date,
+    workspacePath: string,
+    acc: TickAccumulator,
+  ): Promise<void> {
+    for (const monitorId of this.store.materializationRetryMonitorIds(
+      workspacePath,
+    )) {
+      if (!monitorId.startsWith(EPHEMERAL_MONITOR_ID_PREFIX)) continue;
+      try {
+        const declaration = this.store.findEphemeralMonitorById(monitorId);
+        if (declaration?.status !== 'reaped') continue;
+        const { sourceName } = declaration;
+        const history = {
+          monitorId,
+          workspacePath,
+          sourceName,
+          count: 0,
+        };
+        try {
+          const drained = await this.drainMaterializationRetries(
+            monitorId,
+            workspacePath,
+            now,
+            declaration.sessionId,
+            history,
+          );
+          acc.emittedEventIds.push(...drained.emittedEventIds);
+          if (drained.attempted) acc.evaluated.push(monitorId);
+          if (drained.blocked) {
+            this.recordDrainedHistory(history);
+            if (
+              drained.blocked.kind === 'terminal' &&
+              this.isLatestError(
+                monitorId,
+                workspacePath,
+                drained.blocked.message,
+              )
+            ) {
+              continue;
+            }
+            this.reportBlockedDrain(
+              monitorId,
+              sourceName,
+              workspacePath,
+              drained.blocked,
+              acc,
+            );
+          }
+        } finally {
+          this.recordDrainedHistory(history);
+        }
+      } catch (error) {
+        acc.erroredObservations.push({
+          monitorId,
+          message: errorMessage(error),
+        });
+      }
+    }
+  }
+
+  /**
+   * Whether the newest history row already records this error. The history is
+   * durable, so a restarted daemon does not report it again.
+   */
+  private isLatestError(
+    monitorId: string,
+    workspacePath: string,
+    message: string,
+  ): boolean {
+    const [latest] = this.store.listObservationHistory({
+      monitorId,
+      workspacePath,
+      limit: 1,
+    });
+    return (
+      latest?.result === 'errored' &&
+      latest.observationData['error'] === message
+    );
   }
 
   /** Hold membership can change across source/Interpret awaits; only this scope's live state counts. */
@@ -5363,7 +5461,13 @@ export class AgentMonitorRuntime {
       if (drained.blocked) {
         // No span follows; completed retries are recorded ahead of the block.
         this.recordDrainedHistory(drainedHistory);
-        this.reportBlockedDrain(monitor, workspacePath, drained.blocked, acc);
+        this.reportBlockedDrain(
+          monitor.id,
+          sourceName,
+          workspacePath,
+          drained.blocked,
+          acc,
+        );
         return;
       }
     }
@@ -5802,28 +5906,29 @@ export class AgentMonitorRuntime {
    * time like any monitor that is not yet due.
    */
   private reportBlockedDrain(
-    monitor: MonitorDefinition,
+    monitorId: string,
+    sourceName: string,
     workspacePath: string,
     blocked: RetryDrainBlock,
     acc: TickAccumulator,
   ): void {
     if (blocked.kind === 'backoff') {
       acc.skippedMonitors.push({
-        monitorId: monitor.id,
+        monitorId,
         nextDueAt: blocked.nextAttemptAt,
       });
       return;
     }
     if (blocked.kind === 'terminal') {
       this.recordErroredHistory(
-        monitor.id,
+        monitorId,
         workspacePath,
-        monitor.frontmatter.watch.type,
+        sourceName,
         blocked.message,
       );
     }
     acc.erroredObservations.push({
-      monitorId: monitor.id,
+      monitorId,
       message: blocked.message,
     });
   }
@@ -6839,7 +6944,13 @@ export class AgentMonitorRuntime {
                 { workspacePath, monitorId: monitor.id },
                 monitor.filePath,
               );
-              this.reportBlockedDrain(monitor, workspacePath, blocked, startup);
+              this.reportBlockedDrain(
+                monitor.id,
+                monitor.frontmatter.watch.type,
+                workspacePath,
+                blocked,
+                startup,
+              );
             } else {
               await this.prepareNotifyPolicy(monitor, workspacePath, startup);
             }

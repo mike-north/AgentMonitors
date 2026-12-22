@@ -2226,7 +2226,7 @@ it('attributes a live ephemeral drop to its monitor and reports a cancelled one 
       /^retired ephemeral monitor; observation dropped/,
     ),
     remediation: expect.stringContaining(
-      'has since been cancelled or reaped: it never had a MONITOR.md definition, so there is nothing to repair',
+      'has since been cancelled or reaped: it never had a MONITOR.md definition, so there is no definition to repair',
     ),
   });
   expect(retiredCheck.remediation).not.toContain('repair the definition');
@@ -2236,7 +2236,7 @@ it('attributes a live ephemeral drop to its monitor and reports a cancelled one 
   expect(retiredText.stdout).toContain(
     `✗ ${checkName}: retired ephemeral monitor; observation dropped`,
   );
-  expect(retiredText.stdout).toContain('there is nothing to repair');
+  expect(retiredText.stdout).toContain('there is no definition to repair');
 }, 30_000);
 
 /**
@@ -2667,4 +2667,30 @@ it('keeps reporting a drop through a real daemon socket after a quiet scheduled 
       await exited;
     }
   }
+}, 30_000);
+
+/** A cancelled watch's retries still run (002 §2.7, #830); doctor says so. */
+it('says a retired ephemeral monitor still has its pending retries attempted', async () => {
+  const { monitorId, dbPath } = await seedRetainedEphemeralWatch(root);
+  const db = createDb(dbPath);
+  try {
+    const store = new RuntimeStore(db);
+    new AgentMonitorRuntime(store, new SourceRegistry(), [
+      claudeCodeAdapter,
+    ]).cancelEphemeralMonitor(
+      store.findEphemeralMonitorById(monitorId)?.sessionId ?? '',
+      monitorId,
+    );
+  } finally {
+    (db as unknown as { $client: Database }).$client.close();
+  }
+
+  const report = JSON.parse((await run('doctor', 'json', dbPath)).stdout);
+  const check = report.checks.find(
+    ({ name }: { name: string }) => name === `retry-outbox:${monitorId}`,
+  );
+  expect(check.remediation).toContain(
+    'still attempted when due, but only while a daemon ticks this workspace',
+  );
+  expect(check.remediation).not.toContain('with a valid definition');
 }, 30_000);
