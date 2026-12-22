@@ -1885,6 +1885,13 @@ to `agent_sessions` (`host_process_surface`, `suspended_at`, `suspension_expires
 sessions keep `NULL` in all three: none is suspended. Verified by the migration cases in
 `libs/core/src/storage/db.migration.test.ts` and `db.released-shapes.test.ts`.
 
+Migration 8 (_current_) repairs session end times. Migration 5 copied the dormancy time of each
+`dormant` session, stored in seconds, into `closed_at`, which holds milliseconds
+([§6.1](#61-session-identity)). Migration 8 multiplies by 1000 every `closed_at` below `1e11`, which
+is too small to be a millisecond time, and leaves every other value alone. It therefore heals both a
+database that already recorded migration 5 and one that runs both in the same open. Verified by the
+`session end time repair` case in `libs/core/src/storage/db.migration.test.ts`.
+
 ```sql
 SELECT * FROM legacy_inbox_items;
 ```

@@ -286,6 +286,19 @@ const migrations = [
       }
     },
   },
+  {
+    version: 8,
+    apply: (sqlite: BetterSQLiteClient) => {
+      // Migration 5 copied `dormant_at` / `updated_at`, which hold seconds,
+      // into `closed_at`, which holds milliseconds (002 §3.2). Only values too
+      // small to be a millisecond time are scaled, so real ends are untouched.
+      sqlite.exec(`
+        UPDATE agent_sessions
+           SET closed_at = closed_at * 1000
+         WHERE closed_at < 100000000000
+      `);
+    },
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';

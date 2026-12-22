@@ -366,7 +366,9 @@ describe('opening a database written by a released version (#569)', () => {
     original.close();
 
     const migrated = openWithCurrentCode(dbPath);
-    expect(recordedMigrationVersions(migrated)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(recordedMigrationVersions(migrated)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8,
+    ]);
 
     // Every seeded value survives in its own column; the only additions are the
     // private order key (rowid order, 002 §5.2) and columns added after it.
@@ -410,7 +412,9 @@ describe('opening a database written by a released version (#569)', () => {
 
     // Reopening is a no-op: nothing is rebuilt twice.
     const reopened = openWithCurrentCode(dbPath);
-    expect(recordedMigrationVersions(reopened)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(recordedMigrationVersions(reopened)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8,
+    ]);
     expect(rowsByRowid(reopened, 'monitor_events')).toHaveLength(
       shape.events.length + 1,
     );
@@ -440,7 +444,7 @@ describe('opening a database written by a released version (#569)', () => {
       );
       const persisted = rawClient(dbPath);
       expect(recordedMigrationVersions(persisted)).toEqual([
-        1, 2, 3, 4, 5, 6, 7,
+        1, 2, 3, 4, 5, 6, 7, 8,
       ]);
       expect(persisted.pragma('user_version', { simple: true })).toBe(
         headerVersion,
@@ -938,7 +942,7 @@ describe('opening agent_sessions written by a released version (002 §2.7)', () 
           // A dormant row may have been ended; it counts as closed when it went dormant.
           closed_at:
             before[index]?.['status'] === 'dormant'
-              ? before[index]?.['dormant_at']
+              ? Number(before[index]?.['dormant_at']) * 1000
               : null,
           control_socket_path: null,
           thread_id: null,
@@ -1036,7 +1040,7 @@ describe('opening a version 6 session with identified host evidence (002 §6.3)'
       ALTER TABLE agent_sessions DROP COLUMN host_process_surface;
       ALTER TABLE agent_sessions DROP COLUMN suspended_at;
       ALTER TABLE agent_sessions DROP COLUMN suspension_expires_at;
-      DELETE FROM agentmonitors_migrations WHERE version = 7;
+      DELETE FROM agentmonitors_migrations WHERE version >= 7;
     `);
     v6.close();
 
