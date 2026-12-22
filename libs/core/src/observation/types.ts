@@ -181,7 +181,7 @@ export interface ObservationResult {
    */
   warnings?: string[];
   /**
-   * Set when the run behind this result failed although the source still
+   * Set when the run behind this result produced nothing usable although the source still
    * returns a result (a health observation, a new state). The runtime admits
    * the result as usual and records the run as `errored` with this message, so
    * it MUST NOT contain `env` values or command output (003 §2.9).

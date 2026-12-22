@@ -535,3 +535,82 @@ describe('doctorReport observationError (005 doctor, 002 §15)', () => {
     expect((await report()).monitors[0]).not.toHaveProperty('observationError');
   });
 });
+
+describe('a usable result from a nonzero exit (003 §11.5, 005 §6)', () => {
+  it('records the exit status, not an error, and explain names it', async () => {
+    const root = scratch();
+    const monitorsDir = path.join(root, '.claude', 'monitors');
+    const registry = new SourceRegistry();
+    registry.register({
+      name: 'test-exit',
+      scopeSchema: { type: 'object', properties: {} },
+      async observe(): Promise<ObservationResult> {
+        return {
+          observations: [],
+          execution: {
+            failed: true,
+            exitCode: 1,
+            stdoutExcerpt: '',
+            stderrExcerpt: '',
+          },
+        };
+      },
+    });
+    const runtime = new AgentMonitorRuntime(
+      new RuntimeStore(createDb(path.join(root, 'agentmon.db'))),
+      registry,
+      [claudeCodeAdapter],
+    );
+    writeMonitor(monitorsDir, 'm', [
+      'watch:',
+      '  type: test-exit',
+      'urgency: normal',
+    ]);
+
+    const tick = await runtime.tick(monitorsDir, root);
+
+    expect(tick.erroredObservations).toEqual([]);
+    expect(runtime.listObservationHistory({ monitorId: 'm' })[0]).toMatchObject(
+      { result: 'no-change', observationData: { exitCode: 1 } },
+    );
+    const explained = await runtime.explainMonitor({
+      monitorsDir,
+      monitorId: 'm',
+      workspacePath: root,
+    });
+    expect(
+      explained.stages.find((stage) => stage.id === 'observation')?.reason,
+    ).toContain('exited 1, no change');
+  });
+
+  it('records nothing for a run that shutdown cancelled', async () => {
+    const root = scratch();
+    const monitorsDir = path.join(root, '.claude', 'monitors');
+    const registry = new SourceRegistry();
+    registry.register({
+      name: 'test-cancelled',
+      scopeSchema: { type: 'object', properties: {} },
+      observe: () =>
+        Promise.reject(
+          Object.assign(new Error('cancelled'), {
+            name: 'ObservationCancelledError',
+          }),
+        ),
+    });
+    const runtime = new AgentMonitorRuntime(
+      new RuntimeStore(createDb(path.join(root, 'agentmon.db'))),
+      registry,
+      [claudeCodeAdapter],
+    );
+    writeMonitor(monitorsDir, 'm', [
+      'watch:',
+      '  type: test-cancelled',
+      'urgency: normal',
+    ]);
+
+    const tick = await runtime.tick(monitorsDir, root);
+
+    expect(tick.erroredObservations).toEqual([]);
+    expect(runtime.listObservationHistory({ monitorId: 'm' })).toEqual([]);
+  });
+});

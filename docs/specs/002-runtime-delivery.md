@@ -4541,7 +4541,7 @@ This is a documented one-time transition, not a per-tick behavior.
 
 An audit trail of each due monitor's outcome per tick. For every evaluated monitor the runtime writes a row with `monitorId`, `sourceName`, `observationData`, and `result`.
 
-A result carrying `failure` (003 §2.9) is admitted like any other, but its batch row is `errored`, with `observationData` `{ error, observed, emitted }`, whatever the span emitted. It is written after the rows for the span's materialization failures, and after the drained-retry row (§2.7), so it stays the newest. Where a rule reads a later `triggered` row as superseding a drop (§2), an `errored` row with `emitted` above zero counts too.
+A result carrying `failure` (003 §2.9) is admitted like any other, but its batch row is `errored`, with `observationData` `{ error, observed, emitted }` (plus `notRetainedCount` and `notHeld` as below), whatever the span emitted. `emitted` includes the events of retries the same tick drained (§2.7), which get no row of their own. It is written after the rows for the span's materialization failures, so it stays the newest. A batch row for a usable result from a nonzero exit (003 §11.5) also carries `exitCode`. A run cancelled by shutdown (003 §2.9) writes no outcome row. Where a rule reads a later `triggered` row as superseding a drop (§2), an `errored` row with `emitted` above zero counts too.
 
 The `result` values are:
 

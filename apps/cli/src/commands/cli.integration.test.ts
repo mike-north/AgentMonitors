@@ -14435,16 +14435,16 @@ describe('command-poll failures are visible', { timeout: 60_000 }, () => {
       runWithEnv(['daemon', 'once', '.claude/monitors'], env, dir).exitCode,
     ).toBe(0);
     expect(doctor(dir, env)).toMatchObject({ status: 'fail' });
-    expect(doctor(dir, env)?.detail).toContain('Command failed: ');
+    expect(doctor(dir, env)?.detail).toContain('ENOENT');
   });
 
-  it('doctor fails a command that exits non-zero', () => {
+  it('doctor warns about a command that exits non-zero', () => {
     const { dir } = project('doctor-exit', ['sh', '-c', 'exit 3']);
     const env = { AGENTMONITORS_DB: path.join(dir, 'runtime.db') };
     expect(
       runWithEnv(['daemon', 'once', '.claude/monitors'], env, dir).exitCode,
     ).toBe(0);
-    expect(doctor(dir, env)).toMatchObject({ status: 'fail' });
+    expect(doctor(dir, env)).toMatchObject({ status: 'warn' });
     expect(doctor(dir, env)?.detail).toContain('exited with status 3');
     // The verdict is from the last run, so it names that and the exact command.
     expect(doctor(dir, env)?.remediation).toContain(
@@ -14556,8 +14556,8 @@ describe('failing observations are reported', { timeout: 60_000 }, () => {
   });
 
   it.each([
-    ['spawn', "['git status --porcelain']", 'Command failed: '],
-    ['exit', "[sh, -c, 'exit 3']", 'Command exited with status 3'],
+    ['spawn', "['git status --porcelain']", 'ENOENT'],
+    ['signal', "[sh, -c, 'kill -TERM $$']", 'terminated by signal'],
   ])(
     'records a command %s failure as errored, on every tick',
     (name, command, message) => {
@@ -14577,6 +14577,26 @@ describe('failing observations are reported', { timeout: 60_000 }, () => {
         expect(seen.check?.detail).toContain(message);
         expect(seen.doctor.exitCode).toBe(1);
       }
+    },
+  );
+
+  it.each(['text-diff', 'json-diff'])(
+    'keeps a nonzero exit with a result out of errored under %s',
+    (strategy) => {
+      const { dir, env } = project(`usable-${strategy}`, [
+        '  type: command-poll',
+        `  command: [sh, -c, 'echo 1; exit 1']`,
+        '  interval: 1s',
+        '  change-detection:',
+        `    strategy: ${strategy}`,
+      ]);
+      inspect(dir, env);
+      execFileSync('sleep', ['1.1']);
+      const { history, observation, check } = inspect(dir, env);
+      expect(history.stdout).not.toContain('result: errored');
+      expect(observation?.status).toBe('healthy');
+      expect(observation?.reason).toContain('exited 1, no change');
+      expect(check?.status).toBe('warn');
     },
   );
 

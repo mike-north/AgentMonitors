@@ -3227,7 +3227,8 @@ export class RuntimeStore {
    *   the drop: its `admission_sequence` (a completed retry) or else its
    *   `sequence` is above the drop's watermark. A retry admitted before the
    *   drop carries older state, so its completion never clears it;
-   * - a drop without one, by a later `triggered` history row of the same
+   * - a drop without one, by a later `triggered` history row, or `errored` row
+   *   with a positive `emitted` (a failed run that still emitted), of the same
    *   monitor and workspace whose span lost nothing (no positive
    *   `notRetainedCount` or `notHeld`), ordered by `(created_at, id)`. The
    *   losing span's own batch row carries its counts, so it never supersedes

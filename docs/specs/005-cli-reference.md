@@ -952,7 +952,9 @@ suppressed. A count is omitted while it is zero.
 
 A genuinely idle monitor therefore renders `○` at the observation stage with an affirmative verdict
 (e.g. "Source ran, observed 0 changes — your watched target genuinely hasn't changed (not a bug)."),
-never `✗`. JSON output returns:
+never `✗`. When the history row carries `exitCode`
+([003 §11.5](./003-source-plugins.md#115-failure-semantics-fail-open-as-a-health-signal)), the reason names it instead,
+e.g. "Source ran, exited 1, no change." JSON output returns:
 
 ```json
 {
@@ -2561,8 +2563,9 @@ Observation stage (§6). The `monitors-directory` count includes monitor files t
 
 **Source health.** A valid monitor whose source reports a problem with its latest observation
 ([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current)) never shows a
-pass. A `failure` (a command that could not run, or exited nonzero outside `exit-code`) is a `fail`
-check. A `warning` (no bundled source reports one) is a `warn` check, glyph `!`, which does not affect the exit code; `summary.warned`
+pass. A `failure` (a command that could not run) is a `fail` check. A `warning` (a command that
+exited nonzero outside `exit-code` and still gave a result) is a `warn` check, glyph `!`, which does
+not affect the exit code; `summary.warned`
 counts these and is omitted when zero. Retry and dropped-observation failures take precedence.
 The remediation names the `monitor test <path>` command and when the judged run happened: the
 verdict comes from the last run's state, so after an edit it can be out of date until the next run.
