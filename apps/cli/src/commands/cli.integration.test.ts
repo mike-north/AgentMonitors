@@ -2385,7 +2385,7 @@ This monitor has a typo'd timezone.
 
   // Issue #153 item 1: invalid monitors must display the monitor ID (like valid
   // monitors do) rather than the full file path.
-  it('invalid monitors display the monitor ID, not the full file path', () => {
+  it('invalid monitors label errors with the monitor ID, then the file path', () => {
     const dir = path.join(tempDir, 'validate-error-id-test');
     const monitorDir = path.join(dir, 'monitors', 'my-broken-monitor');
     mkdirSync(monitorDir, { recursive: true });
@@ -2404,9 +2404,11 @@ This monitor has a typo'd timezone.
 
     const result = run(['validate', path.join(dir, 'monitors')]);
     expect(result.exitCode).toBe(1);
-    // The error must show the monitor ID, not the absolute path to MONITOR.md
-    expect(result.stdout).toContain('my-broken-monitor');
-    expect(result.stdout).not.toContain('/MONITOR.md');
+    // The entry is labelled by ID; the path follows on its own line (005 §3).
+    expect(result.stdout).toContain('  my-broken-monitor: watch.type:');
+    expect(result.stdout).toContain(
+      `    file: ${path.join(monitorDir, 'MONITOR.md')}`,
+    );
   });
 
   // Copilot review fix (id=3416005973): monitorIdFromPath must mirror parseMonitor's
@@ -3681,7 +3683,7 @@ This monitor has a typo'd timezone.
     // The valid sibling still fires — the tick was NOT aborted.
     expect(result.stdout).toContain('emitted 1 event(s)');
     expect(result.stdout).toContain(
-      'aaa-bad-timezone: skipped — scope.timezone:',
+      'aaa-bad-timezone: skipped — watch.timezone:',
     );
     expect(result.stdout).not.toContain('1 errored:');
     expect(result.stdout).toContain('aaa-bad-timezone:');
@@ -7877,7 +7879,7 @@ This monitor has a typo'd timezone.
       path.join(monitorsDir, 'MONITOR.md'),
     ]);
     expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain('Invalid monitor scope');
+    expect(result.stderr).toContain('Invalid watch config');
     expect(result.stderr).toContain('Not/AZone');
     expect(result.stderr).toContain('valid IANA time zone name');
 
@@ -14263,9 +14265,10 @@ Bad schedule scope.
         dir,
       );
       expect(declare.exitCode).toBe(1);
-      // The SAME validateScope diagnosis surfaces in both paths.
+      // The SAME validateScope diagnosis surfaces in both paths; `watch
+      // declare` roots the field at the `--scope` the caller typed.
       expect(`${declare.stdout}${declare.stderr}`).toContain(
-        scopeError as string,
+        (scopeError as string).replace('watch.timezone:', 'scope.timezone:'),
       );
     } finally {
       daemon.stop();

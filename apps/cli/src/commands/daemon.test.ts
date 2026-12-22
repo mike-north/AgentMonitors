@@ -141,7 +141,7 @@ it('logs the config diagnostic for an otherwise silent continuous tick', async (
   mkdirSync(monitorsDir);
   const socketPath = path.join(root, 'daemon.sock');
   const diagnostic =
-    'scope/value: Instance type "number" is invalid. Expected "string".';
+    'watch.value: Instance type "number" is invalid. Expected "string".';
   vi.spyOn(AgentMonitorRuntime.prototype, 'tick').mockResolvedValue({
     evaluatedMonitors: [],
     emittedEventIds: [],

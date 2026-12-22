@@ -1805,7 +1805,10 @@ export class AgentMonitorRuntime {
     );
     if (scopeErrors.length > 0) {
       throw new Error(
-        `Invalid scope for source "${input.source}": ${scopeErrors.join('; ')}`,
+        // The caller supplied a `scope`, not a `watch:` block.
+        `Invalid scope for source "${input.source}": ${scopeErrors
+          .map((message) => message.replace(/^watch(?=[.:])/, 'scope'))
+          .join('; ')}`,
       );
     }
 
