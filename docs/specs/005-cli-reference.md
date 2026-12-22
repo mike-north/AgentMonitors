@@ -200,7 +200,7 @@ Each seed flag, when passed, replaces the corresponding field in the chosen `--t
 
 `command-poll`'s `watch.command` is an argv array run directly with **no shell** (spec [003 §"command-poll"](./003-source-plugins.md)); it is the entire intent of the monitor, and — unlike `file-fingerprint`'s `globs:` — there is no universally-sensible default. `--command` is repeatable and seeds that argv **one token per flag, order-preserving**: `--command git --command status --command --porcelain` yields `command: [git, status, --porcelain]`. Each token is emitted as a single-quoted YAML scalar, so a leading-dash token (`--porcelain`), embedded spaces, `#`, or `:` round-trip verbatim; the CLI never whitespace-splits a value, so it never invents shell semantics the source doesn't have. For a pipeline, seed a shell explicitly (`--command sh --command -c --command 'git status -sb | grep ahead'`). `--command` is rejected for any other `--type` (see the unsupported-seed failure above).
 
-When `--command` is **omitted**, the scaffold keeps its illustrative upstream-tip default (`git ls-remote origin refs/heads/main`) so the monitor still validates and runs. Because that default validates and runs, a scaffold left untouched silently watches the wrong thing for any other intent (issue #388). To keep that from passing as if configured, **`validate` emits a soft, non-fatal warning** for a `command-poll` monitor whose `watch.command` still equals the exact untouched default (see [§3](#3-validate--validate-monitor-files)). The warning does not mark the monitor invalid or change the exit code; if polling the upstream branch tip is the real intent, it is safe to ignore.
+When `--command` is **omitted**, the scaffold keeps its illustrative default (`ls`, a listing of the project root that works in any directory) so the monitor still validates and runs. The scaffold's comments show both the argv form and the `sh -c` form. Because that default validates and runs, a scaffold left untouched silently watches the wrong thing for any other intent (issue #388). To keep that from passing as if configured, **`validate` emits a soft, non-fatal warning** for a `command-poll` monitor whose `watch.command` still equals the exact untouched default (see [§3](#3-validate--validate-monitor-files)). The warning does not mark the monitor invalid or change the exit code; if that listing is the real intent, it is safe to ignore.
 
 **`--name` default (issue #375).** Unlike `--glob`/`--urgency`, `name:` is _always_ seeded on the scaffold path — never left as the template's literal placeholder. When `--name` is omitted, the value derives from the positional `[name]`: its `-`/`_`-separated segments are joined with spaces and the first segment is capitalized (e.g. `watch-docs` → `Watch docs`; `watchdocs` → `Watchdocs`). `--name` overrides this derivation with its own value, verbatim.
 
@@ -228,7 +228,7 @@ Each source produces a distinct starter frontmatter block:
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------ |
 | `file-fingerprint` | `globs: ['**/*.ts']`                                                                                                     |
 | `api-poll`         | `url`, `method: GET`, `interval: 5m`; `change-detection.strategy` omitted so the source infers from `Content-Type`       |
-| `command-poll`     | `command: [git, ls-remote, origin, refs/heads/main]`, `interval: 5m`, `change-detection.strategy: text-diff`             |
+| `command-poll`     | `command: [ls]`, `interval: 5m`, `change-detection.strategy: text-diff`                                                  |
 | `schedule`         | top-level `cadence.cron: '0 9 * * 1-5'`, `cadence.timezone: UTC` ([001 §3.1](./001-monitor-definition.md#31-watch))      |
 | `incoming-changes` | `paths: ['docs/specs/**']`, `branch: main`                                                                               |
 | `pr-review`        | `command-poll` over `gh pr list` (no `--repo`), `key: pr-review`, `interval: 5m`, `json-diff`, `urgency: high`           |
@@ -373,11 +373,17 @@ there are none. Current warnings:
   described under "Not-enabled notice". The files may simply not exist yet, so the monitor stays valid.
 
 - **Untouched command-poll scaffold (issue #388):** a `command-poll` monitor whose `watch.command`
-  still equals the exact `init --type command-poll` default (`git ls-remote origin refs/heads/main`)
-  is flagged, because it validates and runs but silently watches the wrong thing for any intent other
-  than upstream-tip polling. Seed the intended command with `init … --command …`, or edit
-  `watch.command`; the warning is safe to ignore when the upstream-tip probe is intentional. See
+  still equals the exact `init --type command-poll` default (`ls`, or the earlier
+  `git ls-remote origin refs/heads/main`) is flagged, because it validates and runs but silently
+  watches the wrong thing for most intents. Seed the intended command with `init … --command …`, or edit
+  `watch.command`; the warning is safe to ignore when the default is intentional. See
   [§2](#2-init--bootstrap-the-project-or-scaffold-a-monitor).
+- **Shell syntax in a command-poll argv:** the command runs without a shell, so `validate` flags a
+  `watch.command` whose program name (first element) contains whitespace or a shell operator (`|`,
+  `&&`, `;`, `>`), or whose later element is exactly an operator, and suggests
+  `["sh","-c","…"]`. Other arguments are not inspected: an `sh -c` script or a jq filter legitimately
+  holds both. The check is advisory and deliberately narrow: `<`, `2>`, `&` and `$(` are not
+  detected, and a program path containing a space draws the warning.
 
 If no monitors are found: prints `No monitors found.`
 
@@ -569,7 +575,16 @@ agentmonitors monitor test <path> [options]
   `resolveMonitorFile()` helper mirrors `validate`'s own `requireDirectory()` file-vs-directory
   redirect, §3).
 
-**JSON format (`--format json`):**
+- When the source returns an execution report ([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current),
+  `command-poll`), prints the baseline run's exit status (or why there is none) and a short stdout
+  and stderr excerpt, with terminal control characters removed. A failed run (not spawned, timed out,
+  signalled, or a nonzero exit) prints `Error: Command failed (<reason>). …` to stderr and exits 1
+  without claiming a baseline. Under `change-detection.strategy: exit-code` a nonzero exit is data:
+  the output says so and the command exits 0. A failed second run is reported the same way.
+
+**JSON format (`--format json`):** an execution report appears as `execution`
+(`{ failed, exitCode?, error?, stdoutExcerpt, stderrExcerpt }`); a failed run adds a top-level
+`error` and reports `baseline: false`.
 
 ```json
 {
@@ -611,7 +626,7 @@ When a source reports `outcome: "no-files-matched"`, JSON output is:
 ### Exit codes
 
 Exits 1 on: file not found, parse error, unknown source, observation exception,
-`no-files-matched`, or absent/null initial state from a stateful source. Exits 0 on successful
+`no-files-matched`, absent/null initial state from a stateful source, or a failed execution report. Exits 0 on successful
 dry-run, including genuine quiet/no-change runs where the source matched its scope.
 
 ### Bounded numeric options
@@ -2547,6 +2562,16 @@ monitoring is enabled, no readable transport record exists for the workspace, an
 blocking pipeline problem), the verdict stays `idle`.
 The `heartbeat-newer-schema` advisory can be present without causing a nonzero exit.
 
+**Source health.** A valid monitor whose source reports a problem with its latest observation
+([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current)) never shows a
+pass. A `failure` (a command that could not run) is a `fail` check. A `warning` (a command that
+exited nonzero) is a `warn` check, glyph `!`, which does not affect the exit code; `summary.warned`
+counts these and is omitted when zero. Retry and dropped-observation failures take precedence.
+The remediation names the `monitor test <path>` command and when the judged run happened: the
+verdict comes from the last run's state, so after an edit it can be out of date until the next run.
+Ephemeral monitors get no source health yet, so a failing ephemeral `command-poll` monitor does not
+show here.
+
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
 `skip`, or `idle`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
 a check that legitimately does not apply right now, not a genuine problem, so an idle-only report
@@ -3008,7 +3033,7 @@ remediation on failures), and a closing `Summary: <n> passed, <n> failed, <n> sk
   "checks": [
     {
       "name": "project-enabled",
-      "status": "pass|fail|skip|idle",
+      "status": "pass|fail|warn|skip|idle",
       "detail": "<string>",
       "remediation": "<string | null>"
     }
