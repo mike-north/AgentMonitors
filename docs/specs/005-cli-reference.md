@@ -1773,8 +1773,10 @@ older than the CLI reports no count, and the CLI then prints `Acknowledged event
 flag; error output goes to stderr.
 
 **Unknown ids.** Every id in `--event-ids` must be one of the session's events. Otherwise the command
-exits 1 with `Events not found in session <session>: <ids>. Nothing was acknowledged.`, naming each
-such id, and acknowledges none of the ids, including the valid ones.
+exits 1 with
+`Events not found in session <session>: <ids>. Nothing was acknowledged; retry with the remaining ids.`,
+naming each such id, and acknowledges none of the ids, including the valid ones. An `--event-ids`
+value that names no id at all (`""` or `,`) exits 1 with `--event-ids named no event ids`.
 
 Bulk acknowledgement operates on eligible unread projections even when their event tags are malformed.
 

@@ -16,8 +16,12 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { writeLocalState } from '../local-state.js';
+import { registerChannelToolHandlers } from './channel.js';
 
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../../dist/index.cjs');
@@ -101,16 +105,20 @@ async function succeed(args: string[]): Promise<string> {
   return result.stdout.trim();
 }
 
-/** One session with one unread event, projected by `daemon once`. */
-async function seed(): Promise<{ sessionId: string; eventId: string }> {
-  const sessionId = await succeed([
+function openSession(hostSessionId: string): Promise<string> {
+  return succeed([
     'session',
     'open',
     '--host-session-id',
-    'host-1',
+    hostSessionId,
     '--format',
     'id',
   ]);
+}
+
+/** One session with one unread event, projected by `daemon once`. */
+async function seed(): Promise<{ sessionId: string; eventId: string }> {
+  const sessionId = await openSession('host-1');
   const tick = ['daemon', 'once', monitors, '--workspace', root];
   writeFileSync(path.join(root, 'watched.txt'), 'v1');
   await succeed(tick);
@@ -145,7 +153,8 @@ async function startDaemon(): Promise<void> {
       '--socket',
       socketPath,
     ]);
-    if (status.exitCode === 0) return;
+    // `daemon status` exits 0 with no daemon too, so read what it reports.
+    if (status.stdout.includes('Daemon running: yes')) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error('daemon did not start');
@@ -178,6 +187,36 @@ describe.each([
       }
     }
 
+    for (const empty of ['', ',']) {
+      const result = await agentmonitors([
+        'events',
+        'ack',
+        '--session',
+        sessionId,
+        '--event-ids',
+        empty,
+      ]);
+      expect(result.exitCode, JSON.stringify(empty)).toBe(1);
+      expect(result.stderr).toContain('--event-ids named no event ids');
+      expect(result.stdout).toBe('');
+    }
+
+    // Another session's event id is as unknown as a made-up one.
+    const otherId = await openSession('host-2');
+    const crossSession = await agentmonitors([
+      'events',
+      'ack',
+      '--session',
+      otherId,
+      '--event-ids',
+      eventId,
+    ]);
+    expect(crossSession.exitCode).toBe(1);
+    expect(crossSession.stderr).toContain(
+      `Events not found in session ${otherId}: ${eventId}.`,
+    );
+    expect(crossSession.stdout).toBe('');
+
     const rejected = await agentmonitors([
       'events',
       'ack',
@@ -188,7 +227,7 @@ describe.each([
     ]);
     expect(rejected.exitCode).toBe(1);
     expect(rejected.stderr).toContain(
-      `Events not found in session ${sessionId}: bogus-1, bogus-2. Nothing was acknowledged.`,
+      `Events not found in session ${sessionId}: bogus-1, bogus-2. Nothing was acknowledged; retry with the remaining ids.`,
     );
     expect(rejected.stdout).toBe('');
     const unread = await succeed([
@@ -213,6 +252,57 @@ describe.each([
     ];
     expect(await succeed(ack)).toBe('Acknowledged 1 event.');
     expect(await succeed(ack)).toBe('Acknowledged 0 events.');
+  });
+});
+
+describe('agentmon_ack unknown ids', () => {
+  it("rejects another session's event and leaves it unread", async () => {
+    const { sessionId, eventId } = await seed();
+    const otherId = await openSession('host-2');
+    await startDaemon();
+
+    const server = new Server(
+      { name: 'ack-test', version: '1.0.0' },
+      { capabilities: { tools: {} } },
+    );
+    registerChannelToolHandlers(server, {
+      resolveSession: () => Promise.resolve(otherId),
+      socketPath,
+    });
+    const client = new Client({ name: 'ack-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([
+        server.connect(serverTransport),
+        client.connect(clientTransport),
+      ]);
+      const result = await client.callTool({
+        name: 'agentmon_ack',
+        arguments: { event_ids: [eventId, 'bogus'] },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual([
+        {
+          type: 'text',
+          text: `Acknowledge failed: Events not found in session ${otherId}: ${eventId}, bogus. Nothing was acknowledged; retry with the remaining ids.`,
+        },
+      ]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+
+    const unread = await succeed([
+      'events',
+      'list',
+      '--session',
+      sessionId,
+      '--unread',
+      '--format',
+      'text',
+    ]);
+    expect(unread).toContain(eventId);
   });
 });
 

@@ -397,7 +397,8 @@ The handler routes through the daemon's existing `events ack` IPC path. Followin
 channels' "outbound gate" pattern, the server **MUST** re-authorize that each `event_id` belongs to
 the bound session/workspace before acking. `events.ack` does this: if any id is not one of the bound
 session's events, the call fails, naming those ids, and nothing is acknowledged
-([005 §11.2](./005-cli-reference.md#112-events-ack)). The tool result reports how many events were
+([005 §11.2](./005-cli-reference.md#112-events-ack)). An event can be retracted after it was shown, so
+an agent whose call fails this way should retry without the named ids. The tool result reports how many events were
 acknowledged. (Permission relay is **out of scope** — see §6.)
 
 ### 4.4 Workspace/session binding

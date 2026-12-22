@@ -254,6 +254,10 @@ const eventsAckCommand = eventsCommand
         .map((value) => value.trim())
         .filter(Boolean);
       try {
+        // `--event-ids ","` must not pass for a successful ack of nothing.
+        if (ids?.length === 0) {
+          throw new Error('--event-ids named no event ids');
+        }
         const workspace = resolveCommandWorkspace(options.workspace);
         // With no daemon that accepted the connection, apply the same core
         // acknowledgement to the persisted store (issue #802). A daemon that

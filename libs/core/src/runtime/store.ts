@@ -3601,12 +3601,13 @@ export class RuntimeStore {
         const unknown = [...new Set(eventIds)].filter((id) => !known.has(id));
         if (unknown.length > 0) {
           throw new Error(
-            `Events not found in session ${sessionId}: ${unknown.join(', ')}. Nothing was acknowledged.`,
+            `Events not found in session ${sessionId}: ${unknown.join(', ')}. Nothing was acknowledged; retry with the remaining ids.`,
           );
         }
         db.update(sessionEventState)
           .set({ acknowledgedAt: now, updatedAt: now })
-          .where(named)
+          // An earlier acknowledgement keeps its timestamp.
+          .where(and(named, isNull(sessionEventState.acknowledgedAt)))
           .run();
         return rows.filter((row) => row.acknowledgedAt === null).length;
       })
