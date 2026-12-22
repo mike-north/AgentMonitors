@@ -325,6 +325,14 @@ function socketFileIdentity(socketPath: string): string | undefined {
 }
 
 /**
+ * Node listens and connects on a TCP port, not a socket file, when the value
+ * reads as a non-negative number (`--socket 48123`).
+ */
+function isTcpPort(socketPath: string): boolean {
+  return Number(socketPath) >= 0;
+}
+
+/**
  * A short sibling of `socketPath` to bind before renaming into place. Node
  * unlinks the path it bound when a server closes, whatever is there by then, so
  * the daemon binds a name nothing else uses and removes `socketPath` itself.
@@ -886,6 +894,12 @@ export function createDaemonServer({
             ),
             { code: 'EADDRINUSE' },
           );
+        }
+        // A port has no file: nothing to stage, rename, restrict or remove, and
+        // a file that happens to share the number is not ours.
+        if (isTcpPort(socketPath)) {
+          await bind(socketPath);
+          return;
         }
         try {
           unlinkSync(socketPath);

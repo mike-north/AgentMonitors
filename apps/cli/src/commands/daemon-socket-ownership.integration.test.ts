@@ -8,6 +8,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -135,6 +137,27 @@ describe.skipIf(process.platform === 'win32')('daemon socket ownership', () => {
 
     expect(existsSync(ws.socketPath)).toBe(true);
     await expect(daemonAvailable(ws.socketPath)).resolves.toBe(true);
+  });
+
+  it('serves a numeric --socket on that TCP port without touching files', async () => {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, resolve));
+    const { port } = probe.address() as net.AddressInfo;
+    await new Promise((resolve) => probe.close(resolve));
+    const ws = { ...workspace(), socketPath: String(port) };
+    const namesake = path.join(ws.root, ws.socketPath);
+    writeFileSync(namesake, 'not a socket');
+
+    const daemon = await startDaemon(ws);
+    await expect(daemonAvailable(ws.socketPath)).resolves.toBe(true);
+    await callDaemon('stop', {}, { socketPath: ws.socketPath });
+    await waitFor(daemon.exited, 'the daemon to exit');
+
+    expect(daemon.child.exitCode).toBe(0);
+    expect(readFileSync(namesake, 'utf8')).toBe('not a socket');
+    expect(readdirSync(ws.root).sort()).toEqual(
+      ['.claude', 'db', ws.socketPath].sort(),
+    );
   });
 
   it.each(['SIGTERM', 'stop'] as const)(
