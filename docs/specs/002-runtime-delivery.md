@@ -2540,7 +2540,7 @@ What the rebuild preserves, loses and refuses:
   silently admit rows the table rejected, so the open stops with a `SchemaMigrationError`
   instead. The message names the table, and the column when one is identifiable (a `CHECK`
   that mentions no column is reported as "the table has a table-level CHECK constraint", and
-  a `STRICT` table likewise names no column), and ends with the remedy: SQLite
+  a `STRICT` table likewise names no column), and states the remedy: SQLite
   cannot drop a column or table constraint in place, so rebuild the table by hand without it (or
   restore the database), and the open will then proceed.
 
@@ -2570,7 +2570,7 @@ frontiers are unchanged by these sequences.
 
 The renderer is chosen by the object's `change-detection.strategy` (003 §4.2/§11.3), via `buildDiff(previous, current, strategy)`:
 
-- **Default** (`strategy` omitted, `text-diff`, `exit-code`, or anything else `buildDiff` does not recognize): a line-level unified-style representation capped at 20 changed lines, produced by `buildTextDiff`. If previous and current text are identical, `buildTextDiff` returns the empty string.
+- **Default** (`strategy` omitted, `text-diff`, `exit-code`, or anything else `buildDiff` does not recognize): a line-level unified-style representation produced by `buildTextDiff`, which stops after the line pair that brings the output to 20 `-`/`+` lines (so at most 21; a line changed in place renders as two). If previous and current text are identical, `buildTextDiff` returns the empty string.
 - **`strategy: json-diff`**: a **structural** diff — added/removed/changed elements or key paths, e.g. `- removed[number=430]: {"number":430,"title":"..."}` — produced by `buildJsonDiff`, capped at 20 diff entries with an explicit `… N more changes elided` marker (the `json-diff` analog of `buildTextDiff`'s line cap), and each rendered value truncated at 300 characters. This avoids `buildTextDiff` degrading a compact single-line JSON snapshot into a whole-line remove-all/add-all when one array element changes (issue #437) — the json-diff strategy already detects the change structurally; the rendered `diffText` no longer throws that structure away. Arrays of objects are diffed by element identity where feasible: a stable-key heuristic (trying `id`, `key`, `uuid`, `_id`, `slug`, `sha`, `number`, `name`, in that order, for a field that is a unique scalar on every element of both sides) first, then whole-element deep-equality matching (order-insensitive; added/removed only — no reliable identity to report a `changed` element against) when no such field exists; arrays of non-object elements diff positionally by index. Both identity-based matchers are themselves order-insensitive, but `hasChanged` is array-order-**sensitive** (it sorts object keys, never array elements) — so a pure element reorder renders an explicit `reordered` entry rather than an empty diff, preserving "change detected ⟺ non-empty `diffText`". `buildJsonDiff` falls back to `undefined` — and `buildDiff` then falls back to `buildTextDiff` — whenever either side fails to parse as JSON, identical to each `json-diff` source's own `hasChanged` fallback (003 §11.3/§4.2): this specific parse-fallback decision never disagrees between the two.
 
 > **Known gap (not yet fixed): `command-poll`'s `ignore-paths` is not carried through to the renderer.**
@@ -2583,7 +2583,7 @@ The renderer is chosen by the object's `change-detection.strategy` (003 §4.2/§
 > Fixing this (carrying `ignore-paths` through the persisted snapshot metadata and stripping the
 > same fields before rendering) is a follow-up, not implemented as part of issue #437.
 
-Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`, `renderObservationEvent()`; `libs/core/src/runtime/store.ts` — `insertEvent()`, `collapseNetForClaim()`, `saveSnapshot()`/`latestSnapshot()` (private SQLite snapshot sequence); `libs/core/src/runtime/diff.ts` — `buildDiff()`, `buildTextDiff()` (cap at 20 lines), `buildJsonDiff()` (cap at 20 entries); `libs/core/src/runtime/transactional-materialization.test.ts` (rollback after cursor and snapshot failures).
+Verified: `libs/core/src/runtime/service.ts` — `materializeObservation()`, `renderObservationEvent()`; `libs/core/src/runtime/store.ts` — `insertEvent()`, `collapseNetForClaim()`, `saveSnapshot()`/`latestSnapshot()` (private SQLite snapshot sequence); `libs/core/src/runtime/diff.ts` — `buildDiff()`, `buildTextDiff()` (stops at 20 output lines), `buildJsonDiff()` (cap at 20 entries); `libs/core/src/runtime/transactional-materialization.test.ts` (rollback after cursor and snapshot failures).
 
 This makes snapshot history an object-level concern rather than a monitor-level or session-level concern (SP5).
 
@@ -2611,7 +2611,7 @@ because the batch stores the whole definition snapshot with each observation.
 
 This holds because of how the runtime is built, not because of a special case:
 
-- `processObservation` writes `urgency`, `title` and `body` onto the `monitor_events` row from the
+- `renderObservationEvent` writes `urgency`, `title` and `body` onto the `monitor_events` row from the
   observation's stored definition snapshot, and no code path updates those columns afterwards.
 - Every delivery surface (the `turn-interruptible`/`turn-idle`/`post-compact` claims, the hook and
   channel renderers, hook state, `events` output) renders the stored row, its stored digests and its
@@ -2699,7 +2699,7 @@ and remain unbounded.
 
 Persisted events are not directly tied to one session. They are projected into matching sessions via `session_event_state`. When an event is inserted, the runtime **MUST** project it into matching **lead** sessions only.
 
-Current projection rules: an event in workspace `W` projects into lead sessions whose `workspacePath` matches `W` **and** into lead sessions whose `workspacePath` is `null`, representing global visibility. Subagent sessions are tracked but do not receive automatic event projection.
+Current projection rules: an event in workspace `W` projects into lead sessions whose `workspacePath` matches `W` **and** into lead sessions whose `workspacePath` is `null`, representing global visibility. Subagent sessions are tracked but do not receive automatic event projection. Three cases narrow this set: an ephemeral monitor's event projects only into its declaring session ([007 §4.6](./007-agent-facing-interaction.md)), a direct post only into its recipient ([§7.2](#72-direct-posts-and-required-acknowledgement-current)), and an event completed from the retry outbox only into sessions registered before its observation was admitted ([§2.7](#27-retained-work-drains-before-newer-source-input-current)).
 
 As of G10 PR-A, the projection step also computes each recipient's **per-recipient delta** — the shared event's shaped artifact diffed against that session's own baseline cursor (`session_object_cursor`, [§1.1.2](#112-the-shared--per-recipient-seam)) — and records it on `session_event_state.diff_text`. A session's first projection of an object seeds its cursor to the pre-event state (so a late joiner hears only changes after it registered); `markClaimed` advances the cursor to the artifact the recipient was shown. Legacy rows (materialized before G10) carry a `NULL` `session_event_state.diff_text` and fall back to the shared `monitor_events.diff_text`.
 
@@ -2744,7 +2744,7 @@ explicitly ended session when recovery restarts the daemon" in
 
 > **Status: current** (Refs #312, #396). This is the interim bound for a session whose liveness
 > cannot be verified, which today is every session, because no host surface is verified
-> ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttargettarget)). Inactivity does not
+> ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)). Inactivity does not
 > show that a session has gone, so a session on a verified surface is exempt.
 
 §6.1 makes a session dormant on an **explicit** close (the `session close` verb, driven by the host's
@@ -2857,8 +2857,8 @@ comparison treats a pid whose start identity differs as gone.
 
 - The hook walks up its own ancestry. It climbs only through processes it recognises as wrappers:
   shells and package-runner launchers. It identifies the first `claude` process it reaches. An
-  npm-installed `claude` shows its interpreter (`node`) as its command name, so for `node`, `npm`
-  and `npx` the walk also reads the command line (`/proc/<pid>/cmdline` on Linux, `ps -o args=` on
+  npm-installed `claude` shows its interpreter (`node`) as its command name, so for `node`,
+  `nodejs`, `npm` and `npx` the walk also reads the command line (`/proc/<pid>/cmdline` on Linux, `ps -o args=` on
   macOS); one that runs the Claude Code entrypoint counts as a `claude` process.
 - It records `unknown` whenever the answer is uncertain: a parent exits during the walk, the walk
   reaches pid 1 or its depth cap, an unrecognised process sits between the hook and `claude`, a
@@ -2870,8 +2870,8 @@ comparison treats a pid whose start identity differs as gone.
   internal environment variable, `AGENTMONITORS_INTERNAL_VERIFIED_HOST_SURFACES`, adds surfaces to
   the list for that trace. It is not a user setting, but any process can set it through inherited
   environment, so it is not a trusted source: it **MUST NOT** become an authority for retiring or
-  suspending sessions. Step 2 (suspension on host loss) needs a trusted source for the verified
-  list, such as a constant shipped in the release after a live trace confirms the surface.
+  suspending sessions. Suspension on host loss (step 2) takes its verified list from a constant
+  shipped in the code, to which a surface is added only after a live trace confirms it.
 - A refresh that carries no evidence keeps what an earlier hook recorded. A headless
   `session open` records nothing: such a session is logical only, its liveness is unknown, and it
   is never retired for host loss.
@@ -2979,7 +2979,7 @@ and interrupted-close atomicity, plus real-hold diagnosis beside an existing rec
 For each projected event, the runtime tracks session-specific delivery state via `session_event_state`. These concepts are distinct (SP4):
 
 - **Unread:** `acknowledgedAt IS NULL` in `session_event_state`. The session has not acknowledged the event.
-- **Claimed (pending → notified) for monitor events:** `claim_started_at_ms IS NOT NULL` and the claim TTL has not elapsed. The event has been surfaced at least once at a delivery lifecycle. Implemented as `pendingEventsForSession()` (unacknowledged events with no claim-cycle start or a start at or before `now − claimTtlMs`). `firstNotifiedAt` records the **first** claim and is never overwritten: a repeat claim within a live cycle updates only `lastClaimAt` and `lastClaimLifecycle`; a claim after expiry also starts a new cycle. Every claim, first or repeat, advances the recipient's object cursor only forward (§1.1.2).
+- **Claimed (pending → notified) for monitor events:** `claim_started_at_ms IS NOT NULL` and the claim TTL has not elapsed. The event has been surfaced at least once at a delivery lifecycle. `pendingEventsForSession()` selects the complement: unacknowledged monitor events with no claim-cycle start, or one at or before `now − claimTtlMs`. `firstNotifiedAt` records the **first** claim and is never overwritten: a repeat claim within a live cycle updates only `lastClaimAt` and `lastClaimLifecycle`; a claim after expiry also starts a new cycle. Every claim, first or repeat, advances the recipient's object cursor only forward (§1.1.2).
 - **Acknowledged:** `acknowledgedAt IS NOT NULL`. The session explicitly marked the event read.
 
 This distinction matters because a claimed event may still need user or agent attention later.
@@ -3113,9 +3113,10 @@ The runtime supports three delivery lifecycles as the `DeliveryLifecycle` union 
 
 Verified: `libs/core/src/runtime/types.ts` — `DeliveryLifecycle`.
 
-The runtime may receive a delivery-decision clock for deterministic evaluation. It applies to
-eligibility previews, claims, reservations and diagnosis; reservation expiry still uses wall time.
-When no clock is supplied, delivery eligibility uses the current time.
+The runtime may receive a delivery-decision clock for deterministic evaluation. It sets the time
+for the high-urgency settle window (§9.1) in eligibility previews, claims, reservations, hook state
+and diagnosis. Claim expiry (§7.1), post deadlines (§7.2) and reservation expiry still use wall
+time. When no clock is supplied, the settle window also uses the current time.
 
 `AgentLifecycleEvent` is a broader union that also includes `session-opened`, `session-dormant`, `turn-ended`, and `pre-compact`. These additional events are used by the adapter hook map but do not correspond to delivery claim points.
 
@@ -3187,17 +3188,18 @@ reminder to a later call:
   **This field exists because neither `events` nor `message` is, on its own, enough for a
   length-bounded (events-rendering) transport to notice the coalesced reminder**: the hook-deliver
   and channel transports render `events` as concrete per-event blocks and never consult `message`
-  once `events` is non-empty (§5.1, §5.5, §6). Before `coalescedReminder` existed, `claimDelivery`
+  once `events` is non-empty ([006 §4.2.1 and §5.5](./006-agent-integration.md)). Before `coalescedReminder` existed, `claimDelivery`
   claimed the coalesced normal rows alongside the surfaced high events, but neither bounded
   transport rendered them anywhere — a claimed-but-unrendered violation of the claimed-set-equals-
-  rendered-set invariant (§5.5). Both bounded transports **MUST** render `coalescedReminder`,
+  rendered-set invariant ([006 §5.5](./006-agent-integration.md)). Both bounded transports **MUST** render `coalescedReminder`,
   sanitized, as a footer appended AFTER the packed event block(s), **and MUST append their own
   transport-owned acknowledge action step to that footer** — exactly as the standalone reminder of
   §9.2 does (the hook transport's `agentmonitors events ack`, the channel transport's `agentmon_ack`
   tool; [006 §5.1.1](006-agent-integration.md#511-attribution-is-transport-owned-delivered-text-is-self-sufficient-issues-438-434)).
   The runtime's `coalescedReminder` carries only the transport-neutral body, so without this the
   coalesced reminder would be self-insufficient (a "changes are pending" line with no way to act),
-  the exact trap §9.2's self-sufficiency contract exists to prevent. See §5.1 and §6 for the exact
+  the exact trap §9.2's self-sufficiency contract exists to prevent. See
+  [006 §4.2.1 and §5.5](./006-agent-integration.md) for the exact
   rendering and cap-sizing contract. A transport that renders `message` directly instead of `events`
   (e.g. `hook claim --format text`) needs no separate handling — the reminder is already part of
   `message` there.
@@ -3224,7 +3226,8 @@ reminder to a later call:
 - A length-bounded transport sizing how many whole high-urgency event blocks fit under its cap
   **MUST** also account for a pending coalesced reminder — its own doc comment/API
   (`previewCoalescedReminder`/`previewCoalescedReminderClient`) exists precisely so sizing can
-  reserve room for it BEFORE packing event blocks, not just after (see §5.1/§5.5).
+  reserve room for it BEFORE packing event blocks, not just after (see
+  [006 §4.2.1 and §5.5](./006-agent-integration.md)).
 - **Scope note:** this coalescing is specific to `turn-interruptible` (high + normal). Low-urgency
   reminders fire at the separate `turn-idle` lifecycle (§9.3) and are not folded in — a lifecycle
   boundary, not a settle-window artifact, separates them, so there is no equivalent "same call"
