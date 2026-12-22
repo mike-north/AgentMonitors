@@ -8,6 +8,7 @@ import { observeFileFingerprint } from '@agentmonitors/source-file-fingerprint';
 import { resolveChannelBindingAliases } from './transport-heartbeat.js';
 import {
   filesystemRequest,
+  HELPER_ANNOUNCE_START_FLAG,
   type FilesystemResults,
 } from './daemon-filesystem-protocol.js';
 
@@ -110,5 +111,6 @@ if (process.send) {
     })();
   });
   // The parent's inactivity deadline starts here, after Node and the imports.
-  void send({ started: true }).catch(stop);
+  if (process.argv.includes(HELPER_ANNOUNCE_START_FLAG))
+    void send({ started: true }).catch(stop);
 }

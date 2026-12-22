@@ -21,6 +21,7 @@ import {
   filesystemProgress,
   filesystemReply,
   filesystemStarted,
+  HELPER_ANNOUNCE_START_FLAG,
   type ChannelAliasResult,
   type ChannelBinding,
   type FilesystemRequest,
@@ -171,7 +172,7 @@ class FilesystemPool {
       fileURLToPath(
         new URL('../dist/daemon-filesystem-worker.cjs', import.meta.url),
       ),
-      [],
+      [HELPER_ANNOUNCE_START_FLAG],
       {
         execArgv: [],
         env: {},

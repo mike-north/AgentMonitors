@@ -328,8 +328,10 @@ directory or the parent directory of a file or metadata lookup. It accepts at mo
 jobs per directory and 128 across the pool. Directory keys use the requested absolute spelling.
 For example, a scan stalled through a symlink leaves scans of sibling directories eligible.
 
-**Start-up and inactivity limits (_current_, issue #873).** A child's first message reports that it
-has started. A job assigned to a child that has not sent it has a separate 30-second start-up
+**Start-up and inactivity limits (_current_, issue #873).** The daemon starts each child with an
+argument asking it to report, in its first message, that it has started. A child started without
+the argument, as by a daemon of an earlier release still running after an in-place package upgrade,
+sends nothing but what its requests ask for. A job assigned to a child that has not sent it has a separate 30-second start-up
 limit, and its inactivity deadline starts at that message. A job assigned to a started child starts
 its one-second inactivity deadline at assignment. Starting a Node process on a loaded or
 CPU-throttled host therefore does not count as a stalled lookup, while a stalled lookup is still

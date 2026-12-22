@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, fork, spawn } from 'node:child_process';
 import {
   closeSync,
   constants,
@@ -117,6 +117,44 @@ function processGone(pid: number): boolean {
 describe.skipIf(process.platform === 'win32')(
   'daemon filesystem isolation',
   () => {
+    // A daemon from an earlier release forks the upgraded worker file without
+    // the flag and treats any unrequested message as a broken reply.
+    it.each([
+      ['without', [], [{ ok: true, value: 'directory' }]],
+      [
+        'with',
+        ['--announce-start'],
+        [{ started: true }, { ok: true, value: 'directory' }],
+      ],
+    ])(
+      'sends only what was asked %s the start-up flag',
+      async (_name, args, expected) => {
+        const worker = fork(
+          path.join(path.dirname(cli), 'daemon-filesystem-worker.cjs'),
+          args,
+          {
+            execArgv: [],
+            env: {},
+            serialization: 'advanced',
+            stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+          },
+        );
+        onTestFinished(() => {
+          worker.kill('SIGKILL');
+        });
+        const messages: unknown[] = [];
+        const replied = new Promise<void>((resolve) => {
+          worker.on('message', (message) => {
+            messages.push(message);
+            if ('ok' in (message as object)) resolve();
+          });
+        });
+        worker.send({ kind: 'stat', path: import.meta.dirname });
+        await replied;
+        expect(messages).toEqual(expected);
+      },
+    );
+
     it('scans when every helper takes longer than the inactivity limit to start', async () => {
       const root = mkdtempSync(path.join(tmpdir(), 'am-fs-slow-'));
       onTestFinished(() => rmSync(root, { recursive: true, force: true }));
