@@ -685,11 +685,85 @@ function latestEventObservationMs(event: MonitorEventRecord): number {
   return event.acquiredAt?.getTime() ?? event.createdAt.getTime() + 999;
 }
 
-/** A direct post is eligible as soon as it is pending; monitor events wait from the conservative timestamp. */
+/**
+ * How far a recorded instant may lead the current time before it shows that the
+ * system clock stepped back (002 §2.1). Legacy instants stored in whole seconds
+ * are read as the end of their second, so they can lead by just under this.
+ */
+const CLOCK_STEP_TOLERANCE_MS = 1_000;
+
+/** Whether the clock stepped back since `recordedMs` was recorded (issue #885). */
+function clockSteppedBackSince(recordedMs: number, nowMs: number): boolean {
+  return recordedMs - nowMs > CLOCK_STEP_TOLERANCE_MS;
+}
+
+/**
+ * Cap stored notify deadlines at `nowMs` plus their policy's window (002 §4.3).
+ * A later deadline was set before the clock stepped back. Returns `state`
+ * itself when nothing changed. Callers persist a changed state, so the capped
+ * deadline is fixed. `nowMs` is the current time, never an earlier tick start,
+ * which a deadline set since then could legitimately exceed.
+ */
+function capNotifyDeadlines(
+  monitor: MonitorDefinition,
+  state: NotifyRuntimeState,
+  nowMs: number,
+): NotifyRuntimeState {
+  // The policy that holds: authored, or the `high` default. A changed policy
+  // has already drained its holds and cleared its guards (002 §4.6).
+  const notify = defaultNotifyConfigForUrgency(
+    'high',
+    monitor.frontmatter.notify,
+  );
+  const cap = (deadline: string, window: string): string => {
+    const latest = nowMs + parseDuration(window);
+    return Date.parse(deadline) > latest
+      ? new Date(latest).toISOString()
+      : deadline;
+  };
+  if (notify?.strategy === 'debounce' && state.pendingDebounce) {
+    const dueAt = cap(state.pendingDebounce.dueAt, notify['settle-for']);
+    if (dueAt !== state.pendingDebounce.dueAt)
+      return { ...state, pendingDebounce: { ...state.pendingDebounce, dueAt } };
+  }
+  if (notify?.strategy === 'throttle' && state.suppressedUntil) {
+    const suppressedUntil = cap(state.suppressedUntil, notify['suppress-for']);
+    if (suppressedUntil !== state.suppressedUntil)
+      return { ...state, suppressedUntil };
+  }
+  return state;
+}
+
+/**
+ * Whether a retained retry's backoff has not elapsed (002 §2.7). A deadline
+ * further ahead than its own backoff allows was set before the clock stepped
+ * back, so the retry is due.
+ */
+function isBackingOff(
+  retry: MaterializationRetryRecord,
+  now: Date,
+): retry is MaterializationRetryRecord & { nextAttemptAt: Date } {
+  if (retry.nextAttemptAt === null) return false;
+  const nextMs = retry.nextAttemptAt.getTime();
+  const backoffMs = MATERIALIZATION_RETRY_DELAYS_MS[retry.attemptCount] ?? 0;
+  return (
+    nextMs > now.getTime() &&
+    // Stored deadlines are rounded up to a whole second.
+    !clockSteppedBackSince(nextMs - backoffMs, Date.now())
+  );
+}
+
+/**
+ * A direct post is eligible as soon as it is pending; monitor events wait from
+ * the conservative timestamp. An event acquired before the clock stepped back
+ * is settled: its real age is unknown and must not depend on the step's size.
+ */
 function isSettledHigh(event: MonitorEventRecord, nowMs: number): boolean {
+  const observedMs = latestEventObservationMs(event);
   return (
     event.monitorId === POST_MONITOR_ID ||
-    nowMs - latestEventObservationMs(event) >= DEFAULT_HIGH_URGENCY_SETTLE_MS
+    nowMs - observedMs >= DEFAULT_HIGH_URGENCY_SETTLE_MS ||
+    clockSteppedBackSince(observedMs, nowMs)
   );
 }
 
@@ -5823,10 +5897,7 @@ export class AgentMonitorRuntime {
           },
         };
       }
-      if (
-        retry.nextAttemptAt !== null &&
-        retry.nextAttemptAt.getTime() > now.getTime()
-      ) {
+      if (isBackingOff(retry, now)) {
         return {
           ...result,
           blocked: { kind: 'backoff', nextAttemptAt: retry.nextAttemptAt },
@@ -6323,12 +6394,15 @@ export class AgentMonitorRuntime {
     ephemeralSessionId?: string,
     force = acc.force,
   ): Promise<void> {
-    const pending = this.store.getMonitorState(
+    const { notifyState } = this.store.getMonitorState(
       scope.monitorId,
       scope.workspacePath,
-    ).notifyState.pendingDebounce;
+    );
+    const pending = notifyState.pendingDebounce;
     if (
       monitor.frontmatter.notify?.strategy !== 'rollup' &&
+      // A deadline left behind by a clock step is capped by the flush below.
+      capNotifyDeadlines(monitor, notifyState, Date.now()) === notifyState &&
       (!pending || (!force && new Date(pending.dueAt) > now))
     )
       return;
@@ -7375,15 +7449,24 @@ export class AgentMonitorRuntime {
     if (cadence.kind === 'cron') {
       const minute = schedulingDefaults.scheduleTickMs;
       const matches = cadence.legacy ? cronMatchesDate : monitorCronMatchesDate;
+      const minutesSinceAttempt =
+        lastAttemptMs === undefined
+          ? undefined
+          : Math.floor(nowMs / minute) - Math.floor(lastAttemptMs / minute);
       return {
+        // An attempt in the next minute can follow a small clock correction, so
+        // its minute is not repeated. A later one precedes a larger step back.
         due:
-          (lastAttemptMs === undefined ||
-            Math.floor(nowMs / minute) > Math.floor(lastAttemptMs / minute)) &&
+          (minutesSinceAttempt === undefined ||
+            minutesSinceAttempt > 0 ||
+            minutesSinceAttempt < -1) &&
           matches(cadence.cron, now, cadence.timezone),
       };
     }
     const nextDueMs =
-      lastAttemptMs === undefined || cadence.intervalMs === 0
+      lastAttemptMs === undefined ||
+      cadence.intervalMs === 0 ||
+      clockSteppedBackSince(lastAttemptMs, nowMs)
         ? nowMs
         : lastAttemptMs + cadence.intervalMs;
     return {
@@ -7628,7 +7711,9 @@ export class AgentMonitorRuntime {
     // refusal, so if an escalation later in this dispatch flushes the batch,
     // the refusal's place moves to just after them (002 §2).
     let refusedBehindHeld: { refusal: NotHeldObservation; held: number }[] = [];
-    const nextState: NotifyRuntimeState = { ...state };
+    const nextState: NotifyRuntimeState = {
+      ...capNotifyDeadlines(monitor, state, Date.now()),
+    };
 
     // Scheduled-rollup Pace mode (002 §4.4). A `rollup` monitor accumulates
     // every observation in durable `notifyState.pendingRollup` and delivers

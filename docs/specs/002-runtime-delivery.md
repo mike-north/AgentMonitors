@@ -1034,10 +1034,35 @@ emissions from a bare schedule. `libs/core/src/runtime/monitor-cadence.test.ts` 
 fractional defaults in acquisition and explain output. `apps/cli/src/source-cadence.type-test.ts`
 checks that consumers can pass `resolveMonitorCadence` directly to `Array.map`.
 
+#### Clock steps back (_current_)
+
+Stored instants use the system clock, which can step back: a time server corrects a fast clock, or a
+machine that keeps local time in its hardware clock changes system. A stored instant more than one
+second ahead of the current time shows such a step, and it **MUST NOT** delay work for the size of the
+step. The one-second allowance covers legacy instants stored in whole seconds. After a step:
+
+| Stored instant                                    | Rule                                                                                                    |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Interval attempt, failed or successful            | An attempt in the future is due now. The new attempt starts a full interval.                            |
+| Cron attempt (§2.2)                               | An attempt more than one minute ahead no longer blocks a matching minute.                               |
+| Debounce `dueAt` (§4.3), `suppressedUntil` (§4.2) | Capped at the current time plus the policy's window on the next check, and stored, so it does not move. |
+| Rollup window (§4.4)                              | Compares only with the last fired minute, so the next matching minute fires.                            |
+| Retained-work retry (§2.7)                        | A deadline further ahead than its own backoff allows is due now. The attempt sets a new one.            |
+| High-urgency claim settle (§9.1)                  | An event acquired in the future is settled.                                                             |
+
+For example, a 30-second monitor polls at 09:00 and the clock then steps back to 02:00. It polls at the
+next check and every 30 seconds after that. A batch with a 15-second settle, held at 09:00, is stored
+at the first check at or after 02:00:15. A step that leaves the last attempt in the past cannot be
+detected; the next poll is then late by at most the step, which is shorter than the interval.
+`runtime/clock-step-back.test.ts` checks each row, including a restart after the step and that an
+ordinary long interval is not shortened.
+
 ### 2.2 Cron scheduling
 
 On each scheduling check a cron monitor can acquire in the current matching minute. The runtime
-allows at most one acquisition per absolute minute, including through clock changes and restarts.
+allows at most one acquisition per absolute minute, including through restarts and clock corrections
+of up to a minute. After a larger step back (§2.1) only the last acquired minute is known, so an earlier
+minute that comes round again can acquire again.
 Adjacent matching minutes are eligible even when less than 60 seconds apart. A check after a
 window closes does not backfill it.
 
@@ -2032,13 +2057,13 @@ Verified: `libs/core/src/runtime/types.ts` — `defaultNotifyConfigForUrgency()`
 
 ### 4.2 Throttle semantics
 
-For `throttle`: the first observation after any suppression window emits immediately; further observations inside the suppression window are dropped; `suppressedUntil` is updated from the emitted observation time.
+For `throttle`: the first observation after any suppression window emits immediately; further observations inside the suppression window are dropped; `suppressedUntil` is updated from the emitted observation time and capped after a clock step (§2.1).
 
 Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle branch (lines 523–536).
 
 ### 4.3 Debounce semantics
 
-For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation and a newer immediate observation (§4.1), and policy edits (§4.6), may flush earlier. An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
+For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation and a newer immediate observation (§4.1), and policy edits (§4.6), may flush earlier. After the system clock steps back, the stored deadline is capped (§2.1). An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
 
 Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush path (lines 499–508) and accumulation paths (lines 540–561).
 
@@ -3219,7 +3244,7 @@ urgency edits, multiple monitors sharing an object key, independent reminder coa
 
 At `turn-interruptible`, the runtime **MUST** deliver all pending high-urgency events that have aged past the 15-second settle window (`DEFAULT_HIGH_URGENCY_SETTLE_MS`). The delivery payload **MUST** summarize the concrete events (titles and summaries), not just emit a generic reminder. The `DeliveryClaim` will have `mode: 'delivery'` and include a populated `events` array.
 
-For a poll with a recorded acquisition time, the age window starts when `observe()` returned, persisted separately at millisecond precision and retained across restart and materialization retry. The tick remains the event's observation time for provenance, ordering, cursors and history. Older events have no acquisition time: their source delay cannot be recovered, so the runtime uses the final millisecond of the recorded observation second as the best available bound. For example, a legacy event recorded at 12:00:00 is eligible at 12:00:15.999, not 12:00:15.998. The acquisition guarantee applies to observations recorded with the new timestamp; the legacy rule does not compensate for source delay. Hook-state eligibility and delivery diagnosis use the same origin. Direct posts retain their immediate eligibility (§7.2).
+For a poll with a recorded acquisition time, the age window starts when `observe()` returned, persisted separately at millisecond precision and retained across restart and materialization retry. The tick remains the event's observation time for provenance, ordering, cursors and history. Older events have no acquisition time: their source delay cannot be recovered, so the runtime uses the final millisecond of the recorded observation second as the best available bound. For example, a legacy event recorded at 12:00:00 is eligible at 12:00:15.999, not 12:00:15.998. After the clock steps back past the acquisition, the event is eligible at once (§2.1). The acquisition guarantee applies to observations recorded with the new timestamp; the legacy rule does not compensate for source delay. Hook-state eligibility and delivery diagnosis use the same origin. Direct posts retain their immediate eligibility (§7.2).
 
 An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `poll-admission.test.ts` checks this boundary for two recipients after reopening; `delivery-clock.test.ts` covers the legacy boundary and the shared decision surfaces.
 
