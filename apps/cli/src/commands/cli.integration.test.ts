@@ -5096,16 +5096,19 @@ describe('manual daemon socket commands', () => {
           ['events', 'list', '--session', sessionId, '--format', 'text'],
           'No events found.',
         ],
-        [
-          ['events', 'ack', '--session', sessionId, '--event-ids', 'none'],
-          'Acknowledged events.',
-        ],
         [['session', 'close', sessionId], `Closed session: ${sessionId}`],
       ] as const) {
         const result = runWithCleanEnv([...args], env, ws);
         expect(result.exitCode, result.stderr).toBe(0);
         expect(result.stdout).toContain(stdout);
       }
+      const ack = runWithCleanEnv(
+        ['events', 'ack', '--session', sessionId, '--event-ids', 'none'],
+        env,
+        ws,
+      );
+      expect(ack.exitCode).toBe(1);
+      expect(ack.stderr).toContain(`Events not found in session ${sessionId}`);
       // The workspace's persisted db holds the session.
       expect(
         new Database(db, { readonly: true })

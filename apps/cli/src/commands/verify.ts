@@ -834,6 +834,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       status: 'pass',
       detail: `registered lead session ${session.id}`,
     });
+    const sessionId = session.id;
 
     // Baseline: wait for the monitor's first observation to land.
     inFlightStage = 'baseline';
@@ -1098,7 +1099,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     const event = await pollUntil(postObserveDeadline, daemon, async () => {
       const events = await listEventsClient(
         {
-          sessionId: session?.id ?? '',
+          sessionId,
           unreadOnly: true,
           workspacePath: workspace,
         },
@@ -1142,7 +1143,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       daemon,
       async () => {
         const rendered = await claimAndRender(
-          session?.id ?? '',
+          sessionId,
           lifecycle,
           daemon.socketPath,
           hookEventName,
