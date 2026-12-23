@@ -53,7 +53,7 @@ The current repository contains both public-facing docs and implementation code.
 
 **AP4: Source registry data must drive both validation and schema generation.** The same registered source metadata should explain what a source is called, what scope fields it expects, and how editor-facing schema is produced.
 
-**AP5: No implicit multi-root merge is defined by the current implementation.** The repository docs talk about enterprise, user, and project scope, but the current runtime evaluates one supplied monitors directory at a time.
+**AP5: No implicit multi-root merge is defined by the current implementation.** The repository docs talk about enterprise, user, and project scope, but the current runtime evaluates one supplied monitors directory at a time. _Target:_ an enabled project loads the user monitors root beside its own, with namespaced ids and no overriding ([001 §6.1](./001-monitor-definition.md), Refs #258).
 
 **AP6: Public CLI behavior should be derivable from core runtime and parsing contracts.** Commands may wrap the library, but they should not silently invent behavior that bypasses the core model.
 

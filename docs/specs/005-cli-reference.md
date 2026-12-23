@@ -338,6 +338,18 @@ are invalid and produce a bounded diagnostic naming `INPUT_LIMIT_EXCEEDED`.
 - In a monitors directory, a bare `MONITOR.md` is reported: as a warning when other files were found,
   and otherwise as an error. Both say to move it to `<id>/MONITOR.md`.
 
+### User-level monitors in commands (_target_, Refs #258)
+
+- `init <name> --user` scaffolds into the user monitors root
+  ([001 §6.1](./001-monitor-definition.md#61-user-level-monitors-target)).
+- `validate`, `scan` and `doctor` cover both roots by default and label each monitor `user` or
+  `project`. An explicit path still checks only that path.
+- `monitor explain user:<id>` answers for the current workspace.
+- `verify` **MUST NOT** write its scratch file outside the workspace. For a monitor that watches only
+  outside paths, it says so and asks for a manual trigger.
+- In a project that is not enabled, `session start` does not mention user-level monitors. `doctor`
+  reports them as not running there.
+
 ### Not-enabled notice (_current_, issue #837)
 
 `init <name>`, `validate`, `scan` and `daemon once` print one line on **stderr** when the project is

@@ -351,13 +351,9 @@ keeps running on the source's default interval.
   fixes the ephemeral primitive; the chain-authoring surface is out of scope here and tracked by
   #124. The primitive **MUST** be sufficient for a chain step (session-scoped, daemon-armed,
   reaped when satisfied or when the session ends).
-- **Per-binding fan-out (#258).** Ephemeral monitors and project-relative user-level fan-out (#258)
-  share the same underlying need: **per-binding, session-or-workspace-scoped durable state** (a
-  distinct baseline/cursor/unread stream per binding). These primitives **MUST** be designed to
-  **compose** — one durable per-binding-state model serving both — rather than diverge into two
-  parallel state models. Concretely, an ephemeral monitor's per-recipient cursor
-  (`session_object_cursor`, [002 §1.1.2](./002-runtime-delivery.md)) is the same primitive a
-  fanned-out binding uses.
+- **User-level monitors (#258).** A user-level monitor ([001 §6.1](./001-monitor-definition.md)) and an
+  ephemeral monitor **MUST** use the one durable state model keyed by monitor and workspace
+  ([002 §2.9](./002-runtime-delivery.md)), rather than two parallel ones.
 
 ## 5. Observability Surface (_target_)
 
