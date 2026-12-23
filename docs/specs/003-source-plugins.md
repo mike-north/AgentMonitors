@@ -591,7 +591,7 @@ project and user-level monitors alike.
 | _(any other char)_ | Resolved against `cwd` when given, which itself resolves against the workspace. |
 
 - `~` followed by any character other than `/` (`~alice/notes.md`) **MUST** be rejected by
-  `agentmonitors validate`:
+  the source's `scopeSchema`, so `validate`, `watch declare` and the runtime preflight all refuse it:
 
   > _"`~user` home expansion is not supported. Use an absolute path or `~/…` instead."_
 

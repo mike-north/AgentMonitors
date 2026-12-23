@@ -1699,18 +1699,21 @@ user-level monitor is then an ordinary monitor of that project, with a `user:` i
   No schema change is needed.
 - **Events.** An event carries the workspace that observed it, even when the watched path is outside
   every project. It projects into that workspace's lead sessions only.
-- **First run and return.** The first evaluation in a project records a baseline and emits nothing. A
-  later one compares against that project's stored baseline, so time without a daemon yields the net
+- **First run and return.** For a stateful source, the first successful evaluation in a project records
+  a baseline and emits nothing. Other sources, such as `schedule`, and a failing `command-poll` behave as
+  they do in a project monitor. A later evaluation compares against that project's stored baseline, so time without a daemon yields the net
   change.
 - **Fault isolation.** A user-level monitor that cannot be parsed, names an unknown source or shares
   its id with another user-level monitor **MUST** be reported and skipped. It **MUST NOT** fail the
   tick or stop watchers for the project's monitors. Only the monitors sharing the id are skipped.
+  Skipping keeps that id's state and held work, and aborts its watcher until the definition is valid.
   Faults among project monitors keep their current behavior.
 - **Cost.** A path or endpoint outside any project is checked once per project with a running daemon.
   Sharing one check between projects is out of scope.
 
 This holds with one daemon per workspace and with one per user
-([§10.8](#108-one-daemon-per-user-target)), because workspaces keep separate databases in both.
+([§10.8](#108-one-daemon-per-user-target)), because workspaces keep separate databases by default in both. A shared
+`AGENTMONITORS_DB` still separates them by workspace path.
 
 **Required tests** ([004](./004-validation-testing.md)), against a real daemon:
 
@@ -1720,7 +1723,9 @@ This holds with one daemon per workspace and with one per user
 - A project without the watched file never fires.
 - A broken user-level monitor is reported while project monitors keep delivering.
 - The same name in both roots gives two monitors with separate state.
-- A project that is not enabled starts no daemon.
+- A project that is not enabled starts no daemon, and disabling a project stops its user-level monitors
+  on the next tick while its project monitors are unaffected.
+- A user-level monitor that becomes invalid while holding a debounced change delivers it once repaired.
 
 ### 2.6 Source-neutral external event contract
 

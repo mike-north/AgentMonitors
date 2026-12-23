@@ -343,10 +343,15 @@ are invalid and produce a bounded diagnostic naming `INPUT_LIMIT_EXCEEDED`.
 - `init <name> --user` scaffolds into the user monitors root
   ([001 §6.1](./001-monitor-definition.md#61-user-level-monitors-target)).
 - `validate`, `scan` and `doctor` cover both roots by default and label each monitor `user` or
-  `project`. An explicit path still checks only that path.
+  `project`. An explicit path or `--dir` selects only that directory,
+  for `monitor explain` and `verify` too.
+- `validate` with no path reports an invalid user-level monitor as a warning, so one personal file does
+  not fail every project. An explicit path to the user root exits non-zero as usual. A user-level glob
+  that matches nothing in this project is not a warning.
+- `doctor` accepts a project with no monitors directory when user-level monitors exist.
 - `monitor explain user:<id>` answers for the current workspace.
-- `verify` **MUST NOT** write its scratch file outside the workspace. For a monitor that watches only
-  outside paths, it says so and asks for a manual trigger.
+- `verify` **MUST NOT** create, edit or remove any file outside the workspace. For a monitor that watches
+  only outside paths, it says so and points to `--trigger-cmd` and `--manual`.
 - In a project that is not enabled, `session start` does not mention user-level monitors. `doctor`
   reports them as not running there.
 

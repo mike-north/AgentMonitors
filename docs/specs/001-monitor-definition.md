@@ -402,6 +402,9 @@ Monitor IDs **MUST** be unique within a scanned monitor tree (SP2). The runtime 
 
 This is enforced (current behavior): `scanMonitors` reports folder-name collisions in `ScanResult.duplicateIds` (a `DuplicateMonitorId[]` of `{ id, filePaths }`). The runtime tick **MUST** refuse to run when any duplicate is present, and `agentmonitors validate` **MUST** fail (non-zero exit) while `scan` reports the collisions.
 
+_Target:_ a duplicate among user-level monitors skips only those monitors, so it cannot stop a project's
+tick ([002 §2.9](./002-runtime-delivery.md#29-user-level-monitors-in-a-project-target), Refs #258).
+
 > Verified: `libs/core/src/parser/scan-monitors.ts` — the scan groups parsed monitors by `id` and populates `duplicateIds`; `libs/core/src/runtime/service.ts` `tick()` throws when `duplicateIds` is non-empty; `apps/cli/src/commands/validate.ts` adds duplicates to its error set and exits non-zero.
 
 Integrators **MUST NOT** create two monitor directories with the same basename under the same monitored tree; doing so is now a hard error rather than a silent hazard.
@@ -555,8 +558,8 @@ This means scope precedence, override order, and multi-root composition are outs
 
 ### 6.1 User-level monitors (_target_)
 
-> **Status: target** (Refs #194, #258). Nothing here is built. Today the daemon loads only the
-> project's `.claude/monitors/`, and a leading `~` in a path is not expanded.
+> **Status: target** (Refs #194, #258). Loading the user monitors root and expanding `~` are not
+> built. Absolute and project-relative paths already resolve as described.
 
 A **user-level monitor** is written once in the **user monitors root**, `~/.claude/monitors/`, and
 runs in every project where monitoring is enabled. A **project monitor** lives in the project's own
@@ -566,13 +569,20 @@ runs in every project where monitoring is enabled. A **project monitor** lives i
   belonging to that project: state, events and history are recorded against the project's workspace
   ([002 §2.9](./002-runtime-delivery.md#29-user-level-monitors-in-a-project-target)).
 - **Enabled projects only.** A user-level monitor **MUST NOT** run in a project that is not enabled,
-  and **MUST NOT** cause a daemon to start there.
+  and **MUST NOT** cause a daemon to start there. Enablement is checked each tick: after a project is
+  disabled, its user-level monitors stop and their watchers abort, with their state kept.
+- **Which commands load it.** The workspace daemon and `daemon once` load the user monitors root whenever
+  the project is enabled, whatever monitors directory they were given. In a project that is not enabled
+  they load only the given directory. Other commands follow
+  [005 §3](./005-cli-reference.md#user-level-monitors-in-commands-target-refs-258).
 - **Identity.** A user-level monitor's id is `user:` followed by its directory-derived id, for example
-  `user:eslint-watch`. A project monitor whose own id starts with `user:` **MUST** be rejected.
+  `user:eslint-watch`. A project monitor whose own id starts with `user:` is a parse error, skipped and
+  reported like any invalid file.
 - **No overriding.** `user:eslint-watch` and a project's `eslint-watch` are two monitors, and both
   run. There is no precedence or merge between the roots.
-- **Home directory as the project.** When the workspace is the home directory, the two roots are the
-  same directory. It **MUST** be loaded once, as user-level.
+- **One directory, both roots.** When both roots resolve to the same real directory, as when the
+  workspace is the home directory, it **MUST** be loaded once, as the project's. Existing ids there keep
+  their state and held work.
 
 > **Example.** One definition serves every enabled project:
 >
@@ -798,6 +808,9 @@ The `agentmonitors validate` command enforces all of the above, including full p
 - a path beginning with `~` followed by a character other than `/` (e.g., `~user/…`) is rejected with
   a clear error directing the author toward `~/…` or an absolute path
 - a project monitor whose id starts with `user:` is rejected
+
+The `~user` rule belongs in each source's `scopeSchema` (AP4), so `validate`, `watch declare` and the
+runtime preflight ([002 §2.0](./002-runtime-delivery.md)) all enforce it.
 
 See [003 §3.5](./003-source-plugins.md#35-path-resolution-target) for the required test matrix.
 

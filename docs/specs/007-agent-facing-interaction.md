@@ -343,7 +343,7 @@ A `schedule` declaration needs a cron or an explicit interval
 (_current_): a stored record with neither cannot be edited, so rebuilding **MUST** accept it, and it
 keeps running on the source's default interval.
 
-### 4.7 Composition with dependent chains and per-binding fan-out
+### 4.7 Composition with dependent chains and user-level monitors
 
 - **Dependent chains (#124).** A declarative dependent/sequential monitor chain ("when monitor A
   fires, arm monitor B") is expected to be built **on top of** the ephemeral-monitor mechanic: each
@@ -353,7 +353,8 @@ keeps running on the source's default interval.
   reaped when satisfied or when the session ends).
 - **User-level monitors (#258).** A user-level monitor ([001 §6.1](./001-monitor-definition.md)) and an
   ephemeral monitor **MUST** use the one durable state model keyed by monitor and workspace
-  ([002 §2.9](./002-runtime-delivery.md)), rather than two parallel ones.
+  ([002 §2.9](./002-runtime-delivery.md)), rather than two parallel ones. Per-recipient cursors stay
+  keyed by session.
 
 ## 5. Observability Surface (_target_)
 

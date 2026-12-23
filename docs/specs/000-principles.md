@@ -33,7 +33,7 @@ The current repository contains both public-facing docs and implementation code.
 
 ## 3. Semantic Properties
 
-**SP1: Monitor identity is directory-derived.** A monitor's stable machine identifier is the parent directory name of its `MONITOR.md` file.
+**SP1: Monitor identity is directory-derived.** A monitor's stable machine identifier is the parent directory name of its `MONITOR.md` file. _Target:_ a user-level monitor's identifier adds the prefix `user:` ([001 §6.1](./001-monitor-definition.md), Refs #258).
 
 **SP2: Monitor IDs are a correctness boundary.** Monitor IDs must be unique within an evaluated monitor tree. Duplicate IDs are not merely confusing; they risk aliasing persisted monitor state.
 
