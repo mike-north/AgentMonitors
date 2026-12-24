@@ -116,11 +116,8 @@ export function escapeShellPath(value: string): string {
  * appending `marker` so the returned string — marker included — is still
  * ≤ `cap`. Shared by every injecting transport's truncation path: the
  * per-event diff bound below ({@link boundDiff}), the hook-deliver
- * `additionalContext` cap (`hook-deliver-render.ts`'s `truncateForCap`), and
- * the channel's overall packing marker (`channel-render.ts`). Before this was
- * shared, `boundDiff` and `truncateForCap` were character-identical copies of
- * this same code-point-safe truncation, differing only in their cap/marker
- * constants.
+ * `additionalContext` cap (`hook-deliver-render.ts`), and the channel's overall
+ * packing marker (`channel-render.ts`).
  */
 export function truncateWithMarker(
   value: string,
