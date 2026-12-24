@@ -1797,8 +1797,23 @@ enabled, the daemon stops at a tick once both deadlines have elapsed. See [§9.2
 ### §11.1 `events list`
 
 ```
-agentmonitors events list --session <id> [options]
+agentmonitors events list [--session <id>] [options]
 ```
+
+`events list` has two modes:
+
+- **Workspace listing** (no `--session`, _current_, issue #866) — read-only: the materialized
+  `monitor_events` rows of `--workspace`, plus workspace-agnostic (global) rows, newest first. It
+  needs no session. It reads and changes **no delivery state** (unread, claimed, acknowledged),
+  which is per session, so rows carry no `deliveryState`. Ephemeral-monitor events
+  ([007 §4.6](./007-agent-facing-interaction.md)) and direct posts
+  ([002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current))
+  belong to sessions and are never listed here.
+- **Session listing** (`--session <id>`) — the events projected into that session, with its delivery
+  state.
+
+Both modes use the daemon socket, with the no-daemon store path of §1. `events ack` still requires
+`--session`.
 
 **`--session` takes the AgentMon session id** on both `events list` and `events ack` — the `id` from
 `session open` / `session list`, not the host's own session id (`hostSessionId`). A value that names
@@ -1807,31 +1822,54 @@ with `Session not found: <value>` on stderr, on both the daemon and the no-daemo
 session with no events still lists `[]` and exits 0. (A bare `events ack` with no daemon reachable
 is refused for the missing `--event-ids` before the session is looked up.)
 
-| Flag                  | Type                | Default                                               | Description                                                              |
-| --------------------- | ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
-| `--session <id>`      | string (required)   | —                                                     | AgentMon session id                                                      |
-| `--socket <path>`     | string              | resolved default                                      | Unix domain socket path                                                  |
-| `--workspace <path>`  | string              | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store holds the session (issue #802) |
-| `--monitor <id>`      | string              | —                                                     | Filter by monitor id                                                     |
-| `--urgency <urgency>` | choices             | —                                                     | `low`, `normal`, `high`                                                  |
-| `--tag <tag>`         | string (repeatable) | `[]`                                                  | Filter by tag; may be specified multiple times                           |
-| `--scope <pairs>`     | string              | —                                                     | Scope filters as `key=value,key2=value2`                                 |
-| `--unread`            | boolean flag        | —                                                     | Only unread events (unacknowledged — see note below)                     |
-| `--since-baseline`    | boolean flag        | —                                                     | Only events since the session baseline                                   |
-| `--format <format>`   | choices             | auto (see §1)                                         | `toon`, `json`, `text`                                                   |
+| Flag                  | Type                | Default                                               | Description                                                                          |
+| --------------------- | ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `--session <id>`      | string              | —                                                     | AgentMon session id; selects the session listing                                     |
+| `--socket <path>`     | string              | resolved default                                      | Unix domain socket path                                                              |
+| `--workspace <path>`  | string              | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace to list, or whose daemon or persisted store holds the session (issue #802) |
+| `--monitor <id>`      | string              | —                                                     | Filter by monitor id                                                                 |
+| `--urgency <urgency>` | choices             | —                                                     | `low`, `normal`, `high`                                                              |
+| `--tag <tag>`         | string (repeatable) | `[]`                                                  | Filter by tag; may be specified multiple times                                       |
+| `--scope <pairs>`     | string              | —                                                     | Scope filters as `key=value,key2=value2`                                             |
+| `--since <iso>`       | string              | —                                                     | Only events created after this ISO-8601 date or date-time                            |
+| `--limit <n>`         | positive integer    | —                                                     | Only the newest `n` matching events                                                  |
+| `--unread`            | boolean flag        | —                                                     | Only unread events (unacknowledged — see note below); requires `--session`           |
+| `--since-baseline`    | boolean flag        | —                                                     | Only events since the session baseline; requires `--session`                         |
+| `--format <format>`   | choices             | auto (see §1)                                         | `toon`, `json`, `text`, `id`                                                         |
 
-**`--session` discovery (issue #420 P2).** `--session` is required, but a manual/no-docs user has
-no obvious way to find an id from the bare `error: required option '--session <id>' not specified`
-line. Both `events list` and `events ack` therefore append a second stderr line to that error —
-`Run \`agentmonitors session list\` to find a session id.`— and repeat the same pointer in`--help`'s trailing text. The default `error:` line and the non-zero exit are unchanged; the hint
-is strictly additive.
+`--since` is exclusive of the given instant. A date alone is UTC midnight; a date-time with no zone
+is local time. An unparseable `--since`, a `--limit` that is not a positive whole number, or
+`--unread`/`--since-baseline` without `--session` exits 1. `--format id` prints one event id per
+line and nothing when there are none.
 
-**The requirement is stated in `--help`, not only in the error (issue #389 P3).** `events --help`
-renders one summary line per subcommand, so a reader who never runs the command still has to
-discover `--session` from a runtime error. Both summaries therefore name it — _"List events for a
-session (requires `--session <id>`)"_ and _"Acknowledge one or more events for a session (requires
-`--session <id>`)"_ — and the option's own description is suffixed `(required)`. `--session` stays
-**required** on both subcommands; only its documentation changed.
+**Unknown `--monitor` (workspace listing).** A monitor id exits 1 with `Unknown monitor: <id>` when
+`<workspace>/.claude/monitors` defines no monitor with it (a definition that fails to parse still
+counts) **and** the workspace has no event or observation-history record for it. A known monitor
+with nothing matching lists `[]` and exits 0. A monitor defined only in another directory is known
+once a tick has observed it. The session listing does not check `--monitor`.
+
+**Session-only ids (workspace listing).** `--monitor message/post` and any `--monitor ephemeral:...`
+exit 1: those events belong to one session, and the message points at `--session <id>`.
+
+**A daemon for another workspace (workspace listing).** The listing asks the daemon what it serves
+(the `scope` IPC method) and exits 1, naming that workspace, when the daemon serves neither this
+workspace nor this workspace's database. This happens when `--socket` or `AGENTMONITORS_SOCKET` names
+another workspace's daemon. A daemon sharing the database is accepted, as is a daemon too old to
+answer `scope`.
+
+**No store yet (workspace listing).** With no daemon reachable and no database file for the
+workspace, the listing is empty (`No events found.` in text), exits 0 and creates nothing. stderr says
+the workspace has no persisted store yet.
+
+**`--session` discovery (issue #420 P2).** A manual/no-docs user has no obvious way to find a
+session id, so `events list --help` points at `agentmonitors session list`, and `events ack`, which
+requires `--session`, appends the same pointer to `error: required option '--session <id>' not
+specified` (the default `error:` line and the non-zero exit are unchanged).
+
+**The modes are stated in `--help` (issue #389 P3).** `events --help` renders one summary line per
+subcommand: _"List the workspace's events, or one session's with `--session <id>`"_ and
+_"Acknowledge one or more events for a session (requires `--session <id>`)"_. `events list --help`
+says the workspace listing shows and changes no delivery state.
 
 **A listing is session activity (issue #808).** `events list` and a successful `events ack` advance
 the session's last activity and revive one that inactivity retired, with a daemon or on the store
@@ -1847,7 +1885,8 @@ disambiguates: `unread` (never surfaced), `claimed` (surfaced once, still unackn
 **TOON output (`--format toon`):** encodes the `MonitorEventRecord[]` array using `@toon-format/toon` `encode()`. Decodes losslessly to the JSON value.
 
 **Text output (`--format text`):** the compact view, and the default in a human terminal (agent
-contexts default to `toon`; see "Output formats"). `--help` names it. One line per event: `<id>  <monitorId>  <urgency>  <deliveryState>  <title>`,
+contexts default to `toon`; see "Output formats"). `--help` names it. In the session listing, one
+line per event: `<id>  <monitorId>  <urgency>  <deliveryState>  <title>`,
 with a trailing `  <summary>` appended when the event's per-object `summary` (002 §5.1) says
 something the monitor's authored `title` (002 §5.4) doesn't already — i.e. `summary` differs from
 `title`. `title` names what the monitor is _for_; it's identical across every row from a
@@ -1873,6 +1912,13 @@ silently absorbed (issue #449 review). `--format json`/`--format toon` are unaff
 is already a field on the returned `MonitorEventRecord`, and those formats do not risk row-forging
 in the same way.
 
+In the workspace listing, the delivery-state column is replaced by the event's created time
+(ISO-8601): `<id>  <monitorId>  <urgency>  <createdAt>  <title>`, with the same `summary` suffix.
+When the event has a change summary (`diffText`), it follows on lines indented four spaces, bounded
+like the delivery transports' `Changes:` section ([006 §4](./006-agent-integration.md)) and
+control-escaped line by line (TAB becomes two spaces), so it cannot forge a row. The monitor's
+instruction body is not printed; JSON and TOON carry it.
+
 **JSON output (`--format json`):** `MonitorEventRecord[]` array. Each element carries a
 `acquiredAt` field: an ISO-8601 source-return timestamp for a poll with recorded acquisition,
 or `null` for legacy events and for non-poll events, except a watched batch that follows a clock step
@@ -1882,9 +1928,8 @@ or `null` for legacy events and for non-poll events, except a watched batch that
 
 Each element also carries a
 `deliveryState?: 'unread' | 'claimed' | 'acknowledged'` field reporting the **requesting session's**
-delivery state for that event (002 §7). Present only because this query is always session-scoped
-(`--session` is required); a hypothetical unscoped `listEvents()` call in core has no single
-session's state to report and leaves the field `undefined`.
+delivery state for that event (002 §7). Present only in the session listing; the workspace listing
+has no single session's state to report and omits it.
 Direct posts also carry `messageState` ([002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current)).
 The text format uses that value in the delivery-state column for a post.
 

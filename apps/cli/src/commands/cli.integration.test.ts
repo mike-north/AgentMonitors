@@ -640,11 +640,11 @@ describe('CLI --help marks required options as required (issue #338 item 2)', ()
     );
   });
 
-  it('events list --help marks --session as required and documents how to find a session id', () => {
+  it('events list --help describes --session and documents how to find a session id', () => {
     const result = run(['events', 'list', '--help']);
     expect(result.exitCode).toBe(0);
     expect(normalizeHelp(result.stdout)).toContain(
-      '--session <id> AgentMon session id (required)',
+      "--session <id> AgentMon session id; lists that session's events",
     );
     expect(result.stdout).toContain(SESSION_DISCOVERY_HINT);
   });
@@ -671,20 +671,11 @@ describe('CLI --help marks required options as required (issue #338 item 2)', ()
   });
 });
 
-// Issue #420 P2: `events list`/`events ack` require --session, but the bare
+// Issue #420 P2: `events ack` requires --session, but the bare
 // commander error gives a manual/no-docs user no way to discover an id. The
 // error now appends a pointer to `session list`, and --help repeats it. The
 // default error line and non-zero exit are unchanged (additive only).
 describe('events --session discovery hint (issue #420 P2)', () => {
-  it('events list without --session: error line unchanged, hint appended, exit 1', () => {
-    const result = run(['events', 'list']);
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain(
-      "error: required option '--session <id>' not specified",
-    );
-    expect(result.stderr).toContain(SESSION_DISCOVERY_HINT);
-  });
-
   it('events ack without --session: error line unchanged, hint appended, exit 1', () => {
     const result = run(['events', 'ack']);
     expect(result.exitCode).toBe(1);
@@ -14349,44 +14340,37 @@ describe('hook deliver: always-on no-socket stderr diagnostic (issue #389 P2)', 
 // ---------------------------------------------------------------------------
 // Issue #389 P3: `events --help` listed `list [options]` with no hint that
 // `--session <id>` is mandatory, so the requirement was discoverable only by
-// running the command and reading commander's error. `--session` stays
-// required (non-goal to change); the help now says so.
+// running the command and reading commander's error. The help now says which
+// modes need it: `ack` always, `list` only for one session (issue #866).
 // ---------------------------------------------------------------------------
-describe('events help names the required --session option (issue #389 P3)', () => {
+describe('events help names what --session does (issue #389 P3, #866)', () => {
   // Commander hard-wraps subcommand summaries at the terminal width, so the
   // requirement can land split across two lines. Collapse whitespace before
   // asserting, or this test measures the wrap point rather than the wording.
   const collapse = (text: string): string => text.replace(/\s+/g, ' ');
 
-  it('`events --help` says --session is required in the list subcommand summary', () => {
+  it('`events --help` names both list modes in the subcommand summary', () => {
     const result = run(['events', '--help']);
     expect(result.exitCode).toBe(0);
     expect(collapse(result.stdout)).toContain(
-      'List events for a session (requires --session <id>)',
+      "List the workspace's events, or one session's with --session <id>",
     );
   });
 
-  it('`events --help` says the same for the ack subcommand summary', () => {
+  it('`events --help` says --session is required in the ack subcommand summary', () => {
     const result = run(['events', '--help']);
     expect(collapse(result.stdout)).toContain(
       'Acknowledge one or more events for a session (requires --session <id>)',
     );
   });
 
-  it('`events list --help` marks --session required', () => {
+  it('`events list --help` describes both modes', () => {
     const result = run(['events', 'list', '--help']);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('--session <id>');
-    expect(result.stdout).toContain('required');
-  });
-
-  // Non-goal guard: documenting the requirement must not relax it.
-  it('omitting --session still fails', () => {
-    const result = run(['events', 'list']);
-    expect(result.exitCode).not.toBe(0);
-    expect(`${result.stdout}${result.stderr}`).toContain(
-      "required option '--session <id>'",
-    );
+    const help = collapse(result.stdout);
+    expect(help).toContain('Without --session, lists every event');
+    expect(help).toContain('shows and changes no delivery state');
+    expect(help).toContain('With --session <id>, lists the events');
   });
 });
 
