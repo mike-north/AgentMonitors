@@ -3354,6 +3354,15 @@ The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unr
 
 `latestHighTitles` contains the titles of up to the 5 most recent eligible high-urgency events.
 
+Closing or ending a session writes its file a last time. After that, the runtime **MUST NOT**
+recreate the removed directory of a dormant session (issue #852). Dormant covers both an ended and
+an inactive session; once activity makes it active again, the next write recreates the file. A daemon
+that guarantees this reports `keepsRemovedHookState: true` in its `ping` reply.
+
+The directory of a session that is not dormant, removed while the writer is running, **MUST** be
+recreated on the next write. A session whose directory cannot be written is handled as a
+refresh failure, below.
+
 **Refresh failures (current).** Hook state is a projection that a later refresh rebuilds. A failure
 to refresh it after the durable change has committed **MUST NOT** fail that operation: a claim is
 still returned to its caller, and a session open, close or acknowledgement still succeeds. A tick

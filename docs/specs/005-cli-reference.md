@@ -192,6 +192,9 @@ Human-readable only (no `--format` flag). Byte-for-byte unchanged by the bootstr
 - **Failure (duplicate):** prints to stderr `Monitor already exists: <dir>/<name>/MONITOR.md`; exits with code 1.
 - **Failure (unsupported seed):** `--glob` on a `--type` with no path-pattern list in its template (`api-poll`, `command-poll`, `schedule`, `pr-review`, `my-prs`) prints to stderr `--glob is not supported for --type <type> (only file-fingerprint and incoming-changes have a path-pattern list)`; exits with code 1. No directory is created. `--command` on any `--type` other than `command-poll` prints to stderr `--command is not supported for --type <type> (only command-poll has a seedable command: argv array; the pr-review and my-prs presets ship a fixed gh query)`; exits with code 1. No directory is created. The presets deliberately reject `--command`: their `gh` query and its `--jq` reduction are the preset (see [003 §11.9](./003-source-plugins.md)), and replacing the argv would leave the monitor body describing transitions the new command cannot produce.
 
+When the current directory's workspace is not enabled, the next steps name
+`agentmonitors init --enable-only` before the `verify` command, which would otherwise fail there.
+
 #### Seed flags (`--glob`, `--command`, `--name`, `--urgency`)
 
 Each seed flag, when passed, replaces the corresponding field in the chosen `--type`'s template with the value given — value-preserving, not byte-for-byte: `--name`/`--glob`/`--command` values are re-emitted as single-quoted YAML scalars. The rest of the template (comments, other fields, body) is unchanged. `--glob` is repeatable (`--glob a --glob b` seeds a two-entry list) and is only meaningful for the two source types whose template has a path-pattern list: it writes `watch.globs` for `file-fingerprint` and `watch.paths` for `incoming-changes` (the field name differs per source; see [001 §2](./001-monitor-definition.md)). Values are re-emitted as single-quoted YAML scalars (`'` doubles to `''`), so arbitrary text — including embedded quotes, colons, or `#` — round-trips safely through `validate`. A scaffold with seed flags applied still passes `agentmonitors validate` (same as the zero-flag template).
@@ -3282,6 +3285,11 @@ agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
 ### What it does
 
 1. **Resolve** the monitor and confirm its `watch.type` source is registered.
+   - **Require an enabled workspace (issue #852).** In a workspace that is not enabled (no
+     `enabled: true` in `.claude/agentmonitors.local.md`, read as `hook deliver` reads it), real
+     delivery is silent, so `verify` **MUST** fail at once, in every trigger mode, without booting a
+     daemon or writing a file. The report has one failed `enabled` stage, a `setup` failure that names
+     `agentmonitors init --enable-only`, and exit code `1`.
 2. **Boot a daemon.** By default an **isolated** daemon on a temp socket + db, spawned as a
    _supervised child_ (piped stderr, reaping disabled) so `verify` can both fully tear it down and
    observe a crash with the daemon's own error (issue #398). `--use-workspace-daemon` reuses (or
@@ -3364,8 +3372,25 @@ observe's actual resolution time + postObserveBudgetMs)` — the same settle + h
    `turn-interruptible` (previewing settled high events and packing them under the 4000-char cap
    exactly as `hook deliver` does), otherwise the `post-compact` recap — and render the same
    `additionalContext` a hook would inject.
-9. **Clean up (`--use-workspace-daemon` only).** In the default isolated mode the throwaway daemon +
-   db are torn down, so verify's trigger file leaves no trace. Under `--use-workspace-daemon` the
+   - **What an ordinary turn delivers (issue #852).** When the proof is the `post-compact` recap
+     (`normal`/`low`), `verify` **MUST** first make one `turn-interruptible` claim
+     (`UserPromptSubmit`) for its session and report the result: for `normal`, the generic
+     pending-changes reminder; for `low`, nothing. An empty result is reported, not a failure. The
+     claim may use at most half of the deliver stage's remaining time; if it times out or errors,
+     the run continues, the `deliver` detail says the sample was not captured and
+     `ordinaryTurnContext` is `null`.
+9. **Clean up.** In every mode `verify` **MUST** remove its throwaway session's hook-state directory
+   (`.agentmonitors/sessions/agentmonitors-verify-<token>/`) after ending the session, plus
+   `.agentmonitors/sessions/` and `.agentmonitors/` if this run created them and they are empty. It
+   also removes, if empty, any directory it created for the scratch file. It **MUST** keep the
+   session's hook-state directory unless ending the session succeeded and the reply's status is
+   `dormant`. Under
+   `--use-workspace-daemon`, a daemon that does not report `keepsRemovedHookState` on `ping` (002 §8)
+   predates that guarantee and its ticks would fail on a missing directory, so `verify` **MUST**
+   leave the session's hook-state directory in place.
+
+   In the default isolated mode the throwaway daemon +
+   db are torn down, so verify's trigger file leaves no events. Under `--use-workspace-daemon` the
    daemon **persists**, so the trigger file's teardown deletion would otherwise be observed as a real
    change and delivered to a later session as a spurious `File deleted: …` ahead of the user's real
    change (issue #407). Verify erases its own events using one of **two mechanisms with deliberately
@@ -3488,9 +3513,15 @@ step 6 above). The derived polling budget sums `baselineMs`, the effective obser
 ### Output
 
 **Text (default):** a per-stage checklist (`daemon`, `session`, `baseline`, `trigger`, `observe`,
-`materialize`, `deliver`), then a `PASS` line echoing the delivered `additionalContext`, or a `FAIL`
+`materialize`, `deliver`), then a `PASS` line, a `Proved:` line naming the lifecycle proved, and the
+delivered `additionalContext`, or a `FAIL`
 line naming the failing stage (and, for `daemon-died`, the daemon's own output). Progress lines go to
 stderr; the report goes to stdout.
+
+On a pass, the delivered text **MUST** be labelled as a sample from the ended throwaway session
+whose commands are not to be run (it names that session and, by default, a daemon already torn
+down). For `normal`/`low` urgency the report **MUST** also show what an ordinary turn
+(`UserPromptSubmit`) delivered, or say that it delivered nothing, before the recap (issue #852).
 
 The report ends with the workspace's channel route (issue #535, 006 §4.5.2), read from live
 channel heartbeats. It reports `not running`, `unproven`, or `confirmed`. An unreadable registry,
@@ -3517,6 +3548,9 @@ own delivery session.
     "message": "<string>"
   },
   "additionalContext": "<string | null>",
+  "provenLifecycle": "turn-interruptible|post-compact|null",
+  "ordinaryTurnContext": "<string | null>",
+  "sampleNotice": "<string | null>",
   "daemonStderr": "<string | null>",
   "elapsedMs": 3200,
   "channelRoute": "unavailable|not-running|unproven|confirmed|null"
@@ -3524,7 +3558,10 @@ own delivery session.
 ```
 
 `failure` is `null` on success; `additionalContext` is the delivered proof on success and `null` on
-failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
+failure. `provenLifecycle` names the lifecycle that proof was claimed at. `ordinaryTurnContext` is
+what `UserPromptSubmit` delivered (equal to `additionalContext` for a `turn-interruptible` proof;
+`null` if nothing or if the sample was not captured). `sampleNotice` accompanies a non-null `additionalContext` and says not to run
+the commands in either delivered field. All three are `null` on failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
 code.
 
 ### Exit codes

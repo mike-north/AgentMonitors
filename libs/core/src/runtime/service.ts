@@ -7,7 +7,7 @@
  */
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import Database from 'better-sqlite3';
@@ -7718,6 +7718,14 @@ export class AgentMonitorRuntime {
       titles: highUnread.slice(-5).map((event) => event.title),
     });
     const session = this.store.getSessionById(sessionId);
+    // A dormant session's removed directory stays removed (002 §8): `verify`
+    // deletes its throwaway session's directory, which the write would recreate.
+    // Activity makes the session active again, and the next write restores it.
+    if (
+      session.status === 'dormant' &&
+      !existsSync(path.dirname(session.hookStatePath))
+    )
+      return state;
     const adapter = this.adapter(session.adapter);
     writeJsonAtomic(session.hookStatePath, adapter.materializeHookState(state));
     return state;
