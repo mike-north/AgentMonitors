@@ -1574,6 +1574,24 @@ describe('execution reports and source health (003 §2.9)', () => {
     },
   );
 
+  it.each([
+    ['text-diff', ['sh', '-c', 'echo out; exit 3'], undefined],
+    ['json-diff', ['sh', '-c', 'exit 1'], undefined],
+    ['exit-code', ['sh', '-c', 'exit 3'], undefined],
+    ['text-diff', ['true'], undefined],
+    ['exit-code', ['no such program'], 'ENOENT'],
+    ['text-diff', ['sh', '-c', 'kill -TERM $$'], 'terminated by signal'],
+  ])('sets failure under %s for %j', async (strategy, command, expected) => {
+    const run = () =>
+      source.observe({
+        command,
+        'change-detection': { strategy },
+      });
+    const { failure } = await run();
+    if (expected === undefined) expect(failure).toBeUndefined();
+    else expect(failure).toContain(expected);
+  });
+
   it('says nothing for a nonzero exit under exit-code', () => {
     expect(describeHealth(config('exit-code'), state(3, 'ok'))).toBeUndefined();
   });

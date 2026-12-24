@@ -50,6 +50,7 @@ export interface ObservationExecution {
 // @public
 export interface ObservationResult {
     execution?: ObservationExecution;
+    failure?: string;
     nextState?: unknown;
     observations: Observation[];
     outcome?: 'rebaselined' | 'no-files-matched';

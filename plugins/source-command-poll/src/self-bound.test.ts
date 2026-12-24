@@ -1064,15 +1064,11 @@ describe.skipIf(process.platform === 'win32')(
       shutdown.abort();
       expect(admit).toBeDefined();
       admit?.({ AGENTMONITORS_COMMAND_LIFE: 'cancelled' });
-      const result = await pending;
+      // No result: a cancelled run is not an outcome of the command.
+      await expect(pending).rejects.toMatchObject({
+        name: 'ObservationCancelledError',
+      });
       expect(existsSync(marker)).toBe(false);
-      expect(result.nextState).toMatchObject({
-        health: 'failing',
-        baselined: false,
-      });
-      expect(result.observations[0]?.payload).toMatchObject({
-        error: expect.stringContaining('shutdown'),
-      });
     });
 
     it('does not run an authored command when launcher startup fails', async () => {

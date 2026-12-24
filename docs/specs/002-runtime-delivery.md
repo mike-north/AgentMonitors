@@ -1307,7 +1307,7 @@ and replacement exclusion, workspace/monitor isolation and independent SQLite re
 
 - `evaluatedMonitors` — the ids of every monitor whose `observe()` or retained-work drain (§2.7) was attempted this tick (including monitors whose outcome was `errored`). A monitor that drains and then observes appears once.
 - `emittedEventIds` — the ids of the durable events materialized this tick.
-- `erroredObservations` — one `{ monitorId, message }` entry per monitor whose observation failed this tick (its `observe()` threw/rejected, or its `ingest()` failed), one when a held-work flush rolled back or left failed materializations (§2.6, §4.4), one per observation a debounce/rollup hold refused because it cannot be serialized (§4.7), and one per monitor whose retained work failed a drain attempt or is paused behind a terminal retry (§2.7). Each entry is pushed from the **same** code path that writes the `errored` row to `observation_history` (§15 `observation_history`), so the result is the single source of truth for tick-time failures — it is never recomputed by re-scanning history. A monitor that genuinely observed no change does **not** appear here.
+- `erroredObservations` — one `{ monitorId, message }` entry per monitor whose observation failed this tick (its `observe()` threw/rejected, or its `ingest()` failed), one when a held-work flush rolled back or left failed materializations (§2.6, §4.4), one per result whose source set `failure` ([003 §2](./003-source-plugins.md)), one per observation a debounce/rollup hold refused because it cannot be serialized (§4.7), and one per monitor whose retained work failed a drain attempt or is paused behind a terminal retry (§2.7). Each entry is pushed from the **same** code path that writes the `errored` row to `observation_history` (§15 `observation_history`), so the result is the single source of truth for tick-time failures — it is never recomputed by re-scanning history. A monitor that genuinely observed no change does **not** appear here.
 - `skippedMonitors` — `{ monitorId, validationError }` for invalid source config (§2.0),
   `{ monitorId, nextDueAt }` for an interval monitor or a retained retry waiting for its due time
   (§2.7), or `{ monitorId, waitingForCron: true }` while waiting for an eligible cron minute.
@@ -1685,6 +1685,47 @@ retired-artifact row remove it with no loss, the monitor resumes and a paused wa
 unregistered, foreign-workspace and proof-phase controls that still record the loss or re-arm) and
 `libs/core/src/runtime/verify-artifact-rejected-config.test.ts`; schema in
 `libs/core/src/storage/schema.ts` (`verify_artifacts`).
+
+### 2.9 User-level monitors in a project (_target_)
+
+> **Status: target** (Refs #194, #258). The authoring rules are in
+> [001 §6.1](./001-monitor-definition.md#61-user-level-monitors-target).
+
+Each enabled project's runtime evaluates the user monitors root beside the project's own. A
+user-level monitor is then an ordinary monitor of that project, with a `user:` id.
+
+- **State.** `monitor_state` is already unique per `(monitor_id, workspace_path)`
+  ([§15](#15-persistence-schema-appendix)), so each project keeps its own baseline and notify state.
+  No schema change is needed.
+- **Events.** An event carries the workspace that observed it, even when the watched path is outside
+  every project. It projects into that workspace's lead sessions only.
+- **First run and return.** For a stateful source, the first successful evaluation in a project records
+  a baseline and emits nothing. Other sources, such as `schedule`, and a failing `command-poll` behave as
+  they do in a project monitor. A later evaluation compares against that project's stored baseline, so time without a daemon yields the net
+  change.
+- **Fault isolation.** A user-level monitor that cannot be parsed, names an unknown source or shares
+  its id with another user-level monitor **MUST** be reported and skipped. It **MUST NOT** fail the
+  tick or stop watchers for the project's monitors. Only the monitors sharing the id are skipped.
+  Skipping keeps that id's state and held work, and aborts its watcher until the definition is valid.
+  Faults among project monitors keep their current behavior.
+- **Cost.** A path or endpoint outside any project is checked once per project with a running daemon.
+  Sharing one check between projects is out of scope.
+
+This holds with one daemon per workspace and with one per user
+([§10.8](#108-one-daemon-per-user-target)), because workspaces keep separate databases by default in both. A shared
+`AGENTMONITORS_DB` still separates them by workspace path.
+
+**Required tests** ([004](./004-validation-testing.md)), against a real daemon:
+
+- Two projects share one user-level monitor. A change in one reaches only its sessions, including
+  after a daemon restart.
+- A session returning to a project receives one event for the net change.
+- A project without the watched file never fires.
+- A broken user-level monitor is reported while project monitors keep delivering.
+- The same name in both roots gives two monitors with separate state.
+- A project that is not enabled starts no daemon, and disabling a project stops its user-level monitors
+  on the next tick while its project monitors are unaffected.
+- A user-level monitor that becomes invalid while holding a debounced change delivers it once repaired.
 
 ### 2.6 Source-neutral external event contract
 
@@ -4865,7 +4906,11 @@ This is a documented one-time transition, not a per-tick behavior.
 
 ### `observation_history`
 
-An audit trail of each due monitor's outcome per tick. For every evaluated monitor the runtime writes a row with `monitorId`, `sourceName`, `observationData`, and `result`. The `result` values are:
+An audit trail of each due monitor's outcome per tick. For every evaluated monitor the runtime writes a row with `monitorId`, `sourceName`, `observationData`, and `result`.
+
+A result carrying `failure` (003 §2.9) is admitted like any other, but its batch row is `errored`, with `observationData` `{ error, observed, emitted }` (plus `notRetainedCount` and `notHeld` as below), whatever the span emitted. `emitted` includes the events of retries the same tick drained (§2.7), which get no row of their own. It is written after the rows for the span's materialization failures, so it stays the newest. A batch row for a usable result from a nonzero exit (003 §11.5) also carries `exitCode`. A run cancelled by shutdown (003 §2.9) writes no outcome row. Where a rule reads a later `triggered` row as superseding a drop (§2), an `errored` row with `emitted` above zero counts too.
+
+The `result` values are:
 
 - `triggered` — ≥1 event was emitted (including a tick that flushes a previously-held debounce batch even when it returned no new observations, and a tick whose retained-work drain completed retries, whose events count in `emitted`; see §2.7 **History**). `observationData` is `{ observed, emitted }`, plus `sourceOutcome` (`no-files-matched` or `rebaselined`) when the source returned no observations and reported that outcome on a tick whose events came from retained or held work, plus `notRetainedCount` (a positive integer) when the span dropped observations the outbox could not retain (§2), and `notHeld` (a positive integer) when a hold refused some of the span's observations (§4.7).
 - `suppressed` — observations were returned but none emitted this tick (throttled or held in a debounce batch). `observationData` is `{ observed, emitted }`, plus `notHeld: <n>` when a hold refused some of the observations (§4.7). Refused observations count in `observed`, carry their own `errored` drop rows, and are not what makes the span `suppressed`; a span whose only observations were refused writes no batch row. `notHeld` stays separate from `notRetainedCount` (§4.7), but either one marks a span that dropped observations, so its row supersedes no drop (§2).

@@ -14482,10 +14482,10 @@ describe('command-poll failures are visible', { timeout: 60_000 }, () => {
       runWithEnv(['daemon', 'once', '.claude/monitors'], env, dir).exitCode,
     ).toBe(0);
     expect(doctor(dir, env)).toMatchObject({ status: 'fail' });
-    expect(doctor(dir, env)?.detail).toContain('command failing');
+    expect(doctor(dir, env)?.detail).toContain('ENOENT');
   });
 
-  it('doctor does not pass a command that exits non-zero', () => {
+  it('doctor warns about a command that exits non-zero', () => {
     const { dir } = project('doctor-exit', ['sh', '-c', 'exit 3']);
     const env = { AGENTMONITORS_DB: path.join(dir, 'runtime.db') };
     expect(
@@ -14509,5 +14509,173 @@ describe('command-poll failures are visible', { timeout: 60_000 }, () => {
     const result = run(['monitor', 'test', '.claude/monitors/d'], dir);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('exit status 0');
+  });
+});
+
+// Issue #854: doctor and monitor explain must report failing observations.
+describe('failing observations are reported', { timeout: 60_000 }, () => {
+  function project(name: string, watch: string[]) {
+    const dir = path.join(tempDir, `failing-observation-${name}`);
+    const monitorDir = path.join(dir, '.claude', 'monitors', 'm');
+    mkdirSync(monitorDir, { recursive: true });
+    writeFileSync(
+      path.join(monitorDir, 'MONITOR.md'),
+      [
+        '---',
+        'name: M',
+        'watch:',
+        ...watch,
+        'urgency: normal',
+        '---',
+        'R.',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    const env = {
+      HOME: path.join(dir, 'home'),
+      XDG_DATA_HOME: path.join(dir, 'data'),
+      AGENTMONITORS_DB: path.join(dir, 'runtime.db'),
+    };
+    return { dir, env };
+  }
+
+  function json<T>(
+    args: string[],
+    env: Record<string, string>,
+    dir: string,
+  ): { exitCode: number; body: T } {
+    const result = runWithEnv([...args, '--format', 'json'], env, dir);
+    return { exitCode: result.exitCode, body: JSON.parse(result.stdout) as T };
+  }
+
+  interface Doctor {
+    checks: { name: string; status: string; detail: string }[];
+  }
+
+  /** Tick once, then read back what doctor, explain and history say. */
+  function inspect(dir: string, env: Record<string, string>) {
+    const tick = runWithEnv(['daemon', 'once', '.claude/monitors'], env, dir);
+    const doctor = json<Doctor>(['doctor'], env, dir);
+    const explain = json<{
+      stages: { id: string; status: string; reason: string }[];
+    }>(['monitor', 'explain', 'm'], env, dir);
+    // Explicit JSON: the default format depends on who is running the CLI.
+    const history = json<{ result: string }[]>(
+      ['monitor', 'history', 'm', '--format', 'json'],
+      env,
+      dir,
+    );
+    return {
+      tick,
+      doctor,
+      check: doctor.body.checks.find((check) => check.name === 'monitor:m'),
+      observation: explain.body.stages.find(
+        (stage) => stage.id === 'observation',
+      ),
+      history,
+    };
+  }
+
+  it('doctor fails an incoming-changes monitor whose branch does not exist', () => {
+    const { dir, env } = project('branch', [
+      '  type: incoming-changes',
+      "  paths: ['docs/**']",
+      '  branch: nope',
+    ]);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.invalid',
+        'commit',
+        '-q',
+        '--allow-empty',
+        '-m',
+        'init',
+      ],
+      { cwd: dir },
+    );
+    const { doctor, check, observation } = inspect(dir, env);
+    expect(observation?.status).toBe('failure');
+    expect(check?.status).toBe('fail');
+    expect(check?.detail).toContain('latest observation errored: ');
+    expect(check?.detail).toContain('could not resolve the configured ref');
+    expect(doctor.exitCode).toBe(1);
+  });
+
+  it.each([
+    ['spawn', "['git status --porcelain']", 'ENOENT'],
+    ['signal', "[sh, -c, 'kill -TERM $$']", 'terminated by signal'],
+  ])(
+    'records a command %s failure as errored, on every tick',
+    (name, command, message) => {
+      const { dir, env } = project(name, [
+        '  type: command-poll',
+        `  command: ${command}`,
+        '  interval: 1s',
+      ]);
+      for (let tick = 0; tick < 2; tick += 1) {
+        if (tick > 0) execFileSync('sleep', ['1.1']);
+        const seen = inspect(dir, env);
+        expect(seen.tick.stdout + seen.tick.stderr).toContain(message);
+        expect(seen.history.body.map((record) => record.result)).toContain(
+          'errored',
+        );
+        expect(seen.observation?.status).toBe('failure');
+        expect(seen.observation?.reason).toContain(message);
+        expect(seen.check?.status).toBe('fail');
+        expect(seen.check?.detail).toContain(message);
+        expect(seen.doctor.exitCode).toBe(1);
+      }
+    },
+  );
+
+  it.each(['text-diff', 'json-diff'])(
+    'keeps a nonzero exit with a result out of errored under %s',
+    (strategy) => {
+      const { dir, env } = project(`usable-${strategy}`, [
+        '  type: command-poll',
+        `  command: [sh, -c, 'echo 1; exit 1']`,
+        '  interval: 1s',
+        '  change-detection:',
+        `    strategy: ${strategy}`,
+      ]);
+      inspect(dir, env);
+      execFileSync('sleep', ['1.1']);
+      const { history, observation, check } = inspect(dir, env);
+      expect(history.body.map((record) => record.result)).not.toContain(
+        'errored',
+      );
+      expect(observation?.status).toBe('healthy');
+      expect(observation?.reason).toContain('exited 1, no change');
+      expect(check?.status).toBe('warn');
+    },
+  );
+
+  it('keeps a nonzero exit healthy under the exit-code strategy', () => {
+    const { dir, env } = project('exit-code', [
+      '  type: command-poll',
+      "  command: [sh, -c, 'exit 3']",
+      '  change-detection:',
+      '    strategy: exit-code',
+    ]);
+    const { check, observation, history } = inspect(dir, env);
+    expect(history.body.map((record) => record.result)).not.toContain(
+      'errored',
+    );
+    expect(observation?.status).toBe('healthy');
+    expect(check?.status).toBe('pass');
+  });
+
+  it('counts a monitor file that fails to parse', () => {
+    const { dir, env } = project('parse', ['  type: [']);
+    const { body } = json<Doctor>(['doctor'], env, dir);
+    expect(
+      body.checks.find((check) => check.name === 'monitors-directory')?.detail,
+    ).toContain('Found 1 monitor(s)');
   });
 });
