@@ -1025,6 +1025,10 @@ interface MaterializationSpanOptions {
     lastObservationAt?: Date | null;
   };
   sourceOutcome?: 'rebaselined' | 'no-files-matched';
+  /** The source's own failure for this run; the batch row records `errored`. */
+  sourceFailure?: string;
+  /** A nonzero exit that was still a usable result; the batch row records it. */
+  sourceExitCode?: number;
   /** Restricts ephemeral monitor projections to their declaring session. */
   ephemeralSessionId?: string;
   /**
@@ -1059,6 +1063,28 @@ interface DurableMaterializationSpan {
 /** Match the persisted source baseline representation without retaining source-mutable objects. */
 function sourceStateToken(state: unknown): string {
   return JSON.stringify(state ?? {});
+}
+
+/**
+ * How a returned result's run went (003 §2.9). A failed run has no exit status
+ * to add; a usable result from a nonzero exit keeps it for `monitor explain`.
+ */
+function runVerdict({ failure, execution }: ObservationResult): {
+  sourceFailure?: string;
+  sourceExitCode?: number;
+} {
+  if (failure !== undefined) return { sourceFailure: failure };
+  return execution?.failed && execution.exitCode !== undefined
+    ? { sourceExitCode: execution.exitCode }
+    : {};
+}
+
+/**
+ * A source rejects with this error name when shutdown cut its run short. That
+ * is not an outcome of the watched target, so nothing is recorded (003 §2.9).
+ */
+function isObservationCancelled(error: unknown): boolean {
+  return error instanceof Error && error.name === 'ObservationCancelledError';
 }
 
 /** Require an explicit finite source batch at the untyped plugin boundary. */
@@ -1456,6 +1482,9 @@ function sourceOutcomeStage(
 ): MonitorExplainStage {
   // A drained tick's `triggered` row keeps the source's own outcome (002 §15).
   const outcome = latestObservationOutcome(row);
+  const exitCode = row.observationData['exitCode'];
+  const exited =
+    typeof exitCode === 'number' ? `exited ${String(exitCode)}` : undefined;
   switch (outcome) {
     case 'errored': {
       const error = displayObservationError(row.observationData['error']);
@@ -1474,7 +1503,9 @@ function sourceOutcomeStage(
       return explainStage(
         'observation',
         'healthy',
-        'Source ran, observed 0 changes — your watched target genuinely hasn’t changed (not a bug).',
+        exited
+          ? `Source ran, ${exited}, no change. A nonzero exit with a result is compared like any other; run \`monitor test\` if you did not expect it.`
+          : 'Source ran, observed 0 changes — your watched target genuinely hasn’t changed (not a bug).',
         row.observationData,
       );
     case 'no-files-matched':
@@ -1499,7 +1530,7 @@ function sourceOutcomeStage(
       return explainStage(
         'observation',
         'ok',
-        `The latest observation outcome was ${outcome}.`,
+        `The latest observation outcome was ${outcome}${exited ? ` (command ${exited})` : ''}.`,
         row.observationData,
       );
     default: {
@@ -3392,6 +3423,30 @@ export class AgentMonitorRuntime {
     };
   }
 
+  /**
+   * The error of the latest source call, if it failed: the same history rows
+   * `monitor explain` reads for its Observation stage (005 §6).
+   */
+  private latestObservationError(
+    monitorId: string,
+    workspacePath: string,
+  ): string | undefined {
+    const latest = classifyHistory(
+      this.store.listObservationHistory({
+        monitorId,
+        workspacePath,
+        limit: 10,
+      }),
+    ).find(({ kind }) => kind !== 'unrecognized');
+    if (latest?.kind !== 'source-outcome' || latest.row.result !== 'errored') {
+      return undefined;
+    }
+    return (
+      displayObservationError(latest.row.observationData['error']) ??
+      'the source observation errored'
+    );
+  }
+
   /** The source's own verdict on its persisted state; a diagnostic never throws. */
   private sourceHealthFor(
     monitor: MonitorDefinition,
@@ -3602,13 +3657,21 @@ export class AgentMonitorRuntime {
             workspacePath,
           );
 
+      const observationError =
+        valid && !duplicateMonitorIds.has(monitor.id)
+          ? this.latestObservationError(monitor.id, workspacePath)
+          : undefined;
       const sourceHealth =
         valid && !duplicateMonitorIds.has(monitor.id)
           ? this.sourceHealthFor(monitor, workspacePath)
           : undefined;
 
       monitors.push({
-        ...(sourceHealth ? { sourceHealth, filePath: monitor.filePath } : {}),
+        ...(sourceHealth ? { sourceHealth } : {}),
+        ...(observationError !== undefined ? { observationError } : {}),
+        ...(sourceHealth || observationError !== undefined
+          ? { filePath: monitor.filePath }
+          : {}),
         id: monitor.id,
         displayName: monitor.displayName,
         sourceName,
@@ -5589,10 +5652,11 @@ export class AgentMonitorRuntime {
                   ...(pending.result.outcome
                     ? { sourceOutcome: pending.result.outcome }
                     : {}),
+                  ...runVerdict(pending.result),
                   ...(pending.ephemeralSessionId !== undefined
                     ? { ephemeralSessionId: pending.ephemeralSessionId }
                     : {}),
-                  onNotHeld: (message) =>
+                  onErrored: (message) =>
                     acc.erroredObservations.push({
                       monitorId: monitor.id,
                       message,
@@ -5901,6 +5965,11 @@ export class AgentMonitorRuntime {
       observationResult = await attempt.result;
       acquiredAtMs = Date.now();
     } catch (observeError) {
+      if (isObservationCancelled(observeError)) {
+        this.admission.release(scope, identity);
+        this.recordDrainedHistory(drainedHistory);
+        return;
+      }
       // observe() failed: ingest() is NOT called, which preserves sourceState
       // and the last successful observation. The acquisition remains durable
       // so the source cannot be called again before cadence permits (002 §2.1).
@@ -6007,8 +6076,9 @@ export class AgentMonitorRuntime {
           ...(observationResult.outcome
             ? { sourceOutcome: observationResult.outcome }
             : {}),
+          ...runVerdict(observationResult),
           ...(ephemeralSessionId !== undefined ? { ephemeralSessionId } : {}),
-          onNotHeld: (message) =>
+          onErrored: (message) =>
             acc.erroredObservations.push({ monitorId: monitor.id, message }),
           drained: drainedHistory,
           releaseHeldDebounce: acc.force,
@@ -6458,6 +6528,9 @@ export class AgentMonitorRuntime {
       precedingWork?: PrecedingWork | undefined;
       nextSourceState?: { value: unknown };
       sourceOutcome?: 'rebaselined' | 'no-files-matched';
+      /** The result's `failure` (003 §2.9). */
+      sourceFailure?: string;
+      sourceExitCode?: number;
       /**
        * Present only for an ephemeral monitor (007 §4): materialized events
        * project into ONLY this declaring session, never a sibling lead session
@@ -6465,13 +6538,13 @@ export class AgentMonitorRuntime {
        */
       ephemeralSessionId?: string;
       /**
-       * Reports each observation a debounce/rollup hold refused (002 §4.7):
-       * the tick loop adds it to `erroredObservations`, a watcher to `onError`.
-       * Its durable `errored` loss row (002 §2) is written inside the
-       * admission transaction either way. Called only after that transaction commits
-       * and the span has materialized; an exception it throws is ignored.
+       * Reports the run's `failure` (003 §2.9) and each observation a
+       * debounce/rollup hold refused (002 §4.7): the tick loop adds them to
+       * `erroredObservations`, a watcher to `onError`. Their durable `errored`
+       * rows are written either way. Called only after the admission transaction
+       * commits and the span has materialized; an exception it throws is ignored.
        */
-      onNotHeld?: (message: string) => void;
+      onErrored?: (message: string) => void;
       /** Retries this tick already drained for the monitor (002 §2.7). */
       drained?: DrainedHistory;
       /**
@@ -6579,6 +6652,12 @@ export class AgentMonitorRuntime {
         ...(options.sourceOutcome
           ? { sourceOutcome: options.sourceOutcome }
           : {}),
+        ...(options.sourceFailure !== undefined
+          ? { sourceFailure: options.sourceFailure }
+          : {}),
+        ...(options.sourceExitCode !== undefined
+          ? { sourceExitCode: options.sourceExitCode }
+          : {}),
         ...(options.ephemeralSessionId !== undefined
           ? { ephemeralSessionId: options.ephemeralSessionId }
           : {}),
@@ -6609,9 +6688,12 @@ export class AgentMonitorRuntime {
         admitted.spanOptions,
       );
     } finally {
-      for (const { message } of admitted.notHeld) {
+      for (const message of [
+        ...(options.sourceFailure !== undefined ? [options.sourceFailure] : []),
+        ...admitted.notHeld.map((refused) => refused.message),
+      ]) {
         try {
-          options.onNotHeld?.(message);
+          options.onErrored?.(message);
         } catch {
           // Reporting is best-effort: the state, the `errored` row and any
           // materialized events are already committed.
@@ -7018,9 +7100,12 @@ export class AgentMonitorRuntime {
     // Do not write a false batch-level `triggered` row when every dispatched
     // envelope failed, nor a `suppressed` row for a span whose only
     // observations a hold refused. Individual rows are the truthful outcome.
+    const { sourceFailure } = options;
     if (
-      emittedCount > 0 ||
-      (durable.failures.length === 0 && (notHeld === 0 || observed > notHeld))
+      sourceFailure === undefined &&
+      (emittedCount > 0 ||
+        (durable.failures.length === 0 &&
+          (notHeld === 0 || observed > notHeld)))
     ) {
       try {
         this.store.recordObservationHistory({
@@ -7040,6 +7125,9 @@ export class AgentMonitorRuntime {
             emitted: emittedCount,
             ...(notRetainedCount > 0 ? { notRetainedCount } : {}),
             ...(notHeld > 0 ? { notHeld } : {}),
+            ...(options.sourceExitCode !== undefined
+              ? { exitCode: options.sourceExitCode }
+              : {}),
             // A `triggered` row would otherwise hide what the source reported
             // on a tick whose emissions came from elsewhere (002 §15).
             ...(emittedCount > 0 &&
@@ -7068,6 +7156,31 @@ export class AgentMonitorRuntime {
       } catch {
         // Audit is best-effort and cannot roll back committed runtime state.
       }
+    }
+
+    // A failed run replaces the batch row and is written last, so it stays the
+    // newest outcome whatever the span materialized (002 §15).
+    if (sourceFailure !== undefined) {
+      try {
+        this.store.recordObservationHistory({
+          monitorId: monitor.id,
+          workspacePath: options.workspacePath,
+          sourceName: monitor.frontmatter.watch.type,
+          result: 'errored',
+          observationData: {
+            error: sourceFailure,
+            observed,
+            // Drained retries count here: a separate `triggered` row would
+            // supersede drops this same span recorded (002 §2).
+            emitted: emittedCount,
+            ...(notRetainedCount > 0 ? { notRetainedCount } : {}),
+            ...(notHeld > 0 ? { notHeld } : {}),
+          },
+        });
+      } catch {
+        // Audit is best-effort and cannot roll back committed runtime state.
+      }
+      if (options.drained) options.drained.count = 0;
     }
 
     // Every event/projection/snapshot is committed before optional async work.
@@ -7566,7 +7679,8 @@ export class AgentMonitorRuntime {
                   ? { nextSourceState: { value: batch.nextState } }
                   : {}),
                 ...(batch.outcome ? { sourceOutcome: batch.outcome } : {}),
-                onNotHeld: (message) =>
+                ...runVerdict(batch),
+                onErrored: (message) =>
                   onError?.(monitor.id, new Error(message)),
               },
             ),

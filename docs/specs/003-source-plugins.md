@@ -89,7 +89,12 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
   that is meaningfully different from ordinary `no-change`. The runtime records it in
   `observation_history` only when the source returned zero observations and emitted nothing.
 - `execution?: ObservationExecution` — optional report of a one-shot run behind this result, shown
-  by `monitor test` and never persisted ([§2.9](#29-execution-reports-and-source-health-current)).
+  by `monitor test`. Only a failed run's `exitCode` is persisted, on the history row, when `failure`
+  is unset ([§2.9](#29-execution-reports-and-source-health-current)).
+- `failure?: string` — set when the run failed although the source still returns a result. The
+  runtime admits the observations and `nextState` as usual and records the run as `errored` with
+  this message ([002 §15](./002-runtime-delivery.md#15-persistence-schema-appendix)). It MUST NOT
+  contain `env` values or command output.
 
 Each `Observation` **MAY** include the following fields (verified: `libs/core/src/observation/types.ts`):
 
@@ -372,16 +377,21 @@ in that position conveys nothing and crowds out what does.
 ### 2.9 Execution reports and source health (current)
 
 Both members are optional, diagnostic only, and change nothing about scheduling, events or delivery.
+(The cancellation convention below does change what is recorded.)
 
 - `ObservationResult.execution` reports the one-shot run behind a result: `failed` (the source's
   verdict), `exitCode` when the program ran to completion, `error` when it did not, and bounded
-  `stdoutExcerpt` / `stderrExcerpt`. The runtime MUST NOT persist it. `monitor test` shows it
-  ([005](./005-cli-reference.md)).
+  `stdoutExcerpt` / `stderrExcerpt`. `monitor test` shows it ([005](./005-cli-reference.md)). The
+  runtime MUST NOT persist it, with one exception: for a `failed` report on a result with no
+  `failure`, it keeps `exitCode` on the run's batch history row
+  ([002 §15](./002-runtime-delivery.md#15-persistence-schema-appendix)).
 - `ObservationSource.describeHealth(config, state)` judges the latest observation from the source's
   own persisted `nextState`, returning `{ severity: 'failure' | 'warning', message }` or nothing.
   The runtime passes the state through without reading it, and `doctor` reports the answer. The
   message MUST NOT contain `env` values or command output. Later releases may add `severity` values;
   a consumer treats an unrecognized one as `warning`.
+- A source whose run is cut short by daemon shutdown MAY reject with an error named
+  `ObservationCancelledError`. The runtime then records no outcome, error or state change.
 
 ## 3. Bundled Source: `file-fingerprint`
 
@@ -1875,10 +1885,19 @@ output change that happened while it was down.
 
 **Diagnostics** ([§2.9](#29-execution-reports-and-source-health-current)) treat more as failing than
 delivery does. A nonzero exit is still a result for change detection, but the execution report marks
-it `failed` unless the strategy is `exit-code`. `describeHealth` answers `failure` while `health` is
-`failing`, and `warning` when the last result exited nonzero
-under another strategy, since some commands (`grep` with no match) exit nonzero on purpose. A
-keyed-collection run that exits nonzero and prints no JSON errors with the exit status.
+it `failed` unless the strategy is `exit-code`.
+
+The result's `failure`, which records the run as `errored`, is set only when there is no usable
+result: the command could not be spawned or armed, timed out, or was ended by a signal. It is set on
+every such run, including each one while `health` stays `failing`. A keyed-collection run that exits
+nonzero and prints no JSON has no usable result either: it rejects, naming the exit status. Any other
+nonzero exit is **not** a failure, with or without output, because commands such as `grep` or `diff`
+exit nonzero on purpose. Its batch history row keeps `exitCode`, which `monitor explain` shows, and
+`describeHealth` answers `warning`. `describeHealth` answers `failure` while `health` is `failing`.
+
+A run that daemon shutdown cancels, or refuses to start, produces no result: `observe()` rejects with
+an error named `ObservationCancelledError`, and the runtime records nothing, leaving state and the
+last outcome as they were ([§2.9](#29-execution-reports-and-source-health-current)).
 
 ### 11.6 Trust model for local execution
 
