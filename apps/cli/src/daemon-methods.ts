@@ -366,7 +366,14 @@ export const daemonMethods = {
   ping: method(
     noParams,
     z.union([okReply, z.literal(true)]).optional(),
-    () => ({ ok: true, protocol: DAEMON_PROTOCOL_VERSION }) as const,
+    () =>
+      ({
+        ok: true,
+        protocol: DAEMON_PROTOCOL_VERSION,
+        // This daemon leaves a removed hook-state directory of an ended session
+        // alone (002 §8), so `verify` may delete its own.
+        keepsRemovedHookState: true,
+      }) as const,
   ),
   scope: method(noParams, scopeReply, (_, { dbPath, observationLoop }) => ({
     ...(observationLoop

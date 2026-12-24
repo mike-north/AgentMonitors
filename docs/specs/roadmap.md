@@ -252,7 +252,7 @@ Interpret → Deliver → [React]`:
 > the session lives (no resurrection after it ends), and reaped events are retained. See
 > [007 §4](./007-agent-facing-interaction.md), [002 §6.2](./002-runtime-delivery.md),
 > [005 §14.4](./005-cli-reference.md), and [spec-changelog.md](./spec-changelog.md). Still **composes with**
-> #124 (dependent chains build on this primitive) and #258 (shared per-binding durable-state primitive),
+> #124 (dependent chains build on this primitive) and #258 (shared per-workspace durable-state primitive),
 > per [007 §4.7](./007-agent-facing-interaction.md).
 
 ### G18 — Observability surface: received / pending / armed-but-not-yet-fired (P2)
@@ -355,6 +355,20 @@ Interpret → Deliver → [React]`:
   `apps/cli/src/detached-spawn.ts`, `apps/cli/src/workspace-paths.ts`, `apps/cli/src/local-state.ts`,
   `apps/cli/src/commands/{session,doctor}.ts`.
 - **Proof:** the required tests listed in [002 §10.8](./002-runtime-delivery.md).
+
+### G24 — User-level monitors (P2)
+
+- **Current:** the daemon loads only the project's `.claude/monitors/`. `~/…` paths pass `validate`
+  and match nothing.
+- **Target:** every enabled project also runs the monitors in `~/.claude/monitors/`, each with its own
+  state per project ([001 §6.1](./001-monitor-definition.md), [002 §2.9](./002-runtime-delivery.md)).
+- **Governs:** [001](./001-monitor-definition.md) §6.1; [002](./002-runtime-delivery.md) §2.9;
+  [003](./003-source-plugins.md) §3.5; [005](./005-cli-reference.md) §3; AP5
+  ([000](./000-principles.md)). Refs #194, #258.
+- **Files (anticipated):** `libs/core/src/runtime/service.ts`, `libs/core/src/parser/`,
+  `plugins/source-*/src/index.ts`, `apps/cli/src/commands/`.
+- **Proof:** the required tests in [002 §2.9](./002-runtime-delivery.md) and
+  [003 §3.5.3](./003-source-plugins.md).
 
 ## Test gaps
 

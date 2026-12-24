@@ -1088,12 +1088,6 @@ describe('monitor retry on a retired verify artifact', () => {
   async function expectNoLossAndResume(baseline: string[]): Promise<void> {
     const doctor = await doctorJson();
     expect(doctor.monitors[0]?.unretainedObservationLoss).toBeNull();
-    expect(doctor.checks).toContainEqual(
-      expect.objectContaining({ name: `monitor:${MONITOR}` }),
-    );
-    expect(
-      doctor.checks.find(({ name }) => name === `monitor:${MONITOR}`)?.status,
-    ).not.toBe('fail');
     replaceWatched('v3');
     await vi.waitFor(
       () => expect(eventContents()).toEqual([...baseline, 'v3']),
@@ -1101,6 +1095,14 @@ describe('monitor retry on a retired verify artifact', () => {
     );
     const resumed = await doctorJson();
     expect(resumed.monitors[0]?.unretainedObservationLoss).toBeNull();
+    // Checked only now: until a later observation succeeds, the latest one is
+    // still the seeded fault, which doctor reports as a failure.
+    expect(resumed.checks).toContainEqual(
+      expect.objectContaining({ name: `monitor:${MONITOR}` }),
+    );
+    expect(
+      resumed.checks.find(({ name }) => name === `monitor:${MONITOR}`)?.status,
+    ).not.toBe('fail');
   }
 
   it.each(['skip', 'rearm'] as const)(
