@@ -141,6 +141,7 @@ function boundDiff(diff: string): string {
 
 /** Every character or pair a reader could take as ending a line. */
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
+const LINE_BREAK_RUN = /[\n\v\f\r\u0085\u2028\u2029]+/g;
 
 /**
  * Prefix every line of a remotely supplied value with `| `, so that none of its
@@ -193,6 +194,7 @@ export function appendMarkerWithinCap(
  * ```text
  * ### <monitorId> (<urgency>)
  * <title>
+ * <newer-event line, only when the object has a later event, 002 §9.5>
  * <objectDetail>
  * <digest>
  *
@@ -256,6 +258,17 @@ export function buildEventBlock(
   const objectDetail = sanitize(event.objectDetail ?? event.summary);
   const digest = sanitize(event.summary);
   const detailLines: string[] = [];
+  // Directly after the title: the detail, digest and body have no length bound,
+  // so a cut of an oversized block would otherwise drop the note and leave an
+  // outdated state looking current (002 §9.5, issue #883).
+  if (event.newerEvent) {
+    const newer = sanitize(
+      event.newerEvent.summary.replace(LINE_BREAK_RUN, ' '),
+    );
+    detailLines.push(
+      `Not the latest: a newer change to the same object is recorded: ${newer}`,
+    );
+  }
   // Also skip when the detail IS the body: materialization derives an absent
   // `Observation.summary` from `body` (002 §5.1), so a source that supplies only
   // `title` + `body` would otherwise render its body twice — once here and once

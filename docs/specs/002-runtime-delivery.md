@@ -3465,7 +3465,7 @@ For a poll with a recorded acquisition time, the age window starts when `observe
 
 An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `poll-admission.test.ts` checks this boundary for two recipients after reopening; `delivery-clock.test.ts` covers the legacy boundary and the shared decision surfaces.
 
-Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, `diffText`, `currentValue`, and `currentValueTruncated`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
+Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, `diffText`, `currentValue`, `currentValueTruncated`, and `newerEvent` (optional, [§9.5](#95-a-delivered-event-that-is-not-its-objects-latest-current)). The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
 
 **New value when there is no diff (_current_, issue #856).** The first change after a source
 baseline has no earlier runtime snapshot, so it carries no `diffText`. For a `high`-urgency event
@@ -3662,6 +3662,38 @@ advances the post schedule (§7.2) while leaving acknowledgement state intact. T
 `libs/core/src/runtime/claim-ttl.test.ts` covers independent post deadlines and monitor claim expiry
 with a monotonic cursor. The compiled recap regressions in
 `apps/cli/src/commands/post.integration.test.ts` exercise both limits.
+
+### 9.5 A delivered event that is not its object's latest (_current_)
+
+A `high` event is delivered once it settles even when a later event exists for the same object: a
+later routine change must not hide an escalation. On its own that delivery reads as the current
+state, so an agent could be told `File deleted` about a file that is back (issue #883).
+
+Every event in a claim's `events`, for every lifecycle and in the settled-high preview, **MUST** carry
+`newerEvent` when the session has a later event for the same `(monitorId, objectKey, workspacePath)`.
+It names the newest such event: its `eventId`, and its `summary` (or title) as one line of at most 200
+UTF-16 code units. "Later" is the stable event order: `createdAt`, then materialization order. The
+newer event counts whatever its urgency and whether it is pending, claimed or acknowledged. An event
+the recipient's Interpret gate suppressed (§1.1.8) does not count. An event that
+is its object's latest carries no `newerEvent`. Neither does an event stored without an object key, or
+under its monitor's own id, which is what the runtime stores when a source gives no `objectKey`: such
+events may be about unrelated things.
+
+The field is a pointer, not a delivery. The newer event **MUST** keep its own urgency and delivery
+state and is delivered at its own lifecycle point. Selection, claims, cursors and diffs are unchanged.
+The claim's `message` names the newer event beside the older one. A transport that renders `events`
+**MUST** render the note with its event ([006 §4.2.1](./006-agent-integration.md)). The number of
+statements a preview runs still does not grow with the backlog.
+
+For example, a `normal..high` file monitor sees `notes.md` deleted, then recreated three seconds
+later. After the settle window the agent receives the deletion with
+`Not the latest: a newer change to the same object is recorded: File created: notes.md`, and the
+creation arrives in the next normal reminder.
+
+Verified: `libs/core/src/runtime/newer-event-note.test.ts` covers both baseline strategies, already
+acknowledged and Interpret-suppressed newer events, equal times, other objects, monitors and
+sessions, sessions without a workspace, sources without object keys, and bounding.
+`apps/cli/src/delivery-event-render.test.ts` covers the rendered line.
 
 ## 10. Daemon and IPC
 
