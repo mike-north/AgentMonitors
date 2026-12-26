@@ -111,7 +111,7 @@ export function resolveObservationTarget(
     !isDirectory(path.resolve(monitorsDirArg))
   ) {
     throw new Error(
-      `No monitors directory at ${path.resolve(monitorsDirArg)}. The workspace here is ${workspace}: omit the directory to use its own monitors, or pass --workspace.`,
+      `No monitors directory at ${path.resolve(monitorsDirArg)}. The workspace here is ${workspace}: omit the directory to use its own monitors, or give one that exists.`,
     );
   }
   return {
