@@ -63,6 +63,7 @@ import {
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
 import { withInProcessStoreFallback } from '../manual-store-fallback.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
 
 /**
  * The workspace whose daemon -- or, with none running, whose persisted store
@@ -71,7 +72,7 @@ import { withInProcessStoreFallback } from '../manual-store-fallback.js';
  */
 function resolveManualWorkspace(workspace?: string): string {
   return path.resolve(
-    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot(),
   );
 }
 
@@ -206,7 +207,7 @@ sessionCommand
   )
   .option(
     '--workspace <path>',
-    'Workspace path for the session (defaults to the current working directory; resolved to an absolute path, same as `doctor`)',
+    'Workspace path for the session (defaults to the enclosing project of the current directory; resolved to an absolute path, same as `doctor`)',
   )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option('--agent-identity <id>', 'Explicit AgentMon identity')
@@ -241,7 +242,9 @@ sessionCommand
         // verbatim on the session record and silently fail the exact-string
         // workspace match `doctor`'s lead-session check performs, even though
         // it is the same directory.
-        const workspace = path.resolve(options.workspace ?? process.cwd());
+        const workspace = path.resolve(
+          options.workspace ?? findWorkspaceRoot(),
+        );
         const socket = resolveManualDaemonSocketPath(options.socket, workspace);
         const input = {
           ...claudeCodeAdapter.createSessionInput({
@@ -314,7 +317,7 @@ sessionCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
+    'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the enclosing project of the current directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -361,7 +364,7 @@ sessionCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace whose daemon or persisted store to read (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
+    'Workspace whose daemon or persisted store to read (defaults to $CLAUDE_PROJECT_DIR, else the enclosing project of the current directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')

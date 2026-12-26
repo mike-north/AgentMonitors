@@ -46,7 +46,7 @@ Commands divide into two transport modes:
 
 **`daemon once` is notable:** although it lives under the `daemon` command group, its implementation in `runtime-client.ts` (`daemonTickClient`) calls `createRuntime()` and `runtime.tick()` directly without using the socket. It is a single-tick in-process run, not a socket call. This is consistent with [002-runtime-delivery.md](./002-runtime-delivery.md).
 
-**`session open/close/list` and `events list/ack` are socket-first with a no-daemon store path (_current_, issue #802):** each round-trips the daemon socket when one accepts the connection. When **no daemon accepted the connection** (`DaemonConnectionError` with `requestSent === false`), the command runs the **same** core method (`openSession`, `closeSession`, `listSessions`, `listEvents`, `acknowledgeSession`) in-process against the workspace's persisted store, resolved by `resolveWorkspaceDbPath()` for `--workspace` (default: `CLAUDE_PROJECT_DIR`, else the current directory; `session open` defaults to the current directory, so run a headless consumer from the workspace or pass `--workspace` to every command), and prints `No daemon running — used the persisted store for this workspace directly.` on **stderr**, so stdout stays exactly the command's output (`--format json` and `--format id` remain parseable). A daemon's refusal is reported as before. Two guards keep the store path from acting on the wrong store or behind a live daemon: a socket named by `--socket` or `AGENTMONITORS_SOCKET` **without** `--workspace` names a daemon, not a store, so with that daemon down the command keeps the no-daemon diagnostic (exit 1); and when the contacted socket is not the workspace's own, the workspace's own socket is probed first and a daemon answering there refuses the store path (exit 1). Neither guard sees a daemon bound to another socket over the same database, or one that starts between the probe and the write. So the one write whose safety depends on a daemon's memory is refused on the store path: a bare `events ack` (no `--event-ids`) skips rows leased by in-flight delivery reservations (issue #300), which exist only in a live daemon's memory, so with no daemon reachable `events ack` requires `--event-ids` (exit 1 otherwise, nothing acknowledged). Because these commands now succeed with no daemon, they are not a liveness probe; use `daemon status`. A request a daemon **received** but never answered (`requestSent === true`) is reported as an unknown outcome (exit 3) and is **never** applied in-process, because the daemon may already have applied it — the same rule as `monitor retry`. This is the headless consumer path: with no resident process, a timer runs `daemon once`, which projects new events into every lead session of the workspace, then the consumer reads and acknowledges its own session's unread events:
+**`session open/close/list` and `events list/ack` are socket-first with a no-daemon store path (_current_, issue #802):** each round-trips the daemon socket when one accepts the connection. When **no daemon accepted the connection** (`DaemonConnectionError` with `requestSent === false`), the command runs the **same** core method (`openSession`, `closeSession`, `listSessions`, `listEvents`, `acknowledgeSession`) in-process against the workspace's persisted store, resolved by `resolveWorkspaceDbPath()` for `--workspace` (default: `CLAUDE_PROJECT_DIR`, else the default workspace below; `session open` ignores `CLAUDE_PROJECT_DIR`, so run a headless consumer from the workspace or pass `--workspace` to every command), and prints `No daemon running — used the persisted store for this workspace directly.` on **stderr**, so stdout stays exactly the command's output (`--format json` and `--format id` remain parseable). A daemon's refusal is reported as before. Two guards keep the store path from acting on the wrong store or behind a live daemon: a socket named by `--socket` or `AGENTMONITORS_SOCKET` **without** `--workspace` names a daemon, not a store, so with that daemon down the command keeps the no-daemon diagnostic (exit 1); and when the contacted socket is not the workspace's own, the workspace's own socket is probed first and a daemon answering there refuses the store path (exit 1). Neither guard sees a daemon bound to another socket over the same database, or one that starts between the probe and the write. So the one write whose safety depends on a daemon's memory is refused on the store path: a bare `events ack` (no `--event-ids`) skips rows leased by in-flight delivery reservations (issue #300), which exist only in a live daemon's memory, so with no daemon reachable `events ack` requires `--event-ids` (exit 1 otherwise, nothing acknowledged). Because these commands now succeed with no daemon, they are not a liveness probe; use `daemon status`. A request a daemon **received** but never answered (`requestSent === true`) is reported as an unknown outcome (exit 3) and is **never** applied in-process, because the daemon may already have applied it — the same rule as `monitor retry`. This is the headless consumer path: with no resident process, a timer runs `daemon once`, which projects new events into every lead session of the workspace, then the consumer reads and acknowledges its own session's unread events:
 
 ```bash
 SESSION=$(agentmonitors session open --host-session-id ci-watcher --format id)  # idempotent: resumes the same session
@@ -58,6 +58,49 @@ agentmonitors events ack --session "$SESSION" --event-ids "$HANDLED_IDS"
 The consumer acknowledges exactly the ids it handled. Unacknowledged events stay unread across runs, so a consumer that crashes before `events ack` sees them again on its next run. `events list` and `events ack` count as the session's activity, so a consumer that polls more often than the inactivity threshold stays active without reopening; one that stops goes dormant (002 §6.2), and its next read or `session open` with the same host session id resumes it. Covered by `apps/cli/src/commands/headless-consumer.integration.test.ts`.
 
 **`monitor history` and `monitor explain` are socket-first but degrade gracefully:** both round-trip the daemon socket when one is reachable, but on a genuine connection failure they fall back to reading the persisted SQLite store **in-process** (via `daemonStatus`-style `createRuntime()` calls — `listObservationHistoryInProcess` / `explainMonitorInProcess` in `runtime-client.ts`). This keeps read-only diagnosis working after `daemon once` with no daemon running (#150). See their sections in §6 for the banner and remediation semantics.
+
+### Default workspace (_current_, issue #903)
+
+A command that would take the current directory as its workspace takes instead the nearest
+directory, from the current one upwards, that holds `.claude/agentmonitors.local.md` or a
+`.claude/monitors` directory (`findWorkspaceRoot()` in `workspace-resolution.ts`). With no match,
+the workspace is the current directory. `~/.claude/monitors` holds user-level monitors, so it does
+not make the home directory the workspace of the directories below it; an enabled home directory
+does.
+
+The walk is bounded:
+
+- It checks the git root (a directory holding a `.git` directory or file), the home directory or the
+  filesystem root and goes no further, so from below home it never climbs above it.
+- A marker above the current directory counts only when the current user owns the directory, its
+  `.claude` and the marker, and neither directory is world-writable. Another user's marker (in
+  `/tmp`, say) never chooses the socket or store. The current directory itself is not checked: it
+  is the workspace either way.
+- It follows the physical path (`process.cwd()`), not `$PWD`: from a symlinked directory it walks up
+  from the link's target.
+
+- An explicit `--workspace` is used as given.
+- `CLAUDE_PROJECT_DIR`, when set, wins over the walk for `daemon status`/`stop`, `session
+list`/`close`, `events list`/`ack`, and the socket lookup of a command given no `--workspace`.
+  `daemon once`/`run`, `doctor`, `verify`, `session open` and `monitor test`/`explain`/`history`/`retry`
+  do not take their workspace from it, so in an unmarked subdirectory where it names that
+  subdirectory, the two groups can act on different workspaces.
+- The rule applies to `daemon once`/`run`/`status`/`stop`, `doctor`, `verify`, `session
+open`/`list`/`close`, `events list`/`ack`, `hook claim`, `post`, `watch`, `monitor
+test`/`explain`/`history`/`retry`, and the not-enabled notice of `validate`/`scan`.
+- With no monitors directory named, `daemon once`/`run` and `monitor explain` read the
+  `.claude/monitors` of the workspace, whether named with `--workspace` or found.
+- A monitors directory given to `daemon once`/`run` is relative to the current directory. When it does
+  not exist, no `--workspace` is given and the walk found another workspace, they exit 1 rather than
+  observe nothing for that workspace.
+- It does not apply to `init`, which sets up the current directory; to `session start`/`end` and
+  `hook deliver`, which take the workspace from the hook payload's `cwd`, then
+  `CLAUDE_PROJECT_DIR`, then the process cwd; or to `channel serve`, which is started like a hook
+  and takes `--workspace`, `CLAUDE_PROJECT_DIR`, then the process cwd. The `[path]` of
+  `validate`/`scan` stays relative to the current directory.
+
+Verified by `apps/cli/src/workspace-resolution.test.ts` and
+`apps/cli/src/commands/workspace-resolution.integration.test.ts`.
 
 ### Socket path resolution
 
@@ -75,7 +118,7 @@ stop`, `monitor history`, and `monitor explain` — insert the enabled workspace
 steps 2 and 3 via `resolveManualDaemonSocketPath()` in `manual-daemon.ts`. With no `--socket` and
 no `AGENTMONITORS_SOCKET`, they read `.claude/agentmonitors.local.md` from the command workspace
 (`--workspace` for `session open`/`doctor`/`monitor explain`/`monitor history`; otherwise
-`CLAUDE_PROJECT_DIR` when set, then the process cwd). If that file has `enabled: true`, the command
+`CLAUDE_PROJECT_DIR` when set, then the default workspace above). If that file has `enabled: true`, the command
 uses **either** the persisted `socket:` value (if one has been written, e.g. by a lazily-booted
 daemon) **or**, when nothing has persisted one yet, the derived per-workspace socket
 (`workspacePaths()` — issue #335). Outside an enabled workspace, the global default in step 3 is
@@ -216,6 +259,18 @@ Runs against the current working directory. Performs, in order:
 3. **Offer a first monitor.** Interactively (only on a TTY, and only when neither `--yes` nor `--enable-only` is given) prompts for a source type **or preset** — the two are listed as separate categories, matching the "not source types" distinction above, so the prompt and its "unknown" error never imply a preset is a kind of source (issue #444 review, finding 7) — and a monitor name, then scaffolds it through the same path as `init <name>`. `--yes` scaffolds the default monitor (`file-fingerprint`, name `my-monitor`, overridable with `--type`) with no prompt. `--enable-only` skips this step. A non-interactive invocation (non-TTY stdin) without `--yes` never prompts or hangs: it skips scaffolding and tells the caller to pass `--yes` or use `init <name>`.
 4. **Validate.** When a monitor was scaffolded, runs the `validate` command in-process against the monitors directory and prints its result.
 5. **Summarize.** Prints a "what happens next + how to verify" summary: automatic startup is conditioned on the Claude Code plugin being present ("If you're using the AgentMon Claude Code plugin, monitoring starts automatically the next time you open a Claude Code session"), with the manual `agentmonitors daemon run <dir> --detach` alternative stated on the very next line for any other host or bare-terminal setup (issue #338 item 3 — the prior unconditional "starts automatically" phrasing overpromised outside Claude Code; the `--detach` form is named rather than a bare `daemon run` so a reader who follows the line literally gets a backgrounded daemon instead of an occupied terminal, issue #389 P1 — see [§9.2](#92-daemon-run--continuous-loop)); a one-shot `daemon once` check; a pointer to `agentmonitors doctor` as the health-check next step (issue #331 — `doctor` is otherwise undiscoverable outside `--help`); and — when a monitor was created — how to verify it fires: `monitor test` for a dry-run, and `agentmonitors verify <name> --dir <dir>` (with `--manual` for any non-`file-fingerprint` type) as the real, CLI-only, one-command proof that it delivers end-to-end ([§16](#16-verify--prove-a-monitor-delivers-end-to-end)). The `setup-monitors` skill's "Verify It Fires" section is still named as a plugin-only supplement, never the sole pointer — a no-plugin/no-docs CLI user must not dead-end there (issue #408). The idempotent "nothing to change" re-run summary carries the same `doctor` pointer.
+
+**Events recorded before enabling (_current_, issue #903).** A not-enabled directory records into
+the shared store, and enabling moves the workspace to its own store
+([Database path resolution](#database-path-resolution)). Both `init --enable-only` and bare `init`,
+including a re-run with nothing to change, say how many shared-store events carry this directory's
+workspace and name that store. They print an `AGENTMONITORS_DB=... events list --session <id>
+--socket <shared socket> --workspace <dir>` command for up to three sessions that hold such events
+or, when no session does, an `AGENTMONITORS_DB=... events list --socket <shared socket>
+--workspace <dir>` command. Naming the shared daemon's socket keeps the command off the project's
+own daemon, so it reads the shared store whether or not either daemon is running. The one guard it
+relaxes: with `AGENTMONITORS_DB` naming the shared store and the workspace's daemon using another,
+`events list` reads the store even while that daemon answers. Events are not migrated.
 
 **Running daemon:** when a daemon started before the project was enabled still observes this
 workspace on the global socket, the bootstrap prints a warning naming its pid and the exact
@@ -1197,8 +1252,8 @@ The monitor takes newer input on its next tick unless other retained work is sti
 The suggested `monitor explain` (and, for an unknown outcome, `doctor`) runs verbatim from the
 directory the repair ran in, quoted and scoped the way `doctor` scopes its remediation commands:
 an argument that is not shell-safe is single-quoted, and when `--workspace` names another directory
-than the current one the command carries `--workspace <path>` and that workspace's own definitions
-(`--dir <workspace>/.claude/monitors` for `explain`; `doctor` reads them by default).
+than the current one the command carries `--workspace <path>`, which both commands take to mean that
+workspace's own definitions; `--dir <path>` is carried only when the definitions are elsewhere.
 
 JSON/TOON output is `{ action: "rearm"|"skip", outcome:
 "rearmed"|"skipped"|"verify-artifact-cleanup", monitorId, workspacePath, via: "daemon"|"in-process",
@@ -1216,7 +1271,7 @@ This is the current behavior. For example:
 
 ```sh
 agentmonitors monitor retry rearm --workspace /work/project -- -watcher 01K000000000000000000000000
-agentmonitors monitor explain --workspace /work/project --dir /work/project/.claude/monitors -- -watcher
+agentmonitors monitor explain --workspace /work/project -- -watcher
 agentmonitors monitor history --workspace /work/project -- -watcher
 ```
 
@@ -1560,7 +1615,7 @@ agentmonitors daemon status [options]
 | `--format <format>` | choices | `text`           | `text`, `json`                         |
 
 No `--workspace` flag: like `hook claim`/`events list`, the socket resolution below is workspace-aware
-via `CLAUDE_PROJECT_DIR`/the process cwd, not an explicit flag (issue #335 — previously `daemon
+via `CLAUDE_PROJECT_DIR`/the [default workspace](#default-workspace-_current_-issue-903), not an explicit flag (issue #335 — previously `daemon
 status` used only `--socket`/the bare global default, so it could disagree with `doctor`/`session
 list` about a workspace-scoped daemon they could already see). If the daemon is reachable (socket
 `ping` succeeds, resolved via `resolveManualDaemonSocketPath()` the same way `doctor` resolves it),
@@ -1580,6 +1635,7 @@ fallback, which has no OS process or reap window of its own to report):
 ```
 Daemon running: yes|no
 Socket: <path>
+Workspace: <daemon's>[ (not this workspace: <current>)]
 Pid: <n>
 Sessions: <n>
 Active sessions: <n>
@@ -1611,9 +1667,18 @@ update it.
   "suspendedSessions": <number>,
   "dormantSessions": <number>,
   "events": <number>,
-  "reapAfterMs": <number>
+  "reapAfterMs": <number>,
+  "workspacePath": "<string>",
+  "currentWorkspacePath": "<string>",
+  "servesCurrentWorkspace": <boolean>
 }
 ```
+
+`workspacePath` is the workspace the answering daemon observes for, `currentWorkspacePath` the one
+this command resolved, and `servesCurrentWorkspace` whether they are the same directory (issue
+#903). Directories that are not enabled share one daemon, so the two can differ. A daemon too old
+to report its workspace omits `workspacePath` and `servesCurrentWorkspace`, and the text line says
+it is unknown.
 
 `pid` (the OS process answering) and `reapAfterMs` (the `--reap-after-ms` this daemon is actually
 running with; `0` = disabled) are additions from issue #389 review findings 1/4: `daemon run
@@ -1632,7 +1697,7 @@ agentmonitors daemon stop [--socket <path>]
 | ----------------- | ------ | ---------------- | -------------------------------------- |
 | `--socket <path>` | string | resolved default | Unix domain socket path for the daemon |
 
-Resolves the socket the same workspace-aware way `daemon status` does (issue #335). Sends a `stop` message to the daemon over the socket. Prints `AgentMon daemon stopping.` on success.
+Resolves the socket the same workspace-aware way `daemon status` does (issue #335). Sends a `stop` message to the daemon over the socket. Prints `AgentMon daemon stopping.` on success, followed by the `Workspace:` line of `daemon status` (§9.3), (issue #903). Without `--socket`, it refuses to stop a daemon that serves another workspace: it names that workspace and the `--socket` command that stops it, and exits 1 with the daemon still running. A daemon that reports no workspace, or that does not answer `status`, is stopped as before.
 
 When nothing listens there (no socket file, or one left by a dead daemon) it prints
 `No daemon running.` and exits 0. Without `--socket`, in an enabled workspace it also warns about a
@@ -1653,15 +1718,15 @@ running. Any other error goes to stderr with exit 1.
 agentmonitors session open --host-session-id <id> [options]
 ```
 
-| Flag                       | Type              | Default                   | Description                                                                                                                                                                                                                                                      |
-| -------------------------- | ----------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--host-session-id <id>`   | string (required) | —                         | Host session id from the integrating runtime                                                                                                                                                                                                                     |
-| `--workspace <path>`       | string            | current working directory | Workspace path for the session; resolved to an absolute path (`path.resolve()`) the same way `doctor`/`daemon once`/`daemon run` resolve theirs (issue #335), so a relative or trailing-slash value cannot silently fail `doctor`'s exact-string workspace match |
-| `--socket <path>`          | string            | resolved default          | Unix domain socket path                                                                                                                                                                                                                                          |
-| `--agent-identity <id>`    | string            | —                         | Explicit AgentMon agent identity                                                                                                                                                                                                                                 |
-| `--hook-state-path <path>` | string            | —                         | Override hook-state file path                                                                                                                                                                                                                                    |
-| `--role <role>`            | choices           | `lead`                    | `lead`, `subagent`                                                                                                                                                                                                                                               |
-| `--format <format>`        | choices           | `text`                    | `text`, `json`, `id`                                                                                                                                                                                                                                             |
+| Flag                       | Type              | Default                    | Description                                                                                                                                                                                                                                                      |
+| -------------------------- | ----------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--host-session-id <id>`   | string (required) | —                          | Host session id from the integrating runtime                                                                                                                                                                                                                     |
+| `--workspace <path>`       | string            | the default workspace (§1) | Workspace path for the session; resolved to an absolute path (`path.resolve()`) the same way `doctor`/`daemon once`/`daemon run` resolve theirs (issue #335), so a relative or trailing-slash value cannot silently fail `doctor`'s exact-string workspace match |
+| `--socket <path>`          | string            | resolved default           | Unix domain socket path                                                                                                                                                                                                                                          |
+| `--agent-identity <id>`    | string            | —                          | Explicit AgentMon agent identity                                                                                                                                                                                                                                 |
+| `--hook-state-path <path>` | string            | —                          | Override hook-state file path                                                                                                                                                                                                                                    |
+| `--role <role>`            | choices           | `lead`                     | `lead`, `subagent`                                                                                                                                                                                                                                               |
+| `--format <format>`        | choices           | `text`                     | `text`, `json`, `id`                                                                                                                                                                                                                                             |
 
 Calls `claudeCodeAdapter.createSessionInput()` before sending to the daemon (`session.open` IPC method). With no daemon accepting the connection, the same input opens (or resumes) the session in the workspace's persisted store, so the next `daemon once` projects into it. The open is an explicit registration at the current time, so it reopens a session whose recorded end is earlier ([002 §6.1](./002-runtime-delivery.md#61-session-identity)); the JSON record carries `endedAt` while a session is ended.
 
@@ -1699,12 +1764,12 @@ AGENTMON_SESSION_ID=$(agentmonitors session open --host-session-id "$HOST_ID" --
 agentmonitors session close <sessionId> [options]
 ```
 
-| Argument / Flag      | Type                  | Default                                               | Description                                                              |
-| -------------------- | --------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
-| `<sessionId>`        | positional (required) | —                                                     | AgentMon session id                                                      |
-| `--socket <path>`    | string                | resolved default                                      | Unix domain socket path                                                  |
-| `--workspace <path>` | string                | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store holds the session (issue #802) |
-| `--format <format>`  | choices               | `text`                                                | `text`, `json`                                                           |
+| Argument / Flag      | Type                  | Default                                                | Description                                                              |
+| -------------------- | --------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `<sessionId>`        | positional (required) | —                                                      | AgentMon session id                                                      |
+| `--socket <path>`    | string                | resolved default                                       | Unix domain socket path                                                  |
+| `--workspace <path>` | string                | `$CLAUDE_PROJECT_DIR`, else the default workspace (§1) | Workspace whose daemon or persisted store holds the session (issue #802) |
+| `--format <format>`  | choices               | `text`                                                 | `text`, `json`                                                           |
 
 Marks the session dormant (`session.close` IPC method).
 
@@ -1718,11 +1783,11 @@ Marks the session dormant (`session.close` IPC method).
 agentmonitors session list [options]
 ```
 
-| Flag                 | Type    | Default                                               | Description                                                    |
-| -------------------- | ------- | ----------------------------------------------------- | -------------------------------------------------------------- |
-| `--socket <path>`    | string  | resolved default                                      | Unix domain socket path                                        |
-| `--workspace <path>` | string  | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store to read (issue #802) |
-| `--format <format>`  | choices | `text`                                                | `text`, `json`                                                 |
+| Flag                 | Type    | Default                                                | Description                                                    |
+| -------------------- | ------- | ------------------------------------------------------ | -------------------------------------------------------------- |
+| `--socket <path>`    | string  | resolved default                                       | Unix domain socket path                                        |
+| `--workspace <path>` | string  | `$CLAUDE_PROJECT_DIR`, else the default workspace (§1) | Workspace whose daemon or persisted store to read (issue #802) |
+| `--format <format>`  | choices | `text`                                                 | `text`, `json`                                                 |
 
 **Text output:** one line per session: `<id>  <status>  <agentIdentity>  <workspacePath | "(global)">`, then `  host pid <n>` or `  host unknown` when a hook recorded evidence, then for a suspended session `  suspended since <ISO time>, expires <ISO time>` (002 §6.3). `<status>` is `active`, `suspended` or `dormant`.
 
@@ -1865,20 +1930,20 @@ with `Session not found: <value>` on stderr, on both the daemon and the no-daemo
 session with no events still lists `[]` and exits 0. (A bare `events ack` with no daemon reachable
 is refused for the missing `--event-ids` before the session is looked up.)
 
-| Flag                  | Type                | Default                                               | Description                                                                          |
-| --------------------- | ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `--session <id>`      | string              | —                                                     | AgentMon session id; selects the session listing                                     |
-| `--socket <path>`     | string              | resolved default                                      | Unix domain socket path                                                              |
-| `--workspace <path>`  | string              | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace to list, or whose daemon or persisted store holds the session (issue #802) |
-| `--monitor <id>`      | string              | —                                                     | Filter by monitor id                                                                 |
-| `--urgency <urgency>` | choices             | —                                                     | `low`, `normal`, `high`                                                              |
-| `--tag <tag>`         | string (repeatable) | `[]`                                                  | Filter by tag; may be specified multiple times                                       |
-| `--scope <pairs>`     | string              | —                                                     | Scope filters as `key=value,key2=value2`                                             |
-| `--since <iso>`       | string              | —                                                     | Only events created after this ISO-8601 date or date-time                            |
-| `--limit <n>`         | positive integer    | —                                                     | Only the newest `n` matching events                                                  |
-| `--unread`            | boolean flag        | —                                                     | Only unread events (unacknowledged — see note below); requires `--session`           |
-| `--since-baseline`    | boolean flag        | —                                                     | Only events since the session baseline; requires `--session`                         |
-| `--format <format>`   | choices             | auto (see §1)                                         | `toon`, `json`, `text`, `id`                                                         |
+| Flag                  | Type                | Default                                                | Description                                                                          |
+| --------------------- | ------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| `--session <id>`      | string              | —                                                      | AgentMon session id; selects the session listing                                     |
+| `--socket <path>`     | string              | resolved default                                       | Unix domain socket path                                                              |
+| `--workspace <path>`  | string              | `$CLAUDE_PROJECT_DIR`, else the default workspace (§1) | Workspace to list, or whose daemon or persisted store holds the session (issue #802) |
+| `--monitor <id>`      | string              | —                                                      | Filter by monitor id                                                                 |
+| `--urgency <urgency>` | choices             | —                                                      | `low`, `normal`, `high`                                                              |
+| `--tag <tag>`         | string (repeatable) | `[]`                                                   | Filter by tag; may be specified multiple times                                       |
+| `--scope <pairs>`     | string              | —                                                      | Scope filters as `key=value,key2=value2`                                             |
+| `--since <iso>`       | string              | —                                                      | Only events created after this ISO-8601 date or date-time                            |
+| `--limit <n>`         | positive integer    | —                                                      | Only the newest `n` matching events                                                  |
+| `--unread`            | boolean flag        | —                                                      | Only unread events (unacknowledged — see note below); requires `--session`           |
+| `--since-baseline`    | boolean flag        | —                                                      | Only events since the session baseline; requires `--session`                         |
+| `--format <format>`   | choices             | auto (see §1)                                          | `toon`, `json`, `text`, `id`                                                         |
 
 `--since` is exclusive of the given instant. A date alone is UTC midnight; a date-time with no zone
 is local time. An unparseable `--since`, a `--limit` that is not a positive whole number, or
@@ -1990,12 +2055,12 @@ list. Malformed cells never match `--tag`.
 agentmonitors events ack --session <id> [options]
 ```
 
-| Flag                 | Type              | Default                                               | Description                                                              |
-| -------------------- | ----------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
-| `--session <id>`     | string (required) | —                                                     | AgentMon session id                                                      |
-| `--socket <path>`    | string            | resolved default                                      | Unix domain socket path                                                  |
-| `--workspace <path>` | string            | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store holds the session (issue #802) |
-| `--event-ids <ids>`  | string            | —                                                     | Comma-separated event ids; omit to ack all unread                        |
+| Flag                 | Type              | Default                                                | Description                                                              |
+| -------------------- | ----------------- | ------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `--session <id>`     | string (required) | —                                                      | AgentMon session id                                                      |
+| `--socket <path>`    | string            | resolved default                                       | Unix domain socket path                                                  |
+| `--workspace <path>` | string            | `$CLAUDE_PROJECT_DIR`, else the default workspace (§1) | Workspace whose daemon or persisted store holds the session (issue #802) |
+| `--event-ids <ids>`  | string            | —                                                      | Comma-separated event ids; omit to ack all unread                        |
 
 On success prints `Acknowledged <n> events.` (`1 event.` for one), where `<n>` counts events that
 were unread until this command; an already-acknowledged id is accepted and not counted. A daemon
@@ -2733,14 +2798,15 @@ A valid monitor with no observation history and no other finding is `idle` when 
 running and no lead session is active: the detail starts `pending first observation (no daemon is running)` and the remediation
 says nothing is wrong yet and how to get the first observation. A pending monitor
 with zero-match globs or a shell-syntax argv is `warn` instead, with its detail prefixed by that
-`Warning:` note. With a daemon running it is `fail`
+`Warning:` note. A running daemon that serves another workspace counts as none here, and the detail
+says so. With this workspace's daemon running it is `fail`
 (`never observed`), and likewise with an active lead session and no daemon. A pending monitor alone never makes `doctor` exit 1.
 
 **Verdict and legend (text output, issue #841).** The report ends with three lines: a legend
 explaining `✓` passed, `✗` failed, `◇` idle or pending, `○` skipped and `!` warning or delivery problem; the
 `Summary:` counts; and one `Verdict:` line, which is the last line. `Verdict: ✗ Problems found: …`
 names the failed checks and agrees with exit 1. Otherwise it starts `Verdict: ✓` and says, in this
-order of precedence: nothing is being monitored because no daemon is running; nothing is being
+order of precedence: nothing is being monitored because no daemon is running, or because the running one serves another workspace; nothing is being
 delivered because no agent session is open; delivery is not active yet; or `Healthy: no checks
 failed.` It adds `Review the warnings above.` only when a check has `warn` status; an environment
 finding or a delivery problem line does not add it. JSON output has no verdict line.
@@ -2749,6 +2815,10 @@ Both forms of the line name, with a reason each, every valid monitor that may ne
 #906): its `file-fingerprint` globs match no files, its `incoming-changes` paths draw a paths warning, its `command-poll` argv looks like shell syntax
 (the same check as `validate`), or its source reports a problem with its latest run (such as a
 failing command).
+
+`daemon-reachable` names the workspace the answering daemon serves. When that is another
+workspace, the daemon does not watch this one: the check says so and is `idle` with no active lead
+session, `fail` with one (issue #903).
 
 With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. With no
 active lead, the delivery verdict is `idle` unless registry inspection or the final recipient

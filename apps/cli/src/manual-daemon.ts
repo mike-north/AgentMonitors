@@ -10,6 +10,7 @@ import { reportError } from './output.js';
 import { StoreFallbackRefusedError } from './manual-store-fallback.js';
 import { readLocalState } from './local-state.js';
 import { workspacePaths } from './workspace-paths.js';
+import { findWorkspaceRoot } from './workspace-resolution.js';
 
 // Names `agentmonitors doctor` alongside the daemon-run fix-it command (issue
 // #331): a bare "no daemon" message doesn't say whether anything else is
@@ -43,7 +44,7 @@ export function resolveManualDaemonSocketPath(
   if (process.env['AGENTMONITORS_SOCKET']) return undefined;
 
   const workspace =
-    workspacePath ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd();
+    workspacePath ?? process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot();
   const state = readLocalState(workspace);
   if (state.enabled) {
     return resolveSocketPath(state.socket ?? workspacePaths(workspace).socket);

@@ -51,6 +51,10 @@ import {
   listObservationHistoryInProcess,
   UnconfirmedWorkspaceScopeError,
 } from '../runtime-client.js';
+import {
+  defaultMonitorsDir,
+  findWorkspaceRoot,
+} from '../workspace-resolution.js';
 
 /**
  * Banner shown when `monitor explain` / `monitor history` fall back to reading
@@ -771,8 +775,7 @@ monitorTestCommand
   .argument('<monitorId>', 'Monitor id to diagnose')
   .option(
     '--dir <path>',
-    'Directory containing monitor definitions',
-    '.claude/monitors',
+    'Directory containing monitor definitions (default: .claude/monitors)',
   )
   .option('--workspace <path>', 'Workspace path used by the daemon')
   .option('--socket <path>', 'Unix domain socket path for the daemon')
@@ -798,7 +801,7 @@ monitorTestCommand
     async (
       monitorId: string,
       options: {
-        dir: string;
+        dir?: string;
         workspace?: string;
         socket?: string;
         historyLimit: IntegerOptionInput;
@@ -830,8 +833,12 @@ monitorTestCommand
         return;
       }
       const { historyLimit, eventLimit } = limits.values;
-      const monitorsDir = path.resolve(options.dir);
-      const workspacePath = path.resolve(options.workspace ?? process.cwd());
+      const monitorsDir = path.resolve(
+        options.dir ?? defaultMonitorsDir(options.workspace),
+      );
+      const workspacePath = path.resolve(
+        options.workspace ?? findWorkspaceRoot(),
+      );
       // Auto-discover the SAME per-workspace socket `doctor`/`daemon
       // status`/`session open` use (issue #374) — previously this fell back to
       // the bare global default, so a live daemon booted for this workspace
@@ -1060,7 +1067,9 @@ const monitorHistoryCommand = monitorTestCommand
       // explicitly. Reuses `--workspace` (defaulting to cwd, same as
       // `doctor`'s default) when given — the workspace whose history you asked
       // for is also the daemon you want to reach.
-      const socketWorkspace = path.resolve(options.workspace ?? process.cwd());
+      const socketWorkspace = path.resolve(
+        options.workspace ?? findWorkspaceRoot(),
+      );
       const socketPath = resolveManualDaemonSocketPath(
         options.socket,
         socketWorkspace,

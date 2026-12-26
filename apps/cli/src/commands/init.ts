@@ -11,6 +11,8 @@ import { readLocalState } from '../local-state.js';
 import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
 import { validateCommand } from './validate.js';
+import { describeSharedStoreEvents } from '../shared-store-report.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
 import {
   describePreEnableDaemon,
   findPreEnableDaemon,
@@ -1459,6 +1461,8 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     !codexChanged &&
     monitor.kind !== 'created';
 
+  const earlierEvents = describeSharedStoreEvents(cwd);
+
   if (nothingChanged) {
     console.log(
       'AgentMon is already set up in this project — nothing to change.',
@@ -1469,6 +1473,7 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
       `\nAdd another monitor with:  agentmonitors init <name> --type <type>`,
     );
     console.log('Check overall health any time:  agentmonitors doctor');
+    if (earlierEvents.length > 0) console.log(`\n${earlierEvents.join('\n')}`);
     printHostGuidance(cwd, options.host);
     return;
   }
@@ -1501,6 +1506,8 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     console.log(`\nValidating ${options.dir}:`);
     await validateCommand.parseAsync([options.dir], { from: 'user' });
   }
+
+  if (earlierEvents.length > 0) console.log(`\n${earlierEvents.join('\n')}`);
 
   console.log('\nWhat happens next');
   if (options.host === 'codex') {
@@ -1738,9 +1745,9 @@ export const initCommand = new Command('init')
         // needs `--manual`.
         const manualFlag =
           options.type === 'file-fingerprint' ? '' : ' --manual';
-        // `verify` checks the current directory's workspace, and fails there
+        // `verify` checks the workspace it finds from here, and fails there
         // until it is enabled.
-        const enableFirst = readLocalState(process.cwd()).enabled
+        const enableFirst = readLocalState(findWorkspaceRoot()).enabled
           ? ''
           : 'Enable this workspace first:   agentmonitors init --enable-only\n';
         console.log(

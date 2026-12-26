@@ -36,6 +36,7 @@ import {
   skipRetryClient,
   skipRetryInProcess,
 } from '../runtime-client.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
 
 /** Shown when a repair was applied to the persisted store because no daemon answered. */
 const NO_DAEMON_NOTICE =
@@ -120,7 +121,7 @@ async function runRepair(
 ): Promise<void> {
   const format = resolveFormat(options.format);
   const json = format === 'json';
-  const workspacePath = path.resolve(options.workspace ?? process.cwd());
+  const workspacePath = path.resolve(options.workspace ?? findWorkspaceRoot());
   // The same per-workspace socket `monitor explain`/`doctor` resolve.
   const socketPath = resolveManualDaemonSocketPath(
     options.socket,

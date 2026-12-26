@@ -801,6 +801,9 @@ export const daemonMethods = {
         daemonDataRoot: dataRoot,
         ...(daemonBinary ? { daemonBinary } : {}),
         ...(dbPath ? { daemonDbPath: dbPath } : {}),
+        ...(observationLoop
+          ? { daemonWorkspacePath: observationLoop.workspacePath }
+          : {}),
       };
       if (!codexDeliveryStatus) return { ...report, ...daemonEnvironment };
       return {

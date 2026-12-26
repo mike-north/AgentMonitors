@@ -93,6 +93,7 @@ import {
   readTransportHeartbeatsResult,
 } from '../transport-heartbeat.js';
 import { channelRouteOf } from '../transport-health.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
 
 /**
  * Append the failure stage for a mid-run daemon crash. It names the stage that
@@ -1733,8 +1734,7 @@ export const verifyCommand = new Command('verify')
   )
   .option(
     '--workspace <path>',
-    'Workspace path (defaults to the current working directory)',
-    process.cwd(),
+    'Workspace path (defaults to the enclosing project of the current directory)',
   )
   .option(
     '--manual',
@@ -1763,7 +1763,7 @@ export const verifyCommand = new Command('verify')
       monitorArg: string | undefined,
       options: {
         dir?: string;
-        workspace: string;
+        workspace?: string;
         manual?: boolean;
         triggerCmd?: string;
         useWorkspaceDaemon?: boolean;
@@ -1790,7 +1790,7 @@ export const verifyCommand = new Command('verify')
         }
         overrideMs = timeout.values.timeoutMs;
       }
-      const workspace = path.resolve(options.workspace);
+      const workspace = path.resolve(options.workspace ?? findWorkspaceRoot());
       const monitorsDir = options.dir
         ? path.resolve(options.dir)
         : path.join(workspace, '.claude', 'monitors');

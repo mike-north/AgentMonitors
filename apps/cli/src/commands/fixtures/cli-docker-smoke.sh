@@ -257,7 +257,9 @@ phase "hook-claim"
 CLAIM_URGENCY="$(node -e "const { execFileSync } = require('node:child_process'); const out = execFileSync('node',['apps/cli/dist/index.cjs','hook','claim','--session',process.env.SESSION_ID,'--lifecycle','turn-interruptible','--format','json'],{encoding:'utf8'}); const parsed = JSON.parse(out); process.stdout.write(parsed.urgency)")"
 
 phase "daemon-stop"
-node apps/cli/dist/index.cjs daemon stop >/tmp/stop.txt
+# The daemon serves /tmp/workspace and this shell is in /tmp/repo, so name its
+# socket: a bare `daemon stop` refuses another workspace's daemon (005 §9.4).
+node apps/cli/dist/index.cjs daemon stop --socket "$AGENTMONITORS_SOCKET" >/tmp/stop.txt
 wait "$DAEMON_PID"
 
 echo "CLAUDE_VERSION=$CLAUDE_VERSION"

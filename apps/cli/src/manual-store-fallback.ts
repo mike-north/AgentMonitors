@@ -18,7 +18,9 @@
  *   that daemon down the command keeps the no-daemon diagnostic.
  * - When the contacted socket is not the workspace's own, the workspace's own
  *   socket is probed first, and a daemon answering there refuses the store
- *   path.
+ *   path. That does not apply when `AGENTMONITORS_DB` names the shared store
+ *   and an enabled workspace's daemon has a store of its own: nothing is behind
+ *   that daemon (the command `init` prints for events recorded before).
  *
  * Neither guard can see a daemon bound to some other socket over the same
  * database, nor one that starts between the probe and the write. So the
@@ -27,6 +29,8 @@
  * is refused on the store path by its caller.
  */
 import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { AgentMonitorRuntime } from '@agentmonitors/core';
 import {
   DaemonConnectionError,
@@ -36,7 +40,7 @@ import {
 import { readLocalState } from './local-state.js';
 import { createRuntime } from './runtime.js';
 import { resolveWorkspaceDbPath } from './workspace-db-path.js';
-import { workspacePaths } from './workspace-paths.js';
+import { resolvePathIdentity, workspacePaths } from './workspace-paths.js';
 
 /** Where a manual command was answered: the live daemon, or the store directly. @internal */
 export type ManualCommandVia = 'daemon' | 'in-process';
@@ -81,6 +85,25 @@ function workspaceOwnSocket(workspacePath: string): string {
     : resolveSocketPath();
 }
 
+/** Whether the caller reads the shared store, not the enabled workspace's own. */
+function readsSharedStoreBesideOwn(workspacePath: string): boolean {
+  const override = process.env['AGENTMONITORS_DB'];
+  const state = readLocalState(workspacePath);
+  if (!override || !state.enabled) return false;
+  const shared = path.join(
+    os.homedir(),
+    '.local',
+    'share',
+    'agentmonitors',
+    'inbox.db',
+  );
+  return (
+    resolvePathIdentity(override) === resolvePathIdentity(shared) &&
+    resolvePathIdentity(state.db ?? workspacePaths(workspacePath).db) !==
+      resolvePathIdentity(shared)
+  );
+}
+
 /**
  * Run `viaDaemon`; if no daemon accepted the connection, run `inProcess`
  * against the workspace's persisted store and announce that on stderr.
@@ -110,7 +133,11 @@ export async function withInProcessStoreFallback<T>(
       Boolean(process.env['AGENTMONITORS_SOCKET']);
     if (socketNamed && !target.explicitWorkspace) throw error;
     const ownSocket = workspaceOwnSocket(target.workspacePath);
-    if (error.socketPath !== ownSocket && (await daemonAvailable(ownSocket))) {
+    if (
+      error.socketPath !== ownSocket &&
+      !readsSharedStoreBesideOwn(target.workspacePath) &&
+      (await daemonAvailable(ownSocket))
+    ) {
       throw new StoreFallbackRefusedError(
         `No daemon answered at ${error.socketPath ?? 'the requested socket'}, but a daemon is running for workspace ${target.workspacePath} at ${ownSocket}. Not using the persisted store behind it; run the command against that daemon (omit --socket).`,
         { cause: error },

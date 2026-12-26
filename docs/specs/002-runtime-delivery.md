@@ -3813,6 +3813,10 @@ and `describeIdleReap` in `apps/cli/src/reap-decision.test.ts`.
 - A channel-only exemption **never sets** the reaper's `hasSeenSession` flag — only an actually-open session does. `hasSeenSession` specifically gates the boot-grace window (`max(reapAfterMs, bootGraceMs)`); a channel can attach before any session has registered, and if it detaches cleanly before one ever does, the boot-grace window must still apply on the next reap check rather than falling through to the shorter post-session `reapAfterMs`.
 - The reaper reads the registry whenever reaping is enabled, including while sessions are active, to retain observed channel evidence for the subsequent idle period. It skips the scan when reaping is disabled (`--reap-after-ms 0`). The pure `shouldReap` decision ([`apps/cli/src/reap-decision.ts`](../../apps/cli/src/reap-decision.ts)) receives both attachment and the protection deadline. `apps/cli/src/commands/daemon-reaper-lease.integration.test.ts` covers the daemon lifetime behavior.
 
+**Default workspace (_current_, issue #903):** a manual command with no explicit workspace finds it
+from the current directory as [005 §1](./005-cli-reference.md#default-workspace-_current_-issue-903)
+states. The `status` reply carries the `workspacePath` the daemon observes for.
+
 **Per-workspace isolation:** socket and db paths are derived from the workspace path via `workspacePaths()` in `apps/cli/src/workspace-paths.ts`, which hashes `resolve(workspacePath)` (SHA-256, first 16 hex chars) under `<dataRoot>/agentmonitors/workspaces/<hash>/`, where `<dataRoot>` is `XDG_DATA_HOME` when set and not empty, else `~/.local/share` (_current_, issue #872: the XDG Base Directory specification treats an empty value as unset). Two sessions in the same repo share one daemon; two distinct repos get isolated daemons. This applies **regardless of how the daemon was started**: both `session start`'s lazy boot and a _directly_-invoked `agentmonitors daemon run`/`daemon once` — with no `--socket`/`AGENTMONITORS_DB`/`AGENTMONITORS_SOCKET` overrides — resolve to the same per-workspace paths for an enabled workspace (`resolveWorkspaceDbPath()` in `apps/cli/src/workspace-db-path.ts`, and the equivalent socket fallback in `resolveManualDaemonSocketPath()`). Prior to issue #335, only the lazy-boot path applied this convention; a directly-invoked `daemon run` (the Getting Started guide's own documented usage) silently bound to the bare global default instead, so `doctor` — which always assumed the per-workspace convention — read an empty, unrelated database and disagreed with `session list`/`daemon status` about whether a lead session existed, despite all three describing the exact same live daemon.
 
 **Lazy boot and recovery (_current_, issue #536):** `session start` and the delivery hooks share one
@@ -4599,6 +4603,10 @@ restart makes both events available through `events list --unread`. Acknowledgin
 session's projections.
 
 Verified by `cli.integration.test.ts` — "catches up on events emitted while dormant after a daemon restart".
+
+Enabling a workspace changes which database it uses. Events and session projections recorded before
+that stay in the shared database and are not migrated; `init` reports them and how to read them
+([005 §2](./005-cli-reference.md#bootstrap-form-init)).
 
 ## 13. Example Flows
 
