@@ -48,6 +48,7 @@ await events.run();
 - **Order:** events with the same key are handled one at a time, in order. Other keys are not held up.
 - **State and timers:** a step can return `state` and `wakeAt`. It gets the state back next time, and runs
   again at that time without a new event. Call `run()` at `nextRunAt()`.
+- **Pacing:** `pace()` is a ready-made step that debounces, throttles or rolls up events by key.
 - **Failures:** a failed event is retried with growing delays, 8 attempts by default. After that its key
   stays blocked until you call `retry` or `skip`. See `blocked()`.
 - **Your transactions:** `append` inside a transaction you opened commits or rolls back with it. Don't keep

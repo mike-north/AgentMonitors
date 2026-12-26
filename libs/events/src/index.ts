@@ -1,5 +1,15 @@
 export { openEvents } from './events.js';
 export {
+  advancePace,
+  pace,
+  type PaceArrival,
+  type PaceOptions,
+  type PaceResult,
+  type PaceState,
+  type PaceStepOptions,
+  type Pacing,
+} from './pace.js';
+export {
   EventConflictError,
   EventDataError,
   type AppendResult,

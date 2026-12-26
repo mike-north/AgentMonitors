@@ -219,7 +219,7 @@ export function changeDetectionCollectionError(
  * ships the full IANA database, so this does not depend on a hardcoded list.
  * Shared between authoring-time validation ({@link invalidTimezoneError}, the
  * `rollup` notify schema in `monitor-schema.ts`) and the runtime defensive check
- * in `service.ts` (`scheduleForMonitor`, `dispatchRollup`) so both use IDENTICAL
+ * in `service.ts` (`scheduleForMonitor`, `rollupWindowOpens`) so both use IDENTICAL
  * validity semantics (issue #297).
  */
 export function isValidIanaTimeZone(timeZone: string): boolean {

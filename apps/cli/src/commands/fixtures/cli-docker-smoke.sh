@@ -134,6 +134,9 @@ CLAUDE_VERSION="$(claude --version | head -n 1)"
 
 phase "pnpm-install"
 run_logged pnpm install
+# Core imports the events package, so it must be built first.
+phase "build-events"
+run_logged pnpm --filter @agentmonitors/events build
 phase "build-core"
 run_logged pnpm --filter @agentmonitors/core build
 phase "build-source-file-fingerprint"
@@ -177,7 +180,7 @@ DAEMON_PID=$!
 phase "daemon-readiness-wait"
 # The previous fixed 10s budget (100 * 0.1s) lost this race under CI load
 # (issue #509): by this point the container has already run apt-get, a
-# global npm install, a full `pnpm install`, and 7 package builds, all on a
+# global npm install, a full `pnpm install`, and 8 package builds, all on a
 # 2-core hosted runner — the daemon's own process start can be meaningfully
 # delayed by that CPU pressure. 60s is generous headroom over the ~15s used
 # by comparable in-process readiness waits elsewhere in this codebase

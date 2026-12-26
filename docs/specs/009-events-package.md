@@ -4,7 +4,7 @@
 > **Covers:** the standalone `@agentmonitors/events` package: recording events, reactions, ordering,
 > retries, retention, and how core will adopt it
 
-Rules in §2–§7 are _current_ and describe the package. §8 is _target_.
+Rules in §2–§7 are _current_ and describe the package, except where marked. §8 is partly _target_.
 
 ## 1. Purpose and boundary
 
@@ -79,6 +79,28 @@ A handoff starts something outside the database, after the event has committed.
   When the lease ends without an outcome, the attempt is lost and the event is tried again. `run()` stops
   waiting for it then, but cannot stop the function itself.
 
+### 4.3 Pacing
+
+`pace({ to, pacing })` is a ready-made step. The caller chooses the pacing of each event, and the step
+records the event on the topic `to`, with the same key and data, when it goes out. `advancePace` is the
+same decision without storage. Core uses it (§8).
+
+| Pacing      | The event goes out                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------ |
+| `immediate` | Now                                                                                        |
+| `debounce`  | With everything held, once `ms` pass without another one                                   |
+| `throttle`  | Now, unless one went out less than `ms` ago. Then it is dropped for good, never sent later |
+| `rollup`    | With everything held, at the time the caller gives                                         |
+
+- One key holds one batch, in arrival order. An event that goes out now **MUST** first send the batch.
+- An event can ask to flush: if a batch is held, the batch and the event go out now.
+- A batch whose time has passed goes out before a new event is considered.
+- A batch and a quiet time are the step's state, so they survive a restart.
+- When the clock has moved back, a quiet time keeps its remaining length.
+- _Target:_ a batch does not yet do the same. It waits for its saved time, late but not lost. Core
+  caps its own deadlines ([002 §2.1](./002-runtime-delivery.md)). The step needs the same before core's
+  held batches move onto it.
+
 ## 5. Failures
 
 - A failure is retried with a delay that doubles from 1 second up to 5 minutes, for at most 8 attempts.
@@ -112,11 +134,16 @@ with them and the last one finished before the given time. A pruned event's dedu
 `forget` removes a reaction with its state and its unhandled events. Like registering, it is refused inside
 an open transaction.
 
-**Verification for §2–§7:** `libs/events/src/events.test.ts` covers each rule. `libs/events/src/crash.test.ts`
+**Verification for §2–§7:** `libs/events/src/events.test.ts` covers each rule, and
+`libs/events/src/pace.test.ts` covers §4.3. `libs/events/src/crash.test.ts`
 kills a real process before and after every write of a pipeline with a source, a holding step, a recording
 step and a handoff, restarts it, and checks that each change is recorded once and handed off under one id.
 
-## 8. Core adoption (_target_)
+## 8. Core adoption (_partly current_)
+
+_Current:_ core decides debounce, throttle and rollup timing with `advancePace` (§4.3). It still keeps held
+batches in `monitor_state.notify_state`, in the same format, and runs the decision in its own admission
+transaction. Core's clock correction, cron windows and policy edits stay in core. The rest is _target_:
 
 Core will record each observation as an event in the transaction that saves its source's state. Pacing
 ([002 §4](./002-runtime-delivery.md)) and materialization with session projection

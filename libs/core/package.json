@@ -33,6 +33,7 @@
   },
   "license": "MIT",
   "dependencies": {
+    "@agentmonitors/events": "workspace:*",
     "@cfworker/json-schema": "^4.1.1",
     "better-sqlite3": "^13.0.3",
     "drizzle-orm": "^0.45.2",

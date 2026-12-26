@@ -23,7 +23,7 @@ Read top to bottom the first time; after that, jump to the doc that owns your co
 | [006 — Agent Integration & Delivery Transports](./006-agent-integration.md)                             | The adapter/transport seam, the hook-state transport, the Claude Code channel transport (target), availability/fallback, the multi-host adapter matrix (target)                      | Adding/changing how deliveries reach an agent (hooks, channels, new hosts)    |
 | [007 — Agent-Facing Interaction, Ephemeral Monitors & Observability](./007-agent-facing-interaction.md) | The agent → daemon direction (target): act-on-signal verbs (snapshot/diff/summary), agent-declared ephemeral monitors, the observability surface                                     | Adding/changing how an agent _acts on_ a pushed signal or _declares_ a watch  |
 | [008 — Reliability & Process Hygiene](./008-reliability-process-hygiene.md)                             | The containment boundary, spawned-process lifecycle bounds, restart sweep, identity-verified cleanup, abstention warnings, capability probe/reporting, power posture (mostly target) | Anything touching daemon/spawned-process lifecycle, cleanup, or containment   |
-| [009 — Events Package](./009-events-package.md)                                                         | The standalone event log and its reactions: recording, ordering, steps, handoffs, retries, retention                                                                                 | Changing `libs/events`; building something that reacts to events outside core |
+| [009 — Events Package](./009-events-package.md)                                                         | The standalone event log and its reactions: recording, ordering, steps, handoffs, pacing, retries, retention                                                                         | Changing `libs/events`; building something that reacts to events outside core |
 
 ## Normative vs supporting docs
 
@@ -58,7 +58,7 @@ The contract is implemented across a pnpm + Nx monorepo:
 
 - `libs/core` (`@agentmonitors/core`) — parser, schema, source registry, runtime, hook bridge,
   adapters, persistence. The published library and the home of most normative behavior.
-- `libs/events` (`@agentmonitors/events`) — the standalone event log. Core does not use it yet ([009 §8](./009-events-package.md)).
+- `libs/events` (`@agentmonitors/events`) — the standalone event log and pacing rules. Core uses the pacing ([009 §8](./009-events-package.md)).
 - `apps/cli` (`agentmonitors`) — the command surface and the daemon/IPC layer.
 - `plugins/source-*` — the four bundled observation sources (`file-fingerprint`, `api-poll`, `schedule`, `incoming-changes`).
 - `apps/website` — public docs (out of scope for this spec set).

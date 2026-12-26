@@ -453,7 +453,7 @@ describe('monitorFrontmatterSchema', () => {
 
     // Regression test for issue #297: an invalid IANA timezone must be rejected
     // at authoring time (`validate`/`parseMonitor`), before it can ever reach
-    // `dispatchRollup()`'s runtime `cronMatchesDate` call and throw.
+    // `rollupWindowOpens()`'s runtime `cronMatchesDate` call and throw.
     it('rejects a rollup monitor with an invalid IANA timezone', () => {
       const result = monitorFrontmatterSchema.safeParse({
         ...validMinimal,
