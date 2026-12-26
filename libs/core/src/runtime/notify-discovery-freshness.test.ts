@@ -13,6 +13,10 @@ import { AgentMonitorRuntime } from './service.js';
 import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 
+// One evaluation slot keeps a later monitor queued, with the definition its tick
+// discovered, while an earlier one waits. That is the race these tests control.
+vi.mock('./evaluation-limit.js', () => ({ maxConcurrentEvaluations: 1 }));
+
 /** Barriers suspend real source/Interpret work; no runtime or store method is replaced. */
 function deferred<T>() {
   let resolve!: (value: T) => void;

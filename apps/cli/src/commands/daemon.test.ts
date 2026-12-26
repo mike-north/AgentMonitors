@@ -16,6 +16,7 @@ import {
   waitForDetachedDaemonReady,
   waitForDetachIdentityProof,
 } from './daemon.js';
+import { tickGraceMs } from '../workspace-host.js';
 import { callDaemon, daemonAvailable } from '../daemon-ipc.js';
 import * as daemonIpc from '../daemon-ipc.js';
 import { daemonCommand } from './daemon.js';
@@ -167,6 +168,53 @@ it('logs the config diagnostic for an otherwise silent continuous tick', async (
     await callDaemon('stop', {}, { socketPath });
     await loop;
   }
+});
+
+/** One monitor that waits for its timeout keeps only its own tick open (002 §10.2, #884). */
+it('starts the next tick while an earlier one still waits for a slow source', async () => {
+  const root = tempDir();
+  const socketPath = path.join(root, 'daemon.sock');
+  const slow = Promise.withResolvers<undefined>();
+  const clean = {
+    evaluatedMonitors: [],
+    emittedEventIds: [],
+    erroredObservations: [],
+    skippedMonitors: [],
+  };
+  let ended = false;
+  const tick = vi
+    .spyOn(AgentMonitorRuntime.prototype, 'tick')
+    .mockResolvedValue(clean)
+    .mockImplementationOnce(async () => {
+      await slow.promise;
+      return clean;
+    });
+  vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const loop = runLoop(root, root, 20, socketPath, 0, ':memory:').then(() => {
+    ended = true;
+  });
+  try {
+    await vi.waitFor(
+      () => {
+        expect(tick.mock.calls.length).toBeGreaterThan(2);
+      },
+      { timeout: 4_000 },
+    );
+    await callDaemon('stop', {}, { socketPath });
+    // Shutdown still waits for the open tick, so nothing it commits is lost.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(ended).toBe(false);
+  } finally {
+    slow.resolve(undefined);
+    if (!ended) await callDaemon('stop', {}, { socketPath }).catch(() => null);
+    await loop;
+  }
+});
+
+it('waits longer than a healthy tick but less than a cron minute', () => {
+  expect(tickGraceMs(20)).toBe(1_000);
+  expect(tickGraceMs(3_000)).toBe(3_000);
+  expect(tickGraceMs(30_000)).toBe(5_000);
 });
 
 // ---------------------------------------------------------------------------

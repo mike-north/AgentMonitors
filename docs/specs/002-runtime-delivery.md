@@ -1073,6 +1073,27 @@ last acquisition plus the effective cadence. Sources with `watch()` pace their o
 pulls (§2.3) and are not limited. Covered by `monitor-cadence.test.ts` and
 `apps/cli/src/commands/daemon-lifecycle.integration.test.ts`.
 
+#### Independent evaluation (_current_)
+
+A monitor that waits on its source **MUST NOT** hold up the others (issue #884):
+
+- One tick evaluates up to eight monitors at the same time, and starts the next as each one ends. The
+  limit bounds the commands and requests that a tick starts together. `evaluatedMonitors` and the other
+  result lists keep definition order, whichever source answers first.
+- Each evaluation reads the clock when it starts, so a monitor that waited for a slot is not checked
+  against an old time.
+- Events are exposed to sessions when their own monitor's evaluation ends, not when the tick ends.
+- Ticks can overlap (§10.2). A later tick **MUST NOT** call a source whose previous call in the same
+  process has not returned. It still checks that monitor's held work: a debounce deadline or rollup
+  window that comes due during the call is flushed on time (§2.6). The exception is a rollup window in
+  the minute the call began: the call's own result decides that window, so it is part of the
+  delivery (§4.4). A result that returns after a later minute fired does not reopen that minute. A forced tick (§10.1) does not
+  release a debounce batch early while the call is open.
+
+For example, two commands hang until their 30-second timeout beside a `* * * * *` monitor. The cron
+monitor runs in every minute. If eight or more monitors hang at once, a monitor behind them waits for a
+free slot or for the next tick, and can miss a cron minute or rollup window that closes first. Verified by `runtime/independent-admission.test.ts`.
+
 #### Clock steps back (_current_)
 
 Stored instants use the system clock, which can step back: a time server corrects a fast clock, or a
@@ -1371,6 +1392,10 @@ matches. The flush needs no new observation and no successful source recovery.
   (§2.7). A hold beside retained work is always newer than it, so flushing the hold first would
   reorder events. A terminal retry therefore keeps its monitor's held work held until the retry
   is re-armed.
+
+The same applies while the source has not answered: a later tick flushes held work that comes due during
+an open `observe()` call (§2.1). When that call returns, its observations are newer than the flushed
+batch and start a new hold.
 
 Not covered: continuous watchers (§2.3) do not run a tick-time `observe()`, and the cadence of
 retrying a failing source is unchanged.
@@ -2344,7 +2369,10 @@ three clocks especially visible:
 
 2. **Window evaluation.** On each runtime tick the runtime evaluates the monitor's `window` cron
    expression against the current time using the configured `timezone` (defaulting to `UTC`). The
-   window fires at most once per minute (same guard as the schedule source, §2.2). If the window
+   window fires at most once per minute (same guard as the schedule source, §2.2). Only the last fired
+   minute is stored, so there is one exception for windows in adjacent minutes: a slow poll that began in
+   an earlier minute and returns after a later one fired is delivered at once, even if its own minute had
+   already fired. No event is lost or repeated. If the window
    matches and the accumulated batch is non-empty, the batch is flushed as a single composite
    emission and the accumulation state is cleared. The window marker, pending-batch removal,
    materialized events, and retry-outbox admission commit in one immediate transaction. A state or
@@ -3427,7 +3455,9 @@ The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unr
 `latestHighTitles` contains the titles of up to the 5 most recent eligible high-urgency events.
 
 Closing or ending a session writes its file a last time. After that, the runtime **MUST NOT**
-recreate the removed directory of a dormant session (issue #852). Dormant covers both an ended and
+recreate the removed directory of a dormant session (issue #852), even if the directory is removed
+while the runtime is refreshing it. A dormant session's file is rewritten only when more than
+`updatedAt` would change. Dormant covers both an ended and
 an inactive session; once activity makes it active again, the next write recreates the file. A daemon
 that guarantees this reports `keepsRemovedHookState: true` in its `ping` reply.
 
@@ -3758,7 +3788,12 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 1. Creates a local `AgentMonitorRuntime`
 2. Starts a Unix domain socket server via `createDaemonServer()` — the socket, its directory, and the startup-lock directory are owner-only ([§3.1](#31-local-data-permission-model--the-local-trust-boundary-current))
 3. Enters a `while (!stopping)` tick loop, calling `runtime.tick()` on each iteration
-4. Sleeps for `--poll-ms` milliseconds (default `30000`) between ticks using a cancellable timer
+4. Sleeps for `--poll-ms` milliseconds (default `30000`) between ticks using a cancellable timer. The
+   sleep starts when the tick ends, or after a grace period if a slow source keeps the tick open. The
+   grace period equals the poll interval, but is at least 1 second and at most 5 seconds. The open tick
+   finishes on its own and is logged then. At the default interval, ticks start at most about 35 seconds
+   apart, so a cron minute is not missed. Shutdown cancels open source calls and waits for open ticks.
+   Verified by `apps/cli/src/commands/daemon.test.ts`
 5. Handles `SIGINT` and `SIGTERM` to stop cleanly
 6. Refuses to start if the socket is already in use (another daemon is running)
 

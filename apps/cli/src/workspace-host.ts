@@ -41,6 +41,17 @@ import { resolvePathIdentity } from './workspace-paths.js';
 /** Push readiness and host lifecycle polling are independent of source observation cadence. */
 const CODEX_POLL_MS = 3000;
 
+/**
+ * How long the loop waits for a tick before it starts the pause to the next one
+ * (002 §10.2). A tick that ends sooner is followed by a full pause, so a monitor
+ * whose interval equals the poll is due at every check. A source that takes
+ * longer keeps only its own tick open.
+ * @internal
+ */
+export function tickGraceMs(pollMs: number): number {
+  return Math.min(Math.max(pollMs, 1_000), 5_000);
+}
+
 /** @internal */
 export interface WorkspaceHostOptions extends DaemonObservationLoop {
   /** Endpoint of the daemon hosting this workspace; channel leases match on it. */
@@ -137,6 +148,8 @@ export class WorkspaceHost {
     }, CODEX_POLL_MS);
     codexTimer.unref();
     let watchHandle: WatchHandle | undefined;
+    // A tick still waiting for a slow source does not delay the next one.
+    const ticksInFlight = new Set<Promise<void>>();
     try {
       this.pollCodex();
 
@@ -169,7 +182,7 @@ export class WorkspaceHost {
       // poll. `daemon status` still reports it from `lastTick`.
       let loggedRejections = new Set<string>();
       let cadenceChecked = false;
-      while (!this.isStopping()) {
+      const runTick = async () => {
         try {
           const result = await this.runtime.tick(monitorsDir, workspacePath);
           this.lastTick = describeTick(result);
@@ -242,23 +255,19 @@ export class WorkspaceHost {
         // Binding lookups can outlast the poll interval. One idle check can
         // run alongside observation without delaying any subsequent tick.
         this.pollIdle();
-
+      };
+      while (!this.isStopping()) {
+        const tick = runTick().finally(() => ticksInFlight.delete(tick));
+        ticksInFlight.add(tick);
+        await this.pause(tickGraceMs(pollMs), tick);
         if (this.isStopping()) break;
-        await new Promise<void>((resolve) => {
-          const timeout = setTimeout(() => {
-            this.wake = undefined;
-            resolve();
-          }, pollMs);
-          this.wake = () => {
-            clearTimeout(timeout);
-            this.wake = undefined;
-            resolve();
-          };
-        });
+        await this.pause(pollMs);
       }
     } finally {
       this.stop();
       clearInterval(codexTimer);
+      // stop() cancels their source calls. They must settle before close().
+      await Promise.all(ticksInFlight);
       try {
         await this.codex.close();
       } finally {
@@ -297,6 +306,21 @@ export class WorkspaceHost {
   // A method, not a flag: it can change across any await.
   private isStopping(): boolean {
     return this.shutdown.signal.aborted;
+  }
+
+  /** Wait until `ms` passes, `until` settles or the host is stopped. */
+  private pause(ms: number, until?: Promise<void>): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timeout);
+        // A tick from an earlier pause must not disarm the current one.
+        if (this.wake === done) this.wake = undefined;
+        resolve();
+      };
+      const timeout = setTimeout(done, ms);
+      this.wake = done;
+      void until?.then(done);
+    });
   }
 
   private pollCodex(): void {

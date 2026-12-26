@@ -38,6 +38,8 @@ export interface DeferredPoll {
 interface Poll {
   readonly identity: AdmissionIdentity;
   retired: boolean;
+  /** When the source was called; absent until then. */
+  startedAt?: Date;
   deferred?: DeferredPoll;
 }
 
@@ -230,6 +232,22 @@ export class SourceAdmission {
 
   hasWatch(scope: AdmissionScope): boolean {
     return this.slot(scope)?.watch !== undefined;
+  }
+
+  /** Record the time the source was called with. */
+  startPoll(
+    scope: AdmissionScope,
+    identity: AdmissionIdentity,
+    startedAt: Date,
+  ): void {
+    const poll = this.slot(scope)?.poll;
+    if (poll?.identity === identity) poll.startedAt = startedAt;
+  }
+
+  /** When the live source call that has not returned began, if there is one. */
+  openPollStart(scope: AdmissionScope): Date | undefined {
+    const poll = this.slot(scope)?.poll;
+    return poll && !poll.retired && !poll.deferred ? poll.startedAt : undefined;
   }
 
   hasOwners(scope: AdmissionScope): boolean {

@@ -274,6 +274,19 @@ function writeAtomicOnce(
   options?: WritePrivateFileAtomicOptions,
 ): void {
   ensurePrivateDir(path.dirname(filePath));
+  replacePrivateFile(filePath, contents, options);
+}
+
+/**
+ * {@link writePrivateFileAtomic} for a directory that another process may be
+ * removing: a missing directory is an `ENOENT` error and is never created.
+ * @internal
+ */
+export function replacePrivateFile(
+  filePath: string,
+  contents: string,
+  options?: WritePrivateFileAtomicOptions,
+): void {
   const tmpPath = `${filePath}${options?.tempSuffix ?? ''}.tmp`;
   // The temp path is deterministic, so treat whatever sits there as hostile:
   // remove it (rm does not follow symlinks) and recreate with `O_EXCL`, which

@@ -29,6 +29,10 @@ import { AgentMonitorRuntime } from './service.js';
 import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 
+// One evaluation slot keeps a later monitor queued, with the definition its tick
+// discovered, while an earlier one waits. That is the race these tests control.
+vi.mock('./evaluation-limit.js', () => ({ maxConcurrentEvaluations: 1 }));
+
 /** Only the named filesystem location is faulted; all other I/O remains actual. */
 const locationFault = vi.hoisted(
   (): {
