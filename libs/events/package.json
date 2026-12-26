@@ -1,7 +1,7 @@
 {
   "name": "@agentmonitors/events",
   "description": "Durable local events: record an event in SQLite, then hand it to a reaction until the reaction accepts it",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "engines": {
     "node": ">=24"
   },
