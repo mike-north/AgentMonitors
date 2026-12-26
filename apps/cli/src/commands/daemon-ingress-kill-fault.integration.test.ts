@@ -15,6 +15,7 @@ import { createVitest } from 'vitest/node';
 import {
   epoch,
   fixture,
+  interruptEach,
   message,
   stop,
   type Message,
@@ -184,83 +185,82 @@ for (const source of ['poll', 'watch'] satisfies Source[])
         } finally {
           await discovery.cleanup(discoveryFailure);
         }
-        for (const point of points)
-          for (const mode of ['kill', 'fault']) {
-            const f = await fixture(source, policy);
-            let scenarioFailure: { error: unknown } | undefined;
-            try {
-              const first = await f.start();
-              const leadA = await f.open('lead-a');
-              const leadB = await f.open('lead-b');
-              const subagent = await f.open('subagent', 'subagent');
-              const attempted = exercise(f, first, policy, stage, {
-                point,
-                mode,
-              }).catch((error: unknown) => ({ error }));
-              expect(
-                await message(first, (value) => value.kind === 'interrupted'),
-              ).toMatchObject({ point, mode });
-              if (mode === 'kill') {
-                await stop(first);
-                expect(first.signal, point).toBe('SIGKILL');
-              } else {
-                const result = await attempted;
-                // Observation history is explicitly best-effort after the commit (002 §15).
-                if (!point.includes('observation_history')) {
-                  if (source === 'poll' || stage === 'retry-drain') {
-                    expect(result, point).toMatchObject({
-                      erroredObservations: [{ monitorId: source }],
-                    });
-                  } else {
-                    expect(result, point).toMatchObject({
-                      kind: 'watch-error',
-                      monitorId: source,
-                    });
-                  }
+        await interruptEach(points, async (point, mode) => {
+          const f = await fixture(source, policy);
+          let scenarioFailure: { error: unknown } | undefined;
+          try {
+            const first = await f.start();
+            const leadA = await f.open('lead-a');
+            const leadB = await f.open('lead-b');
+            const subagent = await f.open('subagent', 'subagent');
+            const attempted = exercise(f, first, policy, stage, {
+              point,
+              mode,
+            }).catch((error: unknown) => ({ error }));
+            expect(
+              await message(first, (value) => value.kind === 'interrupted'),
+            ).toMatchObject({ point, mode });
+            if (mode === 'kill') {
+              await stop(first);
+              expect(first.signal, point).toBe('SIGKILL');
+            } else {
+              const result = await attempted;
+              // Observation history is explicitly best-effort after the commit (002 §15).
+              if (!point.includes('observation_history')) {
+                if (source === 'poll' || stage === 'retry-drain') {
+                  expect(result, point).toMatchObject({
+                    erroredObservations: [{ monitorId: source }],
+                  });
+                } else {
+                  expect(result, point).toMatchObject({
+                    kind: 'watch-error',
+                    monitorId: source,
+                  });
                 }
               }
-              await stop(first);
-              await attempted;
-              assertDurableTruth(
-                f,
-                [leadA.id, leadB.id],
-                mode === 'fault' && !point.includes('observation_history')
-                  ? source
-                  : undefined,
-              );
-              const restarted = await f.start(epoch + 180_000);
-              expect((await f.open('lead-a')).id).toBe(leadA.id);
-              expect((await f.open('lead-b')).id).toBe(leadB.id);
-              await f.flush(restarted, epoch + 240_000);
-              await f.change(restarted, 'two', epoch + 242_000);
-              await f.flush(restarted, epoch + 300_000);
-              await f.flush(restarted, epoch + 360_000);
-              for (const lead of [leadA, leadB]) {
-                const events = await f.rpc('events.list', {
-                  sessionId: lead.id,
-                  unreadOnly: true,
-                });
-                // events.list is newest-first; its reverse is persisted monitor order.
-                expect(
-                  events.map((event) => event.snapshotText).reverse(),
-                  `${source}/${policy}/${mode}: ${point}`,
-                ).toEqual(['one', 'two']);
-                expect(new Set(events.map((event) => event.id)).size).toBe(2);
-              }
-              expect(
-                await f.rpc('events.list', {
-                  sessionId: subagent.id,
-                  unreadOnly: true,
-                }),
-              ).toEqual([]);
-              assertDurableTruth(f, [leadA.id, leadB.id]);
-            } catch (error) {
-              scenarioFailure = { error };
-              throw error;
-            } finally {
-              await f.cleanup(scenarioFailure);
             }
+            await stop(first);
+            await attempted;
+            assertDurableTruth(
+              f,
+              [leadA.id, leadB.id],
+              mode === 'fault' && !point.includes('observation_history')
+                ? source
+                : undefined,
+            );
+            const restarted = await f.start(epoch + 180_000);
+            expect((await f.open('lead-a')).id).toBe(leadA.id);
+            expect((await f.open('lead-b')).id).toBe(leadB.id);
+            await f.flush(restarted, epoch + 240_000);
+            await f.change(restarted, 'two', epoch + 242_000);
+            await f.flush(restarted, epoch + 300_000);
+            await f.flush(restarted, epoch + 360_000);
+            for (const lead of [leadA, leadB]) {
+              const events = await f.rpc('events.list', {
+                sessionId: lead.id,
+                unreadOnly: true,
+              });
+              // events.list is newest-first; its reverse is persisted monitor order.
+              expect(
+                events.map((event) => event.snapshotText).reverse(),
+                `${source}/${policy}/${mode}: ${point}`,
+              ).toEqual(['one', 'two']);
+              expect(new Set(events.map((event) => event.id)).size).toBe(2);
+            }
+            expect(
+              await f.rpc('events.list', {
+                sessionId: subagent.id,
+                unreadOnly: true,
+              }),
+            ).toEqual([]);
+            assertDurableTruth(f, [leadA.id, leadB.id]);
+          } catch (error) {
+            scenarioFailure = { error };
+            throw error;
+          } finally {
+            await f.cleanup(scenarioFailure);
           }
+        });
       }
     }, 180_000);
   }

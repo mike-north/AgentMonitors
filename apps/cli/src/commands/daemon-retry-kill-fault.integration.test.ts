@@ -20,6 +20,7 @@ import {
   cli,
   epoch,
   fixture,
+  interruptEach,
   message,
   stop,
   type Owned,
@@ -375,49 +376,47 @@ for (const branch of [
         } finally {
           await discovery.cleanup(discoveryFailure);
         }
-        for (const point of points) {
-          for (const mode of ['kill', 'fault']) {
-            const label = `monitor retry ${action}/${policy}/${branch}/${mode} :: ${point}`;
-            console.log(label);
-            const f = await fixture('poll', policy);
-            let scenarioFailure: { error: unknown } | undefined;
-            try {
-              const child = await f.start();
-              const retryId = await terminal(f, child, policy, branch);
-              const original = truth(f, retryId);
-              await f.control(child, {
-                stage: action,
-                trace: true,
-                point,
-                mode,
-                seedRetry: false,
-              });
-              const attempted = repair(f, action, retryId);
-              expect(
-                await message(child, (value) => value.kind === 'interrupted'),
-              ).toMatchObject({ point, mode });
-              if (mode === 'kill') {
-                await stop(child);
-                expect(child.signal).toBe('SIGKILL');
-              }
-              const result = await attempted;
-              expect(result.code, result.output).not.toBe(0);
-              expect(result.output).toMatch(
-                mode === 'kill'
-                  ? /outcome unknown/
-                  : /failed.*Injected ingress write failure/s,
-              );
+        await interruptEach(points, async (point, mode) => {
+          const label = `monitor retry ${action}/${policy}/${branch}/${mode} :: ${point}`;
+          console.log(label);
+          const f = await fixture('poll', policy);
+          let scenarioFailure: { error: unknown } | undefined;
+          try {
+            const child = await f.start();
+            const retryId = await terminal(f, child, policy, branch);
+            const original = truth(f, retryId);
+            await f.control(child, {
+              stage: action,
+              trace: true,
+              point,
+              mode,
+              seedRetry: false,
+            });
+            const attempted = repair(f, action, retryId);
+            expect(
+              await message(child, (value) => value.kind === 'interrupted'),
+            ).toMatchObject({ point, mode });
+            if (mode === 'kill') {
               await stop(child);
-              await recovered(f, retryId, action, branch, original);
-            } catch (error) {
-              const contextual = new Error(label, { cause: error });
-              scenarioFailure = { error: contextual };
-              throw contextual;
-            } finally {
-              await f.cleanup(scenarioFailure);
+              expect(child.signal).toBe('SIGKILL');
             }
+            const result = await attempted;
+            expect(result.code, result.output).not.toBe(0);
+            expect(result.output).toMatch(
+              mode === 'kill'
+                ? /outcome unknown/
+                : /failed.*Injected ingress write failure/s,
+            );
+            await stop(child);
+            await recovered(f, retryId, action, branch, original);
+          } catch (error) {
+            const contextual = new Error(label, { cause: error });
+            scenarioFailure = { error: contextual };
+            throw contextual;
+          } finally {
+            await f.cleanup(scenarioFailure);
           }
-        }
+        });
       }, 90_000);
     }
   }
