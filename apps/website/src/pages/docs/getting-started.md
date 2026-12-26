@@ -36,6 +36,17 @@ pnpm build
 alias agentmonitors="node \"$(pwd)/apps/cli/dist/index.cjs\""
 ```
 
+## Enable the project
+
+Monitoring is **off by default** and turned on per project. In your project directory, run:
+
+```bash
+agentmonitors init --enable-only
+```
+
+This writes `.claude/agentmonitors.local.md` (per-developer, not committed) and updates
+`.gitignore`. Without it, `hook deliver` emits nothing.
+
 ## Scaffold your first monitor
 
 The `init` command creates a ready-to-edit `MONITOR.md` in your project's monitors folder:
@@ -92,11 +103,18 @@ watch:
   globs:
     - '*.config.ts'
     - 'tsconfig.json'
-urgency: normal
+urgency: high # sends the text below mid-session; `normal` sends only a generic reminder
 ---
 Config files changed. Review the diff, check whether the change affects
 build output or dependencies, and update any documentation that references
 the changed configuration.
+```
+
+If your project has no file matching those globs, create one, or `validate` warns that there is
+nothing to watch:
+
+```bash
+[ -f tsconfig.json ] || echo '{}' > tsconfig.json
 ```
 
 ## Validate
@@ -173,8 +191,8 @@ agentmonitors doctor
 
 It runs a handful of named checks — project enabled, monitors valid, daemon reachable, a lead
 session registered, plus a per-monitor rollup — and tells you exactly which stage is missing. It's
-normal to see several checks fail right now (you haven't enabled the project or started a daemon
-yet). The next section's default `agentmonitors verify` run won't turn these green either — by
+normal for `daemon-reachable` and `lead-session` to show as idle right now if no daemon or agent
+session is running. The next section's default `agentmonitors verify` run won't turn these green either — by
 design it boots and tears down its own throwaway daemon that `doctor` never looks at. Pass
 `--use-workspace-daemon` (see below) if you want a `verify` run that also leaves `doctor` green
 afterward.
@@ -257,8 +275,8 @@ A few flags worth knowing:
   reviewer that monitoring is actually wired up), add this flag. It runs `verify` against your
   project's real daemon/database instead of a throwaway one, and leaves it running afterward, so a
   follow-up `agentmonitors doctor` reflects the delivery directly instead of resolving a throwaway
-  isolated daemon. Like every `verify` run, it needs an enabled project — see **step (a)** in the
-  appendix below for the one-time opt-in. Because that daemon persists, `verify` cleans up its own
+  isolated daemon. Like every `verify` run, it needs an enabled project (see
+  [Enable the project](#enable-the-project)). Because that daemon persists, `verify` cleans up its own
   scratch file so the throwaway change never surfaces to a real session; it does this without
   waiting, so this mode finishes in about the same time as a plain `verify`, and an interrupted run
   leaves nothing stray behind. **Note:** `verify`'s own synthetic trigger is a scratch
@@ -288,30 +306,9 @@ for it when you want to inspect an individual pipeline stage, debug a `verify` f
 protocol level, or work against a source `verify` can't auto-trigger without `--manual`. Run every
 command from the project root.
 
-**a. Enable the project.** This one-time, gitignored opt-in file is required — without it,
-`hook deliver` always emits nothing, even with `--socket`. Check `agentmonitors init --help` for
-an `--enable-only` flag first — if it's listed, it's the one-command way to do this:
-
-```bash
-agentmonitors init --enable-only
-```
-
-This creates `.claude/agentmonitors.local.md` and updates `.gitignore` for you, with no monitor
-and no prompts. **If `--enable-only` isn't listed** (older CLI version), create an equivalent enable file by
-hand:
-
-```bash
-mkdir -p .claude
-cat > .claude/agentmonitors.local.md <<'EOF'
----
-enabled: true
----
-EOF
-```
-
-Make sure `.gitignore` contains `.claude/*.local.*` and `/.agentmonitors/` (the daemon's
-per-session runtime-state directory, created the moment a session opens — it's regenerated on
-every run, so it's always safe to delete).
+**a. Check the project is enabled.** Without the opt-in from
+[Enable the project](#enable-the-project), `hook deliver` always emits nothing, even with
+`--socket`. Running `agentmonitors init --enable-only` again is safe.
 
 **b. Speed up the monitor and set it to `high` urgency, for this pass only.** This is what lets you
 see the real delivered content instead of just the mechanism firing (see the urgency note above).

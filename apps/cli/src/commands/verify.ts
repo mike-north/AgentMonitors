@@ -34,7 +34,10 @@ import {
   parseIntegerOptions,
 } from '../integer-option.js';
 import { registerCoreSources } from '../sources.js';
-import { findZeroMatchGlobMonitors } from '../monitor-check.js';
+import {
+  watchTargetWarning,
+  ZERO_MATCH_GLOB_WARNING,
+} from '../monitor-check.js';
 import { cliEntry } from '../detached-spawn.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
 import {
@@ -1847,8 +1850,8 @@ export const verifyCommand = new Command('verify')
         }
 
         matchesNoFiles =
-          (await findZeroMatchGlobMonitors([{ monitor }], workspace)).length >
-          0;
+          (await watchTargetWarning(monitor.frontmatter.watch, workspace)) ===
+          ZERO_MATCH_GLOB_WARNING;
         // Real hook delivery is silent in a workspace that was never enabled, so
         // a PASS there would be false (issue #852).
         if (!readLocalState(workspace).enabled) {

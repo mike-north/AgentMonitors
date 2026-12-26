@@ -199,7 +199,7 @@ agentmonitors init [name] [options]
 | ------------------- | --------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[name]`            | positional (optional) | —                     | Monitor name, becomes the subdirectory name. **Omit to run the project bootstrap** instead of scaffolding one monitor.                                                                                                                             |
 | `--dir <dir>`       | option                | `.claude/monitors`    | Base directory for monitors                                                                                                                                                                                                                        |
-| `--host codex`      | option                | —                     | Bootstrap form only. Merge Codex workspace hooks and print the folder-trust step.                                                                                                                                                                  |
+| `--host codex`      | option                | —                     | Bootstrap form only. Merge Codex workspace hooks and print the next steps.                                                                                                                                                                         |
 | `--type <type>`     | option (choices)      | `file-fingerprint`    | Observation source type — `file-fingerprint`, `api-poll`, `command-poll`, `schedule`, `incoming-changes` — or a **preset**: `pr-review`, `my-prs` (see [Presets](#presets-pr-review-and-my-prs))                                                   |
 | `--enable-only`     | boolean               | —                     | Bootstrap only: enable the project and fix `.gitignore`, then stop (no monitor, no prompts)                                                                                                                                                        |
 | `--yes`             | boolean               | —                     | Bootstrap non-interactively: accept defaults and scaffold a starter monitor without prompting                                                                                                                                                      |
@@ -278,7 +278,7 @@ workspace on the global socket, the bootstrap prints a warning naming its pid an
 
 **Idempotency:** re-running the bootstrap on an already-enabled project whose `.gitignore` is correct (and, for `--yes`, whose default monitor already exists) changes nothing and prints an "already set up — nothing to change" message. Exits 0.
 
-For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed, and asks the user to accept folder trust and approve workspace hooks. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
+For `--host codex`, the bootstrap summary says Codex SessionStart registers the session and starts the daemon when needed. It ends with numbered next steps, also on a re-run: start `codex` and accept folder trust, review and approve the hooks with `/hooks`, run `agentmonitors doctor`, and follow the [check without Codex](https://agentmonitors.io/docs/agent-integration#check-your-setup-without-codex). When this run created `.codex/hooks.json`, init adds it to `.gitignore`, because its commands hold machine-specific paths, unless Git already ignores it or a `!` rule un-ignores it. For a file that already existed, it leaves `.gitignore` alone. In every case, unless Git already ignores the file (`git check-ignore`; a tracked file is not ignored), init warns not to commit the AgentMon hooks. Outside a Git repository, both checks fall back to the exact `.codex/hooks.json` line in `.gitignore`. Bare `init` without `--host` ends by naming `agentmonitors init --host codex`. A linked worktree refuses installation without writing and names the main checkout where Codex loads hooks.
 
 **Exit codes:** exits 0 on success (including a no-op re-run). A linked worktree refusal exits non-zero. Scaffold-form duplicate errors still exit 1.
 
@@ -453,6 +453,12 @@ there are none. Current warnings:
 - **Globs match no files (issue #837):** a `file-fingerprint` monitor whose `watch.globs`, after
   `watch.ignore` and `watch.cwd`, currently match no file. Relative globs resolve against the project
   described under "Not-enabled notice". The files may simply not exist yet, so the monitor stays valid.
+- **Incoming-changes paths (issue #909):** an `incoming-changes` monitor whose `watch.paths` still
+  holds the placeholder `path/to/watch/**`, or matches no tracked file
+  ([003 §6.1](./003-source-plugins.md#61-scope)). An omitted or relative `watch.cwd` is checked against the same
+  project, and the zero-match warning says so, because the daemon resolves it from its own directory. The match check stays quiet when Git cannot answer, and is skipped for user-level
+  monitors. `monitor test` prints the same warning (stderr in text output, `warnings` in JSON), and
+  `doctor` shows it on the monitor's line.
 
 - **Untouched command-poll scaffold (issue #388):** a `command-poll` monitor whose `watch.command`
   still equals the exact `init --type command-poll` default (`ls`, or the earlier
@@ -572,7 +578,7 @@ If no monitors and no errors: prints `No monitors found.`
 
 `warnings` **MUST** equal the `warnings` `validate` reports for the same path
 ([§3](#3-validate--validate-monitor-files), issue #905): files found but not checked, unknown-key
-advisories, globs that match no files, an untouched `command-poll` scaffold and shell syntax in a
+advisories, globs or `incoming-changes` paths that cannot match, an untouched `command-poll` scaffold and shell syntax in a
 `command-poll` argv. Both commands collect them through one helper. Text format prints them under
 `Warnings:`. They do not
 change the exit code.
@@ -699,7 +705,7 @@ It MUST NOT be reported when initial baseline establishment failed. An unavailab
 `incoming-changes` repo/ref rejects with the exact source diagnostic in 003 §6.5. Text prints
 `Error: Observation failed: <diagnostic>` to stderr (after the existing testing banner on stdout),
 exits 1, and prints no baseline/second-observation/configured-correctly success claim. JSON writes
-only `{ "error": "Observation failed: <diagnostic>" }` to stdout, stderr empty, exit 1. There is no
+only `{ "error": "Observation failed: <diagnostic>" }` (plus `warnings` when a paths warning applies, §3) to stdout, stderr empty, exit 1. There is no
 new unavailable outcome field. If the initial observation established a baseline but the second
 rejects, use the same failure envelope/exit 1; the baseline line already printed in text remains
 truthful, but no successful follow-up summary is printed. Neither failure nor success writes DB
@@ -2806,7 +2812,7 @@ failed.` It adds `Review the warnings above.` only when a check has `warn` statu
 finding or a delivery problem line does not add it. JSON output has no verdict line.
 
 Both forms of the line name, with a reason each, every valid monitor that may never fire (issue
-#906): its `file-fingerprint` globs match no files, its `command-poll` argv looks like shell syntax
+#906): its `file-fingerprint` globs match no files, its `incoming-changes` paths draw a paths warning, its `command-poll` argv looks like shell syntax
 (the same check as `validate`), or its source reports a problem with its latest run (such as a
 failing command).
 
@@ -2847,10 +2853,11 @@ since opening a session is still a useful next step for a user who wants one.
 
 A `monitor:<id>` that would otherwise pass is `warn` with a `Warning:` detail when it is a
 `file-fingerprint` monitor whose globs currently match no files (issue #837, the same check as
-`validate`, resolved against the diagnosed workspace), or a `command-poll` monitor whose argv looks
-like shell syntax. When such a monitor's line reports something else (a retry, a lost observation, a
-source problem, `never observed`), the `Warning:` note still leads its detail and the status is that
-finding's.
+`validate`, resolved against the diagnosed workspace), an `incoming-changes` monitor with a paths
+warning ([§3](#3-validate--validate-monitor-files), issue #909), or a `command-poll` monitor whose
+argv looks like shell syntax. When such a monitor's line reports something else (a retry, a lost
+observation, a source problem, `never observed`), the `Warning:` note still leads its detail and the
+status is that finding's.
 
 Advisory warnings have status `warn` and a `detail` that starts with `Warning:`. They name something
 that may need attention but does not prove the diagnosed workspace's setup broken, so they never

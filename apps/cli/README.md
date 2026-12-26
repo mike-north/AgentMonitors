@@ -19,8 +19,10 @@ Run these in your project directory.
 
 ```sh
 npm install -g agentmonitors
-agentmonitors init                    # enable monitoring in this project
+agentmonitors init --enable-only      # enable monitoring in this project
 agentmonitors init config-watch       # scaffold .claude/monitors/config-watch/MONITOR.md
+mkdir -p config
+[ -f config/app.json ] || echo '{}' > config/app.json   # a file for the monitor to watch
 ```
 
 Replace `.claude/monitors/config-watch/MONITOR.md` with:
