@@ -459,6 +459,61 @@ function buildObservation(
 }
 
 // ---------------------------------------------------------------------------
+// Authoring check
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether `watch.paths` match at least one tracked file: one in the index, or
+ * in the commit that `watch.branch` (default `HEAD`) resolves to. Lets
+ * authoring checks flag pathspecs that can never report anything.
+ *
+ * Returns `undefined` when the question cannot be answered (invalid scope, not
+ * a repository, unresolvable ref, Git unavailable); `observe()` reports those
+ * failures itself.
+ *
+ * @param config - The monitor's `watch` scope, as for `observe()`.
+ * @param workspacePath - The base for a relative or omitted `cwd`.
+ * @public
+ */
+export function hasIncomingChangesMatches(
+  config: Record<string, unknown>,
+  workspacePath: string = process.cwd(),
+): boolean | undefined {
+  let scope: ReturnType<typeof parseScopeConfig>;
+  try {
+    scope = parseScopeConfig(config);
+  } catch {
+    return undefined;
+  }
+  const { paths, branch } = scope;
+  const cwd = path.resolve(
+    workspacePath,
+    typeof config['cwd'] === 'string' ? config['cwd'] : '.',
+  );
+  const commit = tryResolveCurrentRef(cwd, branch);
+  if (commit === undefined) return undefined;
+  const git = (args: string[]): string =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf-8',
+      input: '',
+      maxBuffer: MAX_BUFFER,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  try {
+    if (git(['ls-files', '-z', '--', ...paths]) !== '') return true;
+    // The tracked branch may hold files the current checkout does not.
+    const emptyTree = git(['hash-object', '-t', 'tree', '--stdin']).trim();
+    return (
+      git(['diff', '--name-only', '-z', emptyTree, commit, '--', ...paths]) !==
+      ''
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // scopeSchema (JSON Schema draft-07)
 // ---------------------------------------------------------------------------
 

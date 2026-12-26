@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import * as readline from 'node:readline/promises';
@@ -1146,6 +1147,15 @@ const GITIGNORE_LINE = '.claude/*.local.*';
  */
 const RUNTIME_DIR_GITIGNORE_LINE = '/.agentmonitors/';
 
+/**
+ * Codex hook commands name this machine's Node and CLI paths, so a hooks file
+ * that init created is ignored too.
+ */
+const CODEX_HOOKS_GITIGNORE_LINE = '.codex/hooks.json';
+
+const CODEX_CHECK_RECIPE_URL =
+  'https://agentmonitors.io/docs/agent-integration#check-your-setup-without-codex';
+
 /** All lines `agentmonitors init` ensures are present in `.gitignore`. */
 const GITIGNORE_LINES = [GITIGNORE_LINE, RUNTIME_DIR_GITIGNORE_LINE] as const;
 
@@ -1248,18 +1258,21 @@ function ensureEnabled(cwd: string): 'created' | 'already-enabled' {
  * is actually a directory) is rethrown so the command fails loudly instead of
  * silently overwriting something that isn't a plain, absent file.
  */
-function ensureGitignore(cwd: string): 'created' | 'appended' | 'present' {
+function ensureGitignore(
+  cwd: string,
+  lines: readonly string[] = GITIGNORE_LINES,
+): 'created' | 'appended' | 'present' {
   const target = path.join(cwd, '.gitignore');
   let content: string;
   try {
     content = readFileSync(target, 'utf-8');
   } catch (err) {
     if (!isErrnoException(err) || err.code !== 'ENOENT') throw err;
-    writeFileSync(target, `${GITIGNORE_LINES.join('\n')}\n`, 'utf-8');
+    writeFileSync(target, `${lines.join('\n')}\n`, 'utf-8');
     return 'created';
   }
   const existingLines = new Set(content.split('\n').map((line) => line.trim()));
-  const missing = GITIGNORE_LINES.filter((line) => !existingLines.has(line));
+  const missing = lines.filter((line) => !existingLines.has(line));
   if (missing.length === 0) return 'present';
   const needsNewline = content.length > 0 && !content.endsWith('\n');
   writeFileSync(
@@ -1268,6 +1281,32 @@ function ensureGitignore(cwd: string): 'created' | 'appended' | 'present' {
     'utf-8',
   );
   return 'appended';
+}
+
+/**
+ * What Git's ignore rules say about the Codex hooks file: `negated` when a `!`
+ * rule un-ignores it, `undefined` when Git cannot answer (no repository, no
+ * Git). `noIndex` judges the rules alone; without it a tracked file is
+ * `unmatched`, because ignoring it would not keep it out of a commit.
+ */
+function codexHooksIgnoreState(
+  cwd: string,
+  { noIndex = false }: { noIndex?: boolean } = {},
+): 'ignored' | 'negated' | 'unmatched' | undefined {
+  const { status, stdout } = spawnSync(
+    'git',
+    [
+      'check-ignore',
+      '--verbose',
+      ...(noIndex ? ['--no-index'] : []),
+      CODEX_HOOKS_GITIGNORE_LINE,
+    ],
+    { cwd, encoding: 'utf-8' },
+  );
+  if (status === 1) return 'unmatched';
+  if (status !== 0) return undefined;
+  // `--verbose` prints `<source>:<line>:<pattern>` and also exits 0 for `!`.
+  return /:\d+:!/.test(stdout) ? 'negated' : 'ignored';
 }
 
 /**
@@ -1353,22 +1392,30 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
   const cwd = process.cwd();
 
   let codexChanged = false;
+  let createdCodexHooks = false;
   if (options.host === 'codex') {
+    const hooksExisted = existsSync(path.join(cwd, '.codex', 'hooks.json'));
     codexChanged = installCodexHooks(cwd);
+    createdCodexHooks = !hooksExisted;
     console.log(
       codexChanged
         ? 'Installed Codex workspace hooks in .codex/hooks.json.'
         : 'Codex workspace hooks are already installed.',
     );
-    console.log(
-      'Accept the folder-trust prompt in the Codex TUI for this workspace so project hooks can load.',
-    );
-    console.log(
-      'Review and approve the workspace hooks in the Codex TUI. Codex will ask for approval again when hook commands change.',
-    );
   }
   const enableStatus = ensureEnabled(cwd);
-  const gitignoreStatus = ensureGitignore(cwd);
+  // Leave the rules alone when they already decide: ignored needs no line, and
+  // a `!` rule is the user's choice to commit the file.
+  const hooksIgnore = createdCodexHooks
+    ? codexHooksIgnoreState(cwd, { noIndex: true })
+    : undefined;
+  const addHooksLine =
+    createdCodexHooks &&
+    (hooksIgnore === undefined || hooksIgnore === 'unmatched');
+  const gitignoreLines = addHooksLine
+    ? [...GITIGNORE_LINES, CODEX_HOOKS_GITIGNORE_LINE]
+    : GITIGNORE_LINES;
+  const gitignoreStatus = ensureGitignore(cwd, gitignoreLines);
 
   let monitor: MonitorOutcome = { kind: 'enable-only' };
   // Tracked alongside `monitor` (rather than added to `MonitorOutcome`) so the
@@ -1417,11 +1464,12 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
       'AgentMon is already set up in this project — nothing to change.',
     );
     console.log(`  Monitoring enabled:  .claude/agentmonitors.local.md`);
-    console.log(`  .gitignore already ignores ${GITIGNORE_LINES.join(', ')}`);
+    console.log(`  .gitignore already ignores ${gitignoreLines.join(', ')}`);
     console.log(
       `\nAdd another monitor with:  agentmonitors init <name> --type <type>`,
     );
     console.log('Check overall health any time:  agentmonitors doctor');
+    printHostGuidance(cwd, options.host);
     return;
   }
 
@@ -1433,8 +1481,8 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
   );
   console.log(
     gitignoreStatus === 'present'
-      ? `  .gitignore already ignores  ${GITIGNORE_LINES.join(', ')}`
-      : `  Updated .gitignore          ${GITIGNORE_LINES.join(', ')}`,
+      ? `  .gitignore already ignores  ${gitignoreLines.join(', ')}`
+      : `  Updated .gitignore          ${gitignoreLines.join(', ')}`,
   );
 
   if (monitor.kind === 'created') {
@@ -1515,6 +1563,44 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     }
     console.log(`Then verify it:  agentmonitors validate ${options.dir}`);
   }
+  printHostGuidance(cwd, options.host);
+}
+
+/**
+ * Close the bootstrap output: the Codex steps only its TUI can do, or else how
+ * to reach them.
+ */
+function printHostGuidance(cwd: string, host: string | undefined): void {
+  if (host !== 'codex') {
+    console.log(
+      '\nUsing Codex? Install its workspace hooks:  agentmonitors init --host codex',
+    );
+    return;
+  }
+  const state = codexHooksIgnoreState(cwd);
+  // Outside a repository, fall back to looking for the exact line.
+  const ignored =
+    state === undefined
+      ? readFileSync(path.join(cwd, '.gitignore'), 'utf-8')
+          .split('\n')
+          .some((line) => line.trim() === CODEX_HOOKS_GITIGNORE_LINE)
+      : state === 'ignored';
+  if (!ignored) {
+    console.log(
+      "\nWarning: .codex/hooks.json holds this machine's Node and CLI paths. Do not commit the AgentMon hooks in it.",
+    );
+  }
+  console.log('\nNext steps for Codex');
+  console.log(
+    '  1. Start `codex` in this workspace and accept the folder-trust prompt, so project hooks can load.',
+  );
+  console.log(
+    '  2. In Codex, run `/hooks`, then review and approve the workspace hooks. Codex asks again when hook commands change.',
+  );
+  console.log('  3. Check installation and trust:  agentmonitors doctor');
+  console.log(
+    `  4. Check your setup without Codex:  ${CODEX_CHECK_RECIPE_URL}`,
+  );
 }
 
 export const initCommand = new Command('init')

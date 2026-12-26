@@ -21,7 +21,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import source, { mapStatusToChangeKind } from './index.js';
+import source, {
+  hasIncomingChangesMatches,
+  mapStatusToChangeKind,
+} from './index.js';
 
 // ---------------------------------------------------------------------------
 // Fixed test constants (no dynamic Date/now usage)
@@ -1056,5 +1059,11 @@ describe('source-incoming-changes', () => {
       // For a genuine rename it must still be 'R'.
       expect(payload.status).toBe('R');
     });
+  });
+});
+
+describe('hasIncomingChangesMatches', () => {
+  it('returns undefined, not a throw, for an invalid scope', () => {
+    expect(hasIncomingChangesMatches({ paths: 'src' })).toBeUndefined();
   });
 });
