@@ -1,10 +1,12 @@
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -119,8 +121,17 @@ describe('AgentMonitorRuntime', () => {
       ended.hookStatePath,
       written.replace(/"updatedAt": "[^"]*"/, '"updatedAt": "kept"'),
     );
+    // Modes an earlier version left open are still tightened (002 §3.1).
+    chmodSync(ended.hookStatePath, 0o644);
+    chmodSync(path.dirname(ended.hookStatePath), 0o755);
     runtime.refreshHookState(ended.id);
     expect(readFileSync(ended.hookStatePath, 'utf8')).toContain('"kept"');
+    if (process.platform !== 'win32') {
+      expect(statSync(ended.hookStatePath).mode & 0o777).toBe(0o600);
+      expect(statSync(path.dirname(ended.hookStatePath)).mode & 0o777).toBe(
+        0o700,
+      );
+    }
 
     // `verify` removes the directory in its own process, at any point here.
     const materialize = claudeCodeAdapter.materializeHookState;

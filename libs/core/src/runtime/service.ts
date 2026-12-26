@@ -14,7 +14,10 @@ import Database from 'better-sqlite3';
 import { ulid } from 'ulid';
 import { _monitorCommandLine } from '../commands/shell-arguments.js';
 import {
+  PRIVATE_DIR_MODE,
+  PRIVATE_FILE_MODE,
   replacePrivateFile,
+  restrictExistingPathMode,
   writePrivateFileAtomic,
 } from '../security/local-permissions.js';
 import { scanMonitors, type ScanResult } from '../parser/scan-monitors.js';
@@ -385,6 +388,9 @@ function updateDormantHookState(
 ): void {
   const undated = (value: object) => ({ ...value, updatedAt: undefined });
   try {
+    // Tighten what an earlier version left readable (002 §3.1).
+    restrictExistingPathMode(path.dirname(filePath), PRIVATE_DIR_MODE);
+    restrictExistingPathMode(filePath, PRIVATE_FILE_MODE);
     const current: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
     if (
       typeof current === 'object' &&
@@ -398,7 +404,8 @@ function updateDormantHookState(
   try {
     replacePrivateFile(filePath, JSON.stringify(payload, null, 2));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
   }
 }
 
