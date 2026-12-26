@@ -98,6 +98,42 @@ describe('AgentMonitorRuntime', () => {
     expect(existsSync(ended.hookStatePath)).toBe(false);
   });
 
+  it("does not recreate a dormant session's hook state removed during a refresh (#852)", () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ended-hook-race-'));
+    tempDirs.push(root);
+    const runtime = createRuntime(path.join(root, 'agentmonitors.db'), {
+      name: 'quiet-source',
+      scopeSchema: { type: 'object' },
+      observe: () => Promise.resolve({ observations: [] }),
+    });
+    const ended = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'ended',
+        workspacePath: root,
+      }),
+    );
+    runtime.closeSession(ended.id);
+    const written = readFileSync(ended.hookStatePath, 'utf8');
+    // Nothing changed, so the refresh leaves the file, `updatedAt` included.
+    writeFileSync(
+      ended.hookStatePath,
+      written.replace(/"updatedAt": "[^"]*"/, '"updatedAt": "kept"'),
+    );
+    runtime.refreshHookState(ended.id);
+    expect(readFileSync(ended.hookStatePath, 'utf8')).toContain('"kept"');
+
+    // `verify` removes the directory in its own process, at any point here.
+    const materialize = claudeCodeAdapter.materializeHookState;
+    vi.spyOn(claudeCodeAdapter, 'materializeHookState').mockImplementationOnce(
+      (state) => {
+        rmSync(path.dirname(ended.hookStatePath), { recursive: true });
+        return materialize(state);
+      },
+    );
+    runtime.refreshHookState(ended.id);
+    expect(existsSync(path.dirname(ended.hookStatePath))).toBe(false);
+  });
+
   it.each([
     { damage: 'removed', recovers: true },
     { damage: 'replaced by a file', recovers: false },

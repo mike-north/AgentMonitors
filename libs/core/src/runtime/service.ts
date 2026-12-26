@@ -7,13 +7,16 @@
  */
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import Database from 'better-sqlite3';
 import { ulid } from 'ulid';
 import { _monitorCommandLine } from '../commands/shell-arguments.js';
-import { writePrivateFileAtomic } from '../security/local-permissions.js';
+import {
+  replacePrivateFile,
+  writePrivateFileAtomic,
+} from '../security/local-permissions.js';
 import { scanMonitors, type ScanResult } from '../parser/scan-monitors.js';
 import {
   sourceAdmissionFor,
@@ -369,6 +372,34 @@ function writeJsonAtomic(filePath: string, payload: unknown): void {
   // Hook-state files may reveal pending-work titles, so they are written
   // owner-only inside an owner-only session directory (issue #292).
   writePrivateFileAtomic(filePath, JSON.stringify(payload, null, 2));
+}
+
+/**
+ * Update a dormant session's file without ever creating its directory, which
+ * another process can remove at any moment (002 §8, issue #852). A file whose
+ * content would not change is left alone, so it cannot obstruct that removal.
+ */
+function updateDormantHookState(
+  filePath: string,
+  payload: Record<string, unknown>,
+): void {
+  const undated = (value: object) => ({ ...value, updatedAt: undefined });
+  try {
+    const current: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (
+      typeof current === 'object' &&
+      current !== null &&
+      isDeepStrictEqual(undated(current), undated(payload))
+    )
+      return;
+  } catch {
+    // Missing or unreadable: the write below decides.
+  }
+  try {
+    replacePrivateFile(filePath, JSON.stringify(payload, null, 2));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
 }
 
 function monitorIdFromFilePath(filePath: string): string {
@@ -8040,13 +8071,12 @@ export class AgentMonitorRuntime {
     // A dormant session's removed directory stays removed (002 §8): `verify`
     // deletes its throwaway session's directory, which the write would recreate.
     // Activity makes the session active again, and the next write restores it.
-    if (
-      session.status === 'dormant' &&
-      !existsSync(path.dirname(session.hookStatePath))
-    )
+    const payload = this.adapter(session.adapter).materializeHookState(state);
+    if (session.status === 'dormant') {
+      updateDormantHookState(session.hookStatePath, payload);
       return state;
-    const adapter = this.adapter(session.adapter);
-    writeJsonAtomic(session.hookStatePath, adapter.materializeHookState(state));
+    }
+    writeJsonAtomic(session.hookStatePath, payload);
     return state;
   }
 
