@@ -6,8 +6,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
-const DIAGNOSTIC =
-  'incoming-changes: could not resolve the configured ref to a commit. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.';
+const diagnostic = (branch: string, cwd: string) =>
+  `incoming-changes: could not resolve the configured ref ${JSON.stringify(branch)} to a commit in ${JSON.stringify(cwd)}. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.`;
 const roots: string[] = [];
 const identity = {
   ...process.env,
@@ -86,7 +86,7 @@ for (const format of ['sha1', 'sha256']) {
           f.git('cat-file', '-t', f.git('rev-parse', 'HEAD:payload^{commit}')),
         ).toBe('blob');
         expect(observe(entry, f.root, 'HEAD:payload')).toEqual({
-          error: DIAGNOSTIC,
+          error: diagnostic('HEAD:payload', f.root),
         });
       });
 
@@ -120,7 +120,9 @@ for (const format of ['sha1', 'sha256']) {
           'missing',
           '--help',
         ])
-          expect(observe(entry, f.root, branch)).toEqual({ error: DIAGNOSTIC });
+          expect(observe(entry, f.root, branch)).toEqual({
+            error: diagnostic(branch, f.root),
+          });
       });
     });
   }

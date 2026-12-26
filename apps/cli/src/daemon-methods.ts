@@ -25,11 +25,13 @@ import {
   removeEmptyMonitorWork,
   retryRepairReply,
   sessionReply,
+  scopeReply,
   statusReply,
   type LastTickReport,
   tickReply,
   verifyArtifactReply,
 } from './daemon-replies.js';
+import { withEffectiveCadence } from './effective-cadence.js';
 
 const sessionRoleValues = ['lead', 'subagent'] as const;
 const urgencyValues = ['low', 'normal', 'high'] as const;
@@ -366,15 +368,32 @@ export const daemonMethods = {
   ping: method(
     noParams,
     z.union([okReply, z.literal(true)]).optional(),
-    () => ({ ok: true, protocol: DAEMON_PROTOCOL_VERSION }) as const,
+    () =>
+      ({
+        ok: true,
+        protocol: DAEMON_PROTOCOL_VERSION,
+        // This daemon leaves a removed hook-state directory of an ended session
+        // alone (002 §8), so `verify` may delete its own.
+        keepsRemovedHookState: true,
+      }) as const,
   ),
+  scope: method(noParams, scopeReply, (_, { dbPath, observationLoop }) => ({
+    ...(observationLoop
+      ? { workspacePath: observationLoop.workspacePath }
+      : {}),
+    ...(dbPath === undefined ? {} : { dbPath }),
+  })),
   status: method(
     noParams,
     statusReply,
-    (_, { runtime, reapAfterMs, lastTick }) => ({
+    (_, { runtime, reapAfterMs, observationLoop, dbPath, lastTick }) => ({
       ...runtime.status(),
       pid: process.pid,
       reapAfterMs,
+      ...(dbPath ? { dbPath } : {}),
+      ...(observationLoop
+        ? { workspacePath: observationLoop.workspacePath }
+        : {}),
       ...(lastTick ? { lastTick } : {}),
     }),
   ),
@@ -734,13 +753,21 @@ export const daemonMethods = {
         dbPath,
         dataRoot = resolvePathIdentity(resolveDataRoot()),
         startupCliPathForTest,
+        observationLoop,
+        reapAfterMs,
       },
     ) => {
-      const report = await runtime.doctorReport({
-        monitorsDir: params.monitorsDir,
-        workspacePath: params.workspacePath,
-        ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
-      });
+      const report = withEffectiveCadence(
+        await runtime.doctorReport({
+          monitorsDir: params.monitorsDir,
+          workspacePath: params.workspacePath,
+          ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
+          ...(observationLoop?.workspacePath === params.workspacePath
+            ? { pollMs: observationLoop.pollMs }
+            : {}),
+        }),
+        reapAfterMs,
+      );
       const invoked = process.argv[1];
       // The built CLI always reports its own loaded entry.
       const daemonBinary =

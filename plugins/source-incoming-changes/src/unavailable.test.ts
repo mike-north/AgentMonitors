@@ -12,8 +12,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
-const DIAGNOSTIC =
-  'incoming-changes: could not resolve the configured ref to a commit. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.';
+const diagnostic = (branch: string, cwd: string) =>
+  `incoming-changes: could not resolve the configured ref ${JSON.stringify(branch)} to a commit in ${JSON.stringify(cwd)}. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.`;
 const roots: string[] = [];
 const sourceUrl = pathToFileURL(
   path.resolve(import.meta.dirname, 'index.ts'),
@@ -93,20 +93,33 @@ describe('incoming-changes recoverable failures', () => {
     (branch) => {
       const { repo } = fixture();
       expect(observe({ paths: ['.'], cwd: repo, branch })).toEqual({
-        error: DIAGNOSTIC,
+        error: diagnostic(branch, repo),
       });
     },
   );
 
   it('rejects non-repo, absent cwd and missing git without child leakage', () => {
     const { root, repo } = fixture();
-    expect(observe({ paths: ['.'], cwd: root })).toEqual({ error: DIAGNOSTIC });
-    expect(observe({ paths: ['.'], cwd: path.join(root, 'absent') })).toEqual({
-      error: DIAGNOSTIC,
+    expect(observe({ paths: ['.'], cwd: root })).toEqual({
+      error: diagnostic('HEAD', root),
+    });
+    const absent = path.join(root, 'absent');
+    expect(observe({ paths: ['.'], cwd: absent })).toEqual({
+      error: diagnostic('HEAD', absent),
     });
     expect(
       observe({ paths: ['.'], cwd: repo }, undefined, { PATH: root }),
-    ).toEqual({ error: DIAGNOSTIC });
+    ).toEqual({ error: diagnostic('HEAD', repo) });
+  });
+
+  it('escapes and bounds an authored ref echoed into the diagnostic', () => {
+    const { repo } = fixture();
+    const branch = `a\n\u001b[31m\u009b\u202e${'x'.repeat(400)}`;
+    const { error } = observe({ paths: ['.'], cwd: repo, branch });
+    expect(error).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    expect(error).toContain('a\\n\\u001b[31m\\u{9b}\\u{202e}xxx');
+    expect(error).toContain('..." to a commit in ');
+    expect(error).not.toContain('x'.repeat(200));
   });
 
   it('baselines a commit and annotated commit tag, and keeps a missing-old-SHA rebaseline quiet', () => {
@@ -154,14 +167,23 @@ describe('incoming-changes recoverable failures', () => {
         },
       );
       expect(actual.result.nextState).toEqual({ ref: next });
+      const short = git(repo, ['rev-parse', '--short', 'HEAD']);
       expect(actual.result.observations).toEqual([
         {
-          title: 'Incoming change: a.txt (modified)',
-          summary: 'Incoming change: a.txt (modified)',
+          title: 'Git ref change: a.txt (modified)',
+          summary: `Git ref change: a.txt (modified) in latest step ${sha.slice(0, 7)}..${next.slice(0, 7)}: ${short} Advance fixture (Mike North)`,
           changeKind: 'modified',
           objectKey: 'a.txt',
           queryScope: { path: 'a.txt' },
-          payload: { path: 'a.txt', status: 'M', fromRef: sha, toRef: next },
+          payload: {
+            path: 'a.txt',
+            status: 'M',
+            fromRef: sha,
+            toRef: next,
+            commits: [
+              { sha: short, author: 'Mike North', subject: 'Advance fixture' },
+            ],
+          },
         },
       ]);
     },

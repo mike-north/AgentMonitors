@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
 
-/** Undo the write fence and the empty fenced inbox against lock-unsafe releases (002 §3.2). @internal */
+/** Undo the projection index, and the write fence and empty fenced inbox against lock-unsafe releases (002 §3.2). @internal */
 export function restoreVersionSevenDatabase(client: Database): void {
   const fences = client
     .prepare<
@@ -12,7 +12,8 @@ export function restoreVersionSevenDatabase(client: Database): void {
   for (const fence of fences) client.exec(`DROP TRIGGER ${fence}`);
   client.exec(`
     DROP TABLE IF EXISTS inbox_items;
-    DELETE FROM agentmonitors_migrations WHERE version = 8;
+    DROP INDEX IF EXISTS idx_session_event_state_event;
+    DELETE FROM agentmonitors_migrations WHERE version >= 8;
   `);
 }
 

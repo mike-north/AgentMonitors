@@ -425,7 +425,7 @@ describe('renderChannelEvent', () => {
     expect(content.length).toBeLessThanOrEqual(MAX_CHANNEL_CONTENT);
     // Signposted, not silently dropped: the still-unread full body is
     // recoverable via a DIRECTLY RUNNABLE session-scoped command (`events
-    // list` requires `--session`, issue #420 P2 — PR #442 round-6 review), not
+    // list --unread` requires `--session`, issue #420 P2 — PR #442 round-6 review), not
     // the bare `--unread` form that would exit 1. This render happens BEFORE
     // the reservation is committed (issue #442, PR #442 round-11/round-12
     // review) — at render time it is genuinely unknown whether the commit
@@ -598,7 +598,7 @@ describe('renderChannelEvent', () => {
 });
 
 // ---------------------------------------------------------------------------
-// PR #442 round-6 review: `agentmonitors events list` requires `--session
+// PR #442 round-6 review: `agentmonitors events list --unread` requires `--session
 // <id>` (issue #420 P2); the truncation marker must render a directly
 // executable command, not the bare `--unread` form the reviewer confirmed
 // exits 1.

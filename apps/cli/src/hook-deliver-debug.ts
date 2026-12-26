@@ -94,8 +94,8 @@ export function describeLifecycle(
 
 /**
  * The resolved workspace path and its enabled/socket configuration.
- * `workspacePath` is derived from the untrusted stdin `cwd` field when
- * present — sanitized (issue #365). `socket` comes from local config, not
+ * `workspacePath` may be derived from the untrusted stdin `cwd` field —
+ * sanitized (issue #365). `socket` comes from local config, not
  * the payload, and is left unsanitized.
  */
 export function describeWorkspace(
@@ -110,15 +110,16 @@ export function describeWorkspace(
 
 /**
  * The workspace is not enabled — the primary "cwd mismatch" symptom.
- * `workspacePath` is derived from the untrusted stdin `cwd` field when
- * present — sanitized (issue #365).
+ * `workspacePath` may be derived from the untrusted stdin `cwd` field —
+ * sanitized (issue #365).
  */
 export function describeWorkspaceDisabled(workspacePath: string): string {
   return line(
     `workspace ${sanitizeUntrustedField(workspacePath)} is not enabled ` +
       '(.claude/agentmonitors.local.md is missing, or enabled: false) — ' +
       'run `agentmonitors init`, or set `enabled: true`. If this path is ' +
-      "unexpected, check the hook payload's cwd against the workspace you configured.",
+      "unexpected, check CLAUDE_PROJECT_DIR (Claude Code) or the hook payload's " +
+      'cwd against the workspace you configured.',
   );
 }
 
@@ -169,6 +170,28 @@ export function describeUnreadCounts(diagnosis: HookDeliveryDiagnosis): string {
       `high=${String(unreadCounts.high)} normal=${String(unreadCounts.normal)} ` +
       `low=${String(unreadCounts.low)} (total ${String(unreadCounts.total)})`,
   );
+}
+
+/**
+ * The diagnosis is read after this run's own claim, so a band it just surfaced
+ * reads as "already claimed". Drop that hold for the bands in `emitted`; holds
+ * for other bands, settle windows and other transports' leases still stand.
+ */
+export function holdsAfterEmission(
+  diagnosis: HookDeliveryDiagnosis,
+  emitted: DeliveryClaim | undefined,
+): HookDeliveryDiagnosis {
+  if (!emitted) return diagnosis;
+  const bands = new Set([
+    emitted.urgency,
+    ...(emitted.coalescedReminder ? ['normal'] : []),
+  ]);
+  return {
+    ...diagnosis,
+    holds: diagnosis.holds.filter(
+      (hold) => !(hold.reason === 'no-new-work' && bands.has(hold.urgency)),
+    ),
+  };
 }
 
 /** One line per held band (settle window / already-claimed / coalesced-until-ack). */

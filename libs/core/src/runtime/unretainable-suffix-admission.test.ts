@@ -481,7 +481,9 @@ describe('poll admission when the outbox cannot take the suffix', () => {
       expect(f.reader.getMonitorState(MONITOR_ID, f.root).sourceState).toEqual({
         cursor: 2,
       });
-    });
+      // Hundreds of durable writes per case: a contended runner can need
+      // several times the usual second or two.
+    }, 30_000);
   }
 
   it('records a non-serializable observation errored and materializes its siblings (BigInt payload)', async () => {

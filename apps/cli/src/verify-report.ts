@@ -7,6 +7,7 @@
 
 /** A named end-to-end stage in the verify pipeline. */
 export type StageName =
+  | 'enabled'
   | 'daemon'
   | 'session'
   | 'baseline'
@@ -59,6 +60,13 @@ export interface VerifyResult {
   stages: Stage[];
   failure?: { kind: FailureKind; message: string };
   additionalContext?: string;
+  /** On a pass: the delivery lifecycle `additionalContext` proves. */
+  provenLifecycle?: 'turn-interruptible' | 'post-compact';
+  /**
+   * On a pass: what an ordinary turn was delivered; `null` for nothing, absent
+   * when the sample was not captured.
+   */
+  ordinaryTurnContext?: string | null;
   daemonStderr?: string;
   elapsedMs: number;
 }
@@ -69,6 +77,23 @@ const CHANNEL_ROUTE_TEXT: Record<VerifyChannelRoute, string> = {
   unproven: 'unproven',
   confirmed: 'confirmed (the host confirmed a push in this channel process)',
 };
+
+/**
+ * The delivered text names verify's own session and daemon, both gone by the
+ * time it is printed, so its `events` commands must not be read as runnable.
+ */
+const SAMPLE_NOTICE =
+  "Sample from verify's throwaway session, which has ended: do not run the commands in it.";
+
+const PROVEN_TEXT = {
+  'turn-interruptible':
+    'Proved: turn-interruptible delivery, what an ordinary turn (UserPromptSubmit) injects.',
+  'post-compact':
+    'Proved: post-compact delivery, the recap injected at session start and after compaction (SessionStart). An ordinary turn injects less.',
+} as const;
+
+const indent = (text: string): string[] =>
+  text.split('\n').map((line) => `  ${line}`);
 
 const STATUS_GLYPH: Record<StageStatus, string> = {
   pass: '✓',
@@ -95,12 +120,28 @@ export function renderVerifyText(result: VerifyResult): string {
   const seconds = (result.elapsedMs / 1000).toFixed(1);
   if (result.ok) {
     lines.push(`PASS  ${result.monitorId} delivers end-to-end (${seconds}s)`);
+    if (result.provenLifecycle) {
+      lines.push(PROVEN_TEXT[result.provenLifecycle]);
+    }
     if (result.additionalContext) {
       lines.push('');
-      lines.push('Delivered additionalContext:');
-      for (const line of result.additionalContext.split('\n')) {
-        lines.push(`  ${line}`);
+      lines.push(SAMPLE_NOTICE);
+      if (result.provenLifecycle === 'post-compact') {
+        lines.push('');
+        if (result.ordinaryTurnContext) {
+          lines.push('An ordinary turn (UserPromptSubmit) delivers only:');
+          lines.push(...indent(result.ordinaryTurnContext));
+        } else if (result.ordinaryTurnContext === null) {
+          lines.push('An ordinary turn (UserPromptSubmit) delivered nothing.');
+        } else {
+          lines.push(
+            'What an ordinary turn (UserPromptSubmit) delivers was not captured.',
+          );
+        }
       }
+      lines.push('');
+      lines.push('Delivered additionalContext:');
+      lines.push(...indent(result.additionalContext));
     }
   }
   if (!result.ok && result.failure) {
@@ -140,6 +181,9 @@ export function renderVerifyJson(result: VerifyResult): string {
       failure: result.failure ?? null,
       channelRoute: result.channelRoute ?? null,
       additionalContext: result.additionalContext ?? null,
+      provenLifecycle: result.provenLifecycle ?? null,
+      ordinaryTurnContext: result.ordinaryTurnContext ?? null,
+      sampleNotice: result.additionalContext ? SAMPLE_NOTICE : null,
       daemonStderr: result.daemonStderr ?? null,
       elapsedMs: result.elapsedMs,
     },

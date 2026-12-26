@@ -27,7 +27,7 @@ import { truncateAtCodePointBoundary } from './truncate-at-code-point-boundary.j
  * a pathological payload from flooding stderr, and truncation cuts at a
  * code-point boundary (not a raw UTF-16 index) so a surrogate pair is never
  * split into a lone surrogate that renders as a garbled \ud83d-style escape
- * (same rationale as hook-deliver-render.ts's truncateForCap).
+ * (same rationale as delivery-event-render.ts's truncateWithMarker).
  */
 export function sanitizeUntrustedField(value: string): string {
   const MAX_LENGTH = 128;

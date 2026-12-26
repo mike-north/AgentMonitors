@@ -250,8 +250,25 @@ export interface WritePrivateFileAtomicOptions {
  * with `O_EXCL` so a symlink is never followed) and renames it into place, so
  * a reader never observes a partial file. Used for hook-state files, which may
  * reveal pending-work titles.
+ *
+ * A directory removed after this process verified it is recreated: an `ENOENT`
+ * drops its {@link verifiedPrivateDirs} entry and the write is retried once.
  */
 export function writePrivateFileAtomic(
+  filePath: string,
+  contents: string,
+  options?: WritePrivateFileAtomicOptions,
+): void {
+  try {
+    writeAtomicOnce(filePath, contents, options);
+  } catch (err) {
+    if (!isErrnoException(err) || err.code !== 'ENOENT') throw err;
+    verifiedPrivateDirs.delete(path.dirname(filePath));
+    writeAtomicOnce(filePath, contents, options);
+  }
+}
+
+function writeAtomicOnce(
   filePath: string,
   contents: string,
   options?: WritePrivateFileAtomicOptions,
