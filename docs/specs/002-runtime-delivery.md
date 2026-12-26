@@ -3645,7 +3645,7 @@ In `text` format the command prints `Evaluated N monitor(s), emitted M event(s).
 
 _Current:_ `daemon once --force` passes `{ force: true }` to `runtime.tick()` (`RuntimeTickOptions`, issue #801). A forced tick treats every monitor's cadence (§2.1) as due — an interval that has not elapsed and a cron window that has not opened are both ignored — and releases each evaluated monitor's held debounce batch (§4.1), including observations the same tick adds or a retained poll result it resumes, instead of holding it until `dueAt`; a watched monitor's held batch is released by the same tick's deadline check. It changes nothing else: the acquisition is still reserved and recorded, so the next unforced tick waits a full interval from the forced one (for cron cadence, the current minute's window counts as consumed); a source dispatch still in flight in another process is not overlapped, and that monitor is reported as skipped with its held batch left to its own deadline; rollup windows (§4.4) and throttle suppression keep their own timing; and held work is not released for a monitor whose config is rejected or whose observe() fails. `daemon run` never forces.
 
-Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs a `createRuntime()` directly and calls `runtime.tick()`; `apps/cli/src/commands/daemon.ts` — `once` subcommand and the `appendErroredLines()` helper; `apps/cli/src/commands/cli.integration.test.ts` — `describe('daemon once error visibility (issue #117)')`.
+Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs a `createRuntime()` directly and calls `runtime.tick()`; `apps/cli/src/commands/daemon.ts` — `once` subcommand; `apps/cli/src/tick-summary.ts` — `appendErroredLines()`; `apps/cli/src/commands/cli.integration.test.ts` — `describe('daemon once error visibility (issue #117)')`.
 
 ### 10.2 `daemon run` — continuous loop + Unix socket server
 
@@ -3666,7 +3666,8 @@ closes, whatever is there by then, the daemon binds a short temporary name in th
 and renames it to the socket path, under the startup lock. An IPC `stop` closes the server at once; a
 signal closes it when the run loop ends. From that step, connections have 1 second to receive
 replies in flight (the reply to `stop` included) and are then destroyed, so a silent client cannot
-keep the process alive. A request still unanswered at that point ends without a reply. Verified by
+keep the process alive. A request still unanswered at that point ends without a reply, but it runs to
+completion: the daemon closes its database only after every admitted request has settled. Verified by
 `apps/cli/src/commands/daemon-socket-ownership.integration.test.ts` and the socket-ownership cases
 in `apps/cli/src/daemon-ipc.test.ts`. A socket value that reads as a non-negative number is a TCP
 port to Node, not a file: the daemon listens on the port and creates, renames and removes no file
