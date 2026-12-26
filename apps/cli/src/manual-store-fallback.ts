@@ -28,6 +28,7 @@
  * (which skips rows leased by in-flight delivery reservations, issue #300),
  * is refused on the store path by its caller.
  */
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentMonitorRuntime } from '@agentmonitors/core';
@@ -51,6 +52,10 @@ export type ManualCommandVia = 'daemon' | 'in-process';
  */
 export const IN_PROCESS_STORE_NOTICE =
   'No daemon running — used the persisted store for this workspace directly.';
+
+/** Printed on stderr instead, when there is no store to read. @internal */
+export const NO_STORE_NOTICE =
+  'No daemon running — this workspace has no persisted store yet.';
 
 /**
  * The store path was refused because a daemon answers for the workspace. A
@@ -105,12 +110,16 @@ function readsSharedStoreBesideOwn(workspacePath: string): boolean {
  * Every other error (a daemon's refusal, or a request a daemon received but
  * never answered) propagates for the caller's existing reporting, as does the
  * connection error itself when a guard above refuses the store path.
+ *
+ * A read that passes `withoutStore` answers with it when the workspace has no
+ * database file yet, so that reading never creates one.
  * @internal
  */
 export async function withInProcessStoreFallback<T>(
   target: StoreFallbackTarget,
   viaDaemon: () => Promise<T>,
   inProcess: (runtime: AgentMonitorRuntime) => T,
+  withoutStore?: () => T,
 ): Promise<{ result: T; via: ManualCommandVia }> {
   try {
     return { result: await viaDaemon(), via: 'daemon' };
@@ -135,11 +144,16 @@ export async function withInProcessStoreFallback<T>(
       );
     }
   }
+  const dbPath = resolveWorkspaceDbPath(
+    target.workspacePath,
+    readLocalState(target.workspacePath),
+  );
+  if (withoutStore && dbPath !== ':memory:' && !existsSync(dbPath)) {
+    console.error(NO_STORE_NOTICE);
+    return { result: withoutStore(), via: 'in-process' };
+  }
   const runtime = createRuntime(
-    resolveWorkspaceDbPath(
-      target.workspacePath,
-      readLocalState(target.workspacePath),
-    ),
+    dbPath,
     undefined,
     undefined,
     target.workspacePath,

@@ -46,6 +46,16 @@ export interface DaemonStatusResult extends RuntimeStatus {
   dbPath?: string;
 }
 
+/**
+ * What the answering daemon serves. Either field is absent for a server composed
+ * without it.
+ * @internal
+ */
+export const scopeReply = z.looseObject({
+  workspacePath: z.string().exactOptional(),
+  dbPath: z.string().exactOptional(),
+});
+
 /** @internal */
 export const statusReply: z.ZodType<DaemonStatusResult> = z.looseObject({
   sessions: z.number(),
@@ -514,6 +524,7 @@ export const doctorReply: z.ZodType<DoctorWireReport> = z.looseObject({
         lastEventAt: timestamp.exactOptional(),
         delivery: deliveryCounts,
         filePath: z.string().exactOptional(),
+        observationError: z.string().exactOptional(),
         sourceHealth: z
           .object({
             // A newer daemon's severity must not reject the whole report.

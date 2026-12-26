@@ -1,5 +1,190 @@
 # @agentmonitors/core
 
+## 0.17.0
+
+### Minor Changes
+
+- 6ccf217: Start poll debounce and high-urgency delivery windows when the source returns, preserving the acquisition time across restarts and retries.
+
+  Expose the recorded acquisition time in machine-readable event output.
+
+- fbebde6: `api-poll` now honours UTF-8 and UTF-16 byte-order marks, decodes a response that is not valid UTF-8 with its declared charset, and detects changes between integers above 2^53, including distinct large collection ids. Core adds `parseJsonExactIntegers`. A collection keyed by a very large id now reports that id's exact digits in its object key.
+- 94bdbe8: The Claude Code channel opens the session transcript before reserving work. Once the channel prepares a delivery, it attempts the send even if the transcript is lost. The send and confirmation share a five-second deadline. The channel commits monitor claims when it finds the host's channel-origin user entry for the exact configured host server identity and the push's `delivery_id`. The shipped plugin configures its plugin-qualified identity explicitly. An unconfirmed push leaves monitor work eligible for installed hooks and stops delivery through that channel process. Claude's `session start` and `hook deliver` handlers supply the transcript path.
+
+  `doctor` reports the channel route and counts a channel as listening while the route is confirmed. If a previously confirmed process loses its transcript, `doctor` calls for a restart. `verify` reports the route as unavailable if it cannot read the registry or a channel record and has no readable confirmation.
+
+  `@agentmonitors/core` adds `scanClaudeTranscriptForChannelPush`, `isClaudeTranscriptPathForSession`, `isChannelDeliveryId`, and `CHANNEL_DELIVERY_ID_META_KEY` for matching Claude Code transcript evidence.
+
+- 07ac70e: Add `codexAdapter`, a built-in host adapter for Codex sessions that maps the lifecycle hooks Codex fires and shares the hook-state path rules with the Claude Code adapter. Sessions can now carry a verified `TransportBinding` (control socket and thread id) that survives restarts and is cleared when the workspace changes or the binding is invalidated. Monitors accept a `wake-on-delivery` frontmatter boolean (default `false`); each materialized event records the value from the monitor revision that produced it. Adapter lifecycle maps may now omit points a host does not provide.
+- 354cf6e: Failing `command-poll` commands are now visible. `monitor test` shows the exit status and output and exits non-zero when the command fails, `doctor` no longer passes a monitor whose command is failing, `validate` warns about shell syntax in the argv, and the default scaffold now runs `ls`, which works in any directory.
+- ccc02dc: The runtime now orders explicit session registration against explicit session end itself. `OpenSessionInput.registeredAt` and the new `endedAt` argument of `closeSession` carry host times; an ended session (`AgentSessionRecord.endedAt`) reopens only for a registration later than its end, an open without `registeredAt` never reopens it, and an end older than the latest registration is ignored. Delivery activity now returns a dormant session to `active`, but never an ended one. Schema migration 5 adds the two time columns; older releases refuse the migrated database.
+- 49d232b: Make daemon lifecycle visible. Enabling a project now names a daemon still running for it on the
+  old socket (`daemon run` refuses when it has the same database open), a monitor interval the
+  daemon's poll cannot meet is reported by `daemon run` and
+  `doctor` (`doctorReport` accepts `pollMs` and reports `pollLimit`), and `daemon stop` with nothing
+  running prints `No daemon running.` and exits 0.
+- 8e4d666: Add `daemon once --force` for testing monitors without waiting: it observes monitors that are not yet due and releases held debounce batches on the same tick. `AgentMonitorRuntime.tick()` accepts a new optional `RuntimeTickOptions` argument with `force`.
+- e8c644c: `events ack` without `--event-ids` now clears every event `events list --unread` shows, including superseded ones.
+  `hook deliver --debug` no longer reports work it just delivered as held.
+  A high-urgency `command-poll` or `api-poll` delivery with no diff now includes the new value (`DeliveryEventSummary.currentValue`), capped at 4096 characters and rendered with each line prefixed `| `.
+- a35a733: Add direct session messages with optional required acknowledgement. Unacknowledged messages can
+  resurface on a configurable schedule and remain visible as needs-attention when the budget is spent.
+- 03b4d20: `events list` and `events ack` now fail for an unknown session id, and `events ack` fails, acknowledging nothing, when `--event-ids` names events that are not the session's. `events ack` reports how many events it acknowledged, and `acknowledgeSession` returns that count.
+- 4835da7: Expose the versioned source-neutral external-event envelope and its JSON value types, strict
+  validator, semantic identity helpers, immutable limits, and structured validation errors.
+  The validator returns canonical JSON; general encoding remains internal. The v1 schema is
+  an additive interoperability contract; durable receipt and runtime ingestion APIs remain target behavior.
+- 0e1d8a2: Add `RuntimeStore.externalEventReceiptStatus()` and `RuntimeStore.externalObjectSequence()` for
+  exact-workspace, read-only lookups. Both refuse corrupt stored rows. The sequence query returns a
+  validated `ExternalObjectSequenceRecord` from one SQLite snapshot.
+  The shared receipt decoder checks stored UTF-8 bytes and ULID fields before returning a record
+  or using it for acceptance.
+- f354da1: Workspace database migration 4 adds storage for external event receipts and per-object sequence
+  high-water marks. Both tables and their unique indexes commit together with the migration record.
+  Existing workspace data is preserved, and source checkpoints remain independent of receipt storage.
+
+  External envelope identifiers now require well-formed Unicode so SQLite preserves receipt and
+  sequence keys exactly. Lone surrogates in an identifier return `invalid_envelope`.
+
+- a9c4754: Add `RuntimeStore.withExternalEventReceipt()` and its public types. It commits an external event's
+  receipt, object-sequence mark, and synchronous durable work together. Replays return the stored
+  receipt, conflicting identities leave storage unchanged, and stale sequences skip durable work.
+  Sequence marks must agree with their associated receipt or a live enclosing reservation. Receipt
+  reads reject invalid SQLite numeric values, and matching replays verify the stored envelope fields.
+- bd540fe: Listing or acknowledging a session’s events now counts as that session’s activity, so a headless consumer that polls its own session no longer goes dormant and lets the daemon stop. `session open` notes the inactivity bound on stderr. Core exports `DEFAULT_SESSION_DORMANCY_MS`.
+- 71d6428: Record durable counts for accepted notify work discarded when an ephemeral monitor is cancelled or its session retires. Show terminal dispositions in doctor and monitor explain after restart.
+
+  Serialize notify admission with declaration and owner retirement so outstanding observations cannot recreate held work. Keep existing holds visible in diagnostics even beside an older disposition.
+
+- 88162f9: Return unacknowledged claims to pending after a restart-safe claim TTL, defaulting to 30 minutes. Configure the shipped runtime with claim-ttl-ms in the workspace coordination file, or use RuntimeStore's claimTtlMs constructor option. Preserve first-surfaced history, recipient cursors and independent delivery reservations.
+
+  Keep lifecycle coordination independent of unapplied claim policy, and resolve offline history policy from its storage workspace without changing audit query scope.
+
+  Preserve the complete claim policy field line, including whitespace, across coordination rewrites.
+
+- e990339: Suspend a session's ephemeral watches when its host process is gone, on verified host surfaces only. A resume of the same session re-arms the watches; a suspension that is never resumed expires after 7 days, and `session list` and `doctor` show the expiry. The verified-surface list is empty today, so no session is suspended yet, and every session whose liveness cannot be verified keeps the existing 30-minute inactivity retirement. `doctor` warns when a suspended session shows activity. `AgentSessionStatus` gains `suspended`, `RuntimeStatus` gains `suspendedSessions`, `HostProcessEvidence` gains an optional `surface`, `HeldNotifyBarrier` gains `owner-suspended`, and the runtime gains a `hostLiveness` option. This is schema version 7.
+- d8b84f8: Record host-process evidence on Claude Code sessions. The `SessionStart` hook stores the identity of the session's host process, or `unknown` with a reason, in a new schema migration. Detection stays off for every Claude surface until it is verified, so sessions record `unknown` and session lifecycle is unchanged. `session list` shows the evidence, and `@agentmonitors/core` exports `detectHostProcess`, `hostProcessLiveness`, `readHostAncestryEntry`, `detectClaudeCodeHostProcess`, `claudeCodeSurface` and the `HostAncestryEntry`, `HostAncestryLookup`, `HostAncestryReader`, `HostArgumentsReader`, `HostProcessEvidence`, `HostProcessLiveness`, `HostProcessSignature` and `ClaudeCodeSurface` types. The migration is schema version 6.
+- a333d93: Use a top-level `cadence` block to configure an interval or cron for any source. Existing
+  `watch.interval` and legacy schedule settings continue to work.
+
+  The runtime coordinates acquisition across processes and tracks a separate cadence for each
+  source scope a monitor selects. Pull-driven watchers stop when their target is edited or removed.
+  Pull-driven plugins can declare `watchMode: 'pull'` to use the monitor's cadence. Existing push
+  plugins continue delivering events from `watch()` as they arrive and can declare `watchMode: 'push'`
+  explicitly. IANA timezone validation applies to every source that declares a `timezone` property.
+  On upgrade, older observation timestamps preserve the full first interval before the next source call.
+
+- 643286b: Deliver settled high-urgency work into verified Codex lead sessions during an active turn. Reserve work through the shared delivery lifecycle so failed pushes leave monitor events available to hooks. Doctor reports Codex control binding status, and reservations carry their expiry and the wake permission of the entire batch.
+- 4f5ec0d: Remove the legacy `agentmonitors inbox` command and core inbox APIs. With the daemon running,
+  find your session ID with `agentmonitors session list`, then use
+  `agentmonitors events list --session <id> --unread` to review pending deliveries and
+  `agentmonitors events ack --session <id> --event-ids <ids>` to acknowledge selected events.
+
+  Core consumers can import `RuntimeDb` for the return type of `createDb`. On upgrade, rows written
+  through the former `InboxService` API stay in the database in `legacy_inbox_items`, including
+  their acknowledgement timestamps. Open the upgraded database in SQLite to read them:
+
+  ```sql
+  SELECT * FROM legacy_inbox_items;
+  ```
+
+  If a table, index, or view already uses the reserved name `legacy_inbox_items`, the upgrade
+  reports the database path and each conflicting name and type. Rename or recreate each
+  conflicting object under a different name, preserving any dependents, then reopen the database.
+
+- 747d8e8: Remove exports that nothing in Agent Monitors uses: `createImmediateNotifier`, `createDebounceNotifier`, `createThrottleNotifier`, `Notifier`, `NotifyCallback`, `fingerprintText`, `SessionEventFilter`, `schedulingDefaults.fileFingerprintPollMs` and `schedulingDefaults.apiPollMs`.
+
+  The runtime applies `notify` timing itself and stores held work, so the in-memory notifiers have no replacement. To query events, use `EventQuery`. A source's own default gives its poll cadence.
+
+  The CLI package description no longer mentions the removed inbox command.
+
+- fbebde6: `command-poll`'s "Command failing" and "Command recovered" signals are no longer rendered by `shape.render: rendered` or evaluated by a `payload` transform. They can no longer hide an earlier output change or be dropped by a CEL gate.
+
+  A source can set the new optional `Observation.health` field (`'failing'` or `'recovered'`) to mark such a signal.
+
+- 1dba02c: Export `canonicalizeJson` from core so API and command polling share one implementation for comparing parsed JSON. Object key order is ignored recursively, and array order remains significant.
+- 1c4677c: Restore source-specific observation intervals for monitors without an authored cadence. File,
+  command, and incoming-change monitors check every 30 seconds. API polls and
+  sources without a valid `defaultPollMs` use five minutes. Plugins can declare a finite, positive
+  default interval, which the runtime rounds up to whole milliseconds. An authored cadence takes
+  precedence, and `verify` uses the same interval as the runtime. `resolveMonitorCadence` retains its
+  single-argument signature. Call `resolveMonitorCadenceForSource` to include source metadata.
+
+  When `verify` attaches to a workspace daemon, it budgets for that daemon's effective monitor
+  interval and wake interval. Each phase keeps the earlier conservative budget as its minimum.
+
+- fc877a5: `validate`, `scan` and `doctor` now warn about unknown or misspelled frontmatter and `watch` keys. A `schedule` monitor with neither a cron expression nor an explicit interval is now rejected; add `cadence: { cron: "..." }` or `cadence: { interval: "..." }`. A cron expression that can never fire is rejected. `init <name> --enable-only` now exits non-zero.
+
+### Patch Changes
+
+- fbebde6: Resume a monitor whose daemon was killed while starting a poll, even when its process ID is in use again. This also recovers monitors that an earlier version left stopped.
+- d95bbb9: Commit delivery bookkeeping atomically, including the deadline clear for a presented truncated post.
+  Count net-suppressed projections separately in doctor and monitor explain for sessions whose current role is lead.
+  Doctor marks delivery counts unavailable when an older daemon omits the suppressed count.
+- fbebde6: Keep monitors running when the system clock steps back. Polls, held events, throttle windows, retries and high-urgency deliveries no longer wait for the clock to catch up. The newest state is still delivered last, even when it was observed at an earlier clock time or by a slow poll.
+- e964ce0: Support Codex hook session registration and advisory delivery.
+- fbebde6: Committing a delivery no longer fails when one of its events was retracted while it was in flight, so the other events are not delivered a second time. If the retracted event was the only one shown for its object, the older events for that object are delivered next.
+- 69febbf: Allow delivery eligibility to use an injected decision clock while keeping reservation expiry on wall time.
+- fbebde6: Compute each delivered diff from what the session was last shown, so a delivery never repeats a change the session has already seen, `incremental` monitors show each single step, and a revert is shown as a revert.
+- e023a28: `doctor` and `monitor explain` no longer interfere with a running daemon tick when a monitor holds work under `notify`. `doctor` could make the tick's database writes fail with "This database connection is busy executing a query", and both commands could report a valid definition as rejected.
+- 2983eb9: Record a tick whose retry drain completes retained work as `triggered` in monitor history. The tick's single history row now counts the drained events in `emitted`, so `agentmonitors monitor history` shows that a retried event was eventually emitted instead of `no-change`. When the source matched no files or rebaselined on that tick, the row keeps that outcome as `sourceOutcome`, and `agentmonitors monitor explain` still reports it.
+- 258a26d: `monitor explain` no longer reports a recorded loss or a retry-drain report as a failed source call. Right after a terminal retry is skipped, after a span whose only observations a hold refused, after a failed retry attempt, or while a monitor is paused behind a terminal retry, the Observation stage now says which stage owns the row, and the verdict falls on Materialization. Materialization's retained-work reasons end with the oldest retry's last error. A genuine source failure still fails the Observation stage.
+- f235e53: `monitor explain` reports rows suppressed by the net collapse under their own `netSuppressed`
+  delivery count instead of folding them into `claimed` or `acknowledged`, so the counts match what
+  a session was actually shown. The net collapse no longer marks rows an earlier claim already
+  surfaced as suppressed when a later recap folds them into a newer endpoint; those rows stay
+  unread until acknowledged. A recap that re-shows an already-claimed endpoint keeps its delta
+  instead of rendering it with no diff.
+- fbebde6: Store a held high-urgency event before a newer event from the same monitor. On a monitor with an urgency range such as `normal..high` and no `notify`, a deleted and quickly recreated file is no longer recorded as deleted last.
+- fbebde6: A hook-state file that cannot be written no longer makes a claim disappear or stops the daemon from updating other sessions. The claim is returned as usual, and the failure is reported as a process warning.
+- 53a532e: Isolate daemon monitor discovery, definition revalidation, and channel binding lookups in child processes. Progress keeps healthy discovery running, and stalled children release their live slots without blocking unrelated directories. Fresh channel heartbeats with unresolved bindings remain eligible for protection. The runtime revalidates the definition after arming a source reservation, preserves cadence on refused starts, and retries pull watchers at their next eligible minute.
+
+  Filesystem lookup deadlines use elapsed time independently of monitor scheduling. Established pull watchers keep their execution snapshot and wait for notify reconciliation before pulling under an edited policy. They recheck with exponential backoff so they can resume after a reverted edit without waiting for a tick.
+
+- fbebde6: `payload.transform` with `language: jq` now works in the CLI and the published core package. Before, every expression was rejected as malformed and the monitor never ran.
+- fbebde6: A session with more than about 32,000 pending events can claim and acknowledge them again instead of failing with `too many SQL variables`. Schema migration 10 adds an index so delivering a large backlog stays fast; older releases refuse the migrated database.
+- 30b9416: Stop a still-running older release from overwriting events committed by a newer one. CLI 0.9 through 0.11 (core 0.11 through 0.13) lose their SQLite locks after opening the workspace database. Once the database is upgraded, their writes, and those of any tool built with SQLite 3.49 or older, fail with a message to restart on the newer release. Stop older daemons before upgrading. `daemon once` also keeps its database locks when a monitor's globs match the database file.
+- 2d023f5: A recipient's per-object cursor no longer moves backward when a claim surfaces only events older than one it was already shown, such as a normal event claimed after a newer high event or a recap of older unread rows. The next delta now always starts from the newest event the recipient has seen. A repeat claim keeps the projection's first claim time and updates only the last-claim fields. Existing databases gain two cursor columns on open, filled from each cursor's baseline event.
+- a35a733: Prioritize due posts in bounded recaps and recover committed post IDs after interrupted replies with workspace-scoped request keys.
+
+  Keep post retries on the original workspace and daemon endpoint, including when the recipient moves.
+
+- a35a733: Keep direct posts eligible when a bounded recap omits them. Return the committed event ID and warn separately when hook-state refresh fails.
+- 7b978c6: High-urgency interrupts no longer become eligible before their full settle window has elapsed since the recorded observation time; they may become eligible up to a second later than before.
+- e375797: Scope reminder diagnostics to the requested workspace while retaining global events.
+  Explain and doctor require live workspace confirmation and request a daemon restart when it is
+  unavailable. If the initial request is sent and the selected daemon does not reply, both commands
+  exit with a connection error. Hook debug reports workspace and global events without delaying
+  delivery output.
+- 53a532e: Reject FIFO monitor files without waiting for a writer.
+- 5d9bc19: The daemon's restart sweep is now safe when another daemon writes the same command journal at the same time. It no longer kills a daemon that registered after the sweep started, and it no longer loses or orphans recorded command PIDs when two sweeps overlap. A daemon started in the background from inside a monitor command is no longer killed when the daemon that ran the command restarts.
+- 8b74209: The daemon's restart sweep no longer reports a SIGKILLed leftover command as failed when the process simply had not run yet to act on the signal. It re-reads targets that still look running, within a single 2-second budget for the whole sweep, before recording the outcome.
+- 87ee701: Keep attempting the pending materialization retries of a cancelled or reaped ephemeral monitor. Before, they were never attempted again and `monitor retry` refused them, so `doctor` failed permanently. The events they produce are delivered to the declaring session, or only recorded if that session has ended or expired. A retry that keeps failing becomes terminal and is reported once, so `agentmonitors monitor retry rearm|skip` can clear it.
+- afc9a6f: Apply workspace scope to both events and recipients in monitor explain and doctor delivery diagnostics.
+- 8c2e8b1: Report malformed persisted notify state with its monitor and workspace. `doctor` keeps reporting valid held batches alongside the diagnostic, and `monitor explain` reports a failure at the notify stage. The stored state stays intact. Event tag filters require exact membership in a valid JSON string array.
+
+  Isolate malformed notify state to its owner during inactivity retirement. Delivery can claim valid siblings when an event has malformed tags, and `doctor` reports the affected event in its workspace diagnostics.
+
+  Report malformed tags on individual history results and acknowledge unread projections independently of tag decoding. Preserve the chosen event set when committing a reservation. Keep persisted history visible in `monitor explain` and continue sibling work when a later notify read encounters corruption.
+
+  Drain eligible outbox retries before refusing malformed notify state. Validate held observations and their captured monitor before replacing a batch with a retirement receipt.
+
+- fbebde6: Sessions closed before upgrading now report the time they ended instead of a date in January 1970, and an older registration no longer reopens them. Schema migration 9 repairs databases that already stored the wrong value.
+- 1c89cb9: Run channel delivery through a shared driver that sizes each reservation and commits only after host confirmation.
+  Allow strict-cap transports to reserve selected events. Report an uncertain channel commit result.
+  Apply direct-post eligibility before choosing a delivery. Measure standalone reminders before leasing them and decline the lease if the claim changes.
+  Keep idle channel sessions active and preserve delivery with older running daemons. Include the pending-work marker on a reminder when it fits.
+- a35a733: Reject conflicting post keys, prevent duplicate presentation of a post offer after a restart, and preserve the claim timing of monitor events omitted from a recap. Keep truncated posts available in unread history and stop resurfacing them after successful output.
+- cdbae7e: A session that is used or resumed while a daemon tick is retiring it, for inactivity or for an expired suspension, now keeps its ephemeral monitors and their held notify work. The suspension and expiry rules for held work are inert until a Claude Code host surface is verified (#831); no released build suspends a session today.
+- fbebde6: Stop showing a partial diff when an object's first change and a later one arrive before a delivery. The delivery now carries no diff in that case, instead of one that leaves out the first change.
+- 0558f3d: Monitor validation messages now name fields by their YAML path, echo short offending values, suggest a fix for type mismatches, and report YAML syntax errors with file, line, column and reason. `validate` also lists each invalid monitor's file path.
+- e840d56: `verify` now writes a scratch file that matches the monitor's globs (for example `agentmonitors-verify-<token>.config.ts` for `*.config.ts`), says where it will write before it starts, and fails at once when no matching path can be derived. After upgrading, restart a running workspace daemon.
+- fbebde6: Stop the watchers that `watchMonitors()` already started when it rejects part-way, for example on an unknown source. A later call can then watch the same monitors.
+- 57d97bd: Store new command lives and sweep receipts in the workspace database. Reconcile legacy command lives in place through their original journal.
+- 921a16e: Version workspace database schemas and commit each numbered upgrade atomically with its version. Refuse databases newer than the supported schema version.
+- 49e54f1: Limit explicit-ID event retraction to the requesting workspace and global events when a workspace is supplied. Events in other workspaces are preserved and excluded from the removal count.
+- f78b887: Security: parse monitor frontmatter only as YAML. A monitor file whose opening line names another language, including JSON, is rejected instead of being evaluated. Upgrade before opening sessions in repositories you don't trust.
+
 ## 0.16.0
 
 ### Minor Changes

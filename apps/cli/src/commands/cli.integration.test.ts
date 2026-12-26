@@ -640,11 +640,11 @@ describe('CLI --help marks required options as required (issue #338 item 2)', ()
     );
   });
 
-  it('events list --help marks --session as required and documents how to find a session id', () => {
+  it('events list --help describes --session and documents how to find a session id', () => {
     const result = run(['events', 'list', '--help']);
     expect(result.exitCode).toBe(0);
     expect(normalizeHelp(result.stdout)).toContain(
-      '--session <id> AgentMon session id (required)',
+      "--session <id> AgentMon session id; lists that session's events",
     );
     expect(result.stdout).toContain(SESSION_DISCOVERY_HINT);
   });
@@ -671,20 +671,11 @@ describe('CLI --help marks required options as required (issue #338 item 2)', ()
   });
 });
 
-// Issue #420 P2: `events list`/`events ack` require --session, but the bare
+// Issue #420 P2: `events ack` requires --session, but the bare
 // commander error gives a manual/no-docs user no way to discover an id. The
 // error now appends a pointer to `session list`, and --help repeats it. The
 // default error line and non-zero exit are unchanged (additive only).
 describe('events --session discovery hint (issue #420 P2)', () => {
-  it('events list without --session: error line unchanged, hint appended, exit 1', () => {
-    const result = run(['events', 'list']);
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain(
-      "error: required option '--session <id>' not specified",
-    );
-    expect(result.stderr).toContain(SESSION_DISCOVERY_HINT);
-  });
-
   it('events ack without --session: error line unchanged, hint appended, exit 1', () => {
     const result = run(['events', 'ack']);
     expect(result.exitCode).toBe(1);
@@ -956,6 +947,7 @@ describe('init', () => {
   it('init <name> --type output matches the spec-documented next-steps text (AC4 regression)', () => {
     const dir = path.join(tempDir, 'init-byte-for-byte');
     mkdirSync(dir, { recursive: true });
+    run(['init', '--enable-only'], dir);
     const monitorsDir = path.join(dir, 'monitors');
     const result = run(
       ['init', 'my-mon', '--dir', monitorsDir, '--type', 'file-fingerprint'],
@@ -973,6 +965,17 @@ describe('init', () => {
       `Prove it delivers end-to-end:  agentmonitors verify my-mon --dir ${monitorsDir}\n`;
     expect(result.stdout).toBe(expected);
     expect(result.stderr).toBe('');
+  });
+
+  it('init <name> names `init --enable-only` before `verify` only until the workspace is enabled (#852)', () => {
+    const dir = mkdtempSync(path.join(tempDir, 'init-enable-first-'));
+    const first = run(['init', 'one', '--type', 'file-fingerprint'], dir);
+    expect(first.stdout).toMatch(
+      /agentmonitors init --enable-only\nProve it delivers end-to-end/,
+    );
+    expect(run(['init', '--enable-only'], dir).exitCode).toBe(0);
+    const second = run(['init', 'two', '--type', 'file-fingerprint'], dir);
+    expect(second.stdout).not.toContain('--enable-only');
   });
 
   // Issue #836: the scaffold uses the documented cadence placement
@@ -14337,44 +14340,37 @@ describe('hook deliver: always-on no-socket stderr diagnostic (issue #389 P2)', 
 // ---------------------------------------------------------------------------
 // Issue #389 P3: `events --help` listed `list [options]` with no hint that
 // `--session <id>` is mandatory, so the requirement was discoverable only by
-// running the command and reading commander's error. `--session` stays
-// required (non-goal to change); the help now says so.
+// running the command and reading commander's error. The help now says which
+// modes need it: `ack` always, `list` only for one session (issue #866).
 // ---------------------------------------------------------------------------
-describe('events help names the required --session option (issue #389 P3)', () => {
+describe('events help names what --session does (issue #389 P3, #866)', () => {
   // Commander hard-wraps subcommand summaries at the terminal width, so the
   // requirement can land split across two lines. Collapse whitespace before
   // asserting, or this test measures the wrap point rather than the wording.
   const collapse = (text: string): string => text.replace(/\s+/g, ' ');
 
-  it('`events --help` says --session is required in the list subcommand summary', () => {
+  it('`events --help` names both list modes in the subcommand summary', () => {
     const result = run(['events', '--help']);
     expect(result.exitCode).toBe(0);
     expect(collapse(result.stdout)).toContain(
-      'List events for a session (requires --session <id>)',
+      "List the workspace's events, or one session's with --session <id>",
     );
   });
 
-  it('`events --help` says the same for the ack subcommand summary', () => {
+  it('`events --help` says --session is required in the ack subcommand summary', () => {
     const result = run(['events', '--help']);
     expect(collapse(result.stdout)).toContain(
       'Acknowledge one or more events for a session (requires --session <id>)',
     );
   });
 
-  it('`events list --help` marks --session required', () => {
+  it('`events list --help` describes both modes', () => {
     const result = run(['events', 'list', '--help']);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('--session <id>');
-    expect(result.stdout).toContain('required');
-  });
-
-  // Non-goal guard: documenting the requirement must not relax it.
-  it('omitting --session still fails', () => {
-    const result = run(['events', 'list']);
-    expect(result.exitCode).not.toBe(0);
-    expect(`${result.stdout}${result.stderr}`).toContain(
-      "required option '--session <id>'",
-    );
+    const help = collapse(result.stdout);
+    expect(help).toContain('Without --session, lists every event');
+    expect(help).toContain('shows and changes no delivery state');
+    expect(help).toContain('With --session <id>, lists the events');
   });
 });
 
@@ -14470,10 +14466,10 @@ describe('command-poll failures are visible', { timeout: 60_000 }, () => {
       runWithEnv(['daemon', 'once', '.claude/monitors'], env, dir).exitCode,
     ).toBe(0);
     expect(doctor(dir, env)).toMatchObject({ status: 'fail' });
-    expect(doctor(dir, env)?.detail).toContain('command failing');
+    expect(doctor(dir, env)?.detail).toContain('ENOENT');
   });
 
-  it('doctor does not pass a command that exits non-zero', () => {
+  it('doctor warns about a command that exits non-zero', () => {
     const { dir } = project('doctor-exit', ['sh', '-c', 'exit 3']);
     const env = { AGENTMONITORS_DB: path.join(dir, 'runtime.db') };
     expect(
@@ -14497,5 +14493,173 @@ describe('command-poll failures are visible', { timeout: 60_000 }, () => {
     const result = run(['monitor', 'test', '.claude/monitors/d'], dir);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('exit status 0');
+  });
+});
+
+// Issue #854: doctor and monitor explain must report failing observations.
+describe('failing observations are reported', { timeout: 60_000 }, () => {
+  function project(name: string, watch: string[]) {
+    const dir = path.join(tempDir, `failing-observation-${name}`);
+    const monitorDir = path.join(dir, '.claude', 'monitors', 'm');
+    mkdirSync(monitorDir, { recursive: true });
+    writeFileSync(
+      path.join(monitorDir, 'MONITOR.md'),
+      [
+        '---',
+        'name: M',
+        'watch:',
+        ...watch,
+        'urgency: normal',
+        '---',
+        'R.',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    const env = {
+      HOME: path.join(dir, 'home'),
+      XDG_DATA_HOME: path.join(dir, 'data'),
+      AGENTMONITORS_DB: path.join(dir, 'runtime.db'),
+    };
+    return { dir, env };
+  }
+
+  function json<T>(
+    args: string[],
+    env: Record<string, string>,
+    dir: string,
+  ): { exitCode: number; body: T } {
+    const result = runWithEnv([...args, '--format', 'json'], env, dir);
+    return { exitCode: result.exitCode, body: JSON.parse(result.stdout) as T };
+  }
+
+  interface Doctor {
+    checks: { name: string; status: string; detail: string }[];
+  }
+
+  /** Tick once, then read back what doctor, explain and history say. */
+  function inspect(dir: string, env: Record<string, string>) {
+    const tick = runWithEnv(['daemon', 'once', '.claude/monitors'], env, dir);
+    const doctor = json<Doctor>(['doctor'], env, dir);
+    const explain = json<{
+      stages: { id: string; status: string; reason: string }[];
+    }>(['monitor', 'explain', 'm'], env, dir);
+    // Explicit JSON: the default format depends on who is running the CLI.
+    const history = json<{ result: string }[]>(
+      ['monitor', 'history', 'm', '--format', 'json'],
+      env,
+      dir,
+    );
+    return {
+      tick,
+      doctor,
+      check: doctor.body.checks.find((check) => check.name === 'monitor:m'),
+      observation: explain.body.stages.find(
+        (stage) => stage.id === 'observation',
+      ),
+      history,
+    };
+  }
+
+  it('doctor fails an incoming-changes monitor whose branch does not exist', () => {
+    const { dir, env } = project('branch', [
+      '  type: incoming-changes',
+      "  paths: ['docs/**']",
+      '  branch: nope',
+    ]);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.invalid',
+        'commit',
+        '-q',
+        '--allow-empty',
+        '-m',
+        'init',
+      ],
+      { cwd: dir },
+    );
+    const { doctor, check, observation } = inspect(dir, env);
+    expect(observation?.status).toBe('failure');
+    expect(check?.status).toBe('fail');
+    expect(check?.detail).toContain('latest observation errored: ');
+    expect(check?.detail).toContain('could not resolve the configured ref');
+    expect(doctor.exitCode).toBe(1);
+  });
+
+  it.each([
+    ['spawn', "['git status --porcelain']", 'ENOENT'],
+    ['signal', "[sh, -c, 'kill -TERM $$']", 'terminated by signal'],
+  ])(
+    'records a command %s failure as errored, on every tick',
+    (name, command, message) => {
+      const { dir, env } = project(name, [
+        '  type: command-poll',
+        `  command: ${command}`,
+        '  interval: 1s',
+      ]);
+      for (let tick = 0; tick < 2; tick += 1) {
+        if (tick > 0) execFileSync('sleep', ['1.1']);
+        const seen = inspect(dir, env);
+        expect(seen.tick.stdout + seen.tick.stderr).toContain(message);
+        expect(seen.history.body.map((record) => record.result)).toContain(
+          'errored',
+        );
+        expect(seen.observation?.status).toBe('failure');
+        expect(seen.observation?.reason).toContain(message);
+        expect(seen.check?.status).toBe('fail');
+        expect(seen.check?.detail).toContain(message);
+        expect(seen.doctor.exitCode).toBe(1);
+      }
+    },
+  );
+
+  it.each(['text-diff', 'json-diff'])(
+    'keeps a nonzero exit with a result out of errored under %s',
+    (strategy) => {
+      const { dir, env } = project(`usable-${strategy}`, [
+        '  type: command-poll',
+        `  command: [sh, -c, 'echo 1; exit 1']`,
+        '  interval: 1s',
+        '  change-detection:',
+        `    strategy: ${strategy}`,
+      ]);
+      inspect(dir, env);
+      execFileSync('sleep', ['1.1']);
+      const { history, observation, check } = inspect(dir, env);
+      expect(history.body.map((record) => record.result)).not.toContain(
+        'errored',
+      );
+      expect(observation?.status).toBe('healthy');
+      expect(observation?.reason).toContain('exited 1, no change');
+      expect(check?.status).toBe('warn');
+    },
+  );
+
+  it('keeps a nonzero exit healthy under the exit-code strategy', () => {
+    const { dir, env } = project('exit-code', [
+      '  type: command-poll',
+      "  command: [sh, -c, 'exit 3']",
+      '  change-detection:',
+      '    strategy: exit-code',
+    ]);
+    const { check, observation, history } = inspect(dir, env);
+    expect(history.body.map((record) => record.result)).not.toContain(
+      'errored',
+    );
+    expect(observation?.status).toBe('healthy');
+    expect(check?.status).toBe('pass');
+  });
+
+  it('counts a monitor file that fails to parse', () => {
+    const { dir, env } = project('parse', ['  type: [']);
+    const { body } = json<Doctor>(['doctor'], env, dir);
+    expect(
+      body.checks.find((check) => check.name === 'monitors-directory')?.detail,
+    ).toContain('Found 1 monitor(s)');
   });
 });

@@ -1,6 +1,6 @@
 import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
 import {
-  appendMarkerWithinCap as appendSharedMarkerWithinCap,
+  appendMarkerWithinCap,
   buildEventBlock as buildSharedEventBlock,
   escapeShellPath,
   packWholeBlocks as packSharedWholeBlocks,
@@ -109,8 +109,8 @@ export function renderHookReminderFooter(
  * rendered by one marker, falsely implying the mid-truncated event's own
  * omitted tail would also redeliver).
  *
- * `agentmonitors events list` **requires** `--session <id>` (issue #420 P2,
- * `apps/cli/src/commands/events.ts`) — a bare `agentmonitors events list
+ * `events list --unread` is per session and needs `--session <id>` (issue #420
+ * P2, `apps/cli/src/commands/events.ts`) — a bare `agentmonitors events list
  * --unread` exits 1, so the marker renders the exact, directly executable
  * command for the session that received THIS delivery, taking `sessionId`
  * from the claim itself and sanitizing it the same way every other
@@ -119,7 +119,7 @@ export function renderHookReminderFooter(
  * would otherwise corrupt the rendered command.
  *
  * The caller passes this marker's own length to {@link packEventsUnderCap}
- * and {@link truncateForCap} — so the varying length of a longer or shorter
+ * and {@link truncateWithMarker} — so the varying length of a longer or shorter
  * session id (and, now, socket path) is already accounted for in cap sizing;
  * no separate adjustment is needed at each call site.
  */
@@ -230,33 +230,6 @@ export interface HookDeliveryOutput {
     hookEventName: string;
     additionalContext: string;
   };
-}
-
-/**
- * Truncate `value` so the returned string is at most `cap` UTF-16 code units,
- * cutting only at a Unicode CODE-POINT boundary (never splitting a surrogate
- * pair) and, when truncation occurs, appending `marker` so the final string —
- * marker included — is still ≤ `cap`. Delegates to the shared
- * {@link truncateWithMarker} (`delivery-event-render.ts`) so this transport and
- * the channel's per-event diff bound share one code-point-safe implementation.
- */
-function truncateForCap(value: string, cap: number, marker: string): string {
-  return truncateWithMarker(value, cap, marker);
-}
-
-/**
- * Append `marker` to `body`, trimming `body` at a Unicode code-point boundary
- * only if the marker would push it past `cap`, so the result (marker
- * included) is always ≤ `cap`. Used for the single pathological case where
- * one event's own block already exceeds the cap and must be shown partially
- * (see {@link renderHookDelivery}).
- */
-function appendMarkerWithinCap(
-  body: string,
-  cap: number,
-  marker: string,
-): string {
-  return appendSharedMarkerWithinCap(body, cap, marker);
 }
 
 /**
@@ -697,7 +670,7 @@ export function renderHookDeliveryWithCoverage(
       hookSpecificOutput: {
         hookEventName,
         additionalContext:
-          truncateForCap(
+          truncateWithMarker(
             `${HOOK_ATTRIBUTION_PREFIX}${reminder}${actionStep}`,
             MAX_ADDITIONAL_CONTEXT - pendingSuffix.length,
             claimedUnreadMarker,

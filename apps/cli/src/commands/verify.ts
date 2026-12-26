@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -242,6 +243,28 @@ const TRIGGER_CONTENT = (token: string): string =>
   `AgentMon verify trigger ${token}\ngenerated to prove end-to-end delivery\n`;
 
 /**
+ * Remove `from` and its parents up to and including `outermost`, stopping at the
+ * first one that is not empty (or is already gone): `rmdirSync` never takes
+ * anyone else's files with it.
+ */
+function removeEmptyDirs(from: string, outermost: string): void {
+  const stop = path.resolve(outermost);
+  let dir = path.resolve(from);
+  for (;;) {
+    // Never climb above `outermost`, even if `from` is not beneath it.
+    const below = path.relative(stop, dir);
+    if (below.startsWith('..') || path.isAbsolute(below)) return;
+    try {
+      rmdirSync(dir);
+    } catch {
+      return;
+    }
+    if (dir === stop) return;
+    dir = path.dirname(dir);
+  }
+}
+
+/**
  * Build the auto-trigger for a file-fingerprint monitor from the target that
  * {@link resolveAutoTarget} chose:
  * 1. A **scratch file** matching a pattern glob (zero mutation of any existing
@@ -260,6 +283,8 @@ function buildAutoTrigger(
   const target = autoTarget.path;
   if (autoTarget.kind === 'scratch') {
     let created = false;
+    // The outermost directory `fire` had to create for the scratch file.
+    let createdDir: string | undefined;
     return {
       objectKey: target,
       // A synthetic scratch file — its name carries
@@ -271,15 +296,18 @@ function buildAutoTrigger(
       fire: () => {
         // The glob's static directory prefix normally already exists; create it
         // defensively so a pattern like `logs/*.txt` in a fresh tree doesn't
-        // ENOENT. Any dir created this way is left in place on revert (rare,
-        // negligible) — only the scratch file itself is removed.
-        mkdirSync(path.dirname(target), { recursive: true });
+        // ENOENT. `revert` removes whatever this created (issue #852).
+        createdDir = mkdirSync(path.dirname(target), { recursive: true });
         writeFileSync(target, TRIGGER_CONTENT(token), 'utf-8');
         created = true;
       },
       revert: () => {
         if (created && existsSync(target)) rmSync(target, { force: true });
         created = false;
+        if (createdDir !== undefined) {
+          removeEmptyDirs(path.dirname(target), createdDir);
+          createdDir = undefined;
+        }
       },
     };
   }
@@ -605,11 +633,6 @@ async function useWorkspaceDaemon(
   workspace: string,
 ): Promise<IsolatedDaemon> {
   const state = readLocalState(workspace);
-  if (!state.enabled) {
-    throw new VerifySetupError(
-      'This workspace is not enabled, so --use-workspace-daemon cannot target its daemon. Run `agentmonitors init --enable-only` first, or drop the flag to verify against an isolated daemon.',
-    );
-  }
   const socketPath = resolveSocketPath(
     resolveManualDaemonSocketPath(undefined, workspace) ?? undefined,
   );
@@ -727,6 +750,26 @@ async function pollUntil<T>(
   return null;
 }
 
+/** `work`, or a rejection once `ms` elapses first. */
+async function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => {
+            reject(new Error('timed out'));
+          },
+          Math.max(0, ms),
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Resolve the target monitor: an explicit id, or the sole monitor when the
  * workspace has exactly one. Ambiguity (0 or >1 with no id) is a setup error
@@ -810,6 +853,13 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
   const stages: Stage[] = [];
   let session: AgentSessionRecord | undefined;
   let trigger: Trigger | null = null;
+  // #852: which of verify's session directories exist already, so teardown
+  // removes only what this run created.
+  const hookStateRoot = path.join(workspace, '.agentmonitors');
+  const hookStateParents = [
+    path.join(hookStateRoot, 'sessions'),
+    hookStateRoot,
+  ].filter((dir) => !existsSync(dir));
   // #407: set once the scratch object's events have been retracted/suppressed, so
   // the crash-safety pass in `finally` (and the signal handler) skips the work on
   // the happy path and only runs when an interruption hit before cleanup.
@@ -861,10 +911,32 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       }
     }
     if (session) {
+      let dormant = false;
       try {
-        await closeSessionClient(session.id, daemon.socketPath);
+        const closed = await closeSessionClient(session.id, daemon.socketPath);
+        dormant = closed.status === 'dormant';
       } catch {
         /* daemon may already be gone; best-effort cleanup */
+      }
+      // A session not known to be closed keeps its directory: the daemon still
+      // writes there.
+      if (!dormant) return;
+      // #852: the throwaway session's hook-state directory is verify's own.
+      try {
+        // A workspace daemon without this guarantee would fail its ticks on the
+        // missing directory, so leave the directory to it.
+        if (useWorkspaceDaemon && !(await keepsRemovedHookState(daemon)))
+          return;
+        rmSync(path.dirname(session.hookStatePath), {
+          recursive: true,
+          force: true,
+        });
+        const outermost = hookStateParents.at(-1);
+        if (outermost !== undefined) {
+          removeEmptyDirs(path.join(hookStateRoot, 'sessions'), outermost);
+        }
+      } catch {
+        /* best-effort: never turns a proven delivery into a failure */
       }
     }
   };
@@ -1181,6 +1253,28 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     const hookEventName =
       lifecycle === 'turn-interruptible' ? 'UserPromptSubmit' : 'SessionStart';
     inFlightStage = 'deliver';
+    // #852: a `normal`/`low` monitor is proved through the post-compact recap,
+    // which carries far more than an ordinary turn does. Claim the turn first,
+    // through the same hook path, so the report can show what it really gets.
+    // `undefined` means the sample was not captured; `null`, nothing delivered.
+    let ordinaryTurnContext: string | null | undefined;
+    let sampleFailure = '';
+    if (lifecycle === 'post-compact') {
+      try {
+        // Half of what is left, so a slow sample cannot starve the proof claim.
+        ordinaryTurnContext = await within(
+          (postObserveDeadline - Date.now()) / 2,
+          claimAndRender(
+            session.id,
+            'turn-interruptible',
+            daemon.socketPath,
+            'UserPromptSubmit',
+          ),
+        );
+      } catch (error) {
+        sampleFailure = `; ordinary-turn sample not captured (${error instanceof Error ? error.message : String(error)})`;
+      }
+    }
     // Same carried deadline as materialize above (#442 round 20) — deliver is
     // the second half of the remainder budget re-granted from observe's
     // actual resolution time, not a second independent extension.
@@ -1222,7 +1316,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
     stages.push({
       name: 'deliver',
       status: 'pass',
-      detail: `claimed at ${lifecycle}`,
+      detail: `claimed at ${lifecycle}${sampleFailure}`,
     });
 
     // #407/#414: the workspace daemon outlives this run, so verify's own trigger
@@ -1243,7 +1337,17 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
       });
       scratchEventsRetracted = true;
     }
-    return finalize({ ok: true, stages, additionalContext });
+    return finalize({
+      ok: true,
+      stages,
+      additionalContext,
+      provenLifecycle: lifecycle,
+      ...(lifecycle === 'turn-interruptible'
+        ? { ordinaryTurnContext: additionalContext }
+        : ordinaryTurnContext !== undefined
+          ? { ordinaryTurnContext }
+          : {}),
+    });
   } catch (error) {
     if (error instanceof DaemonDied) {
       // Mark the stage that was actually in flight when the daemon died (not the
@@ -1314,6 +1418,21 @@ async function claimAndRender(
     flow.output?.hookSpecificOutput.additionalContext ?? null;
   await flow.commit();
   return additionalContext;
+}
+
+/** Whether the daemon leaves an ended session's removed hook state alone. */
+async function keepsRemovedHookState(daemon: IsolatedDaemon): Promise<boolean> {
+  const reply: unknown = await callDaemon(
+    'ping',
+    {},
+    { socketPath: daemon.socketPath },
+  );
+  return (
+    typeof reply === 'object' &&
+    reply !== null &&
+    'keepsRemovedHookState' in reply &&
+    reply.keepsRemovedHookState === true
+  );
 }
 
 /**
@@ -1695,6 +1814,33 @@ export const verifyCommand = new Command('verify')
           throw new VerifySetupError(
             `Unknown source "${monitor.frontmatter.watch.type}" for monitor "${monitor.id}". Available: ${registry.names().join(', ')}.`,
           );
+        }
+
+        // Real hook delivery is silent in a workspace that was never enabled, so
+        // a PASS there would be false (issue #852).
+        if (!readLocalState(workspace).enabled) {
+          const failed: VerifyResult = {
+            ok: false,
+            monitorId: monitor.id,
+            stages: [
+              {
+                name: 'enabled',
+                status: 'fail',
+                detail: 'monitoring is not enabled for this workspace',
+              },
+            ],
+            failure: {
+              kind: 'setup',
+              message: `this workspace is not enabled, so a real session would be delivered nothing. Run \`agentmonitors init --enable-only\` in ${workspace}, then re-run verify.`,
+            },
+            elapsedMs: 0,
+            channelRoute: workspaceChannelRoute(workspace, new Date()),
+          };
+          console.log(
+            json ? renderVerifyJson(failed) : renderVerifyText(failed),
+          );
+          process.exitCode = 1;
+          return;
         }
 
         // Decide what the auto-trigger will write before booting anything, so

@@ -65,6 +65,9 @@ type ChangeStrategy = 'text-diff' | 'json-diff' | 'exit-code';
 /** Longest stdout/stderr excerpt in an execution report (003 §11.5). */
 const EXCERPT_CHARS = 500;
 
+/** The failure text of a run that shutdown cancelled, or refused to start. */
+const CANCELLED = 'Command cancelled during shutdown';
+
 /** Grace period between SIGTERM and SIGKILL on timeout (003 §11.2). */
 const SIGKILL_GRACE_MS = 5_000;
 
@@ -397,7 +400,7 @@ async function runCommand(
   if (shutdownSignal?.aborted) {
     return {
       kind: 'failure',
-      error: 'Command cancelled during shutdown',
+      error: CANCELLED,
       stderrTail: '',
     };
   }
@@ -429,7 +432,7 @@ async function runCommand(
   if (shutdownSignal?.aborted) {
     return {
       kind: 'failure',
-      error: 'Command cancelled during shutdown',
+      error: CANCELLED,
       stderrTail: '',
     };
   }
@@ -763,7 +766,7 @@ async function runCommand(
         finish({
           kind: 'failure',
           error: cancelled
-            ? 'Command cancelled during shutdown'
+            ? CANCELLED
             : (armingError ??
               'Could not arm command lifetime bound: launcher exited before acknowledgement'),
           stderrTail: stderrTailString(),
@@ -1234,6 +1237,7 @@ function describeHealth(
  * users supply a precommitted owner; in-process users need no ownership journal.
  * An optional shutdown signal rejects new admissions and forcefully terminates
  * in-flight command groups through the identity gate before their observers settle.
+ * Such an observation rejects with an `ObservationCancelledError` (by name).
  * @public
  */
 export function createCommandPollSource(
@@ -1270,6 +1274,14 @@ async function observeCommand(
 
   const outcome = await runCommand(scope, effectiveCwd, owner, shutdownSignal);
 
+  // A run cut short by shutdown says nothing about the command: no observation,
+  // no health edge, no new state (003 §11.5).
+  if (outcome.kind === 'failure' && outcome.error === CANCELLED) {
+    throw Object.assign(new Error(CANCELLED), {
+      name: 'ObservationCancelledError',
+    });
+  }
+
   // ---- Execution failure path (003 §11.5) -------------------------------------
   if (outcome.kind === 'failure') {
     // Prior state is kept (no re-baseline, no state loss). Emit only on the
@@ -1290,6 +1302,7 @@ async function observeCommand(
     return {
       observations: wasFailing ? [] : [failingObservation(scope, outcome)],
       nextState,
+      failure: outcome.error,
       execution: {
         failed: true,
         error: outcome.error,

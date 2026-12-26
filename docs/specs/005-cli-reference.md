@@ -232,6 +232,9 @@ Human-readable only (no `--format` flag). Byte-for-byte unchanged by the bootstr
 - **Failure (duplicate):** prints to stderr `Monitor already exists: <dir>/<name>/MONITOR.md`; exits with code 1.
 - **Failure (unsupported seed):** `--glob` on a `--type` with no path-pattern list in its template (`api-poll`, `command-poll`, `schedule`, `pr-review`, `my-prs`) prints to stderr `--glob is not supported for --type <type> (only file-fingerprint and incoming-changes have a path-pattern list)`; exits with code 1. No directory is created. `--command` on any `--type` other than `command-poll` prints to stderr `--command is not supported for --type <type> (only command-poll has a seedable command: argv array; the pr-review and my-prs presets ship a fixed gh query)`; exits with code 1. No directory is created. The presets deliberately reject `--command`: their `gh` query and its `--jq` reduction are the preset (see [003 §11.9](./003-source-plugins.md)), and replacing the argv would leave the monitor body describing transitions the new command cannot produce.
 
+When the current directory's workspace is not enabled, the next steps name
+`agentmonitors init --enable-only` before the `verify` command, which would otherwise fail there.
+
 #### Seed flags (`--glob`, `--command`, `--name`, `--urgency`)
 
 Each seed flag, when passed, replaces the corresponding field in the chosen `--type`'s template with the value given — value-preserving, not byte-for-byte: `--name`/`--glob`/`--command` values are re-emitted as single-quoted YAML scalars. The rest of the template (comments, other fields, body) is unchanged. `--glob` is repeatable (`--glob a --glob b` seeds a two-entry list) and is only meaningful for the two source types whose template has a path-pattern list: it writes `watch.globs` for `file-fingerprint` and `watch.paths` for `incoming-changes` (the field name differs per source; see [001 §2](./001-monitor-definition.md)). Values are re-emitted as single-quoted YAML scalars (`'` doubles to `''`), so arbitrary text — including embedded quotes, colons, or `#` — round-trips safely through `validate`. A scaffold with seed flags applied still passes `agentmonitors validate` (same as the zero-flag template).
@@ -389,6 +392,23 @@ are invalid and produce a bounded diagnostic naming `INPUT_LIMIT_EXCEEDED`.
   checked; a warning names them.
 - In a monitors directory, a bare `MONITOR.md` is reported: as a warning when other files were found,
   and otherwise as an error. Both say to move it to `<id>/MONITOR.md`.
+
+### User-level monitors in commands (_target_, Refs #258)
+
+- `init <name> --user` scaffolds into the user monitors root
+  ([001 §6.1](./001-monitor-definition.md#61-user-level-monitors-target)).
+- `validate`, `scan` and `doctor` cover both roots by default and label each monitor `user` or
+  `project`. An explicit path or `--dir` selects only that directory,
+  for `monitor explain` and `verify` too.
+- `validate` with no path reports an invalid user-level monitor as a warning, so one personal file does
+  not fail every project. An explicit path to the user root exits non-zero as usual. A user-level glob
+  that matches nothing in this project is not a warning.
+- `doctor` accepts a project with no monitors directory when user-level monitors exist.
+- `monitor explain user:<id>` answers for the current workspace.
+- `verify` **MUST NOT** create, edit or remove any file outside the workspace. For a monitor that watches
+  only outside paths, it says so and points to `--trigger-cmd` and `--manual`.
+- In a project that is not enabled, `session start` does not mention user-level monitors. `doctor`
+  reports them as not running there.
 
 ### Not-enabled notice (_current_, issue #837)
 
@@ -1021,7 +1041,9 @@ suppressed. A count is omitted while it is zero.
 
 A genuinely idle monitor therefore renders `○` at the observation stage with an affirmative verdict
 (e.g. "Source ran, observed 0 changes — your watched target genuinely hasn't changed (not a bug)."),
-never `✗`. JSON output returns:
+never `✗`. When the history row carries `exitCode`
+([003 §11.5](./003-source-plugins.md#115-failure-semantics-fail-open-as-a-health-signal)), the reason names it instead,
+e.g. "Source ran, exited 1, no change." JSON output returns:
 
 ```json
 {
@@ -1837,8 +1859,23 @@ enabled, the daemon stops at a tick once both deadlines have elapsed. See [§9.2
 ### §11.1 `events list`
 
 ```
-agentmonitors events list --session <id> [options]
+agentmonitors events list [--session <id>] [options]
 ```
+
+`events list` has two modes:
+
+- **Workspace listing** (no `--session`, _current_, issue #866) — read-only: the materialized
+  `monitor_events` rows of `--workspace`, plus workspace-agnostic (global) rows, newest first. It
+  needs no session. It reads and changes **no delivery state** (unread, claimed, acknowledged),
+  which is per session, so rows carry no `deliveryState`. Ephemeral-monitor events
+  ([007 §4.6](./007-agent-facing-interaction.md)) and direct posts
+  ([002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current))
+  belong to sessions and are never listed here.
+- **Session listing** (`--session <id>`) — the events projected into that session, with its delivery
+  state.
+
+Both modes use the daemon socket, with the no-daemon store path of §1. `events ack` still requires
+`--session`.
 
 **`--session` takes the AgentMon session id** on both `events list` and `events ack` — the `id` from
 `session open` / `session list`, not the host's own session id (`hostSessionId`). A value that names
@@ -1847,31 +1884,54 @@ with `Session not found: <value>` on stderr, on both the daemon and the no-daemo
 session with no events still lists `[]` and exits 0. (A bare `events ack` with no daemon reachable
 is refused for the missing `--event-ids` before the session is looked up.)
 
-| Flag                  | Type                | Default                                               | Description                                                              |
-| --------------------- | ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
-| `--session <id>`      | string (required)   | —                                                     | AgentMon session id                                                      |
-| `--socket <path>`     | string              | resolved default                                      | Unix domain socket path                                                  |
-| `--workspace <path>`  | string              | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace whose daemon or persisted store holds the session (issue #802) |
-| `--monitor <id>`      | string              | —                                                     | Filter by monitor id                                                     |
-| `--urgency <urgency>` | choices             | —                                                     | `low`, `normal`, `high`                                                  |
-| `--tag <tag>`         | string (repeatable) | `[]`                                                  | Filter by tag; may be specified multiple times                           |
-| `--scope <pairs>`     | string              | —                                                     | Scope filters as `key=value,key2=value2`                                 |
-| `--unread`            | boolean flag        | —                                                     | Only unread events (unacknowledged — see note below)                     |
-| `--since-baseline`    | boolean flag        | —                                                     | Only events since the session baseline                                   |
-| `--format <format>`   | choices             | auto (see §1)                                         | `toon`, `json`, `text`                                                   |
+| Flag                  | Type                | Default                                               | Description                                                                          |
+| --------------------- | ------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `--session <id>`      | string              | —                                                     | AgentMon session id; selects the session listing                                     |
+| `--socket <path>`     | string              | resolved default                                      | Unix domain socket path                                                              |
+| `--workspace <path>`  | string              | `$CLAUDE_PROJECT_DIR`, else current working directory | Workspace to list, or whose daemon or persisted store holds the session (issue #802) |
+| `--monitor <id>`      | string              | —                                                     | Filter by monitor id                                                                 |
+| `--urgency <urgency>` | choices             | —                                                     | `low`, `normal`, `high`                                                              |
+| `--tag <tag>`         | string (repeatable) | `[]`                                                  | Filter by tag; may be specified multiple times                                       |
+| `--scope <pairs>`     | string              | —                                                     | Scope filters as `key=value,key2=value2`                                             |
+| `--since <iso>`       | string              | —                                                     | Only events created after this ISO-8601 date or date-time                            |
+| `--limit <n>`         | positive integer    | —                                                     | Only the newest `n` matching events                                                  |
+| `--unread`            | boolean flag        | —                                                     | Only unread events (unacknowledged — see note below); requires `--session`           |
+| `--since-baseline`    | boolean flag        | —                                                     | Only events since the session baseline; requires `--session`                         |
+| `--format <format>`   | choices             | auto (see §1)                                         | `toon`, `json`, `text`, `id`                                                         |
 
-**`--session` discovery (issue #420 P2).** `--session` is required, but a manual/no-docs user has
-no obvious way to find an id from the bare `error: required option '--session <id>' not specified`
-line. Both `events list` and `events ack` therefore append a second stderr line to that error —
-`Run \`agentmonitors session list\` to find a session id.`— and repeat the same pointer in`--help`'s trailing text. The default `error:` line and the non-zero exit are unchanged; the hint
-is strictly additive.
+`--since` is exclusive of the given instant. A date alone is UTC midnight; a date-time with no zone
+is local time. An unparseable `--since`, a `--limit` that is not a positive whole number, or
+`--unread`/`--since-baseline` without `--session` exits 1. `--format id` prints one event id per
+line and nothing when there are none.
 
-**The requirement is stated in `--help`, not only in the error (issue #389 P3).** `events --help`
-renders one summary line per subcommand, so a reader who never runs the command still has to
-discover `--session` from a runtime error. Both summaries therefore name it — _"List events for a
-session (requires `--session <id>`)"_ and _"Acknowledge one or more events for a session (requires
-`--session <id>`)"_ — and the option's own description is suffixed `(required)`. `--session` stays
-**required** on both subcommands; only its documentation changed.
+**Unknown `--monitor` (workspace listing).** A monitor id exits 1 with `Unknown monitor: <id>` when
+`<workspace>/.claude/monitors` defines no monitor with it (a definition that fails to parse still
+counts) **and** the workspace has no event or observation-history record for it. A known monitor
+with nothing matching lists `[]` and exits 0. A monitor defined only in another directory is known
+once a tick has observed it. The session listing does not check `--monitor`.
+
+**Session-only ids (workspace listing).** `--monitor message/post` and any `--monitor ephemeral:...`
+exit 1: those events belong to one session, and the message points at `--session <id>`.
+
+**A daemon for another workspace (workspace listing).** The listing asks the daemon what it serves
+(the `scope` IPC method) and exits 1, naming that workspace, when the daemon serves neither this
+workspace nor this workspace's database. This happens when `--socket` or `AGENTMONITORS_SOCKET` names
+another workspace's daemon. A daemon sharing the database is accepted, as is a daemon too old to
+answer `scope`.
+
+**No store yet (workspace listing).** With no daemon reachable and no database file for the
+workspace, the listing is empty (`No events found.` in text), exits 0 and creates nothing. stderr says
+the workspace has no persisted store yet.
+
+**`--session` discovery (issue #420 P2).** A manual/no-docs user has no obvious way to find a
+session id, so `events list --help` points at `agentmonitors session list`, and `events ack`, which
+requires `--session`, appends the same pointer to `error: required option '--session <id>' not
+specified` (the default `error:` line and the non-zero exit are unchanged).
+
+**The modes are stated in `--help` (issue #389 P3).** `events --help` renders one summary line per
+subcommand: _"List the workspace's events, or one session's with `--session <id>`"_ and
+_"Acknowledge one or more events for a session (requires `--session <id>`)"_. `events list --help`
+says the workspace listing shows and changes no delivery state.
 
 **A listing is session activity (issue #808).** `events list` and a successful `events ack` advance
 the session's last activity and revive one that inactivity retired, with a daemon or on the store
@@ -1887,7 +1947,8 @@ disambiguates: `unread` (never surfaced), `claimed` (surfaced once, still unackn
 **TOON output (`--format toon`):** encodes the `MonitorEventRecord[]` array using `@toon-format/toon` `encode()`. Decodes losslessly to the JSON value.
 
 **Text output (`--format text`):** the compact view, and the default in a human terminal (agent
-contexts default to `toon`; see "Output formats"). `--help` names it. One line per event: `<id>  <monitorId>  <urgency>  <deliveryState>  <title>`,
+contexts default to `toon`; see "Output formats"). `--help` names it. In the session listing, one
+line per event: `<id>  <monitorId>  <urgency>  <deliveryState>  <title>`,
 with a trailing `  <summary>` appended when the event's per-object `summary` (002 §5.1) says
 something the monitor's authored `title` (002 §5.4) doesn't already — i.e. `summary` differs from
 `title`. `title` names what the monitor is _for_; it's identical across every row from a
@@ -1913,6 +1974,13 @@ silently absorbed (issue #449 review). `--format json`/`--format toon` are unaff
 is already a field on the returned `MonitorEventRecord`, and those formats do not risk row-forging
 in the same way.
 
+In the workspace listing, the delivery-state column is replaced by the event's created time
+(ISO-8601): `<id>  <monitorId>  <urgency>  <createdAt>  <title>`, with the same `summary` suffix.
+When the event has a change summary (`diffText`), it follows on lines indented four spaces, bounded
+like the delivery transports' `Changes:` section ([006 §4](./006-agent-integration.md)) and
+control-escaped line by line (TAB becomes two spaces), so it cannot forge a row. The monitor's
+instruction body is not printed; JSON and TOON carry it.
+
 **JSON output (`--format json`):** `MonitorEventRecord[]` array. Each element carries a
 `acquiredAt` field: an ISO-8601 source-return timestamp for a poll with recorded acquisition,
 or `null` for legacy events and for non-poll events, except a watched batch that follows a clock step
@@ -1922,9 +1990,8 @@ or `null` for legacy events and for non-poll events, except a watched batch that
 
 Each element also carries a
 `deliveryState?: 'unread' | 'claimed' | 'acknowledged'` field reporting the **requesting session's**
-delivery state for that event (002 §7). Present only because this query is always session-scoped
-(`--session` is required); a hypothetical unscoped `listEvents()` call in core has no single
-session's state to report and leaves the field `undefined`.
+delivery state for that event (002 §7). Present only in the session listing; the workspace listing
+has no single session's state to report and omits it.
 Direct posts also carry `messageState` ([002 §7.2](./002-runtime-delivery.md#72-direct-posts-and-required-acknowledgement-current)).
 The text format uses that value in the delivery-state column for a post.
 
@@ -2695,10 +2762,15 @@ monitoring is enabled, no readable transport record exists for the workspace, an
 blocking pipeline problem), the verdict stays `idle`.
 The `heartbeat-newer-schema` advisory can be present without causing a nonzero exit.
 
+**Errored observation.** A valid monitor whose latest source call errored is a `fail` check
+showing that error, for any source. It reads the same history rows as `monitor explain`'s
+Observation stage (§6). The `monitors-directory` count includes monitor files that fail to parse.
+
 **Source health.** A valid monitor whose source reports a problem with its latest observation
 ([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current)) never shows a
 pass. A `failure` (a command that could not run) is a `fail` check. A `warning` (a command that
-exited nonzero) is a `warn` check, glyph `!`, which does not affect the exit code; `summary.warned`
+exited nonzero outside `exit-code` and still gave a result) is a `warn` check, glyph `!`, which does
+not affect the exit code; `summary.warned`
 counts these and is omitted when zero. Retry and dropped-observation failures take precedence.
 The remediation names the `monitor test <path>` command and when the judged run happened: the
 verdict comes from the last run's state, so after an edit it can be out of date until the next run.
@@ -3324,6 +3396,11 @@ agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
 ### What it does
 
 1. **Resolve** the monitor and confirm its `watch.type` source is registered.
+   - **Require an enabled workspace (issue #852).** In a workspace that is not enabled (no
+     `enabled: true` in `.claude/agentmonitors.local.md`, read as `hook deliver` reads it), real
+     delivery is silent, so `verify` **MUST** fail at once, in every trigger mode, without booting a
+     daemon or writing a file. The report has one failed `enabled` stage, a `setup` failure that names
+     `agentmonitors init --enable-only`, and exit code `1`.
 2. **Boot a daemon.** By default an **isolated** daemon on a temp socket + db, spawned as a
    _supervised child_ (piped stderr, reaping disabled) so `verify` can both fully tear it down and
    observe a crash with the daemon's own error (issue #398). `--use-workspace-daemon` reuses (or
@@ -3406,8 +3483,25 @@ observe's actual resolution time + postObserveBudgetMs)` — the same settle + h
    `turn-interruptible` (previewing settled high events and packing them under the 4000-char cap
    exactly as `hook deliver` does), otherwise the `post-compact` recap — and render the same
    `additionalContext` a hook would inject.
-9. **Clean up (`--use-workspace-daemon` only).** In the default isolated mode the throwaway daemon +
-   db are torn down, so verify's trigger file leaves no trace. Under `--use-workspace-daemon` the
+   - **What an ordinary turn delivers (issue #852).** When the proof is the `post-compact` recap
+     (`normal`/`low`), `verify` **MUST** first make one `turn-interruptible` claim
+     (`UserPromptSubmit`) for its session and report the result: for `normal`, the generic
+     pending-changes reminder; for `low`, nothing. An empty result is reported, not a failure. The
+     claim may use at most half of the deliver stage's remaining time; if it times out or errors,
+     the run continues, the `deliver` detail says the sample was not captured and
+     `ordinaryTurnContext` is `null`.
+9. **Clean up.** In every mode `verify` **MUST** remove its throwaway session's hook-state directory
+   (`.agentmonitors/sessions/agentmonitors-verify-<token>/`) after ending the session, plus
+   `.agentmonitors/sessions/` and `.agentmonitors/` if this run created them and they are empty. It
+   also removes, if empty, any directory it created for the scratch file. It **MUST** keep the
+   session's hook-state directory unless ending the session succeeded and the reply's status is
+   `dormant`. Under
+   `--use-workspace-daemon`, a daemon that does not report `keepsRemovedHookState` on `ping` (002 §8)
+   predates that guarantee and its ticks would fail on a missing directory, so `verify` **MUST**
+   leave the session's hook-state directory in place.
+
+   In the default isolated mode the throwaway daemon +
+   db are torn down, so verify's trigger file leaves no events. Under `--use-workspace-daemon` the
    daemon **persists**, so the trigger file's teardown deletion would otherwise be observed as a real
    change and delivered to a later session as a spurious `File deleted: …` ahead of the user's real
    change (issue #407). Verify erases its own events using one of **two mechanisms with deliberately
@@ -3530,9 +3624,15 @@ step 6 above). The derived polling budget sums `baselineMs`, the effective obser
 ### Output
 
 **Text (default):** a per-stage checklist (`daemon`, `session`, `baseline`, `trigger`, `observe`,
-`materialize`, `deliver`), then a `PASS` line echoing the delivered `additionalContext`, or a `FAIL`
+`materialize`, `deliver`), then a `PASS` line, a `Proved:` line naming the lifecycle proved, and the
+delivered `additionalContext`, or a `FAIL`
 line naming the failing stage (and, for `daemon-died`, the daemon's own output). Progress lines go to
 stderr; the report goes to stdout.
+
+On a pass, the delivered text **MUST** be labelled as a sample from the ended throwaway session
+whose commands are not to be run (it names that session and, by default, a daemon already torn
+down). For `normal`/`low` urgency the report **MUST** also show what an ordinary turn
+(`UserPromptSubmit`) delivered, or say that it delivered nothing, before the recap (issue #852).
 
 The report ends with the workspace's channel route (issue #535, 006 §4.5.2), read from live
 channel heartbeats. It reports `not running`, `unproven`, or `confirmed`. An unreadable registry,
@@ -3559,6 +3659,9 @@ own delivery session.
     "message": "<string>"
   },
   "additionalContext": "<string | null>",
+  "provenLifecycle": "turn-interruptible|post-compact|null",
+  "ordinaryTurnContext": "<string | null>",
+  "sampleNotice": "<string | null>",
   "daemonStderr": "<string | null>",
   "elapsedMs": 3200,
   "channelRoute": "unavailable|not-running|unproven|confirmed|null"
@@ -3566,7 +3669,10 @@ own delivery session.
 ```
 
 `failure` is `null` on success; `additionalContext` is the delivered proof on success and `null` on
-failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
+failure. `provenLifecycle` names the lifecycle that proof was claimed at. `ordinaryTurnContext` is
+what `UserPromptSubmit` delivered (equal to `additionalContext` for a `turn-interruptible` proof;
+`null` if nothing or if the sample was not captured). `sampleNotice` accompanies a non-null `additionalContext` and says not to run
+the commands in either delivered field. All three are `null` on failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
 code.
 
 ### Exit codes
