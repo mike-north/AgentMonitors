@@ -18,6 +18,14 @@ import {
   isOwnedCodexHook,
 } from './codex-hook-command.js';
 
+function isDirectory(target: string): boolean {
+  try {
+    return statSync(target).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** Keep parser diagnostics useful without exposing JSON source excerpts. */
 function jsonErrorLocation(error: SyntaxError, raw: string): string {
   const location = / at position (\d+) \(line (\d+) column (\d+)\)$/.exec(
@@ -119,7 +127,7 @@ export function trustedHash(entry: {
 /** A separate setup check does not determine the transport verdict. @internal */
 export interface ICodexHookCheck {
   readonly name: string;
-  readonly status: 'pass' | 'fail' | 'skip' | 'idle';
+  readonly status: 'pass' | 'fail' | 'skip' | 'idle' | 'warn';
   readonly detail: string;
   readonly remediation?: string;
 }
@@ -130,6 +138,7 @@ export function checkCodexHooks(
   codexHome: string,
   read: (file: string) => string = (file) => readFileSync(file, 'utf8'),
   required = false,
+  usedCodex = false,
 ): ICodexHookCheck {
   const name = 'codex-workspace-hooks';
   try {
@@ -147,7 +156,7 @@ export function checkCodexHooks(
           name,
           status: 'skip',
           detail:
-            'No Codex setup confirmed; the .codex directory is outside the workspace or in the Codex home.',
+            'No Codex setup confirmed; the .codex directory is outside the workspace or in the Codex home. Codex users: run `agentmonitors init --host codex` in a project with its own .codex directory.',
         };
   }
   const optedIn = readLocalState(workspace).enabled;
@@ -174,23 +183,26 @@ export function checkCodexHooks(
       ? detail
       : `Codex loads hooks from the main checkout ${source}. ${detail}`) +
     cliInformation;
-  const missing = (): ICodexHookCheck =>
-    evidence
-      ? {
-          name,
-          status: 'fail',
-          detail: sourceDetail(
-            'AgentMon Codex workspace hooks are not installed.',
-          ),
-          remediation: linked
-            ? `Run agentmonitors init --host codex in the main checkout ${source}, create .codex in the worktree, and run agentmonitors init --enable-only in the worktree.`
-            : 'Run agentmonitors init --host codex.',
-        }
-      : {
-          name,
-          status: 'skip',
-          detail: sourceDetail('No AgentMon Codex workspace hooks found.'),
-        };
+  const missing = (): ICodexHookCheck => {
+    // A `.codex/` directory or an earlier Codex session is not proof that
+    // hooks are required, so it warns rather than fails.
+    if (!evidence && !usedCodex && !isDirectory(path.join(workspace, '.codex')))
+      return {
+        name,
+        status: 'skip',
+        detail: sourceDetail(
+          'No AgentMon Codex workspace hooks found. Codex users: run `agentmonitors init --host codex`.',
+        ),
+      };
+    return {
+      name,
+      status: evidence ? 'fail' : 'warn',
+      detail: sourceDetail('AgentMon Codex workspace hooks are not installed.'),
+      remediation: linked
+        ? `Run agentmonitors init --host codex in the main checkout ${source}, create .codex in the worktree, and run agentmonitors init --enable-only in the worktree.`
+        : 'Run agentmonitors init --host codex.',
+    };
+  };
   const repo = nearestCodexRoot(workspace, ['.git']);
   let linked = false;
   if (repo && lstatSync(path.join(repo, '.git')).isFile()) {

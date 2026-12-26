@@ -6683,7 +6683,7 @@ Handle it.
     expect(result.stdout).not.toContain('Nothing is wrong yet');
   });
 
-  it('says nothing is being delivered when a daemon runs with no session, and flags warnings', async () => {
+  it('says nothing is being delivered when a daemon runs with no session, without naming warnings no check has', async () => {
     const dir = path.join(tempDir, 'doctor-verdict-no-lead');
     const monitorsRoot = path.join(dir, '.claude', 'monitors');
     writeDoctorMonitor(monitorsRoot, 'heartbeat', FIRING_SCHEDULE);
@@ -6703,7 +6703,7 @@ Handle it.
       // The scratch database lives under the temporary directory.
       expect(result.stdout).toContain('Warning [database-temporary]');
       expect(result.stdout.trimEnd().split('\n').at(-1)).toBe(
-        'Verdict: ✓ No problems found, but nothing is being delivered: no agent session is open. Review the warnings above.',
+        'Verdict: ✓ No problems found, but nothing is being delivered: no agent session is open.',
       );
     } finally {
       daemon.stop();
@@ -12085,7 +12085,8 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
           additionalContext:
             `AgentMon: Monitored changes are pending. ` +
             `Run \`agentmonitors events list --session ${sessionIdA ?? ''} --socket '${socket}' --unread\` to see them, ` +
-            `then \`agentmonitors events ack --session ${sessionIdA ?? ''} --socket '${socket}'\` once handled.`,
+            `then acknowledge only the ones you handled, using their comma-separated ids from that list: ` +
+            `\`agentmonitors events ack --session ${sessionIdA ?? ''} --socket '${socket}' --event-ids <ids>\`.`,
         },
       });
       // Only the debug run writes diagnosis — to stderr, never stdout.

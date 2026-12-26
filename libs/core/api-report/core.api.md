@@ -335,6 +335,7 @@ export interface DeliveryEventSummary {
     eventId: string;
     // (undocumented)
     monitorId: string;
+    newerEvent?: DeliveryNewerEvent;
     objectDetail?: string;
     summary: string;
     // (undocumented)
@@ -350,6 +351,13 @@ export type DeliveryLifecycle = 'turn-interruptible' | 'turn-idle' | 'post-compa
 
 // @public (undocumented)
 export type DeliveryMode = 'delivery' | 'recap';
+
+// @public
+export interface DeliveryNewerEvent {
+    // (undocumented)
+    eventId: string;
+    summary: string;
+}
 
 // @public
 export interface DeliveryReservation {
@@ -1912,6 +1920,11 @@ export class RuntimeStore {
     };
     materializationRetryMonitorIds(workspacePath: string | null): string[];
     materializationRetrySummary(monitorId: string, workspacePath: string | null): MaterializationRetrySummary;
+    // @internal
+    newerObjectEvents(sessionId: string, eventIds: readonly string[]): Map<string, {
+        eventId: string;
+        text: string;
+    }>;
     // @internal
     oldestMaterializationRetry(monitorId: string, workspacePath: string | null): MaterializationRetryRecord | undefined;
     // (undocumented)

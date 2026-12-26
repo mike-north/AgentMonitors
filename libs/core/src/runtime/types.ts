@@ -340,6 +340,23 @@ export interface DeliveryEventSummary {
   currentValue?: string;
   /** Present (`true`) only when {@link currentValue} was cut at its bound. */
   currentValueTruncated?: boolean;
+  /**
+   * Present when the session has a later event for the same object, so this
+   * event is not the object's latest recorded state (002 §9.5). Names the
+   * newest one. It is a pointer, not a delivery: that event keeps its own
+   * delivery state. A transport MUST render it with the event.
+   */
+  newerEvent?: DeliveryNewerEvent;
+}
+
+/** The newest event recorded for a delivered event's object (002 §9.5). */
+export interface DeliveryNewerEvent {
+  eventId: string;
+  /**
+   * What the newer event reports, on one line and at most 200 UTF-16 code
+   * units. This is source content, so a transport MUST sanitize it.
+   */
+  summary: string;
 }
 
 export interface DeliveryClaim {
@@ -652,13 +669,16 @@ export interface DoctorMonitorRollup {
    */
   filePath?: string;
   /**
-   * Timestamp of the most recent completed observation tick for this monitor;
-   * `undefined` when the monitor has never been observed.
+   * Timestamp of this monitor's latest observation run: the last completed
+   * observation tick, or a later run that errored (or, when nothing has
+   * completed, the newest observation-history row). `undefined` when the monitor has
+   * never been observed.
    */
   lastObservedAt?: Date;
   /**
-   * `true` when no observation has ever completed for this monitor (the daemon
-   * has never run it) — the explicit "never observed" marker (issue #267).
+   * `true` when no observation run is recorded for this monitor, neither a
+   * completed tick nor a history row (errored runs count) — the explicit
+   * "never observed" marker (issue #267).
    */
   neverObserved: boolean;
   /** Whether the monitor is due to observe now. */

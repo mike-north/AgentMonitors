@@ -33,7 +33,9 @@ describe('classifyReminderHold', () => {
     expect(hold?.message).toContain(
       'fresh unclaimed normal event will trigger',
     );
-    expect(hold?.message).toContain('agentmonitors events ack');
+    expect(hold?.message).toContain(
+      'agentmonitors events ack --event-ids <ids>',
+    );
   });
 
   it('defaults `claimedEventIds` to an empty array when the caller omits it', () => {
