@@ -36,9 +36,11 @@ import {
   restoreVersionFourDatabase,
   restoreVersionOneDatabase,
   restoreVersionThreeDatabase,
+  restoreVersionTenDatabase,
   restoreVersionTwoDatabase,
 } from './fixtures/unversioned-database.js';
 import { RuntimeStore } from '../runtime/store.js';
+import { completeMaterializationRetry } from '../runtime/retry-fixture.test-support.js';
 
 const tempRoots: string[] = [];
 /** Native migration handles remain owned even when createDb throws before returning. */
@@ -523,7 +525,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const filename = tempDbPath();
     const first = migrationClient(filename);
     expect(recordedMigrationVersions(first)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     const before = retainedMigrationState(first);
     expect(before.data['legacy_inbox_items']).toEqual([]);
@@ -553,7 +555,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const migrated = migrationClient(filename);
     const after = retainedMigrationState(migrated);
     expect(recordedMigrationVersions(migrated)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     expect(after.data['legacy_inbox_items']).toEqual(
       before.data['inbox_items'],
@@ -570,7 +572,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     archived.close();
     const staged = migrationClient(stagedPath);
     expect(recordedMigrationVersions(staged)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     expect(after.schema).toEqual(retainedMigrationState(staged).schema);
     expect(after.schema).toEqual(
@@ -640,6 +642,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
           { version: 8 },
           { version: 9 },
           { version: 10 },
+          { version: 11 },
         ],
         inbox_items: [],
         legacy_inbox_items: legacyRows,
@@ -725,7 +728,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     expect(afterReopen.schema).toEqual(beforeReopen.schema);
     expect(afterReopen.data).toEqual(beforeReopen.data);
     expect(recordedMigrationVersions(reopened)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     expect(reopened.pragma('integrity_check', { simple: true })).toBe('ok');
   });
@@ -780,7 +783,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
       const migrated = migrationClient(filename);
       const after = retainedMigrationState(migrated);
       expect(recordedMigrationVersions(migrated)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
       ]);
       expect(after.data['legacy_inbox_items']).toEqual(
         before.data['inbox_items'],
@@ -821,7 +824,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
 
     const migrated = migrationClient(filename);
     expect(recordedMigrationVersions(migrated)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     expect(retainedMigrationState(migrated).schema).toContainEqual(
       expect.objectContaining({
@@ -872,7 +875,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const migrated = migrationClient(filename);
     const after = retainedMigrationState(migrated);
     expect(recordedMigrationVersions(migrated)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     expect(after.data['legacy_inbox_items']).toEqual(
       before.data['inbox_items'],
@@ -898,7 +901,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     const before = retainedMigrationState(first);
     const reopened = migrationClient(filename);
     expect(recordedMigrationVersions(reopened)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     expect(retainedMigrationState(reopened)).toEqual(before);
   });
@@ -950,7 +953,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
     expect(contention).toMatchObject({ code: 'SQLITE_BUSY' });
     expect(migrated.pragma('journal_mode', { simple: true })).toBe('wal');
     expect(recordedMigrationVersions(migrated)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
   });
 
@@ -960,13 +963,13 @@ describe('workspace schema ledger (002 §3.2)', () => {
     migrationClients.add(raw);
     raw.exec(`
       CREATE TABLE agentmonitors_migrations (version INTEGER PRIMARY KEY CHECK (version > 0));
-      INSERT INTO agentmonitors_migrations VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11);
+      INSERT INTO agentmonitors_migrations VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12);
       CREATE TABLE future_data (value TEXT);
       INSERT INTO future_data VALUES ('retained');
     `);
     const before = retainedMigrationState(raw);
     expect(() => migrationClient(filename)).toThrow(
-      'schema version 11, newer than the supported version 10',
+      'schema version 12, newer than the supported version 11',
     );
     expect(retainedMigrationState(raw)).toEqual(before);
   });
@@ -982,7 +985,7 @@ describe('workspace schema ledger (002 §3.2)', () => {
       writer.exec(`
         BEGIN IMMEDIATE;
         ALTER TABLE monitor_events RENAME COLUMN title TO future_title;
-        INSERT INTO agentmonitors_migrations VALUES (11);
+        INSERT INTO agentmonitors_migrations VALUES (12);
       `);
 
       let observedSetupBusy: unknown;
@@ -1020,13 +1023,13 @@ describe('workspace schema ledger (002 §3.2)', () => {
       }
 
       expect(() => migrationClient(filename)).toThrow(
-        'schema version 11, newer than the supported version 10',
+        'schema version 12, newer than the supported version 11',
       );
       if (mode === 'delete') {
         expect(observedSetupBusy).toMatchObject({ code: 'SQLITE_BUSY' });
       }
       expect(recordedMigrationVersions(writer)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
       ]);
       expect(columnNames(filename, 'monitor_events')).toContain('future_title');
       expect(writer.pragma('user_version', { simple: true })).toBe(0);
@@ -1051,7 +1054,8 @@ const HOST_PROCESS_COLUMN_SQL =
 /**
  * Compare a migrated state with one captured before schema version 6: every
  * copied session gains only NULL host-process columns, appended to the table,
- * and the schema gains only the write fence and empty inbox of version 8.
+ * and the schema gains only the write fence and empty inbox of version 8 and
+ * the events package's tables of version 11.
  */
 function withoutLaterMigrations(
   state: ReturnType<typeof retainedMigrationState>,
@@ -1071,6 +1075,7 @@ function withoutLaterMigrations(
       .filter(
         ({ type, name, tbl_name }) =>
           tbl_name !== 'inbox_items' &&
+          !tbl_name.startsWith('events_') &&
           name !== 'idx_session_event_state_event' &&
           (type !== 'trigger' || !/^fence_/.test(name)),
       )
@@ -1080,7 +1085,11 @@ function withoutLaterMigrations(
           : row,
       ),
     data: {
-      ...state.data,
+      ...Object.fromEntries(
+        Object.entries(state.data).filter(
+          ([table]) => !table.startsWith('events_'),
+        ),
+      ),
       ...(sessions ? { agent_sessions: sessions } : {}),
     },
   };
@@ -1103,7 +1112,7 @@ function retainedMigrationState(client: Database.Database) {
           .prepare<
             [],
             Record<string, unknown>
-          >(`SELECT * FROM ${quoteMigrationIdentifier(row.name)} ORDER BY rowid`)
+          >(`SELECT * FROM ${quoteMigrationIdentifier(row.name)} ORDER BY ${row.sql?.includes('WITHOUT ROWID') ? '1, 2, 3' : 'rowid'}`)
           .all(),
       ]),
   );
@@ -1156,7 +1165,7 @@ describe('external receipt storage migration (002 §3.2, §15)', () => {
     const migrated = migrationClient(filename);
     const after = withoutLaterMigrations(retainedMigrationState(migrated));
     expect(recordedMigrationVersions(migrated)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     expect(after.data['external_event_receipts']).toEqual([]);
     expect(after.data['external_object_sequences']).toEqual([]);
@@ -1196,7 +1205,7 @@ describe('external receipt storage migration (002 §3.2, §15)', () => {
     original.exec('DROP INDEX idx_external_object_sequence_key');
     original.close();
     expect(recordedMigrationVersions(migrationClient(filename))).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
   });
 
@@ -1299,7 +1308,7 @@ describe('external receipt storage migration (002 §3.2, §15)', () => {
           const client = new Database(filename, { readonly: true });
           migrationClients.add(client);
           expect(recordedMigrationVersions(client)).toEqual([
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
           ]);
           expect(client.pragma('journal_mode', { simple: true })).toBe('wal');
           expect(client.pragma('integrity_check', { simple: true })).toBe('ok');
@@ -1633,7 +1642,7 @@ describe('materialization migration preserves dependent legacy triggers (#534)',
         }
       }
       expect(recordedMigrationVersions(migrated)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
       ]);
       expect(after.data['retained_audit']).toEqual([]);
       expect(migrated.pragma('integrity_check', { simple: true })).toBe('ok');
@@ -1952,7 +1961,7 @@ describe('unretained admission migration (#497)', () => {
     // The pre-upgrade shape: the row was queued before the column existed.
     client
       .prepare(
-        'UPDATE materialization_retry_outbox SET admission_sequence = NULL WHERE id = ?',
+        "UPDATE events_log SET data = json_set(data, '$.admissionSequence', NULL) WHERE id = ?",
       )
       .run(retry.id);
 
@@ -1970,7 +1979,7 @@ describe('unretained admission migration (#497)', () => {
       },
     });
 
-    const completed = store.completeMaterializationRetry(retry.id, {
+    const completed = completeMaterializationRetry(store, retry.id, {
       monitorId: 'upgraded',
       workspacePath: WORKSPACE,
       sourceName: 'test-source',
@@ -2264,6 +2273,7 @@ describe('session end time repair (002 §3.2, schema version 9)', () => {
   it('scales ends recorded in seconds and leaves millisecond ends alone', () => {
     const filename = tempDbPath();
     const previous = migrationClient(filename);
+    restoreVersionTenDatabase(previous);
     previous.exec(`
       DELETE FROM agentmonitors_migrations WHERE version >= 9;
       INSERT INTO agent_sessions
@@ -2288,7 +2298,7 @@ describe('session end time repair (002 §3.2, schema version 9)', () => {
     );
     expect(store.getSessionById('open').endedAt).toBeUndefined();
     expect(recordedMigrationVersions(migrationClient(filename))).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
   });
 });
@@ -2360,7 +2370,7 @@ describe('host-process evidence migration (002 §6.3, schema version 6)', () => 
 
     const reopened = migrationClient(filename);
     expect(recordedMigrationVersions(reopened)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     ]);
     expect(
       reopened

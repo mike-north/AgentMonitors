@@ -38,6 +38,7 @@ import { doctorReportClient, explainMonitorClient } from './runtime-client.js';
 import { doctorTestEnv } from './doctor-environment.test-support.js';
 import { writeLocalState } from './local-state.js';
 import { decodeToon } from './toon-format.js';
+import { failRetry } from './retry.test-support.js';
 
 /** Deliberately different times detect swapped/missing revival fields. */
 const created = new Date('2026-10-01T01:02:03Z');
@@ -1028,7 +1029,7 @@ it('carries a symlinked --workspace into the explain remediation and the command
   const pending = enqueue(link);
   const terminal = enqueue(real);
   for (let attempt = 0; attempt < 5; attempt++)
-    store.markMaterializationRetryFailed(terminal.id, 'failed', updated);
+    failRetry(store, terminal.id, 'failed', updated);
   (db as unknown as { $client: Database }).$client.close();
 
   const env = {
@@ -1205,21 +1206,26 @@ it.each([
             created,
           )[0],
       );
-      const [pending, terminal, other] = rows;
+      // Only the oldest is attempted, so it is the one that can stop.
+      const [terminal, pending, other] = rows;
       expect(pending && terminal && other).toBeTruthy();
       if (!pending || !terminal || !other)
         throw new Error('fixture admission failed');
       for (let attempt = 0; attempt < 5; attempt++)
-        store.markMaterializationRetryFailed(terminal.id, 'failed', updated);
+        failRetry(store, terminal.id, 'failed', updated);
       client
-        .prepare('UPDATE materialization_retry_outbox SET last_error=?')
+        .prepare(
+          "UPDATE events_keys SET last_error=? WHERE attempting = 'event'",
+        )
         .run(unsafeError);
       // Diagnostics must leave every durable state surface untouched, including
       // private envelopes, observation checkpoints, and recipient work.
       const snapshot = (database: Database) =>
         Object.fromEntries(
           [
-            'materialization_retry_outbox',
+            'events_log',
+            'events_queue',
+            'events_keys',
             'monitor_events',
             'monitor_snapshots',
             'monitor_state',
@@ -1228,7 +1234,7 @@ it.each([
             'session_object_cursor',
           ].map((table) => [
             table,
-            database.prepare(`SELECT * FROM ${table} ORDER BY id`).all(),
+            database.prepare(`SELECT * FROM ${table} ORDER BY 1, 2`).all(),
           ]),
         );
       const before = snapshot(client);

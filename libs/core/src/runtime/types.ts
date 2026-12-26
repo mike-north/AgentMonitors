@@ -1179,13 +1179,13 @@ export interface MaterializationRetryRecord {
    * data is rejected at enqueue; `observedAt` is restored as a Date.
    */
   envelope: StoredObservationEnvelope;
-  /** UTF-8 bytes occupied by the serialized envelope. */
+  /** UTF-8 bytes the retained observation occupies in storage. */
   envelopeBytes: number;
   /** Number of failed automatic attempts since enqueue or re-arm. */
   attemptCount: number;
   /** Whether automatic work remains eligible or requires operator re-arm. */
   status: MaterializationRetryStatus;
-  /** Next eligible attempt; null while terminal. */
+  /** Next eligible attempt; null while terminal or behind an older retry. */
   nextAttemptAt: Date | null;
   /** Control-stripped, 1,024-character failure summary. */
   lastError: string | null;
@@ -1227,7 +1227,7 @@ export interface MaterializationRetryQuery {
   monitorId?: string;
   /** Exact lifecycle state; omit to include both states. */
   status?: MaterializationRetryStatus;
-  /** Include only pending records due at or before this time. */
+  /** Include only each monitor's oldest record, if pending and due by this time. */
   dueAt?: Date;
   /** Maximum oldest-first rows; defaults to the per-monitor capacity. */
   limit?: number;
@@ -1308,7 +1308,7 @@ export interface MaterializationRetryDiagnostic {
   status: MaterializationRetryStatus;
   /** Number of failed automatic attempts since enqueue or re-arm. */
   attemptCount: number;
-  /** Next eligible attempt; null while terminal. */
+  /** Next eligible attempt; null while terminal or behind an older retry. */
   nextAttemptAt: Date | null;
   /** Control-stripped, 1,024-character failure summary. */
   lastError: string | null;

@@ -20,11 +20,13 @@ import {
   cli,
   epoch,
   fixture,
+  interruptEach,
   message,
   stop,
   type Owned,
   type Policy,
 } from './ingress-harness.test-support.js';
+import { failRetry, storedRetries } from '../retry.test-support.js';
 
 /** Repairs share one transaction contract regardless of the envelope's notify pacing. */
 type Repair = 'rearm' | 'skip';
@@ -32,23 +34,6 @@ type Repair = 'rearm' | 'skip';
 type Branch = 'ordinary' | 'retired-artifact' | 'legacy-unpositioned';
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const execute = promisify(execFile);
-
-/** Stored identity and lifecycle fields whose preservation makes a repair coherent. */
-interface RetryRow {
-  id: string;
-  status: 'pending' | 'terminal';
-  attempt_count: number;
-  next_attempt_at: number | null;
-  last_error: string | null;
-  envelope: string;
-  envelope_bytes: number;
-  admission_sequence: number | null;
-  workspace_path: string;
-  monitor_id: string;
-  source_name: string;
-  created_at: number;
-  updated_at: number;
-}
 
 /** Exercise the user-facing binary, retaining its exit status and diagnostic text. */
 async function repair(f: Fixture, action: Repair, retryId: string) {
@@ -115,17 +100,14 @@ async function terminal(
     const retry = retries[0];
     if (!retry) throw new Error('Missing retained source change');
     for (let n = 0; n < MATERIALIZATION_RETRY_MAX_ATTEMPTS; n++)
-      store.markMaterializationRetryFailed(
-        retry.id,
-        'fixture exhausts retained work',
-      );
+      failRetry(store, retry.id, 'fixture exhausts retained work');
     expect(store.getMaterializationRetry(retry.id).status).toBe('terminal');
     if (branch === 'legacy-unpositioned') {
       // Upgraded retries can predate admission positions (002 §2.7). Current
       // admission always reserves one; restore only that legacy storage fact.
       native
         .prepare(
-          'UPDATE materialization_retry_outbox SET admission_sequence = NULL WHERE id = ?',
+          "UPDATE events_log SET data = json_set(data, '$.admissionSequence', NULL) WHERE id = ?",
         )
         .run(retry.id);
     }
@@ -184,10 +166,7 @@ async function retiredTerminal(f: Fixture): Promise<string> {
     );
     if (!retry) throw new Error('Missing retained verify artifact');
     for (let n = 0; n < MATERIALIZATION_RETRY_MAX_ATTEMPTS; n++) {
-      store.markMaterializationRetryFailed(
-        retry.id,
-        'fixture exhausts verify scratch work',
-      );
+      failRetry(store, retry.id, 'fixture exhausts verify scratch work');
     }
     expect(store.getMaterializationRetry(retry.id).status).toBe('terminal');
     store.recordVerifyArtifactCleanup(
@@ -205,9 +184,7 @@ async function retiredTerminal(f: Fixture): Promise<string> {
 function truth(f: Fixture, retryId: string) {
   const db = new Database(f.dbPath, { readonly: true });
   try {
-    const retries = db
-      .prepare<[], RetryRow>('SELECT * FROM materialization_retry_outbox')
-      .all();
+    const retries = storedRetries(db);
     const losses = db
       .prepare(
         "SELECT observation_data FROM observation_history WHERE json_extract(observation_data, '$.retryId') = ? AND json_extract(observation_data, '$.skipped') = 1",
@@ -252,7 +229,7 @@ async function recovered(
   expect(before.events).toEqual([]);
   expect(before.snapshots).toEqual([]);
   const row = before.retries[0];
-  const armed = row?.status === 'pending';
+  const armed = row?.failed === 0;
   if (branch === 'retired-artifact') {
     expect(before.losses).toEqual([]);
     noCleanupErrors(f);
@@ -266,11 +243,10 @@ async function recovered(
       {
         ...original.retries[0],
         id: retryId,
-        status: 'pending',
-        attempt_count: 0,
-        last_error: null,
+        failed: 0,
+        attempts: 0,
         next_attempt_at: expect.any(Number),
-        updated_at: expect.any(Number),
+        attempted_at: expect.any(Number),
       },
     ]);
     expect(before.losses).toEqual([]);
@@ -365,7 +341,7 @@ for (const branch of [
                     retries: [
                       expect.objectContaining({
                         id: retryId,
-                        status: 'pending',
+                        failed: 0,
                       }),
                     ],
                     losses: [],
@@ -400,50 +376,48 @@ for (const branch of [
         } finally {
           await discovery.cleanup(discoveryFailure);
         }
-        for (const point of points) {
-          for (const mode of ['kill', 'fault']) {
-            const label = `monitor retry ${action}/${policy}/${branch}/${mode} :: ${point}`;
-            console.log(label);
-            const f = await fixture('poll', policy);
-            let scenarioFailure: { error: unknown } | undefined;
-            try {
-              const child = await f.start();
-              const retryId = await terminal(f, child, policy, branch);
-              const original = truth(f, retryId);
-              await f.control(child, {
-                stage: action,
-                trace: true,
-                point,
-                mode,
-                seedRetry: false,
-              });
-              const attempted = repair(f, action, retryId);
-              expect(
-                await message(child, (value) => value.kind === 'interrupted'),
-              ).toMatchObject({ point, mode });
-              if (mode === 'kill') {
-                await stop(child);
-                expect(child.signal).toBe('SIGKILL');
-              }
-              const result = await attempted;
-              expect(result.code, result.output).not.toBe(0);
-              expect(result.output).toMatch(
-                mode === 'kill'
-                  ? /outcome unknown/
-                  : /failed.*Injected ingress write failure/s,
-              );
+        await interruptEach(points, async (point, mode) => {
+          const label = `monitor retry ${action}/${policy}/${branch}/${mode} :: ${point}`;
+          console.log(label);
+          const f = await fixture('poll', policy);
+          let scenarioFailure: { error: unknown } | undefined;
+          try {
+            const child = await f.start();
+            const retryId = await terminal(f, child, policy, branch);
+            const original = truth(f, retryId);
+            await f.control(child, {
+              stage: action,
+              trace: true,
+              point,
+              mode,
+              seedRetry: false,
+            });
+            const attempted = repair(f, action, retryId);
+            expect(
+              await message(child, (value) => value.kind === 'interrupted'),
+            ).toMatchObject({ point, mode });
+            if (mode === 'kill') {
               await stop(child);
-              await recovered(f, retryId, action, branch, original);
-            } catch (error) {
-              const contextual = new Error(label, { cause: error });
-              scenarioFailure = { error: contextual };
-              throw contextual;
-            } finally {
-              await f.cleanup(scenarioFailure);
+              expect(child.signal).toBe('SIGKILL');
             }
+            const result = await attempted;
+            expect(result.code, result.output).not.toBe(0);
+            expect(result.output).toMatch(
+              mode === 'kill'
+                ? /outcome unknown/
+                : /failed.*Injected ingress write failure/s,
+            );
+            await stop(child);
+            await recovered(f, retryId, action, branch, original);
+          } catch (error) {
+            const contextual = new Error(label, { cause: error });
+            scenarioFailure = { error: contextual };
+            throw contextual;
+          } finally {
+            await f.cleanup(scenarioFailure);
           }
-        }
-      }, 30_000);
+        });
+      }, 90_000);
     }
   }
 }

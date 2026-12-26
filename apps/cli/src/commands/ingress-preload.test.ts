@@ -497,6 +497,18 @@ for (const boundary of [
     expect(output).toContain('RETURN_KIND=synchronous-repair');
     expect(output).not.toContain('Unclassified ingress write');
   });
+  it(`traces writes inside an events transaction in ${boundary}`, () => {
+    const output = probe(
+      boundary,
+      `db.exec('BEGIN IMMEDIATE');
+       db.exec('SAVEPOINT agentmonitors_events');
+       db.prepare('INSERT INTO probe VALUES (?)').run('repair');
+       db.exec('RELEASE agentmonitors_events');
+       db.exec('COMMIT');`,
+    );
+    expect(output).toContain('INSERT INTO probe VALUES (?) #1');
+    expect(output).not.toContain('Unclassified ingress write');
+  });
   it(`refuses direct SQL inside ${boundary}`, () => {
     const output = probe(
       boundary,

@@ -295,8 +295,7 @@ describe('watch batch admission', () => {
       };
       f.store.setMonitorState('watched', f.root, before);
       if (failure === 'outbox') f.store.failSnapshot = true;
-      const table =
-        failure === 'outbox' ? 'materialization_retry_outbox' : 'monitor_state';
+      const table = failure === 'outbox' ? 'events_log' : 'monitor_state';
       const operation = failure === 'outbox' ? 'INSERT' : 'UPDATE';
       // Only the batch's own state write advances the observation clock;
       // startup's notify-identity learning (002 §4.6) must still succeed.

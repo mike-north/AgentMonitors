@@ -613,10 +613,16 @@ describe('running under pressure', () => {
       },
       exec: (sql) => db.exec(sql),
       prepare: (sql) => {
-        if (/SET attempting = 'event'/.test(sql) && ++claims === failOn) {
-          throw new Error('SQLITE_BUSY');
-        }
-        return db.prepare(sql);
+        const statement = db.prepare(sql);
+        if (!/SET attempting = 'event'/.test(sql)) return statement;
+        return {
+          run: (...params) => {
+            if (++claims === failOn) throw new Error('SQLITE_BUSY');
+            return statement.run(...params);
+          },
+          get: (...params) => statement.get(...params),
+          all: (...params) => statement.all(...params),
+        };
       },
     };
     const events = openEvents(flaky, { clock: () => new Date(now) });

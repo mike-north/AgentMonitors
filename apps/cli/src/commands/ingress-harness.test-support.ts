@@ -397,3 +397,34 @@ export async function fixture(
     },
   };
 }
+
+/** How many scenarios run at once: each owns its database, socket and daemon. */
+const SCENARIO_CONCURRENCY = 3;
+
+/**
+ * Run `scenario` with a kill and with a fault at each write point, a few at a
+ * time. After a failure no new scenario starts, and it is thrown once those in
+ * progress have cleaned up.
+ */
+export async function interruptEach(
+  points: readonly string[],
+  scenario: (point: string, mode: 'kill' | 'fault') => Promise<void>,
+): Promise<void> {
+  const waiting = points.flatMap((point) =>
+    (['kill', 'fault'] as const).map((mode) => ({ point, mode })),
+  );
+  const failures: unknown[] = [];
+  const work = async () => {
+    while (failures.length === 0) {
+      const next = waiting.shift();
+      if (!next) return;
+      try {
+        await scenario(next.point, next.mode);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: SCENARIO_CONCURRENCY }, work));
+  if (failures.length > 0) throw failures[0];
+}

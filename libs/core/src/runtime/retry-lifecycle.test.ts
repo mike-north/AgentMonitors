@@ -11,11 +11,17 @@ import { claudeCodeAdapter } from '../adapter/claude.js';
 import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { AgentMonitorRuntime } from './service.js';
-import { RuntimeStore } from './store.js';
+import { MaterializationRetryNotFoundError, RuntimeStore } from './store.js';
 import type {
   EnqueueMaterializationRetryInput,
   MonitorEventRecord,
 } from './types.js';
+import {
+  completeMaterializationRetry,
+  failMaterializationRetry,
+  rearmMaterializationRetry,
+  failRetainedRemoval,
+} from './retry-fixture.test-support.js';
 
 /** Deterministic times keep persisted second-resolution backoff assertions exact. */
 const NOW = new Date('2026-10-31T12:00:00Z');
@@ -99,7 +105,7 @@ function enqueue(store: RuntimeStore): string {
 /** Reach the terminal state through public failed-attempt transitions. */
 function terminalize(store: RuntimeStore, id: string): void {
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    store.markMaterializationRetryFailed(id, `failure ${String(attempt)}`, NOW);
+    failMaterializationRetry(store, id, `failure ${String(attempt)}`, NOW);
   }
 }
 
@@ -118,66 +124,70 @@ describe('retry lifecycle safety', () => {
     const id = enqueue(store);
     terminalize(store, id);
     const terminal = store.getMaterializationRetry(id);
-    expect(() =>
-      Reflect.apply(store.completeMaterializationRetry, store, [
-        id,
-        () => store.insertEvent(eventInput()),
-      ]),
-    ).toThrow('terminal');
-    expect(() => store.completeMaterializationRetry(id, eventInput())).toThrow(
+    expect(() => completeMaterializationRetry(store, id, eventInput())).toThrow(
       'terminal',
     );
     expect(store.getMaterializationRetry(id)).toEqual(terminal);
     expect(store.listEvents()).toEqual([]);
-    store.rearmMaterializationRetry(id, NOW);
-    const event = store.completeMaterializationRetry(id, eventInput());
+    rearmMaterializationRetry(store, id, NOW);
+    const event = completeMaterializationRetry(store, id, eventInput());
     expect(store.getEventById(event.id)).toEqual(event);
     expect(store.listMaterializationRetries()).toEqual([]);
   });
 
-  it('never invokes an async completion callback, even after its continuation could run', async () => {
+  it('leaves the next retry alone when another process completed the first', () => {
     const { store } = open();
-    const id = enqueue(store);
-    let started = false;
-    const escapedOperation = async () => {
-      started = true;
-      await Promise.resolve();
-      return store.insertEvent(eventInput());
-    };
-    let thrown: unknown;
-    try {
-      // Runtime callers may bypass TypeScript; function input must fail before invocation.
-      Reflect.apply(store.completeMaterializationRetry, store, [
-        id,
-        escapedOperation,
-      ]);
-    } catch (error) {
-      thrown = error;
-    }
-    await Promise.resolve();
-    expect(started).toBe(false);
-    expect(thrown).toMatchObject({
-      code: 'materialization_retry_invalid_transition',
-    });
-    expect(store.listEvents()).toEqual([]);
-    expect(store.getMaterializationRetry(id).status).toBe('pending');
+    const [first, second] = [enqueue(store), enqueue(store)];
+    completeMaterializationRetry(store, first, eventInput());
+    const next = store.getMaterializationRetry(second);
+    expect(() =>
+      completeMaterializationRetry(store, first, eventInput()),
+    ).toThrow(MaterializationRetryNotFoundError);
+    expect(next.attemptCount).toBe(0);
+    expect(store.getMaterializationRetry(second)).toEqual(next);
   });
 
-  it('rejects synchronous callbacks without executing them', () => {
+  it('refuses a retry that must wait for an older one, without an attempt', () => {
+    const { store } = open();
+    const [first, second] = [enqueue(store), enqueue(store)];
+    const before = store.listMaterializationRetries();
+    expect(() =>
+      completeMaterializationRetry(store, second, eventInput()),
+    ).toThrow('must wait for an older one');
+    expect(store.listMaterializationRetries()).toEqual(before);
+    expect(before.map(({ id }) => id)).toEqual([first, second]);
+  });
+
+  it('rolls an attempt back with the transaction around it', () => {
+    const { store, client } = open();
+    const id = enqueue(store);
+    const before = store.getMaterializationRetry(id);
+    expect(() =>
+      client.transaction(() => {
+        completeMaterializationRetry(store, id, eventInput());
+        throw new Error('outer failure');
+      })(),
+    ).toThrow('outer failure');
+    expect(store.listEvents()).toEqual([]);
+    expect(store.getMaterializationRetry(id)).toEqual(before);
+  });
+
+  // Callers may bypass TypeScript; only a synchronous materialization completes.
+  it.each([
+    ['a promise', () => Promise.resolve({ event: eventInput() })],
+    ['no event', () => 'fake success'],
+  ])('keeps the retry when its render returns %s', async (_label, render) => {
     const { store } = open();
     const id = enqueue(store);
-    let invoked = false;
-    expect(() =>
-      Reflect.apply(store.completeMaterializationRetry, store, [
-        id,
-        () => {
-          invoked = true;
-          return 'fake success';
-        },
-      ]),
-    ).toThrow();
-    expect(invoked).toBe(false);
-    expect(store.getMaterializationRetry(id).status).toBe('pending');
+    expect(() => {
+      Reflect.apply(store.attemptMaterializationRetry, store, [id, render]);
+    }).toThrow();
+    await Promise.resolve();
+    expect(store.listEvents()).toEqual([]);
+    expect(store.getMaterializationRetry(id)).toMatchObject({
+      status: 'pending',
+      attemptCount: 1,
+    });
   });
 
   it.each(['workspacePath', 'monitorId', 'sourceName', 'objectKey'] as const)(
@@ -186,7 +196,7 @@ describe('retry lifecycle safety', () => {
       const { store } = open();
       const id = enqueue(store);
       expect(() =>
-        store.completeMaterializationRetry(id, {
+        completeMaterializationRetry(store, id, {
           ...eventInput(),
           [field]: 'another-route',
         }),
@@ -249,7 +259,8 @@ Inspect changes.
         NOW,
       )[0];
       if (!retry) throw new Error('Expected retained observation');
-      const completed = completionStore.completeMaterializationRetry(
+      const completed = completeMaterializationRetry(
+        completionStore,
         retry.id,
         rendered,
       );
@@ -271,15 +282,19 @@ Inspect changes.
     const id = enqueue(store);
     const before = store.getMaterializationRetry(id);
     // Fail after insertEvent has actually written every materialization table.
-    client.exec(
-      "CREATE TRIGGER fail_retry_delete BEFORE DELETE ON materialization_retry_outbox BEGIN SELECT RAISE(ABORT, 'retry deletion failed'); END",
-    );
+    const repairRemoval = failRetainedRemoval(client, 'retry deletion failed');
     expect(() =>
-      store.completeMaterializationRetry(id, eventInput(), {
+      completeMaterializationRetry(store, id, eventInput(), {
         previousContent: 'before',
       }),
     ).toThrow('retry deletion failed');
-    expect(store.getMaterializationRetry(id)).toEqual(before);
+    expect(store.getMaterializationRetry(id)).toEqual({
+      ...before,
+      attemptCount: 1,
+      lastError: 'retry deletion failed',
+      nextAttemptAt: expect.any(Date),
+      updatedAt: expect.any(Date),
+    });
     expect(store.listEvents()).toEqual([]);
     expect(store.listEvents({ sessionId })).toEqual([]);
     expect(
@@ -294,8 +309,8 @@ Inspect changes.
       store.latestSnapshot('retry-monitor', 'object', '/workspace'),
     ).toBeNull();
     expect(store.projectedSessionIdsForLastEvent()).toEqual([]);
-    client.exec('DROP TRIGGER fail_retry_delete');
-    const event = store.completeMaterializationRetry(id, eventInput(), {
+    repairRemoval();
+    const event = completeMaterializationRetry(store, id, eventInput(), {
       previousContent: 'before',
     });
     expect(store.listEvents({ sessionId }).map((record) => record.id)).toEqual([
@@ -324,10 +339,16 @@ Inspect changes.
     client.exec(
       "CREATE TRIGGER fail_retry_snapshot BEFORE INSERT ON monitor_snapshots BEGIN SELECT RAISE(ABORT, 'snapshot write failed'); END",
     );
-    expect(() => store.completeMaterializationRetry(id, eventInput())).toThrow(
+    expect(() => completeMaterializationRetry(store, id, eventInput())).toThrow(
       'snapshot write failed',
     );
-    expect(store.getMaterializationRetry(id)).toEqual(before);
+    expect(store.getMaterializationRetry(id)).toEqual({
+      ...before,
+      attemptCount: 1,
+      lastError: 'snapshot write failed',
+      nextAttemptAt: expect.any(Date),
+      updatedAt: expect.any(Date),
+    });
     expect(store.listEvents()).toEqual([]);
     expect(store.listEvents({ sessionId })).toEqual([]);
     expect(
@@ -350,7 +371,8 @@ Inspect changes.
     let current = open(databasePath);
     const sessionId = openLead(current.store);
     const id = enqueue(current.store);
-    const failed = current.store.markMaterializationRetryFailed(
+    const failed = failMaterializationRetry(
+      current.store,
       id,
       'failed once',
       NOW,
@@ -369,7 +391,7 @@ Inspect changes.
         .map((row) => row.id),
     ).toEqual([id]);
     for (let attempt = 1; attempt < 5; attempt += 1)
-      current.store.markMaterializationRetryFailed(id, 'still failed', NOW);
+      failMaterializationRetry(current.store, id, 'still failed', NOW);
     const terminal = current.store.getMaterializationRetry(id);
     current.client.close();
     current = open(databasePath);
@@ -379,7 +401,8 @@ Inspect changes.
         dueAt: new Date('2100-01-01'),
       }),
     ).toEqual([]);
-    const rearmed = current.store.rearmMaterializationRetry(
+    const rearmed = rearmMaterializationRetry(
+      current.store,
       id,
       new Date(NOW.getTime() + 60000),
     );
@@ -389,10 +412,10 @@ Inspect changes.
     expect(rearmed).toMatchObject({
       status: 'pending',
       attemptCount: 0,
-      lastError: null,
+      lastError: 'still failed',
       nextAttemptAt: new Date(NOW.getTime() + 61000),
     });
-    const event = current.store.completeMaterializationRetry(id, eventInput());
+    const event = completeMaterializationRetry(current.store, id, eventInput());
     current.client.close();
     current = open(databasePath);
     expect(current.store.listMaterializationRetries()).toEqual([]);
@@ -434,18 +457,19 @@ Inspect changes.
       ).toEqual([row.id]);
     };
     assertNotEarly(1000);
-    store.markMaterializationRetryFailed(row.id, 'failed', now);
+    failMaterializationRetry(store, row.id, 'failed', now);
     assertNotEarly(5000);
     for (let attempt = 1; attempt < 5; attempt += 1)
-      store.markMaterializationRetryFailed(row.id, 'failed', now);
-    store.rearmMaterializationRetry(row.id, now);
+      failMaterializationRetry(store, row.id, 'failed', now);
+    rearmMaterializationRetry(store, row.id, now);
     assertNotEarly(1000);
   });
 
   it('sanitizes and bounds diagnostics on failed-attempt updates', () => {
     const { store } = open();
     const id = enqueue(store);
-    const record = store.markMaterializationRetryFailed(
+    const record = failMaterializationRetry(
+      store,
       id,
       `bad\u0000\n\u001b\u007f\u0085\u2028\u2029${'x'.repeat(2000)}`,
       NOW,
@@ -458,9 +482,9 @@ Inspect changes.
     const { store } = open();
     for (const operation of [
       () => store.getMaterializationRetry('absent'),
-      () => store.markMaterializationRetryFailed('absent', 'failure'),
-      () => store.rearmMaterializationRetry('absent'),
-      () => store.completeMaterializationRetry('absent', eventInput()),
+      () => failMaterializationRetry(store, 'absent', 'failure'),
+      () => rearmMaterializationRetry(store, 'absent'),
+      () => completeMaterializationRetry(store, 'absent', eventInput()),
     ]) {
       expect(operation).toThrow(
         expect.objectContaining({
@@ -471,7 +495,7 @@ Inspect changes.
       );
     }
     const id = enqueue(store);
-    expect(() => store.rearmMaterializationRetry(id)).toThrow(
+    expect(() => rearmMaterializationRetry(store, id)).toThrow(
       expect.objectContaining({
         name: 'MaterializationRetryTransitionError',
         code: 'materialization_retry_invalid_transition',
@@ -480,8 +504,8 @@ Inspect changes.
     );
     terminalize(store, id);
     for (const operation of [
-      () => store.markMaterializationRetryFailed(id, 'failure'),
-      () => store.completeMaterializationRetry(id, eventInput()),
+      () => failMaterializationRetry(store, id, 'failure'),
+      () => completeMaterializationRetry(store, id, eventInput()),
     ]) {
       expect(operation).toThrow(
         expect.objectContaining({

@@ -41,6 +41,7 @@ import { RETRY_REPAIR_TIMEOUT_MS } from './runtime-client.js';
 import fileFingerprintSource from '@agentmonitors/source-file-fingerprint';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { doctorTestEnv } from './doctor-environment.test-support.js';
+import { failRetry } from './retry.test-support.js';
 
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
@@ -159,7 +160,7 @@ async function seedRetry(options: {
     if (!retry) throw new Error('no retained retry');
     if (options.exhaust !== false) {
       for (let n = 0; n < MATERIALIZATION_RETRY_MAX_ATTEMPTS; n += 1) {
-        store.markMaterializationRetryFailed(retry.id, 'native fault');
+        failRetry(store, retry.id, 'native fault');
       }
       expect(store.getMaterializationRetry(retry.id).status).toBe('terminal');
     }
@@ -455,7 +456,7 @@ describe.each([
       monitorId: MONITOR,
       workspacePath: root,
       via: 'daemon',
-      retry: { id, status: 'pending', attemptCount: 0, lastError: null },
+      retry: { id, status: 'pending', attemptCount: 0 },
     });
     expect(Object.keys(result.retry).sort()).toEqual([
       'attemptCount',
@@ -1053,7 +1054,7 @@ describe('monitor retry on a retired verify artifact', () => {
       const [retry] = store.listMaterializationRetries({ monitorId: MONITOR });
       if (!retry) throw new Error('no retained retry');
       for (let n = 0; n < MATERIALIZATION_RETRY_MAX_ATTEMPTS; n += 1) {
-        store.markMaterializationRetryFailed(retry.id, 'native fault');
+        failRetry(store, retry.id, 'native fault');
       }
       expect(store.getMaterializationRetry(retry.id).status).toBe('terminal');
       return retry.id;

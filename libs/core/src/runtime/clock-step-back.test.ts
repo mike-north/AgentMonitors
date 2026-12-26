@@ -201,9 +201,9 @@ it('attempts a retained retry without waiting for the clock to catch up', async 
   const moveDeadline = (seconds: number) =>
     db
       .prepare(
-        'UPDATE materialization_retry_outbox SET next_attempt_at = CAST(? AS INTEGER)',
+        'UPDATE events_keys SET next_attempt_at = CAST(? AS INTEGER) WHERE attempting IS NOT NULL',
       )
-      .run(Date.now() / SECOND + seconds).changes;
+      .run(Date.now() + seconds * SECOND).changes;
   db.exec(
     "CREATE TRIGGER fault BEFORE INSERT ON monitor_events BEGIN SELECT RAISE(ABORT, 'fault'); END",
   );
@@ -462,9 +462,7 @@ describe('event order after the clock steps back', () => {
     );
     await tick();
     expect(store.listEvents()).toHaveLength(1);
-    db.exec(
-      'DROP TRIGGER fault; UPDATE materialization_retry_outbox SET next_attempt_at = 0',
-    );
+    db.exec('DROP TRIGGER fault; UPDATE events_keys SET next_attempt_at = 0');
     await open(poll).tick();
     const at = new Date(aheadMs).toISOString();
     expect(times(store)).toEqual([
@@ -574,13 +572,13 @@ describe('event order after the clock steps back', () => {
           (Math.floor(Date.now() / SECOND) + 60) * SECOND,
         ).toISOString();
         db.prepare(
-          "UPDATE materialization_retry_outbox SET envelope = json_set(envelope, '$.observedAt', ?)",
+          "UPDATE events_log SET data = json_set(data, '$.envelope.observedAt', ?)",
         ).run(v1At);
         db.exec('DROP TRIGGER fault');
 
         await send('v2');
         await held('v2');
-        db.exec('UPDATE materialization_retry_outbox SET next_attempt_at = 0');
+        db.exec('UPDATE events_keys SET next_attempt_at = 0');
         await vi.waitFor(
           async () => {
             await tick();

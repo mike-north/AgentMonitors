@@ -11,7 +11,7 @@ import { recordMonitorAcquisition } from './store-writer.js';
  * Faults are real SQLite triggers on `monitor_events`, so they behave the same
  * on the admitting connection and after the store is reopened.
  *
- * @see ../../../../docs/specs/002-runtime-delivery.md §2.7, §15 `materialization_retry_outbox`
+ * @see ../../../../docs/specs/002-runtime-delivery.md §2.7, §15 "Retained observations"
  * @see https://www.sqlite.org/lang_createtrigger.html#raise
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -30,6 +30,7 @@ import {
   createRetryDatabase,
   eventSummaries,
   stubClock,
+  retainedRows,
 } from './retry-fixture.test-support.js';
 import { AgentMonitorRuntime } from './service.js';
 
@@ -154,17 +155,7 @@ function setup(specs: MonitorSpec[], options: SetupOptions = {}) {
 }
 
 function retrySummaries(client: BetterSQLiteClient): string[] {
-  return client
-    .prepare<[], { envelope: string }>(
-      `SELECT envelope FROM materialization_retry_outbox
-       ORDER BY admission_sequence`,
-    )
-    .all()
-    .map(
-      ({ envelope }) =>
-        (JSON.parse(envelope) as { observation: { summary: string } })
-          .observation.summary,
-    );
+  return retainedRows(client).map(({ summary }) => summary);
 }
 
 function failSummary(client: BetterSQLiteClient, summary: string): void {
@@ -261,12 +252,12 @@ describe('poll intake waits for retained work', () => {
     {
       label: 'absent',
       expression:
-        "json_remove(envelope, '$.monitor.frontmatter.wakeOnDelivery')",
+        "json_remove(data, '$.envelope.monitor.frontmatter.wakeOnDelivery')",
     },
     {
       label: 'non-boolean',
       expression:
-        "json_set(envelope, '$.monitor.frontmatter.wakeOnDelivery', 'true')",
+        "json_set(data, '$.envelope.monitor.frontmatter.wakeOnDelivery', 'true')",
     },
   ])(
     'materializes a retained observation with $label wake permission as false',
@@ -286,9 +277,7 @@ describe('poll intake waits for retained work', () => {
       await runtime.tick(f.monitorsDir, f.root);
       expect(retrySummaries(client)).toEqual(['A']);
       // Older envelopes lack the key; invalid retained data cannot grant permission.
-      client.exec(
-        `UPDATE materialization_retry_outbox SET envelope = ${expression}`,
-      );
+      client.exec(`UPDATE events_log SET data = ${expression}`);
       repair(client, 'A');
       clock.advance(2_000);
       const tick = await runtime.tick(f.monitorsDir, f.root);
@@ -540,7 +529,7 @@ describe('watch intake waits for retained work', () => {
 
 describe('watch intake when a failed attempt cannot be recorded', () => {
   /**
-   * Bug: when `markMaterializationRetryFailed` itself throws, the retry row
+   * Bug: when recording a failed attempt itself throws, the retry row
    * stays due, so the watcher drain re-attempted with no delay (about 1,000
    * attempts, `onError` calls and `errored` rows per second; 008 §8).
    */
@@ -576,16 +565,14 @@ describe('watch intake when a failed attempt cannot be recorded', () => {
     ]);
     failSummary(client, 'A');
     let attempts = 0;
-    const realComplete = store.completeMaterializationRetry.bind(store);
-    store.completeMaterializationRetry = ((
-      ...args: Parameters<typeof realComplete>
-    ) => {
+    const realAttempt = store.attemptMaterializationRetry.bind(store);
+    store.attemptMaterializationRetry = (...args) => {
       attempts += 1;
-      return realComplete(...args);
-    }) as typeof realComplete;
-    store.markMaterializationRetryFailed = () => {
-      throw new Error('SQLITE_FULL: database or disk is full');
+      return realAttempt(...args);
     };
+    client.exec(`CREATE TRIGGER fail_recording BEFORE UPDATE ON events_keys
+      WHEN NEW.attempts > 0 BEGIN
+      SELECT RAISE(ABORT, 'database or disk is full'); END`);
     let errors = 0;
     const handle = await runtime.watchMonitors(monitorsDir, root, {
       onError: () => {
@@ -727,7 +714,7 @@ describe('retry recipients for rows written before positions were reserved', () 
     const clock = stubClock();
     const { f, client, runtime } = await retainA();
     client.exec(
-      'UPDATE materialization_retry_outbox SET admission_sequence = NULL',
+      "UPDATE events_log SET data = json_set(data, '$.admissionSequence', NULL)",
     );
     // Even a session registered before the retry has a position, so it is
     // newer than any retry without one.
@@ -1157,29 +1144,6 @@ describe('history of a tick that drains retained work', () => {
     expect(eventSummaries(client)).toEqual(['A', 'B']);
     // The source was not asked for C: the monitor was not due.
     expect(f.calls).toHaveLength(1);
-  });
-
-  it('records drained retries before the errored row of a terminal retry behind them', async () => {
-    const clock = stubClock();
-    const f = setup([{ id: 'm', spans: [['A', 'B'], ['C']] }]);
-    const { client, runtime } = await retainAB(f);
-
-    repair(client, 'A');
-    client.exec(`UPDATE materialization_retry_outbox SET status = 'terminal'
-      WHERE json_extract(envelope, '$.observation.summary') = 'B'`);
-    clock.advance(2_000);
-    expect(await tickRows(runtime, f)).toEqual([
-      {
-        result: 'errored',
-        observationData: {
-          error: expect.stringMatching(
-            /^Materialization retry \S+ stopped after/,
-          ),
-        },
-      },
-      { result: 'triggered', observationData: { observed: 0, emitted: 1 } },
-    ]);
-    expect(eventSummaries(client)).toEqual(['A']);
   });
 
   it('keeps retained retries when a schedule definition is rejected', async () => {

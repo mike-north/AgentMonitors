@@ -51,7 +51,6 @@ const snapshotUlid = monotonicFactory();
  * this user-visible listing.
  */
 const observationUlid = monotonicFactory();
-const materializationRetryUlid = monotonicFactory();
 import type { RuntimeDb } from '../storage/db.js';
 import {
   assertLiveReceiptTransaction,
@@ -63,7 +62,6 @@ import {
 import {
   agentSessions,
   ephemeralMonitors,
-  materializationRetryOutbox,
   monitorEvents,
   monitorSnapshots,
   monitorState,
@@ -109,8 +107,6 @@ import type {
   VerifyArtifactRecord,
 } from './types.js';
 import {
-  MATERIALIZATION_RETRY_DELAYS_MS,
-  MATERIALIZATION_RETRY_MAX_ATTEMPTS,
   MATERIALIZATION_RETRY_MAX_BYTES,
   MATERIALIZATION_RETRY_MAX_RECORDS,
 } from './types.js';
@@ -119,9 +115,11 @@ import type { Urgency } from '../schema/types.js';
 import { buildDiff, changeDetectionStrategyOf } from './diff.js';
 import { safeDiagnosticText } from './diagnostic-text.js';
 import {
-  deserializeRetryEnvelope,
   serializeRetryEnvelope,
+  type SerializedRetryEnvelope,
 } from './retry-envelope.js';
+import type { KeyResult } from '@agentmonitors/events';
+import { RetryQueue, type RetainedWork } from './retry-queue.js';
 import {
   POST_MONITOR_ID,
   messageStateForProjection,
@@ -322,35 +320,6 @@ function rowToVerifyArtifact(
   };
 }
 
-function rowToMaterializationRetry(
-  row: typeof materializationRetryOutbox.$inferSelect,
-): MaterializationRetryRecord {
-  return {
-    id: row.id,
-    workspacePath: row.workspacePath ?? null,
-    monitorId: row.monitorId,
-    sourceName: row.sourceName,
-    envelope: deserializeRetryEnvelope(row.envelope, row.id),
-    envelopeBytes: row.envelopeBytes,
-    attemptCount: row.attemptCount,
-    status: row.status,
-    nextAttemptAt: row.nextAttemptAt ?? null,
-    lastError: row.lastError ?? null,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  };
-}
-
-function materializationRetryKey(
-  monitorId: string,
-  workspacePath: string | null,
-) {
-  return and(
-    eq(materializationRetryOutbox.monitorId, monitorId),
-    exactWorkspace(materializationRetryOutbox.workspacePath, workspacePath),
-  );
-}
-
 /**
  * When a retained observation entered the runtime: its reserved position in
  * the materialization order (NULL for rows queued before positions existed)
@@ -359,19 +328,6 @@ function materializationRetryKey(
 interface RetryAdmission {
   admissionSequence: number | null;
   observedAt: Date;
-}
-
-/** Bound persisted and projected failure text without letting it control terminal layout. */
-function safeRetryError(message: string): string {
-  return safeDiagnosticText(message);
-}
-
-/**
- * SQLite stores retry timestamps in whole seconds. Round deadlines upward so
- * persistence never shortens a backoff; the extra wait is less than one second.
- */
-function retryDeadline(now: Date, delayMs: number): Date {
-  return new Date(Math.ceil((now.getTime() + delayMs) / 1_000) * 1_000);
 }
 
 /** A retained-work identity no longer exists; callers can distinguish this from I/O failure. @public */
@@ -399,23 +355,6 @@ export class MaterializationRetryTransitionError extends Error {
     super(`Materialization retry record ${reason}: ${retryId}`);
     this.name = 'MaterializationRetryTransitionError';
     this.retryId = retryId;
-  }
-}
-
-/**
- * Retry completion refused because the retained observation is a verify
- * artifact whose cleanup authority is in effect (002 §2.8, issue #562). The
- * check runs inside completion's own writer lock, so authority recorded by
- * another writer after the caller decided to complete is still honored. Like
- * every transition rejection, nothing was written: the row stays in the
- * outbox for the drain to discard on its next read.
- *
- * @internal
- */
-export class RetiredVerifyArtifactRetryError extends MaterializationRetryTransitionError {
-  constructor(retryId: string) {
-    super(retryId, 'is a verify artifact whose cleanup authority is in effect');
-    this.name = 'RetiredVerifyArtifactRetryError';
   }
 }
 
@@ -722,6 +661,7 @@ export class RuntimeStore {
    * Expiry changes eligibility, never acknowledgment or first-surfaced history.
    */
   private readonly claimTtlMs: number;
+  private readonly retries: RetryQueue;
 
   /**
    * Share this connection's writer boundary with internal runtime edit drains
@@ -739,6 +679,7 @@ export class RuntimeStore {
       throw new Error('claimTtlMs must be a positive finite duration');
     }
     registerStoreWriter(this, db);
+    this.retries = new RetryQueue(asInternalDb(db).$client);
     // Cache visibility follows the outer commit, including when nested event
     // savepoints on this connection succeeded before rollback.
     // The liveness predicate reads this same owned native connection: SQLite
@@ -1556,7 +1497,6 @@ export class RuntimeStore {
       }
       return {
         input,
-        id: materializationRetryUlid(now.getTime()),
         envelope,
         envelopeBytes: Buffer.byteLength(envelope, 'utf8'),
       };
@@ -1602,30 +1542,19 @@ export class RuntimeStore {
           }
         }
 
-        const nextAttemptAt = retryDeadline(
-          now,
-          MATERIALIZATION_RETRY_DELAYS_MS[0],
-        );
-        for (const item of prepared) {
-          db.insert(materializationRetryOutbox)
-            .values({
-              id: item.id,
-              admissionSequence: this.reserveAdmissionSequence(),
-              workspacePath: item.input.workspacePath,
-              monitorId: item.input.monitorId,
-              sourceName: item.input.sourceName,
-              envelope: item.envelope,
-              envelopeBytes: item.envelopeBytes,
-              attemptCount: 0,
-              status: 'pending',
-              nextAttemptAt,
-              lastError: safeRetryError(item.input.error),
-              createdAt: now,
-              updatedAt: now,
-            })
-            .run();
-        }
-        return prepared.map((item) => this.getMaterializationRetry(item.id));
+        return prepared
+          .map(({ input, envelope }) =>
+            this.retries.add(
+              input,
+              {
+                admissionSequence: this.reserveAdmissionSequence(),
+                envelope: JSON.parse(envelope) as SerializedRetryEnvelope,
+              },
+              input.error,
+              now,
+            ),
+          )
+          .map((id) => this.getMaterializationRetry(id));
       })
       .immediate();
   }
@@ -1644,81 +1573,53 @@ export class RuntimeStore {
     monitorId: string,
     workspacePath: string | null,
   ): { records: number; bytes: number } {
-    const usage = asInternalDb(this.db)
-      .select({
-        count: sql<number>`count(*)`,
-        bytes: sql<number>`coalesce(sum(${materializationRetryOutbox.envelopeBytes}), 0)`,
-      })
-      .from(materializationRetryOutbox)
-      .where(materializationRetryKey(monitorId, workspacePath))
-      .get();
+    const waiting = this.retries.list({ monitorId, workspacePath });
+    const bytes = waiting.reduce((total, retry) => total + retry.bytes, 0);
     return {
-      records: Math.max(
-        0,
-        MATERIALIZATION_RETRY_MAX_RECORDS - (usage?.count ?? 0),
-      ),
-      bytes: Math.max(0, MATERIALIZATION_RETRY_MAX_BYTES - (usage?.bytes ?? 0)),
+      records: Math.max(0, MATERIALIZATION_RETRY_MAX_RECORDS - waiting.length),
+      bytes: Math.max(0, MATERIALIZATION_RETRY_MAX_BYTES - bytes),
     };
   }
 
   /** Resolve retained work by identity; absence is a typed error, never a successful discard. */
   getMaterializationRetry(id: string): MaterializationRetryRecord {
-    const row = asInternalDb(this.db)
-      .select()
-      .from(materializationRetryOutbox)
-      .where(eq(materializationRetryOutbox.id, id))
-      .get();
-    if (!row) throw new MaterializationRetryNotFoundError(id);
-    return rowToMaterializationRetry(row);
+    return this.retainedWork(id).record;
+  }
+
+  private retainedWork(id: string): RetainedWork {
+    const work = this.retries.find(id);
+    if (!work) throw new MaterializationRetryNotFoundError(id);
+    return work;
   }
 
   /**
-   * List retry records oldest-first. A `dueAt` query returns pending records
-   * only, even if a caller also supplies an incompatible terminal status.
+   * List retry records in admission order. A `dueAt` query returns only
+   * the pending records that could be attempted then: each monitor's oldest.
    */
   listMaterializationRetries(
     query: MaterializationRetryQuery = {},
   ): MaterializationRetryRecord[] {
-    const conditions = [
-      query.monitorId
-        ? eq(materializationRetryOutbox.monitorId, query.monitorId)
-        : undefined,
-      query.workspacePath === undefined
-        ? undefined
-        : exactWorkspace(
-            materializationRetryOutbox.workspacePath,
-            query.workspacePath,
-          ),
-      query.status
-        ? eq(materializationRetryOutbox.status, query.status)
-        : undefined,
-      query.dueAt
-        ? eq(materializationRetryOutbox.status, 'pending')
-        : undefined,
-      query.dueAt
-        ? lte(materializationRetryOutbox.nextAttemptAt, query.dueAt)
-        : undefined,
-    ].filter((condition) => condition !== undefined);
-    return asInternalDb(this.db)
-      .select()
-      .from(materializationRetryOutbox)
-      .where(conditions.length > 0 ? and(...conditions) : undefined)
-      .orderBy(
-        asc(materializationRetryOutbox.createdAt),
-        asc(materializationRetryOutbox.id),
+    const { dueAt } = query;
+    return this.retries
+      .list()
+      .filter(
+        ({ route, status, behind, nextAttemptAt }) =>
+          (!query.monitorId || route.monitorId === query.monitorId) &&
+          (query.workspacePath === undefined ||
+            route.workspacePath === query.workspacePath) &&
+          (!query.status || status === query.status) &&
+          (!dueAt ||
+            (status === 'pending' &&
+              !behind &&
+              (nextAttemptAt === null || nextAttemptAt <= dueAt))),
       )
-      .limit(query.limit ?? MATERIALIZATION_RETRY_MAX_RECORDS)
-      .all()
-      .map(rowToMaterializationRetry);
+      .slice(0, query.limit ?? MATERIALIZATION_RETRY_MAX_RECORDS)
+      .map(({ id }) => this.getMaterializationRetry(id));
   }
 
   /**
    * The retry that must complete next for one workspace/monitor, pending or
-   * terminal, or `undefined` when its outbox is empty. Order is admission
-   * order: the position each row reserved in the materialization order when
-   * it was queued (002 §2). Rows queued before positions were reserved
-   * predate every positioned row and keep their enqueue order. Timestamps are
-   * whole seconds, so they cannot order rows admitted in the same second.
+   * terminal, or `undefined` when none is retained. Order is admission order.
    *
    * @internal
    */
@@ -1726,38 +1627,21 @@ export class RuntimeStore {
     monitorId: string,
     workspacePath: string | null,
   ): MaterializationRetryRecord | undefined {
-    const row = asInternalDb(this.db)
-      .select()
-      .from(materializationRetryOutbox)
-      .where(materializationRetryKey(monitorId, workspacePath))
-      .orderBy(
-        sql`${materializationRetryOutbox.admissionSequence} IS NOT NULL`,
-        asc(materializationRetryOutbox.admissionSequence),
-        asc(materializationRetryOutbox.createdAt),
-        asc(materializationRetryOutbox.id),
-      )
-      .limit(1)
-      .get();
-    return row ? rowToMaterializationRetry(row) : undefined;
+    const id = this.retries.oldest({ monitorId, workspacePath });
+    return id === undefined ? undefined : this.retries.find(id)?.record;
   }
 
   /**
-   * Discover every retained outbox in one exact workspace without loading
-   * private envelopes. A row-list limit cannot serve this purpose: capacity is
-   * per monitor, so the first full outbox must not hide other monitor routes.
-   * Results use monitor-id order for stable workspace diagnostic output.
+   * Discover every monitor with retained work in one exact workspace without
+   * loading private envelopes, in monitor-id order.
    * @public
    */
   materializationRetryMonitorIds(workspacePath: string | null): string[] {
-    return asInternalDb(this.db)
-      .selectDistinct({ monitorId: materializationRetryOutbox.monitorId })
-      .from(materializationRetryOutbox)
-      .where(
-        exactWorkspace(materializationRetryOutbox.workspacePath, workspacePath),
-      )
-      .orderBy(asc(materializationRetryOutbox.monitorId))
-      .all()
-      .map(({ monitorId }) => monitorId);
+    const ids = this.retries
+      .list()
+      .filter(({ route }) => route.workspacePath === workspacePath)
+      .map(({ route }) => route.monitorId);
+    return [...new Set(ids)].sort();
   }
 
   /** Return bounded operator-safe retry diagnostics without stored envelopes. */
@@ -1765,137 +1649,29 @@ export class RuntimeStore {
     monitorId: string,
     workspacePath: string | null,
   ): MaterializationRetrySummary {
-    const rows = asInternalDb(this.db)
-      .select({
-        id: materializationRetryOutbox.id,
-        status: materializationRetryOutbox.status,
-        bytes: materializationRetryOutbox.envelopeBytes,
-        attemptCount: materializationRetryOutbox.attemptCount,
-        nextAttemptAt: materializationRetryOutbox.nextAttemptAt,
-        lastError: materializationRetryOutbox.lastError,
-        createdAt: materializationRetryOutbox.createdAt,
-        updatedAt: materializationRetryOutbox.updatedAt,
-      })
-      .from(materializationRetryOutbox)
-      .where(materializationRetryKey(monitorId, workspacePath))
-      .orderBy(
-        asc(materializationRetryOutbox.createdAt),
-        asc(materializationRetryOutbox.id),
-      )
-      .all();
-    // SQLite TEXT is not validated by the lifecycle type annotation. Reject
-    // unsupported persisted states before constructing totals or records; a
-    // diagnostic read must preserve retained evidence rather than relabel it.
-    // Keep the failure fixed and bounded without echoing private stored text.
-    if (
-      rows.some(
-        ({ status }: { status: unknown }) =>
-          status !== 'pending' && status !== 'terminal',
-      )
-    ) {
-      throw new Error(
-        'Cannot summarize materialization retries: unsupported persisted status.',
-      );
+    const summary: MaterializationRetrySummary = {
+      pending: 0,
+      terminal: 0,
+      bytes: 0,
+      records: [],
+    };
+    for (const {
+      route: _route,
+      behind: _behind,
+      bytes,
+      ...record
+    } of this.retries.list({ monitorId, workspacePath })) {
+      summary[record.status] += 1;
+      summary.bytes += bytes;
+      summary.records.push(record);
     }
-    return rows.reduce<MaterializationRetrySummary>(
-      (summary, row) => {
-        summary[row.status] += 1;
-        summary.bytes += row.bytes;
-        summary.records.push({
-          id: row.id,
-          status: row.status,
-          attemptCount: row.attemptCount,
-          nextAttemptAt: row.nextAttemptAt ?? null,
-          // Older writers may have retained unbounded/control-bearing errors.
-          // Normalize the public projection without rewriting durable evidence.
-          lastError:
-            row.lastError === null ? null : safeRetryError(row.lastError),
-          createdAt: row.createdAt,
-          updatedAt: row.updatedAt,
-        });
-        return summary;
-      },
-      { pending: 0, terminal: 0, bytes: 0, records: [] },
-    );
-  }
-
-  /**
-   * Retain a failed automatic attempt and advance its bounded backoff. Terminal
-   * rows cannot accrue new attempts until explicitly rearmed; failure text is
-   * persisted only as a bounded single-line diagnostic.
-   */
-  markMaterializationRetryFailed(
-    id: string,
-    error: string,
-    now = new Date(),
-  ): MaterializationRetryRecord {
-    const db = asInternalDb(this.db);
-    return db.$client
-      .transaction(() => {
-        const current = this.getMaterializationRetry(id);
-        if (current.status === 'terminal') {
-          throw new MaterializationRetryTransitionError(id, 'is terminal');
-        }
-        const attemptCount = current.attemptCount + 1;
-        const terminal = attemptCount >= MATERIALIZATION_RETRY_MAX_ATTEMPTS;
-        db.update(materializationRetryOutbox)
-          .set({
-            attemptCount,
-            status: terminal ? 'terminal' : 'pending',
-            nextAttemptAt: terminal
-              ? null
-              : retryDeadline(
-                  now,
-                  MATERIALIZATION_RETRY_DELAYS_MS[attemptCount] ?? 0,
-                ),
-            lastError: safeRetryError(error),
-            updatedAt: now,
-          })
-          .where(eq(materializationRetryOutbox.id, id))
-          .run();
-        return this.getMaterializationRetry(id);
-      })
-      .immediate();
-  }
-
-  /**
-   * Explicitly return terminal work to pending without replacing its envelope
-   * or identity. Pending work cannot be reset to evade its attempt budget.
-   */
-  rearmMaterializationRetry(
-    id: string,
-    now = new Date(),
-  ): MaterializationRetryRecord {
-    const db = asInternalDb(this.db);
-    return db.$client
-      .transaction(() => {
-        const current = this.getMaterializationRetry(id);
-        if (current.status !== 'terminal') {
-          throw new MaterializationRetryTransitionError(id, 'is not terminal');
-        }
-        db.update(materializationRetryOutbox)
-          .set({
-            attemptCount: 0,
-            status: 'pending',
-            nextAttemptAt: retryDeadline(
-              now,
-              MATERIALIZATION_RETRY_DELAYS_MS[0],
-            ),
-            lastError: null,
-            updatedAt: now,
-          })
-          .where(eq(materializationRetryOutbox.id, id))
-          .run();
-        return this.getMaterializationRetry(id);
-      })
-      .immediate();
+    return summary;
   }
 
   /**
    * An operator's re-arm of terminal retained work (002 §2.7), named by its
    * workspace/monitor route. In one immediate transaction it either returns
-   * the row to automatic retry through
-   * {@link RuntimeStore.rearmMaterializationRetry}, or, when the row's
+   * the row to automatic retry with a fresh set of attempts, or, when the row's
    * observation is a verify artifact with cleanup authority in effect
    * (002 §2.8), removes it through
    * {@link RuntimeStore.discardRetiredVerifyArtifactRetry} instead: re-arming
@@ -1925,9 +1701,10 @@ export class RuntimeStore {
             retry: current,
           };
         }
+        this.retries.rearm(route, current.lastError ?? '', now);
         return {
           outcome: 'rearmed' as const,
-          retry: this.rearmMaterializationRetry(id, now),
+          retry: this.getMaterializationRetry(id),
         };
       })
       .immediate();
@@ -1980,28 +1757,18 @@ export class RuntimeStore {
             retry: current,
           };
         }
-        const admission = db
-          .select({
-            admissionSequence: materializationRetryOutbox.admissionSequence,
-          })
-          .from(materializationRetryOutbox)
-          .where(eq(materializationRetryOutbox.id, id))
-          .get();
+        const { admissionSequence } = this.retainedWork(id);
         this.recordObservationLoss({
           monitorId: current.monitorId,
           workspacePath: current.workspacePath,
           sourceName: current.sourceName,
           objectKey: loss.objectKey,
           observationData: loss.observationData,
-          ...(admission?.admissionSequence != null
-            ? { eventWatermark: admission.admissionSequence }
-            : {}),
+          ...(admissionSequence === null
+            ? {}
+            : { eventWatermark: admissionSequence }),
         });
-        const deleted = db
-          .delete(materializationRetryOutbox)
-          .where(eq(materializationRetryOutbox.id, id))
-          .run().changes;
-        if (deleted !== 1) {
+        if (!this.retries.drop(route)) {
           throw new MaterializationRetryTransitionError(
             id,
             'disappeared before commit',
@@ -2056,23 +1823,22 @@ export class RuntimeStore {
     const db = asInternalDb(this.db);
     return db.$client
       .transaction(() => {
-        const current = db
-          .select()
-          .from(materializationRetryOutbox)
-          .where(eq(materializationRetryOutbox.id, id))
-          .get();
+        const current = this.retries.find(id)?.record;
         if (
           current === undefined ||
-          !this.isRetiredVerifyArtifactRetry(rowToMaterializationRetry(current))
+          this.retries.oldest(current) !== id ||
+          !this.isRetiredVerifyArtifactRetry(current)
         ) {
           return false;
         }
-        return (
-          db
-            .delete(materializationRetryOutbox)
-            .where(eq(materializationRetryOutbox.id, id))
-            .run().changes === 1
-        );
+        // One that has not failed yet cannot be dropped, only completed.
+        if (!this.retries.drop(current)) {
+          {
+            const result = this.retries.complete(current, () => undefined);
+            if (!result.handled) throw result.error;
+          }
+        }
+        return true;
       })
       .immediate();
   }
@@ -2104,111 +1870,102 @@ export class RuntimeStore {
   }
 
   /**
-   * Consume pending retained work only by committing its event, projections,
-   * cursor seeds and snapshot together with removal of the retry row.
-   * Terminal work requires explicit re-arm. Scheduling/due selection belongs
-   * to the caller; this boundary enforces lifecycle and atomic persistence.
+   * Try a monitor's oldest retained observation once: save its event,
+   * projections, cursor seeds and snapshot, and remove it, in one transaction.
+   * A failure saves none of that, counts the attempt and throws its error.
+   * Terminal work requires explicit re-arm. The caller decides when it is due.
    *
-   * Input must be the deterministic materialization of the stored envelope,
-   * with the same workspace, monitor, source and object identity. That
-   * includes `definitionFingerprint`: the fingerprint of the envelope's own
-   * monitor snapshot, the definition the observation was made under, never
-   * the current one (002 §5.3). The event's admission position is stamped
-   * here from the outbox row, not taken from the input (002 §2). An omitted
-   * observation key uses the monitor id, matching runtime materialization;
-   * explicit keys (including the empty string) keep their identity. Rendering
-   * remains the runtime's responsibility. This seam accepts event data, never
-   * a callback: arbitrary asynchronous effects cannot be rolled back by SQLite.
-   * Interpret and other external work belong after this method returns.
+   * `render` runs inside the transaction, so it must be synchronous. It returns
+   * the deterministic materialization of the stored envelope, with the same
+   * workspace, monitor, source and object identity. That includes
+   * `definitionFingerprint`: the fingerprint of the envelope's own monitor
+   * snapshot, never the current one (002 §5.3). The event's admission position
+   * is stamped here from the retained observation, not taken from the input
+   * (002 §2). Interpret and other external work belong after this returns.
    *
-   * Cleanup authority is re-checked under the same writer lock as the write:
-   * a retained verify artifact whose authority is in effect at commit time is
-   * refused with {@link RetiredVerifyArtifactRetryError}, even when the caller
-   * read the row before another writer recorded cleanup (002 §2.8).
+   * Returns `undefined`, and saves nothing, when the observation is a verify
+   * artifact whose cleanup authority is in effect: it is removed instead
+   * (002 §2.8). That is checked under the same writer lock as the write.
    *
    * @internal
    */
-  completeMaterializationRetry(
+  attemptMaterializationRetry(
     id: string,
-    input: Omit<MonitorEventRecord, 'id'>,
-    baseline?: { previousContent: string | null },
-    options?: { restrictToSessionId?: string },
-  ): MonitorEventRecord {
+    render: (retry: MaterializationRetryRecord) => {
+      event: Omit<MonitorEventRecord, 'id'>;
+      baseline?: { previousContent: string | null };
+    },
+    options?: { restrictToSessionId?: string; now?: Date },
+  ): MonitorEventRecord | undefined {
     const db = asInternalDb(this.db);
     const previousProjectedSessionIds = this.lastProjectedSessionIds;
+    let saved: MonitorEventRecord | undefined;
+    const save = ({ record: current, admissionSequence }: RetainedWork) => {
+      if (this.isRetiredVerifyArtifactRetry(current)) return;
+      const { event, baseline } = render(current);
+      if (
+        event.workspacePath !== current.workspacePath ||
+        event.monitorId !== current.monitorId ||
+        event.sourceName !== current.sourceName ||
+        event.objectKey !==
+          (current.envelope.observation.objectKey ?? current.monitorId)
+      ) {
+        throw new MaterializationRetryTransitionError(
+          id,
+          'does not match the retained observation route',
+        );
+      }
+      // Only sessions that existed when the observation was admitted
+      // receive it, however long the retry took (002 §2.7).
+      saved = this.writeEvent(event, baseline, options, {
+        admissionSequence,
+        observedAt: current.envelope.observedAt,
+      });
+      // The event commits now but its observation was admitted when the retry
+      // was queued; supersession of a drop compares admission (002 §2). One
+      // queued before positions were reserved predates every drop.
+      db.update(monitorEvents)
+        .set({ admissionSequence: admissionSequence ?? 0 })
+        .where(eq(monitorEvents.id, saved.id))
+        .run();
+    };
+    let result = undefined as KeyResult | undefined;
     try {
-      return db.$client
+      db.$client
         .transaction(() => {
-          const current = this.getMaterializationRetry(id);
-          if (current.status === 'terminal') {
+          const work = this.retainedWork(id);
+          if (work.record.status === 'terminal') {
             throw new MaterializationRetryTransitionError(id, 'is terminal');
           }
-          // JavaScript callers can bypass the declared event-data type.
-          const suppliedInput: unknown = input;
-          if (
-            typeof suppliedInput !== 'object' ||
-            suppliedInput === null ||
-            Array.isArray(suppliedInput)
-          ) {
+          if (this.retries.oldest(work.record) !== id) {
             throw new MaterializationRetryTransitionError(
               id,
-              'requires event data, not a callback',
+              'must wait for an older one',
             );
           }
-          if (
-            input.workspacePath !== current.workspacePath ||
-            input.monitorId !== current.monitorId ||
-            input.sourceName !== current.sourceName ||
-            input.objectKey !==
-              (current.envelope.observation.objectKey ?? current.monitorId)
-          ) {
-            throw new MaterializationRetryTransitionError(
-              id,
-              'does not match the retained observation route',
-            );
-          }
-          if (this.isRetiredVerifyArtifactRetry(current)) {
-            throw new RetiredVerifyArtifactRetryError(id);
-          }
-          // The event commits now but its observation was admitted when the
-          // retry was queued; supersession of a drop compares admission (002 §2).
-          // A row queued before positions were reserved predates every drop.
-          const admission = db
-            .select({
-              admissionSequence: materializationRetryOutbox.admissionSequence,
-            })
-            .from(materializationRetryOutbox)
-            .where(eq(materializationRetryOutbox.id, id))
-            .get();
-          // Only sessions that existed when the observation was admitted
-          // receive it, however long the retry took (002 §2.7).
-          const result = this.writeEvent(input, baseline, options, {
-            admissionSequence: admission?.admissionSequence ?? null,
-            observedAt: current.envelope.observedAt,
-          });
-          db.update(monitorEvents)
-            .set({ admissionSequence: admission?.admissionSequence ?? 0 })
-            .where(eq(monitorEvents.id, result.id))
-            .run();
-          const deleted = db
-            .delete(materializationRetryOutbox)
-            .where(eq(materializationRetryOutbox.id, id))
-            .run().changes;
-          if (deleted !== 1) {
-            throw new MaterializationRetryTransitionError(
-              id,
-              'disappeared before commit',
-            );
-          }
-          return result;
+          // Commit a failure too, because it counts the attempt.
+          result = this.retries.complete(
+            work.record,
+            () => {
+              save(work);
+            },
+            options?.now,
+          );
         })
         .immediate();
     } catch (error) {
-      // insertEvent's projection cache is in memory, outside SQLite rollback.
-      // A failed outer completion must not expose recipients of a rolled-back event.
       this.lastProjectedSessionIds = previousProjectedSessionIds;
+      // SQLite may have ended the transaction with the error of the attempt.
+      if (result?.handled === false) throw result.error;
       throw error;
     }
+    if (result?.handled === false) {
+      // writeEvent's projection cache is in memory, outside SQLite rollback.
+      // A failed attempt must not expose recipients of a rolled-back event.
+      this.lastProjectedSessionIds = previousProjectedSessionIds;
+      throw result.error;
+    }
+    return saved;
   }
 
   /**

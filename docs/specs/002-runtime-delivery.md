@@ -763,7 +763,7 @@ The outbox can retain a failed observation only together with its whole ordered 
 failed envelope and every later sibling. The suffix is retainable when every envelope in it is
 inside the outbox's plain-data domain and all of it fits the monitor's remaining capacity
 (256 rows / 8 MiB per workspace/monitor, terminal rows included; see
-[`materialization_retry_outbox`](#materialization_retry_outbox)). The runtime decides this inside
+[retained observations](#retained-observations)). The runtime decides this inside
 the admission transaction, before it writes to the outbox:
 
 - **Retainable.** The suffix is queued in order, as above.
@@ -820,7 +820,7 @@ _outstanding_ until it is _superseded_, and only these outcomes supersede it:
   the event's observation was **admitted** after the drop, not merely committed after it.
   Admission order is the `monitor_events` materialization order: an event materialized in its
   admitting span takes its `sequence` there, and a retained observation reserves the next position
-  of the same AUTOINCREMENT counter when its retry is queued (`admission_sequence`), which its
+  of the same AUTOINCREMENT counter when its retry is queued (`admissionSequence`), which its
   event keeps when the retry completes. The drop row records that counter's high-water mark inside
   the admission transaction, and only an event whose admission position (`admission_sequence`,
   else `sequence`) is above it counts. So a later sibling in the dropping span, a later span and a
@@ -842,7 +842,7 @@ by arrival, as described above, so one held before a refusal does not supersede 
 
 A terminal retry that an operator **skips** (§2.7, "Operator repair") is recorded as the same kind
 of outstanding drop, through the same recording function and the same `errored` row, and is
-superseded by the same rules with one difference: its high-water mark is the retry's own admission position (`admission_sequence`), not
+superseded by the same rules with one difference: its high-water mark is the retry's own admission position (`admissionSequence`), not
 the counter at the time of the skip. The observation was admitted when the retry was queued, so
 retained work admitted after it, which carries newer state for the key, supersedes the loss when
 it completes; a retry queued before positions were reserved uses the counter at the skip instead.
@@ -1409,17 +1409,17 @@ is proven by `libs/core/src/runtime/retry-drain.test.ts`.
 ### 2.7 Retained work drains before newer source input (current)
 
 Work the runtime has accepted but not yet materialized — the retry outbox's rows for one
-workspace/monitor (§2, [`materialization_retry_outbox`](#materialization_retry_outbox)) — **MUST**
+workspace/monitor (§2, [retained observations](#retained-observations)) — **MUST**
 complete before that monitor accepts anything newer. On every tick, after the source-config
 preflight (§2.0) and before notify-edit reconciliation (§4.6), a deferred poll result, a not-due
 rollup window flush (§4.4), the due check or `observe()`, the runtime drains the monitor's outbox:
 
 1. It takes the oldest row in admission order: the materialization-order position the row
-   reserved when it was queued (`admission_sequence`, §2). Rows queued before positions were
+   reserved when it was queued (§2). Rows queued before positions were
    reserved come first, by enqueue time. Whole-second timestamps never decide the order.
 2. A `pending` row whose next attempt is due is materialized from its stored envelope, exactly as
    its span would have materialized it, and completed atomically with removal of the row
-   (`completeMaterializationRetry`). Interpret runs after that commit. The drain then continues
+   (`attemptMaterializationRetry`). Interpret runs after that commit. The drain then continues
    with the next row.
 3. A failed attempt advances the row's persisted backoff and records an `errored` history row,
    and the drain stops: a younger row never completes ahead of an older one.
@@ -1436,9 +1436,9 @@ Before steps 2–4 apply to a row, a row whose observation is a verify artifact 
 authority in effect (§2.8) is dropped rather than drained: it is removed from the outbox, whatever
 its status, and the drain continues with the next row. A dropped row is never materialized, never
 stops the drain and is not reported, so a retired artifact's retry, even a `terminal` one, never
-pauses its monitor. Step 2's completion re-checks that authority under its own writer lock; when
-another writer recorded cleanup after the drain read the row, the completion writes nothing and the
-row is dropped the same way. If the removal itself cannot commit (a storage failure), the drain
+pauses its monitor. Step 2's attempt re-checks that authority under its own writer lock; when
+another writer recorded cleanup after the drain read the row, the attempt removes the row and saves
+no event. If the removal itself cannot commit (a storage failure), the drain
 stops as it does after a failed attempt: the row stays in place with its backoff unchanged, and the
 next drain tries the removal again.
 
@@ -1515,12 +1515,12 @@ its workspace, monitor id and record id; a row of another monitor or workspace i
 automatically, so resetting it would evade its attempt budget, and skipping it would give up work
 the runtime can still complete.
 
-| From                                | Repair | To                                                                                   |
-| ----------------------------------- | ------ | ------------------------------------------------------------------------------------ |
-| `terminal`                          | re-arm | `pending`, attempts 0, no last error, next attempt after the first retry delay (§15) |
-| `terminal`                          | skip   | removed, with an outstanding loss recorded in the same transaction (§2)              |
-| `terminal`, retired verify artifact | either | removed as verify-artifact cleanup, with no loss and no `errored` row (§2.8)         |
-| `pending`                           | either | refused, unchanged                                                                   |
+| From                                | Repair | To                                                                                     |
+| ----------------------------------- | ------ | -------------------------------------------------------------------------------------- |
+| `terminal`                          | re-arm | `pending`, attempts 0, same last error, next attempt after the first retry delay (§15) |
+| `terminal`                          | skip   | removed, with an outstanding loss recorded in the same transaction (§2)                |
+| `terminal`, retired verify artifact | either | removed as verify-artifact cleanup, with no loss and no `errored` row (§2.8)           |
+| `pending`                           | either | refused, unchanged                                                                     |
 
 - **Re-arm** keeps the row's identity, envelope and admission position, so the drain takes it in
   its original place. Once it completes, the monitor resumes and takes newer input in order; if
@@ -1561,7 +1561,7 @@ drains first too. When retained work remains at startup, the watcher's admission
 **Recipients.** A session registered after an observation was admitted **MUST NOT** receive that
 observation, however late its retry completes. Registering a session reserves a position in the
 same materialization order (`agent_sessions.registration_sequence`); a completed retry projects
-only into sessions whose position is below its row's `admission_sequence`. The comparison does
+only into sessions whose position is below its row's admission position. The comparison does
 not depend on timestamps, so a session opened in the same second as the admission is still
 ordered correctly. Resuming a session keeps its original position. For rows written before
 positions were reserved: a retry without a position predates every positioned session, so no
@@ -2156,6 +2156,16 @@ Migration 10 (_current_) indexes `session_event_state` by `(event_id, session_id
 per-event projection lookups of delivery and acknowledgement do not scan the table
 ([§9](#9-delivery-lifecycle)). Rows are unchanged.
 
+Migration 11 (_current_) moves every row of `materialization_retry_outbox` to the events package
+([retained observations](#retained-observations)), in the order the rows would have completed. An
+upgrade **MUST NOT** lose or reorder waiting retries. Each monitor's oldest keeps its last error, gets a
+fresh set of attempts, even if it had stopped, and is due at once. The old table stays, empty, and a
+trigger refuses every insert into it. An older process that is still running therefore finds nothing to
+retry, and rolls back a batch that it cannot save, so its source reports the changes again. Without
+the trigger it would queue retries that nothing reads. The events package's tables are created just
+before this migration, so a database refused by an earlier one gains none of them. Verified by
+`libs/core/src/storage/retry-migration.test.ts`.
+
 ```sql
 SELECT * FROM legacy_inbox_items;
 ```
@@ -2711,7 +2721,7 @@ it. That is a separate outcome, decided by the materialization contract, not by 
 This rule does not make such payloads round-trip. A value JSON encodes lossily, such as an
 `undefined` member (omitted) or a `Date` inside the payload (an ISO string), is held as it is today.
 The check does not adopt the retry outbox's stricter plain-data domain
-([`materialization_retry_outbox`](#materialization_retry_outbox)).
+([retained observations](#retained-observations)).
 
 Since a refused observation never enters a hold, it never contributes held work to an effective
 notify edit's drain (§4.6) or to the admission gate that held work closes. The gate sees only
@@ -4762,34 +4772,40 @@ Stores the full text content of each snapshot for diff computation. Keyed by `(w
 remains `{ content }`. Verified: `runtime/store.ts`, `storage/schema.ts`, `storage/db.ts`, and
 `runtime/snapshot-materialization-order.test.ts`.
 
-### `materialization_retry_outbox`
+### Retained observations
 
-Durable observations that could not complete deterministic materialization. Each row retains the
-stored observation envelope and trusted local route so a later attempt can re-enter materialization
+Durable observations that could not complete deterministic materialization. Each keeps its stored
+observation envelope and trusted local route, so a later attempt can re-enter materialization
 without invoking the source or moving a source cursor again.
 
-| Column               | Type             | Notes                                             |
-| -------------------- | ---------------- | ------------------------------------------------- |
-| `id`                 | TEXT PK          | Monotonic ULID                                    |
-| `workspace_path`     | TEXT nullable    | Part of the per-monitor capacity scope            |
-| `monitor_id`         | TEXT NOT NULL    | Must match the stored envelope                    |
-| `source_name`        | TEXT NOT NULL    | Must match the envelope's monitor source          |
-| `envelope`           | TEXT NOT NULL    | JSON `StoredObservationEnvelope`                  |
-| `envelope_bytes`     | INTEGER NOT NULL | Exact persisted UTF-8 byte count                  |
-| `attempt_count`      | INTEGER NOT NULL | Automatic retry failures; starts at `0`           |
-| `status`             | TEXT NOT NULL    | `pending \| terminal`                             |
-| `next_attempt_at`    | INTEGER nullable | `NULL` after terminalization                      |
-| `last_error`         | TEXT nullable    | Control-stripped, bounded safe diagnostic message |
-| `created_at`         | INTEGER NOT NULL | Preserves oldest-first drain order                |
-| `updated_at`         | INTEGER NOT NULL | Last attempt or operator re-arm                   |
-| `admission_sequence` | INTEGER nullable | Reserved admission position; see below (§2)       |
+_Current:_ they are events in the events package ([009](./009-events-package.md)), in the tables it
+owns: topic `monitor-event`, key `[workspace_path, monitor_id]` as JSON, and data
+`{ admissionSequence, envelope }`. The step reaction `materialize` keeps their order and counts
+attempts. An observation is appended only when it, or an earlier one of its monitor, could not be
+saved. It is deleted once its event is saved, or it is skipped or dropped. Its record exposes:
 
-`admission_sequence` is the position the row reserved in the `monitor_events` materialization
-order (that table's AUTOINCREMENT counter) when it was queued; its completed event keeps it (§2).
-It is `NULL` on rows queued before positions were reserved.
+| Field           | Notes                                                                            |
+| --------------- | -------------------------------------------------------------------------------- |
+| `id`            | The event's UUID. Retries queued before migration 11 had a ULID and got a new id |
+| `status`        | `pending \| terminal`                                                            |
+| `attemptCount`  | Failed automatic attempts since enqueue or re-arm                                |
+| `nextAttemptAt` | `null` when terminal, or when waiting behind an older one                        |
+| `lastError`     | Control-stripped, bounded safe diagnostic message                                |
+| `envelopeBytes` | Stored size in UTF-8 bytes                                                       |
+| `createdAt`     | When it was queued                                                               |
+| `updatedAt`     | Last attempt or operator re-arm                                                  |
 
-Capacity is 256 rows or 8 MiB of stored envelopes per `(workspace_path, monitor_id)`, including
-terminal rows. Envelope size is the exact serialized UTF-8 byte count. Callers must supply ordinary
+Only the oldest of a monitor is ever attempted, so only it can fail or become terminal. The others
+report `Deferred behind an earlier observation that failed materialization.`
+
+`admissionSequence` is the position it reserved in the `monitor_events` materialization order (that
+table's AUTOINCREMENT counter) when it was queued. Its completed event keeps it (§2). It is `null` on
+retries queued before positions were reserved.
+
+The table that held them before, `materialization_retry_outbox`, stays empty (§3.2).
+
+Capacity is 256 rows or 8 MiB of stored data per `(workspace_path, monitor_id)`, including
+terminal rows, in UTF-8 bytes. Callers must supply ordinary
 plain-data records and dense arrays of JSON primitives (excluding negative zero), apart from the
 single typed `observedAt` Date. Class/built-in instances remain outside this supported domain even
 if their prototypes have been replaced. Enqueue rejects detectable domain violations (including
@@ -4831,34 +4847,32 @@ same bound) first. It enqueues only a suffix that fits, and records an unretaina
 New records first become due after at least 1 second, measured from the instant the retry is
 enqueued (_current_): backoff starts after source acquisition and prefix materialization, not at the
 tick's start. An observation taken at `12:00:00.000` and admitted at `12:00:03.850` first becomes
-due at `12:00:05.000`. Observation, event, envelope, source and notify timestamps remain
-observation-time provenance and are never rewritten to repair the deadline. Because retry
-timestamps are persisted at whole-second precision, deadlines round upward to the next
-representable second, never downward: admission at `12:00:00.850` becomes due at `12:00:02.000`. A retry row's `createdAt`/`updatedAt` record enqueue time. This can add less than one second to a
-backoff, but must not shorten it. `last_error` is a single-line diagnostic: C0/C1 controls, DEL and
+due at `12:00:04.850`. Observation, event, envelope, source and notify timestamps remain
+observation-time provenance and are never rewritten to repair the deadline. Retry times are stored in
+milliseconds, so a deadline is exact. A record's `createdAt` is its enqueue time. `lastError` is a single-line diagnostic: C0/C1 controls, DEL and
 Unicode line/paragraph separators are replaced with spaces, then the result is capped at 1,024
 characters. The same rule applies at admission and every failed-attempt update.
 
 Failed automatic attempts wait at least 5 seconds, 30 seconds, 2 minutes, and 5 minutes; the fifth
-failed automatic attempt marks the row `terminal` and clears `next_attempt_at`. Due queries never
-return a terminal row. Terminal rows remain durable and consume capacity until an operator
+failed automatic attempt marks the row `terminal` and clears `nextAttemptAt`. Due queries return only
+a monitor's oldest row, and never a terminal one. Terminal rows remain durable and consume capacity until an operator
 explicitly re-arms or skips them (§2.7, "Operator repair"). Re-arm preserves the identity and
-envelope, resets attempts and last error, and schedules the initial delay again. Skip records the
+envelope and last error, resets attempts, and schedules the initial delay again. Skip records the
 observation as an outstanding loss (§2) and deletes the row in one immediate transaction. Re-arming
 or skipping a pending row is an invalid transition.
 
-Completion accepts a deterministically rendered event from the retained envelope, not a caller
-callback. The store **MUST** reject terminal work before any event write, and **MUST** require the
-event's workspace, monitor, source and object identity to match the retained work. An omitted
-observation object key defaults to the monitor ID, matching the normal runtime materialization path;
-explicit keys, including the empty string, retain their own identity. Rendering and
-selection of due work remain runtime responsibilities. The store owns the synchronous event,
-projection, cursor-seed and snapshot writes plus retry-row deletion in one immediate transaction.
-Any write or deletion failure **MUST** preserve the retry row and roll back all materialization
-writes; the last-projected-session cache must likewise describe committed state. For example, a
-failure deleting the retry after writing its snapshot leaves neither a new event nor a snapshot,
-and the original retry is still available. Interpret and external asynchronous effects happen only
-after successful completion; the API makes no claim that arbitrary asynchronous work is cancellable.
+An attempt takes a synchronous function that renders the event from the retained envelope. The store
+**MUST** refuse terminal work, and work behind an older observation, before calling it, and **MUST**
+require the event's workspace, monitor, source and object identity to match the retained work. An
+omitted observation object key defaults to the monitor ID, matching the normal runtime
+materialization path; explicit keys, including the empty string, retain their own identity. Selection
+of due work remains a runtime responsibility. The store owns the event, projection, cursor-seed and
+snapshot writes plus the removal in one immediate transaction. Any rendering, write or removal
+failure **MUST** roll back all of them, keep the retained observation, count the attempt and throw the
+original error; the last-projected-session cache must likewise describe committed state. For example,
+a failure removing the observation after writing its snapshot leaves neither a new event nor a
+snapshot, and one more failed attempt. If the count cannot be saved either, the error names both
+failures. Interpret and external asynchronous effects happen only after successful completion.
 
 Missing identities raise `MaterializationRetryNotFoundError` with code
 `materialization_retry_not_found`. Invalid lifecycle/completion transitions raise
@@ -4870,7 +4884,7 @@ _Current:_ storage, retry transitions and atomic completion primitives, and runt
 drain-before-intake adoption (§2.7): ticks and watchers complete rows oldest admission first
 before the monitor accepts newer input.
 Verified by `retry-outbox.test.ts` and `retry-lifecycle.test.ts`: due boundaries, invalid transitions,
-callback non-execution, actual snapshot/deletion fault rollback, failure-text sanitization and
+renders that return a promise or no event, actual snapshot/deletion fault rollback, failure-text sanitization and
 failed/terminal/rearmed/completed states across on-disk reopen.
 
 Core diagnostics expose each retained row's id, status, attempt count, sanitized error and attempt
@@ -5015,7 +5029,7 @@ One row per known agent session. Upserted on open (via `hostSessionId` + `adapte
 | `suspension_expires_at`    | INTEGER nullable | Fixed expiry of the suspension, ms (migration 7); kept once it expires   |
 
 `registration_sequence` is the position a session reserved in the `monitor_events` materialization
-order (that table's AUTOINCREMENT counter, the counter a retry's `admission_sequence` comes from)
+order (that table's AUTOINCREMENT counter, the counter a retry's `admissionSequence` comes from)
 when it was first registered. A completed retry projects only into sessions registered before its
 admission (§2.7). Resuming a session keeps the position. It is `NULL` on sessions registered before
 positions were reserved; the additive migration adds the column to every released shape.

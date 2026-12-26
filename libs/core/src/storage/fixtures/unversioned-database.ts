@@ -1,7 +1,21 @@
 import type { Database } from 'better-sqlite3';
 
+/** Undo the move of waiting retries to the events package (002 §3.2). @internal */
+export function restoreVersionTenDatabase(client: Database): void {
+  client.exec(`
+    DROP TRIGGER fence_materialization_retry_outbox_insert_11;
+    DROP TABLE events_log;
+    DROP TABLE events_reactions;
+    DROP TABLE events_queue;
+    DROP TABLE events_keys;
+    DROP TABLE events_migrations;
+    DELETE FROM agentmonitors_migrations WHERE version >= 11;
+  `);
+}
+
 /** Undo the projection index, and the write fence and empty fenced inbox against lock-unsafe releases (002 §3.2). @internal */
 export function restoreVersionSevenDatabase(client: Database): void {
+  restoreVersionTenDatabase(client);
   const fences = client
     .prepare<
       [],

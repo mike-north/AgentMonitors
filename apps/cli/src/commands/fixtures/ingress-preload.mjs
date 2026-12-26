@@ -390,9 +390,17 @@ function observeRead(db, sql, site, execute) {
   return result;
 }
 
+/**
+ * The events package opens and closes its transactions through exec. Its writes
+ * are prepared statements, traced like any other.
+ */
+const eventsTransaction =
+  /^(?:BEGIN IMMEDIATE|COMMIT|ROLLBACK|(?:SAVEPOINT|RELEASE) agentmonitors_events|ROLLBACK TO agentmonitors_events; RELEASE agentmonitors_events)$/;
+
 /** exec accepts whole SQL programs, so only a proven read-only statement passes. */
 const exec = Database.prototype.exec;
 Database.prototype.exec = function (sql) {
+  if (eventsTransaction.test(sql)) return exec.call(this, sql);
   const site = callSite();
   guardDirectSql(this, sql, site);
   return observeRead(this, sql, site, () => exec.call(this, sql));

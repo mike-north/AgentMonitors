@@ -28,6 +28,12 @@ export class MaterializationRetrySerializationError extends Error {
   }
 }
 
+/** A stored envelope: plain JSON, with its one Date as text. @internal */
+export type SerializedRetryEnvelope = Omit<
+  StoredObservationEnvelope,
+  'observedAt'
+> & { observedAt: string };
+
 function fail(path: string, reason: string): never {
   throw new MaterializationRetrySerializationError(path, reason);
 }
@@ -174,16 +180,15 @@ export function serializeRetryEnvelope(
   });
 }
 
-/** Restore the one typed Date after reading a validated JSON envelope. @internal */
+/** Restore the one typed Date in a stored envelope. @internal */
 export function deserializeRetryEnvelope(
-  serialized: string,
+  stored: SerializedRetryEnvelope,
   recordId: string,
 ): StoredObservationEnvelope {
-  const parsed = JSON.parse(serialized) as Record<string, unknown>;
-  const observedAt = new Date(String(parsed['observedAt']));
+  const observedAt = new Date(stored.observedAt);
   if (Number.isNaN(observedAt.getTime()))
     throw new Error(
-      `Retry outbox record ${recordId} has an invalid observedAt.`,
+      `Retained observation ${recordId} has an invalid observedAt.`,
     );
-  return { ...parsed, observedAt } as unknown as StoredObservationEnvelope;
+  return { ...stored, observedAt };
 }

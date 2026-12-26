@@ -29,6 +29,8 @@ import {
   stubClock,
   writeArtifactMonitor,
   type PollFixture,
+  failMaterializationRetry,
+  retainedRows,
 } from './retry-fixture.test-support.js';
 import { AgentMonitorRuntime } from './service.js';
 import {
@@ -46,14 +48,7 @@ function scratchKey(root: string, run: string): string {
 }
 
 function retryCount(client: BetterSQLiteClient): number {
-  return (
-    client
-      .prepare<
-        [],
-        { n: number }
-      >('SELECT count(*) AS n FROM materialization_retry_outbox')
-      .get()?.n ?? 0
-  );
+  return retainedRows(client).length;
 }
 
 function erroredHistoryCount(client: BetterSQLiteClient): number {
@@ -337,7 +332,7 @@ describe('a watcher paused on a terminal retry for a retired verify artifact', (
         attempt < MATERIALIZATION_RETRY_MAX_ATTEMPTS;
         attempt += 1
       ) {
-        store.markMaterializationRetryFailed(id, 'S write failed');
+        failMaterializationRetry(store, id, 'S write failed');
       }
       await vi.waitFor(
         () =>

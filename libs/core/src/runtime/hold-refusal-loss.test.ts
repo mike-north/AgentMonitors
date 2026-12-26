@@ -21,6 +21,7 @@ import { SourceRegistry } from '../observation/registry.js';
 import type { Observation, ObservationSource } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
+import { completeMaterializationRetry } from './retry-fixture.test-support.js';
 
 /** Fixed first observation instant; the daily rollup window opens an hour later. */
 const START = new Date('2026-03-20T08:00:00Z');
@@ -176,7 +177,7 @@ function fixture(
         .find((candidate) => candidate.envelope.observation.title === title);
       if (!retry) throw new Error(`no retained retry for ${title}`);
       const { observation, observedAt } = retry.envelope;
-      return current.store.completeMaterializationRetry(retry.id, {
+      return completeMaterializationRetry(current.store, retry.id, {
         monitorId: MONITOR_ID,
         workspacePath: root,
         sourceName: 'cursor-source',

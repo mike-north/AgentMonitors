@@ -104,12 +104,16 @@ same decision without storage. Core uses it (§8).
 ## 5. Failures
 
 - A failure is retried with a delay that doubles from 1 second up to 5 minutes, for at most 8 attempts.
-  Each reaction can change these.
+  Each reaction can change these, or list its exact delays.
 - A handoff attempt is counted before it is made, so one that kills its process still runs out of
   attempts.
 - After the last attempt the key is `failed`. Its later events wait, and nothing is dropped without a
   decision. `blocked()` lists failing keys. `retry` tries again. `skip` gives up on the one event or wake
   the key is stuck on and keeps its state.
+- `pending` lists the events a reaction has not handled, with the attempts and last error of each key's
+  first one, and `get` reads one event.
+- `defer` holds a step's key back until a given time, with a reason and without counting an attempt.
+- If a failed attempt cannot be recorded, the call **MUST** throw both errors. The event stays unhandled.
 - A stored retry time further ahead than it could have been set means the clock moved back, and is ignored.
   A lease is ignored only once the clock has moved back by more than the lease's own length, so that a
   small correction does not start a running handoff twice.
@@ -124,6 +128,10 @@ No transaction may be open on the connection when `run()` is called or while it 
 **MUST** then fail without handing off an uncommitted event. A handoff that was in progress is repeated
 under the same `deliveryId`.
 
+`runKey()` runs a step for the first event, or due wake, of one key, now. It ignores the retry time, so
+that a caller can keep its own schedule. It may be called inside the caller's transaction, and then
+commits or rolls back with it, including a counted failure. It does nothing for a `failed` key.
+
 `nextRunAt()` returns when `run()` next has something to do, or nothing when only a new event can create
 work. Two processes may run the same database.
 
@@ -135,7 +143,7 @@ with them and the last one finished before the given time. A pruned event's dedu
 an open transaction.
 
 **Verification for §2–§7:** `libs/events/src/events.test.ts` covers each rule, and
-`libs/events/src/pace.test.ts` covers §4.3. `libs/events/src/crash.test.ts`
+`libs/events/src/pace.test.ts` covers §4.3. `libs/events/src/keys.test.ts` covers the calls about one key. `libs/events/src/crash.test.ts`
 kills a real process before and after every write of a pipeline with a source, a holding step, a recording
 step and a handoff, restarts it, and checks that each change is recorded once and handed off under one id.
 
@@ -143,17 +151,21 @@ step and a handoff, restarts it, and checks that each change is recorded once an
 
 _Current:_ core decides debounce, throttle and rollup timing with `advancePace` (§4.3). It still keeps held
 batches in `monitor_state.notify_state`, in the same format, and runs the decision in its own admission
-transaction. Core's clock correction, cron windows and policy edits stay in core. The rest is _target_:
+transaction. Core's clock correction, cron windows and policy edits stay in core.
+
+_Current:_ an observation that could not be saved is an event, and the step `materialize` saves it later
+([002 §2.7](./002-runtime-delivery.md)). Core runs that step itself with `runKey`, before each monitor's
+newer input, so nothing needs `run()` yet. An upgrade carried waiting retries over
+([002 §3.2](./002-runtime-delivery.md)). The rest is _target_:
 
 Core will record each observation as an event in the transaction that saves its source's state. Pacing
 ([002 §4](./002-runtime-delivery.md)) and materialization with session projection
 ([002 §5–§6](./002-runtime-delivery.md)) become steps. This replaces the held batches in
-`monitor_state.notify_state`, the retry outbox ([002 §2.7](./002-runtime-delivery.md)) and the external
-receipts ([002 §2.6.1](./002-runtime-delivery.md)).
+`monitor_state.notify_state` and the external receipts ([002 §2.6.1](./002-runtime-delivery.md)).
 
 - `MONITOR.md`, `notify` settings, urgency, session delivery and acknowledgement keep their meaning.
 - Urgency stays in core. Core chooses the pacing for each event.
 - Throttle keeps discarding changes made during its cooldown. Whether it should send one trailing event
   stays open (#907).
-- An upgrade **MUST** carry queued retries and held batches over.
+- An upgrade **MUST** carry held batches over.
 - The daemon runs no model (PP10). Work with a model behind a handoff runs in another process.
