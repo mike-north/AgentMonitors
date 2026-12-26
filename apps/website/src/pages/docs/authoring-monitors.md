@@ -376,8 +376,14 @@ Notify immediately on first event, then suppress for a cooldown:
 ```yaml
 notify:
   strategy: throttle
-  suppress-for: 30m   # notify once, then ignore for 30 minutes
+  suppress-for: 30m   # notify once, then discard changes for 30 minutes
 ```
+
+**Changes seen during the cooldown are discarded.** They are not queued, and no catch-up event is
+sent when the cooldown ends, even if the final state differs from the one you were told about. For
+example, after a notification for `2`, changes to `3` and `4` inside the window are never delivered;
+a later change to `5` arrives as `2 -> 5`. `monitor explain` reports how many observations were
+discarded. Use `debounce` or `rollup` if you need them.
 
 ### Rollup
 

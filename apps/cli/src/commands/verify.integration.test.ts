@@ -165,6 +165,25 @@ describe('agentmonitors verify', () => {
     expect(scratchFiles(ws)).toHaveLength(0);
   }, 60_000);
 
+  it('runs the verify command that init prints for a schedule scaffold (#907)', () => {
+    const ws = path.join(tempDir, 'schedule-scaffold');
+    mkdirSync(ws, { recursive: true });
+    const init = run(['init', 'tick', '--type', 'schedule'], ws);
+    const printed = /agentmonitors (verify tick .*)$/m.exec(init.stdout)?.[1];
+    expect(printed, init.stdout).toBeDefined();
+    expect(run(['init', '--enable-only'], ws).exitCode).toBe(0);
+
+    // Follow the printed advice: a minute cron for the test.
+    const file = path.join(ws, '.claude/monitors/tick/MONITOR.md');
+    writeFileSync(
+      file,
+      readFileSync(file, 'utf-8').replace(/cron: .*/, "cron: '* * * * *'"),
+    );
+
+    const result = run((printed ?? '').split(' '), ws);
+    expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
+  }, 320_000);
+
   it('reaches PASS on a debounce monitor even though `no-change` ticks occur while it settles (regression)', () => {
     const ws = path.join(tempDir, 'debounce');
     mkdirSync(ws, { recursive: true });

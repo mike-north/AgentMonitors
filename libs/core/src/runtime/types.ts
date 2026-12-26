@@ -1508,6 +1508,8 @@ export interface NotifyDispatchResult {
   emitted: StoredObservationEnvelope[];
   nextState: NotifyRuntimeState;
   notHeld: NotHeldObservation[];
+  /** Observations this dispatch discarded inside a throttle cooldown. */
+  throttleDiscarded?: number;
 }
 
 /**

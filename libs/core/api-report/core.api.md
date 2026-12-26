@@ -276,6 +276,12 @@ export function createClaudeInterpretAdapter(options?: ClaudeInterpretAdapterOpt
 export function createDb(dbPath: string): RuntimeDb;
 
 // @public
+export interface CronCadenceForecast {
+    dueNow: boolean;
+    nextFireAt?: Date;
+}
+
+// @public
 export interface DeclareEphemeralMonitorInput {
     displayName?: string;
     instruction?: string;
@@ -693,6 +699,11 @@ export interface ExternalObjectSequenceRecord {
     upstreamEventId: string;
     workspaceIdentity: string;
 }
+
+// @public
+export function forecastCronCadence(cadence: Extract<MonitorCadence, {
+    kind: 'cron';
+}>, now: Date): CronCadenceForecast;
 
 // @public
 export function generateMonitorSchema(sources: ObservationSource[]): JsonSchema;
@@ -2028,6 +2039,11 @@ export class RuntimeStore {
         readonly pid: number;
         readonly startTime: string;
     }, now: Date, expiresAt: Date): boolean;
+    // @internal
+    throttleDiscards(monitorId: string, workspacePath: string, suppressFor: string, limit?: number): {
+        count: number;
+        truncated: boolean;
+    };
     touchSession(sessionId: string): void;
     touchSessionOnRead(sessionId: string): void;
     // @internal
