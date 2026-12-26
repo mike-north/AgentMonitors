@@ -221,7 +221,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pattern='^(libs/core/|plugins/source-api-poll/|plugins/source-command-poll/|plugins/source-file-fingerprint/|plugins/source-incoming-changes/|plugins/source-schedule/|apps/cli/|apps/agentmonitors/|scripts/|\.github/workflows/(release|ci)\.yml)'
+          pattern='^(libs/core/|libs/events/|plugins/source-api-poll/|plugins/source-command-poll/|plugins/source-file-fingerprint/|plugins/source-incoming-changes/|plugins/source-schedule/|apps/cli/|apps/agentmonitors/|scripts/|\.github/workflows/(release|ci)\.yml)'
           files="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")"
           echo "Changed files:"
           echo "$files"

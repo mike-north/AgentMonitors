@@ -1,0 +1,132 @@
+# 009 — Events Package
+
+> **Status:** Draft
+> **Covers:** the standalone `@agentmonitors/events` package: recording events, reactions, ordering,
+> retries, retention, and how core will adopt it
+
+Rules in §2–§7 are _current_ and describe the package. §8 is _target_.
+
+## 1. Purpose and boundary
+
+The package records an event durably, then hands it to a reaction until the reaction has handled it. It
+serves PP1 outside the monitor pipeline: a program can react to events without taking on monitors,
+sessions or hosts.
+
+- It **MUST NOT** depend on, or name, agent hosts, sources, monitors, urgency, sessions or workflows.
+- It **MUST NOT** start a process or a network listener, or run anything between calls. The caller decides
+  when work runs (§6).
+- It is a local library over one SQLite database. It is not a distributed queue (NP1).
+
+## 2. Storage
+
+The caller opens the SQLite connection and passes it to `openEvents(db)`. The caller owns its file
+permissions (BP4), pragmas and closing. Sharing the connection lets a caller save its own state and an
+event in one transaction.
+
+The package owns only the tables whose names start with `events_`. It creates and upgrades them itself,
+one numbered migration at a time, and **MUST** refuse a database written by a newer schema version.
+
+## 3. Recording
+
+An **event** has an id, a sequence, a topic, a key, JSON data and the time it was recorded. It never
+changes.
+
+- `append` called inside the caller's transaction **MUST** commit or roll back with it.
+- Data that `JSON.stringify` cannot encode, and a topic, key or dedupe key that is empty or not
+  well-formed Unicode, **MUST** be refused without writing. Data is stored as `JSON.stringify` encodes
+  it, so an `undefined` member is omitted and a `Date` becomes a string.
+- With a `dedupeKey`, the first event for that topic and key is kept. The same content again returns the
+  first event with `duplicate: true`. Different content **MUST** be refused. Object member order is not
+  part of the content.
+
+## 4. Reactions
+
+A **reaction** is a named function on one topic. The name is its durable identity.
+
+- Its first registration is durable and starts after the last event recorded so far. Registering it again
+  after a restart continues from its saved place.
+- An event **MUST** reach every reaction registered on its topic, even when the process that recorded it
+  does not know about the reaction.
+- For one reaction, events with the same key are handled one at a time, in recording order. A failing key
+  **MUST NOT** hold up another key.
+- Registering a known name on a different topic, or as the other kind, is refused. So is registering inside
+  an open transaction, which could roll the registration back.
+- If another process forgets a reaction that is registered here, the next `run()` **MUST** fail and say so.
+
+There are two kinds.
+
+### 4.1 Steps
+
+A step runs synchronously, inside the transaction that marks its event handled. It returns the key's new
+state, events to record, and an optional time to be woken.
+
+- The step's result, its own writes on the same connection, and the handled mark **MUST** commit together
+  or not at all.
+- The result replaces the saved state and wake time. Leaving one out clears it.
+- A wake runs the step without an event once its time has passed. A due wake runs before a waiting event.
+- A step that returns a promise, or a wake time that is not after now, is a failure. So is a step that
+  caught an error with which SQLite had already ended the transaction.
+
+### 4.2 Handoffs
+
+A handoff starts something outside the database, after the event has committed.
+
+- It is called **at least once** for each event. Every call for one event and reaction carries the same
+  `deliveryId`, so the receiver can recognize a repeat (NP2).
+- Returning means the receiver has **accepted** the event. A receiver with long work should save it
+  durably under the `deliveryId` and return, not wait for the work to finish.
+- An attempt holds a lease, one minute by default. No other process starts the event during the lease.
+  When the lease ends without an outcome, the attempt is lost and the event is tried again. `run()` stops
+  waiting for it then, but cannot stop the function itself.
+
+## 5. Failures
+
+- A failure is retried with a delay that doubles from 1 second up to 5 minutes, for at most 8 attempts.
+  Each reaction can change these.
+- A handoff attempt is counted before it is made, so one that kills its process still runs out of
+  attempts.
+- After the last attempt the key is `failed`. Its later events wait, and nothing is dropped without a
+  decision. `blocked()` lists failing keys. `retry` tries again. `skip` gives up on the one event or wake
+  the key is stuck on and keeps its state.
+- A stored retry time further ahead than it could have been set means the clock moved back, and is ignored.
+  A lease is ignored only once the clock has moved back by more than the lease's own length, so that a
+  small correction does not start a running handoff twice.
+
+## 6. Running
+
+`run()` handles everything that is ready and waits for the handoffs it started. Steps run before
+handoffs. It stops at a limit, 10,000 steps and 10,000 handoffs by default, and reports `more: true`, so
+reactions that feed each other can neither hold it for ever nor keep handoffs from running.
+
+No transaction may be open on the connection when `run()` is called or while it waits for a handoff. It
+**MUST** then fail without handing off an uncommitted event. A handoff that was in progress is repeated
+under the same `deliveryId`.
+
+`nextRunAt()` returns when `run()` next has something to do, or nothing when only a new event can create
+work. Two processes may run the same database.
+
+## 7. Retention
+
+Nothing is deleted automatically. `prune` removes a topic's events once every reaction on it has finished
+with them and the last one finished before the given time. A pruned event's dedupe key is forgotten.
+`forget` removes a reaction with its state and its unhandled events. Like registering, it is refused inside
+an open transaction.
+
+**Verification for §2–§7:** `libs/events/src/events.test.ts` covers each rule. `libs/events/src/crash.test.ts`
+kills a real process before and after every write of a pipeline with a source, a holding step, a recording
+step and a handoff, restarts it, and checks that each change is recorded once and handed off under one id.
+
+## 8. Core adoption (_target_)
+
+Core will record each observation as an event in the transaction that saves its source's state. Pacing
+([002 §4](./002-runtime-delivery.md)) and materialization with session projection
+([002 §5–§6](./002-runtime-delivery.md)) become steps. This replaces the held batches in
+`monitor_state.notify_state`, the retry outbox ([002 §2.7](./002-runtime-delivery.md)) and the external
+receipts ([002 §2.6.1](./002-runtime-delivery.md)).
+
+- `MONITOR.md`, `notify` settings, urgency, session delivery and acknowledgement keep their meaning.
+- Urgency stays in core. Core chooses the pacing for each event.
+- Throttle keeps discarding changes made during its cooldown. Whether it should send one trailing event
+  stays open (#907).
+- An upgrade **MUST** carry queued retries and held batches over.
+- The daemon runs no model (PP10). Work with a model behind a handoff runs in another process.

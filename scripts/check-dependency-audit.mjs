@@ -233,7 +233,6 @@ export async function bundledDependencyVersions({ cwd = REPO_ROOT } = {}) {
     );
   }
   const inventory = new Map();
-  let workspaceBuilt = false;
 
   /**
    * Resolve the physical package owning an input, including scoped packages,
@@ -267,6 +266,9 @@ export async function bundledDependencyVersions({ cwd = REPO_ROOT } = {}) {
     return { name: manifest.name, version: manifest.version };
   }
 
+  // Validate every config before building any package. An unsupported config
+  // later in the publish order must be named, not hidden by a failed build.
+  const packages = [];
   for (const packageDir of PACKAGE_DIRS) {
     const packageRoot = join(cwd, packageDir);
     const manifest = JSON.parse(
@@ -327,31 +329,32 @@ export async function bundledDependencyVersions({ cwd = REPO_ROOT } = {}) {
         throw new Error(`Unsupported noExternal in ${configPath}`);
       }
     }
-    if (!workspaceBuilt) {
-      // Rebuild internal exports before bundling dependents. Cache reuse could
-      // otherwise embed an old core bundle whose third-party inputs are hidden
-      // inside compiled workspace code. One serial root build owns declarations
-      // and dependency ordering; separate temporary builds own audit metadata.
-      console.log(
-        'Building published packages before the bundled-input audit...',
-      );
-      execFileSync('pnpm', ['build'], {
-        cwd,
-        env: {
-          ...process.env,
-          NX_PARALLEL: '1',
-          NX_SKIP_NX_CACHE: 'true',
-          NX_DAEMON: 'false',
-          NX_ISOLATE_PLUGINS: 'false',
-          NX_TUI: 'false',
-        },
-        encoding: 'utf8',
-        timeout: 600_000,
-        maxBuffer: 16 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      workspaceBuilt = true;
-    }
+    packages.push({ packageDir, packageRoot, configs, formats });
+  }
+
+  if (packages.length === 0) return inventory;
+  // Rebuild internal exports before bundling dependents. Cache reuse could
+  // otherwise embed an old core bundle whose third-party inputs are hidden
+  // inside compiled workspace code. One serial root build owns declarations
+  // and dependency ordering; separate temporary builds own audit metadata.
+  console.log('Building published packages before the bundled-input audit...');
+  execFileSync('pnpm', ['build'], {
+    cwd,
+    env: {
+      ...process.env,
+      NX_PARALLEL: '1',
+      NX_SKIP_NX_CACHE: 'true',
+      NX_DAEMON: 'false',
+      NX_ISOLATE_PLUGINS: 'false',
+      NX_TUI: 'false',
+    },
+    encoding: 'utf8',
+    timeout: 600_000,
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  for (const { packageDir, packageRoot, configs, formats } of packages) {
     const outputDir = mkdtempSync(
       join(tmpdir(), 'agentmonitors-bundle-audit-'),
     );

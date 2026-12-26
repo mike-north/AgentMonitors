@@ -223,6 +223,18 @@ importers:
         specifier: 0.8.2
         version: 0.8.2
 
+  libs/events:
+    devDependencies:
+      '@types/better-sqlite3':
+        specifier: ^9.6.0
+        version: 9.6.0
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.19.15
+      better-sqlite3:
+        specifier: ^13.0.3
+        version: 13.0.3
+
   plugins/source-api-poll:
     dependencies:
       '@agentmonitors/core':

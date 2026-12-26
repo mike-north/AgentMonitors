@@ -59,6 +59,7 @@ export default tseslint.config(
       'scripts/**/*.mjs',
       'libs/core/src/runtime/test-fixtures/**/*.mjs',
       'libs/core/src/external-ingress/contract-probe.fixture.mjs',
+      'libs/events/src/__fixtures__/*.mjs',
       'apps/cli/src/commands/fixtures/owned-capture-group.mjs',
       'apps/cli/src/commands/fixtures/ingress-preload.mjs',
       'apps/cli/test-fixtures/**/*.mjs',

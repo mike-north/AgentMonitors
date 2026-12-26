@@ -12,6 +12,7 @@
     "baseUrl": ".",
     "paths": {
       "@agentmonitors/core": ["libs/core/dist/rollup.d.ts"],
+      "@agentmonitors/events": ["libs/events/dist/rollup.d.ts"],
       "@agentmonitors/source-file-fingerprint": [
         "plugins/source-file-fingerprint/dist/rollup.d.ts"
       ],
