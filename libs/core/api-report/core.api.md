@@ -25,6 +25,7 @@ export class AgentMonitorRuntime {
     adapter(name: string): AgentRuntimeAdapter;
     cancelEphemeralMonitor(sessionId: string, ephemeralId: string): EphemeralMonitorRecord;
     claimDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number): DeliveryClaim | null;
+    close(): void;
     closeSession(sessionId: string, now?: Date, endedAt?: Date): AgentSessionRecord;
     commitDelivery(reservationId: string, presentedEventIds?: readonly string[]): DeliveryClaim | null;
     declareEphemeralMonitor(input: DeclareEphemeralMonitorInput): EphemeralMonitorRecord;

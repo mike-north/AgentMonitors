@@ -1879,6 +1879,16 @@ export class AgentMonitorRuntime {
       options.deliveryDecisionNow ?? (() => new Date());
   }
 
+  /**
+   * Close the workspace database. Settle this runtime's ticks, watchers and
+   * requests first: any later call that reads or writes the store throws. A
+   * process that hosts several workspaces uses this to let one go. Repeated
+   * calls do nothing.
+   */
+  close(): void {
+    storeWriter(this.store).close();
+  }
+
   adapter(name: string): AgentRuntimeAdapter {
     const adapter = this.adapters.find((candidate) => candidate.name === name);
     if (!adapter) {
