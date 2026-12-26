@@ -23,6 +23,7 @@
     "check": "tsc --noEmit",
     "test": "vitest run",
     "test:docker-smoke": "vitest run --config vitest.docker-smoke.config.ts",
+    "test:kill-fault": "vitest run --config vitest.kill-fault.config.ts",
     "test:serial": "vitest run --config vitest.serial.config.ts",
     "clean": "rm -rf dist"
   },

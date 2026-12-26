@@ -69,7 +69,7 @@ describe('partitionIssues', () => {
 });
 
 describe('apps/cli suite partition (real repo)', () => {
-  it('covers all tracked tests once across the default, serial, and smoke suites', () => {
+  it('covers all tracked tests once across its suites', () => {
     expect(realCliSuitePartitionIssues()).toEqual([]);
   }, 30_000);
 

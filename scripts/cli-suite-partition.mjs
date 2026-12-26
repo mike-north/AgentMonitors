@@ -8,6 +8,7 @@ export const CLI_PACKAGE_DIR = 'apps/cli';
 export const CLI_VITEST_CONFIGS = [
   'vitest.config.ts',
   'vitest.serial.config.ts',
+  'vitest.kill-fault.config.ts',
   'vitest.docker-smoke.config.ts',
 ];
 

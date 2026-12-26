@@ -449,7 +449,7 @@ it('invalidates cached package tests when the shared boundary changes', () => {
   expect(config.namedInputs.testIsolation).toContain(
     '{workspaceRoot}/scripts/test-isolation/**/*',
   );
-  for (const target of ['test', 'test:serial']) {
+  for (const target of ['test', 'test:serial', 'test:kill-fault']) {
     expect(config.targetDefaults[target].inputs).toContain('testIsolation');
   }
 });

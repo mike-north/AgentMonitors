@@ -131,6 +131,49 @@ jobs:
           path: test-results/*.json
           if-no-files-found: warn
 
+  kill-fault-tests:
+    name: Crash Recovery Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VITEST_REPORT_DIR: ${{ github.workspace }}/test-results
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test (crash recovery)
+        id: killfault
+        run: bash scripts/ci-test-step.sh test:kill-fault
+
+      - name: Diagnose Test (crash recovery)
+        if: ${{ failure() && steps.killfault.outcome == 'failure' }}
+        run: |
+          node scripts/ci-test-summary.mjs "$VITEST_REPORT_DIR" "$VITEST_REPORT_DIR/test-kill-fault.log"
+          free -m || true
+          sudo dmesg -T | grep -Ei 'out of memory|oom|killed process|kill process' || true
+
+      - name: Upload Vitest results
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-kill-fault-tests
+          path: test-results/*.json
+          if-no-files-found: warn
+
   script-tests:
     name: Build Script Tests
     runs-on: ubuntu-latest
@@ -182,7 +225,7 @@ jobs:
     # Main's ruleset requires this exact check name. Always evaluate the
     # results so a failed, cancelled, or skipped dependency blocks merge.
     name: Check And Test
-    needs: [test, serial-tests, script-tests]
+    needs: [test, serial-tests, kill-fault-tests, script-tests]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -192,11 +235,13 @@ jobs:
         env:
           WORKSPACE_RESULT: ${{ needs.test.result }}
           SERIAL_RESULT: ${{ needs.serial-tests.result }}
+          KILL_FAULT_RESULT: ${{ needs.kill-fault-tests.result }}
           SCRIPT_RESULT: ${{ needs.script-tests.result }}
         run: |
           printf '%s\n' "Workspace Checks and Tests: $WORKSPACE_RESULT" \
-            "Serial Daemon Tests: $SERIAL_RESULT" "Build Script Tests: $SCRIPT_RESULT"
-          [[ "$WORKSPACE_RESULT" == success && "$SERIAL_RESULT" == success && "$SCRIPT_RESULT" == success ]]
+            "Serial Daemon Tests: $SERIAL_RESULT" \
+            "Crash Recovery Tests: $KILL_FAULT_RESULT" "Build Script Tests: $SCRIPT_RESULT"
+          [[ "$WORKSPACE_RESULT" == success && "$SERIAL_RESULT" == success && "$KILL_FAULT_RESULT" == success && "$SCRIPT_RESULT" == success ]]
 
   # Guards a known release failure class: a package
   # missing CHANGELOG.md, publishConfig, or a built entry point has broken

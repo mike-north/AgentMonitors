@@ -80,6 +80,7 @@ const perPrJobs: Readonly<Record<string, readonly string[]>> = {
     'pnpm test:e2e-fresh-install-hooks',
   ],
   'serial-tests': ['pnpm test:serial', 'pnpm test:docker-smoke'],
+  'kill-fault-tests': ['pnpm test:kill-fault'],
   'script-tests': ['pnpm build', 'pnpm test:scripts'],
 };
 
@@ -90,6 +91,7 @@ const localOrder = [
   'pnpm check:api-report',
   'pnpm test',
   'pnpm test:serial',
+  'pnpm test:kill-fault',
   'pnpm test:docker-smoke',
   'pnpm test:scripts',
   'pnpm test:standalone-consumer',
@@ -103,6 +105,7 @@ function normalizeReporting(candidate: IWorkflow): IWorkflow {
   const reports: Record<string, Record<string, string>> = {
     test: { test: 'test' },
     'serial-tests': { serial: 'test:serial', docker: 'test:docker-smoke' },
+    'kill-fault-tests': { killfault: 'test:kill-fault' },
     'script-tests': { scripts: 'test:scripts' },
   };
   for (const [jobId, steps] of Object.entries(reports)) {
@@ -337,6 +340,7 @@ describe('local verification gate (issue #458)', () => {
 
   it.each([
     'test:serial',
+    'test:kill-fault',
     'test:docker-smoke',
     'test:standalone-consumer',
     'check:api-report',
@@ -429,6 +433,7 @@ describe('local verification gate (issue #458)', () => {
     expect(notice).toMatch(/^echo '[^']+'$/);
     for (const name of [
       'test:serial',
+      'test:kill-fault',
       'test:docker-smoke',
       'test:scripts',
       'test:standalone-consumer',
@@ -448,13 +453,14 @@ describe('required Check And Test status (issue #731)', () => {
   const resultExpressions = {
     WORKSPACE_RESULT: '${{ needs.test.result }}',
     SERIAL_RESULT: '${{ needs.serial-tests.result }}',
+    KILL_FAULT_RESULT: '${{ needs.kill-fault-tests.result }}',
     SCRIPT_RESULT: '${{ needs.script-tests.result }}',
   };
   const success = Object.fromEntries(
     Object.keys(resultExpressions).map((key) => [key, 'success']),
   );
 
-  it('depends on all three independent validation jobs', () => {
+  it('depends on every independent validation jobs', () => {
     expect(gate).toMatchObject({
       name: 'Check And Test',
       needs: Object.keys(perPrJobs),

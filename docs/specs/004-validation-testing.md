@@ -473,8 +473,8 @@ the own-build prerequisite under the same cold conditions must expose the six co
 failures while the 52 source/control cases pass. A direct vitest invocation still requires a
 prior build; tests MUST NOT start builds themselves.
 
-**Verified in:** `scripts/cli-build-ownership.test.ts` (the CLI's `test` and `test:serial` targets
-depend on `build`; no tracked test source starts a build), `scripts/vitest-launcher-retry.test.ts`
+**Verified in:** `scripts/cli-build-ownership.test.ts` (the CLI's `test`, `test:serial` and
+`test:kill-fault` targets depend on `build`; no tracked test source starts a build), `scripts/vitest-launcher-retry.test.ts`
 (the launcher config's resolved retry count is zero; run under `pnpm test:scripts`, wired into CI
 per-PR), and `apps/agentmonitors/test/launcher.test.ts` (forced crash and hang cases prove the
 evidence renders and the subprocess bound stays inside the test budget). The evidence that first
@@ -499,7 +499,7 @@ Four concurrent file runs over 50 rounds exercise the harness under contention w
 **Current, normative:** after installing the frozen lockfile with Node 24 and the pinned
 pnpm, contributors on macOS/Linux (POSIX shell) MUST use `pnpm verify` for the portable pre-push gate. It runs these
 root commands sequentially, stopping on failure: `build`, `check`, `check:api-report`,
-`test`, `test:serial`, `test:docker-smoke`, `test:scripts`, `test:standalone-consumer`,
+`test`, `test:serial`, `test:kill-fault`, `test:docker-smoke`, `test:scripts`, `test:standalone-consumer`,
 `test:e2e-fresh-install-hooks`, and `publish:packages:dry-run`.
 
 `verify` names an aggregate spanning build, tool checks, authored tests, and packaging;
@@ -518,7 +518,7 @@ invocation a unique input to Nx test task hashes. Tests execute fresh while
 dependency builds can reuse the job's Nx cache. Local runs retain their normal
 reporters and cache behavior.
 
-The workspace, serial and script Vitest jobs attempt to upload
+The workspace, serial, crash recovery and script Vitest jobs attempt to upload
 the JSON reports even after a failure. Upload errors leave the test verdict
 unchanged. On a failed step, the diagnostics print test names and messages, suite
 errors, unhandled errors from that command's console log, available memory, and
@@ -535,7 +535,7 @@ The fixtures in `scripts/ci-test-summary.test.ts` cover report failures, console
 errors, malformed JSON, and command exit codes.
 
 Nx still schedules dependency builds and caches eligible package targets, including
-`test:serial`. Use `NX_SKIP_NX_CACHE=true pnpm verify` for fresh execution evidence.
+`test:serial` and `test:kill-fault`. Use `NX_SKIP_NX_CACHE=true pnpm verify` for fresh execution evidence.
 A green result means these commands succeeded on this host, subject to reported skips;
 it is not proof of another OS, a fresh runner, or suites skipped for missing facilities.
 
@@ -594,17 +594,18 @@ with no readable members remains unconfirmed until the existing deadline.
 
 The partial-test notice calls out this facility-dependent coverage. A reported skip means that surface remains unverified.
 
-**Current, normative:** `test`, `serial-tests`, and `script-tests` run in parallel on
+**Current, normative:** `test`, `serial-tests`, `kill-fault-tests`, and `script-tests` run in parallel on
 separate Ubuntu runners on every PR. Each has a 30-minute timeout and MUST run
 without `if` or `needs`. The `test` job runs workspace checks, API-report validation,
 the fast suite, and both packaging suites. `serial-tests` runs the serial daemon suite and Docker install smoke
-with its Nx build prerequisites, and `script-tests` runs the build script suite
+with its Nx build prerequisites, `kill-fault-tests` runs the crash recovery suite
+(§3.4.2), and `script-tests` runs the build script suite
 after building the workspace packages that its tests import.
 
 `Check And Test` is the required status check on `main`. Its gate has a five-minute
-timeout and evaluates all three job results, even after a dependency fails. Every
+timeout and evaluates all four job results, even after a dependency fails. Every
 result MUST be `success`. For example, a cancelled `serial-tests` job blocks merge
-even when `test` and `script-tests` pass. `scripts/local-gate.test.ts` checks the
+even when the other three pass. `scripts/local-gate.test.ts` checks the
 workflow's job dependencies and exercises its verdict for success, failure,
 cancellation, and skipped dependencies. Guard regressions MUST preserve unrelated
 valid job metadata so each negative case proves the intended execution or command
@@ -646,7 +647,7 @@ version-floor regressions; it does **not** substitute for a live advisory query.
 parity guard pins the excluded workflow's known `pnpm check:dependency-audit` command
 and rejects unfamiliar executable steps/contexts rather than silently excluding additions.
 
-The uncached `test:docker-smoke` targets run immediately after `test:serial` in CI and
+The uncached `test:docker-smoke` targets run after `test:serial` in CI and
 `pnpm verify`, one project at a time: the CLI's live Docker install smoke and command-poll's PID 1
 watchdog suite. Each records a skip when its reachability probe fails or exceeds its five-second
 deadline. The probe terminates the client with SIGKILL at the deadline, including when it ignores
@@ -816,15 +817,15 @@ so a replayed result is one the same inputs would have produced. Nx already hash
 project's files, the declared upstream named inputs, `nx.json`, `.gitignore` and, for these
 script targets, every locked external dependency. The workspace adds:
 
-| Input                                                                                                                                     | Hashed by                  | Why                                                                                                                                  |
-| ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `tsconfig.base.json`, `api-extractor.base.json`, `api-extractor.build.json` (`sharedGlobals`)                                             | every target via `default` | Package tsconfigs and API Extractor configs extend them.                                                                             |
-| `api-extractor.report.json`                                                                                                               | `check:api-report`         | The report-mode config.                                                                                                              |
-| `scripts/test-isolation/**` (`testIsolation`)                                                                                             | `test`, `test:serial`      | The shared boundary of §2.13.                                                                                                        |
-| `node scripts/nx-test-environment.mjs` runtime fingerprint (`testEnvironment`)                                                            | `test`, `test:serial`      | Node version, platform, root vs non-root, and `jq`, `git`, `perl` and `CI` change what suites run or skip (§2.10).                   |
-| Shipped `.ts` under `apps/cli/src` and `plugins/`, plugin `package.json`/`tsconfig.json`, `docs/specs/008-reliability-process-hygiene.md` | core `test`                | The signal inventory and core's plugin imports read them. Test, test-support and fixture files are excluded, matching the inventory. |
-| `agent-plugins/agentmonitors/**`, `scripts/owned-test-group.mjs`, `scripts/owned-worker-terminated.mjs`                                   | CLI `test`, `test:serial`  | CLI suites load them.                                                                                                                |
-| `scripts/owned-test-group.mjs`                                                                                                            | command-poll `test`        | `command-ownership.test.ts` imports it.                                                                                              |
+| Input                                                                                                                                     | Hashed by                                    | Why                                                                                                                                  |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `tsconfig.base.json`, `api-extractor.base.json`, `api-extractor.build.json` (`sharedGlobals`)                                             | every target via `default`                   | Package tsconfigs and API Extractor configs extend them.                                                                             |
+| `api-extractor.report.json`                                                                                                               | `check:api-report`                           | The report-mode config.                                                                                                              |
+| `scripts/test-isolation/**` (`testIsolation`)                                                                                             | `test`, `test:serial`, `test:kill-fault`     | The shared boundary of §2.13.                                                                                                        |
+| `node scripts/nx-test-environment.mjs` runtime fingerprint (`testEnvironment`)                                                            | `test`, `test:serial`, `test:kill-fault`     | Node version, platform, root vs non-root, and `jq`, `git`, `perl` and `CI` change what suites run or skip (§2.10).                   |
+| Shipped `.ts` under `apps/cli/src` and `plugins/`, plugin `package.json`/`tsconfig.json`, `docs/specs/008-reliability-process-hygiene.md` | core `test`                                  | The signal inventory and core's plugin imports read them. Test, test-support and fixture files are excluded, matching the inventory. |
+| `agent-plugins/agentmonitors/**`, `scripts/owned-test-group.mjs`, `scripts/owned-worker-terminated.mjs`                                   | CLI `test`, `test:serial`, `test:kill-fault` | CLI suites load them.                                                                                                                |
+| `scripts/owned-test-group.mjs`                                                                                                            | command-poll `test`                          | `command-ownership.test.ts` imports it.                                                                                              |
 
 Runtime inputs are only as fresh as the hasher that evaluates them, and the Nx daemon keeps one
 hasher until the project graph changes. `nx.json` therefore sets `useDaemonProcess: false`, so the
@@ -847,7 +848,7 @@ path selects projects that own, or depend on owners of, files changed since `ori
 untracked files. It runs `build` and `check` (website excluded, as in the root scripts), then
 `test` (website included, as in `pnpm test`), then `check:api-report`, whose package checks may run
 concurrently once their builds complete. It omits
-`test:serial`, `test:docker-smoke`, `test:scripts`, the workspace lint/format/aipm checks and the packaging checks, so
+`test:serial`, `test:kill-fault`, `test:docker-smoke`, `test:scripts`, the workspace lint/format/aipm checks and the packaging checks, so
 it is not a substitute for §2.10. The live Docker suites are never cached, because their results
 depend on the Docker host, the image behind a tag and the registry. Each `test:docker-smoke`
 invocation checks Docker reachability and, when reachable, runs them against the current host.
@@ -1207,7 +1208,7 @@ uncommitted observation recovery, power-loss durability, or the pending material
 ### 3.4.2 Process-level ingress interruption acceptance (Refs #568, #615)
 
 `apps/cli/src/commands/daemon-ingress-kill-fault.integration.test.ts` is required in
-`test:serial`, shared by CI and `pnpm verify`. It starts the already-built CLI as a real
+`test:kill-fault`, shared by CI and `pnpm verify`. It starts the already-built CLI as a real
 owned child, with an isolated on-disk SQLite database, Unix socket and loopback HTTP stub.
 The poll fixture uses bundled `api-poll`. The watch fixture adds a **test-only** `fs.watch`
 wrapper around bundled `file-fingerprint.observe()` and exercises the runtime's actual
@@ -1296,7 +1297,7 @@ runtime regression obligations. A scratch-copy mutation removing a durable snaps
 fail the invariant assertions even though that removed write no longer appears in discovery.
 `daemon-retry-kill-fault.integration.test.ts` extends the same owned-process harness and
 preload to `monitor retry rearm` and `monitor retry skip`, and runs alongside ingress in
-`test:serial` on Linux CI and in `pnpm verify`. Repair requests are synchronous lifecycle
+`test:kill-fault` on Linux CI and in `pnpm verify`. Repair requests are synchronous lifecycle
 and admission boundaries; the wrapper MUST preserve their return values and exceptions.
 Every prepared write executed by a repair is discovered at the driver, without a table or
 SQL inventory in the test. Direct SQL retains the existing fail-closed policy. Unit probes

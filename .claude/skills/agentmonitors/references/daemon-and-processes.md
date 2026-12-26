@@ -35,7 +35,8 @@ CLI entry in [005](../../../../docs/specs/005-cli-reference.md).
 - Daemon, process, IPC, preset and command-lifetime tests run in the serial suite
   (`pnpm test:serial`), one file at a time, so child processes are not starved of CPU. A new test
   that spawns a real daemon or measures process timing goes in
-  `apps/cli/src/serial-test-files.test-support.ts`.
+  `apps/cli/src/serial-test-files.test-support.ts`. The suites that interrupt every durable write run
+  the same way in `pnpm test:kill-fault`.
 - Every integration test leaves no daemon or child running after it finishes, including when it
   fails. `apps/cli/src/commands/cli.integration.test.ts` shows the cleanup pattern.
 - Use fake timers wherever the boundary allows. A test that must use real processes uses the
