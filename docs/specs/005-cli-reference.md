@@ -2792,14 +2792,15 @@ A valid monitor with no observation history and no other finding is `idle` when 
 running and no lead session is active: the detail starts `pending first observation (no daemon is running)` and the remediation
 says nothing is wrong yet and how to get the first observation. A pending monitor
 with zero-match globs or a shell-syntax argv is `warn` instead, with its detail prefixed by that
-`Warning:` note. With a daemon running it is `fail`
+`Warning:` note. A running daemon that serves another workspace counts as none here, and the detail
+says so. With this workspace's daemon running it is `fail`
 (`never observed`), and likewise with an active lead session and no daemon. A pending monitor alone never makes `doctor` exit 1.
 
 **Verdict and legend (text output, issue #841).** The report ends with three lines: a legend
 explaining `✓` passed, `✗` failed, `◇` idle or pending, `○` skipped and `!` warning or delivery problem; the
 `Summary:` counts; and one `Verdict:` line, which is the last line. `Verdict: ✗ Problems found: …`
 names the failed checks and agrees with exit 1. Otherwise it starts `Verdict: ✓` and says, in this
-order of precedence: nothing is being monitored because no daemon is running; nothing is being
+order of precedence: nothing is being monitored because no daemon is running, or because the running one serves another workspace; nothing is being
 delivered because no agent session is open; delivery is not active yet; or `Healthy: no checks
 failed.` It adds `Review the warnings above.` only when a check has `warn` status; an environment
 finding or a delivery problem line does not add it. JSON output has no verdict line.

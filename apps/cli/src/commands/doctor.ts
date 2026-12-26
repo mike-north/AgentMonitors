@@ -120,8 +120,18 @@ const ENABLE_REMEDIATION =
   'Run `agentmonitors init --enable-only`, or create `.claude/agentmonitors.local.md` in this project with `enabled: true` yourself.';
 const DAEMON_REMEDIATION =
   'Start it with `agentmonitors daemon run`, or it starts automatically when a Claude Code session opens.';
-const OTHER_WORKSPACE_REMEDIATION =
-  'That daemon does not watch this workspace. Run `agentmonitors init --enable-only` here so this workspace gets its own daemon, or stop that one with `agentmonitors daemon stop` and start one here.';
+
+/** Plain `daemon stop` refuses a daemon that serves another workspace (005 §9.4). */
+function otherWorkspaceRemediation(
+  enabled: boolean,
+  socketPath: string,
+): string {
+  const own = enabled
+    ? 'This workspace is enabled, so check whether --socket, AGENTMONITORS_SOCKET or its `socket:` setting names that daemon by mistake.'
+    : 'Run `agentmonitors init --enable-only` here so this workspace gets its own daemon.';
+  return `That daemon does not watch this workspace. ${own} Or stop that one with \`agentmonitors daemon stop --socket ${shellArg(socketPath)}\` and start one here.`;
+}
+
 // The lead-session remediation points at `session start` — the flagless
 // lazy-boot path that matches real usage (the SessionStart hook runs exactly
 // this command): it boots the project daemon if needed and registers a lead
@@ -295,6 +305,7 @@ function monitorsThatMayNeverFire(
 function verdictLine(
   checks: readonly DoctorCheck[],
   daemonRunning: boolean,
+  servesOther: boolean,
   hasLeadSession: boolean,
   health: DeliveryTransportHealth,
   mayNeverFire: readonly string[],
@@ -309,11 +320,13 @@ function verdictLine(
   }
   const state = !daemonRunning
     ? 'No problems found, but nothing is being monitored yet: no daemon is running.'
-    : !hasLeadSession
-      ? 'No problems found, but nothing is being delivered: no agent session is open.'
-      : !health.deliverable
-        ? 'No problems found, but delivery is not active yet (see delivery-verdict).'
-        : 'Healthy: no checks failed.';
+    : servesOther
+      ? 'No problems found, but nothing is being monitored here: the running daemon serves another workspace.'
+      : !hasLeadSession
+        ? 'No problems found, but nothing is being delivered: no agent session is open.'
+        : !health.deliverable
+          ? 'No problems found, but delivery is not active yet (see delivery-verdict).'
+          : 'Healthy: no checks failed.';
   const warned = checks.some((check) => check.status === 'warn');
   return `Verdict: ✓ ${state}${quiet}${warned ? ' Review the warnings above.' : ''}`;
 }
@@ -577,7 +590,9 @@ function buildChecks(
               ? 'fail'
               : 'idle',
           detail: `Daemon is running (socket: ${socketPath}).${served}`,
-          ...(servesOther ? { remediation: OTHER_WORKSPACE_REMEDIATION } : {}),
+          ...(servesOther
+            ? { remediation: otherWorkspaceRemediation(enabled, socketPath) }
+            : {}),
         }
       : hasActiveLeadSession
         ? {
@@ -711,13 +726,13 @@ function buildChecks(
       });
     } else if (
       monitor.neverObserved &&
-      !daemonRunning &&
+      (!daemonRunning || servesOther) &&
       !hasActiveLeadSession
     ) {
       checks.push({
         name,
         status: warning ? 'warn' : 'idle',
-        detail: `${warning}pending first observation (no daemon is running)  ${rollup}`,
+        detail: `${warning}pending first observation (${servesOther ? 'the running daemon serves another workspace' : 'no daemon is running'})  ${rollup}`,
         remediation: pendingObservationRemediation(monitor.id, enabled),
       });
     } else if (monitor.neverObserved) {
@@ -1328,7 +1343,16 @@ function renderText(
     `Summary: ${String(passed)} passed, ${String(failed)} failed, ${String(skipped)} skipped, ${String(idle)} idle${warned > 0 ? `, ${String(warned)} warned` : ''}.`,
   );
   lines.push(
-    verdictLine(checks, daemonRunning, hasLeadSession, health, mayNeverFire),
+    verdictLine(
+      checks,
+      daemonRunning,
+      daemonRunning &&
+        servesWorkspace(report.daemonWorkspacePath, report.workspacePath) ===
+          false,
+      hasLeadSession,
+      health,
+      mayNeverFire,
+    ),
   );
   return lines.join('\n');
 }

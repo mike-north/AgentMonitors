@@ -185,6 +185,7 @@ describe('two unenabled directories sharing one daemon', () => {
     const served = directory('r2');
     const other = directory('r3');
     await addMonitor(served);
+    await addMonitor(other);
     await startDaemon(served);
     const elsewhere = `Workspace: ${served} (not this workspace: ${other})`;
 
@@ -201,6 +202,12 @@ describe('two unenabled directories sharing one daemon', () => {
     const doctor = await agentmonitors(other, 'doctor');
     expect(doctor.stdout).not.toContain('✓ daemon-reachable');
     expect(doctor.stdout).toContain(elsewhere);
+    // The daemon that answers will never observe this monitor.
+    expect(doctor.stdout).toContain(
+      'pending first observation (the running daemon serves another workspace)',
+    );
+    expect(doctor.stdout).toContain('1 check(s) failed (project-enabled)');
+    expect(doctor.stdout).toContain('agentmonitors daemon stop --socket ');
     const refused = await agentmonitors(other, 'daemon', 'stop');
     expect(refused.status).toBe(1);
     expect(refused.stderr).toContain(
@@ -210,6 +217,18 @@ describe('two unenabled directories sharing one daemon', () => {
       'Daemon running: yes',
     );
     const socket = /--socket (\S+?)`/.exec(refused.stderr)?.[1] ?? '';
+
+    // Enabled, but pointed at the other daemon and its store: no check fails,
+    // yet nothing is watched here.
+    await succeed(other, 'init', '--enable-only');
+    env['AGENTMONITORS_DB'] = path.join(
+      root,
+      '.local/share/agentmonitors/inbox.db',
+    );
+    const misdirected = await succeed(other, 'doctor', '--socket', socket);
+    expect(misdirected.trimEnd().split('\n').at(-1)).toContain(
+      'the running daemon serves another workspace',
+    );
     expect(
       await succeed(other, 'daemon', 'stop', '--socket', socket),
     ).toContain(elsewhere);
