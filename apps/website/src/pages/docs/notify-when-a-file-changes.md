@@ -97,6 +97,11 @@ printf '{"session_id":"verify-1","cwd":"%s","hook_event_name":"SessionStart"}' "
   | agentmonitors session start
 ```
 
+`session start` returns once the daemon has recorded what `notes.md` looks like now (its
+**baseline**), so any change you make after that is reported. It waits at most 5s for this. If it
+prints `still taking baselines`, wait until `agentmonitors monitor history watch-file` shows a row
+before you edit: a change made earlier becomes part of the baseline and is never reported.
+
 **b. Change the watched file:**
 
 ```bash
@@ -126,8 +131,9 @@ printf '{"session_id":"verify-1","cwd":"%s","hook_event_name":"UserPromptSubmit"
 ```
 
 That `additionalContext` is exactly what gets injected into the agent's turn in a real session — so
-the agent is notified. If you get **empty output**, the change hasn't been detected yet: wait
-another ~30s and re-run command (c). (`hook deliver` consumes the pending delivery, so an immediate
+the agent is notified. If you get **empty output**, the change may not have been detected yet: wait
+another ~30s and re-run command (c). If it is still empty, `agentmonitors monitor explain
+watch-file` shows where it stopped. (`hook deliver` consumes the pending delivery, so an immediate
 second run is empty even on success — that's expected.)
 
 Once verified, you're done: with the plugin installed, the agent is notified automatically on every

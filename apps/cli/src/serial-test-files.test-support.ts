@@ -40,4 +40,6 @@ export const serialTestFiles = [
   'src/commands/headless-liveness.integration.test.ts',
   // Real command and filesystem children prove one workspace cannot stall another.
   'src/workspace-host.integration.test.ts',
+  // A lazy-booted daemon must observe within session start's bounded wait.
+  'src/commands/session-start-baseline.integration.test.ts',
 ];

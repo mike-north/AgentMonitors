@@ -198,6 +198,30 @@ describe('renderHookDelivery', () => {
   // `claimDelivery` claims the coalesced normal rows alongside the surfaced
   // high events, so omitting this would claim-but-never-render them (006
   // §5.5).
+  it('keeps the newer-event note when an oversized detail is cut (issue #883)', () => {
+    const claim = makeClaim();
+    const [event] = claim.events;
+    if (!event) throw new Error('expected an event');
+    const long = 'x'.repeat(12_000);
+    const out = renderHookDelivery(
+      {
+        ...claim,
+        events: [
+          {
+            ...event,
+            summary: long,
+            objectDetail: long,
+            newerEvent: { eventId: 'e2', summary: 'File created: notes.md' },
+          },
+        ],
+      },
+      'PreToolUse',
+    );
+    const context = out?.hookSpecificOutput.additionalContext ?? '';
+    expect(context).toContain('[truncated');
+    expect(context).toContain('is recorded: File created: notes.md');
+  });
+
   it('appends the coalesced reminder footer, with this transport’s own ack action step, after the packed event block(s)', () => {
     const out = renderHookDelivery(
       makeClaim({

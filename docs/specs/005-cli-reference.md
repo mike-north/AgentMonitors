@@ -1763,6 +1763,11 @@ resolved.
    including a post shown with a truncated body. Posts omitted by the 4,000-character cap keep
    their current offer, including a final needs-attention offer. Later recaps can show unread
    monitor events and posts eligible under the retry policy in 002 §7.2.
+7. **Waits for first baselines.** Returns once the daemon has observed each monitor at least once,
+   so a change made afterwards is delivered. The wait is bounded at 5 seconds; a monitor still
+   without a baseline, or whose first observation failed, is named on stderr, and stderr also says
+   when the baselines could not be checked
+   ([002 §2.10](./002-runtime-delivery.md#210-first-baseline-at-session-start-current)).
 
 **Output:**
 
