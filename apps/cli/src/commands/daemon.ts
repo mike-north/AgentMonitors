@@ -37,7 +37,11 @@ import {
 } from '../pre-enable-daemon.js';
 import { initializeTransportRegistry } from '../transport-heartbeat.js';
 import { createRuntime } from '../runtime.js';
-import { appendErroredLines, appendSkippedSuffix } from '../tick-summary.js';
+import {
+  appendErroredLines,
+  appendSkippedSuffix,
+  lastTickLine,
+} from '../tick-summary.js';
 import { WorkspaceHost } from '../workspace-host.js';
 import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
@@ -57,7 +61,8 @@ const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
  */
 function isLiveDaemonStatus(
   status: RuntimeStatus | DaemonStatusResult,
-): status is Required<DaemonStatusResult> {
+): status is DaemonStatusResult &
+  Required<Pick<DaemonStatusResult, 'pid' | 'reapAfterMs'>> {
   return 'pid' in status && 'reapAfterMs' in status;
 }
 
@@ -351,6 +356,7 @@ export async function runLoop(
   let server: ReturnType<typeof createDaemonServer> | undefined;
   try {
     server = createDaemonServer({
+      lastTick: () => host.lastTick,
       runtime: host.runtime,
       dbPath: host.dbPath,
       socketPath,
@@ -848,6 +854,8 @@ daemonCommand
             ? 'Reaping: disabled'
             : `Reaping: stops after ${String(Math.round(status.reapAfterMs / 1000))}s idle`,
         );
+        const line = status.lastTick && lastTickLine(status.lastTick);
+        if (line) console.log(line);
       } else {
         console.log(`Sessions: ${String(status.sessions)}`);
         console.log(`Active sessions: ${String(status.activeSessions)}`);

@@ -274,17 +274,23 @@ async function cli(workspace: string, args: string[]): Promise<string> {
   return stdout;
 }
 
-/** Execute the acknowledgement instruction carried by the displayed event block. */
+/**
+ * Execute the acknowledgement instruction carried by the displayed context.
+ * A Claude reminder leaves the ids to the recipient (006 §5.1.1), so those are
+ * passed as `listedIds`.
+ */
 async function acknowledgeDisplayed(
   workspace: string,
   context: string,
+  listedIds: readonly string[] = [],
 ): Promise<void> {
-  const command =
+  const template =
     /^When handled, acknowledge: (agentmonitors events ack [^\n]+)$/m.exec(
       context,
     )?.[1] ?? /`(agentmonitors events ack [^`]+)`/.exec(context)?.[1];
-  if (!command)
+  if (!template)
     throw new Error('No acknowledgement instruction in delivered context');
+  const command = template.replace('<ids>', listedIds.join(','));
   const child = spawn('/bin/sh', ['-c', command], {
     cwd: path.join(workspace, 'hook-process-cwd'),
     env: {
@@ -462,7 +468,7 @@ describe.each(hosts)(
               deliveryState: 'claimed',
             }),
           ]);
-          await acknowledgeDisplayed(workspace, visible);
+          await acknowledgeDisplayed(workspace, visible, [triggerEvent]);
           expect(
             runtime.listEvents({ sessionId: session, unreadOnly: true }),
           ).toEqual([]);
@@ -728,7 +734,13 @@ describe.each(hosts)(
           host.interruptEvent,
         );
         expect(watchContext).toContain('Monitored changes are pending.');
-        await acknowledgeDisplayed(workspace, watchContext);
+        await acknowledgeDisplayed(
+          workspace,
+          watchContext,
+          current.runtime
+            .listEvents({ sessionId: lead, unreadOnly: true })
+            .map((event) => event.id),
+        );
         expect(
           current.runtime.listEvents({ sessionId: lead, unreadOnly: true }),
         ).toEqual([]);

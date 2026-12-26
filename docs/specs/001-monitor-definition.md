@@ -235,6 +235,10 @@ notify:
   suppress-for: 30m
 ```
 
+`throttle` emits the first change and **discards** the changes observed during `suppress-for`; no
+trailing event follows ([002 §4.2](./002-runtime-delivery.md#42-throttle-semantics)). Use `debounce`
+or `rollup` when those changes must be delivered.
+
 A third shape, the scheduled-rollup Pace mode (`strategy: rollup` with a required `window` cron),
 is specified in [§3.6](#36-notify-rollup--scheduledwindowed-rollup-current).
 

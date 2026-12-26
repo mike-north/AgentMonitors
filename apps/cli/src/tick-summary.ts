@@ -1,5 +1,6 @@
-/** Text shared by `daemon once` and the daemon log for one tick's outcome. */
+/** One tick's outcome, as `daemon once`, the daemon log and `daemon status` report it. */
 import type { RuntimeTickResult } from '@agentmonitors/core';
+import type { LastTickReport } from './daemon-replies.js';
 
 /**
  * Append per-monitor errored lines to a tick summary so a non-zero errored
@@ -54,4 +55,59 @@ export function appendSkippedSuffix(
     }
   }
   return summary;
+}
+
+/** Keep what a finished tick could not run, for `daemon status`. */
+export function describeTick(result: RuntimeTickResult): LastTickReport {
+  return {
+    completedAt: new Date().toISOString(),
+    // Cadence waits are healthy; only monitors that cannot run count.
+    skipped: result.skippedMonitors.flatMap((entry) =>
+      entry.validationError === undefined
+        ? []
+        : [{ monitorId: entry.monitorId, reason: entry.validationError }],
+    ),
+    errored: result.erroredObservations.map(({ monitorId, message }) => ({
+      monitorId,
+      message,
+    })),
+  };
+}
+
+/** Longest reason or message `daemon status` prints per monitor in text. */
+const STATUS_DETAIL_LIMIT = 120;
+
+/**
+ * One line of bounded length. The middle is elided because a diagnostic names
+ * the problem at its start and often the cause or position at its end.
+ */
+function statusDetail(text: string): string {
+  const chars = Array.from(text.replace(/\s*\n\s*/g, ' '));
+  if (chars.length <= STATUS_DETAIL_LIMIT) return chars.join('');
+  const head = Math.ceil((STATUS_DETAIL_LIMIT - 1) / 2);
+  const tail = STATUS_DETAIL_LIMIT - 1 - head;
+  return `${chars.slice(0, head).join('')}…${chars.slice(-tail).join('')}`;
+}
+
+/** The `daemon status` text line, or nothing when the last tick was clean. */
+export function lastTickLine(report: LastTickReport): string | undefined {
+  const oneLine = (text: string) => text.replace(/\s*\n\s*/g, ' ');
+  if (report.failure !== undefined) {
+    return `Last tick: failed (${oneLine(report.failure)})`;
+  }
+  const parts: string[] = [];
+  const count = (n: number) => `${String(n)} monitor${n === 1 ? '' : 's'}`;
+  if (report.skipped.length > 0) {
+    const details = report.skipped
+      .map((entry) => `${entry.monitorId}: ${statusDetail(entry.reason)}`)
+      .join('; ');
+    parts.push(`${count(report.skipped.length)} skipped (${details})`);
+  }
+  if (report.errored.length > 0) {
+    const details = report.errored
+      .map((entry) => `${entry.monitorId}: ${statusDetail(entry.message)}`)
+      .join('; ');
+    parts.push(`${count(report.errored.length)} errored (${details})`);
+  }
+  return parts.length > 0 ? `Last tick: ${parts.join(', ')}` : undefined;
 }

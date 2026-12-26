@@ -833,7 +833,8 @@ describe('Codex delivery on the shared control socket', () => {
     await delivery.poll();
     expect((await doctor('text')).stdout).toContain('socket unreachable');
     rmSync(f.controlSocketPath, { force: true });
-  }, 15000);
+    // Seven CLI spawns: 7-12s on loaded CI runners.
+  }, 45000);
 
   it('does not let a Claude channel cover a Codex lead without a route', async () => {
     const f = await fixture();

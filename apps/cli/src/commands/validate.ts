@@ -1,21 +1,15 @@
 import { Command, Option } from 'commander';
 import {
   checkMonitors,
-  findZeroMatchGlobMonitors,
+  collectMonitorWarnings,
   monitorIdFromPath,
   oldSourceScopeShapeHint,
-  ZERO_MATCH_GLOB_WARNING,
 } from '../monitor-check.js';
 import {
   noteIfMonitoringDisabled,
   workspaceForMonitorsPath,
 } from '../enable-notice.js';
 import { requireDirectory } from '../validation.js';
-import {
-  COMMAND_POLL_SCAFFOLD_WARNING,
-  isUntouchedCommandPollDefault,
-} from './scaffold-defaults.js';
-import { commandPollArgvWarning } from './command-argv-warning.js';
 
 export const validateCommand = new Command('validate')
   .description('Validate MONITOR.md files in a directory')
@@ -32,38 +26,7 @@ export const validateCommand = new Command('validate')
     const result = await checkMonitors(monitorPath);
     const validMonitors = result.monitors;
 
-    // Soft warnings: advisory notes on a *valid* monitor (they never mark it
-    // invalid or change the exit code).
-    const warnings = [...result.warnings];
-    for (const m of validMonitors) {
-      // A command-poll scaffold whose `command:` is still the untouched `init`
-      // default watches the wrong thing for any intent other than upstream-tip
-      // polling (issue #388).
-      if (
-        m.monitor.frontmatter.watch.type === 'command-poll' &&
-        isUntouchedCommandPollDefault(m.monitor.frontmatter.watch['command'])
-      ) {
-        warnings.push({
-          id: m.monitor.id,
-          warning: COMMAND_POLL_SCAFFOLD_WARNING,
-        });
-      }
-      const argvWarning =
-        m.monitor.frontmatter.watch.type === 'command-poll'
-          ? commandPollArgvWarning(m.monitor.frontmatter.watch['command'])
-          : undefined;
-      if (argvWarning) {
-        warnings.push({ id: m.monitor.id, warning: argvWarning });
-      }
-    }
-    // User-level monitors have no one project to resolve globs against.
-    const zeroMatchIds =
-      workspace === undefined
-        ? []
-        : await findZeroMatchGlobMonitors(validMonitors, workspace);
-    for (const id of zeroMatchIds) {
-      warnings.push({ id, warning: ZERO_MATCH_GLOB_WARNING });
-    }
+    const warnings = await collectMonitorWarnings(result, workspace);
 
     // Duplicate folder-derived ids are a tree-level correctness error (SP2),
     // independent of whether each file parses.

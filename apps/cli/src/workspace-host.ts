@@ -25,7 +25,12 @@ import {
   shouldReap,
 } from './reap-decision.js';
 import { createRuntime } from './runtime.js';
-import { appendErroredLines, appendSkippedSuffix } from './tick-summary.js';
+import type { LastTickReport } from './daemon-replies.js';
+import {
+  appendErroredLines,
+  appendSkippedSuffix,
+  describeTick,
+} from './tick-summary.js';
 import {
   readTransportHeartbeatsResult,
   resolveChannelHeartbeatBindings,
@@ -59,6 +64,9 @@ export class WorkspaceHost {
    * connection even if workspace state or a path alias changes.
    */
   readonly dbPath: string;
+
+  /** What the last finished tick could not run, for `daemon status`. */
+  lastTick: LastTickReport | undefined;
 
   // Source cancellation is independent of the tick await: shutdown must end
   // in-flight command groups before the observation can hold the loop open.
@@ -157,33 +165,57 @@ export class WorkspaceHost {
         console.error(`AgentMon watch setup failed: ${message}`);
       }
 
+      // Rejections already logged, so a file left broken is not repeated on every
+      // poll. `daemon status` still reports it from `lastTick`.
+      let loggedRejections = new Set<string>();
       let cadenceChecked = false;
       while (!this.isStopping()) {
         try {
           const result = await this.runtime.tick(monitorsDir, workspacePath);
+          this.lastTick = describeTick(result);
           // Say once, with the start output, which intervals the poll limits.
           if (
             !cadenceChecked &&
-            result.evaluatedMonitors.length + result.skippedMonitors.length > 0
+            // A file that cannot run has no cadence to report yet.
+            (result.evaluatedMonitors.length > 0 ||
+              result.skippedMonitors.some(
+                (entry) => entry.validationError === undefined,
+              ))
           ) {
             cadenceChecked = true;
-            const report = await this.runtime.doctorReport({
-              monitorsDir,
-              workspacePath,
-              pollMs,
-            });
-            for (const warning of describePollLimits(report, reapAfterMs))
-              console.log(warning);
+            try {
+              const report = await this.runtime.doctorReport({
+                monitorsDir,
+                workspacePath,
+                pollMs,
+              });
+              for (const warning of describePollLimits(report, reapAfterMs))
+                console.log(warning);
+            } catch (error) {
+              // The tick itself succeeded, so do not report it as failed.
+              const message =
+                error instanceof Error ? error.message : String(error);
+              console.error(`AgentMon interval check failed: ${message}`);
+            }
           }
           // Log events, observation failures, and validation skips: a silent
           // `emitted 0` must not hide a broken source or rejected config
           // (issue #117). A clean no-change tick still logs nothing.
+          const rejections = new Set<string>();
+          const toLog = result.skippedMonitors.filter((entry) => {
+            if (entry.validationError === undefined) return true;
+            const key = JSON.stringify([
+              entry.monitorId,
+              entry.validationError,
+            ]);
+            rejections.add(key);
+            return !loggedRejections.has(key);
+          });
+          loggedRejections = rejections;
           if (
             result.emittedEventIds.length > 0 ||
             result.erroredObservations.length > 0 ||
-            result.skippedMonitors.some(
-              (entry) => entry.validationError !== undefined,
-            )
+            toLog.some((entry) => entry.validationError !== undefined)
           ) {
             const summary = appendErroredLines(
               `Emitted ${String(result.emittedEventIds.length)} event(s) from ${String(result.evaluatedMonitors.length)} monitor(s)${
@@ -193,14 +225,18 @@ export class WorkspaceHost {
               }`,
               result.erroredObservations,
             );
-            console.log(
-              appendSkippedSuffix(summary, result.skippedMonitors, new Date()),
-            );
+            console.log(appendSkippedSuffix(summary, toLog, new Date()));
           }
         } catch (error) {
           const message =
             error instanceof Error ? error.message : String(error);
           console.error(`AgentMon runtime tick failed: ${message}`);
+          this.lastTick = {
+            completedAt: new Date().toISOString(),
+            failure: message,
+            skipped: [],
+            errored: [],
+          };
         }
 
         // Binding lookups can outlast the poll interval. One idle check can

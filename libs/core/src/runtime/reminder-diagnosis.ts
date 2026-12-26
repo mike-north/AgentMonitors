@@ -80,7 +80,9 @@ function buildMessage(
   reason: ReminderSuppressionReason,
 ): string {
   const lifecycle = REMINDER_LIFECYCLE[urgency];
-  const ackCmd = `agentmonitors events ack --session ${sessionId}`;
+  // Scoped like the delivered reminder (006 §5.1.1): a bare ack would also
+  // cover unread events the reader has not seen (issue #910).
+  const ackCmd = `agentmonitors events ack --session ${sessionId} --event-ids <ids>`;
   const head = `${bandLabel(urgency)}-urgency reminder at ${lifecycle} is suppressed for session ${sessionId}:`;
   if (reason === 'reserved-in-flight') {
     // Pure lease: nothing is durably claimed yet, so there is nothing an ack
@@ -93,7 +95,7 @@ function buildMessage(
   }
   return (
     `${head} all ${String(unreadCount)} unread ${urgency} event(s) are already claimed. ` +
-    `They remain unread until explicitly acknowledged (\`${ackCmd}\`). ` +
+    `They remain unread until explicitly acknowledged (\`${ackCmd}\`, with ids from \`agentmonitors events list --session ${sessionId} --unread\`). ` +
     `A fresh unclaimed ${urgency} event will trigger a new reminder; previously claimed events are not repeated.`
   );
 }
