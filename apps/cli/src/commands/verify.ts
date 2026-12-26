@@ -34,6 +34,7 @@ import {
   parseIntegerOptions,
 } from '../integer-option.js';
 import { registerCoreSources } from '../sources.js';
+import { findZeroMatchGlobMonitors } from '../monitor-check.js';
 import { cliEntry } from '../detached-spawn.js';
 import { spawnDetachedDaemon } from '../detached-spawn.js';
 import {
@@ -82,6 +83,7 @@ import {
   type StageName,
   type VerifyChannelRoute,
   type VerifyResult,
+  zeroMatchGlobWarning,
 } from '../verify-report.js';
 import {
   isHeartbeatStale,
@@ -810,6 +812,8 @@ async function resolveMonitor(
 type TriggerMode = 'auto' | 'command' | 'manual';
 
 interface RunOptions {
+  /** Called once the trigger has made its change. */
+  onTriggered: () => void;
   monitor: MonitorDefinition;
   workspace: string;
   daemon: IsolatedDaemon;
@@ -842,7 +846,7 @@ interface RunOptions {
 async function runVerification(opts: RunOptions): Promise<VerifyResult> {
   const { monitor, workspace, daemon, budget, detectCapMs, manual } = opts;
   const { useWorkspaceDaemon, triggerCmd, timeoutOverridden } = opts;
-  const { token, autoTarget } = opts;
+  const { token, autoTarget, onTriggered } = opts;
   const mode: TriggerMode = manual
     ? 'manual'
     : triggerCmd !== undefined
@@ -1085,6 +1089,7 @@ async function runVerification(opts: RunOptions): Promise<VerifyResult> {
         if (registration.kind === 'registered') ownedArtifactRunId = token;
       }
       trigger.fire();
+      onTriggered();
       observeFrom = Date.now();
       stages.push({
         name: 'trigger',
@@ -1803,8 +1808,33 @@ export const verifyCommand = new Command('verify')
       }
 
       let daemon: IsolatedDaemon | undefined;
+      // Set before anything is created, so verify's own file cannot hide it.
+      let matchesNoFiles = false;
+      let resolvedMonitorId: string | undefined;
+      // Whether a trigger ran, for the error path, which has no stage list.
+      let triggerFired = false;
+      let autoTarget: AutoTarget | undefined;
+      const withWarnings = (result: VerifyResult): VerifyResult =>
+        matchesNoFiles
+          ? {
+              ...result,
+              warnings: [
+                {
+                  id: result.monitorId,
+                  warning: zeroMatchGlobWarning(
+                    result.stages.some(
+                      (stage) =>
+                        stage.name === 'trigger' && stage.status === 'pass',
+                    ),
+                    autoTarget?.kind,
+                  ),
+                },
+              ],
+            }
+          : result;
       try {
         const monitor = await resolveMonitor(monitorsDir, monitorArg);
+        resolvedMonitorId = monitor.id;
 
         // The source must be registered (else the daemon can never observe it).
         const registry = new SourceRegistry();
@@ -1816,6 +1846,9 @@ export const verifyCommand = new Command('verify')
           );
         }
 
+        matchesNoFiles =
+          (await findZeroMatchGlobMonitors([{ monitor }], workspace)).length >
+          0;
         // Real hook delivery is silent in a workspace that was never enabled, so
         // a PASS there would be false (issue #852).
         if (!readLocalState(workspace).enabled) {
@@ -1836,8 +1869,9 @@ export const verifyCommand = new Command('verify')
             elapsedMs: 0,
             channelRoute: workspaceChannelRoute(workspace, new Date()),
           };
+          const warned = withWarnings(failed);
           console.log(
-            json ? renderVerifyJson(failed) : renderVerifyText(failed),
+            json ? renderVerifyJson(warned) : renderVerifyText(warned),
           );
           process.exitCode = 1;
           return;
@@ -1846,7 +1880,6 @@ export const verifyCommand = new Command('verify')
         // Decide what the auto-trigger will write before booting anything, so
         // an underivable path fails at once (issue #839).
         const token = randomBytes(6).toString('hex');
-        let autoTarget: AutoTarget | undefined;
         if (options.manual !== true && options.triggerCmd === undefined) {
           const resolved = resolveAutoTarget(monitor, workspace, token);
           if (resolved.kind === 'error') {
@@ -1860,8 +1893,9 @@ export const verifyCommand = new Command('verify')
               elapsedMs: 0,
               channelRoute: workspaceChannelRoute(workspace, new Date()),
             };
+            const warned = withWarnings(failed);
             console.log(
-              json ? renderVerifyJson(failed) : renderVerifyText(failed),
+              json ? renderVerifyJson(warned) : renderVerifyText(warned),
             );
             process.exitCode = 1;
             return;
@@ -1912,12 +1946,15 @@ export const verifyCommand = new Command('verify')
           triggerCmd: options.triggerCmd,
           token,
           autoTarget,
+          onTriggered: () => {
+            triggerFired = true;
+          },
         });
 
-        const reported = {
+        const reported = withWarnings({
           ...result,
           channelRoute: workspaceChannelRoute(workspace, new Date()),
-        };
+        });
         console.log(
           json ? renderVerifyJson(reported) : renderVerifyText(reported),
         );
@@ -1927,7 +1964,7 @@ export const verifyCommand = new Command('verify')
           // Boot-time crash: surface the daemon's own error (issue #398).
           const result: VerifyResult = {
             ok: false,
-            monitorId: monitorArg ?? '(unresolved)',
+            monitorId: resolvedMonitorId ?? monitorArg ?? '(unresolved)',
             stages: [
               { name: 'daemon', status: 'fail', detail: 'failed to boot' },
             ],
@@ -1938,14 +1975,31 @@ export const verifyCommand = new Command('verify')
             daemonStderr: error.daemonStderr,
             elapsedMs: 0,
           };
+          const warned = withWarnings(result);
           console.log(
-            json ? renderVerifyJson(result) : renderVerifyText(result),
+            json ? renderVerifyJson(warned) : renderVerifyText(warned),
           );
           process.exitCode = 1;
         } else {
           const message =
             error instanceof Error ? error.message : String(error);
-          reportError(message, json);
+          // The warning may explain the error itself (e.g. a literal path in
+          // a directory that does not exist), so it must not be lost here.
+          reportError(
+            message,
+            json,
+            matchesNoFiles && resolvedMonitorId !== undefined
+              ? [
+                  {
+                    id: resolvedMonitorId,
+                    warning: zeroMatchGlobWarning(
+                      triggerFired,
+                      autoTarget?.kind,
+                    ),
+                  },
+                ]
+              : undefined,
+          );
         }
       } finally {
         if (daemon) await daemon.teardown();

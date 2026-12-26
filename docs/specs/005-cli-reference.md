@@ -515,8 +515,11 @@ If no monitors and no errors: prints `No monitors found.`
 }
 ```
 
-`warnings` lists the files that were found but not checked, and the unknown-key advisories
-([§3](#3-validate--validate-monitor-files)); text format prints them under `Warnings:`. They do not
+`warnings` **MUST** equal the `warnings` `validate` reports for the same path
+([§3](#3-validate--validate-monitor-files), issue #905): files found but not checked, unknown-key
+advisories, globs that match no files, an untouched `command-poll` scaffold and shell syntax in a
+`command-poll` argv. Both commands collect them through one helper. Text format prints them under
+`Warnings:`. They do not
 change the exit code.
 
 Note: `tags` defaults to `[]` when absent; `notify` defaults to `null` when absent; `duplicateIds` is `[]` when no collisions exist. Each entry carries the colliding monitor `id` (derived from the folder name) and the `filePaths` of all `MONITOR.md` files that derive that id (at least two).
@@ -3341,6 +3344,13 @@ agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
    detaches-boots) the workspace daemon instead and never tears it down.
 3. **Register** a throwaway lead session (closed on exit).
 4. **Baseline.** Wait for the monitor's first observation to land (no event on the first tick).
+   **Globs that match no files (issue #905).** When the monitor is `file-fingerprint` and its
+   `watch.globs`, after `watch.ignore` and `watch.cwd` and resolved against the workspace, match no
+   existing file before `verify` creates anything, `verify` **MUST** still run, and **MUST** report a
+   warning saying the globs matched none of the project's files (see "Output"). If `verify` then
+   created a file to trigger the monitor, the warning **MUST** say that file was created only for the
+   test. The warning changes neither the verdict nor the exit code.
+
 5. **Trigger.** For file-fingerprint, the auto-trigger writes either a **scratch file** matching a
    pattern glob or, when every glob is a literal single file, the watched file itself: **created** if
    it did not exist (removed on exit), or a brief, restored-on-exit **edit** of its bytes if it
@@ -3563,6 +3573,9 @@ delivered `additionalContext`, or a `FAIL`
 line naming the failing stage (and, for `daemon-died`, the daemon's own output). Progress lines go to
 stderr; the report goes to stdout.
 
+Each warning about the monitor is printed as a `Warning: <warning>` line before the `PASS` or `FAIL`
+line.
+
 On a pass, the delivered text **MUST** be labelled as a sample from the ended throwaway session
 whose commands are not to be run (it names that session and, by default, a daemon already torn
 down). For `normal`/`low` urgency the report **MUST** also show what an ordinary turn
@@ -3592,6 +3605,7 @@ own delivery session.
     "kind": "no-change|no-files-matched|budget-exceeded|daemon-died|delivery-empty|setup",
     "message": "<string>"
   },
+  "warnings": [{ "id": "<string>", "warning": "<string>" }],
   "additionalContext": "<string | null>",
   "provenLifecycle": "turn-interruptible|post-compact|null",
   "ordinaryTurnContext": "<string | null>",
@@ -3608,6 +3622,10 @@ what `UserPromptSubmit` delivered (equal to `additionalContext` for a `turn-inte
 `null` if nothing or if the sample was not captured). `sampleNotice` accompanies a non-null `additionalContext` and says not to run
 the commands in either delivered field. All three are `null` on failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
 code.
+
+If a zero-match monitor's run ends in an error that produces no report, the warning **MUST** still be
+given: a `Warning: <warning>` line on stderr before `Error: <message>`, or a `warnings` array beside
+`error` in the JSON object.
 
 ### Exit codes
 
