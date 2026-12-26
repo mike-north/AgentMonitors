@@ -793,6 +793,153 @@ describe('running under pressure', () => {
       })();
     }).toThrow(/inside a transaction/);
   });
+
+  it('claims nothing inside a transaction that a handoff opened', async () => {
+    const events = open();
+    const calls: unknown[] = [];
+    events.react({
+      name: 'start',
+      on: 'change',
+      run: async ({ key, data }) => {
+        calls.push(data);
+        if (key !== 'a') return;
+        db.exec('BEGIN');
+        events.append(change('uncommitted', 'z'));
+        await Promise.resolve();
+        db.exec('ROLLBACK');
+      },
+    });
+    events.append(change(1, 'a'));
+    events.append(change(2, 'b'));
+    await expect(events.run()).rejects.toThrow(/transaction is open/);
+    expect(calls).toEqual([1]);
+  });
+
+  it('does not act for a reaction another process replaced', async () => {
+    const events = open();
+    const other = open(connect());
+    const handled: unknown[] = [];
+    const step = ({ cause }: StepInput) => {
+      if (cause.kind === 'event') handled.push(cause.event.topic);
+      return undefined;
+    };
+    events.react({ name: 'x', on: 'change', step });
+    other.forget('x');
+    other.react({ name: 'x', on: 'new', step });
+    other.append({ topic: 'new', key: 'a', data: 1 });
+    other.append(change(1));
+    await expect(events.run()).rejects.toThrow(/was forgotten/);
+    await other.run();
+    expect(handled).toEqual(['new']);
+  });
+
+  it('refuses to forget inside a transaction that could roll back', () => {
+    const events = open();
+    recorder(events);
+    expect(() => {
+      db.transaction(() => {
+        events.forget('record');
+      })();
+    }).toThrow(/inside a transaction/);
+  });
+
+  it('refuses append from a step whose transaction has ended', async () => {
+    const events = open();
+    db.exec('CREATE TABLE once (n UNIQUE)');
+    db.exec('INSERT INTO once VALUES (1)');
+    events.react({
+      name: 'x',
+      on: 'change',
+      step: () => {
+        try {
+          db.exec('INSERT OR ROLLBACK INTO once VALUES (1)');
+        } catch {
+          events.append({ topic: 'out', key: 'a', data: 1 });
+        }
+        return undefined;
+      },
+    });
+    events.append(change(1));
+    expect((await events.run()).errors).toHaveLength(1);
+    expect(
+      db
+        .prepare("SELECT count(*) FROM events_log WHERE topic = 'out'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
+
+  it('lets a step change the dates it was given', async () => {
+    const events = open();
+    let wakes = 0;
+    events.react({
+      name: 'x',
+      on: 'change',
+      step: ({ cause, now: time }) => {
+        if (cause.kind === 'wake') {
+          wakes += 1;
+          cause.dueAt.setTime(0);
+          throw new Error('wake failed');
+        }
+        time.setTime(time.getTime() + 10);
+        return { wakeAt: time };
+      },
+    });
+    events.append(change(1));
+    expect((await events.run()).errors).toEqual([]);
+    now += 10;
+    await events.run();
+    expect(wakes).toBe(1);
+    expect(events.blocked()).toMatchObject([{ status: 'retrying' }]);
+  });
+
+  it('gives every step key a turn when other keys stay busy', async () => {
+    const events = open(db, { runLimit: 2 });
+    const handled: string[] = [];
+    events.react({
+      name: 'x',
+      on: 'change',
+      step: ({ key }) => {
+        handled.push(key);
+        return key === 'z' ? undefined : { emit: [change(1, key)] };
+      },
+    });
+    for (const key of ['a', 'b', 'z']) events.append(change(1, key));
+    await events.run();
+    await events.run();
+    expect(handled).toContain('z');
+  });
+
+  it('records a failure whose message is not text', async () => {
+    const events = open();
+    events.react({
+      name: 'x',
+      on: 'change',
+      step: () => {
+        throw Object.assign(new Error('x'), { message: { code: 7 } });
+      },
+    });
+    events.append(change(1));
+    expect((await events.run()).errors).toHaveLength(1);
+    expect(events.blocked()).toHaveLength(1);
+  });
+
+  it('counts retention from the last finish, even after a forget', async () => {
+    const events = open();
+    let broken = true;
+    recorder(events, 'late', () => broken);
+    recorder(events, 'stuck', () => true);
+    events.append(change(1));
+    await events.run();
+    now += 10_000;
+    broken = false;
+    await events.run();
+    events.forget('stuck');
+    const prune = (time: number) =>
+      events.prune({ topic: 'change', settledBefore: new Date(time) });
+    expect(prune(now)).toBe(0);
+    expect(prune(now + 1)).toBe(1);
+  });
 });
 
 describe('removing', () => {

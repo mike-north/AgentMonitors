@@ -15,7 +15,9 @@ import {
   type Reaction,
   type RunResult,
   type StepCause,
+  type StepInput,
   type StepReaction,
+  type StepResult,
 } from './types.js';
 
 const MAX_ERROR_LENGTH = 2_000;
@@ -23,6 +25,8 @@ const MAX_ERROR_LENGTH = 2_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const LOST_ATTEMPT =
   'The last attempt did not finish: its process stopped or it outlasted its lease.';
+const ENDED_TRANSACTION =
+  'The step ran into an error that ended its transaction.';
 const OPEN_TRANSACTION =
   'run() cannot work while a transaction is open on its connection.';
 
@@ -60,7 +64,9 @@ interface Timing {
 interface Registered {
   reaction: Reaction;
   timing: Timing;
-  /** Handoff keys found ready but not tried yet, so each gets a turn. */
+  /** Tells this registration from a later one with the same name. */
+  id: string;
+  /** Keys found ready but not tried yet, so each gets a turn. */
   backlog: string[];
 }
 
@@ -86,6 +92,7 @@ export function openEvents(
 
 class SqliteEvents implements Events {
   private readonly reactions = new Map<string, Registered>();
+  private stepping = false;
   private readonly clock: () => Date;
   private readonly runLimit: number;
   private readonly handoffConcurrency: number;
@@ -103,6 +110,10 @@ class SqliteEvents implements Events {
   }
 
   append(input: EventInput): AppendResult {
+    // Without this, a retried step would record the event again each time.
+    if (this.stepping && !this.db.inTransaction) {
+      throw new Error(ENDED_TRANSACTION);
+    }
     requireText(input.topic, 'topic');
     requireText(input.key, 'key');
     if (input.dedupeKey !== undefined) {
@@ -175,28 +186,35 @@ class SqliteEvents implements Events {
       ),
     };
     const kind = 'step' in reaction ? 'step' : 'handoff';
-    inTransaction(this.db, () => {
+    const id = inTransaction(this.db, () => {
       const existing = this.db
-        .prepare('SELECT topic, kind FROM events_reactions WHERE name = ?')
-        .get(reaction.name) as { topic: string; kind: string } | undefined;
+        .prepare('SELECT id, topic, kind FROM events_reactions WHERE name = ?')
+        .get(reaction.name) as
+        | { id: string; topic: string; kind: string }
+        | undefined;
       if (!existing) {
+        const created = randomUUID();
         this.db
           .prepare(
-            `INSERT INTO events_reactions (name, topic, kind, queued_through)
-             SELECT ?, ?, ?, COALESCE(MAX(sequence), 0) FROM events_log`,
+            `INSERT INTO events_reactions (name, id, topic, kind, queued_through)
+             SELECT ?, ?, ?, ?, COALESCE(MAX(sequence), 0) FROM events_log`,
           )
-          .run(reaction.name, reaction.on, kind);
-      } else if (existing.topic !== reaction.on) {
+          .run(reaction.name, created, reaction.on, kind);
+        return created;
+      }
+      if (existing.topic !== reaction.on) {
         throw new Error(
           `Reaction "${reaction.name}" is recorded on topic "${existing.topic}", not "${reaction.on}". Use a new name, or forget the old reaction first.`,
         );
-      } else if (existing.kind !== kind) {
+      }
+      if (existing.kind !== kind) {
         throw new Error(
           `Reaction "${reaction.name}" is recorded as a ${existing.kind}, not a ${kind}. Use a new name, or forget the old reaction first.`,
         );
       }
+      return existing.id;
     });
-    this.reactions.set(reaction.name, { reaction, timing, backlog: [] });
+    this.reactions.set(reaction.name, { reaction, timing, id, backlog: [] });
   }
 
   async run(): Promise<RunResult> {
@@ -242,9 +260,10 @@ class SqliteEvents implements Events {
   nextRunAt(): Date | undefined {
     const now = this.nowMs();
     let earliest: number | undefined;
-    for (const { reaction, timing } of this.reactions.values()) {
+    for (const registered of this.reactions.values()) {
+      const { reaction, timing } = registered;
       // A reaction forgotten elsewhere counts as ready, so `run` reports it.
-      if (this.hasNewEvents(reaction) !== false) return new Date(now);
+      if (this.hasNewEvents(registered) !== false) return new Date(now);
       const row = this.db
         .prepare(
           `SELECT MIN(CASE
@@ -321,7 +340,20 @@ class SqliteEvents implements Events {
   }
 
   forget(reaction: string): void {
+    if (this.db.inTransaction) {
+      throw new Error('forget() cannot be called inside a transaction.');
+    }
     inTransaction(this.db, () => {
+      // Another reaction may have finished with these events only recently.
+      this.db
+        .prepare(
+          `UPDATE events_log SET settled_at = :now
+           WHERE sequence IN
+               (SELECT sequence FROM events_queue WHERE reaction = :reaction)
+             AND NOT EXISTS (SELECT 1 FROM events_queue AS q
+               WHERE q.sequence = events_log.sequence AND q.reaction <> :reaction)`,
+        )
+        .run({ now: this.nowMs(), reaction });
       for (const table of ['events_queue', 'events_keys']) {
         this.db
           .prepare(`DELETE FROM ${table} WHERE reaction = ?`)
@@ -356,15 +388,17 @@ class SqliteEvents implements Events {
     return this.clock().getTime();
   }
 
-  /** @returns undefined when the reaction's durable row is gone. */
-  private hasNewEvents({ name, on }: Reaction): boolean | undefined {
+  /** @returns undefined when this registration has been forgotten. */
+  private hasNewEvents({ reaction, id }: Registered): boolean | undefined {
     const row = this.db
       .prepare(
         `SELECT EXISTS (SELECT 1 FROM events_log
            WHERE topic = ? AND sequence > queued_through) AS pending
-         FROM events_reactions WHERE name = ?`,
+         FROM events_reactions WHERE name = ? AND id = ?`,
       )
-      .get(on, name) as { pending: SqlInteger } | undefined;
+      .get(reaction.on, reaction.name, id) as
+      | { pending: SqlInteger }
+      | undefined;
     return row && Number(row.pending) === 1;
   }
 
@@ -372,17 +406,20 @@ class SqliteEvents implements Events {
    * Copy events recorded since the last call into this reaction's queue. SQLite
    * has one writer at a time, so a lower sequence can never appear later.
    */
-  private queueNewEvents(reaction: Reaction): void {
-    const { name, on } = reaction;
-    const pending = this.hasNewEvents(reaction);
-    if (pending === undefined) {
+  private queueNewEvents(registered: Registered): void {
+    const { name, on } = registered.reaction;
+    const hasNew = () => {
+      const pending = this.hasNewEvents(registered);
+      if (pending !== undefined) return pending;
       this.reactions.delete(name);
       throw new Error(
         `Reaction "${name}" was forgotten through another connection. Register it again to keep using it.`,
       );
-    }
-    if (!pending) return;
+    };
+    if (!hasNew()) return;
     inTransaction(this.db, () => {
+      // Another process may have queued them, or forgotten the reaction, since.
+      if (!hasNew()) return;
       const unqueued = `FROM events_log WHERE topic = :topic AND sequence >
         (SELECT queued_through FROM events_reactions WHERE name = :name)`;
       const params = { name, topic: on };
@@ -398,12 +435,10 @@ class SqliteEvents implements Events {
            SELECT DISTINCT :name, key ${unqueued}`,
         )
         .run(params);
-      // Another process may have queued, handled and pruned them since the
-      // check above, so the newest event left can be older than the position.
       this.db
         .prepare(
-          `UPDATE events_reactions SET queued_through = MAX(queued_through,
-             COALESCE((SELECT MAX(sequence) FROM events_log WHERE topic = :topic), 0))
+          `UPDATE events_reactions SET queued_through =
+             (SELECT MAX(sequence) FROM events_log WHERE topic = :topic)
            WHERE name = :name`,
         )
         .run(params);
@@ -417,18 +452,22 @@ class SqliteEvents implements Events {
     while (progressed) {
       progressed = false;
       for (const registered of [...this.reactions.values()]) {
-        const { reaction, timing } = registered;
+        const { reaction } = registered;
         if (!('step' in reaction)) continue;
-        this.queueNewEvents(reaction);
-        for (const key of this.readyKeys(registered)) {
-          if (left === 0) {
-            this.moveToBack(registered);
-            return 0;
-          }
-          if (this.runStep(reaction, timing, key, result)) {
+        this.queueNewEvents(registered);
+        // Start with the keys an earlier call had no room for.
+        if (registered.backlog.length > 0) progressed = true;
+        else registered.backlog = this.readyKeys(registered).reverse();
+        let key: string | undefined;
+        while (left > 0 && (key = registered.backlog.pop()) !== undefined) {
+          if (this.runStep(registered, reaction, key, result)) {
             left -= 1;
             progressed = true;
           }
+        }
+        if (registered.backlog.length > 0) {
+          this.moveToBack(registered);
+          return 0;
         }
       }
     }
@@ -437,17 +476,19 @@ class SqliteEvents implements Events {
 
   /** Claim one ready handoff, taking turns between reactions and keys. */
   private claimNextHandoff(): ClaimedHandoff | undefined {
+    // The handoff started just before this one may have opened a transaction.
+    if (this.db.inTransaction) throw new Error(OPEN_TRANSACTION);
     for (const registered of [...this.reactions.values()]) {
-      const { reaction, timing } = registered;
+      const { reaction } = registered;
       if (!('run' in reaction)) continue;
       for (const refill of [false, true]) {
         if (refill) {
-          this.queueNewEvents(reaction);
+          this.queueNewEvents(registered);
           registered.backlog = this.readyKeys(registered).reverse();
         }
         let key: string | undefined;
         while ((key = registered.backlog.pop()) !== undefined) {
-          const claimed = this.claimHandoff(reaction, timing, key);
+          const claimed = this.claimHandoff(registered, reaction, key);
           if (!claimed) continue;
           this.moveToBack(registered);
           return claimed;
@@ -463,13 +504,12 @@ class SqliteEvents implements Events {
   }
 
   private readyKeys(registered: Registered): string[] {
-    const { reaction, timing } = registered;
     const rows = this.db
       .prepare(
         `SELECT key FROM events_keys AS k
          WHERE reaction = :reaction AND ${READY} ORDER BY key`,
       )
-      .all(readyParams(reaction.name, timing, this.nowMs())) as {
+      .all(readyParams(registered, this.nowMs())) as {
       key: string;
     }[];
     return rows.map((row) => row.key);
@@ -482,8 +522,7 @@ class SqliteEvents implements Events {
 
   /** Read a key under the writer lock, if it is still ready. */
   private readyKey(
-    reaction: Reaction,
-    timing: Timing,
+    registered: Registered,
     key: string,
     now: number,
   ): KeyRow | undefined {
@@ -492,40 +531,37 @@ class SqliteEvents implements Events {
         `SELECT * FROM events_keys AS k
          WHERE reaction = :reaction AND key = :key AND ${READY}`,
       )
-      .get({ ...readyParams(reaction.name, timing, now), key }) as
-      | KeyRow
-      | undefined;
+      .get({ ...readyParams(registered, now), key }) as KeyRow | undefined;
   }
 
   /** @returns whether an attempt was made. */
   private runStep(
+    registered: Registered,
     reaction: StepReaction,
-    timing: Timing,
     key: string,
     result: RunResult,
   ): boolean {
     let tried: { row: KeyRow; cause: StepCause } | undefined;
     try {
       inTransaction(this.db, () => {
-        const now = this.clock();
-        const row = this.readyKey(reaction, timing, key, now.getTime());
+        const now = this.nowMs();
+        const row = this.readyKey(registered, key, now);
         if (!row) return;
-        const cause = this.causeOf(reaction, key, row, now.getTime());
+        const cause = this.causeOf(reaction, key, row, now);
         if (!cause) return;
         tried = { row, cause };
+        // The step gets its own copies, since it may change a Date in place.
         const outcome =
-          reaction.step({
+          this.callStep(reaction, {
             key,
-            cause,
+            cause: structuredClone(cause),
             state: row.state === null ? undefined : JSON.parse(row.state),
-            now,
+            now: new Date(now),
           }) ?? {};
         // SQLite ends the transaction itself after some errors, and the step may
         // have caught one. Saving the outcome now would not be atomic.
         if (!this.db.inTransaction) {
-          throw new Error(
-            `Step "${reaction.name}" ran into an error that ended its transaction.`,
-          );
+          throw new Error(ENDED_TRANSACTION);
         }
         if (isThenable(outcome)) {
           outcome.then(undefined, () => undefined);
@@ -534,13 +570,15 @@ class SqliteEvents implements Events {
           );
         }
         const { wakeAt } = outcome;
-        if (wakeAt !== undefined && !(wakeAt.getTime() > now.getTime())) {
+        if (wakeAt !== undefined && !(wakeAt.getTime() > now)) {
           throw new RangeError(
             `Step "${reaction.name}" asked to wake at a time that is not after now.`,
           );
         }
         for (const event of outcome.emit ?? []) this.append(event);
-        if (cause.kind === 'event') this.dequeue(reaction.name, cause.event);
+        if (cause.kind === 'event') {
+          this.dequeue(reaction.name, cause.event);
+        }
         this.settleKey(
           reaction.name,
           key,
@@ -553,13 +591,25 @@ class SqliteEvents implements Events {
     } catch (error) {
       // Without a cause the step never ran: the database itself failed.
       if (!tried) throw error;
-      this.recordStepFailure(reaction, timing, key, tried, error);
+      this.recordStepFailure(reaction, registered.timing, key, tried, error);
       result.errors.push({ reaction: reaction.name, key, error });
       return true;
     }
     if (!tried) return false;
     result.handled += 1;
     return true;
+  }
+
+  private callStep(
+    reaction: StepReaction,
+    input: StepInput,
+  ): StepResult | undefined {
+    this.stepping = true;
+    try {
+      return reaction.step(input);
+    } finally {
+      this.stepping = false;
+    }
   }
 
   private causeOf(
@@ -649,13 +699,14 @@ class SqliteEvents implements Events {
    * every time still runs out of attempts.
    */
   private claimHandoff(
+    registered: Registered,
     reaction: HandoffReaction,
-    timing: Timing,
     key: string,
   ): ClaimedHandoff | undefined {
+    const { timing } = registered;
     return inTransaction(this.db, () => {
       const now = this.nowMs();
-      const row = this.readyKey(reaction, timing, key, now);
+      const row = this.readyKey(registered, key, now);
       const event = row && this.headEvent(reaction.name, key);
       if (!event) return undefined;
       const attempts = Number(row.attempts);
@@ -700,7 +751,7 @@ class SqliteEvents implements Events {
     let failure: { error: unknown } | undefined;
     try {
       await withinLease(
-        reaction.run(event, {
+        reaction.run(structuredClone(event), {
           deliveryId: `${reaction.name}:${event.id}`,
           attempt,
         }),
@@ -825,14 +876,15 @@ const LEASED = '(lease_until > :now AND lease_until <= :now + 2 * lease_ms)';
  * been set means the system clock moved back, so it is ignored.
  */
 const READY = `failed = 0
+  AND EXISTS (SELECT 1 FROM events_reactions WHERE name = :reaction AND id = :id)
   AND (lease_until IS NULL OR NOT ${LEASED})
   AND CASE WHEN attempting IS NOT NULL
     THEN next_attempt_at IS NULL OR next_attempt_at <= :now
       OR next_attempt_at > :now + :delay
     ELSE wake_at <= :now OR EXISTS (${QUEUED}) END`;
 
-function readyParams(reaction: string, timing: Timing, now: number) {
-  return { reaction, now, delay: timing.maxDelayMs };
+function readyParams({ reaction, timing, id }: Registered, now: number) {
+  return { reaction: reaction.name, id, now, delay: timing.maxDelayMs };
 }
 
 /** Stop waiting when the lease ends, so a stuck runnable cannot hold up `run`. */
@@ -912,7 +964,7 @@ function isThenable(value: object): value is PromiseLike<unknown> {
 function errorText(error: unknown): string {
   let text: string;
   try {
-    text = error instanceof Error ? error.message : String(error);
+    text = String(error instanceof Error ? error.message : error);
   } catch {
     text = 'Unknown error';
   }

@@ -109,7 +109,8 @@ work. Two processes may run the same database.
 
 Nothing is deleted automatically. `prune` removes a topic's events once every reaction on it has finished
 with them and the last one finished before the given time. A pruned event's dedupe key is forgotten.
-`forget` removes a reaction with its state and its unhandled events.
+`forget` removes a reaction with its state and its unhandled events. Like registering, it is refused inside
+an open transaction.
 
 **Verification for §2–§7:** `libs/events/src/events.test.ts` covers each rule. `libs/events/src/crash.test.ts`
 kills a real process before and after every write of a pipeline with a source, a holding step, a recording

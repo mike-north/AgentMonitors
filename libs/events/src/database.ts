@@ -22,6 +22,7 @@ const migrations = [
   -- process knows about which reaction.
   CREATE TABLE events_reactions (
     name TEXT PRIMARY KEY NOT NULL,
+    id TEXT NOT NULL,
     topic TEXT NOT NULL,
     kind TEXT NOT NULL,
     queued_through INTEGER NOT NULL

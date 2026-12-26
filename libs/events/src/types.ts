@@ -202,7 +202,10 @@ export interface Events {
    * the key's later events continue. Its saved state is kept.
    */
   skip(reaction: string, key: string): boolean;
-  /** Remove a reaction for good, with its state and unhandled deliveries. */
+  /**
+   * Remove a reaction for good, with its state and unhandled deliveries. Not
+   * allowed inside a transaction.
+   */
   forget(reaction: string): void;
   /** Delete events every reaction has finished with. Returns how many. */
   prune(options: PruneOptions): number;
