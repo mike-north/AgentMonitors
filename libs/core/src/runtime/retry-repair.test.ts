@@ -354,6 +354,11 @@ describe('skipping a terminal retry', () => {
     const f = setup([['A'], ['B'], ['A2@A']]);
     const opened = f.open();
     const id = await retainTerminal(f, opened, clock);
+    const beforeSkip = await opened.runtime.doctorReport({
+      monitorsDir: f.monitorsDir,
+      workspacePath: f.root,
+    });
+    clock.advance(5_000);
 
     const skipped = opened.runtime.skipMaterializationRetry({
       monitorId: 'm',
@@ -372,6 +377,10 @@ describe('skipping a terminal retry', () => {
       monitorsDir: f.monitorsDir,
       workspacePath: f.root,
     });
+    // The skip is an `errored` row but not an observation (005 §15).
+    expect(doctor.monitors[0]?.lastObservedAt).toEqual(
+      beforeSkip.monitors[0]?.lastObservedAt,
+    );
     expect(doctor.monitors[0]?.unretainedObservationLoss).toEqual({
       count: 1,
       recordedAt: expect.any(Date),

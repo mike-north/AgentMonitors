@@ -3460,6 +3460,20 @@ export class AgentMonitorRuntime {
     };
   }
 
+  /** The newest history rows, classified, for finding the latest of one kind. */
+  private recentHistory(
+    monitorId: string,
+    workspacePath: string,
+  ): ClassifiedHistoryRow[] {
+    return classifyHistory(
+      this.store.listObservationHistory({
+        monitorId,
+        workspacePath,
+        limit: 10,
+      }),
+    );
+  }
+
   /**
    * The error of the latest source call, if it failed: the same history rows
    * `monitor explain` reads for its Observation stage (005 §6).
@@ -3468,13 +3482,9 @@ export class AgentMonitorRuntime {
     monitorId: string,
     workspacePath: string,
   ): string | undefined {
-    const latest = classifyHistory(
-      this.store.listObservationHistory({
-        monitorId,
-        workspacePath,
-        limit: 10,
-      }),
-    ).find(({ kind }) => kind !== 'unrecognized');
+    const latest = this.recentHistory(monitorId, workspacePath).find(
+      ({ kind }) => kind !== 'unrecognized',
+    );
     if (latest?.kind !== 'source-outcome' || latest.row.result !== 'errored') {
       return undefined;
     }
@@ -3661,8 +3671,20 @@ export class AgentMonitorRuntime {
       // it is not "never observed" even though `lastObservationAt` is unset —
       // and its `lastObservedAt` falls back to the newest history row's
       // timestamp so the rollup never prints "never" for a monitor that ran.
+      // An errored run does not advance `lastObservationAt`, which would leave
+      // the report dating a failure to the last run that worked.
+      const completedAt = lastObservations.get(monitor.id);
+      const [newest] = history;
+      // Loss and retained-work reports are `errored` rows too, but no source
+      // call was made for them.
+      const newestRun = this.recentHistory(monitor.id, workspacePath).find(
+        ({ kind }) => kind === 'source-outcome',
+      )?.row;
       const lastObservedAt =
-        lastObservations.get(monitor.id) ?? history[0]?.createdAt;
+        newestRun?.result === 'errored' &&
+        (!completedAt || newestRun.createdAt > completedAt)
+          ? newestRun.createdAt
+          : (completedAt ?? newest?.createdAt);
       const neverObserved = lastObservedAt === undefined;
 
       const nextDueAt = schedule?.due ? now : schedule?.nextDueAt;

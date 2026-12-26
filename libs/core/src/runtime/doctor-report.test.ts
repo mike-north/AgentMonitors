@@ -11,7 +11,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from '../storage/db.js';
 import { SourceRegistry } from '../observation/registry.js';
 import type {
@@ -533,6 +533,57 @@ describe('doctorReport observationError (005 doctor, 002 §15)', () => {
     failure = undefined;
     await runtime.tick(monitorsDir, root, { force: true });
     expect((await report()).monitors[0]).not.toHaveProperty('observationError');
+  });
+});
+
+describe('doctorReport lastObservedAt after an errored run (005 §15)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('keeps the time of the run when a loss is recorded after it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-01-01T00:00Z') });
+    const root = scratch();
+    const monitorsDir = path.join(root, '.claude', 'monitors');
+    let fails = false;
+    const registry = new SourceRegistry();
+    registry.register({
+      name: 'test-throwing',
+      scopeSchema: { type: 'object', properties: {} },
+      async observe(): Promise<ObservationResult> {
+        if (fails) throw new Error('down');
+        return { observations: [] };
+      },
+    });
+    const store = new RuntimeStore(createDb(path.join(root, 'agentmon.db')));
+    const runtime = new AgentMonitorRuntime(store, registry, [
+      claudeCodeAdapter,
+    ]);
+    writeMonitor(monitorsDir, 'm', [
+      'watch:',
+      '  type: test-throwing',
+      'urgency: normal',
+    ]);
+    await runtime.tick(monitorsDir, root, { force: true });
+    fails = true;
+    vi.setSystemTime(new Date('2026-01-01T01:00Z'));
+    await runtime.tick(monitorsDir, root, { force: true });
+    vi.setSystemTime(new Date('2026-01-01T02:00Z'));
+    store.recordObservationHistory({
+      monitorId: 'm',
+      workspacePath: root,
+      sourceName: 'test-throwing',
+      result: 'errored',
+      observationData: { error: 'skipped', skipped: true },
+    });
+
+    const report = await runtime.doctorReport({
+      monitorsDir,
+      workspacePath: root,
+    });
+    expect(report.monitors[0]?.lastObservedAt).toEqual(
+      new Date('2026-01-01T01:00Z'),
+    );
   });
 });
 
