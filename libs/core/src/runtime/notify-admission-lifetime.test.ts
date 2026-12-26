@@ -835,7 +835,8 @@ for (const retirement of ['cancel', 'close', 'expiry'] as const) {
     expect(JSON.stringify([...f.policies().values()])).not.toContain(
       'private-retired-',
     );
-  });
+    // Twelve full lifetimes, most of them two ticks each.
+  }, 20_000);
 }
 
 it('persistent poll and watcher snapshots retire after deletion', async () => {

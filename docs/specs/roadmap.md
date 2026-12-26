@@ -390,6 +390,20 @@ Interpret → Deliver → [React]`:
 - **Proof:** the required tests in [002 §2.9](./002-runtime-delivery.md) and
   [003 §3.5.3](./003-source-plugins.md).
 
+### G25 — Core on the events package (P1)
+
+- **Current:** `@agentmonitors/events` exists and core does not use it. Core keeps pending work in three
+  places: held batches in `monitor_state.notify_state`, `materialization_retry_outbox`, and
+  `external_event_receipts`.
+- **Target:** one durable mechanism ([009 §8](./009-events-package.md)), in this order: pacing, the retry
+  outbox, then external events.
+- **Governs:** [009](./009-events-package.md) §8; [002](./002-runtime-delivery.md) §2.6, §2.7, §4, §15.
+  Refs #481.
+- **Files (anticipated):** `libs/core/src/runtime/`, `libs/core/src/storage/`,
+  `libs/core/src/external-ingress/`.
+- **Proof:** the existing pacing, retry and restart suites pass with the same outcomes, plus a migration
+  test from a database holding queued retries and held batches.
+
 ## Test gaps
 
 All test gaps tracked from [004 §3](./004-validation-testing.md) are now closed:

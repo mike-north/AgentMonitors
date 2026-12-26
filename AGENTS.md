@@ -27,7 +27,8 @@ sources · [`004`](docs/specs/004-validation-testing.md) validation & required t
 [`006`](docs/specs/006-agent-integration.md) delivery transports (hooks, channels) & agent
 integration · [`007`](docs/specs/007-agent-facing-interaction.md) act-on-signal verbs, ephemeral
 monitors & observability · [`008`](docs/specs/008-reliability-process-hygiene.md) containment,
-process lifecycle/cleanup & power posture · [`000`](docs/specs/000-principles.md)
+process lifecycle/cleanup & power posture · [`009`](docs/specs/009-events-package.md) the standalone
+events package · [`000`](docs/specs/000-principles.md)
 the invariants the rest cite · [`roadmap`](docs/specs/roadmap.md) current→target gaps ·
 [`glossary`](docs/specs/glossary.md) terminology. When you change behavior, update the matching doc
 and add one new entry file under [`docs/specs/changelog/`](docs/specs/spec-changelog.md)
@@ -69,6 +70,9 @@ pnpm fix:api-report     # regenerate reports in api-report/*.api.md locally (--l
   registry, the runtime tick loop, persistence, notify policy, session projection, hook-state, and
   adapters. This is where nearly all behavior lives. Each published TypeScript library (core and
   `plugins/source-*`) has a curated public API with a checked-in API Extractor report.
+- `libs/events` (`@agentmonitors/events`) — standalone durable event log and reactions. It must not
+  know about hosts, sources, monitors or workflows. Core moves onto it in steps
+  ([009 §8](docs/specs/009-events-package.md)).
 - `apps/cli` (`@agentmonitors/cli`, bin `agentmonitors`) — command surface + the daemon and its
   Unix-socket IPC layer. Thin wrapper over core (per AP6: CLI must not invent behavior the core
   doesn't define). See [`docs/specs/005-cli-reference.md`](docs/specs/005-cli-reference.md).

@@ -26,6 +26,7 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const PNPM_BIN = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
 const NPM_BIN = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const CORE_PACKAGE_NAME = '@agentmonitors/core';
+const EVENTS_PACKAGE_NAME = '@agentmonitors/events';
 
 // Every bundled `plugins/source-*` package the smoke test packs, installs,
 // and exercises in the standalone consumer project. This list is the thing
@@ -71,6 +72,7 @@ export const SOURCE_PLUGINS = [
 const PACKAGE_DEFS = [
   { name: '@agentmonitors/cli', dir: 'apps/cli' },
   { name: CORE_PACKAGE_NAME, dir: 'libs/core' },
+  { name: EVENTS_PACKAGE_NAME, dir: 'libs/events' },
   ...SOURCE_PLUGINS.map(({ packageName, dir }) => ({
     name: packageName,
     dir,
@@ -91,7 +93,11 @@ const sourceTypesArrayLines = SOURCE_PLUGINS.map(
   ({ importName }) => `  ${importName},`,
 ).join('\n');
 const packageNamesLiteral = JSON.stringify(
-  [CORE_PACKAGE_NAME, ...SOURCE_PLUGINS.map((plugin) => plugin.packageName)],
+  [
+    CORE_PACKAGE_NAME,
+    EVENTS_PACKAGE_NAME,
+    ...SOURCE_PLUGINS.map((plugin) => plugin.packageName),
+  ],
   null,
   2,
 );
@@ -170,6 +176,8 @@ import {
   generateMonitorSchema,
   parseMonitorFile,
 } from '@agentmonitors/core';
+import { openEvents } from '@agentmonitors/events';
+import Database from 'better-sqlite3';
 ${sourceImportLines}
 
 const projectDir = path.dirname(fileURLToPath(import.meta.url));
@@ -188,6 +196,20 @@ for (const packageName of packageNames) {
     \`\${packageName} still contains workspace protocol metadata in package.json\`,
   );
 }
+
+// ---- events package: record one event and hand it off ----
+const events = openEvents(new Database(':memory:'));
+const handedOff = [];
+events.react({
+  name: 'smoke',
+  on: 'ping',
+  run: (event) => {
+    handedOff.push(event.data);
+  },
+});
+events.append({ topic: 'ping', key: 'a', data: { n: 1 } });
+await events.run();
+assert.deepEqual(handedOff, [{ n: 1 }]);
 
 const registry = new SourceRegistry();
 ${sourceRegisterLines}
