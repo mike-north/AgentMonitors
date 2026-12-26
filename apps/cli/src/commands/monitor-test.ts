@@ -31,6 +31,7 @@ import {
 } from '../integer-option.js';
 import { resolveMonitorFile } from '../validation.js';
 import { watchTargetWarning } from '../monitor-check.js';
+import { workspaceForMonitorsPath } from '../enable-notice.js';
 import { appendErrorHints } from '../command-hints.js';
 import { monitorRetryCommand } from './monitor-retry.js';
 import { renderToon, resolveFormat } from '../toon-format.js';
@@ -601,7 +602,8 @@ monitorTestCommand
         source.name === 'incoming-changes'
           ? await watchTargetWarning(
               result.monitor.frontmatter.watch,
-              workspacePath,
+              // As `validate`: user-level monitors have no project to match in.
+              workspaceForMonitorsPath(filePath),
             )
           : undefined;
       targetWarnings = pathsWarning === undefined ? [] : [pathsWarning];

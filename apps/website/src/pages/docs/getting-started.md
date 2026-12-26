@@ -110,6 +110,13 @@ build output or dependencies, and update any documentation that references
 the changed configuration.
 ```
 
+If your project has no file matching those globs, create one, or `validate` warns that there is
+nothing to watch:
+
+```bash
+[ -f tsconfig.json ] || echo '{}' > tsconfig.json
+```
+
 ## Validate
 
 Check that your monitor parses correctly and its source configuration is valid:

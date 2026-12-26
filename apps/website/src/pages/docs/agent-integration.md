@@ -187,8 +187,7 @@ serves both. You don't need Claude Code installed, and there is no `.codex/monit
 ### Should you commit `.codex/hooks.json`?
 
 No, not the AgentMon entries. `init --host codex` writes the absolute paths of your `node` binary
-and CLI install, which differ between machines. When `init` creates `.codex/hooks.json` in a Git
-repository, it also adds the file to `.gitignore`; if the file already existed, add it yourself. Have
+and CLI install, which differ between machines. When `init` creates `.codex/hooks.json`, it also adds the file to `.gitignore`; if the file already existed, add it yourself. Have
 each developer run `agentmonitors init --host codex`. If your team already
 commits that file for its own hooks, leave the AgentMon entries out of the commit. Bare
 `agentmonitors …` commands are not a portable substitute: `doctor` reports them as failed.

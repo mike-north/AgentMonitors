@@ -172,6 +172,28 @@ describe('incoming-changes paths that cannot report anything', SPAWNS, () => {
     });
   });
 
+  it('skips the match check for a user-level monitor, as validate does', () => {
+    const p = incomingProject("paths: ['src/**']");
+    // A dotfiles repository at $HOME must not be taken for the project.
+    const home = path.join(path.dirname(p.cwd), 'home');
+    const monitor = path.join(home, '.claude/monitors/user');
+    mkdirSync(monitor, { recursive: true });
+    writeFileSync(
+      path.join(monitor, 'MONITOR.md'),
+      p.read('.claude/monitors/incoming/MONITOR.md'),
+    );
+    p.git('-C', home, 'init', '-b', 'main');
+    p.git('-C', home, 'commit', '--allow-empty', '-m', 'dotfiles');
+
+    const validate = p.run('validate', monitor, '--format', 'json');
+    const test = p.run('monitor', 'test', monitor, '--format', 'json');
+
+    expect(validate.status, validate.stderr).toBe(0);
+    expect(JSON.parse(validate.stdout)).toMatchObject({ warnings: [] });
+    expect(test.status, test.stdout + test.stderr).toBe(0);
+    expect(test.stdout).not.toContain('match no tracked file');
+  });
+
   it('counts files tracked only on the watched branch', () => {
     const p = incomingProject("paths: ['docs/**']\n  branch: feature");
     p.git('checkout', '-b', 'feature');
