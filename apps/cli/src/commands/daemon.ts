@@ -732,16 +732,27 @@ async function runOwnedLoop(
         // Say once, with the start output, which intervals the poll limits.
         if (
           !cadenceChecked &&
-          result.evaluatedMonitors.length + result.skippedMonitors.length > 0
+          // A file that cannot run has no cadence to report yet.
+          (result.evaluatedMonitors.length > 0 ||
+            result.skippedMonitors.some(
+              (entry) => entry.validationError === undefined,
+            ))
         ) {
           cadenceChecked = true;
-          const report = await runtime.doctorReport({
-            monitorsDir,
-            workspacePath,
-            pollMs,
-          });
-          for (const warning of describePollLimits(report, reapAfterMs))
-            console.log(warning);
+          try {
+            const report = await runtime.doctorReport({
+              monitorsDir,
+              workspacePath,
+              pollMs,
+            });
+            for (const warning of describePollLimits(report, reapAfterMs))
+              console.log(warning);
+          } catch (error) {
+            // The tick itself succeeded, so do not report it as failed.
+            const message =
+              error instanceof Error ? error.message : String(error);
+            console.error(`AgentMon interval check failed: ${message}`);
+          }
         }
         // Log events, observation failures, and validation skips: a silent
         // `emitted 0` must not hide a broken source or rejected config

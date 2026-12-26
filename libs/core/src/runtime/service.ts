@@ -7323,10 +7323,14 @@ export class AgentMonitorRuntime {
             options.onError?.(monitor.id, new Error(message));
             continue;
           }
-          options.onError?.(
-            monitor.id,
-            new Error(`unknown source "${sourceName}"`),
-          );
+          const error = new Error(`unknown source "${sourceName}"`);
+          if (options.onError) {
+            options.onError(monitor.id, error);
+          } else {
+            process.stderr.write(
+              `Monitor "${monitor.id}" skipped: ${error.message}\n`,
+            );
+          }
           continue;
         }
         const scope = { workspacePath, monitorId: monitor.id };

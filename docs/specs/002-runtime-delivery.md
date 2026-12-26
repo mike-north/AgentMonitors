@@ -1183,7 +1183,7 @@ cadence as a validation skip and aborts the affected watcher. The edited target 
 `observe()` after retirement. Daemon startup creates watchers and shutdown aborts and awaits
 them through the handle returned by `watchMonitors()`.
 
-If `watchMonitors()` fails part-way, for example on an unknown source, it **MUST** abort and await the
+If `watchMonitors()` fails part-way, for example because `onError` throws, it **MUST** abort and await the
 watchers it started before it rejects, because the caller gets no handle to stop them (_current_).
 Watchers from an earlier successful call keep running under their own handle. Verified by
 `runtime/watch-startup-failure.test.ts`.
@@ -2456,8 +2456,8 @@ each event's own projected recipients. This does not guarantee exactly-once down
 Unknown-source handling **MUST** inspect current workspace-scoped operational holds at source
 resolution, not membership captured before an earlier monitor awaited. A live watcher may create
 its first hold during that await. Existing admission closes on unresolved source even without holds;
-with current held work the failure is scoped, the holds remain, and healthy siblings continue. The
-existing fatal unknown-source behavior without held work is preserved. A watch batch cannot
+with or without held work the failure is scoped and healthy siblings continue (§2.5), and any holds
+remain. A watch batch cannot
 advance under that invalid definition and is admitted only after valid reconciliation, or released
 unadmitted on cancellation.
 
