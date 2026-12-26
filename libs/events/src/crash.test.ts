@@ -11,11 +11,11 @@ const child = fileURLToPath(
 );
 
 /** @returns whether the process was killed, rather than finishing. */
-function run(file: string, killAt: number, side: string): Promise<boolean> {
+function run(killAt: number, side: string, files: string[]): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const running = spawn(
       process.execPath,
-      [child, file, String(killAt), side],
+      [child, String(killAt), side, ...files],
       { stdio: ['ignore', 'ignore', 'pipe'] },
     );
     let stderr = '';
@@ -29,13 +29,10 @@ function run(file: string, killAt: number, side: string): Promise<boolean> {
   });
 }
 
-/** Kill at one write, finish the work in a new process, and check the result. */
-async function probe(dir: string, killAt: number, side: string) {
-  const file = path.join(dir, `${String(killAt)}.sqlite`);
-  const killed = await run(file, killAt, side);
-  if (killed) expect(await run(file, 0, side)).toBe(false);
+/** Check that the finished work lost and repeated nothing. */
+function check(file: string) {
   const db = new Database(file, { readonly: true });
-  const at = `write ${String(killAt)}`;
+  const at = path.basename(file);
   const column = (sql: string) => db.prepare(sql).pluck().all();
   expect(column('SELECT n FROM delivered ORDER BY rowid'), at).toEqual([
     1, 2, 3,
@@ -46,7 +43,6 @@ async function probe(dir: string, killAt: number, side: string) {
   ]);
   expect(column('SELECT COUNT(*) FROM events_queue'), at).toEqual([0]);
   db.close();
-  return killed;
 }
 
 describe('a process killed at any write', () => {
@@ -55,18 +51,23 @@ describe('a process killed at any write', () => {
     async (side) => {
       const dir = mkdtempSync(path.join(os.tmpdir(), 'events-crash-'));
       try {
-        let next = 1;
-        let kills = 0;
+        const files: string[] = [];
         let finished = false;
+        // Two at a time: other packages' tests share this machine.
         const worker = async () => {
           while (!finished) {
-            if (await probe(dir, next++, side)) kills += 1;
-            else finished = true;
+            const killAt = files.length + 1;
+            const file = path.join(dir, `write-${String(killAt)}.sqlite`);
+            files.push(file);
+            if (!(await run(killAt, side, [file]))) finished = true;
           }
         };
-        await Promise.all([worker(), worker(), worker(), worker()]);
+        await Promise.all([worker(), worker()]);
+        // One new process finishes the work every killed one left behind.
+        expect(await run(0, side, files)).toBe(false);
+        for (const file of files) check(file);
         // The loop only proves something if it killed the process many times.
-        expect(kills).toBeGreaterThan(50);
+        expect(files.length).toBeGreaterThan(50);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
