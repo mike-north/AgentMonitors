@@ -1476,8 +1476,8 @@ names the workspace's own database (as in the restart command a hook prints, [00
 §10.2](./002-runtime-delivery.md#102-daemon-run--continuous-loop--unix-socket-server)) overrides nothing and does not prevent recording.
 
 `session start` re-reads the file before writing to it after a daemon boot, so what another command
-wrote during the boot is kept. If monitoring was turned off during the boot, it writes nothing,
-registers no session and says so on stderr.
+wrote during the boot is kept. If monitoring was turned off during the boot, it writes nothing
+to the file and registers no session.
 
 **Background mode (`--detach`, issue #389 P1):** without it the daemon runs in the foreground and
 occupies the terminal until `Ctrl-C` or `daemon stop` — but `init`'s "what happens next" summary

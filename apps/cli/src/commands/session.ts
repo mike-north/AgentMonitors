@@ -686,7 +686,7 @@ export async function runSessionStartAction(
   const latest = latestEnabledState(workspacePath);
   if (!latest) {
     diagnostic(
-      'AgentMon: monitoring was turned off while the daemon started; no session was registered.',
+      'AgentMon: monitoring was turned off during this session start; no session was registered.',
     );
     return;
   }
