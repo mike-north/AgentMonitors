@@ -2297,7 +2297,10 @@ three clocks especially visible:
 
 2. **Window evaluation.** On each runtime tick the runtime evaluates the monitor's `window` cron
    expression against the current time using the configured `timezone` (defaulting to `UTC`). The
-   window fires at most once per minute (same guard as the schedule source, §2.2). If the window
+   window fires at most once per minute (same guard as the schedule source, §2.2). Only the last fired
+   minute is stored, so there is one exception for windows in adjacent minutes: a slow poll that began in
+   an earlier minute and returns after a later one fired is delivered at once, even if its own minute had
+   already fired. No event is lost or repeated. If the window
    matches and the accumulated batch is non-empty, the batch is flushed as a single composite
    emission and the accumulation state is cleared. The window marker, pending-batch removal,
    materialized events, and retry-outbox admission commit in one immediate transaction. A state or
