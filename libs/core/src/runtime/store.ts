@@ -3322,6 +3322,29 @@ export class RuntimeStore {
   }
 
   /**
+   * Whether any recorded outcome of the monitor in this workspace is something
+   * other than `errored`.
+   *
+   * @internal
+   */
+  hasUsableObservation(monitorId: string, workspacePath: string): boolean {
+    return (
+      asInternalDb(this.db)
+        .select({ id: observationHistory.id })
+        .from(observationHistory)
+        .where(
+          and(
+            eq(observationHistory.monitorId, monitorId),
+            eq(observationHistory.workspacePath, workspacePath),
+            ne(observationHistory.result, 'errored'),
+          ),
+        )
+        .limit(1)
+        .get() !== undefined
+    );
+  }
+
+  /**
    * The outstanding observations of one workspace/monitor that the runtime
    * could not keep (002 §2): drops the retry outbox could not retain,
    * observations a hold refused (002 §4.7) and terminal retries an operator

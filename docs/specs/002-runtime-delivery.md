@@ -1739,10 +1739,12 @@ daemon which persistent monitors of its workspace still have no baseline (`basel
 §10.5) and returns when none remain. The wait is bounded at **5 seconds**, in addition to any
 daemon-start wait (§10.2), and never changes the command's stdout or exit status.
 
-- A baseline is recorded once any observation has been admitted for the monitor in this workspace,
-  even one that returned no observations. A baseline stored by an earlier daemon counts: it
+- A baseline is recorded once any usable result has been admitted for the monitor in this workspace,
+  even one that returned no observations. A result that reports a failed run
+  ([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current)) is not usable,
+  but a failure after a usable result keeps the earlier baseline. A baseline stored by an earlier daemon counts: it
   predates this session, so the command does not wait.
-- A monitor whose latest recorded attempt is `errored` is not waited for. Stderr names it and says
+- A monitor without a baseline whose latest recorded attempt is `errored` is not waited for. Stderr names it and says
   that its first observation failed. A monitor whose source is not registered is never observed and
   is not named; validation reports it.
 - When the bound is hit, stderr names the monitors whose baselines are still being taken. A daemon

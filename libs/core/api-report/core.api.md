@@ -1847,6 +1847,8 @@ export class RuntimeStore {
     getSessionById(id: string): AgentSessionRecord;
     getSessionObjectCursor(sessionId: string, monitorId: string, objectKey: string, workspacePath?: string | null): SessionObjectCursorRecord | null;
     getVerifyArtifact(runId: string): VerifyArtifactRecord | null;
+    // @internal
+    hasUsableObservation(monitorId: string, workspacePath: string): boolean;
     insertEphemeralMonitor(input: {
         id: string;
         sessionId: string;

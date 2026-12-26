@@ -5066,9 +5066,7 @@ export class AgentMonitorRuntime {
           source.name,
         ).length > 0 ||
         this.cadenceForMonitor(monitor).kind === 'cron' ||
-        (typeof source.watch === 'function' && source.watchMode !== 'pull') ||
-        // Every admitted observation advances this clock, errors never do.
-        this.store.getMonitorState(monitor.id, workspacePath).lastObservationAt
+        (typeof source.watch === 'function' && source.watchMode !== 'pull')
       )
         continue;
       const [latest] = this.store.listObservationHistory({
@@ -5076,6 +5074,22 @@ export class AgentMonitorRuntime {
         workspacePath,
         limit: 1,
       });
+      // Every admitted result advances this clock; a thrown error does not.
+      if (
+        this.store.getMonitorState(monitor.id, workspacePath).lastObservationAt
+      ) {
+        // An admitted result can itself report a failed run (003 §2.9), whose
+        // batch row is `errored` with an `observed` count. If no run has done
+        // better, there is no baseline yet.
+        if (
+          latest?.result === 'errored' &&
+          typeof latest.observationData['observed'] === 'number' &&
+          !this.store.hasUsableObservation(monitor.id, workspacePath)
+        ) {
+          failed.push(monitor.id);
+        }
+        continue;
+      }
       (latest?.result === 'errored' ? failed : pending).push(monitor.id);
     }
     return { pending, failed };

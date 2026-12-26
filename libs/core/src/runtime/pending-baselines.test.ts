@@ -73,3 +73,43 @@ it('lists only monitors that can and have not yet recorded a baseline', async ()
     failed: ['broken'],
   });
 });
+
+it('counts a failed run as a baseline only after a usable one', async () => {
+  root = mkdtempSync(path.join(tmpdir(), 'pending-baselines-'));
+  for (const id of ['never-worked', 'worked-once']) {
+    mkdirSync(path.join(root, id));
+    writeFileSync(
+      path.join(root, id, 'MONITOR.md'),
+      `---\nname: ${id}\nwatch:\n  type: ${id}\nurgency: normal\n---\nReview.\n`,
+    );
+  }
+  let runs = 0;
+  const registry = new SourceRegistry();
+  registry.register(
+    source('never-worked', {
+      observe: () =>
+        Promise.resolve({ observations: [], failure: 'timed out' }),
+    }),
+  );
+  registry.register(
+    source('worked-once', {
+      observe: () =>
+        Promise.resolve(
+          runs++ === 0
+            ? { observations: [] }
+            : { observations: [], failure: 'timed out' },
+        ),
+    }),
+  );
+  const runtime = new AgentMonitorRuntime(
+    new RuntimeStore(createDb(path.join(root, 'db.sqlite'))),
+    registry,
+  );
+  const expected = { pending: [], failed: ['never-worked'] };
+
+  await runtime.tick(root);
+  expect(await runtime.pendingBaselines(root)).toEqual(expected);
+  await runtime.tick(root, root, { force: true });
+  expect(runs).toBe(2);
+  expect(await runtime.pendingBaselines(root)).toEqual(expected);
+});
