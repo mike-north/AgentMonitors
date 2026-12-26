@@ -107,6 +107,7 @@ import {
 import { serializeRetryEnvelope } from './retry-envelope.js';
 import {
   classifyHistory,
+  classifyHistoryRow,
   retryDrainReport,
   type ClassifiedHistoryRow,
   type HistoryRowKind,
@@ -3628,10 +3629,15 @@ export class AgentMonitorRuntime {
       // the report dating a failure to the last run that worked.
       const completedAt = lastObservations.get(monitor.id);
       const [newest] = history;
+      // Loss and retained-work reports are `errored` rows too, but no source
+      // call was made for them.
+      const newestRun = history.find(
+        (row) => classifyHistoryRow(row) === 'source-outcome',
+      );
       const lastObservedAt =
-        newest?.result === 'errored' &&
-        (!completedAt || newest.createdAt > completedAt)
-          ? newest.createdAt
+        newestRun?.result === 'errored' &&
+        (!completedAt || newestRun.createdAt > completedAt)
+          ? newestRun.createdAt
           : (completedAt ?? newest?.createdAt);
       const neverObserved = lastObservedAt === undefined;
 

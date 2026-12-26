@@ -2664,8 +2664,10 @@ for this workspace) and `skip` otherwise. Both name `agentmonitors init --host c
 so no hint promises that a daemon starts automatically, and the daemon, session, pending-monitor and
 delivery remediations say to enable monitoring first.
 
-**Errored runs.** When the newest observation-history row is `errored` and later than the last
-completed observation, `last-observed` (and the source-health hint) use that row's time.
+**Errored runs.** When the newest observation run errored after the last completed observation,
+`last-observed` (and the source-health hint) use that run's time. The `errored` history rows that
+report lost or retained work (§6, "Which history rows each stage reads") are not runs and do not
+move it.
 
 After the monitor checks, `codex-workspace-hooks` checks installation and trust for the hook source. A failed `codex-workspace-hooks` check yields a non-zero exit even when a delivery route is usable. Transport and delivery checks follow it.
 
@@ -2728,7 +2730,7 @@ Ephemeral monitors get no source health yet, so a failing ephemeral `command-pol
 show here.
 
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
-`skip`, or `idle`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
+`skip`, `idle`, or `warn`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
 a check that legitimately does not apply right now, not a genuine problem, so an idle-only report
 never forces a non-zero exit. `lead-session` is `idle` (never `fail`) whenever no agent session is
 currently open for the workspace (e.g. right after the `setup-monitors` skill's manual-test recipe

@@ -254,14 +254,14 @@ const STATUS_GLYPH: Record<DoctorCheckStatus, string> = {
   idle: '◇',
 };
 
-/** Printed once, beside the verdict. `!` marks delivery transport problems. */
+/** Printed once, beside the verdict. `!` marks warnings and delivery problems. */
 const LEGEND =
   'Legend: ✓ passed  ✗ failed  ◇ idle or pending (not a failure)  ○ skipped  ! warning or delivery problem';
 
 /**
  * Monitors the verdict names because they may never fire: globs that match no
- * files, a command that looks like shell syntax, or a source (such as a failing
- * command) reporting a problem with its latest run.
+ * files, a command that looks like shell syntax, or a latest run that errored or
+ * in which the source (such as a failing command) reported a problem.
  */
 function monitorsThatMayNeverFire(
   report: MonitorDoctorReport,
@@ -272,7 +272,11 @@ function monitorsThatMayNeverFire(
     .flatMap((monitor) => {
       const reasons = [
         ...(staticWarnings.get(monitor.id) ?? []).map(({ reason }) => reason),
-        ...(monitor.sourceHealth ? [monitor.sourceHealth.message] : []),
+        ...(monitor.sourceHealth
+          ? [monitor.sourceHealth.message]
+          : monitor.observationError !== undefined
+            ? ['latest observation errored']
+            : []),
       ];
       return reasons.length > 0
         ? [`${monitor.id} (${reasons.join(', ')})`]
@@ -673,7 +677,7 @@ function buildChecks(
       checks.push({
         name,
         status: 'fail',
-        detail: `latest observation errored: ${monitor.observationError}  ${rollup}`,
+        detail: `${warning}latest observation errored: ${monitor.observationError}  ${rollup}`,
         remediation: sourceHealthRemediation(report, monitor),
       });
     } else if (monitor.sourceHealth) {

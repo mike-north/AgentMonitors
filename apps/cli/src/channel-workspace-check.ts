@@ -12,7 +12,7 @@ import {
   type TransportHeartbeat,
 } from './transport-heartbeat.js';
 
-/** A `doctor` check: the failing form, or the `idle` warning form. @internal */
+/** A `doctor` check: the failing form, or the `warn` form. @internal */
 export interface ChannelWorkspaceCheck {
   name: 'channel-workspace';
   status: 'fail' | 'warn';

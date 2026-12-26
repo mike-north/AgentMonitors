@@ -139,6 +139,20 @@ describe('verdict line', TIMEOUT, () => {
       'may never fire: missing (command failing on its last run)',
     );
   });
+
+  it('names a monitor of any source whose latest observation errored', () => {
+    const p = project();
+    execFileSync('git', ['init', '-b', 'main'], { cwd: p.root });
+    p.add(
+      'incoming',
+      "type: incoming-changes\n  paths: ['notes.txt']\n  branch: nope",
+    );
+    p.run('daemon', 'once');
+
+    expect(p.doctor().verdict).toContain(
+      'may never fire: incoming (latest observation errored)',
+    );
+  });
 });
 
 describe('a project that is not enabled', TIMEOUT, () => {
@@ -173,6 +187,16 @@ describe('a static warning on a monitor with another finding', TIMEOUT, () => {
 
     expect(check?.detail).toMatch(/^Warning: .*looks like shell syntax/);
     expect(check?.detail).toContain('command exited with status');
+  });
+
+  it('stays on the line that reports an errored run', () => {
+    const p = project();
+    p.add('piped', command(['agentmonitors-no-such-command', '|', 'wc']));
+    p.run('daemon', 'once');
+
+    expect(p.doctor().check('monitor:piped')?.detail).toMatch(
+      /^Warning: .*looks like shell syntax.*latest observation errored/,
+    );
   });
 
   it('stays on the never-observed line', () => {

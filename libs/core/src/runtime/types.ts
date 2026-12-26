@@ -653,8 +653,8 @@ export interface DoctorMonitorRollup {
   filePath?: string;
   /**
    * Timestamp of this monitor's latest observation run: the last completed
-   * observation tick, or the newest observation-history row when that run
-   * errored later (or nothing has completed). `undefined` when the monitor has
+   * observation tick, or a later run that errored (or, when nothing has
+   * completed, the newest observation-history row). `undefined` when the monitor has
    * never been observed.
    */
   lastObservedAt?: Date;
