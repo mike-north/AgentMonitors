@@ -89,6 +89,8 @@ function fixture(
     path.join(dir, 'MONITOR.md'),
     `---\nname: Held\nwatch:\n  type: cursor-source\n  interval: 1s\nurgency: ${urgency}\nbaseline-strategy: incremental\n${policy}---\nInstructions\n`,
   );
+  /** While `message` is set, every result also reports it as the run's failure. */
+  const run: { message?: string } = {};
   const source: ObservationSource = {
     name: 'cursor-source',
     stateful: true,
@@ -102,6 +104,7 @@ function fixture(
       return Promise.resolve({
         observations: batches[cursor]?.() ?? [],
         nextState: { cursor: cursor + 1 },
+        ...(run.message !== undefined ? { failure: run.message } : {}),
       });
     },
   };
@@ -127,6 +130,20 @@ function fixture(
     }),
   );
   return {
+    run,
+    newestHistoryRow: () =>
+      current.store.listObservationHistory({
+        monitorId: MONITOR_ID,
+        workspacePath: root,
+        limit: 1,
+      })[0],
+    drainedOnlyRows: () =>
+      current.store
+        .listObservationHistory({
+          monitorId: MONITOR_ID,
+          workspacePath: root,
+        })
+        .filter((row) => row.result === 'triggered'),
     /** Advance past the poll interval and run one tick. */
     async tick(ms = 2_000) {
       clockTime += ms;
@@ -616,14 +633,15 @@ describe('which spans supersede a debounce refusal (#575)', () => {
     await expectCleared(f);
   });
 
-  it('a newer sibling materialized directly, ahead of a later escalation flush, supersedes a refusal made with nothing held', async () => {
+  it('a newer sibling materialized directly, after flushing the held batch, supersedes a refusal made with nothing held', async () => {
     const f = fixture(
       '',
       [
         () => [],
         // With no authored notify, an escalated Bad is held by the default
         // high debounce and refused with nothing held. E2 is held, N (normal)
-        // materializes directly, and E3 flushes [E2, E3]. N is newer than Bad.
+        // flushes it and materializes directly after it (issue #883), and E3
+        // is held anew. N is newer than Bad.
         () => [
           {
             ...obs('Bad', { key: 'K', payload: bigint() }),
@@ -641,7 +659,63 @@ describe('which spans supersede a debounce refusal (#575)', () => {
     expect(span.erroredObservations).toEqual([
       { monitorId: MONITOR_ID, message: refusalText('Bad', 'debounce') },
     ]);
-    expect(f.eventSummaries()).toEqual(['N', 'E2', 'E3']);
+    expect(f.eventSummaries()).toEqual(['E2', 'N']);
+    await expectCleared(f);
+  });
+});
+
+describe('a failed run and outstanding keyless loss (002 §2, §15)', () => {
+  const keylessBad = () => obs('Bad', { key: null, payload: bigint() });
+
+  it('keeps a loss the failing span recorded after draining retries', async () => {
+    const f = fixture(policies.debounce, [
+      () => [obs('A')],
+      () => [],
+      () => [keylessBad()],
+    ]);
+    await f.tick();
+    f.exec(
+      `CREATE TRIGGER fail_a BEFORE INSERT ON monitor_events
+       BEGIN SELECT RAISE(ABORT, 'write failed'); END`,
+    );
+    await f.tick(30_000);
+    expect(f.pendingRetries()).toBe(1);
+    f.exec('DROP TRIGGER fail_a');
+
+    f.run.message = 'exit 3';
+    const tick = await f.tick(120_000);
+
+    expect(tick.emittedEventIds).toHaveLength(1);
+    expect(f.newestHistoryRow()).toMatchObject({
+      result: 'errored',
+      observationData: { error: 'exit 3', emitted: 1, notHeld: 1 },
+    });
+    expect(f.drainedOnlyRows()).toEqual([]);
+    expect(await f.doctorLoss()).toMatchObject({ count: 1 });
+  });
+
+  it('is superseded by a later failed run only when that run emitted', async () => {
+    const f = fixture(policies.debounce, [
+      () => [keylessBad()],
+      () => [],
+      () => [obs('B')],
+      () => [],
+    ]);
+    await f.tick();
+    f.run.message = 'exit 3';
+    await f.tick();
+    expect(f.newestHistoryRow()).toMatchObject({
+      result: 'errored',
+      observationData: { emitted: 0 },
+    });
+    expect(await f.doctorLoss()).toMatchObject({ count: 1 });
+
+    await f.tick();
+    await f.tick(30_000);
+    expect(f.newestHistoryRow()).toMatchObject({
+      result: 'errored',
+      observationData: { emitted: 1 },
+    });
     await expectCleared(f);
   });
 });

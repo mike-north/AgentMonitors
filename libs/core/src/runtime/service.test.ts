@@ -1,5 +1,6 @@
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -74,6 +75,92 @@ afterEach(() => {
 });
 
 describe('AgentMonitorRuntime', () => {
+  it("does not recreate a dormant session's removed hook state on a later tick (#852)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ended-hook-state-'));
+    tempDirs.push(root);
+    const monitors = createMonitorFile(root, 'quiet-source');
+    const runtime = createRuntime(path.join(root, 'agentmonitors.db'), {
+      name: 'quiet-source',
+      scopeSchema: { type: 'object' },
+      observe: () => Promise.resolve({ observations: [] }),
+    });
+    const ended = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'ended',
+        workspacePath: root,
+      }),
+    );
+    runtime.closeSession(ended.id);
+    rmSync(path.dirname(ended.hookStatePath), { recursive: true });
+
+    await runtime.tick(monitors, root);
+
+    expect(existsSync(ended.hookStatePath)).toBe(false);
+  });
+
+  it.each([
+    { damage: 'removed', recovers: true },
+    { damage: 'replaced by a file', recovers: false },
+  ])(
+    "keeps updating other sessions' hook state when one session's directory is $damage (#852)",
+    async ({ recovers }) => {
+      const root = mkdtempSync(path.join(tmpdir(), 'broken-hook-state-'));
+      tempDirs.push(root);
+      const monitors = createMonitorFile(
+        root,
+        'event-source',
+        'normal',
+        'Handle it.',
+        "  interval: '1s'\n",
+      );
+      let fire = false;
+      const runtime = createRuntime(path.join(root, 'agentmonitors.db'), {
+        name: 'event-source',
+        scopeSchema: { type: 'object' },
+        observe: () =>
+          Promise.resolve({
+            observations: fire ? [{ title: 'changed', objectKey: 'o' }] : [],
+          }),
+      });
+      const [sa, sb] = ['sa', 'sb'].map((hostSessionId) =>
+        runtime.openSession(
+          claudeCodeAdapter.createSessionInput({
+            hostSessionId,
+            workspacePath: root,
+          }),
+        ),
+      );
+      if (!sa || !sb) throw new Error('expected two sessions');
+      const saDir = path.dirname(sa.hookStatePath);
+      rmSync(saDir, { recursive: true });
+      if (!recovers) writeFileSync(saDir, 'in the way');
+      const warning = vi
+        .spyOn(process, 'emitWarning')
+        .mockImplementation(() => undefined);
+      fire = true;
+
+      await runtime.tick(monitors, root);
+
+      const unread = (file: string): number =>
+        (
+          JSON.parse(readFileSync(file, 'utf8')) as {
+            unread: { total: number };
+          }
+        ).unread.total;
+      expect(unread(sb.hookStatePath)).toBe(1);
+      if (recovers) expect(unread(sa.hookStatePath)).toBe(1);
+      else {
+        expect(warning).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `Hook state for session ${sa.id} was not refreshed`,
+          ),
+          'AgentMonitorsHookStateWarning',
+        );
+      }
+      warning.mockRestore();
+    },
+  );
+
   it('freezes wake permission on each materialized monitor event', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
@@ -4635,8 +4722,9 @@ Handle it.
       );
 
       // Tick 1: establish the baseline snapshot (one observation, no prior
-      // snapshot → no diff). This is the recipient's baseline.
+      // snapshot → no diff). Claiming it makes it the recipient's baseline.
       await runtime.tick(monitorsDir, rootDir);
+      runtime.claimDelivery(session.id, 'turn-interruptible');
       // The interval is 1s; advance past it so tick 2 is due.
       await new Promise((resolve) => setTimeout(resolve, 1_100));
       // Tick 2: deliver the 3-observation catch-up span in one shot.

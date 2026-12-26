@@ -41,7 +41,8 @@ export interface WorkspacePaths {
 
 /**
  * Resolve the XDG-aware data root every workspace/transport/socket derivation
- * shares: `XDG_DATA_HOME` when set, else `~/.local/share`.
+ * shares: `XDG_DATA_HOME` when set and not empty (XDG Base Directory), else
+ * `~/.local/share`.
  *
  * This is the CANONICAL definition — `daemon-ipc.ts`'s socket-base resolution
  * and `transport-heartbeat.ts`'s registry location both import this rather
@@ -62,7 +63,7 @@ export function resolveDataRootInfo(
   home: string = os.homedir(),
 ): DataRootResolution {
   const override = env['XDG_DATA_HOME'];
-  return override !== undefined
+  return override
     ? { path: override, source: 'env' }
     : { path: path.join(home, '.local', 'share'), source: 'default' };
 }

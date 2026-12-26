@@ -1026,6 +1026,34 @@ describe('packEventsUnderCap', () => {
     expect(packEventsUnderCap([], 's1')).toBe(0);
   });
 
+  // Issue #878: sizing every candidate count down from the whole backlog took
+  // longer than the Codex hook deadline, so nothing was ever claimed. Count the
+  // work instead of timing it: an event past what fits is never read.
+  it('sizes only what fits, however many events are pending', () => {
+    let reads = 0;
+    const read = new Set<number>();
+    const events = Array.from({ length: 5_000 }, (_, i) => ({
+      ...makeEvent(`mon-${String(i)}`, ''),
+      get body(): string {
+        read.add(i);
+        return 'Look at the changed source file and re-run its checks.';
+      },
+      get eventId(): string {
+        reads += 1;
+        return `evt-${String(i)}`;
+      },
+    }));
+
+    const count = packEventsUnderCap(events, 's1');
+
+    expect(count).toBeGreaterThan(1);
+    expect(count).toBeLessThan(100);
+    // Two sizing passes (with and without marker room), each stopping at the
+    // first event that does not fit.
+    expect(read.size).toBeLessThanOrEqual(count + 2);
+    expect(reads).toBeLessThanOrEqual(4 * (count + 2));
+  });
+
   it('returns the full count when every whole block fits under the cap', () => {
     const events = [
       makeEvent('mon-a', 'short body A'),

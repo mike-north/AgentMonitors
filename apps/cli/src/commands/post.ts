@@ -69,6 +69,17 @@ export const postCommand = new Command('post')
                 max: 100,
               });
         if (maxResurfaces?.ok === false) throw new Error(maxResurfaces.message);
+        // Core rejects these too, but its schema error is not readable here.
+        if (!options.requireAck) {
+          const unusable = [
+            ...(resurfaceAfterMs ? ['--resurface-after-ms'] : []),
+            ...(maxResurfaces ? ['--max-resurfaces'] : []),
+          ];
+          if (unusable.length > 0)
+            throw new Error(
+              `${unusable.join(' and ')} ${unusable.length > 1 ? 'require' : 'requires'} --require-ack.`,
+            );
+        }
         const socketPath =
           resolveManualDaemonSocketPath(options.socket) ?? resolveSocketPath();
         let workspacePath = options.workspace;

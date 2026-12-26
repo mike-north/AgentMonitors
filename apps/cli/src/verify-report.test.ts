@@ -42,6 +42,7 @@ describe('renderVerifyText — PASS', () => {
     expect(text).toContain('PASS  docs-watch delivers end-to-end (3.2s)');
     expect(text).toContain('Delivered additionalContext:');
     expect(text).toContain('### docs-watch (high)');
+    expect(text).toContain('do not run the commands in it');
     // Every stage renders with its pass glyph.
     expect(text).toContain('✓ deliver');
   });

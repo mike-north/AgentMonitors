@@ -1,5 +1,110 @@
 # @agentmonitors/source-file-fingerprint
 
+## 0.6.0
+
+### Minor Changes
+
+- 354cf6e: Failing `command-poll` commands are now visible. `monitor test` shows the exit status and output and exits non-zero when the command fails, `doctor` no longer passes a monitor whose command is failing, `validate` warns about shell syntax in the argv, and the default scaffold now runs `ls`, which works in any directory.
+- 6d19ec5: `validate`, `scan` and `doctor` no longer report success for monitors that cannot work: `scan` lists
+  everything `validate` rejects, `validate` accepts a single monitor folder, and a file-fingerprint
+  monitor matching no files is warned about. `init <name>`, `validate`, `scan` and `daemon once` say
+  when monitoring is not enabled for the project. The file-fingerprint source exports
+  `hasFileFingerprintMatches`.
+- 592fe03: The daemon runs file-fingerprint observations in killable helper processes that fail after 10 seconds without progress, so large trees that keep progressing are not cut off. Admission is keyed by each glob's base directory, so a stall under an absolute path does not block sibling monitors of the same workspace. Helpers also exit when their daemon dies without cleanup. A monitor whose globs reach a hung mount or a FIFO with no writer now records an errored observation and keeps its previous baseline, instead of delaying other workspaces or keeping the daemon from exiting. `@agentmonitors/source-file-fingerprint` exports `observeFileFingerprint()`, the source's observation with a progress callback.
+
+### Patch Changes
+
+- fbebde6: A dangling or looping symlink, a socket, a FIFO or a non-UTF-8 filename matched by a `file-fingerprint` glob no longer stops the monitor. A tracked path that can no longer be read as a file is reported as `deleted`. Permission errors still fail the observation.
+- a333d93: Use a top-level `cadence` block to configure an interval or cron for any source. Existing
+  `watch.interval` and legacy schedule settings continue to work.
+
+  The runtime coordinates acquisition across processes and tracks a separate cadence for each
+  source scope a monitor selects. Pull-driven watchers stop when their target is edited or removed.
+  Pull-driven plugins can declare `watchMode: 'pull'` to use the monitor's cadence. Existing push
+  plugins continue delivering events from `watch()` as they arrive and can declare `watchMode: 'push'`
+  explicitly. IANA timezone validation applies to every source that declares a `timezone` property.
+  On upgrade, older observation timestamps preserve the full first interval before the next source call.
+
+- 1c4677c: Restore source-specific observation intervals for monitors without an authored cadence. File,
+  command, and incoming-change monitors check every 30 seconds. API polls and
+  sources without a valid `defaultPollMs` use five minutes. Plugins can declare a finite, positive
+  default interval, which the runtime rounds up to whole milliseconds. An authored cadence takes
+  precedence, and `verify` uses the same interval as the runtime. `resolveMonitorCadence` retains its
+  single-argument signature. Call `resolveMonitorCadenceForSource` to include source metadata.
+
+  When `verify` attaches to a workspace daemon, it budgets for that daemon's effective monitor
+  interval and wake interval. Each phase keeps the earlier conservative budget as its minimum.
+
+- Updated dependencies [6ccf217]
+- Updated dependencies [fbebde6]
+- Updated dependencies [fbebde6]
+- Updated dependencies [d95bbb9]
+- Updated dependencies [94bdbe8]
+- Updated dependencies [fbebde6]
+- Updated dependencies [07ac70e]
+- Updated dependencies [e964ce0]
+- Updated dependencies [354cf6e]
+- Updated dependencies [fbebde6]
+- Updated dependencies [ccc02dc]
+- Updated dependencies [49d232b]
+- Updated dependencies [8e4d666]
+- Updated dependencies [69febbf]
+- Updated dependencies [e8c644c]
+- Updated dependencies [fbebde6]
+- Updated dependencies [e023a28]
+- Updated dependencies [2983eb9]
+- Updated dependencies [a35a733]
+- Updated dependencies [03b4d20]
+- Updated dependencies [258a26d]
+- Updated dependencies [f235e53]
+- Updated dependencies [4835da7]
+- Updated dependencies [0e1d8a2]
+- Updated dependencies [f354da1]
+- Updated dependencies [a9c4754]
+- Updated dependencies [bd540fe]
+- Updated dependencies [fbebde6]
+- Updated dependencies [71d6428]
+- Updated dependencies [88162f9]
+- Updated dependencies [fbebde6]
+- Updated dependencies [e990339]
+- Updated dependencies [d8b84f8]
+- Updated dependencies [53a532e]
+- Updated dependencies [fbebde6]
+- Updated dependencies [fbebde6]
+- Updated dependencies [30b9416]
+- Updated dependencies [a333d93]
+- Updated dependencies [2d023f5]
+- Updated dependencies [a35a733]
+- Updated dependencies [643286b]
+- Updated dependencies [a35a733]
+- Updated dependencies [7b978c6]
+- Updated dependencies [e375797]
+- Updated dependencies [53a532e]
+- Updated dependencies [4f5ec0d]
+- Updated dependencies [747d8e8]
+- Updated dependencies [5d9bc19]
+- Updated dependencies [8b74209]
+- Updated dependencies [87ee701]
+- Updated dependencies [afc9a6f]
+- Updated dependencies [8c2e8b1]
+- Updated dependencies [fbebde6]
+- Updated dependencies [fbebde6]
+- Updated dependencies [1c89cb9]
+- Updated dependencies [1dba02c]
+- Updated dependencies [1c4677c]
+- Updated dependencies [a35a733]
+- Updated dependencies [fc877a5]
+- Updated dependencies [cdbae7e]
+- Updated dependencies [fbebde6]
+- Updated dependencies [0558f3d]
+- Updated dependencies [e840d56]
+- Updated dependencies [fbebde6]
+- Updated dependencies [57d97bd]
+- Updated dependencies [921a16e]
+- Updated dependencies [49e54f1]
+- Updated dependencies [f78b887]
+  - @agentmonitors/core@0.17.0
+
 ## 0.5.2
 
 ### Patch Changes

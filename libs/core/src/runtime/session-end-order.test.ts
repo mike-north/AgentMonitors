@@ -5,6 +5,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDb } from '../storage/db.js';
+import { restoreVersionSevenDatabase } from '../storage/fixtures/unversioned-database.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
@@ -148,8 +149,9 @@ describe('session registration and end are judged by the daemon', () => {
     const session = first.openSession(input);
     first.closeSession(session.id, new Date(5_000));
     const raw = new Database(file);
+    restoreVersionSevenDatabase(raw);
     raw.exec(`
-      UPDATE agent_sessions SET dormant_at = 5000;
+      UPDATE agent_sessions SET dormant_at = 5;
       ALTER TABLE agent_sessions DROP COLUMN registered_at;
       ALTER TABLE agent_sessions DROP COLUMN closed_at;
       ALTER TABLE agent_sessions DROP COLUMN host_process_kind;
@@ -166,6 +168,10 @@ describe('session registration and end are judged by the daemon', () => {
     store.touchSession(session.id);
     expect(store.getSessionById(session.id).status).toBe('dormant');
     expect(store.getSessionById(session.id).endedAt).toEqual(new Date(5_000));
+    // A registration that predates the end leaves it in force.
+    expect(
+      store.openSession({ ...input, registeredAt: new Date(4_000) }).status,
+    ).toBe('dormant');
     // A genuine resume registers after the end and still reopens it.
     const resumed = store.openSession({
       ...input,

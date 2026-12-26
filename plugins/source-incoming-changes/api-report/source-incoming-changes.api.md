@@ -17,6 +17,7 @@ export function mapStatusToChangeKind(status: string): 'created' | 'modified' | 
 export interface Observation {
     body?: string;
     changeKind?: ChangeKind;
+    health?: 'failing' | 'recovered';
     objectKey?: string;
     payload?: unknown;
     queryScope?: Record<string, string | string[]>;
@@ -49,6 +50,7 @@ export interface ObservationExecution {
 // @public
 export interface ObservationResult {
     execution?: ObservationExecution;
+    failure?: string;
     nextState?: unknown;
     observations: Observation[];
     outcome?: 'rebaselined' | 'no-files-matched';

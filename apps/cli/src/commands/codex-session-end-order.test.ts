@@ -1,5 +1,5 @@
 /** Detached registration must respect end markers and later same-ID resumes. */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -60,6 +60,7 @@ import {
 } from '../runtime-client.js';
 import { runSessionEndAction, runSessionStartAction } from './session.js';
 import { readCodexSessionEndMarker } from '../codex-session-end-marker.js';
+import { runCodexHook } from '../codex-hook-deadline.js';
 import * as lifecycleLock from '../codex-session-lock.js';
 
 let workspace: string;
@@ -237,6 +238,25 @@ describe('Codex session end ordering', () => {
       spy.mockRestore();
     }
     expect(active).toBe(true);
+  });
+
+  // Issue #879: a hook killed while holding the lock leaves it behind. Waiting
+  // for it twice used up the deadline before the session was registered.
+  it('registers within the hook deadline despite an orphaned lock', async () => {
+    delete process.env['AGENTMONITORS_CODEX_REGISTER_BACKGROUND'];
+    const orphan = lifecycleLock.codexSessionLockPath(workspace, 'same-id');
+    mkdirSync(orphan, { recursive: true });
+    vi.mocked(daemonAvailable).mockResolvedValue(true);
+    vi.mocked(reserveDeliveryClient).mockResolvedValue(null);
+    vi.mocked(readHookPayload).mockResolvedValue(input('SessionStart'));
+
+    await runCodexHook(() => runSessionStartAction('codex'));
+
+    expect(active).toBe(true);
+    // The recap is reserved only after registration completed in time.
+    expect(reserveDeliveryClient).toHaveBeenCalled();
+    // A hook that does not own the lock never removes it.
+    expect(existsSync(orphan)).toBe(true);
   });
 
   it('still records an end and closes the row when locking fails', async () => {

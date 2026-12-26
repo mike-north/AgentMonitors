@@ -17,6 +17,10 @@ is authoritative; this page is a quick index, not the contract.
   within a scanned tree. [001 §2, §4](./001-monitor-definition.md). (SP1, SP2)
 - **Monitors root** — The single directory a scan/tick/validate operates over. No implicit
   multi-root merge is defined. [001 §6](./001-monitor-definition.md). (AP5)
+- **Project monitor** — A monitor defined in a project's own `.claude/monitors/`.
+- **User-level monitor (target)** — A monitor defined once in `~/.claude/monitors/` that runs in every
+  enabled project, with its own state in each. Its id starts with `user:`.
+  [001 §6.1](./001-monitor-definition.md), [002 §2.9](./002-runtime-delivery.md).
 - **Scope** — The source-specific configuration object in a monitor's frontmatter. Its valid
   shape is defined by the selected source's `scopeSchema`. [001 §3](./001-monitor-definition.md).
 - **Urgency** — One of `low`, `normal`, `high`. All three are first-class and affect default

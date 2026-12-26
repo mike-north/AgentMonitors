@@ -99,6 +99,10 @@ function writeMonitor(
     `---\n${frontmatter}\n---\nWhen this changes, review it.\n`,
     'utf-8',
   );
+  // verify refuses a workspace that was never enabled (issue #852).
+  const local = path.join(workspace, '.claude', 'agentmonitors.local.md');
+  if (!existsSync(local))
+    writeFileSync(local, '---\nenabled: true\n---\n', 'utf-8');
 }
 
 /** Files matching the auto-trigger scratch name (must be gone after cleanup). */
@@ -300,6 +304,91 @@ describe('agentmonitors verify', () => {
     },
     30_000,
   );
+
+  it('FAILs in a workspace that was never enabled, names `init --enable-only`, and passes once enabled (#852)', () => {
+    const ws = mkdtempSync(path.join(tempDir, 'never-enabled-'));
+    const init = run(['init', 'cfg', '--glob', 'tsconfig.json'], ws);
+    expect(init.exitCode, init.stderr).toBe(0);
+
+    const refused = run(['verify', 'cfg', '--format', 'json'], ws);
+    expect(refused.exitCode, refused.stdout).toBe(1);
+    const report = JSON.parse(refused.stdout) as {
+      ok: boolean;
+      failure: { kind: string; message: string };
+      stages: { name: string; status: string }[];
+    };
+    expect(report.ok).toBe(false);
+    expect(report.failure.kind).toBe('setup');
+    expect(report.failure.message).toContain(
+      'agentmonitors init --enable-only',
+    );
+    expect(report.stages).toMatchObject([{ name: 'enabled', status: 'fail' }]);
+    expect(existsSync(path.join(ws, 'tsconfig.json'))).toBe(false);
+    expect(existsSync(path.join(ws, '.agentmonitors'))).toBe(false);
+
+    expect(run(['init', '--enable-only'], ws).exitCode).toBe(0);
+    const passed = run(['verify', 'cfg'], ws);
+    expect(passed.exitCode, passed.stdout).toBe(0);
+    expect(passed.stdout).toContain('PASS  cfg delivers end-to-end');
+  }, 90_000);
+
+  it.each([
+    { urgency: 'normal', turn: /Monitored changes are pending/ },
+    { urgency: 'low', turn: null },
+  ])(
+    'states what it proved and what an ordinary turn delivers for $urgency urgency, then removes what it created (#852)',
+    ({ urgency, turn }) => {
+      const ws = mkdtempSync(path.join(tempDir, `turn-${urgency}-`));
+      // A wildcard prefix directory that does not exist yet: verify creates it
+      // and its parent for the scratch file.
+      writeMonitor(
+        ws,
+        'm',
+        `name: M\nwatch:\n  type: file-fingerprint\n  globs:\n    - 'nomatch/deeper/*.txt'\n  interval: '1s'\nurgency: ${urgency}`,
+      );
+
+      const result = run(
+        ['verify', 'm', '--workspace', ws, '--format', 'json'],
+        ws,
+      );
+      expect(result.exitCode, result.stdout).toBe(0);
+      const report = JSON.parse(result.stdout) as {
+        provenLifecycle: string;
+        ordinaryTurnContext: string | null;
+        additionalContext: string;
+        sampleNotice: string;
+      };
+      expect(report.provenLifecycle).toBe('post-compact');
+      if (turn) expect(report.ordinaryTurnContext).toMatch(turn);
+      else expect(report.ordinaryTurnContext).toBeNull();
+      // The turn claim did not consume the recap.
+      expect(report.additionalContext).toContain('review it');
+      expect(report.sampleNotice).toContain('do not run');
+      expect(existsSync(path.join(ws, 'nomatch'))).toBe(false);
+      expect(existsSync(path.join(ws, '.agentmonitors'))).toBe(false);
+    },
+    60_000,
+  );
+
+  it('removes only its own directories, keeping those that existed (#852)', () => {
+    const ws = mkdtempSync(path.join(tempDir, 'keep-dirs-'));
+    const other = path.join(ws, '.agentmonitors', 'sessions', 'someone-else');
+    mkdirSync(other, { recursive: true });
+    mkdirSync(path.join(ws, 'logs'));
+    writeMonitor(
+      ws,
+      'm',
+      `name: M\nwatch:\n  type: file-fingerprint\n  globs:\n    - 'logs/*.txt'\n  interval: '1s'\nurgency: normal`,
+    );
+
+    const result = run(['verify', 'm', '--workspace', ws], ws);
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(result.stdout).toContain('Proved: post-compact delivery');
+    expect(result.stdout).toContain('An ordinary turn (UserPromptSubmit)');
+    expect(result.stdout).toContain('do not run the commands in it');
+    expect(readdirSync(path.join(ws, 'logs'))).toEqual([]);
+    expect(readdirSync(path.dirname(other))).toEqual(['someone-else']);
+  }, 60_000);
 
   it('FAILs with the observe stage when the trigger changes nothing observable (no-change)', () => {
     const ws = path.join(tempDir, 'nochange');
@@ -1195,6 +1284,10 @@ globalThis.setTimeout = (callback, ms, ...args) =>
           await delay(400);
         }
         expect(realDelivered).toBe(true);
+        // The later ticks did not bring back the verify session's hook state.
+        expect(
+          readdirSync(path.join(ws, '.agentmonitors', 'sessions')),
+        ).toEqual(['user-session']);
 
         // The run owned its artifact durably and requested its cleanup (#562):
         // exactly one record, keyed by the run token the scratch name carries.
@@ -1305,6 +1398,13 @@ globalThis.setTimeout = (callback, ms, ...args) =>
           if (rejectsKey) {
             client.end(
               `${JSON.stringify({ id: request.id, error: 'objectKey must be a verify scratch path' })}\n`,
+            );
+            return;
+          }
+          // Nor does it say that it leaves a removed hook-state directory alone.
+          if (request.method === 'ping') {
+            client.end(
+              `${JSON.stringify({ id: request.id, result: { ok: true, protocol: 1 } })}\n`,
             );
             return;
           }
@@ -1424,6 +1524,12 @@ globalThis.setTimeout = (callback, ms, ...args) =>
         // The run did ask for ownership and was refused.
         expect(refusedMethods).toEqual(['verifyArtifacts.register']);
         expect(scratchFiles(ws)).toHaveLength(0);
+        // Its ticks would fail if the directory vanished, so it stays (#852).
+        expect(
+          readdirSync(path.join(ws, '.agentmonitors', 'sessions')).filter(
+            (name) => name.startsWith('agentmonitors-verify-'),
+          ),
+        ).toHaveLength(1);
 
         const afterVerify = await runWsAsync(
           ['events', 'list', '--session', sessionId, '--format', 'json'],
@@ -1458,6 +1564,121 @@ globalThis.setTimeout = (callback, ms, ...args) =>
     },
     90_000,
   );
+
+  it('keeps the session directory when closing it fails, and passes without the ordinary-turn sample (#852)', async () => {
+    const ws = mkdtempSync(path.join(tempDir, 'close-fails-'));
+    const socketDir = mkdtempSync(path.join(tmpdir(), 'amc-'));
+    const daemonSocket = path.join(socketDir, 'd.sock');
+    const daemonEnv: Record<string, string> = {
+      ...(Object.fromEntries(
+        Object.entries(process.env).filter(([, value]) => value !== undefined),
+      ) as Record<string, string>),
+      AGENTMONITORS_SOCKET: daemonSocket,
+      AGENTMONITORS_DB: path.join(socketDir, 'verify.db'),
+    };
+    const env = {
+      ...daemonEnv,
+      AGENTMONITORS_SOCKET: path.join(socketDir, 'r.sock'),
+    };
+    const failed: string[] = [];
+    const relay = net.createServer((client) => {
+      let pending = '';
+      client.on('error', () => undefined);
+      client.on('data', (chunk) => {
+        pending += chunk.toString('utf-8');
+        const newline = pending.indexOf('\n');
+        if (newline === -1) return;
+        const line = pending.slice(0, newline + 1);
+        client.removeAllListeners('data');
+        const request = JSON.parse(line) as {
+          id: string;
+          method: string;
+          params?: { lifecycle?: string };
+        };
+        if (
+          request.method === 'session.close' ||
+          (request.method === 'hook.reserve' &&
+            request.params?.lifecycle === 'turn-interruptible')
+        ) {
+          failed.push(request.method);
+          client.end(
+            `${JSON.stringify({ id: request.id, error: 'injected failure' })}\n`,
+          );
+          return;
+        }
+        const upstream = net.createConnection(daemonSocket);
+        upstream.on('error', () => client.destroy());
+        upstream.on('connect', () => upstream.write(line));
+        upstream.pipe(client);
+      });
+    });
+    await new Promise<void>((resolve) =>
+      relay.listen(env.AGENTMONITORS_SOCKET, resolve),
+    );
+    writeMonitor(
+      ws,
+      'm',
+      `name: M\nwatch:\n  type: file-fingerprint\n  globs:\n    - '*.txt'\n  interval: '1s'\nurgency: normal`,
+    );
+    const daemon = spawn(
+      CLI[0],
+      [
+        CLI[1],
+        'daemon',
+        'run',
+        path.join(ws, '.claude', 'monitors'),
+        '--workspace',
+        ws,
+        '--poll-ms',
+        '500',
+        '--reap-after-ms',
+        '0',
+      ],
+      { cwd: ws, env: daemonEnv, stdio: 'ignore' },
+    );
+    try {
+      const bootDeadline = Date.now() + 15_000;
+      while (
+        runWs(['daemon', 'status'], ws, daemonEnv).exitCode !== 0 &&
+        Date.now() < bootDeadline
+      ) {
+        await delay(100);
+      }
+
+      const result = await runWsAsync(
+        [
+          'verify',
+          'm',
+          '--use-workspace-daemon',
+          '--workspace',
+          ws,
+          '--format',
+          'json',
+        ],
+        ws,
+        env,
+      );
+
+      expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
+      expect(failed).toEqual(['hook.reserve', 'session.close']);
+      const report = JSON.parse(result.stdout) as {
+        ordinaryTurnContext: string | null;
+        stages: { name: string; detail: string }[];
+      };
+      expect(report.ordinaryTurnContext).toBeNull();
+      expect(report.stages.at(-1)?.detail).toContain(
+        'ordinary-turn sample not captured',
+      );
+      expect(
+        readdirSync(path.join(ws, '.agentmonitors', 'sessions')),
+      ).toHaveLength(1);
+    } finally {
+      runWs(['daemon', 'stop'], ws, daemonEnv);
+      if (daemon.exitCode === null) daemon.kill('SIGKILL');
+      await new Promise<void>((resolve) => relay.close(() => resolve()));
+      rmSync(socketDir, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   it('keeps a real daemon observation recorded before the trigger command finishes', async () => {
     const ws = mkdtempSync(path.join(tempDir, 'boundary-'));

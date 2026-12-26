@@ -16,6 +16,12 @@ per-session state. Bugs here outrank everything else in review.
 - **Released shapes must still open.** `storage/db.released-shapes.test.ts` rebuilds the table
   layouts that released versions wrote, with rows in them. A change that alters an existing table
   extends those fixtures and proves the old rows survive.
+- **Keep the write fence.** Migration 8 puts `fence_*` triggers on the tables that lock-unsafe
+  releases write ([002 §3.2](../../../../docs/specs/002-runtime-delivery.md)). Dropping a table
+  drops its triggers, so a migration that rebuilds one must recreate them. The empty `inbox_items`
+  is there for the same reason: without it, those releases create an unfenced one.
+- **Never open the database file yourself.** Closing any descriptor on it releases every POSIX
+  lock this process holds, including SQLite's. That covers reads, copies, hashes and mode changes.
 - **Permissions are part of the contract.** Database files are created and tightened to the
   local trust boundary in [002 §3.1](../../../../docs/specs/002-runtime-delivery.md).
   `db-permissions.test.ts` covers it; do not open a database by a path that bypasses `createDb`.
