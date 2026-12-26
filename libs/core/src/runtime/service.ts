@@ -960,6 +960,10 @@ function boundCurrentValue(
  * per-monitor helper `evaluateMonitorOnTick`, mirroring the four arrays a
  * {@link RuntimeTickResult} is built from.
  */
+function epochMinute(ms: number): number {
+  return Math.floor(ms / schedulingDefaults.scheduleTickMs);
+}
+
 interface TickAccumulator {
   evaluated: string[];
   emittedEventIds: string[];
@@ -5967,7 +5971,14 @@ export class AgentMonitorRuntime {
     const current = this.admission.availablePollPolicy(scope);
     if (!current || resuming) {
       const watched = this.admission.hasWatch(scope);
-      if (watched || this.admission.hasPollInFlight(scope))
+      const pollStart = this.admission.openPollStart(scope);
+      // A poll that began in this minute decides the minute's rollup window when
+      // it returns, so its result joins that window (002 §4.4).
+      const pollOwnsWindow =
+        monitor.frontmatter.notify?.strategy === 'rollup' &&
+        pollStart !== undefined &&
+        epochMinute(pollStart.getTime()) === epochMinute(now.getTime());
+      if (watched || (pollStart !== undefined && !pollOwnsWindow))
         await this.flushMonitorDeadline(
           monitor,
           scope,
@@ -6053,6 +6064,7 @@ export class AgentMonitorRuntime {
     let acquiredAtMs: number;
     try {
       now = attempt.now;
+      this.admission.startPoll(scope, identity, now);
       if (!acc.evaluated.includes(monitor.id)) acc.evaluated.push(monitor.id);
       observationResult = await attempt.result;
       acquiredAtMs = Date.now();
@@ -8391,14 +8403,23 @@ export class AgentMonitorRuntime {
     // timestamp within the matching minute, so we compare the current
     // epoch-minute to `rollupLastFiredMinute` to prevent a second flush
     // within the same minute when ticks are sub-minute.
-    const currentMinute = Math.floor(observedAt.getTime() / 60_000);
+    const currentMinute = epochMinute(observedAt.getTime());
     const windowFires =
       cronMatchesDate(notify.window, observedAt, notify.timezone ?? 'UTC') &&
       nextState.rollupLastFiredMinute !== currentMinute;
 
     if (windowFires) {
-      // Record the minute we fired so a same-minute tick does not re-flush.
-      nextState.rollupLastFiredMinute = currentMinute;
+      // Record the minute we fired so a same-minute tick does not re-flush. A
+      // slow poll can return after a later minute fired; keep that marker, or
+      // the later minute fires twice. A marker ahead of the clock itself is a
+      // step back instead, and is replaced (002 §2.1).
+      const lastFired = nextState.rollupLastFiredMinute;
+      if (
+        lastFired === undefined ||
+        lastFired < currentMinute ||
+        lastFired > epochMinute(Date.now())
+      )
+        nextState.rollupLastFiredMinute = currentMinute;
     }
 
     // 3. Flush iff the window fires AND the batch is non-empty; an empty window

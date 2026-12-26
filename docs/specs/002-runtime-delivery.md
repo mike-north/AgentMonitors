@@ -1085,12 +1085,14 @@ A monitor that waits on its source **MUST NOT** hold up the others (issue #884):
 - Events are exposed to sessions when their own monitor's evaluation ends, not when the tick ends.
 - Ticks can overlap (§10.2). A later tick **MUST NOT** call a source whose previous call in the same
   process has not returned. It still checks that monitor's held work: a debounce deadline or rollup
-  window that comes due during the call is flushed on time (§2.6). A forced tick (§10.1) does not
+  window that comes due during the call is flushed on time (§2.6). The exception is a rollup window in
+  the minute the call began: the call's own result decides that window, so it is part of the
+  delivery (§4.4). A result that returns after a later minute fired does not reopen that minute. A forced tick (§10.1) does not
   release a debounce batch early while the call is open.
 
 For example, two commands hang until their 30-second timeout beside a `* * * * *` monitor. The cron
 monitor runs in every minute. If eight or more monitors hang at once, a monitor behind them waits for a
-free slot or for the next tick. Verified by `runtime/independent-admission.test.ts`.
+free slot or for the next tick, and can miss a cron minute or rollup window that closes first. Verified by `runtime/independent-admission.test.ts`.
 
 #### Clock steps back (_current_)
 

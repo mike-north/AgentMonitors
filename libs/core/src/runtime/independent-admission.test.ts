@@ -186,6 +186,54 @@ describe('independent monitor admission', () => {
     expect(titles().sort()).toEqual(['digest', 'digest', 'late']);
   });
 
+  it('keeps the window for a poll that began in its minute', async () => {
+    define(
+      'digest',
+      'cadence:\n  cron: "0 9 * * *"\n  timezone: UTC\nnotify:\n  strategy: rollup\n  window: "0 9 * * *"\n  timezone: UTC\n',
+    );
+    const { hold, tick, titles, calls } = open();
+    at('09:00:05');
+    const slow = hold('digest');
+    const polling = tick();
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(1);
+    });
+    at('09:00:25');
+    await tick();
+    at('09:00:45');
+    slow.resolve(changed('today'));
+    expect((await polling).emittedEventIds).toHaveLength(1);
+    expect(titles()).toEqual(['today']);
+  });
+
+  it('fires a minute once when a poll from an earlier minute returns after it', async () => {
+    define(
+      'digest',
+      'notify:\n  strategy: rollup\n  window: "* * * * *"\n  timezone: UTC\n',
+    );
+    const { hold, tick, titles, calls } = open();
+    at('08:59:50');
+    const slow = hold('digest');
+    const polling = tick();
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(1);
+    });
+    at('09:00:10');
+    await tick();
+    at('09:00:20');
+    slow.resolve(changed('late'));
+    await polling;
+    expect(titles()).toEqual(['late']);
+
+    // Minute 09:00 has fired, so this result waits for 09:01.
+    at('09:00:30');
+    await tick();
+    expect(titles()).toEqual(['late']);
+    at('09:01:00');
+    await tick();
+    expect(titles().sort()).toEqual(['digest', 'digest', 'late']);
+  });
+
   it('settles held work on time during a slow poll, but a forced tick does not release it', async () => {
     define('batch', 'notify:\n  strategy: debounce\n  settle-for: 1m\n');
     const { hold, tick, titles, calls } = open();
