@@ -95,7 +95,7 @@ it('workspace regeneration restores stale reports and preserves published declar
         }
       }
     }
-    expect(reports.size).toBe(6);
+    expect(reports.size).toBe(7);
     const staleReport =
       'plugins/source-schedule/api-report/source-schedule.api.md';
     expect(reports.has(staleReport)).toBe(true);

@@ -12,6 +12,7 @@ export const REPO_ROOT = process.cwd();
 // imports this list to validate its own `plugins/source-*` coverage against
 // it, so a new bundled source can never silently ship untested (issue #264).
 export const PACKAGE_DIRS = [
+  'libs/events',
   'libs/core',
   'plugins/source-api-poll',
   'plugins/source-command-poll',

@@ -197,6 +197,7 @@ Setup, commands, the pre-push gate and release steps are in [CONTRIBUTING.md](CO
 | Package                           | Name                                     | Purpose                                          |
 | --------------------------------- | ---------------------------------------- | ------------------------------------------------ |
 | `libs/core`                       | `@agentmonitors/core`                    | Host-agnostic engine: parsing, runtime, delivery |
+| `libs/events`                     | `@agentmonitors/events`                  | Durable event log and reactions, usable alone    |
 | `apps/cli`                        | `@agentmonitors/cli` (`agentmonitors`)   | Command surface + the daemon and its IPC         |
 | `plugins/source-file-fingerprint` | `@agentmonitors/source-file-fingerprint` | File change-detection source                     |
 | `plugins/source-api-poll`         | `@agentmonitors/source-api-poll`         | HTTP polling source                              |

@@ -13,6 +13,7 @@ on:
       - '**/tsup.config.ts'
       # Existing dev imports can become bundled without a manifest change.
       - 'libs/core/**'
+      - 'libs/events/**'
       - 'plugins/source-*/**'
       - 'apps/cli/**'
       - 'scripts/publish-release-packages.mjs'
@@ -29,6 +30,7 @@ on:
       - '**/tsup.config.ts'
       # Existing dev imports can become bundled without a manifest change.
       - 'libs/core/**'
+      - 'libs/events/**'
       - 'plugins/source-*/**'
       - 'apps/cli/**'
       - 'scripts/publish-release-packages.mjs'
