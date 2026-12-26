@@ -1830,17 +1830,21 @@ export class RuntimeStore {
         baselineContent: string;
     }): void;
     // @internal
+    attemptMaterializationRetry(id: string, render: (retry: MaterializationRetryRecord) => {
+        event: Omit<MonitorEventRecord, 'id'>;
+        baseline?: {
+            previousContent: string | null;
+        };
+    }, options?: {
+        restrictToSessionId?: string;
+        now?: Date;
+    }): MonitorEventRecord | undefined;
+    // @internal
     claimPostOffers(sessionId: string, eventIds: string[], lifecycle: string, reservedAtMs: number): boolean;
     closeSession(sessionId: string, options?: {
         expired?: boolean;
     }): AgentSessionRecord;
     collapseNetForClaim(sessionId: string, candidates: MonitorEventRecord[], renderedDiffs?: ReadonlyMap<string, string | null>): MonitorEventRecord[];
-    // @internal
-    completeMaterializationRetry(id: string, input: Omit<MonitorEventRecord, 'id'>, baseline?: {
-        previousContent: string | null;
-    }, options?: {
-        restrictToSessionId?: string;
-    }): MonitorEventRecord;
     // @internal
     deliveryDiffs(sessionId: string, candidates: MonitorEventRecord[]): Map<string, string | null>;
     // @internal
@@ -1913,7 +1917,6 @@ export class RuntimeStore {
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     markClaimed(sessionId: string, eventIds: string[], lifecycle: string): void;
-    markMaterializationRetryFailed(id: string, error: string, now?: Date): MaterializationRetryRecord;
     // @internal
     materializationRetryCapacity(monitorId: string, workspacePath: string | null): {
         records: number;
@@ -1941,7 +1944,6 @@ export class RuntimeStore {
     purgeExpiredObjectSuppressions(now: Date): void;
     reapEphemeralMonitor(id: string): void;
     reapEphemeralMonitorsForSession(sessionId: string): string[];
-    rearmMaterializationRetry(id: string, now?: Date): MaterializationRetryRecord;
     // @internal
     rearmTerminalMaterializationRetry(id: string, route: {
         monitorId: string;

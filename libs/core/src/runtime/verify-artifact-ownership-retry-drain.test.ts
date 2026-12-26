@@ -10,9 +10,9 @@
  * Every case uses a real runtime over an on-disk SQLite database. Write
  * failures are real SQLite triggers on `monitor_events`, which leave the
  * observation in the retry outbox exactly as a production failure does; a
- * trigger on `materialization_retry_outbox` makes the drop itself fail.
+ * trigger on the events package's queue makes the drop itself fail.
  *
- * @see ../../../../docs/specs/002-runtime-delivery.md §2.7, §2.8, §15 `materialization_retry_outbox`
+ * @see ../../../../docs/specs/002-runtime-delivery.md §2.7, §2.8, §15 "Retained observations"
  * @see https://www.sqlite.org/lang_createtrigger.html#raise
  */
 import { mkdirSync } from 'node:fs';
@@ -30,6 +30,8 @@ import {
   stubClock,
   writeArtifactMonitor,
   type PollFixture,
+  retainedRows,
+  failRetainedRemoval,
 } from './retry-fixture.test-support.js';
 import { AgentMonitorRuntime } from './service.js';
 import { MATERIALIZATION_RETRY_DELAYS_MS } from './types.js';
@@ -44,14 +46,7 @@ function scratchKey(root: string, run: string): string {
 }
 
 function retryCount(client: BetterSQLiteClient): number {
-  return (
-    client
-      .prepare<
-        [],
-        { n: number }
-      >('SELECT count(*) AS n FROM materialization_retry_outbox')
-      .get()?.n ?? 0
-  );
+  return retainedRows(client).length;
 }
 
 function erroredHistoryCount(client: BetterSQLiteClient): number {
@@ -88,17 +83,6 @@ function failSummary(client: BetterSQLiteClient, summary: string): void {
 
 function repair(client: BetterSQLiteClient, summary: string): void {
   client.exec(`DROP TRIGGER fail_${summary}`);
-}
-
-/** Make every removal of a retained retry row fail, as a storage fault would. */
-function failOutboxDelete(client: BetterSQLiteClient): void {
-  client.exec(`CREATE TRIGGER fail_outbox_delete
-    BEFORE DELETE ON materialization_retry_outbox BEGIN
-    SELECT RAISE(ABORT, 'outbox delete failed'); END;`);
-}
-
-function repairOutboxDelete(client: BetterSQLiteClient): void {
-  client.exec('DROP TRIGGER fail_outbox_delete');
 }
 
 function openSession(
@@ -260,7 +244,7 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
     // the outbox row fails: the discard itself cannot commit.
     f.runtime.requestVerifyArtifactCleanup({ runId: RUN });
     repair(f.client, 'S');
-    failOutboxDelete(f.client);
+    const repairRemoval = failRetainedRemoval(f.client, 'outbox delete failed');
     const erroredBefore = erroredHistoryCount(f.client);
     clock.advance(2_000);
     const result = await f.runtime.tick(f.monitorsDir, f.root);
@@ -280,7 +264,7 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
     expect(eventSummaries(f.client, MONITOR_ID)).toEqual([]);
 
     // Once the fault clears, the next drain discards it and newer input follows.
-    repairOutboxDelete(f.client);
+    repairRemoval();
     clock.advance(2_000);
     await f.runtime.tick(f.monitorsDir, f.root);
     expect(retryCount(f.client)).toBe(0);
@@ -305,10 +289,7 @@ describe('the tick drain drops retained work for a retired verify artifact', () 
     // L completes; removing S's row fails, so S's discard cannot commit.
     f.runtime.requestVerifyArtifactCleanup({ runId: RUN });
     repair(f.client, 'L');
-    f.client.exec(`CREATE TRIGGER fail_s_delete
-      BEFORE DELETE ON materialization_retry_outbox
-      WHEN json_extract(OLD.envelope, '$.observation.summary') = 'S' BEGIN
-      SELECT RAISE(ABORT, 'outbox delete failed'); END;`);
+    failRetainedRemoval(f.client, 'outbox delete failed', 'S');
     const before = f.runtime.listObservationHistory({ monitorId: MONITOR_ID });
     clock.advance(2_000);
     await f.runtime.tick(f.monitorsDir, f.root);
@@ -487,15 +468,15 @@ describe('retry completion re-checks authority under the writer lock', () => {
       new SourceRegistry(),
       [claudeCodeAdapter],
     );
-    const complete = f.store.completeMaterializationRetry.bind(f.store);
+    const attempt = f.store.attemptMaterializationRetry.bind(f.store);
     let interleaved = false;
-    vi.spyOn(f.store, 'completeMaterializationRetry').mockImplementation(
+    vi.spyOn(f.store, 'attemptMaterializationRetry').mockImplementation(
       (...args) => {
         if (!interleaved) {
           interleaved = true;
           otherWriter.requestVerifyArtifactCleanup({ runId: RUN });
         }
-        return complete(...args);
+        return attempt(...args);
       },
     );
     clock.advance(2_000);

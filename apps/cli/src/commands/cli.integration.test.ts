@@ -68,6 +68,7 @@ import {
   SourceRegistry,
   type StoredObservationEnvelope,
 } from '@agentmonitors/core';
+import { failRetry } from '../retry.test-support.js';
 
 /**
  * Default-lookup cases must bind inside their own data root, rather than the
@@ -5967,7 +5968,8 @@ Handle it.
     if (!record) throw new Error('retry seed was not inserted');
     if (terminal) {
       for (let attempt = 0; attempt < 5; attempt += 1) {
-        record = store.markMaterializationRetryFailed(
+        record = failRetry(
+          store,
           record.id,
           `${monitorId}\u001b terminal failure`,
           new Date(observedAt.getTime() + (attempt + 1) * 60_000),

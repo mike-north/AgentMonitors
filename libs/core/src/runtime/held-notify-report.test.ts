@@ -23,6 +23,7 @@ import {
   describeHeldNotifyWork,
   heldNotifyStage,
 } from './held-notify-diagnosis.js';
+import { failMaterializationRetry } from './retry-fixture.test-support.js';
 
 // Compare database images with `Buffer#equals`, not `toEqual`: Vitest walks a
 // Buffer element by element, about 0.5 s per comparison of these ~220 KB images
@@ -1298,11 +1299,7 @@ it('keeps a terminal retry ahead of an otherwise eligible held batch', async () 
       throw new Error('Missing retained retry');
     }
     for (let attempt = 0; attempt < 5; attempt++) {
-      store.markMaterializationRetryFailed(
-        retry.id,
-        'materialization failed',
-        now,
-      );
+      failMaterializationRetry(store, retry.id, 'materialization failed', now);
     }
     await expectEphemeralBarrier(
       fixture,

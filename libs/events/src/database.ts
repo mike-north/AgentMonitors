@@ -46,6 +46,8 @@ const migrations = [
     -- 'event' or 'wake' while an attempt is unfinished or being retried.
     attempting TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
+    -- When the retry position last changed.
+    attempted_at INTEGER,
     last_error TEXT,
     next_attempt_at INTEGER,
     failed INTEGER NOT NULL DEFAULT 0,

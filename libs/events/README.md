@@ -51,6 +51,8 @@ await events.run();
 - **Pacing:** `pace()` is a ready-made step that debounces, throttles or rolls up events by key.
 - **Failures:** a failed event is retried with growing delays, 8 attempts by default. After that its key
   stays blocked until you call `retry` or `skip`. See `blocked()`.
+- **One key at a time:** `runKey()` runs a step for one key now, `defer()` holds a key back, and `pending()`
+  lists what a reaction has not handled.
 - **Your transactions:** `append` inside a transaction you opened commits or rolls back with it. Don't keep
   one open across an `await` while `run()` is in progress on the same connection: `run()` fails if you do.
 - **Slow handoffs:** an attempt that outlasts its lease, one minute by default, counts as lost and is
@@ -63,7 +65,7 @@ The full contract is
 
 ## Requirements
 
-Node.js `>=24`, and a SQLite connection such as `better-sqlite3`.
+Node.js `>=24`, and a connection to SQLite 3.43 or newer, such as `better-sqlite3`.
 
 ## License
 

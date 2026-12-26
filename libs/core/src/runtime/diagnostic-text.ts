@@ -12,7 +12,7 @@
  */
 
 /**
- * The longest persisted diagnostic string, in UTF-16 code units (002 `materialization_retry_outbox`).
+ * The longest persisted diagnostic string, in UTF-16 code units (002 "Retained observations").
  * @internal
  */
 export const SAFE_DIAGNOSTIC_TEXT_MAX = 1_024;

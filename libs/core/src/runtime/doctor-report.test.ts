@@ -25,6 +25,7 @@ import {
   MATERIALIZATION_RETRY_MAX_ATTEMPTS,
   type StoredObservationEnvelope,
 } from './types.js';
+import { failMaterializationRetry } from './retry-fixture.test-support.js';
 
 const NOW = new Date('2026-07-12T12:00:00.000Z');
 
@@ -192,7 +193,8 @@ describe('AgentMonitorRuntime.doctorReport', () => {
       attempt < MATERIALIZATION_RETRY_MAX_ATTEMPTS;
       attempt += 1
     )
-      terminal = store.markMaterializationRetryFailed(
+      terminal = failMaterializationRetry(
+        store,
         terminal.id,
         'terminal retry failed',
         new Date(NOW.getTime() + attempt + 1),

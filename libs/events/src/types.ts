@@ -82,6 +82,8 @@ export interface RetryPolicy {
   initialDelayMs?: number;
   /** Longest delay. Default 5 minutes. */
   maxDelayMs?: number;
+  /** The exact delay after each failure, instead of doubling. The last repeats. */
+  delaysMs?: readonly number[];
 }
 
 /**
@@ -139,6 +141,46 @@ export interface BlockedKey {
   nextAttemptAt?: Date;
 }
 
+/** An event a reaction has not handled yet, without its data. @public */
+export interface PendingEvent {
+  id: string;
+  key: string;
+  sequence: number;
+  recordedAt: Date;
+  /** Size of the stored data in UTF-8 bytes. */
+  bytes: number;
+  /**
+   * `waiting` has not been tried, or waits behind an earlier event. The others
+   * are as in {@link BlockedKey}, and only a key's first event has them.
+   */
+  status: 'waiting' | BlockedKey['status'];
+  /** Failed attempts so far, or since the last `retry`. */
+  attempts: number;
+  lastError?: string;
+  nextAttemptAt?: Date;
+  /** When it last failed, or was deferred or retried. */
+  attemptedAt?: Date;
+}
+
+/** @public */
+export interface PendingOptions {
+  key?: string;
+  /** Only this event. */
+  id?: string;
+  limit?: number;
+}
+
+/** @public */
+export interface DeferOptions {
+  /** Do not try the key's next event before this time. */
+  until: Date;
+  /** Why, shown as the key's `lastError`. */
+  reason: string;
+}
+
+/** What `runKey` did. @public */
+export type KeyResult = { handled: true } | { handled: false; error: unknown };
+
 /** @public */
 export interface RunResult {
   /** Steps and handoffs that succeeded. */
@@ -193,6 +235,22 @@ export interface Events {
    * Undefined means not until another event is recorded.
    */
   nextRunAt(): Date | undefined;
+  /**
+   * Run a step once for one key, now, even if its retry time has not come. Works
+   * inside a transaction the caller opened. Undefined means there was nothing to
+   * run: no event, or the key is `failed` and needs `retry` or `skip`.
+   */
+  runKey(reaction: string, key: string): KeyResult | undefined;
+  /**
+   * Hold a step's key back without counting an attempt, such as when the caller
+   * just tried the work itself. False if no event is pending for the key, or the
+   * key is `failed`.
+   */
+  defer(reaction: string, key: string, options: DeferOptions): boolean;
+  /** One event with its data, unless it was pruned. */
+  get(eventId: string): EventRecord | undefined;
+  /** Events a reaction has not handled, in recording order. */
+  pending(reaction: string, options?: PendingOptions): PendingEvent[];
   /** Keys held up by a failure. */
   blocked(): BlockedKey[];
   /** Make a blocked key ready now, with a fresh set of attempts. */

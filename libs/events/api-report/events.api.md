@@ -28,6 +28,12 @@ export interface BlockedKey {
     status: 'retrying' | 'failed';
 }
 
+// @public (undocumented)
+export interface DeferOptions {
+    reason: string;
+    until: Date;
+}
+
 // @public
 export class EventConflictError extends Error {
     constructor(topic: string, existingEventId: string);
@@ -83,12 +89,16 @@ export interface EventRecord {
 export interface Events {
     append(input: EventInput): AppendResult;
     blocked(): BlockedKey[];
+    defer(reaction: string, key: string, options: DeferOptions): boolean;
     forget(reaction: string): void;
+    get(eventId: string): EventRecord | undefined;
     nextRunAt(): Date | undefined;
+    pending(reaction: string, options?: PendingOptions): PendingEvent[];
     prune(options: PruneOptions): number;
     react(reaction: Reaction): void;
     retry(reaction: string, key: string): boolean;
     run(): Promise<RunResult>;
+    runKey(reaction: string, key: string): KeyResult | undefined;
     skip(reaction: string, key: string): boolean;
 }
 
@@ -128,6 +138,14 @@ export interface HandoffReaction {
     // (undocumented)
     run: (event: EventRecord, handoff: Handoff) => Promise<void> | void;
 }
+
+// @public
+export type KeyResult = {
+    handled: true;
+} | {
+    handled: false;
+    error: unknown;
+};
 
 // @public
 export function openEvents(db: EventDatabase, options?: EventsOptions): Events;
@@ -193,6 +211,35 @@ export type Pacing = {
     until: Date;
 };
 
+// @public
+export interface PendingEvent {
+    attemptedAt?: Date;
+    attempts: number;
+    bytes: number;
+    // (undocumented)
+    id: string;
+    // (undocumented)
+    key: string;
+    // (undocumented)
+    lastError?: string;
+    // (undocumented)
+    nextAttemptAt?: Date;
+    // (undocumented)
+    recordedAt: Date;
+    // (undocumented)
+    sequence: number;
+    status: 'waiting' | BlockedKey['status'];
+}
+
+// @public (undocumented)
+export interface PendingOptions {
+    id?: string;
+    // (undocumented)
+    key?: string;
+    // (undocumented)
+    limit?: number;
+}
+
 // @public (undocumented)
 export interface PruneOptions {
     settledBefore: Date;
@@ -205,6 +252,7 @@ export type Reaction = StepReaction | HandoffReaction;
 
 // @public (undocumented)
 export interface RetryPolicy {
+    delaysMs?: readonly number[];
     initialDelayMs?: number;
     maxAttempts?: number;
     maxDelayMs?: number;

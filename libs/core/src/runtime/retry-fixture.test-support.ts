@@ -13,6 +13,7 @@ import type {
 } from '../observation/types.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
+import type { MonitorEventRecord } from './types.js';
 
 /** Admission time of the first span. Retry backoff is measured from here. @internal */
 export const RETRY_START_MS = Date.parse('2026-08-13T18:00:00.100Z');
@@ -188,4 +189,95 @@ export function eventSummaries(client: BetterSQLiteClient, monitorId?: string) {
     )
     .all(...bindings)
     .map(({ summary }) => summary);
+}
+
+/** Make one attempt at a retained observation that fails, as a storage fault does. @internal */
+export function failMaterializationRetry(
+  store: RuntimeStore,
+  id: string,
+  error: string,
+  now = new Date(),
+) {
+  const cause = new Error(error);
+  try {
+    store.attemptMaterializationRetry(
+      id,
+      () => {
+        throw cause;
+      },
+      { now },
+    );
+  } catch (thrown) {
+    if (thrown !== cause) throw thrown;
+  }
+  return store.getMaterializationRetry(id);
+}
+
+/** Re-arm by id alone, as an operator does by route. @internal */
+export function rearmMaterializationRetry(
+  store: RuntimeStore,
+  id: string,
+  now?: Date,
+) {
+  return store.rearmTerminalMaterializationRetry(
+    id,
+    store.getMaterializationRetry(id),
+    now,
+  ).retry;
+}
+
+/** Save the given event for a retained observation. @internal */
+export function completeMaterializationRetry(
+  store: RuntimeStore,
+  id: string,
+  event: Omit<MonitorEventRecord, 'id'>,
+  baseline?: { previousContent: string | null },
+  options?: { restrictToSessionId?: string },
+) {
+  const completed = store.attemptMaterializationRetry(
+    id,
+    () => ({ event, ...(baseline ? { baseline } : {}) }),
+    options,
+  );
+  if (!completed) throw new Error('The retry was dropped, not completed.');
+  return completed;
+}
+
+/** One observation still retained, as stored. @internal */
+export interface RetainedRow {
+  id: string;
+  summary: string;
+}
+
+/** Read the retained observations straight from storage, in completion order. @internal */
+export function retainedRows(client: BetterSQLiteClient): RetainedRow[] {
+  return client
+    .prepare<[], RetainedRow>(
+      `SELECT id, json_extract(data, '$.envelope.observation.summary') AS summary
+         FROM events_log
+        WHERE topic = 'monitor-event' AND settled_at IS NULL ORDER BY sequence`,
+    )
+    .all();
+}
+
+/**
+ * Make removing a retained observation fail, as a storage fault would. Give a
+ * summary to fail only that one. Returns the repair.
+ * @internal
+ */
+export function failRetainedRemoval(
+  client: BetterSQLiteClient,
+  message: string,
+  summary?: string,
+): () => void {
+  const only =
+    summary === undefined
+      ? ''
+      : `WHEN (SELECT json_extract(data, '$.envelope.observation.summary')
+                 FROM events_log WHERE sequence = OLD.sequence) = '${summary}'`;
+  client.exec(`CREATE TRIGGER fail_retained_removal BEFORE DELETE ON events_queue
+    ${only} BEGIN SELECT RAISE(ABORT, '${message}'); END`);
+  return () => {
+    client.exec('DROP TRIGGER fail_retained_removal');
+  };
 }

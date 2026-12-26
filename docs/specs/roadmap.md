@@ -392,17 +392,17 @@ Interpret → Deliver → [React]`:
 
 ### G25 — Core on the events package (P1)
 
-- **Current:** core decides pacing with `@agentmonitors/events`, but does not store anything in it. Core
-  keeps pending work in three places: held batches in `monitor_state.notify_state`, `materialization_retry_outbox`, and
+- **Current:** core decides pacing with `@agentmonitors/events` and keeps retained observations in it. It
+  keeps other pending work in two places: held batches in `monitor_state.notify_state`, and
   `external_event_receipts`.
-- **Target:** one durable mechanism ([009 §8](./009-events-package.md)), in this order: held batches
-  and the retry outbox, with a migration, then external events.
+- **Target:** one durable mechanism ([009 §8](./009-events-package.md)), in this order: held batches,
+  with a migration, then external events.
 - **Governs:** [009](./009-events-package.md) §8; [002](./002-runtime-delivery.md) §2.6, §2.7, §4, §15.
   Refs #481.
 - **Files (anticipated):** `libs/core/src/runtime/`, `libs/core/src/storage/`,
   `libs/core/src/external-ingress/`.
 - **Proof:** the existing pacing, retry and restart suites pass with the same outcomes, plus a migration
-  test from a database holding queued retries and held batches.
+  test from a database holding held batches.
 
 ## Test gaps
 

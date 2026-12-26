@@ -18,6 +18,11 @@ import {
   withRestrictedUmask,
 } from '../security/local-permissions.js';
 import { createWorkspaceCommandJournal } from './command-journal-schema.js';
+import {
+  moveRetryOutbox,
+  RetryQueue,
+  type OutboxRow,
+} from '../runtime/retry-queue.js';
 import * as schema from './schema.js';
 
 type InternalRuntimeDb = BetterSQLite3Database<typeof schema> & {
@@ -249,6 +254,38 @@ function fenceLockUnsafeReleases(sqlite: BetterSQLiteClient): void {
   }
 }
 
+/**
+ * Move waiting retries to the events package (002 §3.2). An older process may
+ * still be running: it reads the emptied table as nothing to retry. An insert is
+ * refused, so its failed batch rolls back and is observed again, not stranded.
+ */
+function moveRetriesToEvents(
+  sqlite: BetterSQLiteClient,
+  retries: RetryQueue | undefined,
+): void {
+  if (!retries) throw new Error('The retry queue was not created.');
+  const rows = sqlite
+    .prepare<[], OutboxRow>(
+      `SELECT workspace_path, monitor_id, envelope, last_error, created_at,
+              admission_sequence
+         FROM materialization_retry_outbox
+        ORDER BY admission_sequence IS NOT NULL, admission_sequence,
+                 created_at, id`,
+    )
+    .all();
+  moveRetryOutbox(retries, rows);
+  sqlite.exec(`
+    DELETE FROM materialization_retry_outbox;
+    CREATE TRIGGER fence_materialization_retry_outbox_insert_11
+    BEFORE INSERT ON materialization_retry_outbox
+    BEGIN
+      SELECT RAISE(ABORT, 'This database was upgraded by a newer Agent Monitors release. Stop this older process and start it again with the newer release.');
+    END
+  `);
+}
+
+const retriesToEventsVersion = 11;
+
 /** Append one migration for each schema version (002 §3.2). */
 const migrations = [
   {
@@ -391,6 +428,10 @@ const migrations = [
       `);
     },
   },
+  {
+    version: retriesToEventsVersion,
+    apply: moveRetriesToEvents,
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';
@@ -508,28 +549,35 @@ function migrateSchema(sqlite: BetterSQLiteClient): void {
     simple: true,
   }) as number;
   sqlite.pragma('synchronous = FULL');
+  let retries: RetryQueue | undefined;
   // Check under the writer lock after connection setup and between steps
   // so this opener also refuses a concurrently committed newer version (002 §3.2).
   const advance = sqlite.transaction(() => {
     const version = readSchemaVersion(sqlite);
     const current = version ?? 0;
     const next = migrations[current];
-    if (!next) return false;
+    if (!next) return 'done';
     checkPendingInboxArchive(sqlite, current);
     if (next.version !== current + 1) {
       throw new Error(
         `Missing database migration for schema version ${String(current + 1)}.`,
       );
     }
+    if (next.version === retriesToEventsVersion && !retries) return 'retries';
     if (version === undefined) sqlite.exec(createMigrationLedger);
-    next.apply(sqlite);
+    next.apply(sqlite, retries);
     sqlite
       .prepare(`INSERT INTO ${migrationLedger} (version) VALUES (?)`)
       .run(next.version);
-    return true;
+    return 'applied';
   });
-  while (advance.immediate()) {
-    // Each step commits before the next ledger check.
+  // Each step commits before the next ledger check.
+  for (;;) {
+    const outcome = advance.immediate();
+    if (outcome === 'done') break;
+    // The queue cannot be created inside a migration's transaction. Waiting
+    // until it is needed keeps its tables out of a database refused earlier.
+    if (outcome === 'retries') retries = new RetryQueue(sqlite);
   }
   sqlite.pragma(`synchronous = ${String(defaultSynchronous)}`);
 }

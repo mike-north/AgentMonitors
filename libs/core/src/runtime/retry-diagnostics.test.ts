@@ -6,13 +6,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Database, { type Database as BetterSQLiteClient } from 'better-sqlite3';
+import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import { createDb } from '../storage/db.js';
 import * as monitorScanning from '../parser/scan-monitors.js';
 import { SourceRegistry } from '../observation/registry.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
 import type { EnqueueMaterializationRetryInput } from './types.js';
+import { failMaterializationRetry } from './retry-fixture.test-support.js';
 
 /** Exact seconds make persisted lifecycle timestamps independently predictable. */
 const NOW = new Date('2026-10-31T12:00:00Z');
@@ -108,7 +109,8 @@ function seed(
   if (!row) throw new Error('Expected retained observation');
   if (terminal) {
     for (let attempt = 1; attempt <= 5; attempt += 1) {
-      row = store.markMaterializationRetryFailed(
+      row = failMaterializationRetry(
+        store,
         row.id,
         error,
         new Date(NOW.getTime() + attempt * 1000),
@@ -333,9 +335,9 @@ describe('retained-work diagnostics', () => {
     // length were consistently bounded on every failure-update path.
     client
       .prepare(
-        'UPDATE materialization_retry_outbox SET last_error = ? WHERE id = ?',
+        "UPDATE events_keys SET last_error = ? WHERE reaction = 'materialize'",
       )
-      .run(legacyError, row.id);
+      .run(legacyError);
     const expected = `legacy    ${'x'.repeat(1100)}`.slice(0, 1024);
     const explain = await runtime.explainMonitor({
       monitorId: 'retained',
@@ -355,7 +357,10 @@ describe('retained-work diagnostics', () => {
       doctor.orphanedMonitorWork?.[0]?.materializationRetries?.records[0]
         ?.lastError,
     ).toBe(expected);
-    expect(store.getMaterializationRetry(row.id).lastError).toBe(legacyError);
+    expect(store.getMaterializationRetry(row.id).lastError).toBe(expected);
+    expect(client.prepare('SELECT last_error FROM events_keys').get()).toEqual({
+      last_error: legacyError,
+    });
   });
 
   it('discovers every outbox beyond the per-monitor row bound with no definitions directory', async () => {
@@ -388,38 +393,17 @@ describe('retained-work diagnostics', () => {
   });
 });
 
-/**
- * Persisted TEXT is outside the lifecycle type's runtime guarantees. These
- * owned on-disk fixtures model status-only corruption, never supported writes.
- * Spec 002 requires exact route totals and non-mutating metadata diagnostics;
- * the bounded corruption boundary rejects an unsupported status explicitly.
- */
-describe('#495 malformed persisted retry status', () => {
+describe('durable retry status', () => {
   /** Own the writer and its on-disk database. */
   function diskFixture() {
     const directory = mkdtempSync(path.join(tmpdir(), 'retry-status-owned-'));
     directories.push(directory);
     const databasePath = path.join(directory, 'status.sqlite');
-    const reopen = () => {
-      const db = createDb(databasePath);
-      // The public DB brand intentionally hides native SQL; this fixture alone
-      // owns the connection used to inject unsupported persisted state.
-      const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
-      cleanups.push(() => {
-        if (client.open) client.close();
-      });
-      return { client, store: new RuntimeStore(db) };
-    };
-    return { ...reopen(), databasePath };
-  }
-
-  /** Include raw envelope/error bytes as well as every durable column. */
-  function durableRows(client: BetterSQLiteClient) {
-    return client
-      .prepare(
-        'SELECT *, hex(envelope) AS envelope_hex, hex(last_error) AS error_hex FROM materialization_retry_outbox ORDER BY id',
-      )
-      .all();
+    const db = createDb(databasePath);
+    // The public DB brand intentionally hides the driver.
+    const client = (db as unknown as { $client: BetterSQLiteClient }).$client;
+    cleanups.push(() => client.close());
+    return { store: new RuntimeStore(db), databasePath };
   }
 
   it('makes a nonterminal failure visible to an independent reader before the writer closes', () => {
@@ -432,7 +416,7 @@ describe('#495 malformed persisted retry status', () => {
     const reader = new RuntimeStore(readerDb);
     const row = seed(store, '/workspace', false);
     const failedAt = new Date('2026-10-31T12:00:02Z');
-    store.markMaterializationRetryFailed(row.id, 'new failure', failedAt);
+    failMaterializationRetry(store, row.id, 'new failure', failedAt);
 
     // Read the supported row before any later write can commit its diagnostics.
     expect(reader.getMaterializationRetry(row.id)).toMatchObject({
@@ -443,121 +427,47 @@ describe('#495 malformed persisted retry status', () => {
     });
   });
 
-  for (const status of ['records', 'bytes', 'blocked']) {
-    it(`rejects persisted ${status} without changing independently readable retained rows`, () => {
-      const { client, store, databasePath } = diskFixture();
-      seed(store, '/workspace', false);
-      const damaged = seed(store, '/workspace', true);
-      const other = seed(store, '/other', false);
-      const global = seed(store, null, true);
-      client
-        .prepare(
-          'UPDATE materialization_retry_outbox SET status = ? WHERE id = ?',
-        )
-        .run(status, damaged.id);
-      const before = durableRows(client);
-      // A separate reader must see the committed bytes while the writer is open.
-      const reader = new Database(databasePath, { readonly: true });
-      cleanups.push(() => reader.close());
-      expect(durableRows(reader)).toEqual(before);
-      console.info(
-        'persisted-status durable before',
-        JSON.stringify({ status, rows: before }),
-      );
-      let observed: unknown;
-      try {
-        observed = store.materializationRetrySummary('retained', '/workspace');
-      } catch (error) {
-        observed = error instanceof Error ? error.message : String(error);
-      }
-      // Record actual pre-fix outcomes without turning them into expectations.
-      console.info('persisted-status repro', { status, observed });
-      expect(durableRows(client)).toEqual(before);
-      expect(
-        store.materializationRetrySummary('retained', '/other'),
-      ).toMatchObject({
-        pending: 1,
-        terminal: 0,
-        bytes: other.envelopeBytes,
-        records: [{ id: other.id, status: 'pending' }],
-      });
-      expect(store.materializationRetrySummary('retained', null)).toMatchObject(
-        {
-          pending: 0,
-          terminal: 1,
-          bytes: global.envelopeBytes,
-          records: [{ id: global.id, status: 'terminal' }],
-        },
-      );
-      try {
-        expect(() =>
-          store.materializationRetrySummary('retained', '/workspace'),
-        ).toThrow(
-          'Cannot summarize materialization retries: unsupported persisted status.',
-        );
-      } finally {
-        // Even a failing rejection assertion must check retained evidence.
-        const after = durableRows(reader);
-        console.info(
-          'persisted-status independently readable after diagnosis',
-          JSON.stringify({ status, rows: after }),
-        );
-        expect(after).toEqual(before);
-      }
-      expect(observed).toBe(
-        'Cannot summarize materialization retries: unsupported persisted status.',
-      );
-    });
-  }
-
-  it('keeps pending/terminal totals, exact route isolation, and useful error text', () => {
-    const { store, client } = diskFixture();
-    const pending = seed(
+  it('keeps pending and terminal totals, exact route isolation, and useful error text', () => {
+    const { store } = diskFixture();
+    const terminal = seed(
       store,
       '/workspace',
-      false,
+      true,
       'retained',
       'token=useful\ncontext',
     );
-    const terminal = seed(store, '/workspace', true);
-    const damaged = seed(store, '/other', false);
-    const global = seed(store, null, false);
-    const sibling = seed(store, '/workspace', false, 'sibling');
-    for (const row of [damaged, global, sibling]) {
-      client
-        .prepare(
-          'UPDATE materialization_retry_outbox SET status = ? WHERE id = ?',
-        )
-        .run('blocked', row.id);
-    }
-    const before = durableRows(client);
-    const summary = store.materializationRetrySummary('retained', '/workspace');
-    expect(summary).toEqual({
-      pending: 1,
-      terminal: 1,
-      bytes: pending.envelopeBytes + terminal.envelopeBytes,
-      records: [
-        {
-          id: pending.id,
-          status: 'pending',
-          attemptCount: 0,
-          nextAttemptAt: new Date('2026-10-31T12:00:01Z'),
-          lastError: 'token=useful context',
-          createdAt: NOW,
-          updatedAt: NOW,
-        },
-        {
-          id: terminal.id,
-          status: 'terminal',
-          attemptCount: 5,
-          nextAttemptAt: null,
-          lastError: 'safe error',
-          createdAt: NOW,
-          updatedAt: new Date('2026-10-31T12:00:05Z'),
-        },
-      ],
-    });
-    expect(durableRows(client)).toEqual(before);
+    const waiting = seed(store, '/workspace', false);
+    seed(store, '/other', false);
+    seed(store, null, false);
+    seed(store, '/workspace', false, 'sibling');
+    expect(store.materializationRetrySummary('retained', '/workspace')).toEqual(
+      {
+        pending: 1,
+        terminal: 1,
+        bytes: terminal.envelopeBytes + waiting.envelopeBytes,
+        records: [
+          {
+            id: terminal.id,
+            status: 'terminal',
+            attemptCount: 5,
+            nextAttemptAt: null,
+            lastError: 'token=useful context',
+            createdAt: NOW,
+            updatedAt: new Date('2026-10-31T12:00:05Z'),
+          },
+          {
+            id: waiting.id,
+            status: 'pending',
+            attemptCount: 0,
+            nextAttemptAt: null,
+            lastError:
+              'Deferred behind an earlier observation that failed materialization.',
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ],
+      },
+    );
   });
 });
 
@@ -587,7 +497,9 @@ describe('#495 explain scan/admission coherence', () => {
     return {
       retries: client
         .prepare(
-          'SELECT *, hex(envelope) AS envelope_hex, hex(last_error) AS error_hex FROM materialization_retry_outbox ORDER BY id',
+          `SELECT l.*, k.*, hex(l.data) AS data_hex, hex(k.last_error) AS error_hex
+             FROM events_log l LEFT JOIN events_keys k ON k.key = l.key
+            ORDER BY l.sequence`,
         )
         .all(),
       states: client.prepare('SELECT * FROM monitor_state ORDER BY id').all(),

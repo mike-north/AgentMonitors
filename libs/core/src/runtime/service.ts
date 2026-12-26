@@ -85,7 +85,6 @@ import {
 import {
   MaterializationRetryNotFoundError,
   MaterializationRetryTransitionError,
-  RetiredVerifyArtifactRetryError,
   RuntimeStore,
   computeNetCollapseView,
   netCollapseGroupKey,
@@ -121,6 +120,7 @@ import {
   heldNotifyStage,
 } from './held-notify-diagnosis.js';
 import { serializeRetryEnvelope } from './retry-envelope.js';
+import { DEFERRED_RETRY_MESSAGE } from './retry-queue.js';
 import {
   classifyHistory,
   retryDrainReport,
@@ -906,7 +906,6 @@ function isBackingOff(
   const backoffMs = MATERIALIZATION_RETRY_DELAYS_MS[retry.attemptCount] ?? 0;
   return (
     nextMs > now.getTime() &&
-    // Stored deadlines are rounded up to a whole second.
     !clockSteppedBackSince(nextMs - backoffMs, Date.now())
   );
 }
@@ -6531,56 +6530,47 @@ export class AgentMonitorRuntime {
       const { envelope } = retry;
       let materialized: MaterializedObservation;
       try {
-        const rendered = this.renderObservationEvent({
-          monitor: envelope.monitor,
-          sourceName: envelope.monitor.frontmatter.watch.type,
-          observation: envelope.observation,
-          observedAt: envelope.observedAt,
-          acquiredAtMs: envelope.acquiredAtMs,
-          workspacePath,
-          effectiveUrgency: envelope.effectiveUrgency,
-        });
-        if (!rendered) {
-          throw new Error(
-            'The retained observation is suppressed by its payload gate and cannot materialize.',
-          );
-        }
-        const event = this.store.completeMaterializationRetry(
+        let diffText: string | null = null;
+        const event = this.store.attemptMaterializationRetry(
           retry.id,
-          rendered.event,
-          rendered.baseline,
+          () => {
+            const rendered = this.renderObservationEvent({
+              monitor: envelope.monitor,
+              sourceName: envelope.monitor.frontmatter.watch.type,
+              observation: envelope.observation,
+              observedAt: envelope.observedAt,
+              acquiredAtMs: envelope.acquiredAtMs,
+              workspacePath,
+              effectiveUrgency: envelope.effectiveUrgency,
+            });
+            if (!rendered) {
+              throw new Error(
+                'The retained observation is suppressed by its payload gate and cannot materialize.',
+              );
+            }
+            diffText = rendered.diffText;
+            return rendered;
+          },
           restrictToSessionId !== undefined
             ? { restrictToSessionId }
             : undefined,
         );
+        // Another writer recorded the artifact's cleanup after this drain read
+        // the row, so it was dropped, as if the read had seen the authority.
+        if (!event) continue;
         materialized = {
           monitor: envelope.monitor,
           event,
-          diffText: rendered.diffText,
+          diffText,
           projectedSessionIds: this.store.projectedSessionIdsForLastEvent(),
         };
       } catch (retryError) {
-        // Another writer recorded the artifact's cleanup after this drain
-        // read the row. Completion refused under its writer lock and wrote
-        // nothing; the row is dropped as if the read had seen the authority.
-        if (retryError instanceof RetiredVerifyArtifactRetryError) {
-          const blocked = this.discardRetiredRetry(
-            monitorId,
-            workspacePath,
-            retry,
-            drained,
-          );
-          if (blocked) return { ...result, blocked };
-          continue;
-        }
-        const cause = errorMessage(retryError);
-        let message = retryDrainReport(retry.id, `failed: ${cause}`);
-        try {
-          // Backoff starts at this attempt, not at the tick's start.
-          this.store.markMaterializationRetryFailed(retry.id, cause);
-        } catch (stateError) {
-          message += ` Recording the failed attempt also failed: ${errorMessage(stateError)}`;
-        }
+        // Another process completed or removed it first.
+        if (retryError instanceof MaterializationRetryNotFoundError) continue;
+        const message = retryDrainReport(
+          retry.id,
+          `failed: ${errorMessage(retryError)}`,
+        );
         // Retries completed before this one are recorded first, so the
         // failure stays the newest outcome (002 §2.7).
         this.recordDrainedHistory(drained);
@@ -7321,8 +7311,7 @@ export class AgentMonitorRuntime {
       if (deferRemaining) {
         failures.push({
           envelope,
-          message:
-            'Deferred behind an earlier observation that failed materialization.',
+          message: DEFERRED_RETRY_MESSAGE,
           retained: true,
           auditError: false,
         });

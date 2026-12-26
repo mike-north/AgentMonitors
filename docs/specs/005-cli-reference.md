@@ -947,7 +947,7 @@ outcomes: lost observations (002 §2) and the retained-work drain's reports (002
 | released work      | any other `triggered` row with `observed: 0`: held work flushed, or retained work drained, with no new source input (002 §2.6, §2.7)                                                                                                                           | Observation (`ok`)                      |
 | admission loss     | `errored` with `notRetained: true` or `holdRefused: true` (002 §2, §4.7)                                                                                                                                                                                       | Materialization, as an outstanding drop |
 | skipped-retry loss | `errored` with `skipped: true` (002 §2.7)                                                                                                                                                                                                                      | Materialization, as an outstanding drop |
-| retry drain        | `errored` whose error starts `Materialization retry <ULID>` followed by `failed: `, `could not be discarded ` or `stopped after ` (002 §2.7)                                                                                                                   | Materialization, as retained work       |
+| retry drain        | `errored` whose error starts `Materialization retry <id>` followed by `failed: `, `could not be discarded ` or `stopped after ` (002 §2.7)                                                                                                                     | Materialization, as retained work       |
 | unrecognized       | any other `result`                                                                                                                                                                                                                                             | no stage                                |
 
 Materialization reads its kinds through the store's outstanding-drop query and the retry outbox,
@@ -959,8 +959,8 @@ Two limits follow from what history records:
   (scheduling, ingest, a held flush, Interpret, a notify edit) carries no marker, so it reads as a
   source outcome, as before.
 - **Drain text.** Retry-drain rows carry no marker either. The runtime writes their errors through
-  one builder, and explain recognizes the same opening, with the retry id in its ULID form. A
-  source error that opens the same way, ULID included, therefore reads as a drain report. Explain
+  one builder, and explain recognizes the same opening, with a UUID, or a ULID for a retry
+  from before schema version 11. A source error that opens the same way, id included, therefore reads as a drain report. Explain
   cannot check that the outbox held that retry when the row was written: a retry leaves the outbox
   when it completes, and history does not record outbox state.
 
@@ -1260,7 +1260,7 @@ JSON/TOON output is `{ action: "rearm"|"skip", outcome:
 retry }`. `outcome` says what the repair did (`verify-artifact-cleanup` for a retired verify
 artifact's retry, whichever the action). `retry` is the record's safe metadata (`id`, `status`,
 `attemptCount`, `nextAttemptAt`, `lastError`, `createdAt`, `updatedAt`): after a re-arm, its new
-state; after a removal, its state when it was removed. The stored observation is never part of it. A refusal prints
+state, which keeps `lastError`; after a removal, its state when it was removed. The stored observation is never part of it. A refusal prints
 `{ "error": "<message above>" }`.
 
 The tick report names both commands for a terminal retry (002 §2.7), as do the `monitor explain`
@@ -1270,7 +1270,7 @@ materialization reason and the `doctor` remediation (§15). These repairs and ev
 This is the current behavior. For example:
 
 ```sh
-agentmonitors monitor retry rearm --workspace /work/project -- -watcher 01K000000000000000000000000
+agentmonitors monitor retry rearm --workspace /work/project -- -watcher 5f0c2c1e-7d0b-4f0e-9a53-2f6f0c1c9b11
 agentmonitors monitor explain --workspace /work/project -- -watcher
 agentmonitors monitor history --workspace /work/project -- -watcher
 ```

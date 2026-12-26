@@ -345,9 +345,6 @@ describe('whole poll span before Interpret', () => {
         ['step-2', ''],
         ['step-3', 'omega'],
       ]);
-      expect(retries.map(({ id }) => id)).toEqual(
-        retries.map(({ id }) => id).sort(),
-      );
       expect(
         retries.every(
           ({ status, attemptCount }) =>
@@ -614,7 +611,7 @@ function captureAdmissionEvidence(
     'monitor_snapshots',
     'session_event_state',
     'session_object_cursor',
-    'materialization_retry_outbox',
+    'events_log',
     'monitor_state',
     'observation_history',
   ]) {
@@ -714,7 +711,7 @@ describe('SQLite admission fault boundaries', () => {
         'monitor_snapshots',
         'session_event_state',
         'session_object_cursor',
-        'materialization_retry_outbox',
+        'events_log',
       ]) {
         expect
           .soft(f.observer.client.prepare(`SELECT * FROM ${table}`).all())
@@ -816,7 +813,7 @@ describe('SQLite admission fault boundaries', () => {
       'monitor_snapshots',
       'session_event_state',
       'session_object_cursor',
-      'materialization_retry_outbox',
+      'events_log',
       'monitor_state',
     ];
     const priorRows = tables.map((table) =>
@@ -1036,30 +1033,25 @@ describe('retry admission clock after asynchronous observation', () => {
       name: 'whole-second no-delay control',
       observedAt: '2026-11-01T12:00:00.000Z',
       admittedAt: '2026-11-01T12:00:00.000Z',
-      persistedQueuedAt: '2026-11-01T12:00:00.000Z',
       nextAttemptAt: '2026-11-01T12:00:01.000Z',
     },
     {
-      name: 'fractional no-delay rounding control',
+      name: 'fractional no-delay control',
       observedAt: '2026-11-01T12:00:00.850Z',
       admittedAt: '2026-11-01T12:00:00.850Z',
-      persistedQueuedAt: '2026-11-01T12:00:00.000Z',
-      nextAttemptAt: '2026-11-01T12:00:02.000Z',
+      nextAttemptAt: '2026-11-01T12:00:01.850Z',
     },
     {
-      name: 'slow source with a sub-half-second admission fraction rounds up',
+      name: 'slow source with a fractional admission time',
       observedAt: '2026-11-01T12:00:00.000Z',
       admittedAt: '2026-11-01T12:00:03.300Z',
-      persistedQueuedAt: '2026-11-01T12:00:03.000Z',
-      // 002: at least 1 s after enqueue (04.300), rounded up, never down.
-      nextAttemptAt: '2026-11-01T12:00:05.000Z',
+      nextAttemptAt: '2026-11-01T12:00:04.300Z',
     },
     {
       name: 'slow source across the initial backoff interval',
       observedAt: '2026-11-01T12:00:00.000Z',
       admittedAt: '2026-11-01T12:00:03.850Z',
-      persistedQueuedAt: '2026-11-01T12:00:03.000Z',
-      nextAttemptAt: '2026-11-01T12:00:05.000Z',
+      nextAttemptAt: '2026-11-01T12:00:04.850Z',
     },
   ] as const) {
     it(`starts the minimum delay at enqueue: ${scenario.name}`, async () => {
@@ -1095,7 +1087,7 @@ describe('retry admission clock after asynchronous observation', () => {
         const label = `retry-clock-${scenario.name.replace(/[^a-z]+/g, '-')}`;
         const rowsBefore = f.observer.client
           .prepare(
-            'SELECT *, hex(envelope) AS envelope_hex FROM materialization_retry_outbox ORDER BY id',
+            'SELECT *, hex(data) AS data_hex FROM events_log ORDER BY sequence',
           )
           .all();
         const queryClock = new Date();
@@ -1116,7 +1108,7 @@ describe('retry admission clock after asynchronous observation', () => {
         });
         const rowsAfter = f.observer.client
           .prepare(
-            'SELECT *, hex(envelope) AS envelope_hex FROM materialization_retry_outbox ORDER BY id',
+            'SELECT *, hex(data) AS data_hex FROM events_log ORDER BY sequence',
           )
           .all();
         captureAdmissionEvidence(f, label);
@@ -1185,19 +1177,16 @@ describe('retry admission clock after asynchronous observation', () => {
           snapshotText: 'omega',
         },
       ]);
-      for (const retry of retries) {
+      for (const [index, retry] of retries.entries()) {
         expect(retry).toMatchObject({
           sourceName: 'admission-source',
           status: 'pending',
           attemptCount: 0,
-          createdAt: new Date(scenario.persistedQueuedAt),
-          updatedAt: new Date(scenario.persistedQueuedAt),
-          nextAttemptAt: new Date(scenario.nextAttemptAt),
+          createdAt: new Date(scenario.admittedAt),
+          updatedAt: new Date(scenario.admittedAt),
+          // Only the oldest is attempted; the next one waits behind it.
+          nextAttemptAt: index === 0 ? new Date(scenario.nextAttemptAt) : null,
         });
-        expect(retry.nextAttemptAt).not.toBeNull();
-        expect(retry.nextAttemptAt?.getTime()).toBeGreaterThanOrEqual(
-          Date.parse(scenario.admittedAt) + 1000,
-        );
         // The retained envelope is supported native-Date/plain-record input;
         // changing enqueue time must not rewrite the source's original facts.
         expect(retry.envelope.observedAt).toBeInstanceOf(Date);
@@ -1233,7 +1222,7 @@ describe('retry admission clock after asynchronous observation', () => {
             dueAt: new Date(scenario.nextAttemptAt),
           })
           .map(({ id }) => id),
-      ).toEqual(retries.map(({ id }) => id));
+      ).toEqual([retries[0]?.id]);
       expect(f.reader.getMonitorState('span', f.root)).toEqual({
         sourceState: 1,
         notifyState: POLICY_IDENTITY_ONLY,

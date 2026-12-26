@@ -15,8 +15,9 @@ import {
 import type { ObservationHistoryRecord, ObservationOutcome } from './types.js';
 
 const CREATED_AT = new Date('2026-08-13T18:00:00.000Z');
-/** A retry id in the outbox's ULID form (002 §15 `materialization_retry_outbox`). */
-const RETRY_ID = '01KZY525945N0RNDBXW9736H9A';
+/** Retry ids, and one from before schema version 11 (002 §15 "Retained observations"). */
+const RETRY_ID = '5f0c2c1e-7d0b-4f0e-9a53-2f6f0c1c9b11';
+const OLD_RETRY_ID = '01KZY525945N0RNDBXW9736H9A';
 
 function row(
   result: ObservationOutcome,
@@ -107,6 +108,7 @@ describe('classifyHistoryRow', () => {
 
   it.each([
     retryDrainReport(RETRY_ID, 'failed: A write failed'),
+    retryDrainReport(OLD_RETRY_ID, 'failed: A write failed'),
     retryDrainReport(
       RETRY_ID,
       "could not be discarded after its verify artifact's cleanup took effect: busy",

@@ -5,14 +5,19 @@ import {
   EventDataError,
   type AppendResult,
   type BlockedKey,
+  type DeferOptions,
   type EventDatabase,
   type EventInput,
   type EventRecord,
   type Events,
   type EventsOptions,
   type HandoffReaction,
+  type KeyResult,
+  type PendingEvent,
+  type PendingOptions,
   type PruneOptions,
   type Reaction,
+  type RetryPolicy,
   type RunResult,
   type StepCause,
   type StepInput,
@@ -48,15 +53,27 @@ interface KeyRow {
   attempts: SqlInteger;
   last_error: string | null;
   next_attempt_at: SqlInteger | null;
+  attempted_at: SqlInteger | null;
   failed: SqlInteger;
   lease_token: string | null;
   lease_until: SqlInteger | null;
   lease_ms: SqlInteger | null;
 }
 
+interface PendingRow extends Omit<EventRow, 'data' | 'topic'> {
+  bytes: SqlInteger;
+  attempts: SqlInteger | null;
+  last_error: string | null;
+  next_attempt_at: SqlInteger | null;
+  attempted_at: SqlInteger | null;
+  lease_until: SqlInteger | null;
+  failed: SqlInteger | null;
+}
+
 interface Timing {
   maxAttempts: number;
-  initialDelayMs: number;
+  /** The delay after a number of failures. */
+  delayMs: (attempts: number) => number;
   maxDelayMs: number;
   leaseMs: number;
 }
@@ -168,18 +185,7 @@ class SqliteEvents implements Events {
       throw new Error(`Reaction "${reaction.name}" is already registered.`);
     }
     const timing: Timing = {
-      maxAttempts: positiveInteger(
-        reaction.retry?.maxAttempts ?? 8,
-        'maxAttempts',
-      ),
-      initialDelayMs: positiveInteger(
-        reaction.retry?.initialDelayMs ?? 1_000,
-        'initialDelayMs',
-      ),
-      maxDelayMs: positiveInteger(
-        reaction.retry?.maxDelayMs ?? 300_000,
-        'maxDelayMs',
-      ),
+      ...retryTiming(reaction.retry),
       leaseMs: positiveInteger(
         ('run' in reaction ? reaction.leaseMs : undefined) ?? 60_000,
         'leaseMs',
@@ -269,7 +275,7 @@ class SqliteEvents implements Events {
           `SELECT MIN(CASE
              WHEN ${LEASED} THEN lease_until
              WHEN attempting IS NOT NULL THEN
-               CASE WHEN next_attempt_at <= :now + :delay THEN next_attempt_at ELSE :now END
+               CASE WHEN ${CLOCK_MOVED_BACK} THEN :now ELSE next_attempt_at END
              WHEN EXISTS (${QUEUED}) THEN :now
              ELSE wake_at
            END) AS at
@@ -284,6 +290,114 @@ class SqliteEvents implements Events {
       earliest = Math.min(earliest ?? Infinity, Math.max(now, Number(row.at)));
     }
     return earliest === undefined ? undefined : new Date(earliest);
+  }
+
+  runKey(reaction: string, key: string): KeyResult | undefined {
+    const { registered, step } = this.registeredStep(reaction);
+    const result: RunResult = { handled: 0, errors: [], more: false };
+    inTransaction(this.db, () => {
+      this.queueNewEvents(registered);
+      // An attempt clears this again, whether it succeeds or fails.
+      this.db
+        .prepare(
+          'UPDATE events_keys SET next_attempt_at = NULL WHERE reaction = ? AND key = ?',
+        )
+        .run(reaction, key);
+    });
+    if (!this.runStep(registered, step, key, result)) return undefined;
+    const [failure] = result.errors;
+    return failure
+      ? { handled: false, error: failure.error }
+      : { handled: true };
+  }
+
+  defer(
+    reaction: string,
+    key: string,
+    { until, reason }: DeferOptions,
+  ): boolean {
+    const { registered } = this.registeredStep(reaction);
+    return inTransaction(this.db, () => {
+      this.queueNewEvents(registered);
+      if (!this.headEvent(reaction, key)) return false;
+      const { changes } = this.db
+        .prepare(
+          `UPDATE events_keys SET attempting = 'event', last_error = ?,
+             next_attempt_at = ?, attempted_at = ?
+           WHERE reaction = ? AND key = ? AND failed = 0
+             AND attempting IS NOT 'wake'`,
+        )
+        .run(errorText(reason), until.getTime(), this.nowMs(), reaction, key);
+      return Number(changes) === 1;
+    });
+  }
+
+  get(eventId: string): EventRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM events_log WHERE id = ?')
+      .get(eventId) as EventRow | undefined;
+    return row && toEvent(row);
+  }
+
+  pending(
+    reaction: string,
+    { key, id, limit }: PendingOptions = {},
+  ): PendingEvent[] {
+    const rows = this.db
+      .prepare(
+        `WITH waiting (sequence) AS (
+           SELECT sequence FROM events_queue
+             WHERE reaction = :reaction AND (:key IS NULL OR key = :key)
+               AND (:id IS NULL OR sequence =
+                 (SELECT sequence FROM events_log WHERE id = :id))
+           UNION ALL
+           SELECT l.sequence FROM events_reactions AS r
+             JOIN events_log AS l
+               ON l.topic = r.topic AND l.sequence > r.queued_through
+             WHERE r.name = :reaction AND (:key IS NULL OR l.key = :key)
+               AND (:id IS NULL OR l.id = :id)
+           ORDER BY sequence LIMIT :limit
+         )
+         SELECT l.id, l.key, l.sequence, l.recorded_at,
+           OCTET_LENGTH(l.data) AS bytes,
+           k.attempts, k.last_error, k.next_attempt_at, k.attempted_at,
+           k.lease_until, k.failed
+         FROM waiting JOIN events_log AS l USING (sequence)
+         LEFT JOIN events_keys AS k
+           ON k.reaction = :reaction AND k.key = l.key
+             AND k.last_error IS NOT NULL AND k.attempting = 'event'
+             AND l.sequence = (SELECT MIN(q.sequence) FROM events_queue AS q
+               WHERE q.reaction = k.reaction AND q.key = k.key)
+         ORDER BY l.sequence`,
+      )
+      .all({
+        reaction,
+        key: key ?? null,
+        id: id ?? null,
+        limit: limit ?? -1,
+      }) as PendingRow[];
+    return rows.map((row) => {
+      const next = row.next_attempt_at ?? row.lease_until;
+      return {
+        id: row.id,
+        key: row.key,
+        sequence: Number(row.sequence),
+        recordedAt: new Date(Number(row.recorded_at)),
+        bytes: Number(row.bytes),
+        status:
+          row.last_error === null
+            ? 'waiting'
+            : Number(row.failed) === 1
+              ? 'failed'
+              : 'retrying',
+        attempts: Number(row.attempts ?? 0),
+        ...(row.last_error === null ? {} : { lastError: row.last_error }),
+        ...(next === null ? {} : { nextAttemptAt: new Date(Number(next)) }),
+        ...(row.attempted_at === null
+          ? {}
+          : { attemptedAt: new Date(Number(row.attempted_at)) }),
+      };
+    });
   }
 
   blocked(): BlockedKey[] {
@@ -314,11 +428,11 @@ class SqliteEvents implements Events {
       this.db
         .prepare(
           `UPDATE events_keys SET attempts = 0, next_attempt_at = NULL,
-             failed = 0, lease_token = NULL,
+             attempted_at = ?, failed = 0, lease_token = NULL,
              lease_until = NULL, lease_ms = NULL
            WHERE reaction = ? AND key = ?`,
         )
-        .run(reaction, key);
+        .run(this.nowMs(), reaction, key);
       return true;
     });
   }
@@ -386,6 +500,17 @@ class SqliteEvents implements Events {
 
   private nowMs(): number {
     return this.clock().getTime();
+  }
+
+  private registeredStep(name: string): {
+    registered: Registered;
+    step: StepReaction;
+  } {
+    const registered = this.reactions.get(name);
+    if (!registered || !('step' in registered.reaction)) {
+      throw new Error(`No step named "${name}" is registered here.`);
+    }
+    return { registered, step: registered.reaction };
   }
 
   /** @returns undefined when this registration has been forgotten. */
@@ -591,7 +716,15 @@ class SqliteEvents implements Events {
     } catch (error) {
       // Without a cause the step never ran: the database itself failed.
       if (!tried) throw error;
-      this.recordStepFailure(reaction, registered.timing, key, tried, error);
+      try {
+        this.recordStepFailure(reaction, registered.timing, key, tried, error);
+      } catch (recordError) {
+        throw new AggregateError(
+          [error, recordError],
+          `${errorText(error)} Recording the failed attempt also failed: ${errorText(recordError)}`,
+          { cause: recordError },
+        );
+      }
       result.errors.push({ reaction: reaction.name, key, error });
       return true;
     }
@@ -672,14 +805,10 @@ class SqliteEvents implements Events {
     error: unknown,
   ): void {
     const failed = attempts >= timing.maxAttempts;
-    const delay = Math.min(
-      timing.maxDelayMs,
-      timing.initialDelayMs * 2 ** (attempts - 1),
-    );
     this.db
       .prepare(
         `UPDATE events_keys SET attempting = ?, attempts = ?, last_error = ?,
-           next_attempt_at = ?, failed = ?, lease_token = NULL,
+           next_attempt_at = ?, attempted_at = ?, failed = ?, lease_token = NULL,
              lease_until = NULL, lease_ms = NULL
          WHERE reaction = ? AND key = ?`,
       )
@@ -687,7 +816,8 @@ class SqliteEvents implements Events {
         attempting,
         attempts,
         errorText(error),
-        failed ? null : now + delay,
+        failed ? null : now + timing.delayMs(attempts),
+        now,
         failed ? 1 : 0,
         reaction,
         key,
@@ -852,7 +982,7 @@ class SqliteEvents implements Events {
     this.db
       .prepare(
         `UPDATE events_keys SET state = ?, wake_at = ?, attempting = NULL,
-           attempts = 0, last_error = NULL, next_attempt_at = NULL, failed = 0,
+           attempts = 0, last_error = NULL, next_attempt_at = NULL, attempted_at = NULL, failed = 0,
            lease_token = NULL,
              lease_until = NULL, lease_ms = NULL
          WHERE reaction = ? AND key = ?`,
@@ -872,15 +1002,18 @@ const QUEUED =
 const LEASED = '(lease_until > :now AND lease_until <= :now + 2 * lease_ms)';
 
 /**
- * A key that can run now. A stored retry time further ahead than it could have
- * been set means the system clock moved back, so it is ignored.
+ * A stored retry time further ahead than it could have been set means the
+ * system clock moved back, so it is ignored. `defer` can set a long delay.
  */
+const CLOCK_MOVED_BACK = `(next_attempt_at IS NULL OR next_attempt_at
+  > :now + MAX(:delay, next_attempt_at - COALESCE(attempted_at, next_attempt_at)))`;
+
+/** A key that can run now. */
 const READY = `failed = 0
   AND EXISTS (SELECT 1 FROM events_reactions WHERE name = :reaction AND id = :id)
   AND (lease_until IS NULL OR NOT ${LEASED})
   AND CASE WHEN attempting IS NOT NULL
-    THEN next_attempt_at IS NULL OR next_attempt_at <= :now
-      OR next_attempt_at > :now + :delay
+    THEN next_attempt_at <= :now OR ${CLOCK_MOVED_BACK}
     ELSE wake_at <= :now OR EXISTS (${QUEUED}) END`;
 
 function readyParams({ reaction, timing, id }: Registered, now: number) {
@@ -948,6 +1081,30 @@ function requireText(value: string, what: string): void {
   if (value === '' || /\p{Surrogate}/u.test(value)) {
     throw new EventDataError(`The ${what} must be non-empty, valid Unicode.`);
   }
+}
+
+function retryTiming(retry: RetryPolicy = {}): Omit<Timing, 'leaseMs'> {
+  const maxAttempts = positiveInteger(retry.maxAttempts ?? 8, 'maxAttempts');
+  if (retry.delaysMs) {
+    const delays = retry.delaysMs.map((ms) => positiveInteger(ms, 'delaysMs'));
+    const last = delays.at(-1);
+    if (last === undefined) throw new RangeError('delaysMs must not be empty.');
+    return {
+      maxAttempts,
+      delayMs: (attempts) => delays[attempts - 1] ?? last,
+      maxDelayMs: Math.max(...delays),
+    };
+  }
+  const initial = positiveInteger(
+    retry.initialDelayMs ?? 1_000,
+    'initialDelayMs',
+  );
+  const maxDelayMs = positiveInteger(retry.maxDelayMs ?? 300_000, 'maxDelayMs');
+  return {
+    maxAttempts,
+    delayMs: (attempts) => Math.min(maxDelayMs, initial * 2 ** (attempts - 1)),
+    maxDelayMs,
+  };
 }
 
 function positiveInteger(value: number, what: string): number {

@@ -158,42 +158,6 @@ export const monitorSnapshots = sqliteTable('monitor_snapshots', {
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
 });
 
-export const materializationRetryStatus = ['pending', 'terminal'] as const;
-
-/**
- * Durable observations that a source tick accepted but could not materialize.
- * Designed for drain-before-observe adoption so the runtime can preserve the
- * source cursor without losing failed siblings.
- */
-export const materializationRetryOutbox = sqliteTable(
-  'materialization_retry_outbox',
-  {
-    id: text('id').primaryKey(),
-    workspacePath: text('workspace_path'),
-    monitorId: text('monitor_id').notNull(),
-    sourceName: text('source_name').notNull(),
-    envelope: text('envelope').notNull(),
-    envelopeBytes: integer('envelope_bytes').notNull(),
-    attemptCount: integer('attempt_count').notNull().default(0),
-    status: text('status', { enum: materializationRetryStatus })
-      .notNull()
-      .default('pending'),
-    nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }),
-    lastError: text('last_error'),
-    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
-    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
-    /**
-     * The position this observation took in the `monitor_events` materialization
-     * order when it was admitted: reserved from that table's AUTOINCREMENT
-     * counter in the admitting transaction, so it is strictly after every event
-     * and drop committed before it and before every later one. Its completed
-     * event carries it as `admission_sequence`. NULL on rows admitted before
-     * positions were reserved.
-     */
-    admissionSequence: integer('admission_sequence'),
-  },
-);
-
 /** Compact idempotency receipts for source-neutral external events (002 §15). @internal */
 export const externalEventReceipts = sqliteTable(
   'external_event_receipts',

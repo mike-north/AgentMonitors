@@ -789,13 +789,14 @@ describe('re-entrant acceptance from inside the callback', () => {
 
   it('refuses a nested call for the identity being accepted, and the outer call rolls back', () => {
     const { db, store, client } = openStore();
+    const second = new RuntimeStore(db);
     const before = dump(client);
     const input = receiptInput();
     expect(() =>
       store.withExternalEventReceipt(
         input,
         () => {
-          new RuntimeStore(db).withExternalEventReceipt(input, () => ({
+          second.withExternalEventReceipt(input, () => ({
             outcome: 'held',
           }));
           return { outcome: 'held' };

@@ -8,7 +8,7 @@
  * reached through real ticks, so the drain, the repair and the loss records
  * are the production code paths over an on-disk database.
  *
- * @see ../../../../docs/specs/002-runtime-delivery.md §2, §2.7, §15 `materialization_retry_outbox`
+ * @see ../../../../docs/specs/002-runtime-delivery.md §2, §2.7, §15 "Retained observations"
  * @see ../../../../docs/specs/005-cli-reference.md `monitor retry`
  * @see https://www.sqlite.org/lang_createtrigger.html#raise
  */
@@ -35,6 +35,10 @@ import {
   MATERIALIZATION_RETRY_MAX_ATTEMPTS,
   MATERIALIZATION_RETRY_SKIP_REASON_MAX_LENGTH,
 } from './types.js';
+import {
+  failMaterializationRetry,
+  retainedRows,
+} from './retry-fixture.test-support.js';
 
 const md = String.raw;
 
@@ -166,14 +170,7 @@ function eventSummaries(client: BetterSQLiteClient): string[] {
 }
 
 function retryCount(client: BetterSQLiteClient): number {
-  return (
-    client
-      .prepare<
-        [],
-        { n: number }
-      >('SELECT count(*) AS n FROM materialization_retry_outbox')
-      .get()?.n ?? 0
-  );
+  return retainedRows(client).length;
 }
 
 function failSummary(
@@ -278,9 +275,9 @@ describe('re-arming a terminal retry', () => {
         id,
         status: 'pending',
         attemptCount: 0,
-        // 002 §15: re-arm schedules the initial delay again, rounded up.
+        // 002 §15: re-arm schedules the initial delay again.
         nextAttemptAt: expect.any(Date),
-        lastError: null,
+        lastError: 'A write failed',
         createdAt: expect.any(Date),
         updatedAt: expect.any(Date),
       },
@@ -484,7 +481,7 @@ describe('skipping a terminal retry', () => {
 
     // 005 `monitor retry skip`: `<last error> Retry skipped after <n> failed
     // attempts: <reason>.`, within the 1,024-character diagnostic cap (002
-    // `materialization_retry_outbox`); the last error gives way, ending in `…`.
+    // "Retained observations"); the last error gives way, ending in `…`.
     const note = ` Retry skipped after ${String(MATERIALIZATION_RETRY_MAX_ATTEMPTS)} failed attempts: ${reason}.`;
     const expectedError = `${'E'.repeat(1_024 - note.length - 1)}…${note}`;
     expect(expectedError).toHaveLength(1_024);
@@ -537,7 +534,7 @@ describe('skipping a terminal retry', () => {
       write: 'the retry removal',
       message: 'retry removal failed',
       trigger: `CREATE TRIGGER fail_skip
-        BEFORE DELETE ON materialization_retry_outbox BEGIN
+        BEFORE DELETE ON events_queue BEGIN
         SELECT RAISE(ABORT, 'retry removal failed'); END;`,
     },
   ])(
@@ -735,7 +732,7 @@ describe('a watcher paused on a terminal retry', () => {
         attempt < MATERIALIZATION_RETRY_MAX_ATTEMPTS;
         attempt += 1
       ) {
-        store.markMaterializationRetryFailed(id, 'A write failed');
+        failMaterializationRetry(store, id, 'A write failed');
       }
       repair(client, 'A');
       // The watcher finds the retry terminal, reports it once and pauses.

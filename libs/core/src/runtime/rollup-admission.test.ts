@@ -615,7 +615,7 @@ const rollupArtifactTables = [
   'monitor_snapshots',
   'session_event_state',
   'session_object_cursor',
-  'materialization_retry_outbox',
+  'events_log',
   'monitor_state',
 ] as const;
 

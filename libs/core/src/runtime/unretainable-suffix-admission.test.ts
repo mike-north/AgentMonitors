@@ -12,7 +12,7 @@
  * payloads rather than mocked store methods.
  *
  * @see ../../../../docs/specs/002-runtime-delivery.md §2 (admission outcomes)
- * @see ../../../../docs/specs/002-runtime-delivery.md `materialization_retry_outbox` (256 rows / 8 MiB, plain-data domain)
+ * @see ../../../../docs/specs/002-runtime-delivery.md "Retained observations" (256 rows / 8 MiB, plain-data domain)
  * @see ../../../../docs/specs/002-runtime-delivery.md `observation_history` (`errored` sub-cases)
  * @see ../../../../docs/specs/004-validation-testing.md (admission scenarios)
  */
@@ -33,6 +33,7 @@ import type {
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
 import { MATERIALIZATION_RETRY_MAX_RECORDS } from './types.js';
+import { completeMaterializationRetry } from './retry-fixture.test-support.js';
 
 const sql = String.raw;
 
@@ -86,7 +87,7 @@ const FAULT_INDEX = 1;
 /**
  * The smallest span whose failed suffix (the failed observation plus every
  * later one) is one record larger than the outbox, so it can never be retained
- * (002 materialization_retry_outbox). A case costs one event per observation,
+ * (002 "Retained observations"). A case costs one event per observation,
  * so deriving the span from the capacity keeps cases as small as the limit
  * allows while tracking it.
  */
@@ -850,7 +851,7 @@ describe('a dropped observation stays visible in explain and doctor', () => {
 
   it('stores only safe, bounded identity text and never the payload', async () => {
     // Controls (C0, DEL, C1) and Unicode separators become spaces; every text
-    // field is capped at 1,024 characters (002 materialization_retry_outbox
+    // field is capped at 1,024 characters (002 "Retained observations"
     // safe-text rule, applied to observation_history drop rows).
     const unsafe = 'a\u001b\r\n\t\u007f\u0085\u2028\u2029';
     const f = fixture('poll', (cursor) =>
@@ -1177,7 +1178,7 @@ describe('an outstanding drop is cleared only by a superseding outcome', () => {
     if (!retry) throw new Error('no retained retry to complete');
     const { observation, observedAt } = retry.envelope;
     clockTime += 2_000;
-    return store.completeMaterializationRetry(retry.id, {
+    return completeMaterializationRetry(store, retry.id, {
       monitorId: MONITOR_ID,
       workspacePath: f.root,
       sourceName: 'suffix-source',

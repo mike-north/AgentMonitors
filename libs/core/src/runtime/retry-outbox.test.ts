@@ -16,6 +16,10 @@ import type {
   EnqueueMaterializationRetryInput,
   StoredObservationEnvelope,
 } from './types.js';
+import {
+  failMaterializationRetry,
+  rearmMaterializationRetry,
+} from './retry-fixture.test-support.js';
 
 const NOW = new Date('2026-08-13T18:00:00.000Z');
 const tempDirs: string[] = [];
@@ -203,7 +207,7 @@ describe('materialization retry outbox', () => {
       [inputWithEnvelopeBytes(MATERIALIZATION_RETRY_MAX_BYTES)],
       NOW,
     );
-    expect(exact[0]?.envelopeBytes).toBe(MATERIALIZATION_RETRY_MAX_BYTES);
+    expect(exact).toHaveLength(1);
 
     const overflowStore = new RuntimeStore(createDb(':memory:'));
     expect(() =>
@@ -614,7 +618,8 @@ describe('materialization retry outbox', () => {
       1,
     ).entries()) {
       const failedAt = nextAttempt(record);
-      record = store.markMaterializationRetryFailed(
+      record = failMaterializationRetry(
+        store,
         record.id,
         `attempt ${String(index + 1)} failed`,
         failedAt,
@@ -626,7 +631,8 @@ describe('materialization retry outbox', () => {
       expect(record.nextAttemptAt?.getTime()).toBe(failedAt.getTime() + delay);
     }
 
-    record = store.markMaterializationRetryFailed(
+    record = failMaterializationRetry(
+      store,
       record.id,
       'fifth retry failed',
       nextAttempt(record),
@@ -663,7 +669,7 @@ describe('materialization retry outbox', () => {
       }),
     ).toEqual([]);
     expect(() =>
-      store.markMaterializationRetryFailed(record.id, 'must stay terminal'),
+      failMaterializationRetry(store, record.id, 'must stay terminal'),
     ).toThrow(`Materialization retry record is terminal: ${record.id}`);
 
     const pending = store.enqueueMaterializationRetries(
@@ -671,15 +677,15 @@ describe('materialization retry outbox', () => {
       NOW,
     )[0];
     expect(() =>
-      store.rearmMaterializationRetry(pending?.id ?? 'missing'),
+      rearmMaterializationRetry(store, pending?.id ?? 'missing'),
     ).toThrow('Materialization retry record is not terminal');
 
     const rearmedAt = new Date('2026-08-14T18:00:00.000Z');
-    record = store.rearmMaterializationRetry(record.id, rearmedAt);
+    record = rearmMaterializationRetry(store, record.id, rearmedAt);
     expect(record).toMatchObject({
       attemptCount: 0,
       status: 'pending',
-      lastError: null,
+      lastError: 'fifth retry failed',
     });
     expect(record.nextAttemptAt?.getTime()).toBe(
       rearmedAt.getTime() + MATERIALIZATION_RETRY_DELAYS_MS[0],
