@@ -34,6 +34,13 @@ The `validate` command proves: the monitor directory exists; monitor files parse
 
 When parse-time validation sees the old top-level `source:` + `scope:` shape, `validate` keeps the parse error but appends a targeted hint to move those fields into `watch: { type, ... }`.
 
+`validate` also rejects a `schedule` monitor with neither a cron nor an explicit interval, that can never fire, and
+lists unknown top-level and `watch` keys under `Warnings` without changing the exit code
+([001 §3](./001-monitor-definition.md#3-monitor-frontmatter-schema)). `scan` and `doctor` report
+the same key warnings, from the shared core helper `monitorKeyWarnings`. Covered by
+`schema/unknown-keys.test.ts` in core and
+`apps/cli/src/commands/strict-frontmatter.integration.test.ts`.
+
 **Diagnostic wording (_current_, normative).** Validation messages MUST:
 
 - name each field by its YAML path (`watch.command`, `cadence.interval`,
@@ -103,7 +110,8 @@ although an already-established first baseline remains a truthful text statement
 Required regression scenarios for Refs #305 / decision #555:
 
 - Real Git non-repo/missing cwd, missing Git, unknown/option-looking/non-commit refs reject with
-  the exact 003 §6.5 diagnostic; child stderr is quiet. Commit and annotated commit-tag controls
+  the exact 003 §6.5 diagnostic, naming the ref and repository; an authored value with control
+  characters stays one bounded line. Child stderr is quiet. Commit and annotated commit-tag controls
   baseline successfully; absent old SHA rebaselines and failed show omits only the snapshot.
 - In both SHA-1 and SHA-256 repositories, source and built-source tests MUST reject
   `HEAD:payload` even when `payload^{commit}` is also a tracked blob. They MUST preserve
@@ -638,10 +646,13 @@ version-floor regressions; it does **not** substitute for a live advisory query.
 parity guard pins the excluded workflow's known `pnpm check:dependency-audit` command
 and rejects unfamiliar executable steps/contexts rather than silently excluding additions.
 
-The uncached `test:docker-smoke` target runs the live Docker install smoke immediately after
-`test:serial` in CI and `pnpm verify`. It records a skip when the reachability probe fails or exceeds its five-second deadline. The probe terminates the client with SIGKILL at the deadline, including when it ignores SIGTERM.
-Report this as unverified Docker coverage when running locally without Docker. CI's Ubuntu
-runner normally executes it.
+The uncached `test:docker-smoke` targets run immediately after `test:serial` in CI and
+`pnpm verify`, one project at a time: the CLI's live Docker install smoke and command-poll's PID 1
+watchdog suite. Each records a skip when its reachability probe fails or exceeds its five-second
+deadline. The probe terminates the client with SIGKILL at the deadline, including when it ignores
+SIGTERM. Report this as unverified Docker coverage when running locally without Docker. CI's
+Ubuntu runner normally executes them, and the watchdog suite fails rather than skips on Linux CI
+when Docker is unreachable.
 
 **Human decision pending:** whether website validation should join the root gate.
 Recommendation: keep the site build/link checks separate and path-filtered, then add
@@ -811,15 +822,14 @@ script targets, every locked external dependency. The workspace adds:
 | `api-extractor.report.json`                                                                                                               | `check:api-report`         | The report-mode config.                                                                                                              |
 | `scripts/test-isolation/**` (`testIsolation`)                                                                                             | `test`, `test:serial`      | The shared boundary of §2.13.                                                                                                        |
 | `node scripts/nx-test-environment.mjs` runtime fingerprint (`testEnvironment`)                                                            | `test`, `test:serial`      | Node version, platform, root vs non-root, and `jq`, `git`, `perl` and `CI` change what suites run or skip (§2.10).                   |
-| The same fingerprint with `--docker` (`dockerEnvironment`)                                                                                | command-poll `test`        | Docker reachability decides whether the PID 1 watchdog suite runs.                                                                   |
 | Shipped `.ts` under `apps/cli/src` and `plugins/`, plugin `package.json`/`tsconfig.json`, `docs/specs/008-reliability-process-hygiene.md` | core `test`                | The signal inventory and core's plugin imports read them. Test, test-support and fixture files are excluded, matching the inventory. |
 | `agent-plugins/agentmonitors/**`, `scripts/owned-test-group.mjs`, `scripts/owned-worker-terminated.mjs`                                   | CLI `test`, `test:serial`  | CLI suites load them.                                                                                                                |
 | `scripts/owned-test-group.mjs`                                                                                                            | command-poll `test`        | `command-ownership.test.ts` imports it.                                                                                              |
 
 Runtime inputs are only as fresh as the hasher that evaluates them, and the Nx daemon keeps one
 hasher until the project graph changes. `nx.json` therefore sets `useDaemonProcess: false`, so the
-fingerprint runs on every invocation. Re-enabling the daemon would let a host gaining `jq` or
-Docker replay a result recorded without them.
+fingerprint runs on every invocation. Re-enabling the daemon would let a host gaining `jq`
+replay a result recorded without it.
 
 `build` declares `{projectRoot}/dist`, its sole intended writer. `check:api-report` declares
 `{projectRoot}/temp` and depends on both `build` and `^build`. Each package's check runs only
@@ -838,13 +848,14 @@ untracked files. It runs `build` and `check` (website excluded, as in the root s
 `test` (website included, as in `pnpm test`), then `check:api-report`, whose package checks may run
 concurrently once their builds complete. It omits
 `test:serial`, `test:docker-smoke`, `test:scripts`, the workspace lint/format/aipm checks and the packaging checks, so
-it is not a substitute for §2.10. The live Docker install smoke is never cached. Each
-`test:docker-smoke` invocation checks Docker reachability and, when reachable, runs the live
-installs with the current Docker host and registry state.
+it is not a substitute for §2.10. The live Docker suites are never cached, because their results
+depend on the Docker host, the image behind a tag and the registry. Each `test:docker-smoke`
+invocation checks Docker reachability and, when reachable, runs them against the current host.
+The cached `test` targets MUST exclude them.
 
 **Verified in:** `scripts/nx-cache-contract.test.ts` reads Nx's own hash plan for these targets,
-checks that the daemon is disabled, and checks that the fingerprint reports missing `jq`, `git`
-and `perl`, `CI`, and unreachable Docker.
+checks that the daemon is disabled, checks that the Docker targets resolve to `cache: false`, and
+checks that the fingerprint reports missing `jq`, `git` and `perl`, and `CI`.
 `scripts/api-report-contract.test.ts` checks package commands, resolved Extractor configurations,
 build prerequisites and concurrent workspace entry points. Clean-build, timestamp-preservation
 and deliberate public-export mutation checks validate the corresponding output boundaries.
@@ -1085,13 +1096,14 @@ rows, indexes, trigger definitions and metadata; tests inject real SQLite DDL ra
 than a fabricated error or public fault-injection API.
 
 Workspace schema ledger tests (002 §3.2) require a fresh open and each released shape to reach the
-current version. Fresh databases and databases upgraded from versions 1, 2, 3, 4, 5 and 6 converge on the
-same version 7 schema. A version 1 upgrade archives the inbox, creates the command journal, and
+current version. Fresh databases and databases upgraded from versions 1 through 7 converge on the
+same version 8 schema. A version 1 upgrade archives the inbox, creates the command journal, and
 installs receipt storage. Queued and acknowledged rows retain every value in `legacy_inbox_items`,
-and sessions, events and delivery rows survive. Replaying pre-ledger startup
-DDL can recreate an empty `inbox_items` table alongside the archive, with primary-key indexes for
-both tables and retained named indexes still attached to the archive. The current opener leaves
-both tables as it found them.
+and sessions, events and delivery rows survive. Migration 8 leaves an empty `inbox_items` table
+alongside the archive, with primary-key indexes for both tables and retained named indexes still
+attached to the archive. Replaying pre-ledger startup DDL changes no schema, and the current opener
+leaves both tables as it found them. An `inbox_items` table that an older release recreated before
+migration 8 keeps its rows, and an index or view with that name does not block the upgrade.
 An existing table, index, or view whose name matches `legacy_inbox_items` case-insensitively blocks
 the upgrade. The refusal identifies the path, names, types and recovery while preserving the schema,
 rows, journal mode and ledger. The same file upgrades once the operator resolves the collision

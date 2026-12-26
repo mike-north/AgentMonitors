@@ -183,7 +183,12 @@ export function recordMonitorAcquisition(
     writeMonitorAcquisition(store, workspacePath, monitorId, '', now, null);
 }
 
-/** Decode each route independently, including routes with no authored definition. @internal */
+/**
+ * Decode each route independently, including routes with no authored definition.
+ * All rows are read up front: a caller can await between routes, and an open
+ * query makes every write on this connection fail until it finishes.
+ * @internal
+ */
 export function* workspaceNotifyStates(
   store: object,
   workspacePath: string,
@@ -196,11 +201,11 @@ export function* workspaceNotifyStates(
     .prepare(
       'SELECT monitor_id, notify_state, last_observation_at FROM monitor_state WHERE workspace_path = ? ORDER BY monitor_id',
     )
-    .iterate(workspacePath) as Iterable<{
+    .all(workspacePath) as {
     monitor_id: string;
     notify_state: string;
     last_observation_at: number | null;
-  }>;
+  }[];
   for (const row of rows) {
     let state: PolicyNotifyState | InvalidNotifyStateError;
     try {
@@ -279,6 +284,42 @@ export function monitorStateRoutes(
     .prepare('SELECT workspace_path FROM monitor_state WHERE monitor_id = ?')
     .all(monitorId) as { workspace_path: string | null }[];
   return rows.map((row) => row.workspace_path);
+}
+
+/** The last committed event's place in materialization order. @internal */
+export function latestEventSequence(store: object): number {
+  const row = storeWriter(store)
+    .prepare<
+      [],
+      { sequence: number | null }
+    >('SELECT max(sequence) AS sequence FROM monitor_events')
+    .get();
+  return row?.sequence ?? 0;
+}
+
+/**
+ * The latest observation time among one object's events up to `eventSequence`,
+ * or -Infinity without one. A slow result can be stored after a newer one, so
+ * the last event alone is not enough; the bound keeps a long history cheap.
+ * @internal
+ */
+export function latestObjectEventMs(
+  store: object,
+  monitorId: string,
+  workspacePath: string,
+  objectKey: string,
+  eventSequence: number,
+): number {
+  const row = storeWriter(store)
+    .prepare<[string, string, string, number], { seconds: number | null }>(
+      `SELECT max(created_at) AS seconds FROM (
+         SELECT created_at FROM monitor_events
+         WHERE monitor_id = ? AND workspace_path = ? AND object_key = ?
+           AND sequence <= ?
+         ORDER BY sequence DESC LIMIT 100)`,
+    )
+    .get(monitorId, workspacePath, objectKey, eventSequence);
+  return row?.seconds == null ? -Infinity : row.seconds * 1_000;
 }
 
 /**

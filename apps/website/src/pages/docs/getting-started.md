@@ -145,6 +145,13 @@ For a single tick (useful in CI or scripts):
 agentmonitors daemon once
 ```
 
+To see what your monitors found, list the workspace's events. No agent session is needed, and it
+works with or without a running daemon:
+
+```bash
+agentmonitors events list
+```
+
 ## Get notified in an agent session
 
 The daemon records durable events, but an agent is notified only after a session is registered and a
@@ -179,8 +186,12 @@ notified." `agentmonitors verify` runs the whole daemon → session → trigger 
 pipeline in one command and prints a single PASS or FAIL:
 
 ```bash
+agentmonitors init --enable-only   # once per project, if you haven't already
 agentmonitors verify my-first-monitor
 ```
+
+`verify` fails at once in a project that isn't enabled, because a real session there would be
+delivered nothing.
 
 `verify` boots an isolated daemon on a throwaway socket and database, registers a throwaway
 session, triggers a real change (for `file-fingerprint`, by writing a scratch file that matches
@@ -204,6 +215,12 @@ agentmonitors verify: my-first-monitor
   ✓ deliver     claimed at post-compact
 
 PASS  my-first-monitor delivers end-to-end (34.2s)
+Proved: post-compact delivery, the recap injected at session start and after compaction (SessionStart). An ordinary turn injects less.
+
+Sample from verify's throwaway session, which has ended: do not run the commands in it.
+
+An ordinary turn (UserPromptSubmit) delivers only:
+  AgentMon: Monitored changes are pending. Run `agentmonitors events list ...` ...
 
 Delivered additionalContext:
   AgentMon: monitored changes are pending — consider handling them before continuing.
@@ -240,7 +257,7 @@ A few flags worth knowing:
   reviewer that monitoring is actually wired up), add this flag. It runs `verify` against your
   project's real daemon/database instead of a throwaway one, and leaves it running afterward, so a
   follow-up `agentmonitors doctor` reflects the delivery directly instead of resolving a throwaway
-  isolated daemon. This requires the project to already be enabled — see **step (a)** in the
+  isolated daemon. Like every `verify` run, it needs an enabled project — see **step (a)** in the
   appendix below for the one-time opt-in. Because that daemon persists, `verify` cleans up its own
   scratch file so the throwaway change never surfaces to a real session; it does this without
   waiting, so this mode finishes in about the same time as a plain `verify`, and an interrupted run

@@ -81,6 +81,12 @@ export function shapeObservation(
     snapshotText: observation.snapshotText,
   };
 
+  // A source health signal (003 §11.5) carries no content to shape or gate.
+  // Rendering it as `null` would let net collapse hide the change before it, and
+  // a gate would drop it. Other observations without a snapshot, such as
+  // keyed-collection changes, are content changes, so the author's gate applies.
+  if (observation.health !== undefined) return result;
+
   // (a/b) Derived facts + render-then-diff: ONLY when `shape.render: rendered`
   // is the explicit opt-in (§1.1.5). A monitor that declares `shape.derive`
   // without `render: rendered` computes facts (for future use) but keeps the

@@ -1,7 +1,7 @@
 {
   "name": "@agentmonitors/source-command-poll",
   "description": "Local-command polling and change detection for Agent Monitors",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "engines": {
     "node": ">=24"
   },
@@ -30,6 +30,7 @@
     "build": "tsup && tsc -p tsconfig.build.json && api-extractor run --local --verbose -c api-extractor.build.json",
     "check": "tsc --noEmit",
     "test": "vitest run",
+    "test:docker-smoke": "vitest run --config vitest.docker-smoke.config.ts",
     "clean": "rm -rf dist temp",
     "check:api-report": "api-extractor run --verbose -c api-extractor.report.json",
     "fix:api-report": "api-extractor run --local -c api-extractor.report.json"

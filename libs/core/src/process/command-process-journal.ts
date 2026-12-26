@@ -140,6 +140,8 @@ export class CommandProcessJournal implements CommandProcessOwner {
   private owner: ProcessIdentityRecord | undefined;
   private identityReady: Promise<void> | undefined;
   private registered = false;
+  /** The committed life row, kept so a later PID hint can never be recorded without it. */
+  private admission: readonly (string | null)[] = [];
   /** No in-memory or uncommitted file may grant persistent ownership. */
   private token: CommandLifeToken | undefined;
   /** Transient tokens invalidate only refreshed hints in concurrent admission snapshots. */
@@ -183,17 +185,18 @@ export class CommandProcessJournal implements CommandProcessOwner {
           process.platform === 'darwin' && this.tokenDirectory !== undefined
             ? createCommandLifeToken(this.tokenDirectory, this.life)
             : undefined;
+        this.admission = [
+          this.life,
+          this.workspace,
+          this.boot ?? '',
+          JSON.stringify(this.owner ?? null),
+          token === undefined ? null : JSON.stringify(token),
+        ];
         this.sql
           .prepare(
             'INSERT INTO command_lives(life,workspace,boot,owner,vnode) VALUES(?,?,?,?,?)',
           )
-          .run(
-            this.life,
-            this.workspace,
-            this.boot ?? '',
-            JSON.stringify(this.owner ?? null),
-            token === undefined ? null : JSON.stringify(token),
-          );
+          .run(...this.admission);
       } catch (error) {
         if (token !== undefined) {
           // A reported INSERT error does not prove absence: SQLite FAIL can
@@ -277,12 +280,22 @@ export class CommandProcessJournal implements CommandProcessOwner {
   /**
    * Recording a numeric suspicion is synchronous before the spawn caller returns.
    * A fresh token protects that work from older in-flight admission snapshots.
+   * Another daemon that cannot match this life's boot identity may have retired
+   * its row while it had no work, so the row and the hint commit together.
    */
   spawned(pid: number): void {
     this.hintRevisions.set(pid, Symbol());
     this.sql
-      .prepare('INSERT OR IGNORE INTO command_pids VALUES(?,?)')
-      .run(this.life, pid);
+      .transaction(() => {
+        if (this.registered)
+          this.sql
+            .prepare(
+              'INSERT OR IGNORE INTO command_lives(life,workspace,boot,owner,vnode) VALUES(?,?,?,?,?)',
+            )
+            .run(...this.admission);
+        this.sql.prepare(RECORD_HINT).run({ life: this.life, pid });
+      })
+      .immediate();
   }
   /**
    * A direct exit cannot prove its original group empty. Keep the numeric
@@ -346,9 +359,36 @@ export class CommandProcessJournal implements CommandProcessOwner {
           if (token) tokens.push(token);
         }
       }
+      const { legacyPath: sidecar } = this;
+      const admissions = new AdmissionGate(
+        legacy === undefined ? [this.sql] : [this.sql, legacy.source],
+        lives,
+        (source) =>
+          readJournalLives(
+            source,
+            this.workspace,
+            this.life,
+            undefined,
+            'NULL',
+          ),
+        () =>
+          sidecar !== undefined &&
+          legacy === undefined &&
+          aliasTokenDirectory === undefined &&
+          statSync(sidecar, { throwIfNoEntry: false })?.isFile() === true &&
+          isLegacyCommandJournal(sidecar),
+      );
       return await withDarwinCommandMarkReader(
         () =>
-          this.reconcile(lives, duplicates, legacyFailure, aliasTokenDirectory),
+          this.reconcile(
+            lives,
+            duplicates,
+            legacyFailure,
+            aliasTokenDirectory,
+            admissions,
+          ).finally(() => {
+            admissions.release();
+          }),
         tokens,
       );
     } finally {
@@ -387,6 +427,7 @@ export class CommandProcessJournal implements CommandProcessOwner {
     duplicates: ReadonlySet<string>,
     legacyFailure: string | undefined,
     aliasTokenDirectory: string | undefined,
+    admissions: AdmissionGate,
   ): Promise<RestartSweepResult> {
     const outcomes: RestartSweepOutcome[] = Array.from(duplicates, (life) => ({
       status: 'abstained',
@@ -606,12 +647,10 @@ export class CommandProcessJournal implements CommandProcessOwner {
         // A marked anchor can disappear during confirmation. Remember its group
         // as suspicion before that await, without granting membership authority.
         source.transaction(() => {
-          const remember = source.prepare(
-            'INSERT OR IGNORE INTO command_pids VALUES(?,?)',
-          );
+          const remember = source.prepare(RECORD_HINT);
           for (const member of sameBoot ? markedMembers : []) {
             if (member.pgid > 0 && !recorded.has(member.pgid)) {
-              remember.run(previous.life, member.pgid);
+              remember.run({ life: previous.life, pid: member.pgid });
               recorded.add(member.pgid);
             }
           }
@@ -792,7 +831,15 @@ export class CommandProcessJournal implements CommandProcessOwner {
                       (anchors.has(record.pgid) &&
                         (process.platform !== 'darwin' ||
                           !ownership.unreadable?.includes(pid))))
-                    ? [{ record, inherited }]
+                    ? [
+                        {
+                          record,
+                          inherited,
+                          anchor: inherited
+                            ? undefined
+                            : anchors.get(record.pgid),
+                        },
+                      ]
                     : [];
                 }),
                 this.boot,
@@ -803,6 +850,7 @@ export class CommandProcessJournal implements CommandProcessOwner {
                 reaped,
                 commitDecisions,
                 confirmation,
+                admissions,
               )
             : undefined;
         // Synchronous abstentions share one durable write before the next await.
@@ -935,13 +983,23 @@ export class CommandProcessJournal implements CommandProcessOwner {
                       reason: `Preserved group ${String(record.pgid)} bound: ${veto}`,
                     };
                   }
-                  return fresh;
+                  // Held until the signal has been sent or withheld, below.
+                  admissions.hold();
+                  const reason = admissions.obstacle(
+                    record,
+                    inherited ? undefined : anchor,
+                  );
+                  return reason === undefined
+                    ? fresh
+                    : { supported: false, reason };
                 },
                 reportAbstention: () => {
                   /* Durable outcomes are the future active-warning input. */
                 },
               },
-            ));
+            ).finally(() => {
+              admissions.release();
+            }));
           if (outcome.status === 'sent') {
             progress.observed = true;
             const terminal =
@@ -1094,12 +1152,14 @@ export class CommandProcessJournal implements CommandProcessOwner {
           ![...recorded].some((pid) => occupied.has(pid))
         ) {
           disappearance.pending = false;
+          // Another sweep may have recorded a hint this snapshot never considered.
           source.transaction(() => {
-            source
-              .prepare('DELETE FROM command_pids WHERE life = ?')
-              .run(previous.life);
-            recorded.clear();
+            const discharge = source.prepare(
+              'DELETE FROM command_pids WHERE life = ? AND pid = ?',
+            );
+            for (const pid of recorded) discharge.run(previous.life, pid);
           })();
+          recorded.clear();
         }
         if (round === MAX_DISCOVERY_PASSES - 1) {
           const markedGroups = new Set(
@@ -1117,12 +1177,10 @@ export class CommandProcessJournal implements CommandProcessOwner {
           // them to this life, so unmarked survivors remain accountable after
           // restart. These hints never confer membership or signal authority.
           source.transaction(() => {
-            const remember = source.prepare(
-              'INSERT OR IGNORE INTO command_pids VALUES(?,?)',
-            );
+            const remember = source.prepare(RECORD_HINT);
             for (const group of markedGroups) {
               if (group > 0 && !recorded.has(group)) {
-                remember.run(previous.life, group);
+                remember.run({ life: previous.life, pid: group });
                 recorded.add(group);
               }
             }
@@ -1149,27 +1207,150 @@ export class CommandProcessJournal implements CommandProcessOwner {
         }
       }
       if (!retained && !disappearance.pending) {
-        source.transaction(() => {
-          source
-            .prepare('DELETE FROM command_pids WHERE life = ?')
-            .run(previous.life);
-          source
-            .prepare('DELETE FROM command_lives WHERE life = ?')
-            .run(previous.life);
-        })();
-        const token = this.recordedToken(
-          previous.life,
-          previous.vnode,
-          tokenDirectory,
-          source === this.sql ? aliasTokenDirectory : undefined,
-        );
-        if (token) retireCommandLifeToken(token);
+        if (retireLife(source, previous.life, recorded)) {
+          const token = this.recordedToken(
+            previous.life,
+            previous.vnode,
+            tokenDirectory,
+            source === this.sql ? aliasTokenDirectory : undefined,
+          );
+          if (token) retireCommandLifeToken(token);
+        } else {
+          outcomes.push({
+            status: 'abstained',
+            life: previous.life,
+            reason:
+              'Another daemon recorded command work for this life during the sweep',
+          });
+        }
       }
       save('running');
     }
     return finish(
       complete && duplicates.size === 0 ? 'complete' : 'incomplete',
     );
+  }
+}
+
+/**
+ * A hint is only reachable through its life, so one statement checks the life
+ * and records the hint: a concurrent retirement can never leave an orphan.
+ */
+const RECORD_HINT =
+  'INSERT OR IGNORE INTO command_pids SELECT life, @pid FROM command_lives WHERE life = @life';
+
+/**
+ * Retire a life only if every hint it has now was accounted for by this sweep.
+ * The write lock keeps another sweep from recording one between the check and
+ * the deletion. Hints already orphaned by an earlier release go at the same
+ * time: no sweep can enumerate them, and a live daemon's hints have a life.
+ */
+function retireLife(
+  source: Database.Database,
+  life: string,
+  accounted: ReadonlySet<number>,
+): boolean {
+  return source
+    .transaction(() => {
+      const hints = source
+        .prepare<[string]>('SELECT pid FROM command_pids WHERE life = ?')
+        .pluck()
+        .all(life);
+      if (hints.some((pid) => !accounted.has(pid as number))) return false;
+      source.prepare('DELETE FROM command_lives WHERE life = ?').run(life);
+      source
+        .prepare(
+          'DELETE FROM command_pids WHERE NOT EXISTS (SELECT 1 FROM command_lives WHERE command_lives.life = command_pids.life)',
+        )
+        .run();
+      return true;
+    })
+    .immediate();
+}
+
+/**
+ * Longest wait for another daemon's journal commit before withholding signals.
+ * It ages the final identity reading, so it stays within the duration of the
+ * process-table read itself.
+ */
+const ADMISSION_LOCK_WAIT_MS = 50;
+
+/**
+ * Closes the interval between a sweep's journal snapshot and its signals to
+ * concurrent admissions (008 §4.2). The journals' write locks are held only
+ * from this check until the synchronous signals that follow it, never across
+ * process sampling, so an admission commits either before the check, where it
+ * protects its owner, or after the signals.
+ */
+class AdmissionGate {
+  private readonly known: ReadonlySet<string | undefined>;
+  private held: Database.Database[] = [];
+  private owners: readonly ProcessIdentityRecord[] = [];
+  /** A reason that applies to every candidate, not only to a late owner. */
+  private withheld: string | undefined;
+
+  constructor(
+    private readonly sources: readonly Database.Database[],
+    snapshot: readonly IJournalLife[],
+    private readonly readLives: (source: Database.Database) => IJournalLife[],
+    private readonly legacyJournalAppeared: () => boolean,
+  ) {
+    this.known = new Set(snapshot.map(({ life }) => life));
+  }
+
+  /** Lock out admissions, then read every life admitted since the snapshot. */
+  hold(): void {
+    this.owners = [];
+    this.withheld = undefined;
+    try {
+      if (this.legacyJournalAppeared())
+        throw new Error('a legacy command journal appeared during the sweep');
+      for (const source of this.sources) {
+        const wait = String(source.pragma('busy_timeout', { simple: true }));
+        source.pragma(`busy_timeout = ${String(ADMISSION_LOCK_WAIT_MS)}`);
+        try {
+          source.exec('BEGIN IMMEDIATE');
+          this.held.push(source);
+        } finally {
+          source.pragma(`busy_timeout = ${wait}`);
+        }
+      }
+      const owners: ProcessIdentityRecord[] = [];
+      for (const { life, row } of this.sources.flatMap(this.readLives)) {
+        if (life === undefined || this.known.has(life)) continue;
+        if (!row.success || row.data.owner === null)
+          throw new Error('a newly admitted daemon life has no known owner');
+        owners.push(row.data.owner);
+      }
+      this.owners = owners;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.withheld = `Concurrent daemon admissions could not be ruled out: ${message}`;
+    }
+  }
+
+  /** A late owner is neither cleanup work nor an anchor for its group. */
+  obstacle(
+    record: ProcessIdentityRecord,
+    anchor: ProcessIdentityRecord | undefined,
+  ): string | undefined {
+    if (this.withheld !== undefined) return this.withheld;
+    const owns = (candidate: ProcessIdentityRecord | undefined): boolean =>
+      this.owners.some(
+        (owner) =>
+          owner.pid === candidate?.pid &&
+          owner.startTime === candidate.startTime,
+      );
+    if (owns(record))
+      return 'Identifier belongs to a currently registered daemon owner';
+    return owns(anchor)
+      ? 'Group anchor is a currently registered daemon owner'
+      : undefined;
+  }
+
+  /** Nothing was written, so ending the transaction performs no journal sync. */
+  release(): void {
+    for (const source of this.held.splice(0)) source.exec('COMMIT');
   }
 }
 
@@ -1402,6 +1583,8 @@ async function signalCandidateBatch(
   candidates: readonly {
     readonly record: ProcessIdentityRecord;
     readonly inherited: boolean;
+    /** The marked member whose group membership confirms an unmarked candidate. */
+    readonly anchor: ProcessIdentityRecord | undefined;
   }[],
   boot: string | undefined,
   life: string,
@@ -1413,6 +1596,7 @@ async function signalCandidateBatch(
     decisions: ReadonlyMap<number, SweepSignalDecision>,
   ) => void,
   confirmation: TerminalConfirmationBudget,
+  admissions: AdmissionGate,
 ): Promise<ReadonlyMap<number, SweepSignalDecision>> {
   if (candidates.length === 0) return new Map();
   const freshBoot = await readBootIdentity();
@@ -1426,10 +1610,12 @@ async function signalCandidateBatch(
   const fresh = await readProcessTable();
   if (fresh.supported)
     refreshWatchdogBounds(boundedGroups, watchdogs, fresh.processes);
+  // Nothing below awaits I/O until the locks are released after the signals.
+  if (fresh.supported) admissions.hold();
   // Evaluate every obstruction before invoking any signal gate. A readable
   // watchdog cannot lend its evidence to another member, nor lose its timer
   // because its own row happened to be enumerated first.
-  for (const { record, inherited } of candidates) {
+  for (const { record, inherited, anchor } of candidates) {
     const current = fresh.supported
       ? fresh.processes.find((p) => p.pid === record.pid)
       : undefined;
@@ -1448,7 +1634,9 @@ async function signalCandidateBatch(
               ? (marks.unreadableReasons?.get(record.pid) ??
                 'ownership mark differs or is unreadable')
               : marks.reason
-            : undefined;
+            : current !== undefined
+              ? admissions.obstacle(record, anchor)
+              : undefined;
     if (reason !== undefined) groupVetoes.set(record.pgid, reason);
   }
   if (fresh.supported) {
@@ -1492,7 +1680,7 @@ async function signalCandidateBatch(
     }
   }
   const results = await Promise.all(
-    candidates.map(async ({ record, inherited }) => ({
+    candidates.map(async ({ record, inherited, anchor }) => ({
       record,
       outcome:
         preserved.get(record.pid)?.outcome ??
@@ -1522,7 +1710,12 @@ async function signalCandidateBatch(
                         'Boot or inherited ownership mark could not be confirmed at signal time')
                       : 'Boot or inherited ownership mark could not be confirmed at signal time',
                 });
-              return Promise.resolve(fresh);
+              const obstacle = admissions.obstacle(record, anchor);
+              return Promise.resolve(
+                obstacle === undefined
+                  ? fresh
+                  : { supported: false, reason: obstacle },
+              );
             },
             reportAbstention: () => {
               /* Committed with the batch before terminal queries. */
@@ -1531,6 +1724,7 @@ async function signalCandidateBatch(
         )),
     })),
   );
+  admissions.release();
   // Verification abstentions, disappearances and delivery failures are also
   // final decisions; terminal queries for other PIDs must not defer them.
   commitDecisions(

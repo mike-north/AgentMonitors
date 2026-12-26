@@ -348,3 +348,71 @@ describe('delivery liveness after a daemon dies mid-session (issue #536)', () =>
     expect(methods.length).toBeGreaterThanOrEqual(3);
   });
 });
+
+/** Claude Code's payload `cwd` follows `cd`; the project directory does not. */
+describe('Claude hooks after the agent changes directory', () => {
+  it('delivers pending work and ends the session from a subdirectory', async () => {
+    const f = fixture();
+    const elsewhere = path.join(f.workspace, 'src');
+    mkdirSync(elsewhere);
+    const moved = { cwd: elsewhere };
+    expect((await sessionStart(f)).code).toBe(0);
+    const { socket } = endpoint(f);
+    await daemonPid(socket);
+    const [session] = await callDaemon(
+      'session.list',
+      {},
+      { socketPath: socket },
+    );
+    await waitFor('baseline', async () => {
+      const history = await callDaemon(
+        'history.list',
+        {},
+        { socketPath: socket },
+      );
+      return history.length > 0;
+    });
+    writeFileSync(f.watched, 'changed');
+    await waitFor('unread event', async () => {
+      const events = await callDaemon(
+        'events.list',
+        { sessionId: session?.id ?? '', unreadOnly: true },
+        { socketPath: socket },
+      );
+      return events.length === 1;
+    });
+
+    const delivered = await hook(f, ['hook', 'deliver'], {
+      ...moved,
+      hook_event_name: 'UserPromptSubmit',
+    });
+    expect(delivered.stdout).toContain('additionalContext');
+
+    const ended = await hook(f, ['session', 'end'], {
+      ...moved,
+      hook_event_name: 'SessionEnd',
+    });
+    expect(ended.stderr).toContain(`session ${session?.id ?? ''} ended`);
+  }, 60_000);
+});
+
+/** Events are projected by exact path, so every spelling must store one form. */
+describe('session start with an unnormalized workspace path', () => {
+  it('registers the normalized path', async () => {
+    const f = fixture();
+    delete f.env['CLAUDE_PROJECT_DIR'];
+    const started = await hook(f, ['session', 'start'], {
+      cwd: `${f.workspace}/`,
+      hook_event_name: 'SessionStart',
+    });
+    expect(started.code, started.stderr).toBe(0);
+    const { socket } = endpoint(f);
+    await daemonPid(socket);
+    const sessions = await callDaemon(
+      'session.list',
+      {},
+      { socketPath: socket },
+    );
+    expect(sessions.map((s) => s.workspacePath)).toEqual([f.workspace]);
+  }, 60_000);
+});

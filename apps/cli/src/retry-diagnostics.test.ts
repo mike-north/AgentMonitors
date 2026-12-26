@@ -59,6 +59,9 @@ const recordKeys = [
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 const execute = promisify(execFile);
+// Most cases start several CLI processes, each bounded at 15 s. The test budget
+// stays above that bound, so a slow process fails with its own output (004 §2.9).
+vi.setConfig({ testTimeout: 30_000 });
 let cliCompileCache: string;
 let root: string;
 let socketPath: string;
@@ -79,6 +82,7 @@ beforeEach(() => {
   writeLocalState(root, { enabled: true });
 });
 afterEach(async () => {
+  vi.useRealTimers();
   if (server) {
     await new Promise<void>((resolve, reject) =>
       server?.close((error) => (error ? reject(error) : resolve())),
@@ -1785,7 +1789,15 @@ async function seedDrop(
     const runtime = new AgentMonitorRuntime(new RuntimeStore(db), registry, [
       claudeCodeAdapter,
     ]);
-    const tick = await runtime.tick(monitors, root);
+    // The every-minute cron is due only while the source starts in the minute
+    // the tick began in, so hold the clock still for the whole tick.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    let tick;
+    try {
+      tick = await runtime.tick(monitors, root);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(tick.erroredObservations).toEqual([
       {
         monitorId: 'dropper',

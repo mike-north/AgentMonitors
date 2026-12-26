@@ -74,9 +74,9 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
 - `context.now: Date` — timestamp supplied by the runtime.
 - `context.workspacePath?: string` — runtime workspace/config root for project monitor evaluation.
   File-system-oriented sources use this to resolve project-relative scope without depending on the
-  daemon process cwd. For user-level monitors using absolute or home-relative globs,
-  `workspacePath` is `null`; the source MUST NOT use the daemon process `cwd` as a fallback for
-  glob resolution. The full sigil-based glob scope rules are in [§3.5](#35-glob-scope-resolution-sigil-based-syntax-for-user-level-monitors-target).
+  daemon process cwd. A user-level monitor (_target_)
+  receives the workspace of the project it is running in, so `workspacePath` is set for it too. Path
+  rules are in [§3.5](#35-path-resolution-target).
 - `context.signal?: AbortSignal` — supplied to `watch()` only; the runtime aborts it to tear the watcher down (daemon shutdown, monitor removal). A `watch()` implementation **SHOULD** stop yielding and release resources when it fires. Unused by `observe()`.
 
 ### 2.3 Observation result
@@ -89,7 +89,12 @@ The interface definition (verified: `libs/core/src/observation/types.ts`):
   that is meaningfully different from ordinary `no-change`. The runtime records it in
   `observation_history` only when the source returned zero observations and emitted nothing.
 - `execution?: ObservationExecution` — optional report of a one-shot run behind this result, shown
-  by `monitor test` and never persisted ([§2.9](#29-execution-reports-and-source-health-current)).
+  by `monitor test`. Only a failed run's `exitCode` is persisted, on the history row, when `failure`
+  is unset ([§2.9](#29-execution-reports-and-source-health-current)).
+- `failure?: string` — set when the run failed although the source still returns a result. The
+  runtime admits the observations and `nextState` as usual and records the run as `errored` with
+  this message ([002 §15](./002-runtime-delivery.md#15-persistence-schema-appendix)). It MUST NOT
+  contain `env` values or command output.
 
 Each `Observation` **MAY** include the following fields (verified: `libs/core/src/observation/types.ts`):
 
@@ -104,6 +109,7 @@ Each `Observation` **MAY** include the following fields (verified: `libs/core/sr
 | `queryScope`   | `Record<string, string \| string[]>?` | Source-defined query metadata used for read-time scoping.                                                                                                                                                                                                                 |
 | `changeKind`   | `ChangeKind?`                         | The lifecycle transition this observation reports (see below).                                                                                                                                                                                                            |
 | `salience`     | `Urgency?`                            | Source-classified per-observation salience (`low` \| `normal` \| `high`).                                                                                                                                                                                                 |
+| `health`       | `'failing' \| 'recovered'?`           | Set when the observation reports the source's own health instead of content (§11.5). The runtime does not shape or gate it ([002 §1.1.6](./002-runtime-delivery.md)).                                                                                                     |
 | `snapshot`     | `unknown?`                            | Point-in-time snapshot metadata captured at fire time.                                                                                                                                                                                                                    |
 
 `ChangeKind` is a **source-agnostic** vocabulary so consumers reason about change uniformly across
@@ -371,16 +377,21 @@ in that position conveys nothing and crowds out what does.
 ### 2.9 Execution reports and source health (current)
 
 Both members are optional, diagnostic only, and change nothing about scheduling, events or delivery.
+(The cancellation convention below does change what is recorded.)
 
 - `ObservationResult.execution` reports the one-shot run behind a result: `failed` (the source's
   verdict), `exitCode` when the program ran to completion, `error` when it did not, and bounded
-  `stdoutExcerpt` / `stderrExcerpt`. The runtime MUST NOT persist it. `monitor test` shows it
-  ([005](./005-cli-reference.md)).
+  `stdoutExcerpt` / `stderrExcerpt`. `monitor test` shows it ([005](./005-cli-reference.md)). The
+  runtime MUST NOT persist it, with one exception: for a `failed` report on a result with no
+  `failure`, it keeps `exitCode` on the run's batch history row
+  ([002 §15](./002-runtime-delivery.md#15-persistence-schema-appendix)).
 - `ObservationSource.describeHealth(config, state)` judges the latest observation from the source's
   own persisted `nextState`, returning `{ severity: 'failure' | 'warning', message }` or nothing.
   The runtime passes the state through without reading it, and `doctor` reports the answer. The
   message MUST NOT contain `env` values or command output. Later releases may add `severity` values;
   a consumer treats an unrecognized one as `warning`.
+- A source whose run is cut short by daemon shutdown MAY reject with an error named
+  `ObservationCancelledError`. The runtime then records no outcome, error or state change.
 
 ## 3. Bundled Source: `file-fingerprint`
 
@@ -472,14 +483,21 @@ would attempt to `fs.readFile` that directory entry and crash with `EISDIR`. The
 This applies identically to `ignore` patterns. However, `nodir` is `lstat`-based: a symlink whose
 target is a directory (e.g. `docs/generated -> ../build/docs`) reports as a symlink, not a
 directory, so it survives `nodir` and would still reach `fs.readFile` and crash with the same
-`EISDIR`. The second layer, a `stat`-based (i.e. symlink-following) directory check, runs
-immediately before hashing each surviving path and skips it if the real target is a directory. Only
+`EISDIR`. The second layer, a `stat`-based (i.e. symlink-following) regular-file check, runs
+immediately before hashing each surviving path and skips it if the real target is not a regular file. Only
 with both layers does the source never crash with `EISDIR` on a directory-shaped glob match.
 Verified: `plugins/source-file-fingerprint/src/index.ts` (`expandGlob` for the `nodir` layer;
-`isDirectory` for the follow-symlink layer) and `plugins/source-file-fingerprint/src/index.test.ts`,
+`entryKind` for the follow-symlink layer) and `plugins/source-file-fingerprint/src/index.test.ts`,
 describe block "directory entries in glob matches (issue #377)" — tests "fingerprints only files
 under docs/\*\*, never the directory itself", "ignores directory entries matched by an ignore glob
 the same way", and "skips a symlink whose target is a directory, without crashing".
+
+**Only regular files are sampled** (_current_, issue #870). A matched entry that cannot be read as
+a file is skipped, and the other files are still observed: a dangling or looping symlink, a socket,
+a FIFO or device, and a name that is not valid UTF-8. A permission error (`EACCES`, `EPERM`) is not
+a skip: it still fails the whole observation, so the prior fingerprints are kept and nothing is
+reported `deleted`. Verified: `plugins/source-file-fingerprint/src/index.test.ts`, "entries that
+cannot be read as a file".
 
 If a run matches zero files — including a glob that matches **only** directory entries, e.g.
 `empty-dir/**` on a directory with no files in it — the source returns no observations and sets
@@ -513,8 +531,8 @@ retry or settling timer. A stable empty or partial file is legitimate input: thi
 infer a writer's future intent, and does not promise atomicity against undetectable concurrent
 writes. Verified: `plugins/source-file-fingerprint/src/read-consistency.test.ts`.
 
-**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount or a FIFO
-with no writer. The daemon therefore runs this source's observation in a killable child
+**Where the daemon runs it (current — #790).** Configured globs can reach a hung mount, and a
+matched file can be replaced by a FIFO between its type check and its read. The daemon therefore runs this source's observation in a killable child
 ([008 §3.4](./008-reliability-process-hygiene.md)). The child calls the package's exported
 `observeFileFingerprint()`, which is the source's `observe()` plus a progress callback after each
 glob or ignore expansion, each matched file's sample and each departed file's existence check. The
@@ -523,7 +541,8 @@ progress may take longer. The source's results and its contract are unchanged. A
 observation fails like any other source error: the previous checkpoint is kept and no event is
 produced. The result, including each observation's snapshot text (the sampled file content),
 crosses the child's IPC channel in full; there is no separate size cap beyond the source's own
-whole-file reads. In-process callers such as `daemon once` and `monitor test` call the source
+whole-file reads. `daemon once` uses the same child, because it holds the workspace database open
+([002 §3.1](./002-runtime-delivery.md)). `monitor test` opens no database and calls the source
 directly.
 
 ### 3.3 Change kinds
@@ -533,9 +552,10 @@ After the baseline run, the source classifies every observed transition and sets
 
 - **`created`** — a glob-matched path with no prior fingerprint (a new file after baseline).
 - **`modified`** — a matched path whose hash changed (the original behavior).
-- **`deleted`** — a previously-tracked path that is **gone from disk** (a `stat` of the absolute
-  path fails). Information is lost.
-- **`descoped`** — a previously-tracked path that **still exists on disk** but is no longer matched
+- **`deleted`** — a previously-tracked path that can no longer be read as a file: it is **gone from
+  disk** (a `stat` of the absolute path reports it missing), or it is now a dangling or looping
+  symlink, a directory, a socket or another non-regular entry (§3.2). Information is lost.
+- **`descoped`** — a previously-tracked path that **is still a file on disk** but is no longer matched
   by the globs (only reachable when the monitor's `globs` are edited). No information is lost; the
   file is simply no longer observed.
 
@@ -562,219 +582,52 @@ Verified: `plugins/source-file-fingerprint/src/index.ts` (`buildAbsentObservatio
 salience + end-to-end escalation tests in
 `plugins/source-file-fingerprint/src/index.test.ts`.
 
-### 3.5 Glob scope resolution: sigil-based syntax for user-level monitors (_target_)
+### 3.5 Path resolution (_target_)
 
-> **Status: target** (Refs #194). The **project-level** behavior described in §3.1 — resolving
-> bare-relative `globs` against `context.workspacePath` — is **current** and unchanged. The rules
-> below add two new scope classes (absolute and home-relative) that are valid forms for
-> **user-level** monitors. User-level bare-relative glob rejection is **target** pending a guard in
-> `agentmonitors validate`. See [001 §6.1](./001-monitor-definition.md) for the authoring
-> perspective. Project-relative fan-out for user-level monitors (one definition → N
-> workspace-scoped instances) is **out of scope** for this release and is tracked in issue #258.
+> **Status: target** (Refs #194, #258). Project-relative and absolute paths already resolve as
+> described here. Home expansion, its validation, and loading user-level monitors are not built: today
+> `~/…` passes `validate` and matches nothing. The authoring view is
+> [001 §6.1](./001-monitor-definition.md#61-user-level-monitors-target).
 
-#### 3.5.1 Scope class determination
+#### 3.5.1 Rules
 
-The scope class of every pattern in a monitor's `globs` (and `ignore`) array is determined by the
-**leading character** of each pattern string. No separate `scope:` field is used.
+These rules apply to `globs`, `ignore` and `cwd` in every bundled source that accepts them, for
+project and user-level monitors alike.
 
-| Leading character  | Scope class      | Resolution                                                                                                                                                    |
-| ------------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/`                | Absolute         | Passed to `globSync` unchanged. `cwd` is irrelevant.                                                                                                          |
-| `~`                | Home-relative    | Expanded via `os.homedir()` (see §3.5.2) before being passed to `globSync`. `cwd` is irrelevant.                                                              |
-| _(any other char)_ | Project-relative | Resolved against `context.workspacePath` exactly as today (§3.1). `cwd` is resolved against that same root if provided; `globSync` is called with that `cwd`. |
+| Leading character  | Resolution                                                                      |
+| ------------------ | ------------------------------------------------------------------------------- |
+| `/`                | Absolute. Used as written.                                                      |
+| `~`                | `~` alone or `~/…` expands to `os.homedir()`, then is treated as absolute.      |
+| _(any other char)_ | Resolved against `cwd` when given, which itself resolves against the workspace. |
 
-This determination runs **per pattern**, not per monitor. However, the no-mixing rule (§3.5.3)
-means that in practice all patterns in a given monitor will have the same scope class.
+- `~` followed by any character other than `/` (`~alice/notes.md`) **MUST** be rejected by
+  the source's `scopeSchema`, so `validate`, `watch declare` and the runtime preflight all refuse it:
 
-#### 3.5.2 `~` expansion rule
+  > _"`~user` home expansion is not supported. Use an absolute path or `~/…` instead."_
 
-A pattern whose first character is `~` **MUST** be expanded using `os.homedir()` before glob
-expansion:
+- One monitor **MAY** mix absolute, home-relative and project-relative paths. Each project keeps its
+  own baseline, so a mixed monitor's baseline is never shared between projects.
+- A source **MUST NOT** fall back to the daemon's working directory when a workspace is supplied.
+  `incoming-changes` does so today (§6) and must resolve an omitted or relative `cwd` against
+  `context.workspacePath`.
 
-- `~` alone → `os.homedir()`
-- `~/…` → `os.homedir() + '/…'`
+#### 3.5.2 User-level monitors
 
-The expanded result is an **absolute path**, and `globSync` is called with it as if it were a
-`/`-prefixed pattern (no `cwd` involvement).
+A source needs no knowledge of where a monitor was defined. It receives the workspace of the project
+it runs in, and its state is stored for that monitor and workspace
+([002 §2.9](./002-runtime-delivery.md#29-user-level-monitors-in-a-project-target)).
 
-`~user` forms (patterns beginning with `~` followed immediately by a character other than `/`)
-are **not** supported and **MUST** be rejected at `agentmonitors validate` with a clear error:
+#### 3.5.3 Validation implications
 
-> _"`~user` home expansion is not supported. Use an absolute path or `~/…` instead."_
-
-**Rationale:** `~user` expansion requires looking up another user's home directory via
-platform-specific APIs that are unreliable in daemon contexts. The common author intent
-("files in my home directory") is fully covered by `~/…`. The restriction is narrow and
-self-correcting via the validate error.
-
-#### 3.5.3 No-mixing rule
-
-All patterns within a single monitor's `globs` array (and `ignore` array) **MUST** belong to the
-same scope class. A monitor that mixes scope classes — for example, one `/var/log/x.log` (absolute)
-and one `src/**/*.ts` (project-relative) in the same `globs` array — **MUST** be rejected at
-`agentmonitors validate` with a clear error:
-
-> _"Mixed glob scope classes in one monitor: found absolute and project-relative patterns. Split
-> into two monitors — one per scope class."_
-
-**Why this constraint exists:** a single monitor corresponds to a single `sourceState` and a
-single baseline. Mixing scope classes would produce a baseline spanning both user-level files and
-project-relative files, making the baseline ambiguous when a daemon serves multiple workspaces
-(does the project-relative half belong to workspace A, workspace B, or all of them?). Two
-monitors with separate identities, separate baselines, and separate event streams avoid the
-ambiguity cleanly.
-
-**Scope classes involved in the no-mixing rule:**
-
-- absolute + home-relative = **allowed** (both are workspace-agnostic; technically two classes
-  but both resolve without a workspace; `agentmonitors validate` **SHOULD** warn that mixing
-  these two in one monitor is unusual but **MUST NOT** reject it as an error)
-- absolute + project-relative = **rejected**
-- home-relative + project-relative = **rejected**
-
-> _Note:_ in practice, mixing absolute and home-relative is extremely unlikely (authors either
-> watch files under `~` or at an absolute path, not both in one monitor). The SHOULD-warn rather
-> than MUST-reject treatment keeps the rule simple without creating a false positive footgun.
-
-#### 3.5.4 User-level monitor glob constraint (target)
-
-A `MONITOR.md` living in a **user-level monitors root** (the global config root rather than a
-project `.claude/monitors/` directory) **MUST NOT** use bare-relative `globs`. The daemon cannot
-determine which workspace root to resolve bare-relative patterns against for a user-level monitor
-without the project-relative fan-out machinery (issue #258), and silently resolving against the
-daemon process `cwd` would produce wrong paths.
-
-`agentmonitors validate` **MUST** detect this condition and reject it with a clear error:
-
-> _"Bare-relative globs in a user-level monitor are not supported (Refs #258). Use `/…` for
-> absolute paths or `~/…` for home-relative paths instead."_
-
-Until the user-level context flag is propagated into the validation path, this check **MUST** be
-implemented conservatively: if the validator is invoked with a `--user-level` flag (or an
-equivalent context indicating the monitors directory is not a project `.claude/monitors/`
-directory), bare-relative patterns are rejected. Without that flag, bare-relative patterns are
-accepted as project-relative (preserving the current behavior for project-level monitors). The
-mechanism for communicating user-vs-project context to `validate` is an implementation detail;
-the observable contract is: **bare-relative + user-level = validate error**.
-
-#### 3.5.5 Events from workspace-agnostic monitors
-
-A `file-fingerprint` user-level monitor whose `globs` are all absolute or all home-relative
-produces **workspace-agnostic** events: events whose `workspacePath` is `null`. These are
-projected into **all lead sessions** via the existing `sessionsForWorkspace(null)` path.
-
-This reuses existing infrastructure: workspace-agnostic events already exist in the runtime for
-other sources. No new projection machinery is required for the absolute/home-relative forms.
-
-Project-relative user-level monitors (which would produce per-workspace events from a single
-definition) require the fan-out machinery tracked in issue #258 and are **not** covered here.
-
-#### 3.5.6 Concrete examples
-
-**Valid — home-relative user-level monitor (target):**
-
-```yaml
-# In a user-level monitors root (global config root)
-watch:
-  type: file-fingerprint
-  globs:
-    - '~/notes/**/*.md'
-    - '~/inbox.txt'
-```
-
-`~/notes/**/*.md` and `~/inbox.txt` are both home-relative. `~` is expanded to `os.homedir()`.
-The resulting events have `workspacePath: null` and project into all lead sessions.
-
-**Valid — absolute user-level monitor (target):**
-
-```yaml
-watch:
-  type: file-fingerprint
-  globs:
-    - '/var/log/app.log'
-    - '/etc/hosts'
-```
-
-Both patterns are absolute. The resulting events have `workspacePath: null`.
-
-**Valid — project-level monitor using bare-relative (current; unchanged):**
-
-```yaml
-# In a project .claude/monitors/ directory
-watch:
-  type: file-fingerprint
-  globs:
-    - 'src/**/*.ts'
-    - 'package.json'
-```
-
-Bare-relative in a project-level monitor. Resolved against `context.workspacePath` as today. No
-change to existing behavior.
-
-**Invalid — bare-relative in a user-level monitor (target; rejected at validate):**
-
-```yaml
-# In a user-level monitors root — INVALID
-watch:
-  type: file-fingerprint
-  globs:
-    - 'src/**/*.ts' # ERROR: no workspace to resolve against at user level
-```
-
-`agentmonitors validate` rejects this with a clear error directing the author to use `~/…` or
-an absolute path.
-
-**Invalid — `~user` form (target; rejected at validate):**
-
-```yaml
-watch:
-  type: file-fingerprint
-  globs:
-    - '~alice/notes.md' # ERROR: ~user expansion is not supported
-```
-
-`agentmonitors validate` rejects this with a clear error directing the author to use an absolute
-path or `~/…`.
-
-**Invalid — mixed scope classes (target; rejected at validate):**
-
-```yaml
-watch:
-  type: file-fingerprint
-  globs:
-    - '/var/log/app.log' # absolute
-    - 'src/**/*.ts' # project-relative — MIXES scope classes
-```
-
-`agentmonitors validate` rejects this with a clear error directing the author to split into two
-monitors.
-
-#### 3.5.7 Validation implications
-
-The following test scenarios cover the sigil-based glob scope feature:
-
-- **Happy path — home-relative user-level monitor:** a user-level monitor with
-  `globs: ['~/notes/x.md']` is accepted by `agentmonitors validate`; the `~` in the pattern
-  expands to `os.homedir()` at observe time; the resulting event has `workspacePath: null`; the
-  event projects into a lead session for a different workspace (workspace-agnostic projection).
-- **Happy path — absolute user-level monitor:** a user-level monitor with
-  `globs: ['/var/log/x.log']` is accepted; the event has `workspacePath: null`.
-- **Happy path — fixed single file:** a user-level monitor with a single fixed file path
-  (e.g., `globs: ['/etc/hosts']`) is accepted; this is the simplest workspace-agnostic form.
-- **Happy path — project-relative project monitor (current, unchanged):** a project-level monitor
-  with `globs: ['src/**/*.ts']` continues to resolve against `context.workspacePath` exactly as
-  today; no behavior change.
-- **Negative — bare-relative in user-level monitor:** `agentmonitors validate --user-level`
-  with `globs: ['src/**/*.ts']` exits non-zero with a message referencing #258 and directing the
-  author to use `~/…` or an absolute path.
-- **Negative — `~user` form:** `agentmonitors validate` with `globs: ['~alice/notes.md']` exits
-  non-zero with a message saying `~user` expansion is not supported.
-- **Negative — mixed scope classes:** `agentmonitors validate` with
-  `globs: ['/var/log/x', 'src/foo.ts']` exits non-zero with a message directing the author to
-  split into two monitors.
-- **Cross-session projection:** a workspace-agnostic event (from an absolute or home-relative
-  user-level monitor) projects into a session whose `workspacePath` is a project directory
-  different from where the monitor is defined — proving `sessionsForWorkspace(null)` is used.
+- **Home expansion:** `globs: ['~/notes/x.md']` observes a change to that file, in a user-level and a
+  project monitor. `cwd: ~/notes` works the same way in each source that accepts `cwd`.
+- **Project-relative user-level monitor:** the same definition, run for two workspaces, keeps a
+  separate baseline for each. A change in one yields no observation in the other.
+- **No match:** a workspace without the file yields no observation.
+- **Mixed paths:** `globs: ['/var/log/x', 'src/foo.ts']` is accepted and observes both.
+- **Negative:** `globs: ['~alice/notes.md']` fails `validate` with the message above.
+- **Daemon directory:** `incoming-changes` with no `cwd` observes the workspace's repository when the
+  daemon was started elsewhere.
 
 ### 3.8 Watch mode: event-driven change detection (TARGET)
 
@@ -984,6 +837,25 @@ For example, `{"items":[{"b":2,"a":1}]}` and `{"items":[{"a":1,"b":2}]}` compare
 Changing `[1,2]` to `[2,1]` counts as a change. Core verifies these ordering rules in
 `libs/core/src/observation/json-comparison.test.ts`.
 
+**Reading the body** (_current_, issue #892). `api-poll` chooses the encoding in this order, and drops
+a byte-order mark:
+
+1. A UTF-8 or UTF-16 byte-order mark decides.
+2. A body that is valid UTF-8 is read as UTF-8, even when its label says otherwise, because a wrong
+   label can map different text to the same characters. Bodies labelled UTF-16 or ISO-2022-JP that
+   contain NUL or escape bytes, respectively, keep their label.
+3. Otherwise the charset in `Content-Type` decides, and UTF-8 when it is missing or unknown.
+
+`json-diff`, keyed collections (§12) and the runtime's structural `diffText` compare an integer
+literal that a number cannot hold by its digits, so `9007199254740992` and `9007199254740993`
+differ and are distinct collection keys. Other numbers compare by value, so `1`, `1.0` and `1e0`
+are equal; non-integer literals keep double precision. A body equal to the saved one is not parsed for
+comparison, and only a body with a run of 16 or more digits takes the slower exact parse. State saved
+by an earlier version, which read every body as UTF-8 and rounded large keys, is compared with the
+new body read the same way, so only a difference in content is reported.
+`command-poll` change detection still rounds large integers (_target_: the same rule). Verified:
+`plugins/source-api-poll/src/index.test.ts`, "reading response bodies".
+
 **`json-diff` renders a structural `diffText`, not a text line diff (issue #437).** This `strategy`
 value is read by the runtime's diff renderer (the source-agnostic `change-detection.strategy` this
 row and §11.3 describe) to choose how `diffText` is rendered, not only whether a change occurred:
@@ -1064,6 +936,13 @@ When a change is detected, the source emits one observation (verified: `plugins/
 
 This treats the polled URL as the source-defined object identity (SP3).
 
+At `high` urgency, a change with no diff yet (the first one after the source baseline) delivers the
+response body as the new value ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)).
+
+> **Warning:** at `high` urgency the start of the response body is shown verbatim to the agent and
+> recorded in the host transcript, including fields that never change. Do not point a `high` monitor
+> at an endpoint that returns credentials.
+
 **Note:** Unlike `file-fingerprint`, `api-poll` always sets `snapshotText` to the response body without a binary check. The `snapshot` field records `bodyLength` and `strategy` rather than full body content.
 
 ### 4.5 Stateful behavior
@@ -1073,6 +952,14 @@ This treats the polled URL as the source-defined object identity (SP3).
 against `context.previousState` and emit an observation only when `hasChanged` returns `true`.
 
 A **non-2xx** response is not a valid baseline for body-diffing strategies — see §4.8.
+
+**A baseline belongs to one target** (_current_, issue #890). `nextState` also records a digest of
+what is watched: `url`, `method`, whether the strategy is `status-code` (which stores no body), and
+the `collection` block; in composite mode (§2.6), `method` and the parts' ids and URLs. When it
+differs, the next successful call takes a new baseline and emits nothing. `auth`, `headers` and
+`timeout` are not part of it, so rotating a credential does not discard a change; a token carried in
+the URL itself is part of the URL. State saved before the digest was recorded is compared as before,
+and records it. Verified: `plugins/source-api-poll/src/index.test.ts`, "editing what is watched".
 
 ### 4.8 Non-2xx responses → errored observation
 
@@ -1313,10 +1200,11 @@ cadence:
 ```
 
 Optional source field: `label` (string). The source emits a tick when called. Its monitor
-can set an interval or cron through `cadence`, and defaults to a five-minute interval. Legacy
-`watch.cron` and `watch.timezone` remain supported by the runtime and carry through to
-the historical observation metadata. A `cadence` block takes precedence over them. `init
---type schedule` scaffolds the `cadence` form.
+**MUST** set a cron, through `cadence.cron` or the legacy `watch.cron`, or an explicit interval,
+through `cadence.interval` or the legacy `watch.interval`
+([001 §3.1](./001-monitor-definition.md#31-watch)). Legacy `watch.cron` and `watch.timezone`
+remain supported by the runtime and carry through to the historical observation metadata. A
+`cadence` block takes precedence over them. `init --type schedule` scaffolds the `cadence` form.
 
 ### 5.2 Behavior
 
@@ -1386,8 +1274,16 @@ On subsequent calls, the source:
 3. Emits one `Observation` per changed file:
    - `objectKey`: the file path (relative, as reported by git)
    - `changeKind`: `created` (status `A` or `C`), `modified` (status `M`, `R`, `T`), or `deleted` (status `D`)
-   - `title`/`summary`: `"Incoming change: <path> (<changeKind>)"`
-   - `payload`: `{ path, status, fromRef, toRef }`
+   - `title`: `"Git ref change: <path> (<changeKind>)"`. The wording MUST NOT say or imply that
+     someone else made the change (§6.4).
+   - `summary`: `"<title> in latest step <from7>..<to7>: <sha> <subject> (<author>); ..."`, listing the commits
+     in `<previousRef>..<currentRef>` that touch the file, newest first, at most 3, followed by
+     `; and N more` when there are more. When there are none (for example after a reset backwards),
+     or `git log` fails, the text after the range is `no new commits for this file`.
+   - `payload`: `{ path, status, fromRef, toRef, commits }`, where `commits` is the listed
+     `{ sha, author, subject }` entries. Author and subject are repository-authored text: control
+     and format characters are replaced by spaces and each is cut at 72 characters. Both are
+     unverified: `author` is whatever name the commit records, not a checked identity.
    - `queryScope`: `{ path: <file-path> }`
    - `snapshotText`: new file content (via `git show <toRef>:<path>`) for `created`/`modified` when the file is text (not binary); absent for `deleted` and binary files
 4. Returns `nextState: { ref: currentRef }`.
@@ -1396,9 +1292,23 @@ On subsequent calls, the source:
 
 The resumption token is the last-seen commit SHA. If the daemon is offline across multiple commits, the next `observe()` call diffs from the stored SHA to the current HEAD — the net diff across all missed commits is reported in a single batch. This is deliberate (PP6).
 
+**Commit context after catch-up.** The range and commit list in `summary` and `payload` describe the
+most recent observed step for that file, which is why `summary` says `latest step`. When a session
+has several unread events for one file, default `net` delivery
+([002 §9.2.1](./002-runtime-delivery.md#921-per-monitor-diff-delivery-granularity)) delivers the
+newest event, and its `Changes:` diff can span several steps (from what the session last saw), while
+its `summary` and `payload` still cover only the latest step. Earlier steps' commits are not listed
+there.
+
+`author` and `subject` are unverified repository text (§6.2).
+
 ### 6.4 v1 scope boundary
 
-`incoming-changes` v1 fires on **any** ref advance touching `paths` — a pull, merge, fast-forward, or a local commit. Filtering to "only others' changes / only on fetch-merge" is a planned later refinement, not v1. A non-fast-forward advance (rebase, force-push) yields a meaningful net `git diff <prev>..<current>` and will not crash.
+`incoming-changes` v1 fires on **any** movement of the tracked ref that changes the content under
+`paths`: a pull, merge or fast-forward, your own local commit, and a reset backwards. With `branch`
+omitted the tracked ref is `HEAD`, so checking out a different commit or branch also fires. With
+`branch` naming a branch, a checkout does not move it and does not fire. The source compares the two
+commits' content and does not determine who made a change. Filtering to "only others' changes / only on fetch-merge" is a planned later refinement, not v1. A non-fast-forward advance (rebase, force-push) yields a meaningful net `git diff <prev>..<current>` and will not crash.
 
 `incoming-changes` is a local commit-graph source, not a remote-ahead detector. It observes the ref
 as resolved in the workspace; it does not contact remotes and therefore does not notice upstream
@@ -1425,9 +1335,11 @@ with `git ls-remote origin refs/heads/<branch>` (§11.8).
 
 - The exact error message is:
 
-  > incoming-changes: could not resolve the configured ref to a commit. Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.
+  > incoming-changes: could not resolve the configured ref "<ref>" to a commit in "<repository>". Check watch.cwd (an accessible Git repository), watch.branch (default HEAD), and that git is installed. No baseline was established or advanced; continuous monitoring will retry.
 
-  This static single-line message contains no raw child stderr or interpolated configuration.
+  `<ref>` is the configured `branch` (`HEAD` when omitted) and `<repository>` is the absolute form
+  of `cwd`. Each is cut at 160 characters and JSON-quoted, with remaining control, format and line
+  separator characters escaped, so the message stays on one line. It contains no raw child stderr.
   The runtime isolates it as `errored`, keeps the last-good source and notify state, and retries
   automatically. It emits no synthetic source event. On recovery, diff from the last-good SHA;
   if no baseline ever succeeded, establish the first baseline without emitting the existing tree.
@@ -1563,6 +1475,11 @@ managers) can be monitored purely through `MONITOR.md` config, with **zero domai
 code in this repo** (non-goal reaffirmed from #81). The driving example is a local productivity CLI
 (`ofocus today --json`), but nothing below is specific to it.
 
+> **Warning:** at `high` urgency the start of the command's stdout is shown verbatim to the agent
+> and recorded in the host transcript
+> ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)). Do not use a `high` monitor on a command
+> that prints credentials.
+
 ### 11.1 Scope
 
 ```yaml
@@ -1594,9 +1511,9 @@ watch:
 A **relative** `cwd` resolves against the runtime workspace/config root for a project monitor — the
 same base `file-fingerprint` already resolves a relative `cwd`/`globs` against (§3.1) — rather than the
 daemon process's own working directory. When `cwd` is **omitted entirely**, a project monitor now
-defaults to that same workspace/config root instead of the daemon's own working directory; a user-level
-monitor (no workspace/config root available) keeps the pre-existing default, the daemon's own process
-working directory. This is what lets a scaffolded `MONITOR.md` that never mentions `cwd` still target
+defaults to that same workspace/config root instead of the daemon's own working directory. Without a
+workspace/config root it keeps the pre-existing default, the daemon's own process working directory; a
+user-level monitor (_target_, §3.5) always has one, the project it runs in. This is what lets a scaffolded `MONITOR.md` that never mentions `cwd` still target
 the right directory after the project is relocated, cloned elsewhere, or shared to a teammate's checkout
 — the runtime resolves the workspace root fresh on every tick from wherever `MONITOR.md` was found,
 never from a value an earlier scaffold baked into the file.
@@ -1933,6 +1850,16 @@ Mirrors `api-poll` (§4.4–4.5):
 `{ stdout, exitCode }` as `nextState` and emits nothing; subsequent executions diff against
 `context.previousState` under the configured strategy.
 
+At `high` urgency, a change with no diff yet (the first one after the source baseline) delivers the
+observed stdout as the new value ([002 §9.1](./002-runtime-delivery.md#91-high-urgency)).
+
+**A baseline belongs to one command** (_current_, issue #890). The state also records a digest of
+`command`, `cwd` as configured and the `collection` block. When it differs, the next successful run
+takes a new baseline and reports no output change; the health edges of §11.5 are unaffected. `env` is
+not part of it, because its values are never persisted (§11.1). State saved before the digest was
+recorded is compared as before, and records it. Verified:
+`plugins/source-command-poll/src/index.test.ts`, "editing what is watched".
+
 ### 11.5 Failure semantics (fail-open as a health signal)
 
 An **execution failure** is: spawn failure (`ENOENT`, `EACCES`, …), lifetime-bound arming failure, shutdown cancellation, or `timeout` expiry. Per #81's
@@ -1947,6 +1874,8 @@ framing, a failure is information, not something to silently swallow — but it 
   - `failing → ok`: one observation, `title: "Command recovered: <objectKey>"`. If the recovery
     result also differs from the pre-failure baseline under the configured strategy, the ordinary
     output-changed observation is emitted **as well** (two observations on that tick).
+- Both observations **MUST** set `health` (`'failing'` or `'recovered'`), so the monitor's `shape` and
+  `payload` transform, which are written for the command's output, do not apply to them.
 - A failing first run establishes **no baseline**; the first successful run after it baselines
   silently as usual.
 
@@ -1956,10 +1885,19 @@ output change that happened while it was down.
 
 **Diagnostics** ([§2.9](#29-execution-reports-and-source-health-current)) treat more as failing than
 delivery does. A nonzero exit is still a result for change detection, but the execution report marks
-it `failed` unless the strategy is `exit-code`. `describeHealth` answers `failure` while `health` is
-`failing`, and `warning` when the last result exited nonzero
-under another strategy, since some commands (`grep` with no match) exit nonzero on purpose. A
-keyed-collection run that exits nonzero and prints no JSON errors with the exit status.
+it `failed` unless the strategy is `exit-code`.
+
+The result's `failure`, which records the run as `errored`, is set only when there is no usable
+result: the command could not be spawned or armed, timed out, or was ended by a signal. It is set on
+every such run, including each one while `health` stays `failing`. A keyed-collection run that exits
+nonzero and prints no JSON has no usable result either: it rejects, naming the exit status. Any other
+nonzero exit is **not** a failure, with or without output, because commands such as `grep` or `diff`
+exit nonzero on purpose. Its batch history row keeps `exitCode`, which `monitor explain` shows, and
+`describeHealth` answers `warning`. `describeHealth` answers `failure` while `health` is `failing`.
+
+A run that daemon shutdown cancels, or refuses to start, produces no result: `observe()` rejects with
+an error named `ObservationCancelledError`, and the runtime records nothing, leaving state and the
+last outcome as they were ([§2.9](#29-execution-reports-and-source-health-current)).
 
 ### 11.6 Trust model for local execution
 

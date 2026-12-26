@@ -4,7 +4,9 @@
  * spawned daemon process is not CPU-starved by concurrent test workers.
  */
 
-import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
   chmodSync,
   closeSync,
@@ -64,6 +66,39 @@ describe('spawnDetachedDaemon', () => {
       rmSync(ws, { recursive: true, force: true });
     }
   }, 20_000);
+
+  // A restart sweep signals processes whose environment carries a dead daemon's
+  // command mark (008 §4.2), so a daemon started from inside a monitor command
+  // must not keep that command's marks. Only Linux exposes the environment here.
+  it.runIf(process.platform === 'linux')(
+    'does not pass on the ownership marks of the monitor command that started it',
+    async () => {
+      const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-spawn-'));
+      vi.stubEnv('AGENTMONITORS_COMMAND_LIFE', randomUUID());
+      vi.stubEnv('AGENTMONITORS_COMMAND_ROLE', 'watchdog');
+      const { pid, child } = spawnDetachedDaemon({
+        monitorsDir: path.join(ws, '.claude', 'monitors'),
+        workspacePath: ws,
+        socket: path.join(ws, 'd.sock'),
+        db: path.join(ws, 'i.db'),
+      });
+      try {
+        const names = readFileSync(`/proc/${String(pid)}/environ`, 'utf8')
+          .split('\0')
+          .map((entry) => entry.split('=', 1)[0]);
+        expect(names).toContain('AGENTMONITORS_SOCKET');
+        expect(names).not.toContain('AGENTMONITORS_COMMAND_LIFE');
+        expect(names).not.toContain('AGENTMONITORS_COMMAND_ROLE');
+      } finally {
+        vi.unstubAllEnvs();
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+        rmSync(ws, { recursive: true, force: true });
+      }
+    },
+    20_000,
+  );
 });
 
 // POSIX permission modes are meaningless on win32; skip the whole suite there.

@@ -33,8 +33,8 @@ bundle that CLI tests spawn, and tests must never rebuild it themselves.
   tests pass on a normal host or in CI before treating them as regressions.
 - **jq.** Preset jq reductions report a skip when `jq` is not installed. CI requires it, so a
   local skip is unverified coverage, not a pass.
-- **Docker.** `pnpm test:docker-smoke` records a skip when Docker is unreachable. Report it as
-  unverified.
+- **Docker.** `pnpm test:docker-smoke` (CLI install smoke and command-poll PID 1 watchdog) records
+  a skip when Docker is unreachable. Report it as unverified.
 - **Stale cache.** Nx replays cached results. If a test reads a file outside its own project and
   that file is not in the target's inputs, a cached green can hide a real failure. Add the file to
   the inputs (see `libs/core/project.json`), or rerun with `NX_SKIP_NX_CACHE=true` to confirm.

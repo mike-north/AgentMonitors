@@ -97,8 +97,8 @@ export const CHANNEL_DEFERRED_MARKER =
  * `buildHookClaimedUnreadMarker` (`hook-deliver-render.ts`),
  * which has the identical render-before-commit ordering and uncertainty.
  *
- * `agentmonitors events list` **requires** `--session <id>` (issue #420 P2,
- * `apps/cli/src/commands/events.ts`) — a bare `agentmonitors events list
+ * `events list --unread` is per session and needs `--session <id>` (issue #420
+ * P2, `apps/cli/src/commands/events.ts`) — a bare `agentmonitors events list
  * --unread` exits 1, so a marker advertising that alone left the ONLY stated
  * recovery path for a committed oversized event unusable (PR #442 round-6
  * review). The marker instead renders the exact, directly executable

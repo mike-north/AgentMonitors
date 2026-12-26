@@ -949,6 +949,25 @@ describe('source-api-poll', () => {
       expect(a2.nextState).toEqual(b2.nextState);
     });
 
+    it('keeps its baseline when parts whose ids a locale holds equal are reordered', async () => {
+      const url = 'https://x/a';
+      const parts = ['\u00e9', 'e\u0301'].map((id) => ({ id, url }));
+      const config = (ordered: typeof parts) => ({
+        'change-detection': {
+          composite: { 'object-key': 'k', parts: ordered },
+        },
+      });
+      mockByUrl({ [url]: 'one' });
+      const first = await source.observe(config(parts), { now: new Date() });
+      mockByUrl({ [url]: 'two' });
+      const second = await source.observe(config(parts.toReversed()), {
+        previousState: first.nextState,
+        now: new Date(),
+      });
+
+      expect(second.observations).toHaveLength(1);
+    });
+
     it('an unchanged composite emits nothing on re-poll', async () => {
       mockByUrl({
         'https://api.example.com/orders/42': '{"status":"open"}',
@@ -2344,5 +2363,394 @@ When the document changes, act on it.
         expect(fetchMock).not.toHaveBeenCalled();
       });
     });
+  });
+});
+
+describe('source-api-poll: editing what is watched (003 §4.5, issue #890)', () => {
+  const now = new Date('2026-01-01T00:00:00Z');
+
+  function serve(bodies: Record<string, string>): void {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        Promise.resolve({
+          status: 200,
+          text: () => Promise.resolve(bodies[url] ?? ''),
+        }),
+      ),
+    );
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  async function observeEdit(
+    before: Record<string, unknown>,
+    after: Record<string, unknown>,
+  ) {
+    const first = await source.observe(before, { now });
+    return source.observe(after, { now, previousState: first.nextState });
+  }
+
+  it('baselines silently when the URL changes', async () => {
+    serve({ 'https://x.test/a': 'A', 'https://x.test/b': 'B' });
+
+    const result = await observeEdit(
+      { url: 'https://x.test/a' },
+      { url: 'https://x.test/b' },
+    );
+
+    expect(result.observations).toEqual([]);
+  });
+
+  it('baselines silently when status-code becomes a body strategy', async () => {
+    serve({ 'https://x.test/a': 'A' });
+
+    const result = await observeEdit(
+      {
+        url: 'https://x.test/a',
+        'change-detection': { strategy: 'status-code' },
+      },
+      {
+        url: 'https://x.test/a',
+        'change-detection': { strategy: 'text-diff' },
+      },
+    );
+
+    expect(result.observations).toEqual([]);
+  });
+
+  it('baselines silently when composite parts change', async () => {
+    serve({ 'https://x.test/a': 'A', 'https://x.test/b': 'B' });
+    const config = (url: string) => ({
+      'change-detection': {
+        composite: { 'object-key': 'all', parts: [{ id: 'p', url }] },
+      },
+    });
+
+    const result = await observeEdit(
+      config('https://x.test/a'),
+      config('https://x.test/b'),
+    );
+
+    expect(result.observations).toEqual([]);
+  });
+
+  it.each([
+    ['unchanged body', 'A', 0],
+    ['changed body', 'B', 1],
+  ])(
+    'compares state saved without a target as before: %s',
+    async (_label, body, expected) => {
+      serve({ 'https://x.test/a': body });
+
+      const result = await source.observe(
+        { url: 'https://x.test/a' },
+        { now, previousState: { body: 'A', status: 200 } },
+      );
+
+      expect(result.observations).toHaveLength(expected);
+      expect(result.nextState).toHaveProperty('target', expect.any(String));
+    },
+  );
+});
+
+describe('source-api-poll: reading response bodies (003 §4.2, issue #892)', () => {
+  const now = new Date('2026-01-01T00:00:00Z');
+  const url = 'https://x.test/data';
+  const BOM = '\uFEFF';
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Serve these bodies in turn as real `Response`s, so bytes are decoded. */
+  function serve(
+    contentType: string,
+    ...bodies: (string | Uint8Array)[]
+  ): void {
+    const queue = [...bodies];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(queue.shift() ?? '', {
+            headers: { 'content-type': contentType },
+          }),
+        ),
+      ),
+    );
+  }
+
+  const collection = {
+    url,
+    'change-detection': {
+      strategy: 'json-diff',
+      collection: { path: 'items', key: 'id' },
+    },
+  };
+
+  async function twice(config: Record<string, unknown>) {
+    const first = await source.observe(config, { now });
+    return source.observe(config, { now, previousState: first.nextState });
+  }
+
+  it('reports a change between neighbouring integers above 2^53', async () => {
+    serve(
+      'application/json',
+      '{"id":9007199254740992}',
+      '{"id":9007199254740993}',
+    );
+
+    expect((await twice({ url })).observations).toHaveLength(1);
+  });
+
+  it('still treats 1, 1.0 and 1e0 as equal', async () => {
+    serve('application/json', '{"a":1,"b":1}', '{"a":1.0,"b":1e0}');
+
+    expect((await twice({ url })).observations).toEqual([]);
+  });
+
+  it('keys distinct large ids apart, by their digits', async () => {
+    serve(
+      'application/json',
+      '{"items":[{"id":9007199254740992,"v":1},{"id":9007199254740993,"v":1}]}',
+      '{"items":[{"id":9007199254740992,"v":1},{"id":9007199254740993,"v":2}]}',
+    );
+
+    expect(
+      (await twice(collection)).observations.map((o) => o.objectKey),
+    ).toEqual([`${url}#9007199254740993`]);
+  });
+
+  it('reads a collection that starts with a byte-order mark', async () => {
+    serve(
+      'application/json',
+      `${BOM}{"items":[{"id":1,"v":1}]}`,
+      `${BOM}{"items":[{"id":1,"v":2}]}`,
+    );
+
+    expect((await twice(collection)).observations).toHaveLength(1);
+  });
+
+  it('decodes with the declared charset', async () => {
+    serve(
+      'text/plain; charset=iso-8859-1',
+      new Uint8Array([0xe9]),
+      new Uint8Array([0xe8]),
+    );
+
+    const result = await twice({ url });
+
+    expect(result.observations.map((o) => o.snapshotText)).toEqual(['è']);
+  });
+
+  it.each([
+    [
+      'a charset',
+      'text/plain; charset=iso-8859-1',
+      new Uint8Array([0xe9]),
+      '\uFFFD',
+    ],
+    ['a byte-order mark', 'text/plain', `${BOM}same`, `${BOM}same`],
+  ])(
+    'does not report older state read without %s as a change',
+    async (_label, contentType, served, saved) => {
+      serve(contentType, served);
+
+      const result = await source.observe(
+        { url },
+        { now, previousState: { body: saved, status: 200 } },
+      );
+
+      expect(result.observations).toEqual([]);
+    },
+  );
+
+  const latin1 = (text: string) => new Uint8Array(Buffer.from(text, 'latin1'));
+
+  it.each([
+    ['utf-16le', [0xff, 0xfe], (text: string) => Buffer.from(text, 'utf16le')],
+    [
+      'utf-16be',
+      [0xfe, 0xff],
+      (text: string) => Buffer.from(text, 'utf16le').swap16(),
+    ],
+  ])('honours a %s byte-order mark', async (_label, mark, encode) => {
+    const bytes = (text: string) => new Uint8Array([...mark, ...encode(text)]);
+    serve('text/plain; charset=utf-8', bytes('café 1'), bytes('café 2'));
+
+    const result = await twice({ url });
+
+    expect(result.observations.map((o) => o.snapshotText)).toEqual(['café 2']);
+  });
+
+  it.each(['shift_jis', 'iso-8859-1', 'utf-16'])(
+    'reads valid UTF-8 labelled %s as UTF-8',
+    async (charset) => {
+      serve(`text/plain; charset=${charset}`, 'é', 'è');
+
+      const result = await twice({ url });
+
+      expect(result.observations.map((o) => o.snapshotText)).toEqual(['è']);
+    },
+  );
+
+  it.each([
+    ['utf-16le', new Uint8Array(Buffer.from('hé', 'utf16le')), 'hé'],
+    [
+      'iso-2022-jp',
+      new Uint8Array([0x1b, 0x24, 0x42, 0x24, 0x22, 0x1b, 0x28, 0x42]),
+      'あ',
+    ],
+  ])(
+    'keeps a %s label whose text is spelled in ASCII-range bytes',
+    async (charset, bytes, text) => {
+      serve(`text/plain; charset=${charset}`, 'before', bytes);
+
+      const result = await twice({ url });
+
+      expect(result.observations.map((o) => o.snapshotText)).toEqual([text]);
+    },
+  );
+
+  it.each([
+    [
+      'a charset',
+      'application/json; charset=iso-8859-1',
+      latin1('{"n":"é","v":1}'),
+      latin1('{"v":1,"n":"é"}'),
+    ],
+    [
+      'a byte-order mark',
+      'application/json',
+      Buffer.from(`${BOM}{"n":1,"v":1}`),
+      Buffer.from(`${BOM}{"v":1,"n":1}`),
+    ],
+  ])(
+    'ignores key order in older state read without %s',
+    async (_label, contentType, saved, served) => {
+      serve(contentType, new Uint8Array(served));
+
+      const result = await source.observe(
+        { url },
+        {
+          now,
+          previousState: {
+            body: Buffer.from(saved).toString('utf8'),
+            status: 200,
+          },
+        },
+      );
+
+      expect(result.observations).toEqual([]);
+    },
+  );
+
+  it('reports only the changed item of an older collection in another charset', async () => {
+    const items = (last: string) =>
+      `{"items":[{"id":1,"n":"é"},{"id":2,"n":"${last}"}]}`;
+    const saved = Buffer.from(latin1(items('a'))).toString('utf8');
+    const next = latin1(items('b'));
+    serve('application/json; charset=iso-8859-1', next, next);
+
+    const upgraded = await source.observe(collection, {
+      now,
+      previousState: {
+        body: saved,
+        status: 200,
+        keyedSnapshot: {
+          '1': { id: 1, n: '\uFFFD' },
+          '2': { id: 2, n: 'a' },
+        },
+      },
+    });
+    const later = await source.observe(collection, {
+      now,
+      previousState: upgraded.nextState,
+    });
+
+    expect(upgraded.observations.map((o) => o.objectKey)).toEqual([`${url}#2`]);
+    expect(later.observations).toEqual([]);
+  });
+
+  it('still reads an older collection whose new keys differ only in its charset', async () => {
+    serve(
+      'application/json; charset=iso-8859-1',
+      latin1('{"items":[{"id":"é"},{"id":"è"}]}'),
+    );
+
+    const result = await source.observe(collection, {
+      now,
+      previousState: {
+        body: '{"items":[]}',
+        status: 200,
+        keyedSnapshot: {},
+      },
+    });
+
+    expect(result.observations.map((o) => o.objectKey)).toEqual([
+      `${url}#é`,
+      `${url}#è`,
+    ]);
+  });
+
+  it.each([
+    ['json-diff', { url }],
+    ['a keyed collection', collection],
+  ])('does not parse an unchanged body for %s', async (_label, config) => {
+    const body = '{"items":[{"id":9007199254740993}]}';
+    serve('application/json', body, body);
+    const first = await source.observe(config, { now });
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      const second = await source.observe(config, {
+        now,
+        previousState: first.nextState,
+      });
+      expect(second).toEqual({ observations: [], nextState: first.nextState });
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('does not report older rounded large ids as removed and added', async () => {
+    const body = '{"items":[{"id":1234567890123456789,"v":1}]}';
+    serve('application/json', body);
+
+    const result = await source.observe(collection, {
+      now,
+      previousState: {
+        body,
+        status: 200,
+        keyedSnapshot: {
+          '1234567890123456800': { id: 1234567890123456800, v: 1 },
+        },
+      },
+    });
+
+    expect(result.observations).toEqual([]);
+  });
+
+  it('does not report an older composite with a byte-order mark as changed', async () => {
+    serve('text/plain', `${BOM}same`);
+
+    const result = await source.observe(
+      {
+        'change-detection': {
+          composite: { 'object-key': 'all', parts: [{ id: 'p', url }] },
+        },
+      },
+      {
+        now,
+        previousState: {
+          composite: renderCompositeSnapshot([{ id: 'p', body: `${BOM}same` }]),
+        },
+      },
+    );
+
+    expect(result.observations).toEqual([]);
   });
 });
