@@ -650,7 +650,7 @@ It MUST NOT be reported when initial baseline establishment failed. An unavailab
 `incoming-changes` repo/ref rejects with the exact source diagnostic in 003 §6.5. Text prints
 `Error: Observation failed: <diagnostic>` to stderr (after the existing testing banner on stdout),
 exits 1, and prints no baseline/second-observation/configured-correctly success claim. JSON writes
-only `{ "error": "Observation failed: <diagnostic>" }` to stdout, stderr empty, exit 1. There is no
+only `{ "error": "Observation failed: <diagnostic>" }` (plus `warnings` when a paths warning applies, §3) to stdout, stderr empty, exit 1. There is no
 new unavailable outcome field. If the initial observation established a baseline but the second
 rejects, use the same failure envelope/exit 1; the baseline line already printed in text remains
 truthful, but no successful follow-up summary is printed. Neither failure nor success writes DB
