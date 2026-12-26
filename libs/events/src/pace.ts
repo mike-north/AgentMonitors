@@ -94,14 +94,14 @@ export function advancePace<T>(
       }
       sendHeld();
       send(item);
-      quietUntil = nowMs + pacing.ms;
+      quietUntil = nowMs + Math.ceil(pacing.ms);
     } else if (canHold && !canHold(item)) {
       if (held) held.entries.push({ item, refused: true });
       else settled.push({ item, outcome: 'refused' });
     } else {
       const dueAt =
         pacing.kind === 'debounce'
-          ? receivedAt.getTime() + pacing.ms
+          ? receivedAt.getTime() + Math.ceil(pacing.ms)
           : pacing.until.getTime();
       held = {
         dueAt: Math.max(held?.dueAt ?? dueAt, dueAt),
@@ -134,6 +134,9 @@ export interface PaceStepOptions {
   pacing: (event: EventRecord) => Pacing | Omit<PaceArrival<unknown>, 'item'>;
 }
 
+/** `at` is when the step last ran, to notice that the clock moved back. */
+type StoredPace = PaceState<unknown> & { at?: number };
+
 /**
  * A step that paces events: it holds, drops or passes on each one, by key.
  * Batches and quiet times survive a restart.
@@ -152,9 +155,12 @@ export function pace({
         ...('kind' in chosen ? { pacing: chosen } : chosen),
       });
     }
-    let result = advancePace((state ?? {}) as PaceState<unknown>, arrivals, {
-      now,
-    });
+    const { at, ...saved } = (state ?? {}) as StoredPace;
+    const movedBack = Math.max(0, (at ?? 0) - now.getTime());
+    // Keep the quiet time as long as it was, or it would drop events until the
+    // clock catches up.
+    if (saved.quietUntil !== undefined) saved.quietUntil -= movedBack;
+    let result = advancePace(saved, arrivals, { now });
     const { settled } = result;
     const dueAt = result.state.held?.dueAt;
     if (dueAt !== undefined && dueAt <= now.getTime()) {
@@ -169,7 +175,10 @@ export function pace({
       // Once nothing is held and the quiet time is over, the key is idle.
       ...(wakeAt === undefined
         ? {}
-        : { state: result.state, wakeAt: new Date(wakeAt) }),
+        : {
+            state: { ...result.state, at: now.getTime() } satisfies StoredPace,
+            wakeAt: new Date(wakeAt),
+          }),
     };
   };
 }

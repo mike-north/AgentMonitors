@@ -96,7 +96,8 @@ same decision without storage. Core uses it (§8).
 - An event can ask to flush: if a batch is held, the batch and the event go out now.
 - A batch whose time has passed goes out before a new event is considered.
 - A batch and a quiet time are the step's state, so they survive a restart.
-- _Target:_ the step does not notice that the clock moved back, so a batch waits for its saved time. Core
+- When the clock has moved back, a quiet time keeps its remaining length.
+- _Target:_ a batch does not yet do the same. It waits for its saved time, late but not lost. Core
   caps its own deadlines ([002 §2.1](./002-runtime-delivery.md)). The step needs the same before core's
   held batches move onto it.
 

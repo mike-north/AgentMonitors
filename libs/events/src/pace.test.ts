@@ -200,6 +200,41 @@ describe('pace', () => {
     expect(events.nextRunAt()).toBeUndefined();
   });
 
+  it('keeps a quiet time its own length when the clock moves back', async () => {
+    const { start, sent, advanceTo } = setup(() => throttle);
+    const events = start();
+    advanceTo(90_000);
+    events.append({ topic: 'seen', key: 'k', data: 1 });
+    await events.run();
+    advanceTo(1_000);
+    events.append({ topic: 'seen', key: 'k', data: 2 });
+    await events.run();
+    advanceTo(1_010);
+    events.append({ topic: 'seen', key: 'k', data: 3 });
+    await events.run();
+    expect(sent).toEqual([
+      ['k', 1],
+      ['k', 3],
+    ]);
+  });
+
+  it.each(['debounce', 'throttle'] as const)(
+    'wakes on time for a %s of a fraction of a millisecond',
+    async (kind) => {
+      const { start, sent, idleKeys, advanceTo } = setup(() => ({
+        kind,
+        ms: 0.5,
+      }));
+      const events = start();
+      events.append({ topic: 'seen', key: 'k', data: 1 });
+      expect((await events.run()).errors).toEqual([]);
+      advanceTo(events.nextRunAt()?.getTime() ?? 0);
+      expect((await events.run()).errors).toEqual([]);
+      expect(sent).toEqual([['k', 1]]);
+      expect(idleKeys()).toBe(true);
+    },
+  );
+
   it('sends at once when the wait is already over', async () => {
     const { start, sent, idleKeys } = setup((data) =>
       data === 1
