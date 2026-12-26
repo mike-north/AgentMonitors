@@ -3,8 +3,8 @@
 A durable event log for local programs. It records an event in SQLite, then hands it to your code until
 your code has handled it, across crashes and restarts.
 
-It is part of [Agent Monitors](https://agentmonitors.io), but it works alone. It starts no process, timer
-or server.
+It is part of [Agent Monitors](https://agentmonitors.io), but it works alone. It starts no process or
+server, and does nothing between your calls.
 
 ```sh
 npm install @agentmonitors/events better-sqlite3
@@ -50,7 +50,10 @@ await events.run();
   again at that time without a new event. Call `run()` at `nextRunAt()`.
 - **Failures:** a failed event is retried with growing delays, 8 attempts by default. After that its key
   stays blocked until you call `retry` or `skip`. See `blocked()`.
-- **Your transactions:** `append` inside a transaction you opened commits or rolls back with it.
+- **Your transactions:** `append` inside a transaction you opened commits or rolls back with it. Don't keep
+  one open across an `await` while `run()` is in progress on the same connection: `run()` fails if you do.
+- **Slow handoffs:** an attempt that outlasts its lease, one minute by default, counts as lost and is
+  repeated. Set `leaseMs` higher for slow receivers.
 - **Repeats:** pass a `dedupeKey` to record an event at most once.
 - **Cleanup:** nothing is deleted until you call `prune`.
 

@@ -7,6 +7,7 @@ import {
   EventConflictError,
   EventDataError,
   openEvents,
+  type EventDatabase,
   type EventRecord,
   type Events,
   type EventsOptions,
@@ -524,7 +525,273 @@ describe('handoffs', () => {
     for (const input of [change(1), change(2), change(1, 'b')])
       events.append(input);
     await events.run();
-    expect(log).toEqual(['+a1', '+b1', '-a1', '-b1', '+a2', '-a2']);
+    expect(log.filter((entry) => entry.includes('a'))).toEqual([
+      '+a1',
+      '-a1',
+      '+a2',
+      '-a2',
+    ]);
+    expect(log.indexOf('+b1')).toBeLessThan(log.indexOf('-a1'));
+  });
+});
+
+/** Each of these once lost, repeated or held up work. */
+describe('running under pressure', () => {
+  const hang = () => new Promise<void>(() => undefined);
+
+  it('keeps a lease through a small clock correction or a shorter leaseMs', async () => {
+    const events = open();
+    const other = open(connect());
+    let calls = 0;
+    let finish: () => void = () => undefined;
+    const run = () => {
+      calls += 1;
+      return new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    };
+    events.react({ name: 'start', on: 'change', run });
+    other.react({ name: 'start', on: 'change', run, leaseMs: 10 });
+    events.append(change(1));
+    const running = events.run();
+    now -= 1_000;
+    await other.run();
+    expect(calls).toBe(1);
+    finish();
+    await running;
+  });
+
+  it('ignores a lease left far ahead by a clock that moved back', async () => {
+    const events = open();
+    const calls: number[] = [];
+    events.react({
+      name: 'start',
+      on: 'change',
+      run: (_event, { attempt }) => {
+        calls.push(attempt);
+        return attempt === 1 ? hang() : undefined;
+      },
+    });
+    events.append(change(1));
+    void events.run();
+    now -= 60_001;
+    await events.run();
+    expect(calls).toEqual([1, 2]);
+  });
+
+  it('stops waiting for a stuck handoff, and runs other work meanwhile', async () => {
+    const events = open(db, { handoffConcurrency: 2 });
+    recorder(events);
+    const log: string[] = [];
+    events.react({
+      name: 'start',
+      on: 'change',
+      leaseMs: 200,
+      run: ({ key }) => {
+        log.push(key);
+        if (key === 'b') events.append(change(2, 'd'));
+        return key === 'a' ? hang() : undefined;
+      },
+    });
+    for (const key of ['a', 'b', 'c']) events.append(change(1, key));
+    const running = events.run();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(log).toEqual(['a', 'b', 'c', 'd']);
+    expect(seen()).toEqual([1, 1, 1, 2]);
+    expect((await running).errors).toMatchObject([{ key: 'a' }]);
+    expect(events.blocked()).toMatchObject([
+      { key: 'a', lastError: expect.stringMatching(/did not finish/) },
+    ]);
+  });
+
+  it('finishes the handoffs it claimed when claiming the next one fails', async () => {
+    let failOn = Infinity;
+    let claims = 0;
+    const flaky: EventDatabase = {
+      get inTransaction() {
+        return db.inTransaction;
+      },
+      exec: (sql) => db.exec(sql),
+      prepare: (sql) => {
+        if (/SET attempting = 'event'/.test(sql) && ++claims === failOn) {
+          throw new Error('SQLITE_BUSY');
+        }
+        return db.prepare(sql);
+      },
+    };
+    const events = openEvents(flaky, { clock: () => new Date(now) });
+    const log: string[] = [];
+    events.react({
+      name: 'start',
+      on: 'change',
+      retry: { maxAttempts: 1 },
+      run: ({ key }) => void log.push(key),
+    });
+    events.append(change(1, 'a'));
+    events.append(change(1, 'b'));
+    failOn = 2;
+    await expect(events.run()).rejects.toThrow('SQLITE_BUSY');
+    expect(log).toEqual(['a']);
+    now += 60_000;
+    await events.run();
+    expect(log).toEqual(['a', 'b']);
+    expect(events.blocked()).toEqual([]);
+  });
+
+  it('refuses a known name registered as the other kind', () => {
+    open().react({ name: 'x', on: 'change', step: () => undefined });
+    const events = restart();
+    expect(() => {
+      events.react({ name: 'x', on: 'change', run: () => undefined });
+    }).toThrow(/recorded as a step, not a handoff/);
+  });
+
+  it('keeps its place when another process prunes the topic first', async () => {
+    const otherDb = connect();
+    const other = open(otherDb);
+    let armed = false;
+    const racing: EventDatabase = {
+      get inTransaction() {
+        return db.inTransaction;
+      },
+      exec: (sql) => {
+        if (armed && sql === 'BEGIN IMMEDIATE') {
+          armed = false;
+          // Everything the other process does here is synchronous.
+          void other.run();
+          other.prune({ topic: 'change', settledBefore: new Date(now + 1) });
+        }
+        return db.exec(sql);
+      },
+      prepare: (sql) => db.prepare(sql),
+    };
+    const events = openEvents(racing, { clock: () => new Date(now) });
+    const step = () => undefined;
+    events.react({ name: 'x', on: 'change', step });
+    other.react({ name: 'x', on: 'change', step });
+    events.append(change(1));
+    armed = true;
+    await expect(events.run()).resolves.toMatchObject({ handled: 0 });
+    expect(armed).toBe(false);
+    events.append(change(2));
+    await expect(events.run()).resolves.toMatchObject({ handled: 1 });
+  });
+
+  it('hands nothing off from a transaction opened while it waits', async () => {
+    const events = open();
+    const ids: string[] = [];
+    let finish: () => void = () => undefined;
+    events.react({
+      name: 'start',
+      on: 'change',
+      run: ({ data }, { deliveryId, attempt }) => {
+        ids.push(`${String(data)} ${deliveryId}`);
+        if (attempt > 1) return undefined;
+        return new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      },
+    });
+    events.append(change(1));
+    const running = events.run();
+    db.exec('BEGIN');
+    events.append(change(2, 'b'));
+    finish();
+    await expect(running).rejects.toThrow(/transaction is open/);
+    db.exec('ROLLBACK');
+    now += 60_000;
+    await events.run();
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+  });
+
+  it('runs handoffs even while steps feed each other without end', async () => {
+    const events = open(db, { runLimit: 5 });
+    events.react({
+      name: 'loop',
+      on: 'loop',
+      step: () => ({ emit: [{ topic: 'loop', key: 'k', data: 0 }] }),
+    });
+    let calls = 0;
+    events.react({ name: 'start', on: 'change', run: () => void calls++ });
+    events.append({ topic: 'loop', key: 'k', data: 0 });
+    events.append(change(1));
+    expect((await events.run()).more).toBe(true);
+    expect(calls).toBe(1);
+  });
+
+  it('gives every key and reaction a turn when handoffs feed each other', async () => {
+    const events = open(db, { runLimit: 2, handoffConcurrency: 1 });
+    const log: string[] = [];
+    events.react({
+      name: 'loop',
+      on: 'loop',
+      run: ({ key }) => {
+        log.push(key);
+        if (key === 'a') events.append({ topic: 'loop', key, data: 0 });
+      },
+    });
+    events.react({
+      name: 'start',
+      on: 'change',
+      run: () => void log.push('start'),
+    });
+    for (const key of ['a', 'b'])
+      events.append({ topic: 'loop', key, data: 0 });
+    events.append(change(1));
+    await events.run();
+    await events.run();
+    expect(log).toEqual(expect.arrayContaining(['a', 'b', 'start']));
+  });
+
+  it('retries a step that caught an error which ended its transaction', async () => {
+    const events = open();
+    db.exec('CREATE TABLE once (n UNIQUE)');
+    db.exec('INSERT INTO once VALUES (1)');
+    let broken = true;
+    events.react({
+      name: 'x',
+      on: 'change',
+      step: () => {
+        try {
+          if (broken) db.exec('INSERT OR ROLLBACK INTO once VALUES (1)');
+        } catch {
+          // The step carries on, unaware that its writes are gone.
+        }
+        return { emit: [{ topic: 'out', key: 'a', data: 1 }] };
+      },
+    });
+    const emitted = () =>
+      db.prepare("SELECT count(*) FROM events_log WHERE topic = 'out'").pluck();
+    events.append(change(1));
+    expect((await events.run()).errors).toHaveLength(1);
+    expect(emitted().get()).toBe(0);
+    broken = false;
+    now += 1_000;
+    await events.run();
+    expect(emitted().get()).toBe(1);
+  });
+
+  it('reports a reaction that another process forgot', async () => {
+    const events = open();
+    recorder(events);
+    open(connect()).forget('record');
+    events.append(change(1));
+    expect(events.nextRunAt()).toEqual(new Date(now));
+    await expect(events.run()).rejects.toThrow(/was forgotten/);
+    recorder(events);
+    events.append(change(2));
+    await events.run();
+    expect(seen()).toEqual([2]);
+  });
+
+  it('refuses to register inside a transaction that could roll back', () => {
+    const events = open();
+    expect(() => {
+      db.transaction(() => {
+        events.react({ name: 'x', on: 'change', step: () => undefined });
+      })();
+    }).toThrow(/inside a transaction/);
   });
 });
 

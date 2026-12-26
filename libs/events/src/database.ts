@@ -23,6 +23,7 @@ const migrations = [
   CREATE TABLE events_reactions (
     name TEXT PRIMARY KEY NOT NULL,
     topic TEXT NOT NULL,
+    kind TEXT NOT NULL,
     queued_through INTEGER NOT NULL
   );
 
@@ -49,6 +50,7 @@ const migrations = [
     failed INTEGER NOT NULL DEFAULT 0,
     lease_token TEXT,
     lease_until INTEGER,
+    lease_ms INTEGER,
     PRIMARY KEY (reaction, key)
   ) WITHOUT ROWID;
   `,

@@ -160,7 +160,7 @@ export interface PruneOptions {
 export interface EventsOptions {
   /** The current time. Default `() => new Date()`. */
   clock?: () => Date;
-  /** Most steps and handoffs one `run` call performs. Default 10,000. */
+  /** Most steps, and most handoffs, one `run` call performs. Default 10,000. */
   runLimit?: number;
   /** Most handoffs in progress at once in one `run` call. Default 8. */
   handoffConcurrency?: number;
@@ -178,11 +178,14 @@ export interface Events {
   /**
    * Register a reaction. The first registration of a name is durable and
    * starts with the next event recorded. Register again after each restart.
+   * Not allowed inside a transaction.
    */
   react(reaction: Reaction): void;
   /**
    * Run every ready step and handoff until none is left, and wait for the
-   * handoffs this call started. The caller decides when to call it.
+   * handoffs this call started, each for its lease at most. The caller decides
+   * when to call it. Rejects if a transaction is open on the connection, or if
+   * another connection forgot a reaction registered here.
    */
   run(): Promise<RunResult>;
   /**

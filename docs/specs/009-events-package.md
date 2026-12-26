@@ -13,7 +13,8 @@ serves PP1 outside the monitor pipeline: a program can react to events without t
 sessions or hosts.
 
 - It **MUST NOT** depend on, or name, agent hosts, sources, monitors, urgency, sessions or workflows.
-- It **MUST NOT** start a process, a timer or a network listener. The caller decides when work runs (§6).
+- It **MUST NOT** start a process or a network listener, or run anything between calls. The caller decides
+  when work runs (§6).
 - It is a local library over one SQLite database. It is not a distributed queue (NP1).
 
 ## 2. Storage
@@ -48,7 +49,9 @@ A **reaction** is a named function on one topic. The name is its durable identit
   does not know about the reaction.
 - For one reaction, events with the same key are handled one at a time, in recording order. A failing key
   **MUST NOT** hold up another key.
-- Registering a known name on a different topic is refused.
+- Registering a known name on a different topic, or as the other kind, is refused. So is registering inside
+  an open transaction, which could roll the registration back.
+- If another process forgets a reaction that is registered here, the next `run()` **MUST** fail and say so.
 
 There are two kinds.
 
@@ -61,7 +64,8 @@ state, events to record, and an optional time to be woken.
   or not at all.
 - The result replaces the saved state and wake time. Leaving one out clears it.
 - A wake runs the step without an event once its time has passed. A due wake runs before a waiting event.
-- A step that returns a promise, or a wake time that is not after now, is a failure.
+- A step that returns a promise, or a wake time that is not after now, is a failure. So is a step that
+  caught an error with which SQLite had already ended the transaction.
 
 ### 4.2 Handoffs
 
@@ -72,7 +76,8 @@ A handoff starts something outside the database, after the event has committed.
 - Returning means the receiver has **accepted** the event. A receiver with long work should save it
   durably under the `deliveryId` and return, not wait for the work to finish.
 - An attempt holds a lease, one minute by default. No other process starts the event during the lease.
-  When the lease ends without an outcome, the attempt is lost and the event is tried again.
+  When the lease ends without an outcome, the attempt is lost and the event is tried again. `run()` stops
+  waiting for it then, but cannot stop the function itself.
 
 ## 5. Failures
 
@@ -83,14 +88,19 @@ A handoff starts something outside the database, after the event has committed.
 - After the last attempt the key is `failed`. Its later events wait, and nothing is dropped without a
   decision. `blocked()` lists failing keys. `retry` tries again. `skip` gives up on the one event or wake
   the key is stuck on and keeps its state.
-- A stored retry or lease time further ahead than it could have been set means the clock moved back, and
-  is ignored.
+- A stored retry time further ahead than it could have been set means the clock moved back, and is ignored.
+  A lease is ignored only once the clock has moved back by more than the lease's own length, so that a
+  small correction does not start a running handoff twice.
 
 ## 6. Running
 
 `run()` handles everything that is ready and waits for the handoffs it started. Steps run before
-handoffs. It stops at a limit, 10,000 by default, and reports `more: true`, so reactions that feed each
-other cannot hold it for ever.
+handoffs. It stops at a limit, 10,000 steps and 10,000 handoffs by default, and reports `more: true`, so
+reactions that feed each other can neither hold it for ever nor keep handoffs from running.
+
+No transaction may be open on the connection when `run()` is called or while it waits for a handoff. It
+**MUST** then fail without handing off an uncommitted event. A handoff that was in progress is repeated
+under the same `deliveryId`.
 
 `nextRunAt()` returns when `run()` next has something to do, or nothing when only a new event can create
 work. Two processes may run the same database.

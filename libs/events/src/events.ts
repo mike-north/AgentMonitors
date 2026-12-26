@@ -19,8 +19,12 @@ import {
 } from './types.js';
 
 const MAX_ERROR_LENGTH = 2_000;
+/** The longest delay `setTimeout` accepts. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const LOST_ATTEMPT =
   'The last attempt did not finish: its process stopped or it outlasted its lease.';
+const OPEN_TRANSACTION =
+  'run() cannot work while a transaction is open on its connection.';
 
 type SqlInteger = number | bigint;
 
@@ -43,6 +47,7 @@ interface KeyRow {
   failed: SqlInteger;
   lease_token: string | null;
   lease_until: SqlInteger | null;
+  lease_ms: SqlInteger | null;
 }
 
 interface Timing {
@@ -55,6 +60,8 @@ interface Timing {
 interface Registered {
   reaction: Reaction;
   timing: Timing;
+  /** Handoff keys found ready but not tried yet, so each gets a turn. */
+  backlog: string[];
 }
 
 interface ClaimedHandoff {
@@ -143,6 +150,9 @@ class SqliteEvents implements Events {
   react(reaction: Reaction): void {
     requireText(reaction.name, 'reaction name');
     requireText(reaction.on, 'topic');
+    if (this.db.inTransaction) {
+      throw new Error('react() cannot be called inside a transaction.');
+    }
     if (this.reactions.has(reaction.name)) {
       throw new Error(`Reaction "${reaction.name}" is already registered.`);
     }
@@ -164,76 +174,68 @@ class SqliteEvents implements Events {
         'leaseMs',
       ),
     };
+    const kind = 'step' in reaction ? 'step' : 'handoff';
     inTransaction(this.db, () => {
       const existing = this.db
-        .prepare('SELECT topic FROM events_reactions WHERE name = ?')
-        .get(reaction.name) as { topic: string } | undefined;
+        .prepare('SELECT topic, kind FROM events_reactions WHERE name = ?')
+        .get(reaction.name) as { topic: string; kind: string } | undefined;
       if (!existing) {
         this.db
           .prepare(
-            `INSERT INTO events_reactions (name, topic, queued_through)
-             SELECT ?, ?, COALESCE(MAX(sequence), 0) FROM events_log`,
+            `INSERT INTO events_reactions (name, topic, kind, queued_through)
+             SELECT ?, ?, ?, COALESCE(MAX(sequence), 0) FROM events_log`,
           )
-          .run(reaction.name, reaction.on);
+          .run(reaction.name, reaction.on, kind);
       } else if (existing.topic !== reaction.on) {
         throw new Error(
           `Reaction "${reaction.name}" is recorded on topic "${existing.topic}", not "${reaction.on}". Use a new name, or forget the old reaction first.`,
         );
+      } else if (existing.kind !== kind) {
+        throw new Error(
+          `Reaction "${reaction.name}" is recorded as a ${existing.kind}, not a ${kind}. Use a new name, or forget the old reaction first.`,
+        );
       }
     });
-    this.reactions.set(reaction.name, { reaction, timing });
+    this.reactions.set(reaction.name, { reaction, timing, backlog: [] });
   }
 
   async run(): Promise<RunResult> {
-    if (this.db.inTransaction) {
-      throw new Error('run() cannot be called inside a transaction.');
-    }
     const result: RunResult = { handled: 0, errors: [], more: false };
-    let budget = this.runLimit;
+    // Separate limits, so steps that feed each other cannot starve handoffs.
+    let stepsLeft = this.runLimit;
+    let handoffsLeft = this.runLimit;
+    const active = new Set<Promise<void>>();
+    const failures: unknown[] = [];
 
-    for (;;) {
-      let progressed = false;
+    try {
+      for (;;) {
+        if (failures.length > 0) throw failures[0];
+        // Other code can open a transaction while a handoff is awaited.
+        if (this.db.inTransaction) throw new Error(OPEN_TRANSACTION);
 
-      // Steps first, so a slow handoff cannot delay the work that precedes it.
-      for (const registered of this.reactions.values()) {
-        const { reaction } = registered;
-        if (!('step' in reaction)) continue;
-        this.queueNewEvents(reaction);
-        for (const key of this.readyKeys(registered)) {
-          if (budget === 0) return { ...result, more: true };
-          if (this.runStep(reaction, registered.timing, key, result)) {
-            budget -= 1;
-            progressed = true;
-          }
+        // Steps first, so a slow handoff cannot delay work that is ready.
+        stepsLeft = this.runSteps(stepsLeft, result);
+
+        while (active.size < this.handoffConcurrency && handoffsLeft > 0) {
+          const claimed = this.claimNextHandoff();
+          if (!claimed) break;
+          handoffsLeft -= 1;
+          const handoff: Promise<void> = this.performHandoff(claimed, result)
+            .catch((error: unknown) => {
+              failures.push(error);
+            })
+            .finally(() => active.delete(handoff));
+          active.add(handoff);
         }
-      }
-      if (progressed) continue;
-
-      const claimed: ClaimedHandoff[] = [];
-      for (const registered of this.reactions.values()) {
-        const { reaction } = registered;
-        if (!('run' in reaction)) continue;
-        this.queueNewEvents(reaction);
-        for (const key of this.readyKeys(registered)) {
-          if (claimed.length === this.handoffConcurrency) break;
-          if (budget === 0) break;
-          const handoff = this.claimHandoff(reaction, registered.timing, key);
-          if (!handoff) continue;
-          claimed.push(handoff);
-          budget -= 1;
+        if (active.size === 0) {
+          const limited = stepsLeft === 0 || handoffsLeft === 0;
+          return { ...result, more: limited && this.isReadyNow() };
         }
+        await Promise.race(active);
       }
-      if (claimed.length === 0) {
-        return { ...result, more: budget === 0 && this.isReadyNow() };
-      }
-      // Wait for all of them even if saving one outcome fails, so no runnable
-      // outlives this call.
-      const outcomes = await Promise.allSettled(
-        claimed.map((handoff) => this.performHandoff(handoff, result)),
-      );
-      for (const outcome of outcomes) {
-        if (outcome.status === 'rejected') throw outcome.reason;
-      }
+    } finally {
+      // Even after an error, no claimed handoff outlives this call unsaved.
+      await Promise.all(active);
     }
   }
 
@@ -241,19 +243,12 @@ class SqliteEvents implements Events {
     const now = this.nowMs();
     let earliest: number | undefined;
     for (const { reaction, timing } of this.reactions.values()) {
-      const unqueued = this.db
-        .prepare(
-          `SELECT 1 FROM events_log
-           WHERE topic = ? AND sequence >
-             (SELECT queued_through FROM events_reactions WHERE name = ?)
-           LIMIT 1`,
-        )
-        .get(reaction.on, reaction.name);
-      if (unqueued) return new Date(now);
+      // A reaction forgotten elsewhere counts as ready, so `run` reports it.
+      if (this.hasNewEvents(reaction) !== false) return new Date(now);
       const row = this.db
         .prepare(
           `SELECT MIN(CASE
-             WHEN lease_until > :now AND lease_until <= :now + :lease THEN lease_until
+             WHEN ${LEASED} THEN lease_until
              WHEN attempting IS NOT NULL THEN
                CASE WHEN next_attempt_at <= :now + :delay THEN next_attempt_at ELSE :now END
              WHEN EXISTS (${QUEUED}) THEN :now
@@ -263,7 +258,6 @@ class SqliteEvents implements Events {
         )
         .get({
           now,
-          lease: timing.leaseMs,
           delay: timing.maxDelayMs,
           reaction: reaction.name,
         }) as { at: SqlInteger | null };
@@ -301,7 +295,8 @@ class SqliteEvents implements Events {
       this.db
         .prepare(
           `UPDATE events_keys SET attempts = 0, next_attempt_at = NULL,
-             failed = 0, lease_token = NULL, lease_until = NULL
+             failed = 0, lease_token = NULL,
+             lease_until = NULL, lease_ms = NULL
            WHERE reaction = ? AND key = ?`,
         )
         .run(reaction, key);
@@ -361,17 +356,31 @@ class SqliteEvents implements Events {
     return this.clock().getTime();
   }
 
+  /** @returns undefined when the reaction's durable row is gone. */
+  private hasNewEvents({ name, on }: Reaction): boolean | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT EXISTS (SELECT 1 FROM events_log
+           WHERE topic = ? AND sequence > queued_through) AS pending
+         FROM events_reactions WHERE name = ?`,
+      )
+      .get(on, name) as { pending: SqlInteger } | undefined;
+    return row && Number(row.pending) === 1;
+  }
+
   /**
    * Copy events recorded since the last call into this reaction's queue. SQLite
    * has one writer at a time, so a lower sequence can never appear later.
    */
-  private queueNewEvents({ name, on }: Reaction): void {
-    const pending = this.db
-      .prepare(
-        `SELECT 1 FROM events_log WHERE topic = ? AND sequence >
-           (SELECT queued_through FROM events_reactions WHERE name = ?) LIMIT 1`,
-      )
-      .get(on, name);
+  private queueNewEvents(reaction: Reaction): void {
+    const { name, on } = reaction;
+    const pending = this.hasNewEvents(reaction);
+    if (pending === undefined) {
+      this.reactions.delete(name);
+      throw new Error(
+        `Reaction "${name}" was forgotten through another connection. Register it again to keep using it.`,
+      );
+    }
     if (!pending) return;
     inTransaction(this.db, () => {
       const unqueued = `FROM events_log WHERE topic = :topic AND sequence >
@@ -389,14 +398,68 @@ class SqliteEvents implements Events {
            SELECT DISTINCT :name, key ${unqueued}`,
         )
         .run(params);
+      // Another process may have queued, handled and pruned them since the
+      // check above, so the newest event left can be older than the position.
       this.db
         .prepare(
-          `UPDATE events_reactions SET queued_through =
-             (SELECT MAX(sequence) FROM events_log WHERE topic = :topic)
+          `UPDATE events_reactions SET queued_through = MAX(queued_through,
+             COALESCE((SELECT MAX(sequence) FROM events_log WHERE topic = :topic), 0))
            WHERE name = :name`,
         )
         .run(params);
     });
+  }
+
+  /** Run ready steps until none is left. @returns how much of the limit is left. */
+  private runSteps(limit: number, result: RunResult): number {
+    let left = limit;
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const registered of [...this.reactions.values()]) {
+        const { reaction, timing } = registered;
+        if (!('step' in reaction)) continue;
+        this.queueNewEvents(reaction);
+        for (const key of this.readyKeys(registered)) {
+          if (left === 0) {
+            this.moveToBack(registered);
+            return 0;
+          }
+          if (this.runStep(reaction, timing, key, result)) {
+            left -= 1;
+            progressed = true;
+          }
+        }
+      }
+    }
+    return left;
+  }
+
+  /** Claim one ready handoff, taking turns between reactions and keys. */
+  private claimNextHandoff(): ClaimedHandoff | undefined {
+    for (const registered of [...this.reactions.values()]) {
+      const { reaction, timing } = registered;
+      if (!('run' in reaction)) continue;
+      for (const refill of [false, true]) {
+        if (refill) {
+          this.queueNewEvents(reaction);
+          registered.backlog = this.readyKeys(registered).reverse();
+        }
+        let key: string | undefined;
+        while ((key = registered.backlog.pop()) !== undefined) {
+          const claimed = this.claimHandoff(reaction, timing, key);
+          if (!claimed) continue;
+          this.moveToBack(registered);
+          return claimed;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private moveToBack(registered: Registered): void {
+    this.reactions.delete(registered.reaction.name);
+    this.reactions.set(registered.reaction.name, registered);
   }
 
   private readyKeys(registered: Registered): string[] {
@@ -457,6 +520,13 @@ class SqliteEvents implements Events {
             state: row.state === null ? undefined : JSON.parse(row.state),
             now,
           }) ?? {};
+        // SQLite ends the transaction itself after some errors, and the step may
+        // have caught one. Saving the outcome now would not be atomic.
+        if (!this.db.inTransaction) {
+          throw new Error(
+            `Step "${reaction.name}" ran into an error that ended its transaction.`,
+          );
+        }
         if (isThenable(outcome)) {
           outcome.then(undefined, () => undefined);
           throw new TypeError(
@@ -559,7 +629,8 @@ class SqliteEvents implements Events {
     this.db
       .prepare(
         `UPDATE events_keys SET attempting = ?, attempts = ?, last_error = ?,
-           next_attempt_at = ?, failed = ?, lease_token = NULL, lease_until = NULL
+           next_attempt_at = ?, failed = ?, lease_token = NULL,
+             lease_until = NULL, lease_ms = NULL
          WHERE reaction = ? AND key = ?`,
       )
       .run(
@@ -605,7 +676,8 @@ class SqliteEvents implements Events {
       this.db
         .prepare(
           `UPDATE events_keys SET attempting = 'event', attempts = ?,
-             last_error = ?, next_attempt_at = NULL, lease_token = ?, lease_until = ?
+             last_error = ?, next_attempt_at = NULL, lease_token = ?,
+             lease_until = ?, lease_ms = ?
            WHERE reaction = ? AND key = ?`,
         )
         .run(
@@ -613,6 +685,7 @@ class SqliteEvents implements Events {
           lost ? LOST_ATTEMPT : row.last_error,
           token,
           now + timing.leaseMs,
+          timing.leaseMs,
           reaction.name,
           key,
         );
@@ -626,13 +699,19 @@ class SqliteEvents implements Events {
   ): Promise<void> {
     let failure: { error: unknown } | undefined;
     try {
-      await reaction.run(event, {
-        deliveryId: `${reaction.name}:${event.id}`,
-        attempt,
-      });
+      await withinLease(
+        reaction.run(event, {
+          deliveryId: `${reaction.name}:${event.id}`,
+          attempt,
+        }),
+        timing.leaseMs,
+      );
     } catch (error) {
       failure = { error };
     }
+    // Saving inside someone else's transaction could be rolled back with it.
+    // The lease runs out instead, and the event is handed off again.
+    if (this.db.inTransaction) throw new Error(OPEN_TRANSACTION);
     inTransaction(this.db, () => {
       const row = this.keyRow(reaction.name, event.key);
       // The lease ran out and a later attempt owns the event now.
@@ -673,9 +752,13 @@ class SqliteEvents implements Events {
   private stuckKey(reaction: string, key: string): KeyRow | undefined {
     const row = this.keyRow(reaction, key);
     if (typeof row?.last_error !== 'string') return undefined;
-    const leased =
-      row.lease_until !== null && Number(row.lease_until) > this.nowMs();
-    return leased ? undefined : row;
+    const { leased } = this.db
+      .prepare(
+        `SELECT COALESCE(${LEASED}, 0) AS leased FROM events_keys
+         WHERE reaction = :reaction AND key = :key`,
+      )
+      .get({ reaction, key, now: this.nowMs() }) as { leased: SqlInteger };
+    return Number(leased) === 1 ? undefined : row;
   }
 
   private headEvent(reaction: string, key: string): EventRecord | undefined {
@@ -719,7 +802,8 @@ class SqliteEvents implements Events {
       .prepare(
         `UPDATE events_keys SET state = ?, wake_at = ?, attempting = NULL,
            attempts = 0, last_error = NULL, next_attempt_at = NULL, failed = 0,
-           lease_token = NULL, lease_until = NULL
+           lease_token = NULL,
+             lease_until = NULL, lease_ms = NULL
          WHERE reaction = ? AND key = ?`,
       )
       .run(state, wakeAt, reaction, key);
@@ -730,18 +814,46 @@ const QUEUED =
   'SELECT 1 FROM events_queue AS q WHERE q.reaction = k.reaction AND q.key = k.key';
 
 /**
- * A key that can run now. A stored lease or retry time further ahead than it
- * could have been set means the system clock moved back, so it is ignored.
+ * A lease in force. One that ends more than twice its own length ahead means
+ * the system clock moved back a long way, so it is ignored. A small correction
+ * must not end the lease of an attempt that is still running.
+ */
+const LEASED = '(lease_until > :now AND lease_until <= :now + 2 * lease_ms)';
+
+/**
+ * A key that can run now. A stored retry time further ahead than it could have
+ * been set means the system clock moved back, so it is ignored.
  */
 const READY = `failed = 0
-  AND (lease_until IS NULL OR lease_until <= :now OR lease_until > :now + :lease)
+  AND (lease_until IS NULL OR NOT ${LEASED})
   AND CASE WHEN attempting IS NOT NULL
     THEN next_attempt_at IS NULL OR next_attempt_at <= :now
       OR next_attempt_at > :now + :delay
     ELSE wake_at <= :now OR EXISTS (${QUEUED}) END`;
 
 function readyParams(reaction: string, timing: Timing, now: number) {
-  return { reaction, now, lease: timing.leaseMs, delay: timing.maxDelayMs };
+  return { reaction, now, delay: timing.maxDelayMs };
+}
+
+/** Stop waiting when the lease ends, so a stuck runnable cannot hold up `run`. */
+async function withinLease(
+  attempt: Promise<void> | void,
+  leaseMs: number,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const lost = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => {
+        reject(new Error(LOST_ATTEMPT));
+      },
+      Math.min(leaseMs, MAX_TIMER_MS),
+    );
+  });
+  try {
+    await Promise.race([attempt, lost]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function toEvent(row: EventRow): EventRecord {
