@@ -1,7 +1,7 @@
 {
   "name": "@agentmonitors/cli",
   "description": "CLI for Agent Monitors — validate monitors, run the daemon, and query events",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "engines": {
     "node": ">=24"
   },

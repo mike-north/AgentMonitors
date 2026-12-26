@@ -1,5 +1,43 @@
 # @agentmonitors/core
 
+## 0.18.0
+
+### Minor Changes
+
+- 8187478: `doctor` now fails a monitor whose latest observation errored and shows the error. A `command-poll` command that cannot run, times out or is ended by a signal is recorded as `errored` in history, so `monitor explain` reports it. A non-zero exit that still gives a result (`grep` with no match) is not a failure: `doctor` warns and `monitor explain` shows the exit status. A run cancelled by daemon shutdown records nothing. `monitors-directory` now counts monitor files that fail to parse.
+- 03fe288: Make wiring a host by hand fail loudly instead of silently:
+  - `daemon run --detach` records its socket in `.claude/agentmonitors.local.md`, so `hook deliver` finds it.
+  - `hook claim` with an unknown session id exits 1 with `Session not found` instead of printing `null`; `AgentMonitorRuntime.claimDelivery` throws the same error. A host session id is answered with the AgentMon id to use.
+  - `session start` and `session end` report a missing or unreadable stdin payload on stderr (stdout and exit code are unchanged), and their help shows the payload.
+  - `Session not found` errors point to `agentmonitors session list`, and every `hook` subcommand has a description.
+
+- 54c89c7: A delivered event now says when it is not the latest for its object. If a file is deleted and recreated before the high-urgency deletion is delivered, the agent sees `File deleted` together with `Not the latest: a newer change to the same object is recorded: File created`. Delivery events carry this as the optional `newerEvent` field. Which events are delivered, and when, does not change.
+- 26c3d4a: A change made right after `agentmonitors session start` is now delivered. The command waits up to
+  5 seconds for each monitor's first baseline, and says on stderr which monitors are still pending or
+  failed their first observation. Its stdout and exit status are unchanged.
+  `AgentMonitorRuntime.pendingBaselines()` reports the same state to library users.
+- ff6ff18: Make schedule and throttle timing visible. `throttle` still discards changes observed during its
+  cooldown; `monitor explain` now says so and reports how many were discarded.
+  `monitor test` on a cron-scheduled monitor shows the next fire time and reports no observation when
+  it is not due (`--ignore-schedule` previews the source anyway). `init --type schedule` prints a `verify` command that runs and no longer hardcodes a
+  label. Core adds `forecastCronCadence`.
+- f579589: A monitor with an unknown source is now skipped instead of stopping every monitor in the workspace. `daemon once` lists every monitor file the tick drops, with its reason, and `daemon status` reports when the last tick failed or skipped monitors.
+- 27bc752: `AgentMonitorRuntime` gains `close()`, which closes its workspace database, so one process can host a workspace and later let it go. The daemon now closes its database when it stops.
+
+### Patch Changes
+
+- e920a19: `doctor` verdicts and hints match what it found. The verdict mentions warnings only when a check warns, and names monitors that may never fire. Advisory `Warning:` checks have status `warn` (previously `idle`; the exit code is unchanged). Projects that are not enabled are told to enable monitoring first instead of being promised an automatic daemon start. Missing Codex hooks in a workspace that uses Codex are a warning that names `agentmonitors init --host codex`. `last-observed` shows the time of an errored run.
+- 9bf299b: A slow or hanging monitor no longer delays the others. A tick now evaluates up to eight monitors at the same time, and `daemon run` starts its next check without waiting for a source that has not answered. Cron monitors keep their minute, and rollup windows and debounce deadlines are met, even while the monitor's own source is slow. A source is never called again while its previous call is still open.
+
+  A refresh can no longer bring back the hook-state directory of an ended session that `verify` just removed.
+
+- 61a26a9: The `normal`/`low` hook reminder now suggests `events ack` with `--event-ids <ids>`, to be filled in from the listing it asks for first. The old command also acknowledged unread events of other urgency bands and any that arrived after the agent listed them. `monitor explain` and `hook deliver --debug` now suggest `--event-ids` too.
+- 5cc4354: `verify` now fails in a workspace that is not enabled, says which delivery lifecycle a pass proved
+  (and what an ordinary turn delivers for `normal`/`low` monitors), labels the delivered text as a
+  sample, and removes the directories it created. The runtime no longer recreates the hook-state file
+  of a dormant session after it has been removed, recreates any other session's removed directory, and
+  no longer lets one session's failed refresh leave other sessions stale.
+
 ## 0.17.0
 
 ### Minor Changes
