@@ -24,7 +24,14 @@
  * @see ../../../../docs/specs/002-runtime-delivery.md §1.1.6
  */
 import { evaluate as celEvaluate, parse as celParse } from 'cel-js';
-import jqInTheBrowser from 'jq-in-the-browser';
+import jqModule from 'jq-in-the-browser';
+
+/**
+ * `jq-in-the-browser` is CommonJS with the factory on `exports.default`. Node's
+ * interop (both `import` and the bundled `require`) yields the exports object,
+ * while some bundlers and test runners yield the factory itself.
+ */
+const compileJq = typeof jqModule === 'function' ? jqModule : jqModule.default;
 
 /** The transform language for a `structured` payload. */
 export type TransformLanguage = 'jq' | 'cel';
@@ -70,7 +77,7 @@ export function applyPayloadTransform(
 ): TransformOutcome {
   if (transform.language === 'jq') {
     // jq reshapes: its output IS the structured payload.
-    const run = jqInTheBrowser(transform.expression);
+    const run = compileJq(transform.expression);
     return { delivered: true, value: run(canonical) };
   }
   // cel gates: a boolean. `true` delivers the canonical snapshot un-reshaped;
@@ -105,7 +112,7 @@ export function validatePayloadTransform(
   }
   // jq compiles at construction time and throws on a malformed expression.
   try {
-    jqInTheBrowser(transform.expression);
+    compileJq(transform.expression);
     return undefined;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);

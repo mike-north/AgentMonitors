@@ -1,4 +1,8 @@
-import { canonicalizeJson } from '../observation/json-comparison.js';
+import {
+  canonicalizeJson,
+  parseJsonExactIntegers,
+  unmarkExactIntegers,
+} from '../observation/json-comparison.js';
 import {
   computeDerivedFacts,
   renderArtifact,
@@ -208,8 +212,8 @@ export function buildJsonDiff(
   let prevParsed: unknown;
   let currParsed: unknown;
   try {
-    prevParsed = JSON.parse(previous);
-    currParsed = JSON.parse(current);
+    prevParsed = parseJsonExactIntegers(previous);
+    currParsed = parseJsonExactIntegers(current);
   } catch {
     return undefined;
   }
@@ -228,7 +232,7 @@ export function buildJsonDiff(
     // formatting-only change (issue #437 review, empty-per-recipient-diff).
     return FORMATTING_ONLY_DIFF;
   }
-  return renderJsonDiffEntries(sink);
+  return unmarkExactIntegers(renderJsonDiffEntries(sink));
 }
 
 function diffJsonValues(

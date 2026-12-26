@@ -39,6 +39,7 @@ export type {
 } from './schema/monitor-schema.js';
 
 // Parser
+export { monitorKeyWarnings } from './schema/unknown-keys.js';
 export { parseMonitor, parseMonitorFile } from './parser/parse-monitor.js';
 export { readMonitorFileSync } from './parser/read-monitor-file.js';
 export type {
@@ -147,7 +148,10 @@ export type {
 export { SourceRegistry } from './observation/registry.js';
 export { generateMonitorSchema } from './observation/schema-generator.js';
 export { displayObjectKey } from './observation/display.js';
-export { canonicalizeJson } from './observation/json-comparison.js';
+export {
+  canonicalizeJson,
+  parseJsonExactIntegers,
+} from './observation/json-comparison.js';
 export type {
   ChangeKind,
   JsonSchema,

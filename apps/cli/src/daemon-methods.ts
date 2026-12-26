@@ -25,10 +25,12 @@ import {
   removeEmptyMonitorWork,
   retryRepairReply,
   sessionReply,
+  scopeReply,
   statusReply,
   tickReply,
   verifyArtifactReply,
 } from './daemon-replies.js';
+import { withEffectiveCadence } from './effective-cadence.js';
 
 const sessionRoleValues = ['lead', 'subagent'] as const;
 const urgencyValues = ['low', 'normal', 'high'] as const;
@@ -370,13 +372,34 @@ export const daemonMethods = {
   ping: method(
     noParams,
     z.union([okReply, z.literal(true)]).optional(),
-    () => ({ ok: true, protocol: DAEMON_PROTOCOL_VERSION }) as const,
+    () =>
+      ({
+        ok: true,
+        protocol: DAEMON_PROTOCOL_VERSION,
+        // This daemon leaves a removed hook-state directory of an ended session
+        // alone (002 §8), so `verify` may delete its own.
+        keepsRemovedHookState: true,
+      }) as const,
   ),
-  status: method(noParams, statusReply, (_, { runtime, reapAfterMs }) => ({
-    ...runtime.status(),
-    pid: process.pid,
-    reapAfterMs,
+  scope: method(noParams, scopeReply, (_, { dbPath, observationLoop }) => ({
+    ...(observationLoop
+      ? { workspacePath: observationLoop.workspacePath }
+      : {}),
+    ...(dbPath === undefined ? {} : { dbPath }),
   })),
+  status: method(
+    noParams,
+    statusReply,
+    (_, { runtime, reapAfterMs, observationLoop, dbPath }) => ({
+      ...runtime.status(),
+      pid: process.pid,
+      reapAfterMs,
+      ...(dbPath ? { dbPath } : {}),
+      ...(observationLoop
+        ? { workspacePath: observationLoop.workspacePath }
+        : {}),
+    }),
+  ),
   stop: method(
     noParams,
     z.looseObject({ stopping: z.literal(true) }).optional(),
@@ -676,7 +699,7 @@ export const daemonMethods = {
       return timing.success ? timing.data : null;
     },
   ),
-  // Null when this daemon does not observe the workspace (002 §2.9). Paths are
+  // Null when this daemon does not observe the workspace (002 §2.10). Paths are
   // compared by identity, so a symlinked spelling still matches; monitor state
   // is keyed by the daemon's own spelling.
   'baselines.pending': method(
@@ -749,13 +772,21 @@ export const daemonMethods = {
         dbPath,
         dataRoot = resolvePathIdentity(resolveDataRoot()),
         startupCliPathForTest,
+        observationLoop,
+        reapAfterMs,
       },
     ) => {
-      const report = await runtime.doctorReport({
-        monitorsDir: params.monitorsDir,
-        workspacePath: params.workspacePath,
-        ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
-      });
+      const report = withEffectiveCadence(
+        await runtime.doctorReport({
+          monitorsDir: params.monitorsDir,
+          workspacePath: params.workspacePath,
+          ...(params.historyLimit ? { historyLimit: params.historyLimit } : {}),
+          ...(observationLoop?.workspacePath === params.workspacePath
+            ? { pollMs: observationLoop.pollMs }
+            : {}),
+        }),
+        reapAfterMs,
+      );
       const invoked = process.argv[1];
       // The built CLI always reports its own loaded entry.
       const daemonBinary =

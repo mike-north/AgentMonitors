@@ -1,5 +1,5 @@
 /**
- * A change made as soon as `session start` returns is delivered (002 §2.9).
+ * A change made as soon as `session start` returns is delivered (002 §2.10).
  * The built command lazy-boots a real detached daemon from the hook's stdin
  * payload, so no fake timer can stand in for the race; observation times are
  * kept short instead. Every daemon started here is stopped by its own pid.

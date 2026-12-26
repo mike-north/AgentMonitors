@@ -1,7 +1,7 @@
 /**
  * Hold `session start` until the daemon has recorded each monitor's first
  * baseline, so a change made after it returns is not absorbed into one
- * (002 §2.9). The wait is bounded and best effort: it never fails the hook.
+ * (002 §2.10). The wait is bounded and best effort: it never fails the hook.
  */
 import {
   callDaemon,

@@ -15,6 +15,8 @@ export interface MonitorDefinition {
   instructions: string;
   /** Absolute path to the MONITOR.md file */
   filePath: string;
+  /** Top-level frontmatter keys that are not part of the schema (001 §3). */
+  unknownKeys?: string[];
 }
 
 export type Urgency = 'low' | 'normal' | 'high';

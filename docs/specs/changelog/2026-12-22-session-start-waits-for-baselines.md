@@ -1,4 +1,4 @@
-## 2026-12-22 — `session start` waits for first baselines (002 §2.9, §10.2, §10.5, 005 §10.4) — Closes #904
+## 2026-12-22 — `session start` waits for first baselines (002 §2.10, §10.2, §10.5, 005 §10.4) — Closes #904
 
 - **What changed:** for Claude Code, `session start` returns only after the daemon has recorded a
   first baseline for each monitor, bounded at 5 seconds. Stderr names monitors still pending at the

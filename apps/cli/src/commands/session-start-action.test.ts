@@ -58,7 +58,7 @@ vi.mock('../daemon-start.js', async (importOriginal) => ({
 vi.mock('../detached-spawn.js', () => ({
   spawnDetachedDaemon: vi.fn(),
 }));
-// The bounded baseline wait (002 §2.9) has its own real-daemon tests.
+// The bounded baseline wait (002 §2.10) has its own real-daemon tests.
 vi.mock('../baseline-wait.js', () => ({
   waitForBaselines: vi.fn(() => Promise.resolve(undefined)),
 }));
@@ -200,6 +200,33 @@ describe("session start's actual Commander action (issue #442, round-18 review)"
       );
     },
   );
+  it.each([
+    ['the daemon is up', true],
+    ['the lazy boot fails', false],
+  ])(
+    'survives a state file that cannot be written when %s',
+    async (_name, available) => {
+      daemonAvailableMock.mockResolvedValue(available);
+      waitForDaemonAvailableMock.mockResolvedValue(false);
+      reserveMock.mockResolvedValue(null);
+      writeLocalStateMock.mockImplementationOnce(() => {
+        throw new Error('EROFS: read-only file system');
+      });
+      const diagnostic = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      try {
+        await runSessionStartAction();
+        expect(openSessionClientMock).toHaveBeenCalledTimes(available ? 1 : 0);
+        expect(diagnostic).toHaveBeenCalledWith(
+          expect.stringContaining('could not update .claude/'),
+        );
+      } finally {
+        diagnostic.mockRestore();
+      }
+    },
+  );
+
   it('reserves (never direct-claims), awaits the write, and commits only after the write settles', async () => {
     const event = makeEvent();
     reserveMock.mockResolvedValueOnce({

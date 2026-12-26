@@ -1,7 +1,10 @@
+import { isUtf8 } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import type {
   JsonSchema,
   KeyedCollectionConfig,
   KeyedSnapshot,
+  Observation,
   ObservationContext,
   ObservationResult,
   ObservationSource,
@@ -12,6 +15,7 @@ import {
   diffKeyedCollection,
   displayObjectKey,
   parseKeyedCollectionConfig,
+  parseJsonExactIntegers,
   parseOperationTimeoutMs,
 } from '@agentmonitors/core';
 
@@ -242,6 +246,89 @@ interface CachedResponse {
    * so the per-object diff has a baseline to compare against.
    */
   keyedSnapshot?: KeyedSnapshot;
+  /**
+   * {@link targetIdentity} of the request this response answered. Absent in
+   * state written before it was recorded, which is compared as it stands.
+   */
+  target?: string;
+  /** {@link STATE_FORMAT}; absent when the body was always read as UTF-8. */
+  format?: number;
+}
+
+/**
+ * Marks state whose bodies were decoded with the response's charset and whose
+ * keyed snapshot keeps large integers exact.
+ */
+const STATE_FORMAT = 2;
+
+/** The encoding a byte-order mark names; it outranks the header. */
+function markedEncoding(bytes: Buffer): string | undefined {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    return 'utf-8';
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+  return undefined;
+}
+
+/**
+ * Whether bytes that are also valid UTF-8 really use the declared encoding.
+ * UTF-16 and ISO-2022-JP spell their text in ASCII-range bytes, so validity
+ * alone cannot tell them apart; their NUL and escape bytes can.
+ */
+function usesAsciiRangeEncoding(bytes: Buffer, encoding: string): boolean {
+  if (encoding.startsWith('utf-16')) return bytes.includes(0x00);
+  return encoding === 'iso-2022-jp' && bytes.includes(0x1b);
+}
+
+/**
+ * Decode a response body, dropping a byte-order mark. Bytes that are valid
+ * UTF-8 are read as UTF-8 whatever the header says: text in another encoding
+ * is almost never valid UTF-8, while a wrong label is common and can map
+ * different text to the same characters. The declared charset decides the rest,
+ * and an unknown label reads as UTF-8.
+ */
+function decodeBody(bytes: Buffer, contentType: string | undefined): string {
+  const marked = markedEncoding(bytes);
+  if (marked !== undefined) return new TextDecoder(marked).decode(bytes);
+  const label = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(contentType ?? '')?.[1];
+  let declared: InstanceType<typeof TextDecoder>;
+  try {
+    declared = new TextDecoder(label ?? 'utf-8');
+  } catch {
+    declared = new TextDecoder();
+  }
+  if (
+    declared.encoding !== 'utf-8' &&
+    isUtf8(bytes) &&
+    !usesAsciiRangeEncoding(bytes, declared.encoding)
+  ) {
+    return new TextDecoder().decode(bytes);
+  }
+  return declared.decode(bytes);
+}
+
+/** Text read from older state or as older versions read it, without its mark. */
+function withoutMark(text: string): string {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
+}
+
+/** A response body as text. */
+interface DecodedBody {
+  body: string;
+  /**
+   * The same bytes as state written before {@link STATE_FORMAT} held them, so
+   * that reading them correctly is not itself reported as a change.
+   */
+  asUtf8: () => string;
+}
+
+/**
+ * A digest of what a monitor watches, so that state saved for one target is
+ * never compared with another's (003 §4.5). Hashed because a URL can carry a
+ * token. Credentials and headers are left out: rotating one is not a new target.
+ */
+function targetIdentity(parts: unknown): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 function hasChanged(
@@ -253,9 +340,12 @@ function hasChanged(
     case 'status-code':
       return prev.status !== curr.status;
     case 'json-diff':
+      // The usual poll finds nothing new, and parsing a large body twice would
+      // hold up every other monitor.
+      if (prev.body === curr.body) return false;
       try {
-        const prevJson = canonicalizeJson(JSON.parse(prev.body));
-        const currJson = canonicalizeJson(JSON.parse(curr.body));
+        const prevJson = canonicalizeJson(parseJsonExactIntegers(prev.body));
+        const currJson = canonicalizeJson(parseJsonExactIntegers(curr.body));
         return prevJson !== currJson;
       } catch {
         // Fall back to text comparison if JSON parsing fails
@@ -263,6 +353,27 @@ function hasChanged(
       }
     case 'text-diff':
       return prev.body !== curr.body;
+  }
+}
+
+/**
+ * The keyed snapshot of a saved body, or the saved snapshot when the body no
+ * longer fits the collection config.
+ */
+function rebuildKeyedSnapshot(
+  prev: CachedResponse,
+  collection: KeyedCollectionConfig,
+  url: string,
+): KeyedSnapshot | undefined {
+  try {
+    return diffKeyedCollection(
+      parseJsonExactIntegers(prev.body),
+      collection,
+      url,
+      undefined,
+    ).snapshot;
+  } catch {
+    return prev.keyedSnapshot;
   }
 }
 
@@ -461,7 +572,7 @@ async function readBoundedBody(
   controller: AbortController,
   url: string,
   timeoutMs: number,
-): Promise<string> {
+): Promise<DecodedBody> {
   const declaredBytes = readContentLength(response);
   if (declaredBytes !== undefined && declaredBytes > MAX_RESPONSE_BYTES) {
     await abortAndReleaseBody(controller, response);
@@ -475,7 +586,8 @@ async function readBoundedBody(
 
   const body = response.body;
   if (!body) {
-    return response.text();
+    const text = await response.text();
+    return { body: text, asUtf8: () => text };
   }
 
   // Node's global `ReadableStream` typings (no DOM lib in this project, see
@@ -536,9 +648,11 @@ async function readBoundedBody(
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString(
-    'utf8',
-  );
+  const bytes = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+  return {
+    body: decodeBody(bytes, readContentType(response)),
+    asUtf8: () => bytes.toString('utf8'),
+  };
 }
 
 /** Options controlling one bounded `fetchBody` call (issue #304 review). */
@@ -574,7 +688,7 @@ async function fetchBody(
   combinedHeaders: Record<string, string>,
   timeoutMs: number,
   options: FetchBodyOptions = {},
-): Promise<{ body: string; status: number; contentType: string | undefined }> {
+): Promise<DecodedBody & { status: number; contentType: string | undefined }> {
   const { readBody = true, externalSignal } = options;
   const controller = new AbortController();
   const timer = setTimeout(() => {
@@ -629,12 +743,17 @@ async function fetchBody(
         // Best-effort: cancelling an already-closed/errored stream is not
         // itself an error worth surfacing here.
       }
-      return { body: '', status: response.status, contentType: undefined };
+      return {
+        body: '',
+        asUtf8: () => '',
+        status: response.status,
+        contentType: undefined,
+      };
     }
 
-    const body = await readBoundedBody(response, controller, url, timeoutMs);
+    const decoded = await readBoundedBody(response, controller, url, timeoutMs);
     return {
-      body,
+      ...decoded,
       status: response.status,
       contentType: readContentType(response),
     };
@@ -776,6 +895,10 @@ function jsonDiffNonJsonWarning(url: string): string {
 interface CompositeState {
   /** The prior rendered composite snapshot, used to decide whether to emit. */
   composite: string;
+  /** {@link targetIdentity} of the parts; absent in older state. */
+  target?: string;
+  /** {@link STATE_FORMAT}; absent in older state. */
+  format?: number;
 }
 
 function isCompositeState(value: unknown): value is CompositeState {
@@ -830,7 +953,7 @@ async function observeComposite(
     composite.parts,
     MAX_COMPOSITE_CONCURRENCY,
     async (part, signal) => {
-      const { body, status } = await fetchBody(
+      const { body, asUtf8, status } = await fetchBody(
         part.url,
         method,
         combinedHeaders,
@@ -864,8 +987,8 @@ async function observeComposite(
       // whole batch exactly like the non-2xx case above: `mapWithConcurrency`
       // aborts every other in-flight part via the shared signal instead of
       // letting them run to completion, and `nextState` never advances.
-      const fetchedPart: FetchedPart = { id: part.id, body };
-      totalBytes += framedPartByteLength(fetchedPart);
+      const fetchedPart = { id: part.id, body, asUtf8 };
+      totalBytes += framedPartByteLength(fetchedPart satisfies FetchedPart);
       if (totalBytes > MAX_COMPOSITE_BYTES) {
         throw new Error(
           `api-poll composite "${composite.objectKey}" exceeded the ${String(MAX_COMPOSITE_BYTES)}-byte cumulative rendered-artifact budget after part "${part.id}" (${String(totalBytes)} bytes across the composite's framed parts fetched so far) — reduce the number/size of parts or split into multiple monitors`,
@@ -899,12 +1022,34 @@ async function observeComposite(
     );
   }
 
-  const nextState: CompositeState = { composite: rendered };
+  const target = targetIdentity([
+    method ?? 'GET',
+    // Sorted by code unit: a locale's order can differ between two daemon starts
+    // and can hold distinct ids equal, which would change the digest.
+    composite.parts.map((part) => JSON.stringify([part.id, part.url])).sort(),
+  ]);
+  const nextState: CompositeState = {
+    composite: rendered,
+    target,
+    format: STATE_FORMAT,
+  };
 
-  const prev = isCompositeState(previousState) ? previousState : undefined;
+  const prev =
+    isCompositeState(previousState) &&
+    (previousState.target === undefined || previousState.target === target)
+      ? previousState
+      : undefined;
   // Baseline (first run) or unchanged composite: advance the cursor, emit
   // nothing. A change emits the current composite snapshot — never a diff.
-  if (prev === undefined || prev.composite === rendered) {
+  if (
+    prev === undefined ||
+    prev.composite === rendered ||
+    (prev.format === undefined &&
+      prev.composite ===
+        renderCompositeSnapshot(
+          results.map(({ id, asUtf8 }) => ({ id, body: asUtf8() })),
+        ))
+  ) {
     return { observations: [], nextState };
   }
 
@@ -964,7 +1109,7 @@ const source: ObservationSource = {
     // `status-code` value: an omitted strategy is inferred from the response
     // Content-Type below, and inference never produces `status-code`.
     const readBody = explicitStrategy !== 'status-code';
-    const { body, status, contentType } = await fetchBody(
+    const { body, asUtf8, status, contentType } = await fetchBody(
       url,
       method,
       combinedHeaders,
@@ -996,12 +1141,32 @@ const source: ObservationSource = {
       );
     }
 
-    const prev =
+    // `status-code` state holds no body, so it is not comparable with a
+    // body-diffing strategy's state; the two body strategies are.
+    const target = targetIdentity([
+      url,
+      method ?? 'GET',
+      explicitStrategy === 'status-code',
+      collection ?? null,
+    ]);
+    const stored =
       context.previousState &&
       typeof context.previousState === 'object' &&
       !Array.isArray(context.previousState)
         ? (context.previousState as CachedResponse)
         : undefined;
+    // State saved for a different target is not a baseline for this one.
+    let prev =
+      stored?.target === undefined || stored.target === target
+        ? stored
+        : undefined;
+    // Older state holds a body read as UTF-8 with its mark. Compare it with this
+    // body read the same way, so that only the content can differ.
+    const older = prev !== undefined && prev.format === undefined;
+    const comparedBody = older ? withoutMark(asUtf8()) : body;
+    if (prev !== undefined && older && typeof prev.body === 'string') {
+      prev = { ...prev, body: withoutMark(prev.body) };
+    }
 
     // ---- json-diff on a non-JSON body → warning (issue #219, #230) --------------
     // `json-diff` silently degrades to text comparison when a body does not parse
@@ -1021,33 +1186,73 @@ const source: ObservationSource = {
     // Parse the body as JSON and diff per keyed object, instead of treating the
     // whole body as one blob. Per-object observations carry `<url>#<key>` ids.
     if (collection) {
-      const result = diffKeyedCollection(
-        JSON.parse(body),
-        collection,
-        // The exact URL is kept as identity: `objectKey`/`queryScope.objectKey`
-        // must stay stable and precise for dedup/querying (issue #449 review).
-        url,
-        prev?.keyedSnapshot,
-        { payload: { url }, queryScope: { url } },
-        // Display-safe override (userinfo/query/fragment stripped): without
-        // this, `diffKeyedCollection` interpolates the raw `url` above into
-        // every per-object observation's human-facing `title`/`summary`
-        // (`<scope>#<key>`), leaking credentials into durable, delivered text
-        // the same way the non-collection branch below was fixed to avoid.
-        redactUrlForWarning(url),
-      );
-      const curr: CachedResponse = {
+      const save = (keyedSnapshot: KeyedSnapshot): CachedResponse => ({
         body,
         status: status,
-        keyedSnapshot: result.snapshot,
-      };
-      return { observations: result.observations, nextState: curr };
+        keyedSnapshot,
+        target,
+        format: STATE_FORMAT,
+      });
+      // The target covers the collection config, so equal bodies key equally.
+      if (
+        prev?.keyedSnapshot !== undefined &&
+        prev.target === target &&
+        !older &&
+        prev.body === body
+      ) {
+        return { observations: [], nextState: save(prev.keyedSnapshot) };
+      }
+      const compare = (
+        text: string,
+        previousSnapshot: KeyedSnapshot | undefined,
+      ) =>
+        diffKeyedCollection(
+          parseJsonExactIntegers(text),
+          collection,
+          // The exact URL is kept as identity: `objectKey`/`queryScope.objectKey`
+          // must stay stable and precise for dedup/querying (issue #449 review).
+          url,
+          previousSnapshot,
+          { payload: { url }, queryScope: { url } },
+          // Display-safe override (userinfo/query/fragment stripped): without
+          // this, `diffKeyedCollection` interpolates the raw `url` above into
+          // every per-object observation's human-facing `title`/`summary`
+          // (`<scope>#<key>`), leaking credentials into durable, delivered text
+          // the same way the non-collection branch below was fixed to avoid.
+          redactUrlForWarning(url),
+        );
+      if (!older || !prev?.keyedSnapshot) {
+        const result = compare(body, prev?.keyedSnapshot);
+        return {
+          observations: result.observations,
+          nextState: save(result.snapshot),
+        };
+      }
+      // Older snapshots rounded large integers, so rebuild from the body.
+      const previous = rebuildKeyedSnapshot(prev, collection, url);
+      const { snapshot } = compare(body, undefined);
+      let changes: Observation[];
+      try {
+        changes = compare(comparedBody, previous).observations;
+      } catch {
+        // Read as UTF-8, distinct keys in another charset can become the same.
+        changes = compare(body, previous).observations;
+      }
+      return { observations: changes, nextState: save(snapshot) };
     }
 
-    const curr: CachedResponse = { body, status: status };
+    const curr: CachedResponse = {
+      body,
+      status: status,
+      target,
+      format: STATE_FORMAT,
+    };
     const warningFields = warnings.length > 0 ? { warnings } : {};
 
-    if (prev !== undefined && hasChanged(changeDetection, prev, curr)) {
+    if (
+      prev !== undefined &&
+      hasChanged(changeDetection, prev, { ...curr, body: comparedBody })
+    ) {
       return {
         observations: [
           {

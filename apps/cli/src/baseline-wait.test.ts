@@ -1,5 +1,5 @@
 /**
- * How `session start` reads each kind of `baselines.pending` answer (002 §2.9),
+ * How `session start` reads each kind of `baselines.pending` answer (002 §2.10),
  * against a real socket that replies as a daemon would on the wire.
  */
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';

@@ -1,4 +1,4 @@
-/** Which monitors still lack a first baseline (002 §2.9). */
+/** Which monitors still lack a first baseline (002 §2.10). */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';

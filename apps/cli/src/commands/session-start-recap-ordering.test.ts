@@ -55,7 +55,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
 
-// The bounded baseline wait (002 §2.9) has its own real-daemon tests.
+// The bounded baseline wait (002 §2.10) has its own real-daemon tests.
 vi.mock('../baseline-wait.js', () => ({
   waitForBaselines: vi.fn(() => Promise.resolve(undefined)),
 }));

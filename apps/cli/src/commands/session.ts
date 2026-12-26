@@ -36,11 +36,16 @@ import {
   START_LAUNCH_ENV,
   startOrJoinDaemon,
 } from '../daemon-start.js';
-import { readLocalState, writeLocalState } from '../local-state.js';
+import {
+  readLocalState,
+  writeLocalState,
+  type LocalState,
+} from '../local-state.js';
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
 import { waitForBaselines } from '../baseline-wait.js';
+import { hookWorkspacePath } from '../hook-workspace.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
   renderMonitoringDisabledAdvisory,
@@ -107,13 +112,20 @@ export async function deliverSessionStartRecap(
   return writeAndCommitHookDelivery(flow, write);
 }
 
+/**
+ * How long the advisory host observation waits for the lifecycle lock. Kept
+ * short so an orphaned lock does not spend the time registration needs.
+ */
+const HOST_OBSERVATION_LOCK_WAIT_MS = 100;
+
 /** Lock errors leave lifecycle actions on their existing best-effort path. */
 async function acquireLifecycleLock(
   workspacePath: string,
   hostSessionId: string,
+  waitMs?: number,
 ): Promise<(() => void) | undefined> {
   try {
-    return await acquireCodexSessionLock(workspacePath, hostSessionId);
+    return await acquireCodexSessionLock(workspacePath, hostSessionId, waitMs);
   } catch {
     return undefined;
   }
@@ -460,10 +472,7 @@ export async function runSessionStartAction(
   const hostSessionId = payload.session_id;
   if (!hostSessionId) return; // Session lifecycle work requires a host identity.
 
-  const workspacePath =
-    payload.cwd ??
-    (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
-    process.cwd();
+  const workspacePath = hookWorkspacePath(host, payload);
 
   const state = readLocalState(workspacePath);
   if (!state.enabled) {
@@ -509,7 +518,11 @@ export async function runSessionStartAction(
   if (host === 'codex' && !background && startedAt !== undefined) {
     try {
       const observation = await deadlineWait(observeCodexHost(process.ppid));
-      const release = await acquireLifecycleLock(workspacePath, hostSessionId);
+      const release = await acquireLifecycleLock(
+        workspacePath,
+        hostSessionId,
+        HOST_OBSERVATION_LOCK_WAIT_MS,
+      );
       if (release) {
         try {
           const endedAt = readCodexSessionEndMarker(
@@ -543,6 +556,17 @@ export async function runSessionStartAction(
   const diagnostic = (message: string): void => {
     if (host === 'codex') writeCodexDiagnostic(`${message}\n`);
     else console.error(message);
+  };
+  // The state file helps sibling hooks find the daemon; failing to write it
+  // must not stop this session from registering.
+  const persistState = (next: LocalState): void => {
+    try {
+      writeLocalState(workspacePath, next);
+    } catch (error) {
+      diagnostic(
+        `AgentMon: could not update .claude/agentmonitors.local.md: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   };
 
   const probe = await deadlineWait(probeDaemon(socket));
@@ -606,7 +630,7 @@ export async function runSessionStartAction(
       // `describeBootFailedNoSocketWarning` in `hook-deliver-warnings.ts`).
       // `socket`/`db` are NOT persisted here — only a successful boot earns
       // that (see the success path below).
-      writeLocalState(workspacePath, {
+      persistState({
         ...state,
         lastBootFailureAt: new Date().toISOString(),
       });
@@ -620,7 +644,7 @@ export async function runSessionStartAction(
   // deliver` sees a clean, fully-booted workspace, not a leftover "the last
   // boot failed" note from a prior session (issue #389 review finding 6).
   const { lastBootFailureAt: _staleBootFailure, ...clearedState } = state;
-  writeLocalState(workspacePath, { ...clearedState, socket, db });
+  persistState({ ...clearedState, socket, db });
 
   try {
     const open = async () => {
@@ -731,7 +755,7 @@ export async function runSessionStartAction(
 
     // A change made before a monitor's first observation becomes its baseline
     // and is never delivered, so return only once the baselines are recorded,
-    // within a bound (002 §2.9). Codex's foreground deadline cannot cover it.
+    // within a bound (002 §2.10). Codex's foreground deadline cannot cover it.
     if (host === 'claude') {
       const notice = await waitForBaselines(
         path.resolve(workspacePath),
@@ -765,10 +789,7 @@ export async function runSessionEndAction(
   if (host === 'codex' && payload.hook_event_name !== 'SessionEnd') return;
   const hostSessionId = payload.session_id;
   if (!hostSessionId) return;
-  const workspacePath =
-    payload.cwd ??
-    (host === 'claude' ? process.env['CLAUDE_PROJECT_DIR'] : undefined) ??
-    process.cwd();
+  const workspacePath = hookWorkspacePath(host, payload);
   const release =
     host === 'codex'
       ? await acquireLifecycleLock(workspacePath, hostSessionId)
