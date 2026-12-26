@@ -384,7 +384,7 @@ describe('new value framing', () => {
 });
 
 describe('buildEventBlock newer event (002 §9.5, issue #883)', () => {
-  it('says the event is not the latest, before the body', () => {
+  it('says the event is not the latest, right after the title', () => {
     const rendered = buildEventBlock(
       makeEvent({
         objectDetail: 'File deleted: notes.md',
@@ -395,7 +395,7 @@ describe('buildEventBlock newer event (002 §9.5, issue #883)', () => {
       identity,
     );
     expect(rendered).toContain(
-      'File deleted: notes.md\nNot the latest: a newer change to the same object is recorded: File created: notes.md\n\nReport changes.',
+      't1\nNot the latest: a newer change to the same object is recorded: File created: notes.md\nFile deleted: notes.md\n\nReport changes.',
     );
   });
 

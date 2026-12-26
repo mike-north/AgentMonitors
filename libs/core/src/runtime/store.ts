@@ -4528,8 +4528,10 @@ export class RuntimeStore {
    * For each event in `eventIds` that is not its object's latest in this
    * session, the newest event of that object, in the stable event order
    * (002 §9.5). The newest event counts whatever its urgency or delivery state,
-   * except one the recipient's Interpret gate suppressed. One statement reads
-   * them all: a preview covers the whole pending backlog (002 §9).
+   * except one the recipient's Interpret gate suppressed. An event whose source
+   * gave no object key is stored under its monitor's id; such events may be
+   * unrelated, so they are left out. One statement reads them all, and `text` is
+   * cut to 1,000 characters: a preview covers the whole pending backlog (002 §9).
    * @internal
    */
   newerObjectEvents(
@@ -4547,6 +4549,7 @@ export class RuntimeStore {
            FROM json_each(?) AS ids
            CROSS JOIN monitor_events AS event ON event.id = ids.value
            WHERE event.object_key IS NOT NULL
+             AND event.object_key <> event.monitor_id
          ),
          objects AS MATERIALIZED (
            SELECT DISTINCT monitor_id, object_key, workspace_path FROM shown
@@ -4568,7 +4571,8 @@ export class RuntimeStore {
            FROM objects
          )
          SELECT shown.id AS shownId, newest.id AS eventId,
-                coalesce(nullif(newest.summary, ''), newest.title) AS text
+                substr(coalesce(nullif(newest.summary, ''), newest.title), 1, 1000)
+                  AS text
          FROM shown
          JOIN latest
            ON latest.monitor_id = shown.monitor_id

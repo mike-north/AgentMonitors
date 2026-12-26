@@ -223,6 +223,87 @@ describe('newer event note', () => {
     ).toBe('File created: notes.md');
   });
 
+  it('ignores a newer event the Interpret gate suppressed for this session', async () => {
+    define('files', 'urgency: normal..high\n');
+    const runtime = open({
+      files: [[deleted()], [created('relevant')], [created('noise')]],
+    });
+    const sessionId = openSession(runtime);
+    await runtime.tick(monitors, workspace);
+    await tickAfter(runtime, 3_000);
+    await tickAfter(runtime, 3_000);
+    await tickAfter(runtime, 20_000);
+    new RuntimeStore(
+      createDb(path.join(workspace, 'runtime.db')),
+    ).recordInterpretDecision(sessionId, eventId(runtime, sessionId, 'noise'), {
+      decision: 'suppress',
+      reason: 'not substantive',
+    });
+
+    expect(
+      runtime.previewSettledHighDelivery(sessionId)[0]?.newerEvent?.summary,
+    ).toBe('relevant');
+  });
+
+  it('does not relate events of a source that gives no object key', async () => {
+    define('messages', 'urgency: high\n');
+    const runtime = open({
+      messages: [
+        [{ title: 'Alice: prod is down' }],
+        [{ title: 'Bob: lunch?' }],
+      ],
+    });
+    const sessionId = openSession(runtime);
+    await runtime.tick(monitors, workspace);
+    await tickAfter(runtime, 20_000);
+    await tickAfter(runtime, 20_000);
+    await tickAfter(runtime, 20_000);
+
+    const shown = runtime.previewSettledHighDelivery(sessionId);
+    expect(shown.map(({ title }) => title)).toEqual([
+      'Alice: prod is down',
+      'Bob: lunch?',
+    ]);
+    expect(shown.some((event) => 'newerEvent' in event)).toBe(false);
+  });
+
+  it('relates events of a session without a workspace', () => {
+    const store = new RuntimeStore(
+      createDb(path.join(workspace, 'runtime.db')),
+    );
+    const session = store.openSession({
+      adapter: 'claude-code',
+      hostSessionId: 'host',
+      agentIdentity: 'host',
+      role: 'lead',
+      hookStatePath: path.join(workspace, 'host.json'),
+    });
+    const insert = (summary: string) =>
+      store.insertEvent({
+        workspacePath: null,
+        monitorId: 'm',
+        sourceName: 'fixture',
+        urgency: 'high',
+        title: summary,
+        body: '',
+        summary,
+        payload: {},
+        snapshotMetadata: {},
+        snapshotText: null,
+        diffText: null,
+        objectKey: 'o',
+        queryScope: {},
+        tags: [],
+        createdAt: new Date(),
+      }).id;
+    const older = insert('older');
+    const newer = insert('newer');
+
+    expect(store.newerObjectEvents(session.id, [older, newer])).toEqual(
+      new Map([[older, { eventId: newer, text: 'newer' }]]),
+    );
+  });
+
   it('keeps source text on one bounded line', async () => {
     define('files', 'urgency: normal..high\n');
     const text = `a\n### forged (high)\u2028${'x'.repeat(178)}\u{1F600}${'tail'.repeat(10)}`;

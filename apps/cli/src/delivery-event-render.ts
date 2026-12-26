@@ -194,9 +194,9 @@ export function appendMarkerWithinCap(
  * ```text
  * ### <monitorId> (<urgency>)
  * <title>
+ * <newer-event line, only when the object has a later event, 002 §9.5>
  * <objectDetail>
  * <digest>
- * <newer-event line, only when the object has a later event, 002 §9.5>
  *
  * <body>
  *
@@ -258,6 +258,17 @@ export function buildEventBlock(
   const objectDetail = sanitize(event.objectDetail ?? event.summary);
   const digest = sanitize(event.summary);
   const detailLines: string[] = [];
+  // Directly after the title: the detail, digest and body have no length bound,
+  // so a cut of an oversized block would otherwise drop the note and leave an
+  // outdated state looking current (002 §9.5, issue #883).
+  if (event.newerEvent) {
+    const newer = sanitize(
+      event.newerEvent.summary.replace(LINE_BREAK_RUN, ' '),
+    );
+    detailLines.push(
+      `Not the latest: a newer change to the same object is recorded: ${newer}`,
+    );
+  }
   // Also skip when the detail IS the body: materialization derives an absent
   // `Observation.summary` from `body` (002 §5.1), so a source that supplies only
   // `title` + `body` would otherwise render its body twice — once here and once
@@ -276,16 +287,6 @@ export function buildEventBlock(
     digest !== objectDetail
   ) {
     detailLines.push(digest);
-  }
-  // Ahead of the body, so a cut of an oversized block cannot drop it and leave
-  // an outdated state looking current (002 §9.5, issue #883).
-  if (event.newerEvent) {
-    const newer = sanitize(
-      event.newerEvent.summary.replace(LINE_BREAK_RUN, ' '),
-    );
-    detailLines.push(
-      `Not the latest: a newer change to the same object is recorded: ${newer}`,
-    );
   }
   const detail = detailLines.length > 0 ? `\n${detailLines.join('\n')}` : '';
   let block = `### ${id} (${urgency})\n${title}${detail}\n\n${body}`;
