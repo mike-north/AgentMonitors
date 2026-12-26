@@ -3270,6 +3270,29 @@ export class RuntimeStore {
   }
 
   /**
+   * Whether any recorded outcome of the monitor in this workspace is something
+   * other than `errored`.
+   *
+   * @internal
+   */
+  hasUsableObservation(monitorId: string, workspacePath: string): boolean {
+    return (
+      asInternalDb(this.db)
+        .select({ id: observationHistory.id })
+        .from(observationHistory)
+        .where(
+          and(
+            eq(observationHistory.monitorId, monitorId),
+            eq(observationHistory.workspacePath, workspacePath),
+            ne(observationHistory.result, 'errored'),
+          ),
+        )
+        .limit(1)
+        .get() !== undefined
+    );
+  }
+
+  /**
    * List observation-history rows, newest first. When `query.workspacePath` is
    * provided the result is scoped to that exact workspace (issue #345 / #307) —
    * an observation tick always runs for one concrete workspace, so (unlike
@@ -3319,29 +3342,6 @@ export class RuntimeStore {
       result: row.result,
       createdAt: row.createdAt,
     }));
-  }
-
-  /**
-   * Whether any recorded outcome of the monitor in this workspace is something
-   * other than `errored`.
-   *
-   * @internal
-   */
-  hasUsableObservation(monitorId: string, workspacePath: string): boolean {
-    return (
-      asInternalDb(this.db)
-        .select({ id: observationHistory.id })
-        .from(observationHistory)
-        .where(
-          and(
-            eq(observationHistory.monitorId, monitorId),
-            eq(observationHistory.workspacePath, workspacePath),
-            ne(observationHistory.result, 'errored'),
-          ),
-        )
-        .limit(1)
-        .get() !== undefined
-    );
   }
 
   /**
