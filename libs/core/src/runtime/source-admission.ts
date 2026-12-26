@@ -232,6 +232,12 @@ export class SourceAdmission {
     return this.slot(scope)?.watch !== undefined;
   }
 
+  /** Whether a live source call has not returned. A deferred result has. */
+  hasPollInFlight(scope: AdmissionScope): boolean {
+    const poll = this.slot(scope)?.poll;
+    return poll !== undefined && !poll.retired && !poll.deferred;
+  }
+
   hasOwners(scope: AdmissionScope): boolean {
     return this.slot(scope) !== undefined;
   }

@@ -27,6 +27,10 @@ import { sourceAdmissionFor } from './source-admission.js';
 import { RuntimeStore } from './store.js';
 import type { EphemeralMonitorRecord } from './types.js';
 
+// One evaluation slot keeps a later monitor queued, with the definition its tick
+// discovered, while an earlier one waits. That is the race these tests control.
+vi.mock('./evaluation-limit.js', () => ({ maxConcurrentEvaluations: 1 }));
+
 /** Retirement consumes only accepted holds, atomically with declaration liveness. */
 for (const strategy of ['debounce', 'rollup'] as const) {
   for (const retirement of ['cancel', 'close', 'expiry'] as const) {

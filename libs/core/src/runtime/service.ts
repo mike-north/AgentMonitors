@@ -187,6 +187,7 @@ import {
 import { POST_MONITOR_ID, postMessageInputSchema } from './message-policy.js';
 import { schedulingDefaults } from './scheduling-defaults.js';
 import { cronMatchesDate, monitorCronMatchesDate } from './cron.js';
+import { maxConcurrentEvaluations } from './evaluation-limit.js';
 import { monitorKeyWarnings } from '../schema/unknown-keys.js';
 import {
   resolveMonitorCadenceForSource,
@@ -4921,112 +4922,36 @@ export class AgentMonitorRuntime {
       this.recordInvalidNotifyState(acc, error);
     }
 
-    // Persistent monitors (directory-authored). An unknown source is a hard tick
-    // failure — the author can fix the file.
+    // Monitors are admitted independently (002 §2.1): each evaluation is its own
+    // job, so a source that waits for its timeout holds one slot, not the tick.
+    const jobs: ((own: TickAccumulator) => Promise<void>)[] = [];
     for (const parsed of result.monitors) {
-      try {
-        const read = this.readCurrentNotifyDefinition(
-          parsed.monitor.id,
-          workspacePath,
-          parsed.monitor.filePath,
-        );
-        const monitor = this.revalidateDiscoveredMonitor(
-          parsed.monitor,
-          workspacePath,
-          acc,
-          read instanceof Promise ? await read : read,
-        );
-        if (!monitor) continue;
-        const sourceName = monitor.frontmatter.watch.type;
-        const source = this.registry.get(sourceName);
-        if (!source) {
-          // Source resolution is an admission boundary even without held work.
-          // A live watcher can create its first hold while an earlier scope awaits.
-          this.admission.block(
-            { workspacePath, monitorId: monitor.id },
-            monitor.filePath,
-          );
-          if (this.hasCurrentNotifyHold(monitor.id, workspacePath)) {
-            this.reportNotifyEditFailure(
-              monitor.id,
-              workspacePath,
-              sourceName,
-              `Notify edit blocked: unknown source "${sourceName}"; accepted holds retained.`,
-              acc,
-            );
-            continue;
-          }
-          throw new Error(
-            `Monitor "${monitor.id}" references unknown source "${sourceName}".`,
-          );
-        }
-        await this.evaluateMonitorOnTick(
-          monitor,
-          source,
-          now,
-          workspacePath,
-          acc,
-        );
-      } catch (error) {
-        if (!(error instanceof InvalidNotifyStateError)) throw error;
-        this.recordInvalidNotifyState(acc, error);
-      }
+      jobs.push((own) =>
+        this.evaluateDiscoveredMonitor(parsed.monitor, workspacePath, own),
+      );
     }
-
     // Ephemeral monitors (agent-declared, session-scoped) flow the IDENTICAL
-    // pipeline (007 §4.6, AP7): each is rebuilt into a MonitorDefinition and run
-    // through the SAME `evaluateMonitorOnTick`, threading its declaring session
-    // id so materialized events project ONLY to that session (007 §4.6 isolation).
-    // Only monitors whose declaring session is still active are returned.
+    // pipeline (007 §4.6, AP7). Only monitors whose declaring session is still
+    // active are returned.
     for (const record of this.store.listActiveEphemeralMonitors(
       workspacePath,
     )) {
       if (blockedOwners.has(record.sessionId)) continue;
-      // A single bad ephemeral record must never abort the tick for every other
-      // session's monitors. Unlike a scanned monitor (whose unknown source /
-      // parse failure is an author-fixable, tick-aborting error), an ephemeral
-      // monitor cannot be edited — so any failure resolving its source or
-      // rebuilding its definition is recorded as errored and skipped.
-      try {
-        const source = this.registry.get(record.sourceName);
-        if (!source) {
-          acc.erroredObservations.push({
-            monitorId: record.id,
-            message: `references unknown source "${record.sourceName}".`,
-          });
-          continue;
-        }
-        const monitor = this.ephemeralRecordToMonitor(record);
-        await this.evaluateMonitorOnTick(
-          monitor,
-          source,
-          now,
-          workspacePath,
-          acc,
-          record.sessionId,
-        );
-      } catch (error) {
-        if (error instanceof InvalidNotifyStateError) {
-          this.recordInvalidNotifyState(acc, error);
-          continue;
-        }
-        acc.erroredObservations.push({
-          monitorId: record.id,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }
+      jobs.push((own) =>
+        this.evaluateEphemeralRecord(record, workspacePath, own),
+      );
     }
-
-    await this.drainRetiredEphemeralWork(now, workspacePath, acc);
+    jobs.push((own) =>
+      this.drainRetiredEphemeralWork(new Date(), workspacePath, own),
+    );
+    await this.runTickJobs(jobs, workspacePath, acc);
 
     // Object-event suppression sweep (issue #414): retract any events whose key
     // is under an active tombstone — crucially a scratch file's deletion event,
     // materialized above in THIS tick, is erased before the tick returns (so no
     // later session ever claims it) — then purge expired tombstones. Runs after
     // evaluation but before session refresh so the refresh reflects the removals.
-    this.applyObjectSuppressions(now, workspacePath);
-
-    this.refreshWorkspaceSessions(workspacePath);
+    this.publishTickWork(workspacePath);
 
     return {
       evaluatedMonitors: acc.evaluated,
@@ -5034,6 +4959,179 @@ export class AgentMonitorRuntime {
       erroredObservations: acc.erroredObservations,
       skippedMonitors: acc.skippedMonitors,
     };
+  }
+
+  /**
+   * Run a tick's jobs, at most {@link maxConcurrentEvaluations} at a time,
+   * and merge their results in job order, so the tick result does not depend on
+   * which source answered first. A job that emitted is published at once rather
+   * than when the slowest job ends. A thrown error starts no further job; the
+   * jobs already running finish before the tick rejects.
+   */
+  private async runTickJobs(
+    jobs: readonly ((own: TickAccumulator) => Promise<void>)[],
+    workspacePath: string,
+    acc: TickAccumulator,
+  ): Promise<void> {
+    const results = jobs.map(
+      (): TickAccumulator => ({
+        evaluated: [],
+        emittedEventIds: [],
+        erroredObservations: [],
+        skippedMonitors: [],
+        force: acc.force,
+      }),
+    );
+    const failures: { index: number; error: unknown }[] = [];
+    const queue = jobs.entries();
+    const work = async () => {
+      for (const [index, job] of queue) {
+        const own = results[index];
+        if (!own) return;
+        try {
+          await job(own);
+          if (own.emittedEventIds.length > 0)
+            this.publishTickWork(workspacePath);
+        } catch (error) {
+          failures.push({ index, error });
+        }
+        if (failures.length > 0) return;
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(maxConcurrentEvaluations, jobs.length) },
+        work,
+      ),
+    );
+    const [first] = failures.sort((a, b) => a.index - b.index);
+    if (first) throw first.error;
+    const reported = [...acc.erroredObservations];
+    for (const own of results) {
+      acc.evaluated.push(...own.evaluated);
+      acc.emittedEventIds.push(...own.emittedEventIds);
+      acc.skippedMonitors.push(...own.skippedMonitors);
+      for (const entry of own.erroredObservations) {
+        // The workspace scan can already have reported the same unreadable state.
+        if (
+          !reported.some(
+            ({ monitorId, message }) =>
+              monitorId === entry.monitorId && message === entry.message,
+          )
+        )
+          acc.erroredObservations.push(entry);
+      }
+    }
+  }
+
+  /** Apply suppressions, then expose committed work to the workspace's sessions. */
+  private publishTickWork(workspacePath: string): void {
+    this.applyObjectSuppressions(new Date(), workspacePath);
+    this.refreshWorkspaceSessions(workspacePath);
+  }
+
+  /**
+   * Evaluate one directory-authored monitor. An unknown source is a hard tick
+   * failure: the author can fix the file.
+   */
+  private async evaluateDiscoveredMonitor(
+    discovered: MonitorDefinition,
+    workspacePath: string,
+    acc: TickAccumulator,
+  ): Promise<void> {
+    try {
+      const read = this.readCurrentNotifyDefinition(
+        discovered.id,
+        workspacePath,
+        discovered.filePath,
+      );
+      const monitor = this.revalidateDiscoveredMonitor(
+        discovered,
+        workspacePath,
+        acc,
+        read instanceof Promise ? await read : read,
+      );
+      if (!monitor) return;
+      const sourceName = monitor.frontmatter.watch.type;
+      const source = this.registry.get(sourceName);
+      if (!source) {
+        // Source resolution is an admission boundary even without held work.
+        // A live watcher can create its first hold while an earlier scope awaits.
+        this.admission.block(
+          { workspacePath, monitorId: monitor.id },
+          monitor.filePath,
+        );
+        if (this.hasCurrentNotifyHold(monitor.id, workspacePath)) {
+          this.reportNotifyEditFailure(
+            monitor.id,
+            workspacePath,
+            sourceName,
+            `Notify edit blocked: unknown source "${sourceName}"; accepted holds retained.`,
+            acc,
+          );
+          return;
+        }
+        throw new Error(
+          `Monitor "${monitor.id}" references unknown source "${sourceName}".`,
+        );
+      }
+      // The clock is read here, not at the start of the tick: this job can have
+      // waited for a slot, and a stale time would miss a rollup window.
+      await this.evaluateMonitorOnTick(
+        monitor,
+        source,
+        new Date(),
+        workspacePath,
+        acc,
+      );
+    } catch (error) {
+      if (!(error instanceof InvalidNotifyStateError)) throw error;
+      this.recordInvalidNotifyState(acc, error);
+    }
+  }
+
+  /**
+   * Evaluate one ephemeral monitor: rebuild it into a MonitorDefinition and run
+   * it through the SAME `evaluateMonitorOnTick`, threading its declaring session
+   * id so materialized events project ONLY to that session (007 §4.6 isolation).
+   *
+   * A single bad ephemeral record must never abort the tick for every other
+   * session's monitors. Unlike a scanned monitor, an ephemeral monitor cannot be
+   * edited, so any failure resolving its source or rebuilding its definition is
+   * recorded as errored and skipped.
+   */
+  private async evaluateEphemeralRecord(
+    record: EphemeralMonitorRecord,
+    workspacePath: string,
+    acc: TickAccumulator,
+  ): Promise<void> {
+    try {
+      const source = this.registry.get(record.sourceName);
+      if (!source) {
+        acc.erroredObservations.push({
+          monitorId: record.id,
+          message: `references unknown source "${record.sourceName}".`,
+        });
+        return;
+      }
+      await this.evaluateMonitorOnTick(
+        this.ephemeralRecordToMonitor(record),
+        source,
+        new Date(),
+        workspacePath,
+        acc,
+        record.sessionId,
+      );
+    } catch (error) {
+      if (error instanceof InvalidNotifyStateError) {
+        this.recordInvalidNotifyState(acc, error);
+        return;
+      }
+      acc.erroredObservations.push({
+        monitorId: record.id,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   /**
@@ -5864,10 +5962,12 @@ export class AgentMonitorRuntime {
       return;
     }
 
-    // A watcher owns acquisition, while the tick still owns notify deadlines (002 §2.3).
+    // A watcher, or an earlier tick's poll that has not returned, owns
+    // acquisition, while this tick still owns notify deadlines (002 §2.3, §2.6).
     const current = this.admission.availablePollPolicy(scope);
     if (!current || resuming) {
-      if (this.admission.hasWatch(scope))
+      const watched = this.admission.hasWatch(scope);
+      if (watched || this.admission.hasPollInFlight(scope))
         await this.flushMonitorDeadline(
           monitor,
           scope,
@@ -5875,6 +5975,8 @@ export class AgentMonitorRuntime {
           acc,
           drainedHistory,
           ephemeralSessionId,
+          // A forced release belongs to the tick that owns the poll (issue #801).
+          watched && acc.force,
         );
       return;
     }

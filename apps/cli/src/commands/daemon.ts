@@ -386,6 +386,17 @@ function appendSkippedSuffix(
 }
 
 /**
+ * How long the loop waits for a tick before it starts the pause to the next one
+ * (002 §10.2). A tick that ends sooner is followed by a full pause, so a monitor
+ * whose interval equals the poll is due at every check. A source that takes
+ * longer keeps only its own tick open.
+ * @internal
+ */
+export function tickGraceMs(pollMs: number): number {
+  return Math.min(Math.max(pollMs, 1_000), 5_000);
+}
+
+/**
  * Exported for unit testing (issue #398): a test spies on
  * `AgentMonitorRuntime.prototype.listSessions` to force a transient error out
  * of the idle-reaping block and asserts the loop survives it, mirroring the
@@ -631,6 +642,8 @@ async function runOwnedLoop(
   let codexTimer: NodeJS.Timeout | undefined;
   let watchHandle: WatchHandle | undefined;
   let listening = false;
+  // A tick still waiting for a slow source does not delay the next one.
+  const ticksInFlight = new Set<Promise<void>>();
   try {
     await server.listen();
     listening = true;
@@ -663,7 +676,7 @@ async function runOwnedLoop(
     }
 
     let cadenceChecked = false;
-    while (!isStoppingRequested()) {
+    const runTick = async () => {
       try {
         const result = await runtime.tick(monitorsDir, workspacePath);
         // Say once, with the start output, which intervals the poll limits.
@@ -710,25 +723,34 @@ async function runOwnedLoop(
       // Binding lookups can outlast the poll interval. One idle check can
       // run alongside observation without delaying any subsequent tick.
       pollIdle();
-
-      if (isStoppingRequested()) break;
-      await new Promise<void>((resolve) => {
-        const timeout = setTimeout(() => {
-          wakeLoop = undefined;
-          resolve();
-        }, pollMs);
-        wakeLoop = () => {
+    };
+    /** Wait until `ms` passes, `until` settles or the daemon is stopped. */
+    const pause = (ms: number, until?: Promise<void>) =>
+      new Promise<void>((resolve) => {
+        const done = () => {
           clearTimeout(timeout);
-          wakeLoop = undefined;
+          // A tick from an earlier pause must not disarm the current one.
+          if (wakeLoop === done) wakeLoop = undefined;
           resolve();
         };
+        const timeout = setTimeout(done, ms);
+        wakeLoop = done;
+        void until?.then(done);
       });
+    while (!isStoppingRequested()) {
+      const tick = runTick().finally(() => ticksInFlight.delete(tick));
+      ticksInFlight.add(tick);
+      await pause(tickGraceMs(pollMs), tick);
+      if (isStoppingRequested()) break;
+      await pause(pollMs);
     }
   } finally {
     stopping = true;
     filesystem.close();
     shutdown.abort();
     clearInterval(codexTimer);
+    // The abort above ends their source calls.
+    await Promise.all(ticksInFlight);
     try {
       await codex.close();
     } finally {
