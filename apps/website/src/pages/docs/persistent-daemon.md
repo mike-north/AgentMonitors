@@ -31,8 +31,8 @@ Run these from the workspace.
    doesn't, see [If your `agentmonitors` command is a shim](#if-your-agentmonitors-command-is-a-shim).
 
 3. Stop any daemon already running for this workspace, such as one a session started. Only one
-   daemon can serve a workspace's socket. If none is running, the command fails with a connection
-   error, which you can ignore.
+   daemon can serve a workspace's socket. If none is running, the command prints
+   `No daemon running.` and exits 0.
 
    ```bash
    agentmonitors daemon stop
@@ -55,9 +55,19 @@ JavaScript file.
   `command -v agentmonitors` prints where the examples have the Node.js and CLI paths, as the single
   program before `daemon`, and include Node.js's directory in the service's `PATH`. The script
   replaces itself with Node.js, so the service manager still supervises the daemon.
-- **mise, asdf, or Volta:** ask the manager for the installed file with `mise which agentmonitors`,
-  `asdf which agentmonitors`, or `volta which agentmonitors`, run `realpath` on the result, and
-  check that it is a `.cjs` file.
+- **nodenv, mise, asdf, or Volta:** the command on your `PATH` can be the manager's shim (nodenv's
+  is a bash script, and `realpath` returns the script itself). Ask the manager for the installed
+  file, resolve it, and check that the result is a `.cjs` file. Run the one for your manager from
+  the workspace:
+
+  ```bash
+  realpath "$(nodenv which agentmonitors)"
+  realpath "$(mise which agentmonitors)"
+  realpath "$(asdf which agentmonitors)"
+  realpath "$(volta which agentmonitors)"
+  ```
+
+  The Node.js path needs no extra step: `node -p process.execPath` already resolves past the shim.
 
 After setting up the service, check that `daemon status` reports the service's pid (see
 [below](#the-service-and-your-hooks-must-agree)).
@@ -167,6 +177,10 @@ or `$HOME`, so write every path in full, including in `PATH`.
 </plist>
 ```
 
+This example was verified on macOS (Apple silicon): launchd's `KeepAlive` restarted the daemon
+after `kill -9` and after `daemon stop`, and the socket and database were mode `0600` under a `0700`
+directory.
+
 `KeepAlive` restarts the daemon after any exit. `Umask` 63 is octal `077`, which keeps new files
 readable only by you.
 
@@ -243,6 +257,9 @@ be `disabled`:
 agentmonitors daemon status
 agentmonitors doctor
 ```
+
+Right after systemd or launchd restarts the service, `daemon status` can briefly report
+`Daemon running: no`, until the new daemon is listening. Wait a moment and run it again.
 
 On Linux, `systemctl --user show -p MainPID --value agentmonitors-my-project` prints the service's
 pid. On macOS, `launchctl print` shows it.
