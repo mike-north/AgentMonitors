@@ -2157,7 +2157,7 @@ wire JSON. The example below is pretty-printed for readability; the command emit
   "continue": true,
   "hookSpecificOutput": {
     "hookEventName": "UserPromptSubmit",
-    "additionalContext": "AgentMon: Monitored changes are pending. Run `agentmonitors events list --session <id> --socket <path> --unread` to see them, then `agentmonitors events ack --session <id> --socket <path>` once handled."
+    "additionalContext": "AgentMon: Monitored changes are pending. Run `agentmonitors events list --session <id> --socket <path> --unread` to see them, then acknowledge only the ones you handled, using their comma-separated ids from that list: `agentmonitors events ack --session <id> --socket <path> --event-ids <ids>`."
   }
 }
 ```

@@ -62,11 +62,13 @@ function socketClause(socketPath: string | undefined): string {
  * transport, which instead points at its `agentmon_ack` MCP tool
  * (`channel-render.ts`'s reminder branch).
  *
- * The reminder claims the FULL unread set of its own urgency band (the
- * runtime only ever emits this claim when every unread event of that band is
- * still unclaimed — `service.ts`'s `normalPending`/`shouldSendLow` guards), so
- * (unlike the per-batch ack instruction in {@link buildHookAckInstruction})
- * there is no narrower id list to scope the ack to here.
+ * **The ack takes ids from the listing (issue #910).** A bare `events ack`
+ * covers every unread event of every band, including one that arrived after
+ * the recipient ran `events list`. A reminder shows no events, so it has no
+ * ids to name (unlike {@link buildHookAckInstruction}); it leaves an `<ids>`
+ * placeholder for the recipient to fill. The placeholder is unquoted and last
+ * on purpose: pasted unedited, it is a shell syntax error, so nothing is
+ * acknowledged.
  */
 function buildHookReminderActionStep(
   sessionId: string,
@@ -76,7 +78,8 @@ function buildHookReminderActionStep(
   const socket = socketClause(socketPath);
   return (
     ` Run \`agentmonitors events list --session ${safeSessionId}${socket} --unread\` ` +
-    `to see them, then \`agentmonitors events ack --session ${safeSessionId}${socket}\` once handled.`
+    `to see them, then acknowledge only the ones you handled, using their comma-separated ids from that list: ` +
+    `\`agentmonitors events ack --session ${safeSessionId}${socket} --event-ids <ids>\`.`
   );
 }
 

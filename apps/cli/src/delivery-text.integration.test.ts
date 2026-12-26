@@ -88,7 +88,8 @@ function expectedReminder(): string {
 function expectedHookActionStep(sessionId: string): string {
   return (
     ` Run \`agentmonitors events list --session ${sessionId}${SOCKET_CLAUSE} --unread\` ` +
-    `to see them, then \`agentmonitors events ack --session ${sessionId}${SOCKET_CLAUSE}\` once handled.`
+    `to see them, then acknowledge only the ones you handled, using their comma-separated ids from that list: ` +
+    `\`agentmonitors events ack --session ${sessionId}${SOCKET_CLAUSE} --event-ids <ids>\`.`
   );
 }
 
