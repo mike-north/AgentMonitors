@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import {
   chmodSync,
@@ -1276,3 +1277,37 @@ describe.skipIf(process.platform === 'win32')(
     });
   },
 );
+
+describe('TCP port socket value', () => {
+  it('listens on loopback only', async () => {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const port = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const server = createDaemonServer({
+      runtime: createRuntime(':memory:'),
+      socketPath: String(port),
+    });
+    const tryConnect = (host: string): Promise<boolean> =>
+      new Promise((resolve) => {
+        const socket = net.connect(port, host);
+        socket.once('connect', () => {
+          socket.destroy();
+          resolve(true);
+        });
+        socket.once('error', () => resolve(false));
+      });
+    try {
+      await server.listen();
+      expect(await tryConnect('127.0.0.1')).toBe(true);
+      const external = Object.values(networkInterfaces())
+        .flat()
+        .find((address) => address?.family === 'IPv4' && !address.internal);
+      // Hosts with no external interface cannot show the difference.
+      if (external) expect(await tryConnect(external.address)).toBe(false);
+    } finally {
+      await server.close();
+    }
+  });
+});

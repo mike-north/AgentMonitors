@@ -3773,7 +3773,8 @@ replies in flight (the reply to `stop` included) and are then destroyed, so a si
 keep the process alive. A request still unanswered at that point ends without a reply. Verified by
 `apps/cli/src/commands/daemon-socket-ownership.integration.test.ts` and the socket-ownership cases
 in `apps/cli/src/daemon-ipc.test.ts`. A socket value that reads as a non-negative number is a TCP
-port to Node, not a file: the daemon listens on the port and creates, renames and removes no file
+port to Node, not a file: the daemon listens on the port, on loopback (127.0.0.1) only because a port has
+no owner-only mode and the IPC has no authentication, and creates, renames and removes no file
 of that name.
 
 **Tick logging:** after each tick the loop logs a line when the tick emitted events **or** had one or more errored observations (§2.5); a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.

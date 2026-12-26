@@ -339,6 +339,8 @@ function socketFileIdentity(socketPath: string): string | undefined {
  * reads as a non-negative number (`--socket 48123`).
  */
 function isTcpPort(socketPath: string): boolean {
+  // Must match Node's own rule: net.connect and listen read any such string as
+  // a port, so a narrower test would split server and clients.
   return Number(socketPath) >= 0;
 }
 
@@ -864,10 +866,16 @@ export function createDaemonServer({
       // private directory — not the post-bind chmod — is what actually
       // closes the race.
       withRestrictedUmask(() => {
-        server.listen(target, () => {
+        // A port is bound on loopback only. The socket's 0600 mode and the
+        // private directory do not exist for a port, and the IPC has no auth,
+        // so an all-interfaces bind would expose every daemon method.
+        const onListening = (): void => {
           server.off('error', reject);
           resolve();
-        });
+        };
+        if (isTcpPort(target))
+          server.listen(Number(target), '127.0.0.1', onListening);
+        else server.listen(target, onListening);
       });
     });
 
