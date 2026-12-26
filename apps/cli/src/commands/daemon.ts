@@ -35,6 +35,7 @@ import {
   resolveSocketPath,
   waitForDaemonAvailable,
   type DaemonStatusResult,
+  type LastTickReport,
 } from '../daemon-ipc.js';
 import {
   daemonStatusClient,
@@ -79,7 +80,8 @@ const CODEX_POLL_MS = 3000;
  */
 function isLiveDaemonStatus(
   status: RuntimeStatus | DaemonStatusResult,
-): status is Required<DaemonStatusResult> {
+): status is DaemonStatusResult &
+  Required<Pick<DaemonStatusResult, 'pid' | 'reapAfterMs'>> {
   return 'pid' in status && 'reapAfterMs' in status;
 }
 
@@ -385,6 +387,61 @@ function appendSkippedSuffix(
   return summary;
 }
 
+/** Keep what a finished tick could not run, for `daemon status`. */
+function describeTick(result: RuntimeTickResult): LastTickReport {
+  return {
+    completedAt: new Date().toISOString(),
+    // Cadence waits are healthy; only monitors that cannot run count.
+    skipped: result.skippedMonitors.flatMap((entry) =>
+      entry.validationError === undefined
+        ? []
+        : [{ monitorId: entry.monitorId, reason: entry.validationError }],
+    ),
+    errored: result.erroredObservations.map(({ monitorId, message }) => ({
+      monitorId,
+      message,
+    })),
+  };
+}
+
+/** Longest reason or message `daemon status` prints per monitor in text. */
+const STATUS_DETAIL_LIMIT = 120;
+
+/**
+ * One line of bounded length. The middle is elided because a diagnostic names
+ * the problem at its start and often the cause or position at its end.
+ */
+function statusDetail(text: string): string {
+  const chars = Array.from(text.replace(/\s*\n\s*/g, ' '));
+  if (chars.length <= STATUS_DETAIL_LIMIT) return chars.join('');
+  const head = Math.ceil((STATUS_DETAIL_LIMIT - 1) / 2);
+  const tail = STATUS_DETAIL_LIMIT - 1 - head;
+  return `${chars.slice(0, head).join('')}…${chars.slice(-tail).join('')}`;
+}
+
+/** The `daemon status` text line, or nothing when the last tick was clean. */
+function lastTickLine(report: LastTickReport): string | undefined {
+  const oneLine = (text: string) => text.replace(/\s*\n\s*/g, ' ');
+  if (report.failure !== undefined) {
+    return `Last tick: failed (${oneLine(report.failure)})`;
+  }
+  const parts: string[] = [];
+  const count = (n: number) => `${String(n)} monitor${n === 1 ? '' : 's'}`;
+  if (report.skipped.length > 0) {
+    const details = report.skipped
+      .map((entry) => `${entry.monitorId}: ${statusDetail(entry.reason)}`)
+      .join('; ');
+    parts.push(`${count(report.skipped.length)} skipped (${details})`);
+  }
+  if (report.errored.length > 0) {
+    const details = report.errored
+      .map((entry) => `${entry.monitorId}: ${statusDetail(entry.message)}`)
+      .join('; ');
+    parts.push(`${count(report.errored.length)} errored (${details})`);
+  }
+  return parts.length > 0 ? `Last tick: ${parts.join(', ')}` : undefined;
+}
+
 /**
  * How long the loop waits for a tick before it starts the pause to the next one
  * (002 §10.2). A tick that ends sooner is followed by a full pause, so a monitor
@@ -480,7 +537,9 @@ async function runOwnedLoop(
     });
     wakeLoop?.();
   };
+  let lastTick: LastTickReport | undefined;
   const server = createDaemonServer({
+    lastTick: () => lastTick,
     runtime,
     dbPath: openedDbPath,
     socketPath,
@@ -675,33 +734,54 @@ async function runOwnedLoop(
       console.error(`AgentMon watch setup failed: ${message}`);
     }
 
+    // Rejections already logged, so a file left broken is not repeated on every
+    // poll. `daemon status` still reports it from `lastTick`.
+    let loggedRejections = new Set<string>();
     let cadenceChecked = false;
     const runTick = async () => {
       try {
         const result = await runtime.tick(monitorsDir, workspacePath);
+        lastTick = describeTick(result);
         // Say once, with the start output, which intervals the poll limits.
         if (
           !cadenceChecked &&
-          result.evaluatedMonitors.length + result.skippedMonitors.length > 0
+          // A file that cannot run has no cadence to report yet.
+          (result.evaluatedMonitors.length > 0 ||
+            result.skippedMonitors.some(
+              (entry) => entry.validationError === undefined,
+            ))
         ) {
           cadenceChecked = true;
-          const report = await runtime.doctorReport({
-            monitorsDir,
-            workspacePath,
-            pollMs,
-          });
-          for (const warning of describePollLimits(report, reapAfterMs))
-            console.log(warning);
+          try {
+            const report = await runtime.doctorReport({
+              monitorsDir,
+              workspacePath,
+              pollMs,
+            });
+            for (const warning of describePollLimits(report, reapAfterMs))
+              console.log(warning);
+          } catch (error) {
+            // The tick itself succeeded, so do not report it as failed.
+            const message =
+              error instanceof Error ? error.message : String(error);
+            console.error(`AgentMon interval check failed: ${message}`);
+          }
         }
         // Log events, observation failures, and validation skips: a silent
         // `emitted 0` must not hide a broken source or rejected config
         // (issue #117). A clean no-change tick still logs nothing.
+        const rejections = new Set<string>();
+        const toLog = result.skippedMonitors.filter((entry) => {
+          if (entry.validationError === undefined) return true;
+          const key = JSON.stringify([entry.monitorId, entry.validationError]);
+          rejections.add(key);
+          return !loggedRejections.has(key);
+        });
+        loggedRejections = rejections;
         if (
           result.emittedEventIds.length > 0 ||
           result.erroredObservations.length > 0 ||
-          result.skippedMonitors.some(
-            (entry) => entry.validationError !== undefined,
-          )
+          toLog.some((entry) => entry.validationError !== undefined)
         ) {
           const summary = appendErroredLines(
             `Emitted ${String(result.emittedEventIds.length)} event(s) from ${String(result.evaluatedMonitors.length)} monitor(s)${
@@ -711,13 +791,17 @@ async function runOwnedLoop(
             }`,
             result.erroredObservations,
           );
-          console.log(
-            appendSkippedSuffix(summary, result.skippedMonitors, new Date()),
-          );
+          console.log(appendSkippedSuffix(summary, toLog, new Date()));
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         console.error(`AgentMon runtime tick failed: ${message}`);
+        lastTick = {
+          completedAt: new Date().toISOString(),
+          failure: message,
+          skipped: [],
+          errored: [],
+        };
       }
 
       // Binding lookups can outlast the poll interval. One idle check can
@@ -1234,6 +1318,8 @@ daemonCommand
             ? 'Reaping: disabled'
             : `Reaping: stops after ${String(Math.round(status.reapAfterMs / 1000))}s idle`,
         );
+        const line = status.lastTick && lastTickLine(status.lastTick);
+        if (line) console.log(line);
       } else {
         console.log(`Sessions: ${String(status.sessions)}`);
         console.log(`Active sessions: ${String(status.activeSessions)}`);

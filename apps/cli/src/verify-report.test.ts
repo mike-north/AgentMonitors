@@ -10,6 +10,7 @@ import { describe, it, expect } from 'vitest';
 import {
   renderVerifyJson,
   renderVerifyText,
+  zeroMatchGlobWarning,
   type VerifyResult,
 } from './verify-report.js';
 
@@ -182,5 +183,43 @@ describe('verify channel route line (issue #535)', () => {
       unknown
     >;
     expect(without['channelRoute']).toBeNull();
+  });
+});
+
+describe('verify warnings', () => {
+  const warned: VerifyResult = {
+    ...passResult,
+    warnings: [{ id: passResult.monitorId, warning: 'globs match nothing' }],
+  };
+
+  it('prints each warning before the verdict', () => {
+    expect(renderVerifyText(warned)).toMatch(
+      /Warning: globs match nothing\n\nPASS /,
+    );
+  });
+
+  it('always carries a warnings array in JSON', () => {
+    const parse = (result: VerifyResult) =>
+      (JSON.parse(renderVerifyJson(result)) as { warnings: unknown }).warnings;
+    expect(parse(warned)).toEqual(warned.warnings);
+    expect(parse(passResult)).toEqual([]);
+  });
+});
+
+describe('zeroMatchGlobWarning (#905)', () => {
+  it('says a literal watched file was created only for the test', () => {
+    expect(zeroMatchGlobWarning(true, 'literal')).toContain(
+      'verify created the watched file only for this test',
+    );
+  });
+
+  it.each([
+    ['the trigger did not run', false, 'scratch'],
+    ['a literal trigger did not run', false, 'literal'],
+    ['verify chose no file (--trigger-cmd or --manual)', true, undefined],
+  ] as const)('claims no test file when %s', (_name, triggered, target) => {
+    expect(zeroMatchGlobWarning(triggered, target)).toBe(
+      "watch.globs matched none of the project's files when verify started. Check watch.globs, watch.ignore and watch.cwd.",
+    );
   });
 });
