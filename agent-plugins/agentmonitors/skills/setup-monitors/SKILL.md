@@ -333,7 +333,8 @@ the stage where the signal stopped and the reason. Use the Verdict stage to fix 
 - `definition`: parse/schema/source config problem; edit `MONITOR.md`, then run `validate`.
 - `scheduling`: daemon not running or not due; enable the project, start a session, or adjust interval/cron.
 - `observation`: source errored, rebaselined, or saw no change; inspect source-specific config and state.
-- `notify`: debounce/throttle is holding observations; wait or adjust `notify`.
+- `notify`: debounce/rollup is holding observations; wait or adjust `notify`. Throttle holds
+  nothing: changes during its cooldown are discarded.
 - `materialization`: source observed but no event was written; inspect runtime error details.
 - `delivery`: event exists but no lead session is available, or events are unread/claimed/acknowledged.
 

@@ -10,6 +10,7 @@ import {
   eq,
   gt,
   gte,
+  inArray,
   isNotNull,
   isNull,
   lt,
@@ -711,6 +712,9 @@ function scopeMatches(
   }
   return true;
 }
+
+/** Batch rows `throttleDiscards` reads before reporting a lower bound. */
+const THROTTLE_DISCARD_SCAN_LIMIT = 10_000;
 
 export class RuntimeStore {
   /**
@@ -3319,6 +3323,68 @@ export class RuntimeStore {
       result: row.result,
       createdAt: row.createdAt,
     }));
+  }
+
+  /**
+   * Observations a throttle cooldown under `suppressFor` has discarded since
+   * the monitor last emitted (002 §4.2), summed from its batch rows. A
+   * `triggered` row that saw observations, a failed run's row that emitted, a
+   * notify-policy-edit drain, or a discard under another `suppress-for` ends
+   * the count. `truncated` means the
+   * scan limit was reached first, so `count` is a lower bound.
+   *
+   * @internal
+   */
+  throttleDiscards(
+    monitorId: string,
+    workspacePath: string,
+    suppressFor: string,
+    limit = THROTTLE_DISCARD_SCAN_LIMIT,
+  ): { count: number; truncated: boolean } {
+    // Quiet rows carry no discards, nor do errored rows other than a failed
+    // run's batch row that saw observations, so they do not use the limit.
+    const rows = asInternalDb(this.db)
+      .select({
+        result: observationHistory.result,
+        observationData: observationHistory.observationData,
+      })
+      .from(observationHistory)
+      .where(
+        and(
+          eq(observationHistory.monitorId, monitorId),
+          eq(observationHistory.workspacePath, workspacePath),
+          or(
+            inArray(observationHistory.result, ['suppressed', 'triggered']),
+            and(
+              eq(observationHistory.result, 'errored'),
+              sql`CASE WHEN json_valid(${observationHistory.observationData}) THEN json_extract(${observationHistory.observationData}, '$.observed') > 0 ELSE 0 END`,
+            ),
+          ),
+        ),
+      )
+      .orderBy(desc(observationHistory.createdAt), desc(observationHistory.id))
+      .limit(limit)
+      .all();
+    let count = 0;
+    for (const row of rows) {
+      const data = parseJson<Record<string, unknown>>(row.observationData, {});
+      const discarded = data['throttleDiscarded'];
+      if (typeof discarded === 'number') {
+        if (data['throttleSuppressFor'] !== suppressFor) {
+          return { count, truncated: false };
+        }
+        count += discarded;
+      }
+      if (
+        (row.result === 'triggered' &&
+          (data['observed'] !== 0 ||
+            data['reason'] === 'notify-policy-edit')) ||
+        (row.result === 'errored' && data['emitted'] !== 0)
+      ) {
+        return { count, truncated: false };
+      }
+    }
+    return { count, truncated: rows.length === limit };
   }
 
   /**

@@ -292,6 +292,11 @@ function watchConfig(watch: Record<string, unknown>): Record<string, unknown> {
   return config;
 }
 
+/** What explain says about a throttle policy's discards (002 §4.2). */
+function discardedByThrottle(count: string): string {
+  return `throttle discarded ${count} observation(s) since the last one it emitted; they will not be delivered.`;
+}
+
 /** Describe the monitor's effective cadence (001 §3.1). */
 function describeCadence(cadence: MonitorCadence): string {
   return cadence.kind === 'cron'
@@ -1018,6 +1023,12 @@ interface MaterializationSpanOptions {
    * but both are loss: a batch row with either count supersedes no drop.
    */
   notHeld?: number;
+  /**
+   * How many of the `observed` observations a throttle cooldown discarded, with
+   * the `suppress-for` that discarded them. Recorded on the batch row so
+   * explain can count them (002 §4.2) without changing persisted notify state.
+   */
+  throttle?: { discarded: number; suppressFor: string };
   workspacePath: string;
   nextMonitorState: {
     sourceState?: unknown;
@@ -3062,6 +3073,15 @@ export class AgentMonitorRuntime {
     }
 
     const { observations, events, projections, leadSessions } = readHistory();
+    const { count: discarded, truncated } =
+      monitor.frontmatter.notify?.strategy === 'throttle'
+        ? this.store.throttleDiscards(
+            input.monitorId,
+            workspacePath,
+            monitor.frontmatter.notify['suppress-for'],
+          )
+        : { count: 0, truncated: false };
+    const discardedText = `${truncated ? 'at least ' : ''}${String(discarded)}`;
     // Each row is classified once by what it records (005 §6, "Which history
     // rows each stage reads"). Losses and retained-work drain reports are
     // `errored` rows, but they belong to Materialization, never to a failed
@@ -3107,6 +3127,17 @@ export class AgentMonitorRuntime {
           'No recent observation history row records an outcome this version recognizes.',
         ),
       );
+    } else if (subject.row.result === 'no-change' && discarded > 0) {
+      // The latest check was quiet, but the target did change earlier: saying
+      // it "genuinely hasn't changed" would hide the discarded changes.
+      stages.push(
+        explainStage(
+          'observation',
+          'healthy',
+          `Source ran and observed 0 changes since its previous check. ${discardedByThrottle(discardedText)}`,
+          subject.row.observationData,
+        ),
+      );
     } else {
       stages.push(observationStage(subject));
     }
@@ -3136,8 +3167,11 @@ export class AgentMonitorRuntime {
         explainStage(
           'notify',
           'pending',
-          `throttle is suppressing new notifications until ${suppressedUntil.toISOString()}.`,
-          { suppressedUntil: suppressedUntil.toISOString() },
+          `throttle is suppressing new notifications until ${suppressedUntil.toISOString()}. Changes observed during the cooldown are discarded, not delivered later; ${discardedText} observation(s) discarded so far.`,
+          {
+            suppressedUntil: suppressedUntil.toISOString(),
+            discardedObservations: discarded,
+          },
         ),
       );
     } else if (!notifyFailure) {
@@ -3145,7 +3179,10 @@ export class AgentMonitorRuntime {
         explainStage(
           'notify',
           'ok',
-          'No debounce, rollup, or throttle hold is currently active.',
+          discarded > 0
+            ? `No debounce, rollup, or throttle hold is currently active. ${discardedByThrottle(discardedText)}`
+            : 'No debounce, rollup, or throttle hold is currently active.',
+          discarded > 0 ? { discardedObservations: discarded } : undefined,
         ),
       );
     }
@@ -6604,6 +6641,15 @@ export class AgentMonitorRuntime {
           observations.length -
           (passedObservations.length - admittedObservations.length),
         notHeld: dispatch.notHeld.length,
+        ...(dispatch.throttleDiscarded &&
+        monitor.frontmatter.notify?.strategy === 'throttle'
+          ? {
+              throttle: {
+                discarded: dispatch.throttleDiscarded,
+                suppressFor: monitor.frontmatter.notify['suppress-for'],
+              },
+            }
+          : {}),
         workspacePath: options.workspacePath,
         nextMonitorState: {
           sourceState: options.nextSourceState
@@ -7060,6 +7106,12 @@ export class AgentMonitorRuntime {
     // envelope failed, nor a `suppressed` row for a span whose only
     // observations a hold refused. Individual rows are the truthful outcome.
     const { sourceFailure } = options;
+    const throttleData = options.throttle
+      ? {
+          throttleDiscarded: options.throttle.discarded,
+          throttleSuppressFor: options.throttle.suppressFor,
+        }
+      : {};
     if (
       sourceFailure === undefined &&
       (emittedCount > 0 ||
@@ -7084,6 +7136,7 @@ export class AgentMonitorRuntime {
             emitted: emittedCount,
             ...(notRetainedCount > 0 ? { notRetainedCount } : {}),
             ...(notHeld > 0 ? { notHeld } : {}),
+            ...throttleData,
             ...(options.sourceExitCode !== undefined
               ? { exitCode: options.sourceExitCode }
               : {}),
@@ -7129,6 +7182,7 @@ export class AgentMonitorRuntime {
             emitted: emittedCount,
             ...(notRetainedCount > 0 ? { notRetainedCount } : {}),
             ...(notHeld > 0 ? { notHeld } : {}),
+            ...throttleData,
           },
         });
       } catch {
@@ -8079,6 +8133,7 @@ export class AgentMonitorRuntime {
   ): NotifyDispatchResult {
     const emitted: StoredObservationEnvelope[] = [];
     const notHeld: NotHeldObservation[] = [];
+    let throttleDiscarded = 0;
     // Refusals made while a debounce batch was held, each with how many held
     // observations preceded it. Those held observations are older than the
     // refusal, so if an escalation later in this dispatch flushes the batch,
@@ -8173,6 +8228,8 @@ export class AgentMonitorRuntime {
           suppressedUntil &&
           suppressedUntil.getTime() > observedAt.getTime()
         ) {
+          // Discarded for good (002 §4.2); only counted, for explain.
+          throttleDiscarded += 1;
           continue;
         }
         emitted.push(envelope);
@@ -8238,7 +8295,7 @@ export class AgentMonitorRuntime {
     // above would release it.
     if (releaseHeldDebounce) releaseBatch();
 
-    return { emitted, nextState, notHeld };
+    return { emitted, nextState, notHeld, throttleDiscarded };
   }
 
   /**

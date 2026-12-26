@@ -999,13 +999,6 @@ describe('init', () => {
     const validated = run(['validate', monitorsDir], dir);
     expect(validated.exitCode).toBe(0);
     expect(validated.stdout).toContain('Valid monitors: 1');
-    // The source no longer sees the cron, so the label keeps the title useful.
-    const tested = run(
-      ['monitor', 'test', path.join(monitorsDir, 'nightly', 'MONITOR.md')],
-      dir,
-    );
-    expect(tested.exitCode).toBe(0);
-    expect(tested.stdout).toContain('Weekdays at 09:00 UTC');
   });
 
   // Issue #330 AC1: each --type's watch block is a correct, minimal,

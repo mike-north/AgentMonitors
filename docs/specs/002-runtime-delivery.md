@@ -2211,6 +2211,25 @@ Verified: `libs/core/src/runtime/types.ts` — `defaultNotifyConfigForUrgency()`
 
 For `throttle`: the first observation after any suppression window emits immediately; further observations inside the suppression window are dropped; `suppressedUntil` is updated from the emitted observation time and capped after a clock step (§2.1).
 
+A dropped observation is discarded for good. The runtime **MUST NOT** hold it or emit a trailing
+event when the cooldown ends, even if the watched state then differs from the last emitted one. The
+source's own baseline still advances, so the next emitted change is computed by the source and the
+delivery diff against what each already saw or delivered, without the intermediate values.
+
+No discard count is persisted in notify state, whose stored format is unchanged. The batch history
+row (§15) of a tick that discards records `throttleDiscarded` and `throttleSuppressFor`, and
+`monitor explain` (§10.7) sums them, newest first, back to the latest `triggered` row that saw
+observations (whose own discards count) or that records a `notify-policy-edit` drain. A failed run's
+`errored` batch row (§15) counts the same way: its discards are summed, and it ends the sum if it saw
+observations and emitted. A discard
+under a different `suppress-for` also ends the sum, and a monitor that is no longer `throttle`
+reports none. The sum reads at most 10,000 such rows and reports `at least N`
+when that limit is reached. The row is best-effort audit: a span that writes no batch row is not
+counted. Verified: `libs/core/src/runtime/throttle-discard.test.ts`.
+
+_Open:_ whether a cooldown should end with one trailing event carrying the latest state is
+undecided (issue #907).
+
 Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle branch (lines 523–536).
 
 ### 4.3 Debounce semantics
@@ -2331,7 +2350,7 @@ explicitly names lower token and observation cost as a first-class motivation fo
 | --------------------- | ----------------- | ---------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------- |
 | **Immediate**         | _(omit notify)_   | Each observation emits immediately             | Highest (one delivery per observation)         | Low-latency streams; `high` urgency events after debounce window |
 | **Settle (debounce)** | `debounce`        | First tick after the watched signal goes quiet | Moderate (burst absorbed into one delivery)    | Spec docs that are edited incrementally; noisy file changes      |
-| **Throttle**          | `throttle`        | First observation after the suppression window | Low (at most one delivery per suppress window) | High-volume sources where only the latest state matters          |
+| **Throttle**          | `throttle`        | First observation after the suppression window | Low (at most one delivery per suppress window) | High-volume sources where the first change of a burst is enough  |
 | **Scheduled rollup**  | `rollup`          | Window opening (cron schedule)                 | Lowest (observation cadence can be relaxed)    | Chief-of-staff digests; end-of-day summaries                     |
 
 > Scheduled rollup landed with G12 — see §4.4 and [001 §3.6](./001-monitor-definition.md).
@@ -4050,7 +4069,9 @@ monitor through the persisted pipeline state and returns stages for:
 3. Observation: the newest `observation_history` row that describes a source call, or the pause
    while retained work remains (005 §6, "Which history rows each stage reads")
 4. Notify state: accepted debounce/rollup batches and active throttle suppression in
-   `monitor_state.notify_state`, including accepted batches beside definition failures
+   `monitor_state.notify_state`, including accepted batches beside definition failures, plus the
+   throttle discard count derived from `observation_history` (§4.2). With a nonzero count, a quiet (`no-change`) Observation stage reports the
+   discards instead of saying the target has not changed
 5. Materialization: an outstanding dropped observation (§2), then retained retries, then recent
    `monitor_events`
 6. Projection and delivery: `session_event_state` joined to `agent_sessions`, reported as
@@ -4909,12 +4930,12 @@ This is a documented one-time transition, not a per-tick behavior.
 
 An audit trail of each due monitor's outcome per tick. For every evaluated monitor the runtime writes a row with `monitorId`, `sourceName`, `observationData`, and `result`.
 
-A result carrying `failure` (003 §2.9) is admitted like any other, but its batch row is `errored`, with `observationData` `{ error, observed, emitted }` (plus `notRetainedCount` and `notHeld` as below), whatever the span emitted. `emitted` includes the events of retries the same tick drained (§2.7), which get no row of their own. It is written after the rows for the span's materialization failures, so it stays the newest. A batch row for a usable result from a nonzero exit (003 §11.5) also carries `exitCode`. A run cancelled by shutdown (003 §2.9) writes no outcome row. Where a rule reads a later `triggered` row as superseding a drop (§2), an `errored` row with `emitted` above zero counts too.
+A result carrying `failure` (003 §2.9) is admitted like any other, but its batch row is `errored`, with `observationData` `{ error, observed, emitted }` (plus `notRetainedCount`, `notHeld` and the throttle fields as below), whatever the span emitted. `emitted` includes the events of retries the same tick drained (§2.7), which get no row of their own. It is written after the rows for the span's materialization failures, so it stays the newest. A batch row for a usable result from a nonzero exit (003 §11.5) also carries `exitCode`. A run cancelled by shutdown (003 §2.9) writes no outcome row. Where a rule reads a later `triggered` row as superseding a drop (§2), an `errored` row with `emitted` above zero counts too.
 
 The `result` values are:
 
 - `triggered` — ≥1 event was emitted (including a tick that flushes a previously-held debounce batch even when it returned no new observations, and a tick whose retained-work drain completed retries, whose events count in `emitted`; see §2.7 **History**). `observationData` is `{ observed, emitted }`, plus `sourceOutcome` (`no-files-matched` or `rebaselined`) when the source returned no observations and reported that outcome on a tick whose events came from retained or held work, plus `notRetainedCount` (a positive integer) when the span dropped observations the outbox could not retain (§2), and `notHeld` (a positive integer) when a hold refused some of the span's observations (§4.7).
-- `suppressed` — observations were returned but none emitted this tick (throttled or held in a debounce batch). `observationData` is `{ observed, emitted }`, plus `notHeld: <n>` when a hold refused some of the observations (§4.7). Refused observations count in `observed`, carry their own `errored` drop rows, and are not what makes the span `suppressed`; a span whose only observations were refused writes no batch row. `notHeld` stays separate from `notRetainedCount` (§4.7), but either one marks a span that dropped observations, so its row supersedes no drop (§2).
+- `suppressed` — observations were returned but none emitted this tick (throttled or held in a debounce batch). `observationData` is `{ observed, emitted }`, plus `throttleDiscarded` and `throttleSuppressFor` when a throttle cooldown discarded observations (§4.2; a `triggered` row of the same tick carries them too), plus `notHeld: <n>` when a hold refused some of the observations (§4.7). Refused observations count in `observed`, carry their own `errored` drop rows, and are not what makes the span `suppressed`; a span whose only observations were refused writes no batch row. `notHeld` stays separate from `notRetainedCount` (§4.7), but either one marks a span that dropped observations, so its row supersedes no drop (§2).
 - `no-change` — the source returned no observations and signalled no special outcome. `observationData` is `{ observed: 0, emitted: 0 }`.
 - `no-files-matched` — the source returned zero observations and signalled that its file-system scope matched zero files. This is distinct from `no-change` because no watched target was actually observed. `observationData` is `{ observed: 0, emitted: 0 }`.
 - `errored` — a failure occurred and was **isolated** so the tick (or watcher) continued. Three sub-cases:
