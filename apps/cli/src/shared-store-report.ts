@@ -46,7 +46,7 @@ export function describeSharedStoreEvents(workspace: string): string[] {
             (session) =>
               `  ${prefix} events list --session ${shellArg(session.id)} ${scope}`,
           )
-        : [`  ${prefix} monitor history ${scope}`]),
+        : [`  ${prefix} events list ${scope}`]),
     ];
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

@@ -131,6 +131,31 @@ describe('from a subdirectory of an enabled project', () => {
     expect(stop).toContain(`Workspace: ${project}\n`);
   }, 30_000);
 
+  it('refuses a monitors directory that only exists from the project root', async () => {
+    const project = directory('p');
+    const sub = directory('p', 'data');
+    await succeed(project, 'init', '--enable-only');
+    await addMonitor(project);
+
+    for (const args of [['once'], ['run', '--detach']]) {
+      const refused = await agentmonitors(
+        sub,
+        'daemon',
+        ...args,
+        '.claude/monitors',
+      );
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain(`The workspace here is ${project}`);
+    }
+    // Nothing took over the project's socket.
+    expect(await succeed(project, 'daemon', 'status')).toContain(
+      'Daemon running: no',
+    );
+    expect(
+      await succeed(sub, 'daemon', 'once', '../.claude/monitors', '--force'),
+    ).toContain('Evaluated 1 monitor(s)');
+  }, 30_000);
+
   it('leaves the hook payload cwd as the workspace of session start', async () => {
     const project = directory('p');
     const sub = directory('p', 'data');
@@ -237,15 +262,15 @@ describe('events recorded before a directory was enabled', () => {
     expect(await succeed(other, 'init', '--enable-only')).not.toContain(NOTE);
   }, 30_000);
 
-  it('points at history when no session holds them', async () => {
+  it('points at the workspace listing when no session holds them', async () => {
     const workspace = directory('p');
     await addMonitor(workspace);
     await recordEvents(workspace);
 
     const enabled = await succeed(workspace, 'init', '--enable-only');
-    expect(enabled).toContain('monitor history');
-    expect(runPrinted(workspace, enabled)).toContain('triggered');
+    expect(enabled).not.toContain('--session');
+    expect(runPrinted(workspace, enabled)).toContain('f.txt');
     await startDaemon(workspace);
-    expect(runPrinted(workspace, enabled)).toContain('triggered');
+    expect(runPrinted(workspace, enabled)).toContain('f.txt');
   }, 30_000);
 });

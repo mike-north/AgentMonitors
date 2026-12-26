@@ -207,7 +207,7 @@ sessionCommand
   )
   .option(
     '--workspace <path>',
-    'Workspace path for the session (defaults to the current working directory; resolved to an absolute path, same as `doctor`)',
+    'Workspace path for the session (defaults to the enclosing project of the current directory; resolved to an absolute path, same as `doctor`)',
   )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option('--agent-identity <id>', 'Explicit AgentMon identity')

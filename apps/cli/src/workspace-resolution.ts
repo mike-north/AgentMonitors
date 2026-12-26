@@ -90,3 +90,32 @@ export function defaultMonitorsDir(explicitWorkspace?: string): string {
     ? '.claude/monitors'
     : workspaceMonitorsDir(root);
 }
+
+/**
+ * The workspace and definitions directory `daemon once` and `daemon run` act
+ * on. A definitions path is relative to the current directory, so from a
+ * subdirectory it can name nothing while the workspace resolves to the
+ * enclosing project. Observing that would take over the project's daemon and
+ * watch nothing, so it throws instead.
+ * @internal
+ */
+export function resolveObservationTarget(
+  monitorsDirArg: string | undefined,
+  explicitWorkspace: string | undefined,
+): { workspace: string; monitorsDir: string } {
+  const workspace = path.resolve(explicitWorkspace ?? findWorkspaceRoot());
+  if (
+    monitorsDirArg !== undefined &&
+    explicitWorkspace === undefined &&
+    workspace !== path.resolve(process.cwd()) &&
+    !isDirectory(path.resolve(monitorsDirArg))
+  ) {
+    throw new Error(
+      `No monitors directory at ${path.resolve(monitorsDirArg)}. The workspace here is ${workspace}: omit the directory to use its own monitors, or pass --workspace.`,
+    );
+  }
+  return {
+    workspace,
+    monitorsDir: monitorsDirArg ?? defaultMonitorsDir(explicitWorkspace),
+  };
+}

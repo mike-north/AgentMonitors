@@ -11,6 +11,7 @@ import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
 import { validateCommand } from './validate.js';
 import { describeSharedStoreEvents } from '../shared-store-report.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
 import {
   describePreEnableDaemon,
   findPreEnableDaemon,
@@ -1658,9 +1659,9 @@ export const initCommand = new Command('init')
         // needs `--manual`.
         const manualFlag =
           options.type === 'file-fingerprint' ? '' : ' --manual';
-        // `verify` checks the current directory's workspace, and fails there
+        // `verify` checks the workspace it finds from here, and fails there
         // until it is enabled.
-        const enableFirst = readLocalState(process.cwd()).enabled
+        const enableFirst = readLocalState(findWorkspaceRoot()).enabled
           ? ''
           : 'Enable this workspace first:   agentmonitors init --enable-only\n';
         console.log(

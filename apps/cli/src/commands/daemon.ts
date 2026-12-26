@@ -70,8 +70,8 @@ import {
   servesWorkspace,
 } from '../served-workspace.js';
 import {
-  defaultMonitorsDir,
   findWorkspaceRoot,
+  resolveObservationTarget,
 } from '../workspace-resolution.js';
 
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1000;
@@ -886,11 +886,10 @@ daemonCommand
         // Resolve to an absolute, normalized path the SAME way `doctor` and
         // `session open` do (issue #335), so an unresolved relative value
         // cannot silently diverge from what those commands compute.
-        const workspace = path.resolve(
-          options.workspace ?? findWorkspaceRoot(),
+        const { workspace, monitorsDir } = resolveObservationTarget(
+          monitorsDirArg,
+          options.workspace,
         );
-        const monitorsDir =
-          monitorsDirArg ?? defaultMonitorsDir(options.workspace);
         // Resolve the SAME per-workspace db `doctor`/`session open` assume
         // (issue #335): an enabled workspace gets its isolated db, not the
         // bare global default, so a directly-invoked `daemon once` agrees
@@ -1015,9 +1014,17 @@ Foreground vs background:
       // Resolve to an absolute, normalized path the SAME way `doctor` and
       // `session open` do (issue #335), so an unresolved relative value
       // cannot silently diverge from what those commands compute.
-      const workspace = path.resolve(options.workspace ?? findWorkspaceRoot());
-      const monitorsDir =
-        monitorsDirArg ?? defaultMonitorsDir(options.workspace);
+      let target: { workspace: string; monitorsDir: string };
+      try {
+        target = resolveObservationTarget(monitorsDirArg, options.workspace);
+      } catch (error) {
+        reportError(
+          error instanceof Error ? error.message : String(error),
+          false,
+        );
+        return;
+      }
+      const { workspace, monitorsDir } = target;
       // Resolve db + socket the SAME per-workspace-aware way manual daemon
       // commands (`session open`, `doctor`, ...) already do (issue #335): an
       // enabled workspace with no persisted socket yet (e.g. the very first
