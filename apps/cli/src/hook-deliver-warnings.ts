@@ -100,8 +100,9 @@ export function describeNoSocketWarning(): string {
   return (
     'hook deliver: no per-workspace socket configured (neither --socket nor a ' +
     '`socket:` entry in .claude/agentmonitors.local.md) — refusing to fall back ' +
-    'to a shared default socket; nothing delivered. Start a daemon for this ' +
-    'workspace with `agentmonitors daemon run --detach`, or pass --socket.'
+    'to a shared default socket; nothing delivered. Run `agentmonitors daemon ' +
+    'run --detach` in this workspace (it records the socket, even if the daemon ' +
+    'is already running), or pass --socket with the socket of your daemon.'
   );
 }
 

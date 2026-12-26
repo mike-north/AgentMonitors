@@ -338,7 +338,7 @@ function socketFileIdentity(socketPath: string): string | undefined {
  * Node listens and connects on a TCP port, not a socket file, when the value
  * reads as a non-negative number (`--socket 48123`).
  */
-function isTcpPort(socketPath: string): boolean {
+export function isTcpPort(socketPath: string): boolean {
   // Must match Node's own rule: net.connect and listen read any such string as
   // a port, so a narrower test would split server and clients.
   return Number(socketPath) >= 0;

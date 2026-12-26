@@ -51,6 +51,7 @@ import { resolveManualDaemonSocketPath } from '../manual-daemon.js';
 import { resolveWorkspaceDbPath } from '../workspace-db-path.js';
 import { workspacePaths } from '../workspace-paths.js';
 import { spawnDetachedDaemon, type SpawnedDaemon } from '../detached-spawn.js';
+import { recordDetachedDaemonEndpoint } from '../record-daemon-endpoint.js';
 import {
   describeServedWorkspace,
   servesWorkspace,
@@ -602,8 +603,19 @@ Foreground vs background:
       );
       const dbPath = resolveWorkspaceDbPath(workspace);
       if (await daemonAvailable(socketPath)) {
+        // `daemon run --detach` is what `hook deliver` tells a user with no
+        // recorded socket to run, so it must also fix that when a daemon is
+        // already up. Only the derived per-workspace socket proves that the
+        // answering daemon is this workspace's (005 §9.2).
+        const recorded =
+          options.detach === true &&
+          socketPath === resolveSocketPath(workspacePaths(workspace).socket) &&
+          recordDetachedDaemonEndpoint(workspace, socketPath, dbPath);
         reportError(
-          `AgentMon daemon is already running at ${socketPath}.`,
+          `AgentMon daemon is already running at ${socketPath}.` +
+            (recorded
+              ? ' Recorded that socket in .claude/agentmonitors.local.md, so hooks now find it.'
+              : ''),
           false,
         );
         return;
@@ -755,10 +767,23 @@ Foreground vs background:
           reportError(`${identityMessage}${cleanupNote}`, false);
           return;
         }
+        // With a daemon already on the derived socket, which the hook and manual
+        // commands use, recording another would redirect them (005 §9.2).
+        const derivedSocket = resolveSocketPath(
+          workspacePaths(workspace).socket,
+        );
+        const recorded =
+          (socketPath === derivedSocket ||
+            !(await daemonAvailable(derivedSocket))) &&
+          recordDetachedDaemonEndpoint(workspace, socketPath, dbPath);
         console.log('AgentMon daemon started in the background.');
         if (pid !== undefined) console.log(`  pid:    ${String(pid)}`);
         console.log(`  socket: ${socketPath}`);
         console.log(`  log:    ${logPath}`);
+        if (recorded)
+          console.log(
+            '  hooks:  socket recorded in .claude/agentmonitors.local.md',
+          );
         console.log(
           reapAfterMs === 0
             ? '  reaping disabled — it runs until `agentmonitors daemon stop`.'

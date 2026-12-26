@@ -4104,26 +4104,26 @@ commands keep their existing behavior.
 
 The daemon socket exposes the following commands from the method table:
 
-| Method                           | Description                                                                                                        |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `ping`                           | Health check; returns `{ ok: true, protocol }` (§10.4)                                                             |
-| `status`                         | Returns `RuntimeStatus` (session counts, event count)                                                              |
-| `stop`                           | Requests graceful daemon shutdown                                                                                  |
-| `session.open`                   | Opens or resumes a session, ordered against an explicit end by `registeredAt` (§6.1); returns `AgentSessionRecord` |
-| `session.close`                  | Ends a session at `endedAt` (§6.1); returns `AgentSessionRecord`                                                   |
-| `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                 |
-| `scope`                          | Returns the daemon's `workspacePath` and `dbPath`; the workspace event listing checks them (005 §11.1)             |
-| `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                |
-| `events.ack`                     | Acknowledges events for a session                                                                                  |
-| `events.retractObject`           | Retracts explicit event IDs for a monitor and returns the number of rows removed                                   |
-| `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`                      |
-| `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                           |
-| `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                      |
-| `baselines.pending`              | Monitors still without a first baseline (§2.10): `{ pending, failed }`, or `null` for another workspace            |
-| `verify.timing`                  | Returns the serving daemon's effective monitor interval and configured wake interval for workspace verification    |
-| `daemon.tick`                    | Runs one tick on the specified monitors directory                                                                  |
-| `verifyArtifacts.register`       | Registers exact ownership of a verify scratch artifact before it is created (§2.8); returns `VerifyArtifactRecord` |
-| `verifyArtifacts.requestCleanup` | The owner's cleanup request after its proof (§2.8); returns `VerifyArtifactCleanupResult`                          |
+| Method                           | Description                                                                                                                       |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `ping`                           | Health check; returns `{ ok: true, protocol }` (§10.4)                                                                            |
+| `status`                         | Returns `RuntimeStatus` (session counts, event count)                                                                             |
+| `stop`                           | Requests graceful daemon shutdown                                                                                                 |
+| `session.open`                   | Opens or resumes a session, ordered against an explicit end by `registeredAt` (§6.1); returns `AgentSessionRecord`                |
+| `session.close`                  | Ends a session at `endedAt` (§6.1); returns `AgentSessionRecord`                                                                  |
+| `session.list`                   | Returns all `AgentSessionRecord[]`                                                                                                |
+| `scope`                          | Returns the daemon's `workspacePath` and `dbPath`; the workspace event listing checks them (005 §11.1)                            |
+| `events.list`                    | Lists events, with optional filters; returns `MonitorEventRecord[]`                                                               |
+| `events.ack`                     | Acknowledges events for a session                                                                                                 |
+| `events.retractObject`           | Retracts explicit event IDs for a monitor and returns the number of rows removed                                                  |
+| `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`, or an error for an unknown session |
+| `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                                          |
+| `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                                     |
+| `baselines.pending`              | Monitors still without a first baseline (§2.10): `{ pending, failed }`, or `null` for another workspace                           |
+| `verify.timing`                  | Returns the serving daemon's effective monitor interval and configured wake interval for workspace verification                   |
+| `daemon.tick`                    | Runs one tick on the specified monitors directory                                                                                 |
+| `verifyArtifacts.register`       | Registers exact ownership of a verify scratch artifact before it is created (§2.8); returns `VerifyArtifactRecord`                |
+| `verifyArtifacts.requestCleanup` | The owner's cleanup request after its proof (§2.8); returns `VerifyArtifactCleanupResult`                                         |
 
 **Event workspace filtering (_current_).** Like in-process `runtime.listEvents`,
 `events.list` with a `workspacePath` string MUST return only matching rows whose

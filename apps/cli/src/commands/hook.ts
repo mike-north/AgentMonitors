@@ -55,6 +55,7 @@ import {
   reportManualDaemonError,
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
+import { isSessionNotFound, reportError } from '../output.js';
 import {
   describeCapDeferral,
   describeClaim,
@@ -127,6 +128,20 @@ hookCommand
         }
         console.log(claim.message);
       } catch (error) {
+        const hint = await hostSessionIdHint(
+          error,
+          options.session,
+          options.socket,
+        );
+        if (hint !== undefined) {
+          reportError(
+            (error as Error).message,
+            options.format === 'json',
+            undefined,
+            hint,
+          );
+          return;
+        }
         reportManualDaemonError(error, options.format === 'json', {
           action: 'Hook claim',
           checkCommand: `agentmonitors events list --session ${shellSingleQuote(options.session)}`,
@@ -134,6 +149,30 @@ hookCommand
       }
     },
   );
+
+/**
+ * When `--session` was given a host session id, name the AgentMon session id(s)
+ * it belongs to. Returns `undefined` for every other failure.
+ */
+async function hostSessionIdHint(
+  error: unknown,
+  sessionId: string,
+  socket?: string,
+): Promise<string | undefined> {
+  if (!(error instanceof Error) || !isSessionNotFound(error.message)) return;
+  try {
+    const sessions = await listSessionsClient(
+      resolveManualDaemonSocketPath(socket),
+    );
+    const ids = sessions
+      .filter((session) => session.hostSessionId === sessionId)
+      .map((session) => session.id);
+    if (ids.length === 0) return;
+    return `${sessionId} is a host session id. --session takes the AgentMon session id: ${ids.join(' or ')} (see \`agentmonitors session list\`).`;
+  } catch {
+    return;
+  }
+}
 
 /**
  * Map a Claude Code hook event to the AgentMon {@link DeliveryLifecycle} it
@@ -212,6 +251,11 @@ for (const [name, action] of [
 ] as const) {
   hookCommand
     .command(name)
+    .description(
+      action === 'start'
+        ? 'Register the session in the stdin hook payload, as `session start` does (always exits 0)'
+        : 'Deregister the session in the stdin hook payload, as `session end` does (always exits 0)',
+    )
     .addOption(
       new Option('--host <host>', 'Hook host')
         .choices(['claude', 'codex'])
@@ -244,6 +288,9 @@ for (const [name, action] of [
 for (const name of ['pre-compact', 'post-compact']) {
   hookCommand
     .command(name)
+    .description(
+      `Accept the host's ${name} hook; does nothing and prints nothing (exits 0)`,
+    )
     .addOption(
       new Option('--host <host>', 'Hook host')
         .choices(['claude', 'codex'])

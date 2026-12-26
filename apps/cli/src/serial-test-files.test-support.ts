@@ -7,6 +7,8 @@ export const serialTestFiles = [
   'src/input-limits.integration.test.ts',
   'src/detached-spawn.test.ts',
   'src/commands/daemon-detach.integration.test.ts',
+  // Detached daemons started by hand, then reached through hook commands.
+  'src/commands/manual-host-wiring.integration.test.ts',
   'src/commands/daemon-lifecycle.integration.test.ts',
   'src/commands/daemon-crash-recovery.integration.test.ts',
   'src/commands/daemon-restart-sweep.integration.test.ts',

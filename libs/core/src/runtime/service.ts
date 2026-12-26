@@ -4149,12 +4149,17 @@ export class AgentMonitorRuntime {
    * transport) claims the full delivered set exactly as before. It has no effect
    * on the reminder / low / recap branches, which inject no per-event bodies
    * (reminders) or already self-heal by re-showing all unread (recap, 006 §5.5).
+   *
+   * `null` only ever means "nothing to deliver".
+   *
+   * @throws Error `Session not found` when `sessionId` names no session.
    */
   claimDelivery(
     sessionId: string,
     lifecycle: DeliveryLifecycle,
     maxEvents?: number,
   ): DeliveryClaim | null {
+    this.store.getSessionById(sessionId);
     this.store.touchSession(sessionId);
     const decision = this.decideDelivery(
       sessionId,
