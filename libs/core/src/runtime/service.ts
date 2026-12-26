@@ -107,7 +107,6 @@ import {
 import { serializeRetryEnvelope } from './retry-envelope.js';
 import {
   classifyHistory,
-  classifyHistoryRow,
   retryDrainReport,
   type ClassifiedHistoryRow,
   type HistoryRowKind,
@@ -3424,6 +3423,20 @@ export class AgentMonitorRuntime {
     };
   }
 
+  /** The newest history rows, classified, for finding the latest of one kind. */
+  private recentHistory(
+    monitorId: string,
+    workspacePath: string,
+  ): ClassifiedHistoryRow[] {
+    return classifyHistory(
+      this.store.listObservationHistory({
+        monitorId,
+        workspacePath,
+        limit: 10,
+      }),
+    );
+  }
+
   /**
    * The error of the latest source call, if it failed: the same history rows
    * `monitor explain` reads for its Observation stage (005 §6).
@@ -3432,13 +3445,9 @@ export class AgentMonitorRuntime {
     monitorId: string,
     workspacePath: string,
   ): string | undefined {
-    const latest = classifyHistory(
-      this.store.listObservationHistory({
-        monitorId,
-        workspacePath,
-        limit: 10,
-      }),
-    ).find(({ kind }) => kind !== 'unrecognized');
+    const latest = this.recentHistory(monitorId, workspacePath).find(
+      ({ kind }) => kind !== 'unrecognized',
+    );
     if (latest?.kind !== 'source-outcome' || latest.row.result !== 'errored') {
       return undefined;
     }
@@ -3631,9 +3640,9 @@ export class AgentMonitorRuntime {
       const [newest] = history;
       // Loss and retained-work reports are `errored` rows too, but no source
       // call was made for them.
-      const newestRun = history.find(
-        (row) => classifyHistoryRow(row) === 'source-outcome',
-      );
+      const newestRun = this.recentHistory(monitor.id, workspacePath).find(
+        ({ kind }) => kind === 'source-outcome',
+      )?.row;
       const lastObservedAt =
         newestRun?.result === 'errored' &&
         (!completedAt || newestRun.createdAt > completedAt)
