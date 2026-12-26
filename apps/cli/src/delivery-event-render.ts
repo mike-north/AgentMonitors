@@ -141,6 +141,7 @@ function boundDiff(diff: string): string {
 
 /** Every character or pair a reader could take as ending a line. */
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
+const LINE_BREAK_RUN = /[\n\v\f\r\u0085\u2028\u2029]+/g;
 
 /**
  * Prefix every line of a remotely supplied value with `| `, so that none of its
@@ -195,6 +196,7 @@ export function appendMarkerWithinCap(
  * <title>
  * <objectDetail>
  * <digest>
+ * <newer-event line, only when the object has a later event, 002 §9.5>
  *
  * <body>
  *
@@ -274,6 +276,16 @@ export function buildEventBlock(
     digest !== objectDetail
   ) {
     detailLines.push(digest);
+  }
+  // Ahead of the body, so a cut of an oversized block cannot drop it and leave
+  // an outdated state looking current (002 §9.5, issue #883).
+  if (event.newerEvent) {
+    const newer = sanitize(
+      event.newerEvent.summary.replace(LINE_BREAK_RUN, ' '),
+    );
+    detailLines.push(
+      `Not the latest: a newer change to the same object is recorded: ${newer}`,
+    );
   }
   const detail = detailLines.length > 0 ? `\n${detailLines.join('\n')}` : '';
   let block = `### ${id} (${urgency})\n${title}${detail}\n\n${body}`;

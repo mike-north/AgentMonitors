@@ -262,12 +262,18 @@ content the hook path injects**, not a lesser summary. Two claim shapes render d
   <title — the monitor's authored name, 002 §5.4>
   <objectDetail — the source's per-object text, omitted when identical to the title OR the body>
   <digest — the recipient-visible summary (Interpret digest when produced), omitted when identical to the title, the body, OR the objectDetail line above>
+  <newer-event line, only when the event has `newerEvent`>
 
   <body — the monitor author's instructions for this event>
 
   Changes:
   <bounded diffText — the change summary>
   ```
+
+  When the event has `newerEvent` (002 §9.5), the block carries
+  `Not the latest: a newer change to the same object is recorded: <summary>` on one line, sanitized
+  like every other field. It comes before the body, so truncating an oversized block cannot drop it
+  first.
 
   When the event has `currentValue` instead of a diff (002 §9.1), the block ends with `New value:`
   and that value with **every line prefixed `| `**, so remote content cannot pass for an event

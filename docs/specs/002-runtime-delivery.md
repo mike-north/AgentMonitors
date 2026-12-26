@@ -3633,6 +3633,35 @@ advances the post schedule (§7.2) while leaving acknowledgement state intact. T
 with a monotonic cursor. The compiled recap regressions in
 `apps/cli/src/commands/post.integration.test.ts` exercise both limits.
 
+### 9.5 A delivered event that is not its object's latest (_current_)
+
+A `high` event is delivered once it settles even when a later event exists for the same object: a
+later routine change must not hide an escalation. On its own that delivery reads as the current
+state, so an agent could be told `File deleted` about a file that is back (issue #883).
+
+Every event in a claim's `events`, for every lifecycle and in the settled-high preview, **MUST** carry
+`newerEvent` when the session has a later event for the same `(monitorId, objectKey, workspacePath)`.
+It names the newest such event: its `eventId`, and its `summary` (or title) as one line of at most 200
+UTF-16 code units. "Later" is the stable event order: `createdAt`, then materialization order. The
+newer event counts whatever its urgency and whether it is pending, claimed or acknowledged. An event
+the recipient's Interpret gate suppressed (§1.1.8) does not count. An event with no object key, or
+that is its object's latest, carries no `newerEvent`.
+
+The field is a pointer, not a delivery. The newer event **MUST** keep its own urgency and delivery
+state and is delivered at its own lifecycle point. Selection, claims, cursors and diffs are unchanged.
+The claim's `message` names the newer event beside the older one. A transport that renders `events`
+**MUST** render the note with its event ([006 §4.2.1](./006-agent-integration.md)). The number of
+statements a preview runs still does not grow with the backlog.
+
+For example, a `normal..high` file monitor sees `notes.md` deleted, then recreated three seconds
+later. After the settle window the agent receives the deletion with
+`Not the latest: a newer change to the same object is recorded: File created: notes.md`, and the
+creation arrives in the next normal reminder.
+
+Verified: `libs/core/src/runtime/newer-event-note.test.ts` covers both baseline strategies, already
+acknowledged newer events, equal times, other objects and monitors, and bounding.
+`apps/cli/src/delivery-event-render.test.ts` covers the rendered line.
+
 ## 10. Daemon and IPC
 
 The CLI exposes two operational modes for the runtime:

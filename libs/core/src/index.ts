@@ -260,6 +260,7 @@ export type {
   DeclareEphemeralMonitorInput,
   DeliveryClaim,
   DeliveryEventSummary,
+  DeliveryNewerEvent,
   DeliveryLifecycle,
   DeliveryMode,
   DeliveryReservation,

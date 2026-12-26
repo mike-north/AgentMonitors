@@ -191,6 +191,9 @@ export const deliveryEventReply: z.ZodType<DeliveryEventSummary> =
     diffText: z.string().exactOptional(),
     currentValue: z.string().exactOptional(),
     currentValueTruncated: z.boolean().exactOptional(),
+    newerEvent: z
+      .looseObject({ eventId: z.string(), summary: z.string() })
+      .exactOptional(),
     wakeOnDelivery: z.boolean().exactOptional(),
   });
 /** @internal */

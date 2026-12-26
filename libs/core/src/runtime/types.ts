@@ -340,6 +340,23 @@ export interface DeliveryEventSummary {
   currentValue?: string;
   /** Present (`true`) only when {@link currentValue} was cut at its bound. */
   currentValueTruncated?: boolean;
+  /**
+   * Present when the session has a later event for the same object, so this
+   * event is not the object's latest recorded state (002 §9.5). Names the
+   * newest one. It is a pointer, not a delivery: that event keeps its own
+   * delivery state. A transport MUST render it with the event.
+   */
+  newerEvent?: DeliveryNewerEvent;
+}
+
+/** The newest event recorded for a delivered event's object (002 §9.5). */
+export interface DeliveryNewerEvent {
+  eventId: string;
+  /**
+   * What the newer event reports, on one line and at most 200 UTF-16 code
+   * units. This is source content, so a transport MUST sanitize it.
+   */
+  summary: string;
 }
 
 export interface DeliveryClaim {
