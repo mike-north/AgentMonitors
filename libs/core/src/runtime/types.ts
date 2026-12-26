@@ -1412,8 +1412,9 @@ export interface ErroredObservation {
 }
 
 /**
- * A monitor paused before observation: either its cadence is not due, or its
- * source config is invalid. Validation skips have no due time: correcting the
+ * A monitor paused before observation: either its cadence is not due, or it
+ * cannot run as written (its file does not parse or fails the schema, it names
+ * an unknown source, or its source config is invalid). Validation skips have no due time: correcting the
  * config, rather than waiting, allows observation to resume with retained state.
  *
  * @see docs/specs/002-runtime-delivery.md §2.5
@@ -1435,7 +1436,7 @@ export type SkippedMonitor =
     }
   | {
       monitorId: string;
-      /** The same joined source-config diagnostics reported by `validate`. */
+      /** Why the monitor cannot run: parse, schema, unknown-source or source-config diagnostics. */
       validationError: string;
       nextDueAt?: never;
       waitingForCron?: never;
@@ -1470,7 +1471,7 @@ export interface RuntimeTickOptions {
  * same path that writes an `errored` row to `observation_history`, so the tick
  * itself can report the failure rather than silently print `emitted 0`.
  *
- * Monitors with invalid source config or a cadence that is not yet due are
+ * Monitors that cannot run as written, or whose cadence is not yet due, are
  * listed in `skippedMonitors`, distinguishing a config requiring correction
  * from a valid monitor waiting to run and from an empty monitor directory.
  */
@@ -1508,6 +1509,8 @@ export interface NotifyDispatchResult {
   emitted: StoredObservationEnvelope[];
   nextState: NotifyRuntimeState;
   notHeld: NotHeldObservation[];
+  /** Observations this dispatch discarded inside a throttle cooldown. */
+  throttleDiscarded?: number;
 }
 
 /**

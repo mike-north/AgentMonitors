@@ -7,18 +7,25 @@ export function isSessionNotFound(message: string): boolean {
 }
 
 /**
- * Report an error to stdout (JSON) or stderr (text) and set exit code 1.
+ * Report an error to stdout (JSON) or stderr (text) and set exit code 1. Any
+ * `warnings` go with it: `Warning:` lines before the error, or a JSON field.
  * A `Session not found` error carries a hint (005 §11.1): a second stderr
  * line, or a `hint` field beside the unchanged `error` in JSON.
  */
 export function reportError(
   message: string,
   json: boolean,
+  warnings?: readonly (string | { id: string; warning: string })[],
   hint = isSessionNotFound(message) ? SESSION_NOT_FOUND_HINT : undefined,
 ): void {
   if (json) {
-    console.log(JSON.stringify({ error: message, ...(hint ? { hint } : {}) }));
+    console.log(JSON.stringify({ error: message, warnings, hint }));
   } else {
+    for (const item of warnings ?? []) {
+      console.error(
+        `Warning: ${typeof item === 'string' ? item : item.warning}`,
+      );
+    }
     console.error(`Error: ${message}`);
     if (hint) console.error(`Hint: ${hint}`);
   }

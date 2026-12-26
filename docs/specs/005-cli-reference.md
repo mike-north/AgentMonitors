@@ -188,7 +188,7 @@ named scaffold form. See [006 §11.8](./006-agent-integration.md#118-codex-app-s
 
 Human-readable only (no `--format` flag). Byte-for-byte unchanged by the bootstrap addition **when no seed flag is passed**, except for the trailing `doctor` pointer (issue #331) and the `verify` pointer (issue #408; see below).
 
-- **Success:** prints `Created monitor: <dir>/<name>/MONITOR.md` followed by a hint to run `agentmonitors validate <dir>` and `agentmonitors doctor`, then a line recommending `agentmonitors verify <name> --dir <dir>` to prove the monitor delivers end-to-end — with `--manual` appended for any `--type` other than `file-fingerprint` (issue #408; `verify`'s auto-trigger, [§16](#16-verify--prove-a-monitor-delivers-end-to-end), only fabricates a change for `watch.globs`-based sources today).
+- **Success:** prints `Created monitor: <dir>/<name>/MONITOR.md` followed by a hint to run `agentmonitors validate <dir>` and `agentmonitors doctor`, then a line recommending `agentmonitors verify <name> --dir <dir>` to prove the monitor delivers end-to-end — with `--manual` appended for any `--type` other than `file-fingerprint` (issue #408; `verify`'s auto-trigger, [§16](#16-verify--prove-a-monitor-delivers-end-to-end), only fabricates a change for `watch.globs`-based sources today). For `--type schedule` the line instead says to set `cadence.cron` to `* * * * *` for the test and run `verify … --manual --timeout-ms 150000`, because `verify` requires a timeout for cron monitors and waits for a matching minute; the bootstrap form prints the same advice. The schedule scaffold sets no `watch.label`, so an edited cron cannot leave a stale event title.
 - **Failure (duplicate):** prints to stderr `Monitor already exists: <dir>/<name>/MONITOR.md`; exits with code 1.
 - **Failure (unsupported seed):** `--glob` on a `--type` with no path-pattern list in its template (`api-poll`, `command-poll`, `schedule`, `pr-review`, `my-prs`) prints to stderr `--glob is not supported for --type <type> (only file-fingerprint and incoming-changes have a path-pattern list)`; exits with code 1. No directory is created. `--command` on any `--type` other than `command-poll` prints to stderr `--command is not supported for --type <type> (only command-poll has a seedable command: argv array; the pr-review and my-prs presets ship a fixed gh query)`; exits with code 1. No directory is created. The presets deliberately reject `--command`: their `gh` query and its `--jq` reduction are the preset (see [003 §11.9](./003-source-plugins.md)), and replacing the argv would leave the monitor body describing transitions the new command cannot produce.
 
@@ -515,8 +515,11 @@ If no monitors and no errors: prints `No monitors found.`
 }
 ```
 
-`warnings` lists the files that were found but not checked, and the unknown-key advisories
-([§3](#3-validate--validate-monitor-files)); text format prints them under `Warnings:`. They do not
+`warnings` **MUST** equal the `warnings` `validate` reports for the same path
+([§3](#3-validate--validate-monitor-files), issue #905): files found but not checked, unknown-key
+advisories, globs that match no files, an untouched `command-poll` scaffold and shell syntax in a
+`command-poll` argv. Both commands collect them through one helper. Text format prints them under
+`Warnings:`. They do not
 change the exit code.
 
 Note: `tags` defaults to `[]` when absent; `notify` defaults to `null` when absent; `duplicateIds` is `[]` when no collisions exist. Each entry carries the colliding monitor `id` (derived from the folder name) and the `filePaths` of all `MONITOR.md` files that derive that id (at least two).
@@ -595,6 +598,14 @@ agentmonitors monitor test <path> [options]
   Absent/null initial state fails with `Observation failed: Stateful source "<sourceName>" returned no baseline state.`
   The `no-files-matched` diagnostic above takes precedence over this guard.
 - Prints observation titles and snapshots.
+- For a `schedule` monitor with a cron cadence, first prints `Cron:`, `Timezone:`, `Next fire:` (the
+  start, in UTC, of the first matching minute after the current one, or
+  `none in the next five years`) and `Due now: yes|no`, evaluated with the scheduler's matcher
+  ([002 §2.1](./002-runtime-delivery.md)). When not due, the source is not run, no observation is
+  reported and the command exits 0. JSON adds
+  `schedule: { cron, timezone, dueNow, nextFireAt }` (`nextFireAt` is `null` when there is none).
+  `--ignore-schedule` runs the source even when not due, to preview its output; `Due now` and
+  `schedule.dueNow` still say `no`, and text output says the daemon would not fire now.
 - If a monitor's folder is passed (a directory that directly contains a `MONITOR.md` file), that
   file is tested, exactly as if its path had been passed — the folder name is the monitor ID, and
   `validate`/`scan` take directories, so the folder is the natural argument (issue #800). The path is resolved
@@ -845,6 +856,10 @@ report. The current definition cannot supply missing captured timing. Mixed lega
 notify stage: `details.observations` is their total and `details.holds` contains
 each batch's fields. Empty batches and throttle suppression contribute no held
 observations: throttle drops notifications rather than retaining accepted work.
+While a throttle cooldown is active the stage is `pending`, says that changes observed during it are
+discarded, and reports `details.discardedObservations` (`at least N` in the reason when the history
+scan limit is reached). After it, a nonzero count stays in the `ok`
+reason and details until the next emission ([002 §4.2](./002-runtime-delivery.md#42-throttle-semantics)).
 
 When a valid monitor has held work and no materialized events, materialization
 and delivery remain `pending` even if the latest source tick observed no change.
@@ -1403,6 +1418,12 @@ Authors may configure a top-level `cadence.interval` or `cadence.cron` with an o
 For monitors without an authored cadence, the runtime uses the source's default interval
 (002 §2.1). The daemon's `--poll-ms` controls how often it wakes up to check which monitors are due.
 
+**Monitors that cannot run:** a monitor file that does not parse, fails the schema, names an unknown
+source or has invalid source config does not stop the tick. Each is printed as
+`<monitorId>: skipped — <reason>` and listed in `skippedMonitors` with a `validationError`
+([002 §2.5](./002-runtime-delivery.md#25-tick-result)). The exit code stays `0`. `daemon run` logs
+a rejection when it first appears or its reason changes, not on every poll.
+
 **JSON output (`--format json`):** the raw `RuntimeTickResult` object:
 
 ```json
@@ -1583,7 +1604,18 @@ Active sessions: <n>
 Dormant sessions: <n>
 Events: <n>
 Reaping: disabled|stops after <n>s idle
+Last tick: <n> monitor(s) skipped (<id>: <reason>; …), <n> monitor(s) errored (<id>: <message>; …)
+Last tick: failed (<message>)
 ```
+
+A running daemon prints at most one of the two `Last tick:` lines, and only when its last finished
+tick threw, skipped a monitor that cannot run as written, or had an errored observation. Monitors
+that are only waiting for their cadence are not counted. The text line caps each monitor's reason or
+message at 120 characters, eliding the middle; JSON output keeps it whole. JSON output carries the same facts as
+`lastTick`: `{ completedAt, failure?, skipped: [{ monitorId, reason }], errored: [{ monitorId,
+message }] }`, present once the daemon has finished a tick, with empty arrays after a clean one. The
+report lives in the daemon process, so the no-daemon fallback has none and `daemon once` does not
+update it.
 
 **JSON output:**
 
@@ -3379,6 +3411,13 @@ agentmonitors verify [monitor] [--dir <path>] [--workspace <path>]
    detaches-boots) the workspace daemon instead and never tears it down.
 3. **Register** a throwaway lead session (closed on exit).
 4. **Baseline.** Wait for the monitor's first observation to land (no event on the first tick).
+   **Globs that match no files (issue #905).** When the monitor is `file-fingerprint` and its
+   `watch.globs`, after `watch.ignore` and `watch.cwd` and resolved against the workspace, match no
+   existing file before `verify` creates anything, `verify` **MUST** still run, and **MUST** report a
+   warning saying the globs matched none of the project's files (see "Output"). If `verify` then
+   created a file to trigger the monitor, the warning **MUST** say that file was created only for the
+   test. The warning changes neither the verdict nor the exit code.
+
 5. **Trigger.** For file-fingerprint, the auto-trigger writes either a **scratch file** matching a
    pattern glob or, when every glob is a literal single file, the watched file itself: **created** if
    it did not exist (removed on exit), or a brief, restored-on-exit **edit** of its bytes if it
@@ -3601,6 +3640,9 @@ delivered `additionalContext`, or a `FAIL`
 line naming the failing stage (and, for `daemon-died`, the daemon's own output). Progress lines go to
 stderr; the report goes to stdout.
 
+Each warning about the monitor is printed as a `Warning: <warning>` line before the `PASS` or `FAIL`
+line.
+
 On a pass, the delivered text **MUST** be labelled as a sample from the ended throwaway session
 whose commands are not to be run (it names that session and, by default, a daemon already torn
 down). For `normal`/`low` urgency the report **MUST** also show what an ordinary turn
@@ -3630,6 +3672,7 @@ own delivery session.
     "kind": "no-change|no-files-matched|budget-exceeded|daemon-died|delivery-empty|setup",
     "message": "<string>"
   },
+  "warnings": [{ "id": "<string>", "warning": "<string>" }],
   "additionalContext": "<string | null>",
   "provenLifecycle": "turn-interruptible|post-compact|null",
   "ordinaryTurnContext": "<string | null>",
@@ -3646,6 +3689,10 @@ what `UserPromptSubmit` delivered (equal to `additionalContext` for a `turn-inte
 `null` if nothing or if the sample was not captured). `sampleNotice` accompanies a non-null `additionalContext` and says not to run
 the commands in either delivered field. All three are `null` on failure. `channelRoute` is the workspace's channel route as above; it never affects `ok` or the exit
 code.
+
+If a zero-match monitor's run ends in an error that produces no report, the warning **MUST** still be
+given: a `Warning: <warning>` line on stderr before `Error: <message>`, or a `warnings` array beside
+`error` in the JSON object.
 
 ### Exit codes
 

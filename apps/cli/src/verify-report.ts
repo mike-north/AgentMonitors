@@ -59,6 +59,8 @@ export interface VerifyResult {
   monitorId: string;
   stages: Stage[];
   failure?: { kind: FailureKind; message: string };
+  /** Advisories about the monitor; they never change the verdict. */
+  warnings?: { id: string; warning: string }[];
   additionalContext?: string;
   /** On a pass: the delivery lifecycle `additionalContext` proves. */
   provenLifecycle?: 'turn-interruptible' | 'post-compact';
@@ -69,6 +71,26 @@ export interface VerifyResult {
   ordinaryTurnContext?: string | null;
   daemonStderr?: string;
   elapsedMs: number;
+}
+
+/**
+ * The warning for a monitor whose globs matched no file before verify changed
+ * anything (issue #905): a PASS then rests only on the file verify made.
+ * `target` is what the auto-trigger writes, if verify chose one.
+ */
+export function zeroMatchGlobWarning(
+  triggered: boolean,
+  target: 'scratch' | 'literal' | undefined,
+): string {
+  let testFile = '';
+  if (triggered && target === 'scratch') {
+    testFile =
+      ' The scratch file was created only for this test, so this run does not show that any of your files would be noticed.';
+  } else if (triggered && target === 'literal') {
+    testFile =
+      ' verify created the watched file only for this test, so this run does not show that the file you mean is at that path.';
+  }
+  return `watch.globs matched none of the project's files when verify started.${testFile} Check watch.globs, watch.ignore and watch.cwd.`;
 }
 
 const CHANNEL_ROUTE_TEXT: Record<VerifyChannelRoute, string> = {
@@ -118,6 +140,12 @@ export function renderVerifyText(result: VerifyResult): string {
   }
   lines.push('');
   const seconds = (result.elapsedMs / 1000).toFixed(1);
+  if (result.warnings && result.warnings.length > 0) {
+    for (const { warning } of result.warnings) {
+      lines.push(`Warning: ${warning}`);
+    }
+    lines.push('');
+  }
   if (result.ok) {
     lines.push(`PASS  ${result.monitorId} delivers end-to-end (${seconds}s)`);
     if (result.provenLifecycle) {
@@ -179,6 +207,7 @@ export function renderVerifyJson(result: VerifyResult): string {
       monitorId: result.monitorId,
       stages: result.stages,
       failure: result.failure ?? null,
+      warnings: result.warnings ?? [],
       channelRoute: result.channelRoute ?? null,
       additionalContext: result.additionalContext ?? null,
       provenLifecycle: result.provenLifecycle ?? null,

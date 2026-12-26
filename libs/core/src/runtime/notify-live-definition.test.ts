@@ -530,13 +530,10 @@ for (const older of ['tick', 'startup'] as const) {
 }
 
 for (const entry of ['tick', 'startup'] as const) {
-  it(`${entry} keeps no-held unknown-source fatal behavior but closes an existing watcher gate`, async () => {
+  it(`${entry} skips a no-held unknown source and closes an existing watcher gate`, async () => {
     const f = await fixture();
     f.edit('absent-source');
-    const result = await (entry === 'tick' ? f.tick() : f.watch()).then(
-      () => undefined,
-      (error: unknown) => error,
-    );
+    const result = await (entry === 'tick' ? f.tick() : f.watch());
     const before = f.state();
     let settled = false;
     const checkpoint = f.checkpoint().then((outcome) => {
@@ -549,7 +546,11 @@ for (const entry of ['tick', 'startup'] as const) {
     f.edit();
     await f.tick();
     expect(await checkpoint).toBe('admitted');
-    expect(String(result)).toContain('unknown source "absent-source"');
+    const reported =
+      'skippedMonitors' in result
+        ? result.skippedMonitors.map((entry) => entry.validationError)
+        : f.errors;
+    expect(reported.join()).toContain('unknown source "absent-source"');
     expect(acceptedWhileInvalid).toBe(false);
     expect(blocked).toEqual(before);
     expect(f.state().sourceState).toEqual({ cursor: 999 });

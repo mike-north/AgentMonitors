@@ -27,6 +27,7 @@ import {
   sessionReply,
   scopeReply,
   statusReply,
+  type LastTickReport,
   tickReply,
   verifyArtifactReply,
 } from './daemon-replies.js';
@@ -265,6 +266,7 @@ interface DispatchContext {
   startupCliPathForTest?: string | undefined;
   stop: () => void;
   reapAfterMs: number;
+  lastTick: LastTickReport | undefined;
   observationLoop: DaemonObservationLoop | undefined;
   codexDeliveryStatus:
     | ((
@@ -384,7 +386,7 @@ export const daemonMethods = {
   status: method(
     noParams,
     statusReply,
-    (_, { runtime, reapAfterMs, observationLoop, dbPath }) => ({
+    (_, { runtime, reapAfterMs, observationLoop, dbPath, lastTick }) => ({
       ...runtime.status(),
       pid: process.pid,
       reapAfterMs,
@@ -392,6 +394,7 @@ export const daemonMethods = {
       ...(observationLoop
         ? { workspacePath: observationLoop.workspacePath }
         : {}),
+      ...(lastTick ? { lastTick } : {}),
     }),
   ),
   stop: method(

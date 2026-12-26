@@ -137,6 +137,7 @@ hookCommand
           reportError(
             (error as Error).message,
             options.format === 'json',
+            undefined,
             hint,
           );
           return;
