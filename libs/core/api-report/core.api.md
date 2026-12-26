@@ -41,6 +41,10 @@ export class AgentMonitorRuntime {
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     openSession(input: OpenSessionInput): AgentSessionRecord;
+    pendingBaselines(monitorsDir: string, workspacePath?: string): Promise<{
+        pending: string[];
+        failed: string[];
+    }>;
     postMessage(input: PostMessageInput): {
         eventId: string;
         hookStateRefreshError?: string;
@@ -1862,6 +1866,8 @@ export class RuntimeStore {
     getSessionById(id: string): AgentSessionRecord;
     getSessionObjectCursor(sessionId: string, monitorId: string, objectKey: string, workspacePath?: string | null): SessionObjectCursorRecord | null;
     getVerifyArtifact(runId: string): VerifyArtifactRecord | null;
+    // @internal
+    hasUsableObservation(monitorId: string, workspacePath: string): boolean;
     insertEphemeralMonitor(input: {
         id: string;
         sessionId: string;

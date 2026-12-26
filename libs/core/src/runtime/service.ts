@@ -5159,6 +5159,65 @@ export class AgentMonitorRuntime {
   }
 
   /**
+   * The persistent monitors that have no first observation yet (002 §2.10):
+   * until one is recorded, a change to the watched target becomes part of the
+   * baseline and is never reported. `pending` monitors are still to be
+   * observed; `failed` ones were attempted and recorded an error.
+   *
+   * A monitor that the runtime cannot baseline promptly is in neither list: an
+   * unregistered source or rejected watch scope is never observed, a cron cadence observes only in
+   * its own minute, and a push watcher yields when its source chooses.
+   * Ephemeral monitors are not listed. Read-only.
+   */
+  async pendingBaselines(
+    monitorsDir: string,
+    workspacePath = monitorsDir,
+  ): Promise<{ pending: string[]; failed: string[] }> {
+    const result = await this.scanDefinitions(monitorsDir, workspacePath);
+    this.assertNoDuplicateIds(result, monitorsDir);
+    const pending: string[] = [];
+    const failed: string[] = [];
+    for (const { monitor } of result.monitors) {
+      const source = this.registry.get(monitor.frontmatter.watch.type);
+      if (
+        // Never observed; validation reports it.
+        !source ||
+        validateWatchScope(
+          watchConfig(monitor.frontmatter.watch),
+          source.scopeSchema,
+          source.name,
+        ).length > 0 ||
+        this.cadenceForMonitor(monitor).kind === 'cron' ||
+        (typeof source.watch === 'function' && source.watchMode !== 'pull')
+      )
+        continue;
+      const [latest] = this.store.listObservationHistory({
+        monitorId: monitor.id,
+        workspacePath,
+        limit: 1,
+      });
+      // Every admitted result advances this clock; a thrown error does not.
+      if (
+        this.store.getMonitorState(monitor.id, workspacePath).lastObservationAt
+      ) {
+        // An admitted result can itself report a failed run (003 §2.9), whose
+        // batch row is `errored` with an `observed` count. If no run has done
+        // better, there is no baseline yet.
+        if (
+          latest?.result === 'errored' &&
+          typeof latest.observationData['observed'] === 'number' &&
+          !this.store.hasUsableObservation(monitor.id, workspacePath)
+        ) {
+          failed.push(monitor.id);
+        }
+        continue;
+      }
+      (latest?.result === 'errored' ? failed : pending).push(monitor.id);
+    }
+    return { pending, failed };
+  }
+
+  /**
    * Keep attempting the retained work of retired (cancelled or reaped)
    * ephemeral monitors, which no evaluation reaches (002 §2.7). The stored
    * envelopes need no definition, source or live session. Completion stays

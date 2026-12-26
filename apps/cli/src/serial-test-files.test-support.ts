@@ -38,4 +38,6 @@ export const serialTestFiles = [
   'src/commands/daemon-socket-ownership.integration.test.ts',
   // A real daemon whose idle reaping is timed against CLI subprocesses.
   'src/commands/headless-liveness.integration.test.ts',
+  // A lazy-booted daemon must observe within session start's bounded wait.
+  'src/commands/session-start-baseline.integration.test.ts',
 ];
