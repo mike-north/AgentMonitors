@@ -29,6 +29,11 @@ function define(id: string, type: string): void {
   );
 }
 
+/** An error callback that throws makes startup itself fail at that monitor. */
+const rethrow = (_monitorId: string, error: Error): never => {
+  throw error;
+};
+
 /** A runtime whose watchers run until aborted, and how many run now. */
 function open() {
   const running = { count: 0 };
@@ -61,9 +66,9 @@ it('stops the watchers it started before a later monitor failed', async () => {
   define('b', 'missing');
   const { running, runtime } = open();
 
-  await expect(runtime.watchMonitors(monitors, workspace)).rejects.toThrow(
-    'references unknown source "missing"',
-  );
+  await expect(
+    runtime.watchMonitors(monitors, workspace, { onError: rethrow }),
+  ).rejects.toThrow('unknown source "missing"');
   // A watcher left behind would start on a later turn.
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(running.count).toBe(0);
@@ -88,9 +93,9 @@ it('leaves watchers of an earlier successful call running', async () => {
   });
 
   define('b', 'missing');
-  await expect(runtime.watchMonitors(monitors, workspace)).rejects.toThrow(
-    'references unknown source "missing"',
-  );
+  await expect(
+    runtime.watchMonitors(monitors, workspace, { onError: rethrow }),
+  ).rejects.toThrow('unknown source "missing"');
   expect(running.count).toBe(1);
   await handle.stop();
   expect(running.count).toBe(0);

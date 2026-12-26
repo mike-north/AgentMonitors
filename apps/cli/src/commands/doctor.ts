@@ -73,7 +73,13 @@ import {
   type TransportStatus,
   channelRouteLabel,
 } from '../transport-health.js';
-import { checkMonitors, findWatchTargetWarnings } from '../monitor-check.js';
+import {
+  checkMonitors,
+  findWatchTargetWarnings,
+  PLACEHOLDER_PATHS_WARNING,
+  ZERO_MATCH_GLOB_WARNING,
+} from '../monitor-check.js';
+import { commandPollArgvWarning } from './command-argv-warning.js';
 
 /**
  * A single named health check with an actionable remediation on failure.
@@ -135,7 +141,24 @@ const DAEMON_REMEDIATION =
 // quote, escapes the embedded `'`, and reopens it (the standard POSIX idiom)
 // so the printed command stays runnable verbatim regardless of the path.
 
-function leadSessionRemediation(workspacePath: string): string {
+// Until the project is enabled `session start` registers nothing and boots no
+// daemon, so no hint may promise either one (issue #906).
+const ENABLE_FIRST =
+  'Enable monitoring first (`agentmonitors init --enable-only`; see project-enabled).';
+
+function daemonRemediation(enabled: boolean): string {
+  return enabled
+    ? DAEMON_REMEDIATION
+    : `${ENABLE_FIRST} Then start the daemon with \`agentmonitors daemon run\`.`;
+}
+
+function leadSessionRemediation(
+  workspacePath: string,
+  enabled: boolean,
+): string {
+  if (!enabled) {
+    return `${ENABLE_FIRST} Until then \`agentmonitors session start\` reports monitoring disabled and registers no session. Doctor searched for a lead session registered to workspace "${workspacePath}".`;
+  }
   // Build the manual stdin payload with JSON.stringify so the embedded path is
   // correctly quoted as JSON; shellSingleQuote then makes the whole payload
   // safe to embed in the single-quoted shell string below.
@@ -153,7 +176,13 @@ const NEVER_OBSERVED_REMEDIATION =
  * without history is pending, not broken. A running daemon that has not
  * observed it, or an open session with no daemon, stays a failure.
  */
-function pendingObservationRemediation(monitorId: string): string {
+function pendingObservationRemediation(
+  monitorId: string,
+  enabled: boolean,
+): string {
+  if (!enabled) {
+    return `${ENABLE_FIRST} Then start the daemon with \`agentmonitors daemon run\` and check \`agentmonitors monitor history ${monitorId}\`; \`agentmonitors monitor test <path>\` dry-runs it now.`;
+  }
   return `Nothing is wrong yet. Start the daemon with \`agentmonitors daemon run\` (or open a Claude Code session), then check \`agentmonitors monitor history ${monitorId}\`; \`agentmonitors monitor test <path>\` dry-runs it now.`;
 }
 
@@ -226,9 +255,35 @@ const STATUS_GLYPH: Record<DoctorCheckStatus, string> = {
   idle: '◇',
 };
 
-/** Printed once, beside the verdict. `!` marks delivery transport problems. */
+/** Printed once, beside the verdict. `!` marks warnings and delivery problems. */
 const LEGEND =
-  'Legend: ✓ passed  ✗ failed  ◇ idle or pending (not a failure)  ○ skipped  ! delivery problem';
+  'Legend: ✓ passed  ✗ failed  ◇ idle or pending (not a failure)  ○ skipped  ! warning or delivery problem';
+
+/**
+ * Monitors the verdict names because they may never fire: globs or paths that
+ * match no files, a command that looks like shell syntax, or a latest run that errored or
+ * in which the source (such as a failing command) reported a problem.
+ */
+function monitorsThatMayNeverFire(
+  report: MonitorDoctorReport,
+  staticWarnings: ReadonlyMap<string, readonly StaticWarning[]>,
+): string[] {
+  return report.monitors
+    .filter((monitor) => monitor.valid)
+    .flatMap((monitor) => {
+      const reasons = [
+        ...(staticWarnings.get(monitor.id) ?? []).map(({ reason }) => reason),
+        ...(monitor.sourceHealth
+          ? [monitor.sourceHealth.message]
+          : monitor.observationError !== undefined
+            ? ['latest observation errored']
+            : []),
+      ];
+      return reasons.length > 0
+        ? [`${monitor.id} (${reasons.join(', ')})`]
+        : [];
+    });
+}
 
 /** The one-line answer to "is anything wrong?", agreeing with the exit code. */
 function verdictLine(
@@ -236,11 +291,15 @@ function verdictLine(
   daemonRunning: boolean,
   hasLeadSession: boolean,
   health: DeliveryTransportHealth,
-  environment: EnvironmentReport,
+  mayNeverFire: readonly string[],
 ): string {
+  const quiet =
+    mayNeverFire.length > 0
+      ? ` These monitors may never fire: ${mayNeverFire.join('; ')}.`
+      : '';
   const failed = checks.filter((check) => check.status === 'fail');
   if (failed.length > 0) {
-    return `Verdict: ✗ Problems found: ${String(failed.length)} check(s) failed (${failed.map((check) => check.name).join(', ')}). Follow the ↳ steps above.`;
+    return `Verdict: ✗ Problems found: ${String(failed.length)} check(s) failed (${failed.map((check) => check.name).join(', ')}).${quiet} Follow the ↳ steps above.`;
   }
   const state = !daemonRunning
     ? 'No problems found, but nothing is being monitored yet: no daemon is running.'
@@ -249,12 +308,8 @@ function verdictLine(
       : !health.deliverable
         ? 'No problems found, but delivery is not active yet (see delivery-verdict).'
         : 'Healthy: no checks failed.';
-  const warned =
-    environment.findings.length > 0 ||
-    health.pipelineProblems.length > 0 ||
-    health.transports.some((transport) => transport.problems.length > 0) ||
-    checks.some((check) => check.detail.startsWith('Warning:'));
-  return `Verdict: ✓ ${state}${warned ? ' Review the warnings above.' : ''}`;
+  const warned = checks.some((check) => check.status === 'warn');
+  return `Verdict: ✓ ${state}${quiet}${warned ? ' Review the warnings above.' : ''}`;
 }
 
 /**
@@ -322,6 +377,43 @@ function rollupLine(
   ].join('  ');
 }
 
+/** A problem visible in the definition itself, before any run. */
+interface StaticWarning {
+  /** Short form, for the verdict line. */
+  reason: string;
+  /** Full form, for the monitor's check line. */
+  text: string;
+}
+
+async function collectStaticWarnings(
+  monitors: Awaited<ReturnType<typeof checkMonitors>>['monitors'],
+  workspace: string,
+): Promise<Map<string, StaticWarning[]>> {
+  const warnings = new Map<string, StaticWarning[]>();
+  const add = (id: string, warning: StaticWarning): void => {
+    warnings.set(id, [...(warnings.get(id) ?? []), warning]);
+  };
+  for (const [id, text] of await findWatchTargetWarnings(monitors, workspace)) {
+    add(id, {
+      reason:
+        text === ZERO_MATCH_GLOB_WARNING
+          ? 'globs match no files'
+          : text === PLACEHOLDER_PATHS_WARNING
+            ? 'paths are still the scaffold placeholder'
+            : 'paths match no tracked file',
+      text,
+    });
+  }
+  for (const { monitor } of monitors) {
+    if (monitor.frontmatter.watch.type !== 'command-poll') continue;
+    const text = commandPollArgvWarning(monitor.frontmatter.watch['command']);
+    if (text) {
+      add(monitor.id, { reason: 'command looks like shell syntax', text });
+    }
+  }
+  return warnings;
+}
+
 /**
  * Build the ordered check sequence (criterion 1). The report supplies every
  * durable-state fact; `enabled` and `daemonRunning` are CLI-only inputs. Each
@@ -344,7 +436,7 @@ function buildChecks(
   enabled: boolean,
   daemonRunning: boolean,
   socketPath: string,
-  targetWarnings: ReadonlyMap<string, string>,
+  staticWarnings: ReadonlyMap<string, readonly StaticWarning[]>,
   daemonErrorMessage?: string,
 ): DoctorCheck[] {
   const hasActiveLeadSession = activeLeadSessions.length > 0;
@@ -481,13 +573,13 @@ function buildChecks(
             name: 'daemon-reachable',
             status: 'fail',
             detail: `No daemon reachable at ${socketPath}${daemonErrorClause}, but a lead session is registered for workspace "${report.workspacePath}" — an agent session is open with no daemon serving it (it may have crashed or been killed).`,
-            remediation: DAEMON_REMEDIATION,
+            remediation: daemonRemediation(enabled),
           }
         : {
             name: 'daemon-reachable',
             status: 'idle',
-            detail: `No daemon reachable at ${socketPath}${daemonErrorClause} — showing persisted state from the last tick (expected when no agent session is currently open; the daemon starts automatically once one is).`,
-            remediation: DAEMON_REMEDIATION,
+            detail: `No daemon reachable at ${socketPath}${daemonErrorClause} — showing persisted state from the last tick (expected when no agent session is currently open${enabled ? '; the daemon starts automatically once one is' : ''}).`,
+            remediation: daemonRemediation(enabled),
           },
   );
 
@@ -504,7 +596,7 @@ function buildChecks(
           name: 'lead-session',
           status: 'idle',
           detail: `No lead session is currently open for workspace "${report.workspacePath}" (expected when no agent session is currently open).`,
-          remediation: leadSessionRemediation(report.workspacePath),
+          remediation: leadSessionRemediation(report.workspacePath, enabled),
         },
   );
 
@@ -538,7 +630,7 @@ function buildChecks(
   if (activeWhileSuspended.length > 0) {
     checks.push({
       name: 'suspended-session-activity',
-      status: 'idle',
+      status: 'warn',
       detail: `Warning: ${activeWhileSuspended
         .map(
           (session) =>
@@ -555,7 +647,11 @@ function buildChecks(
     const name = `monitor:${monitor.id}`;
     const rollup = rollupLine(report, monitor, hasActiveLeadSession);
     const retryOutbox = retryOutboxFor(report, monitor);
-    const targetWarning = targetWarnings.get(monitor.id);
+    // Advisory: the files may not exist yet, or the command may be intended,
+    // so these withhold the pass without failing the run (005 §15).
+    const warning = (staticWarnings.get(monitor.id) ?? [])
+      .map(({ text }) => `Warning: ${text} `)
+      .join('');
     if (!monitor.valid) {
       checks.push({
         name,
@@ -569,28 +665,28 @@ function buildChecks(
       checks.push({
         name,
         status: 'fail',
-        detail: `${unretainedLossDetail(loss)}  ${rollup}`,
+        detail: `${warning}${unretainedLossDetail(loss)}  ${rollup}`,
         remediation: `Inspect it with \`${explainCommand(report, monitor.id)}\` and \`${historyCommand(report, monitor.id)}\`, then repair the reported failure. ${UNRETAINED_CLEARS}`,
       });
     } else if ((retryOutbox?.terminal ?? 0) > 0) {
       checks.push({
         name,
         status: 'fail',
-        detail: `terminal materialization retry  ${rollup}`,
+        detail: `${warning}terminal materialization retry  ${rollup}`,
         remediation: terminalRemediation(report, monitor.id, retryOutbox),
       });
     } else if ((retryOutbox?.pending ?? 0) > 0) {
       checks.push({
         name,
         status: 'fail',
-        detail: `materialization retry pending  ${rollup}`,
+        detail: `${warning}materialization retry pending  ${rollup}`,
         remediation: `Inspect this monitor with \`${explainCommand(report, monitor.id)}\` and investigate the retained work before advancing source state. This command diagnoses retained work; it does not retry it.`,
       });
     } else if (monitor.observationError !== undefined) {
       checks.push({
         name,
         status: 'fail',
-        detail: `latest observation errored: ${monitor.observationError}  ${rollup}`,
+        detail: `${warning}latest observation errored: ${monitor.observationError}  ${rollup}`,
         remediation: sourceHealthRemediation(report, monitor),
       });
     } else if (monitor.sourceHealth) {
@@ -599,7 +695,7 @@ function buildChecks(
       checks.push({
         name,
         status: monitor.sourceHealth.severity === 'failure' ? 'fail' : 'warn',
-        detail: `${monitor.sourceHealth.message}  ${rollup}`,
+        detail: `${warning}${monitor.sourceHealth.message}  ${rollup}`,
         remediation: sourceHealthRemediation(report, monitor),
       });
     } else if (
@@ -609,27 +705,19 @@ function buildChecks(
     ) {
       checks.push({
         name,
-        status: 'idle',
-        detail: `${
-          targetWarning === undefined ? '' : `Warning: ${targetWarning} `
-        }pending first observation (no daemon is running)  ${rollup}`,
-        remediation: pendingObservationRemediation(monitor.id),
+        status: warning ? 'warn' : 'idle',
+        detail: `${warning}pending first observation (no daemon is running)  ${rollup}`,
+        remediation: pendingObservationRemediation(monitor.id, enabled),
       });
     } else if (monitor.neverObserved) {
       checks.push({
         name,
         status: 'fail',
-        detail: `never observed  ${rollup}`,
+        detail: `${warning}never observed  ${rollup}`,
         remediation: NEVER_OBSERVED_REMEDIATION,
       });
-    } else if (targetWarning !== undefined) {
-      // Advisory like the other `Warning:` checks: the files may not exist
-      // yet, so it is not green but does not fail the run (005 §15).
-      checks.push({
-        name,
-        status: 'idle',
-        detail: `Warning: ${targetWarning}  ${rollup}`,
-      });
+    } else if (warning) {
+      checks.push({ name, status: 'warn', detail: `${warning} ${rollup}` });
     } else {
       checks.push({ name, status: 'pass', detail: rollup });
     }
@@ -1042,7 +1130,17 @@ function transportChecks(
         }),
   });
 
-  return checks;
+  // A session opened before the project is enabled registers nothing, so every
+  // hint that asks for one has to say to enable first.
+  return workspaceEnabled
+    ? checks
+    : checks.map((check) =>
+        // The daemon-unreachable problem already says to enable first.
+        check.remediation &&
+        !check.remediation.startsWith('Enable monitoring first')
+          ? { ...check, remediation: `${ENABLE_FIRST} ${check.remediation}` }
+          : check,
+      );
 }
 
 /**
@@ -1136,6 +1234,7 @@ function renderText(
   health: DeliveryTransportHealth,
   environment: EnvironmentReport,
   hasLeadSession: boolean,
+  mayNeverFire: readonly string[],
 ): string {
   const lines: string[] = [];
   // The banner names the real invocation ("agentmonitors doctor"), not the
@@ -1218,7 +1317,7 @@ function renderText(
     `Summary: ${String(passed)} passed, ${String(failed)} failed, ${String(skipped)} skipped, ${String(idle)} idle${warned > 0 ? `, ${String(warned)} warned` : ''}.`,
   );
   lines.push(
-    verdictLine(checks, daemonRunning, hasLeadSession, health, environment),
+    verdictLine(checks, daemonRunning, hasLeadSession, health, mayNeverFire),
   );
   return lines.join('\n');
 }
@@ -1694,16 +1793,18 @@ export const doctorCommand = new Command('doctor')
               .map((session) => session.id),
           ]),
         ];
+        const { monitors: validMonitors } = await checkMonitors(monitorsDir);
+        const staticWarnings = await collectStaticWarnings(
+          validMonitors,
+          workspace,
+        );
         const checks = buildChecks(
           report,
           activeLeadSessions,
           state.enabled,
           daemonRunning,
           socketPath,
-          await findWatchTargetWarnings(
-            (await checkMonitors(monitorsDir)).monitors,
-            workspace,
-          ),
+          staticWarnings,
           daemonErrorMessage,
         );
         const codexHome = process.env['CODEX_HOME'];
@@ -1715,6 +1816,7 @@ export const doctorCommand = new Command('doctor')
               : codexHome,
             undefined,
             activeLeadSessions.some((session) => session.adapter === 'codex'),
+            report.leadSessions.some((session) => session.adapter === 'codex'),
           ),
         );
 
@@ -1860,6 +1962,7 @@ export const doctorCommand = new Command('doctor')
                 health,
                 environment,
                 hasActiveLeadSession,
+                monitorsThatMayNeverFire(report, staticWarnings),
               ),
         );
 

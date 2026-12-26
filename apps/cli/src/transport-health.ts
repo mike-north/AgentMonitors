@@ -469,9 +469,11 @@ function daemonProblem(input: TransportHealthInput): TransportProblem {
       `"${input.workspacePath}"${cause}. No transport can deliver monitor ` +
       `events while the daemon is down, however healthy the transports ` +
       `themselves look.`,
-    remediation:
-      'Start it with `agentmonitors daemon run` (it also starts automatically ' +
-      'when a Claude Code session opens in this workspace).',
+    remediation: input.workspaceEnabled
+      ? 'Start it with `agentmonitors daemon run` (it also starts automatically ' +
+        'when a Claude Code session opens in this workspace).'
+      : 'Enable monitoring first (`agentmonitors init --enable-only`), then ' +
+        'start it with `agentmonitors daemon run`.',
   };
 }
 

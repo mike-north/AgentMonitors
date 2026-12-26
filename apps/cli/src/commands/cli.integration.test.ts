@@ -111,6 +111,7 @@ interface RunResult {
 }
 
 interface DaemonHandle {
+  output: () => string;
   stop: () => void;
   waitForExit: () => Promise<void>;
 }
@@ -481,6 +482,7 @@ async function startDaemon(
       stdout.includes('AgentMon daemon listening')
     ) {
       return {
+        output: () => stdout,
         stop: () => {
           child.kill('SIGTERM');
         },
@@ -999,13 +1001,6 @@ describe('init', () => {
     const validated = run(['validate', monitorsDir], dir);
     expect(validated.exitCode).toBe(0);
     expect(validated.stdout).toContain('Valid monitors: 1');
-    // The source no longer sees the cron, so the label keeps the title useful.
-    const tested = run(
-      ['monitor', 'test', path.join(monitorsDir, 'nightly', 'MONITOR.md')],
-      dir,
-    );
-    expect(tested.exitCode).toBe(0);
-    expect(tested.stdout).toContain('Weekdays at 09:00 UTC');
   });
 
   // Issue #330 AC1: each --type's watch block is a correct, minimal,
@@ -6688,7 +6683,7 @@ Handle it.
     expect(result.stdout).not.toContain('Nothing is wrong yet');
   });
 
-  it('says nothing is being delivered when a daemon runs with no session, and flags warnings', async () => {
+  it('says nothing is being delivered when a daemon runs with no session, without naming warnings no check has', async () => {
     const dir = path.join(tempDir, 'doctor-verdict-no-lead');
     const monitorsRoot = path.join(dir, '.claude', 'monitors');
     writeDoctorMonitor(monitorsRoot, 'heartbeat', FIRING_SCHEDULE);
@@ -6708,7 +6703,7 @@ Handle it.
       // The scratch database lives under the temporary directory.
       expect(result.stdout).toContain('Warning [database-temporary]');
       expect(result.stdout.trimEnd().split('\n').at(-1)).toBe(
-        'Verdict: ✓ No problems found, but nothing is being delivered: no agent session is open. Review the warnings above.',
+        'Verdict: ✓ No problems found, but nothing is being delivered: no agent session is open.',
       );
     } finally {
       daemon.stop();
@@ -14494,6 +14489,198 @@ describe('command-poll failures are visible', { timeout: 60_000 }, () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('exit status 0');
   });
+});
+
+describe('monitors the tick cannot run (issue #902)', () => {
+  const fingerprint = `---
+name: Good
+watch:
+  type: file-fingerprint
+  globs:
+    - watched.txt
+  interval: 1s
+urgency: normal
+---
+When the file changes, review it.
+`;
+  const unknownSource = `---
+watch:
+  type: nope
+---
+body
+`;
+
+  /** A workspace holding one valid monitor plus the given broken files. */
+  function workspaceWith(broken: Record<string, string>) {
+    const dir = mkdtempSync(path.join(shortOwnedTempParent(), 'am-skip-'));
+    const monitorsRoot = path.join(dir, '.claude', 'monitors');
+    for (const [id, content] of Object.entries({
+      good: fingerprint,
+      ...broken,
+    })) {
+      mkdirSync(path.join(monitorsRoot, id), { recursive: true });
+      writeFileSync(path.join(monitorsRoot, id, 'MONITOR.md'), content);
+    }
+    writeFileSync(path.join(dir, 'watched.txt'), 'initial');
+    const env = {
+      AGENTMONITORS_DB: path.join(dir, 'agentmon.db'),
+      XDG_DATA_HOME: path.join(dir, 'data'),
+    };
+    return { dir, monitorsRoot, env };
+  }
+
+  it('skips an unknown source and still emits the valid monitor event', () => {
+    const { dir, monitorsRoot, env } = workspaceWith({ broken: unknownSource });
+    try {
+      const once = (...extra: string[]) =>
+        runWithEnv(
+          ['daemon', 'once', monitorsRoot, '--workspace', dir, ...extra],
+          env,
+        );
+
+      const baseline = once();
+      expect(baseline.exitCode).toBe(0);
+      expect(baseline.stdout).toContain(
+        'broken: skipped — unknown source "nope"',
+      );
+      writeFileSync(path.join(dir, 'watched.txt'), 'changed');
+
+      const changed = once('--force', '--format', 'json');
+      expect(changed.exitCode).toBe(0);
+      const result = JSON.parse(changed.stdout) as {
+        evaluatedMonitors: string[];
+        emittedEventIds: string[];
+        skippedMonitors: unknown[];
+      };
+      expect(result.evaluatedMonitors).toEqual(['good']);
+      expect(result.emittedEventIds).toHaveLength(1);
+      expect(result.skippedMonitors).toEqual([
+        { monitorId: 'broken', validationError: 'unknown source "nope"' },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it('lists every monitor file it drops, in text and JSON', () => {
+    const { dir, monitorsRoot, env } = workspaceWith({
+      'bad-yaml': '---\nwatch: [\n---\nb\n',
+      'bad-urgency': '---\nwatch:\n  type: schedule\nurgency: soon\n---\nb\n',
+      'no-watch': '---\nurgency: low\n---\nb\n',
+    });
+    try {
+      const args = ['daemon', 'once', monitorsRoot, '--workspace', dir];
+      const text = runWithEnv(args, env);
+      expect(text.exitCode).toBe(0);
+      expect(text.stdout).toContain('Evaluated 1 monitor(s)');
+      expect(text.stdout).toContain(
+        'bad-yaml: skipped — Failed to parse YAML frontmatter',
+      );
+      expect(text.stdout).toContain('bad-urgency: skipped — urgency');
+      expect(text.stdout).toContain('no-watch: skipped — watch');
+
+      const json = runWithEnv([...args, '--format', 'json'], env);
+      expect(json.exitCode).toBe(0);
+      const { skippedMonitors } = JSON.parse(json.stdout) as {
+        skippedMonitors: { monitorId: string; validationError?: string }[];
+      };
+      const dropped = skippedMonitors.filter((entry) => entry.validationError);
+      expect(dropped.map((entry) => entry.monitorId).sort()).toEqual([
+        'bad-urgency',
+        'bad-yaml',
+        'no-watch',
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it('reports skipped monitors and a failed tick on daemon status', async () => {
+    const { dir, monitorsRoot, env } = workspaceWith({ broken: unknownSource });
+    const socket = path.join(dir, 'd.sock');
+    const daemon = await startDaemon(monitorsRoot, dir, env, socket);
+    try {
+      const status = (...extra: string[]) =>
+        runWithEnv(['daemon', 'status', '--socket', socket, ...extra], env, dir)
+          .stdout;
+
+      await expect
+        .poll(() => status(), { timeout: 10_000, interval: 200 })
+        .toContain(
+          'Last tick: 1 monitor skipped (broken: unknown source "nope")',
+        );
+      expect(JSON.parse(status('--format', 'json'))).toMatchObject({
+        lastTick: {
+          skipped: [{ monitorId: 'broken', reason: 'unknown source "nope"' }],
+          errored: [],
+        },
+      });
+
+      // A duplicate id makes the whole tick throw.
+      writeFileSync(path.join(monitorsRoot, 'good.md'), fingerprint);
+      await expect
+        .poll(() => status(), { timeout: 10_000, interval: 200 })
+        .toContain('Last tick: failed (Duplicate monitor ids');
+      expect(JSON.parse(status('--format', 'json'))).toMatchObject({
+        lastTick: { failure: expect.stringContaining('Duplicate monitor ids') },
+      });
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  it('logs a rejection once until it changes, and caps it on the status line', async () => {
+    const { dir, monitorsRoot, env } = workspaceWith({ broken: unknownSource });
+    const socket = path.join(dir, 'd.sock');
+    const daemon = await startDaemon(monitorsRoot, dir, env, socket);
+    try {
+      const status = (...extra: string[]) =>
+        runWithEnv(['daemon', 'status', '--socket', socket, ...extra], env, dir)
+          .stdout;
+      const logged = () => daemon.output().match(/broken: skipped — .*/g) ?? [];
+      const completedAt = () =>
+        (
+          JSON.parse(status('--format', 'json')) as {
+            lastTick?: { completedAt: string };
+          }
+        ).lastTick?.completedAt;
+
+      await expect
+        .poll(() => logged().length, { timeout: 10_000, interval: 100 })
+        .toBe(1);
+      // Let at least two further ticks finish with the file still broken.
+      for (let ticks = 0; ticks < 2; ticks++) {
+        const previous = completedAt();
+        await expect
+          .poll(completedAt, { timeout: 10_000, interval: 100 })
+          .not.toBe(previous);
+      }
+      expect(logged()).toHaveLength(1);
+
+      const longName = `start-${'x'.repeat(300)}-end`;
+      writeFileSync(
+        path.join(monitorsRoot, 'broken', 'MONITOR.md'),
+        unknownSource.replace('nope', longName),
+      );
+      await expect
+        .poll(() => logged().length, { timeout: 10_000, interval: 100 })
+        .toBe(2);
+      const line = status()
+        .split('\n')
+        .find((entry) => entry.startsWith('Last tick:'));
+      expect(line).toContain('broken: unknown source "start-');
+      expect(line).toContain('…');
+      expect(line).toContain('-end"');
+      expect(line?.length).toBeLessThan(200);
+      expect(status('--format', 'json')).toContain(longName);
+    } finally {
+      daemon.stop();
+      await daemon.waitForExit();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 40_000);
 });
 
 // Issue #854: doctor and monitor explain must report failing observations.

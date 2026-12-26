@@ -487,4 +487,45 @@ describe('source config execution preflight', () => {
       await repaired.stop();
     }
   });
+
+  it('starts the other watchers when one monitor names an unknown source', async () => {
+    const f = fixture();
+    f.source.watch = async function* (config) {
+      appendFileSync(f.marker, String(config['value']));
+      yield { observations: [] };
+    };
+    mkdirSync(path.join(f.monitorsDir, 'aaa-unknown'));
+    writeFileSync(
+      path.join(f.monitorsDir, 'aaa-unknown', 'MONITOR.md'),
+      '---\nwatch:\n  type: nope\n---\nHandle it.\n',
+    );
+    f.write('zzz-healthy', '  value: healthy');
+    const errors: string[] = [];
+    const { runtime } = f.open();
+    const handle = await runtime.watchMonitors(f.monitorsDir, f.root, {
+      onError: (id, error) => errors.push(`${id}: ${error.message}`),
+    });
+    try {
+      await vi.waitFor(() =>
+        expect(readFileSync(f.marker, 'utf8')).toBe('healthy'),
+      );
+      expect(handle.monitorIds).toEqual(['zzz-healthy']);
+      expect(errors).toEqual(['aaa-unknown: unknown source "nope"']);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it('labels a rejected file by path when another monitor file claims its id', async () => {
+    const f = fixture();
+    f.write('foo', '  value: ok');
+    writeFileSync(path.join(f.monitorsDir, 'foo.md'), '---\nwatch: [\n---\n');
+    writeFileSync(path.join(f.monitorsDir, 'solo.md'), '---\nwatch: [\n---\n');
+    const { runtime } = f.open();
+    const result = await runtime.tick(f.monitorsDir, f.root);
+    expect(result.evaluatedMonitors).toEqual(['foo']);
+    expect(
+      result.skippedMonitors.map((entry) => entry.monitorId).sort(),
+    ).toEqual(['foo.md', 'solo']);
+  });
 });

@@ -34,7 +34,15 @@ import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  onTestFinished,
+  vi,
+} from 'vitest';
 import {
   createDb,
   RuntimeStore,
@@ -164,6 +172,25 @@ describe('agentmonitors verify', () => {
     // Criterion 4: the scratch file it created was cleaned up.
     expect(scratchFiles(ws)).toHaveLength(0);
   }, 60_000);
+
+  it('runs the verify command that init prints for a schedule scaffold (#907)', () => {
+    const ws = path.join(tempDir, 'schedule-scaffold');
+    mkdirSync(ws, { recursive: true });
+    const init = run(['init', 'tick', '--type', 'schedule'], ws);
+    const printed = /agentmonitors (verify tick .*)$/m.exec(init.stdout)?.[1];
+    expect(printed, init.stdout).toBeDefined();
+    expect(run(['init', '--enable-only'], ws).exitCode).toBe(0);
+
+    // Follow the printed advice: a minute cron for the test.
+    const file = path.join(ws, '.claude/monitors/tick/MONITOR.md');
+    writeFileSync(
+      file,
+      readFileSync(file, 'utf-8').replace(/cron: .*/, "cron: '* * * * *'"),
+    );
+
+    const result = run((printed ?? '').split(' '), ws);
+    expect(result.exitCode, `${result.stdout}\n${result.stderr}`).toBe(0);
+  }, 320_000);
 
   it('reaches PASS on a debounce monitor even though `no-change` ticks occur while it settles (regression)', () => {
     const ws = path.join(tempDir, 'debounce');
@@ -2209,4 +2236,124 @@ globalThis.setTimeout = (callback, ms, ...args) =>
       rmSync(socketDir, { recursive: true, force: true });
     }
   }, 90_000);
+});
+
+describe('agentmonitors verify with globs that match no files (#905)', () => {
+  interface Report {
+    ok: boolean;
+    warnings: { id: string; warning: string }[];
+  }
+
+  function project(glob: string): string {
+    const ws = mkdtempSync(path.join(tmpdir(), 'verify-zero-match-'));
+    mkdirSync(path.join(ws, 'src'));
+    writeFileSync(path.join(ws, 'src', 'a.ts'), 'a', 'utf-8');
+    writeMonitor(
+      ws,
+      'typo',
+      `name: Typo\nwatch:\n  type: file-fingerprint\n  globs:\n    - '${glob}'\n  interval: '1s'\nurgency: normal`,
+    );
+    return ws;
+  }
+
+  it('passes with a warning before the verdict', () => {
+    const ws = project('srcc/**/*.ts');
+    onTestFinished(() => {
+      rmSync(ws, { recursive: true, force: true });
+    });
+
+    const result = run(['verify', 'typo', '--workspace', ws], ws);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toMatch(
+      /^Warning: watch\.globs matched none of the project's files.*scratch file was created only for this test.*\n\nPASS /m,
+    );
+  });
+
+  it('carries the warning in the JSON warnings array', () => {
+    const ws = project('srcc/**/*.ts');
+    onTestFinished(() => {
+      rmSync(ws, { recursive: true, force: true });
+    });
+
+    const result = run(
+      ['verify', 'typo', '--workspace', ws, '--format', 'json'],
+      ws,
+    );
+
+    const report = JSON.parse(result.stdout) as Report;
+    expect(report.ok).toBe(true);
+    expect(report.warnings).toEqual([
+      {
+        id: 'typo',
+        warning: expect.stringContaining(
+          'scratch file was created only for this test',
+        ) as string,
+      },
+    ]);
+  });
+
+  it('does not warn when the globs match a file', () => {
+    const ws = project('src/**/*.ts');
+    onTestFinished(() => {
+      rmSync(ws, { recursive: true, force: true });
+    });
+
+    const result = run(
+      ['verify', 'typo', '--workspace', ws, '--format', 'json'],
+      ws,
+    );
+
+    const report = JSON.parse(result.stdout) as Report;
+    expect(report.ok).toBe(true);
+    expect(report.warnings).toEqual([]);
+  });
+
+  // A literal path in a missing directory: the trigger's write throws ENOENT.
+  it.each(['text', 'json'])(
+    'keeps the warning when verify ends in an unexpected error (%s)',
+    (format) => {
+      const ws = project('config/app.json');
+      onTestFinished(() => {
+        rmSync(ws, { recursive: true, force: true });
+      });
+
+      const result = run(['verify', '--workspace', ws, '--format', format], ws);
+
+      expect(result.exitCode).toBe(1);
+      const warning =
+        "watch.globs matched none of the project's files when verify started. Check watch.globs, watch.ignore and watch.cwd.";
+      if (format === 'text') {
+        expect(result.stderr).toContain(`Warning: ${warning}\nError: ENOENT`);
+      } else {
+        const report = JSON.parse(result.stdout) as Report & { error: string };
+        expect(report.error).toContain('ENOENT');
+        expect(report.warnings).toEqual([{ id: 'typo', warning }]);
+      }
+    },
+  );
+
+  it('names the resolved monitor when the daemon fails to boot', () => {
+    const ws = project('srcc/**/*.ts');
+    onTestFinished(() => {
+      rmSync(ws, { recursive: true, force: true });
+    });
+    // Preloaded into every node process: exits only the `daemon run` child.
+    const preload = path.join(ws, 'fail-daemon.cjs');
+    writeFileSync(
+      preload,
+      "if (process.argv.includes('daemon')) process.exit(1);\n",
+      'utf-8',
+    );
+    vi.stubEnv('NODE_OPTIONS', `--require ${JSON.stringify(preload)}`);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const result = run(['verify', '--workspace', ws, '--format', 'json'], ws);
+
+    const report = JSON.parse(result.stdout) as Report & { monitorId: string };
+    expect(report.monitorId).toBe('typo');
+    expect(report.warnings.map((w) => w.id)).toEqual(['typo']);
+  });
 });

@@ -65,6 +65,7 @@ interface Checks {
   monitorTest: string[];
   monitorTestText: string;
   doctor: string | undefined;
+  verdict: string;
 }
 
 /** What each authoring check says about the monitor `incoming`. */
@@ -79,7 +80,8 @@ function check(p: ReturnType<typeof project>): Checks {
   );
   const text = p.run('monitor', 'test', '.claude/monitors/incoming');
   const doctor = p.run('doctor', '--format', 'json');
-  for (const result of [validate, test, text, doctor]) {
+  const doctorText = p.run('doctor');
+  for (const result of [validate, test, text, doctor, doctorText]) {
     expect(result.status, result.stdout + result.stderr).toBe(0);
   }
   const validated = JSON.parse(validate.stdout) as {
@@ -94,6 +96,7 @@ function check(p: ReturnType<typeof project>): Checks {
     monitorTest: tested.warnings ?? [],
     monitorTestText: text.stderr,
     doctor: diagnosed.checks.find((c) => c.name === 'monitor:incoming')?.detail,
+    verdict: doctorText.stdout.trimEnd().split('\n').at(-1) ?? '',
   };
 }
 
@@ -119,6 +122,7 @@ function expectWarning(checks: Checks, text: string): void {
   expect(checks.monitorTestText).toContain('Warning: watch.paths');
   expect(checks.doctor).toContain('Warning: watch.paths');
   expect(checks.doctor).toContain(text);
+  expect(checks.verdict).toMatch(/may never fire: incoming \(paths /);
 }
 
 // Each case spawns the CLI several times.

@@ -189,7 +189,7 @@ describe('Codex workspace hook trust', () => {
           },
         }),
       );
-      expect(checkCodexHooks(root, home).status).toBe('skip');
+      expect(checkCodexHooks(root, home).status).toBe('warn');
       writeFileSync(
         path.join(root, '.codex', 'hooks.json'),
         JSON.stringify({
@@ -207,7 +207,7 @@ describe('Codex workspace hook trust', () => {
           },
         }),
       );
-      expect(checkCodexHooks(root, home).status).toBe('skip');
+      expect(checkCodexHooks(root, home).status).toBe('warn');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1216,7 +1216,7 @@ describe('Codex workspace hook trust', () => {
         path.join(gitdir, 'gitdir'),
         path.join(root, 'other', '.git'),
       );
-      expect(checkCodexHooks(workspace, home).status).toBe('skip');
+      expect(checkCodexHooks(workspace, home).status).toBe('warn');
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

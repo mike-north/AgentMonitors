@@ -13,6 +13,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { decodeToon } from '../toon-format.js';
 
 const CLI = path.resolve(import.meta.dirname, '../../dist/index.cjs');
 
@@ -254,7 +255,7 @@ describe('a file-fingerprint monitor that matches no files', () => {
     const check = (name: string) => checks.find((c) => c.name === name);
     expect(check('monitor:matching')?.status).toBe('pass');
     expect(check('monitor:empty')).toMatchObject({
-      status: 'idle',
+      status: 'warn',
       detail: expect.stringMatching(/^Warning: .*match no files/) as string,
     });
     expect(doctor.status).toBe(0);
@@ -268,7 +269,7 @@ describe('a file-fingerprint monitor that matches no files', () => {
     const { checks } = JSON.parse(doctor.stdout) as Doctor;
 
     expect(checks.find((c) => c.name === 'monitor:empty')).toMatchObject({
-      status: 'idle',
+      status: 'warn',
       detail: expect.stringMatching(
         /^Warning: .*match no files.*pending first observation/,
       ) as string,
@@ -303,5 +304,59 @@ describe('the not-enabled notice', () => {
 
     expect(result.status).toBe(0);
     expect(result.stderr).not.toContain('--enable-only');
+  });
+});
+
+describe('scan reports the warnings validate reports (#905)', () => {
+  interface Warned {
+    warnings: { id: string; warning: string }[];
+  }
+
+  it('matches validate in every format for zero-match globs and shell-syntax argv', () => {
+    const p = project();
+    p.add('typo', globs('srcc/**/*.ts'));
+    p.add('shell', `type: command-poll\n  command: ['git status --porcelain']`);
+    p.add('scaffold', `type: command-poll\n  command: ['ls']`);
+
+    const validate = JSON.parse(
+      p.run('validate', '.claude/monitors', '--format', 'json').stdout,
+    ) as Warned;
+    const scan = p.run('scan', '.claude/monitors', '--format', 'json');
+
+    expect(validate.warnings.map((w) => w.id).sort()).toEqual([
+      'scaffold',
+      'shell',
+      'typo',
+    ]);
+    expect(validate.warnings.find((w) => w.id === 'typo')?.warning).toContain(
+      'watch.globs match no files',
+    );
+    expect(validate.warnings.find((w) => w.id === 'shell')?.warning).toContain(
+      'looks like shell syntax',
+    );
+    expect(scan.status).toBe(0);
+    expect((JSON.parse(scan.stdout) as Warned).warnings).toEqual(
+      validate.warnings,
+    );
+
+    const text = p.run('scan', '.claude/monitors', '--format', 'text').stdout;
+    const toon = p.run('scan', '.claude/monitors', '--format', 'toon').stdout;
+    const decoded = decodeToon(toon) as Warned;
+    expect(decoded.warnings).toEqual(validate.warnings);
+    for (const { id, warning } of validate.warnings) {
+      expect(text).toContain(`  ${id}: ${warning}`);
+    }
+  });
+
+  it('prints text warnings when no monitor parsed', () => {
+    const p = project();
+    writeFileSync(path.join(p.monitors, 'MONITOR.md'), 'x', 'utf-8');
+    writeFileSync(path.join(p.monitors, 'notes.md'), 'x', 'utf-8');
+
+    const scan = p.run('scan', '.claude/monitors', '--format', 'text');
+
+    expect(scan.status).toBe(1);
+    expect(scan.stdout).toContain('1 file(s) failed validation');
+    expect(scan.stdout).toContain('Warnings:\n  MONITOR.md: ');
   });
 });

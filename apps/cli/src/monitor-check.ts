@@ -16,6 +16,11 @@ import {
 import { hasFileFingerprintMatches } from '@agentmonitors/source-file-fingerprint';
 import { hasIncomingChangesMatches } from '@agentmonitors/source-incoming-changes';
 import { registerCoreSources } from './sources.js';
+import {
+  COMMAND_POLL_SCAFFOLD_WARNING,
+  isUntouchedCommandPollDefault,
+} from './commands/scaffold-defaults.js';
+import { commandPollArgvWarning } from './commands/command-argv-warning.js';
 
 const MONITOR_FILE_NAME = 'MONITOR.md';
 
@@ -245,6 +250,39 @@ export async function watchTargetWarning(
     // An unreadable match is not evidence of an empty one; the tick reports it.
     return undefined;
   }
+}
+
+/**
+ * Every advisory `validate` and `scan` report for a checked tree. Warnings mark
+ * no monitor invalid and do not change an exit code. `workspacePath` is
+ * undefined for user-level monitors, which have no one project to resolve globs
+ * against.
+ */
+export async function collectMonitorWarnings(
+  result: MonitorCheckResult,
+  workspacePath: string | undefined,
+): Promise<MonitorCheckResult['warnings']> {
+  const warnings = [...result.warnings];
+  for (const { monitor } of result.monitors) {
+    const { watch } = monitor.frontmatter;
+    if (watch.type !== 'command-poll') continue;
+    // A scaffold left at the `init` default watches the wrong thing for any
+    // other intent (issue #388).
+    if (isUntouchedCommandPollDefault(watch['command'])) {
+      warnings.push({ id: monitor.id, warning: COMMAND_POLL_SCAFFOLD_WARNING });
+    }
+    const argvWarning = commandPollArgvWarning(watch['command']);
+    if (argvWarning) {
+      warnings.push({ id: monitor.id, warning: argvWarning });
+    }
+  }
+  for (const [id, warning] of await findWatchTargetWarnings(
+    result.monitors,
+    workspacePath,
+  )) {
+    warnings.push({ id, warning });
+  }
+  return warnings;
 }
 
 /**
