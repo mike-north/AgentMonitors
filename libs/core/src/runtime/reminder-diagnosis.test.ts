@@ -36,7 +36,9 @@ describe('diagnoseReminderSuppression', () => {
     expect(finding?.message).toContain(
       'fresh unclaimed normal event will trigger',
     );
-    expect(finding?.message).toContain('agentmonitors events ack --session s1');
+    expect(finding?.message).toContain(
+      'agentmonitors events ack --session s1 --event-ids <ids>',
+    );
   });
 
   // Regression (PR #445 review round 10, issue #300): a row LEASED by an

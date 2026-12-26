@@ -1073,6 +1073,27 @@ last acquisition plus the effective cadence. Sources with `watch()` pace their o
 pulls (§2.3) and are not limited. Covered by `monitor-cadence.test.ts` and
 `apps/cli/src/commands/daemon-lifecycle.integration.test.ts`.
 
+#### Independent evaluation (_current_)
+
+A monitor that waits on its source **MUST NOT** hold up the others (issue #884):
+
+- One tick evaluates up to eight monitors at the same time, and starts the next as each one ends. The
+  limit bounds the commands and requests that a tick starts together. `evaluatedMonitors` and the other
+  result lists keep definition order, whichever source answers first.
+- Each evaluation reads the clock when it starts, so a monitor that waited for a slot is not checked
+  against an old time.
+- Events are exposed to sessions when their own monitor's evaluation ends, not when the tick ends.
+- Ticks can overlap (§10.2). A later tick **MUST NOT** call a source whose previous call in the same
+  process has not returned. It still checks that monitor's held work: a debounce deadline or rollup
+  window that comes due during the call is flushed on time (§2.6). The exception is a rollup window in
+  the minute the call began: the call's own result decides that window, so it is part of the
+  delivery (§4.4). A result that returns after a later minute fired does not reopen that minute. A forced tick (§10.1) does not
+  release a debounce batch early while the call is open.
+
+For example, two commands hang until their 30-second timeout beside a `* * * * *` monitor. The cron
+monitor runs in every minute. If eight or more monitors hang at once, a monitor behind them waits for a
+free slot or for the next tick, and can miss a cron minute or rollup window that closes first. Verified by `runtime/independent-admission.test.ts`.
+
 #### Clock steps back (_current_)
 
 Stored instants use the system clock, which can step back: a time server corrects a fast clock, or a
@@ -1371,6 +1392,10 @@ matches. The flush needs no new observation and no successful source recovery.
   (§2.7). A hold beside retained work is always newer than it, so flushing the hold first would
   reorder events. A terminal retry therefore keeps its monitor's held work held until the retry
   is re-armed.
+
+The same applies while the source has not answered: a later tick flushes held work that comes due during
+an open `observe()` call (§2.1). When that call returns, its observations are newer than the flushed
+batch and start a new hold.
 
 Not covered: continuous watchers (§2.3) do not run a tick-time `observe()`, and the cadence of
 retrying a failing source is unchanged.
@@ -1737,6 +1762,48 @@ This holds with one daemon per workspace and with one per user
 - A project that is not enabled starts no daemon, and disabling a project stops its user-level monitors
   on the next tick while its project monitors are unaffected.
 - A user-level monitor that becomes invalid while holding a debounced change delivers it once repaired.
+
+### 2.10 First baseline at session start (_current_)
+
+A monitor's first observation records its **baseline**: what later observations are compared with.
+A change made before that observation is part of the baseline and is never reported. A change made
+after `session start` returns **MUST NOT** be lost this way, including when the same command booted
+the daemon.
+
+For Claude Code, after registering the session (and writing any recap), `session start` asks the
+daemon which persistent monitors of its workspace still have no baseline (`baselines.pending`,
+§10.5) and returns when none remain. The wait is bounded at **5 seconds**, in addition to any
+daemon-start wait (§10.2), and never changes the command's stdout or exit status.
+
+- A baseline is recorded once any usable result has been admitted for the monitor in this workspace,
+  even one that returned no observations. A result that reports a failed run
+  ([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current)) is not usable,
+  but a failure after a usable result keeps the earlier baseline. A baseline stored by an earlier daemon counts: it
+  predates this session, so the command does not wait.
+- A monitor without a baseline whose latest recorded attempt is `errored` is not waited for. Stderr names it and says
+  that its first observation failed. A monitor whose source is not registered is never observed and
+  is not named; validation reports it.
+- When the bound is hit, stderr names the monitors whose baselines are still being taken. A daemon
+  that does not answer within the bound is reported the same way, without names.
+- Only a timed-out request is asked again. A daemon that is unreachable, or answers with an error,
+  ends the wait at once, and stderr says which.
+- A daemon that does not observe this workspace ends the wait, and stderr says so. Workspace paths
+  are compared by filesystem identity, so a symlinked spelling matches.
+- Every such notice says not to edit watched files yet.
+
+The guarantee does **not** cover:
+
+- a `cron` cadence, which observes only in a matching minute;
+- a watch source that pushes batches (`watchMode` other than `pull`), which yields when it chooses;
+- a monitor whose definition changed after its baseline was taken, where the source may
+  re-baseline on its next observation;
+- a monitor or ephemeral monitor added after the session started;
+- a daemon that does not observe this workspace, or predates `baselines.pending`;
+- Codex registration (`hook session-start --host codex`), whose host deadline cannot cover the wait.
+
+Verified: `libs/core/src/runtime/service.ts` (`pendingBaselines`) and
+`apps/cli/src/baseline-wait.ts`; proven by `libs/core/src/runtime/pending-baselines.test.ts` and
+`apps/cli/src/commands/session-start-baseline.integration.test.ts`.
 
 ### 2.6 Source-neutral external event contract
 
@@ -2302,7 +2369,10 @@ three clocks especially visible:
 
 2. **Window evaluation.** On each runtime tick the runtime evaluates the monitor's `window` cron
    expression against the current time using the configured `timezone` (defaulting to `UTC`). The
-   window fires at most once per minute (same guard as the schedule source, §2.2). If the window
+   window fires at most once per minute (same guard as the schedule source, §2.2). Only the last fired
+   minute is stored, so there is one exception for windows in adjacent minutes: a slow poll that began in
+   an earlier minute and returns after a later one fired is delivered at once, even if its own minute had
+   already fired. No event is lost or repeated. If the window
    matches and the accumulated batch is non-empty, the batch is flushed as a single composite
    emission and the accumulation state is cleared. The window marker, pending-batch removal,
    materialized events, and retry-outbox admission commit in one immediate transaction. A state or
@@ -3385,7 +3455,9 @@ The hook state **MUST** include: `sessionId`, `updatedAt` (ISO 8601 string), unr
 `latestHighTitles` contains the titles of up to the 5 most recent eligible high-urgency events.
 
 Closing or ending a session writes its file a last time. After that, the runtime **MUST NOT**
-recreate the removed directory of a dormant session (issue #852). Dormant covers both an ended and
+recreate the removed directory of a dormant session (issue #852), even if the directory is removed
+while the runtime is refreshing it. A dormant session's file is rewritten only when more than
+`updatedAt` would change. Dormant covers both an ended and
 an inactive session; once activity makes it active again, the next write recreates the file. A daemon
 that guarantees this reports `keepsRemovedHookState: true` in its `ping` reply.
 
@@ -3465,7 +3537,7 @@ For a poll with a recorded acquisition time, the age window starts when `observe
 
 An acquisition at 12:00:05.123 is eligible at 12:00:20.123, not 12:00:20.122. `poll-admission.test.ts` checks this boundary for two recipients after reopening; `delivery-clock.test.ts` covers the legacy boundary and the shared decision surfaces.
 
-Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, `diffText`, `currentValue`, and `currentValueTruncated`. The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
+Each element of the `events` array is a `DeliveryEventSummary` which carries: `eventId`, `monitorId`, `title`, `summary`, `objectDetail` (optional), `urgency`, `createdAt` (ISO-8601 string), `body`, `diffText`, `currentValue`, `currentValueTruncated`, and `newerEvent` (optional, [§9.5](#95-a-delivered-event-that-is-not-its-objects-latest-current)). The `body` field is the raw monitor body-instructions (`MonitorEventRecord.body`, set from `observation.body ?? monitor.instructions`). It carries what the agent should **do** when the monitor fires, so a delivery transport (e.g. hook, MCP channel) can surface the instructions, not just the title/summary. `summary` is the **recipient-visible** field (§1.1.8): the per-recipient Interpret digest when one was produced, otherwise the deterministic `MonitorEventRecord.summary` → `body` → `title` fallback chain — a digest is a prose reading of the change and is not guaranteed to name which object it is about. `objectDetail` is the **deterministic**, never-digest-replaced per-object detail (`MonitorEventRecord.summary`); a transport rendering per-object identity (e.g. `buildEventBlock`'s detail line, §5.4) MUST prefer it over `summary`, since `summary` can carry no object identity at all for a multi-object `prose` monitor. `objectDetail` is optional only so a hand-constructed `DeliveryEventSummary` (e.g. a test) may omit it; the runtime always populates it for a real delivery. The optional `diffText` field is the change summary — what actually changed at the observed source — and is **recipient-specific**: it is `session_event_state.diff_text`, the diff THIS recipient's own baseline cursor produces against the shared observation, not necessarily the shared latest-snapshot delta. The shared `MonitorEventRecord.diffText` is used only as a legacy fallback when a pre-G10 row's per-recipient column is `null`. `diffText` is absent when the event carried no diff at all (neither the per-recipient nor the shared value is present); a transport that surfaces it MUST bound it, since a raw diff can be arbitrarily large (issue #436).
 
 **New value when there is no diff (_current_, issue #856).** The first change after a source
 baseline has no earlier runtime snapshot, so it carries no `diffText`. For a `high`-urgency event
@@ -3663,6 +3735,38 @@ advances the post schedule (§7.2) while leaving acknowledgement state intact. T
 with a monotonic cursor. The compiled recap regressions in
 `apps/cli/src/commands/post.integration.test.ts` exercise both limits.
 
+### 9.5 A delivered event that is not its object's latest (_current_)
+
+A `high` event is delivered once it settles even when a later event exists for the same object: a
+later routine change must not hide an escalation. On its own that delivery reads as the current
+state, so an agent could be told `File deleted` about a file that is back (issue #883).
+
+Every event in a claim's `events`, for every lifecycle and in the settled-high preview, **MUST** carry
+`newerEvent` when the session has a later event for the same `(monitorId, objectKey, workspacePath)`.
+It names the newest such event: its `eventId`, and its `summary` (or title) as one line of at most 200
+UTF-16 code units. "Later" is the stable event order: `createdAt`, then materialization order. The
+newer event counts whatever its urgency and whether it is pending, claimed or acknowledged. An event
+the recipient's Interpret gate suppressed (§1.1.8) does not count. An event that
+is its object's latest carries no `newerEvent`. Neither does an event stored without an object key, or
+under its monitor's own id, which is what the runtime stores when a source gives no `objectKey`: such
+events may be about unrelated things.
+
+The field is a pointer, not a delivery. The newer event **MUST** keep its own urgency and delivery
+state and is delivered at its own lifecycle point. Selection, claims, cursors and diffs are unchanged.
+The claim's `message` names the newer event beside the older one. A transport that renders `events`
+**MUST** render the note with its event ([006 §4.2.1](./006-agent-integration.md)). The number of
+statements a preview runs still does not grow with the backlog.
+
+For example, a `normal..high` file monitor sees `notes.md` deleted, then recreated three seconds
+later. After the settle window the agent receives the deletion with
+`Not the latest: a newer change to the same object is recorded: File created: notes.md`, and the
+creation arrives in the next normal reminder.
+
+Verified: `libs/core/src/runtime/newer-event-note.test.ts` covers both baseline strategies, already
+acknowledged and Interpret-suppressed newer events, equal times, other objects, monitors and
+sessions, sessions without a workspace, sources without object keys, and bounding.
+`apps/cli/src/delivery-event-render.test.ts` covers the rendered line.
+
 ## 10. Daemon and IPC
 
 The CLI exposes two operational modes for the runtime:
@@ -3675,7 +3779,7 @@ In `text` format the command prints `Evaluated N monitor(s), emitted M event(s).
 
 _Current:_ `daemon once --force` passes `{ force: true }` to `runtime.tick()` (`RuntimeTickOptions`, issue #801). A forced tick treats every monitor's cadence (§2.1) as due — an interval that has not elapsed and a cron window that has not opened are both ignored — and releases each evaluated monitor's held debounce batch (§4.1), including observations the same tick adds or a retained poll result it resumes, instead of holding it until `dueAt`; a watched monitor's held batch is released by the same tick's deadline check. It changes nothing else: the acquisition is still reserved and recorded, so the next unforced tick waits a full interval from the forced one (for cron cadence, the current minute's window counts as consumed); a source dispatch still in flight in another process is not overlapped, and that monitor is reported as skipped with its held batch left to its own deadline; rollup windows (§4.4) and throttle suppression keep their own timing; and held work is not released for a monitor whose config is rejected or whose observe() fails. `daemon run` never forces.
 
-Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs a `createRuntime()` directly and calls `runtime.tick()`; `apps/cli/src/commands/daemon.ts` — `once` subcommand and the `appendErroredLines()` helper; `apps/cli/src/commands/cli.integration.test.ts` — `describe('daemon once error visibility (issue #117)')`.
+Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs a `createRuntime()` directly and calls `runtime.tick()`; `apps/cli/src/commands/daemon.ts` — `once` subcommand; `apps/cli/src/tick-summary.ts` — `appendErroredLines()`; `apps/cli/src/commands/cli.integration.test.ts` — `describe('daemon once error visibility (issue #117)')`.
 
 ### 10.2 `daemon run` — continuous loop + Unix socket server
 
@@ -3684,7 +3788,12 @@ Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs 
 1. Creates a local `AgentMonitorRuntime`
 2. Starts a Unix domain socket server via `createDaemonServer()` — the socket, its directory, and the startup-lock directory are owner-only ([§3.1](#31-local-data-permission-model--the-local-trust-boundary-current))
 3. Enters a `while (!stopping)` tick loop, calling `runtime.tick()` on each iteration
-4. Sleeps for `--poll-ms` milliseconds (default `30000`) between ticks using a cancellable timer
+4. Sleeps for `--poll-ms` milliseconds (default `30000`) between ticks using a cancellable timer. The
+   sleep starts when the tick ends, or after a grace period if a slow source keeps the tick open. The
+   grace period equals the poll interval, but is at least 1 second and at most 5 seconds. The open tick
+   finishes on its own and is logged then. At the default interval, ticks start at most about 35 seconds
+   apart, so a cron minute is not missed. Shutdown cancels open source calls and waits for open ticks.
+   Verified by `apps/cli/src/commands/daemon.test.ts`
 5. Handles `SIGINT` and `SIGTERM` to stop cleanly
 6. Refuses to start if the socket is already in use (another daemon is running)
 
@@ -3696,10 +3805,12 @@ closes, whatever is there by then, the daemon binds a short temporary name in th
 and renames it to the socket path, under the startup lock. An IPC `stop` closes the server at once; a
 signal closes it when the run loop ends. From that step, connections have 1 second to receive
 replies in flight (the reply to `stop` included) and are then destroyed, so a silent client cannot
-keep the process alive. A request still unanswered at that point ends without a reply. Verified by
+keep the process alive. A request still unanswered at that point ends without a reply, but it runs to
+completion: the daemon closes its database only after every admitted request has settled. Verified by
 `apps/cli/src/commands/daemon-socket-ownership.integration.test.ts` and the socket-ownership cases
 in `apps/cli/src/daemon-ipc.test.ts`. A socket value that reads as a non-negative number is a TCP
-port to Node, not a file: the daemon listens on the port and creates, renames and removes no file
+port to Node, not a file: the daemon listens on the port, on loopback (127.0.0.1) only because a port has
+no owner-only mode and the IPC has no authentication, and creates, renames and removes no file
 of that name.
 
 **Tick logging:** after each tick the loop logs a line when the tick emitted events **or** had one or more errored observations (§2.5); a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
@@ -3736,6 +3847,10 @@ and `describeIdleReap` in `apps/cli/src/reap-decision.test.ts`.
   socket without its working directory. In that case the reaper accepts the workspace match.
 - A channel-only exemption **never sets** the reaper's `hasSeenSession` flag — only an actually-open session does. `hasSeenSession` specifically gates the boot-grace window (`max(reapAfterMs, bootGraceMs)`); a channel can attach before any session has registered, and if it detaches cleanly before one ever does, the boot-grace window must still apply on the next reap check rather than falling through to the shorter post-session `reapAfterMs`.
 - The reaper reads the registry whenever reaping is enabled, including while sessions are active, to retain observed channel evidence for the subsequent idle period. It skips the scan when reaping is disabled (`--reap-after-ms 0`). The pure `shouldReap` decision ([`apps/cli/src/reap-decision.ts`](../../apps/cli/src/reap-decision.ts)) receives both attachment and the protection deadline. `apps/cli/src/commands/daemon-reaper-lease.integration.test.ts` covers the daemon lifetime behavior.
+
+**Default workspace (_current_, issue #903):** a manual command with no explicit workspace finds it
+from the current directory as [005 §1](./005-cli-reference.md#default-workspace-_current_-issue-903)
+states. The `status` reply carries the `workspacePath` the daemon observes for.
 
 **Per-workspace isolation:** socket and db paths are derived from the workspace path via `workspacePaths()` in `apps/cli/src/workspace-paths.ts`, which hashes `resolve(workspacePath)` (SHA-256, first 16 hex chars) under `<dataRoot>/agentmonitors/workspaces/<hash>/`, where `<dataRoot>` is `XDG_DATA_HOME` when set and not empty, else `~/.local/share` (_current_, issue #872: the XDG Base Directory specification treats an empty value as unset). Two sessions in the same repo share one daemon; two distinct repos get isolated daemons. This applies **regardless of how the daemon was started**: both `session start`'s lazy boot and a _directly_-invoked `agentmonitors daemon run`/`daemon once` — with no `--socket`/`AGENTMONITORS_DB`/`AGENTMONITORS_SOCKET` overrides — resolve to the same per-workspace paths for an enabled workspace (`resolveWorkspaceDbPath()` in `apps/cli/src/workspace-db-path.ts`, and the equivalent socket fallback in `resolveManualDaemonSocketPath()`). Prior to issue #335, only the lazy-boot path applied this convention; a directly-invoked `daemon run` (the Getting Started guide's own documented usage) silently bound to the bare global default instead, so `doctor` — which always assumed the per-workspace convention — read an empty, unrelated database and disagreed with `session list`/`daemon status` about whether a lead session existed, despite all three describing the exact same live daemon.
 
@@ -3811,7 +3926,8 @@ The session stays active until the inactivity reap (§6.2) makes it dormant. Rec
 later compatible daemon would need a version-safe pending-end store; that is not built.
 
 `session start` starts the workspace's configured endpoint, as before, then opens the session with
-its registration time (§6.1). A delivery hook (`hook deliver`) restarts a daemon **only** for a
+its registration time (§6.1), and for Claude Code then waits, within a bound, for first baselines
+(§2.10). A delivery hook (`hook deliver`) restarts a daemon **only** for a
 workspace on its derived default socket and database with no `--socket`, `AGENTMONITORS_SOCKET` or
 `AGENTMONITORS_DB` override; the replacement reuses the database, so unread events and source state
 survive. If the session row is missing after a restart (its SessionStart could not register), the
@@ -3855,7 +3971,7 @@ If the persisted `reap-after-ms` is outside the CLI's accepted integer range, la
 
 **Quick-exit when not enabled:** if `.claude/agentmonitors.local.md` is absent or has `enabled` unset/`false`, `session start` returns without opening a session or spawning a daemon — except it is not silent when the project already has monitor definitions sitting unwatched: see the "Monitors-found-but-disabled advisory" bullet in [006 §5.6](./006-agent-integration.md) for the one-line `additionalContext` advisory that case emits (issue #269). A project with no monitor definitions at all stays fully silent, unchanged.
 
-Verified: `apps/cli/src/commands/daemon.ts` — `runLoop()`; `run`/`once` subcommands (both now resolve db/socket via the shared per-workspace helpers, issue #335); `apps/cli/src/detached-spawn.ts` — `spawnDetachedDaemon()`; `apps/cli/src/workspace-paths.ts` — `workspacePaths()`; `apps/cli/src/workspace-db-path.ts` — `resolveWorkspaceDbPath()`; `apps/cli/src/manual-daemon.ts` — `resolveManualDaemonSocketPath()`; `apps/cli/src/local-state.ts` — `readLocalState()`/`writeLocalState()`.
+Verified: `apps/cli/src/commands/daemon.ts` — `runLoop()` (socket, signals and exit reason) over `apps/cli/src/workspace-host.ts` — `WorkspaceHost` (watchers, ticks and idle check); `run`/`once` subcommands (both now resolve db/socket via the shared per-workspace helpers, issue #335); `apps/cli/src/detached-spawn.ts` — `spawnDetachedDaemon()`; `apps/cli/src/workspace-paths.ts` — `workspacePaths()`; `apps/cli/src/workspace-db-path.ts` — `resolveWorkspaceDbPath()`; `apps/cli/src/manual-daemon.ts` — `resolveManualDaemonSocketPath()`; `apps/cli/src/local-state.ts` — `readLocalState()`/`writeLocalState()`.
 
 ### 10.3 Socket path resolution
 
@@ -4003,6 +4119,7 @@ The daemon socket exposes the following commands from the method table:
 | `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`, or an error for an unknown session |
 | `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                                          |
 | `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                                     |
+| `baselines.pending`              | Monitors still without a first baseline (§2.10): `{ pending, failed }`, or `null` for another workspace                           |
 | `verify.timing`                  | Returns the serving daemon's effective monitor interval and configured wake interval for workspace verification                   |
 | `daemon.tick`                    | Runs one tick on the specified monitors directory                                                                                 |
 | `verifyArtifacts.register`       | Registers exact ownership of a verify scratch artifact before it is created (§2.8); returns `VerifyArtifactRecord`                |
@@ -4245,8 +4362,18 @@ with the daemon connection error.
 > and every worktree a host opens gets its own daemon, and idle reaping is the only thing that stops
 > them piling up. Reaping then stops monitoring that a person still relies on (issue #808).
 >
-> **Depends on** [§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget) (Refs #396):
-> workspace detach below needs host-process liveness, so this lands after it.
+> **Built in steps.** The order is in the [roadmap](./roadmap.md) under G23. _Current:_ everything one
+> workspace owns in a daemon (database, command journal, watchers, tick loop, Codex delivery and idle
+> clock) is one unit, `WorkspaceHost` (`apps/cli/src/workspace-host.ts`), and several can run in one
+> process: a stuck observation in one does not delay another's tick, and one can close its database
+> and later reopen it while the others run. Verified by
+> `apps/cli/src/workspace-host.integration.test.ts`. `daemon run` still hosts exactly one.
+>
+> **Does not wait for a verified host surface** (#831). Detach counts the sessions the idle reaper
+> counts today: until a surface is verified ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)),
+> inactivity retirement ([§6.2](#62-inactivity-retirement-for-unverifiable-sessions-current)) is what
+> ends an unverifiable session, and with it the workspace's attachment. A verified surface later
+> makes detach more exact without changing its rule.
 
 **Property.** At most one daemon runs for each user and data root ([§10.2](#102-daemon-run--continuous-loop--unix-socket-server))
 at any time, however many repositories, worktrees and sessions are open. Daemons never accumulate.
@@ -4336,7 +4463,8 @@ previous minor release.
   [§10.2](#102-daemon-run--continuous-loop--unix-socket-server).
 - Idle handling moves down to the workspace. A workspace stays attached and ticking while it has a
   live session ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)), a session whose
-  liveness is unknown, such as a headless `session open`, or a live channel lease. It detaches,
+  liveness is unknown, such as a headless `session open`, until inactivity retires it
+  ([§6.2](#62-inactivity-retirement-for-unverifiable-sessions-current)), or a live channel lease. It detaches,
   stopping its ticks and closing its database, `reapAfterMs` after the last of those ends. Detaching
   logs the workspace, the time and the reason. A later request reattaches it, and each source resumes
   from its own durable state. A workspace's command journal is swept when it attaches
@@ -4510,6 +4638,10 @@ restart makes both events available through `events list --unread`. Acknowledgin
 session's projections.
 
 Verified by `cli.integration.test.ts` — "catches up on events emitted while dormant after a daemon restart".
+
+Enabling a workspace changes which database it uses. Events and session projections recorded before
+that stay in the shared database and are not migrated; `init` reports them and how to read them
+([005 §2](./005-cli-reference.md#bootstrap-form-init)).
 
 ## 13. Example Flows
 

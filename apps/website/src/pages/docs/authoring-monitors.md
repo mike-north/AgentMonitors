@@ -316,6 +316,14 @@ watch:
   branch: main                  # optional — defaults to HEAD (whatever is checked out)
 ```
 
+- `paths` are Git pathspecs relative to `cwd`; start one with `:/` for the repository root.
+- `branch` takes any revision naming a commit: a local branch, a remote-tracking branch such as
+  `origin/main` (which moves only when you fetch), a tag or a SHA.
+- `cwd` defaults to the directory the observing process (the daemon, or `monitor test`) was started
+  in, normally the project root.
+
+`validate`, `monitor test` and `doctor` warn when `paths` matches no tracked file.
+
 `incoming-changes` is not a remote-ahead detector. It observes the local git graph after the branch
 in this workspace advances. If you need to know that a remote branch has new commits before a fetch
 or pull, use the [`command-poll` upstream branch recipe](#watch-an-upstream-branch).

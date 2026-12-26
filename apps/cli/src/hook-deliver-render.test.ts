@@ -100,7 +100,9 @@ describe('renderHookDelivery', () => {
     // Self-sufficient, actionable next steps with the real session id (issue
     // #438) — including the acknowledge step (issue #434).
     expect(ctx).toContain('agentmonitors events list --session s1 --unread');
-    expect(ctx).toContain('agentmonitors events ack --session s1');
+    expect(ctx).toContain(
+      'agentmonitors events ack --session s1 --event-ids <ids>',
+    );
     // No reference to the legacy `inbox` model anywhere in delivered text.
     expect(ctx).not.toContain('inbox');
     // Reminder only — no body-injection block markers leak in.
@@ -126,7 +128,9 @@ describe('renderHookDelivery', () => {
     const ctx = out?.hookSpecificOutput.additionalContext ?? '';
     expect(ctx.trim()).not.toBe('');
     expect(ctx).toContain('AgentMon: Monitored changes are pending.');
-    expect(ctx).toContain('agentmonitors events ack --session s1');
+    expect(ctx).toContain(
+      'agentmonitors events ack --session s1 --event-ids <ids>',
+    );
     expect(ctx).not.toContain('inbox');
     expect(ctx).not.toContain('### ');
   });
@@ -150,7 +154,7 @@ describe('renderHookDelivery', () => {
       "agentmonitors events list --session s1 --socket '/tmp/agentmon-real.sock' --unread",
     );
     expect(ctx).toContain(
-      "agentmonitors events ack --session s1 --socket '/tmp/agentmon-real.sock'",
+      "agentmonitors events ack --session s1 --socket '/tmp/agentmon-real.sock' --event-ids <ids>",
     );
   });
 
@@ -194,6 +198,30 @@ describe('renderHookDelivery', () => {
   // `claimDelivery` claims the coalesced normal rows alongside the surfaced
   // high events, so omitting this would claim-but-never-render them (006
   // §5.5).
+  it('keeps the newer-event note when an oversized detail is cut (issue #883)', () => {
+    const claim = makeClaim();
+    const [event] = claim.events;
+    if (!event) throw new Error('expected an event');
+    const long = 'x'.repeat(12_000);
+    const out = renderHookDelivery(
+      {
+        ...claim,
+        events: [
+          {
+            ...event,
+            summary: long,
+            objectDetail: long,
+            newerEvent: { eventId: 'e2', summary: 'File created: notes.md' },
+          },
+        ],
+      },
+      'PreToolUse',
+    );
+    const context = out?.hookSpecificOutput.additionalContext ?? '';
+    expect(context).toContain('[truncated');
+    expect(context).toContain('is recorded: File created: notes.md');
+  });
+
   it('appends the coalesced reminder footer, with this transport’s own ack action step, after the packed event block(s)', () => {
     const out = renderHookDelivery(
       makeClaim({
@@ -210,7 +238,9 @@ describe('renderHookDelivery', () => {
     // wording contract, 002 §9.2 / 006 §5.1.1) so the coalesced reminder is
     // self-sufficient and actionable, not a bare "changes are pending" line.
     expect(ctx).toContain('agentmonitors events list --session s1 --unread');
-    expect(ctx).toContain('agentmonitors events ack --session s1');
+    expect(ctx).toContain(
+      'agentmonitors events ack --session s1 --event-ids <ids>',
+    );
     // The footer comes AFTER the event block, not interleaved with it.
     expect(
       ctx.indexOf('Review the diff') <
@@ -249,7 +279,9 @@ describe('renderHookDelivery', () => {
     // `renderHookDelivery` reserves for it BEFORE packing the event block.
     expect(ctx).toContain('Monitored changes are pending.');
     // …including its ack action step, which is part of the reserved footer.
-    expect(ctx).toContain('agentmonitors events ack --session s1');
+    expect(ctx).toContain(
+      'agentmonitors events ack --session s1 --event-ids <ids>',
+    );
   });
 
   // (c.2 — issue #198, AC4) a post-compact recap claim carries events with

@@ -12085,7 +12085,8 @@ describe('hook deliver --debug diagnosis (issue #334)', () => {
           additionalContext:
             `AgentMon: Monitored changes are pending. ` +
             `Run \`agentmonitors events list --session ${sessionIdA ?? ''} --socket '${socket}' --unread\` to see them, ` +
-            `then \`agentmonitors events ack --session ${sessionIdA ?? ''} --socket '${socket}'\` once handled.`,
+            `then acknowledge only the ones you handled, using their comma-separated ids from that list: ` +
+            `\`agentmonitors events ack --session ${sessionIdA ?? ''} --socket '${socket}' --event-ids <ids>\`.`,
         },
       });
       // Only the debug run writes diagnosis — to stderr, never stdout.

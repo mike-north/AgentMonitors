@@ -1,10 +1,12 @@
 import type { Database as BetterSQLiteClient } from 'better-sqlite3';
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -96,6 +98,51 @@ describe('AgentMonitorRuntime', () => {
     await runtime.tick(monitors, root);
 
     expect(existsSync(ended.hookStatePath)).toBe(false);
+  });
+
+  it("does not recreate a dormant session's hook state removed during a refresh (#852)", () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ended-hook-race-'));
+    tempDirs.push(root);
+    const runtime = createRuntime(path.join(root, 'agentmonitors.db'), {
+      name: 'quiet-source',
+      scopeSchema: { type: 'object' },
+      observe: () => Promise.resolve({ observations: [] }),
+    });
+    const ended = runtime.openSession(
+      claudeCodeAdapter.createSessionInput({
+        hostSessionId: 'ended',
+        workspacePath: root,
+      }),
+    );
+    runtime.closeSession(ended.id);
+    const written = readFileSync(ended.hookStatePath, 'utf8');
+    // Nothing changed, so the refresh leaves the file, `updatedAt` included.
+    writeFileSync(
+      ended.hookStatePath,
+      written.replace(/"updatedAt": "[^"]*"/, '"updatedAt": "kept"'),
+    );
+    // Modes an earlier version left open are still tightened (002 §3.1).
+    chmodSync(ended.hookStatePath, 0o644);
+    chmodSync(path.dirname(ended.hookStatePath), 0o755);
+    runtime.refreshHookState(ended.id);
+    expect(readFileSync(ended.hookStatePath, 'utf8')).toContain('"kept"');
+    if (process.platform !== 'win32') {
+      expect(statSync(ended.hookStatePath).mode & 0o777).toBe(0o600);
+      expect(statSync(path.dirname(ended.hookStatePath)).mode & 0o777).toBe(
+        0o700,
+      );
+    }
+
+    // `verify` removes the directory in its own process, at any point here.
+    const materialize = claudeCodeAdapter.materializeHookState;
+    vi.spyOn(claudeCodeAdapter, 'materializeHookState').mockImplementationOnce(
+      (state) => {
+        rmSync(path.dirname(ended.hookStatePath), { recursive: true });
+        return materialize(state);
+      },
+    );
+    runtime.refreshHookState(ended.id);
+    expect(existsSync(path.dirname(ended.hookStatePath))).toBe(false);
   });
 
   it.each([

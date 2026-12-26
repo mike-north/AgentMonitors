@@ -260,6 +260,7 @@ content the hook path injects**, not a lesser summary. Two claim shapes render d
   ```text
   ### <monitor_id> (<urgency>)
   <title — the monitor's authored name, 002 §5.4>
+  <newer-event line, only when the event has `newerEvent`>
   <objectDetail — the source's per-object text, omitted when identical to the title OR the body>
   <digest — the recipient-visible summary (Interpret digest when produced), omitted when identical to the title, the body, OR the objectDetail line above>
 
@@ -268,6 +269,11 @@ content the hook path injects**, not a lesser summary. Two claim shapes render d
   Changes:
   <bounded diffText — the change summary>
   ```
+
+  When the event has `newerEvent` (002 §9.5), the block carries
+  `Not the latest: a newer change to the same object is recorded: <summary>` on one line, sanitized
+  like every other field. It comes directly after the title, so an oversized detail, digest or body
+  cannot push it out of a truncated block.
 
   When the event has `currentValue` instead of a diff (002 §9.1), the block ends with `New value:`
   and that value with **every line prefixed `| `**, so remote content cannot pass for an event
@@ -879,7 +885,7 @@ one transport's verb into the transport-neutral message put conflicting instruct
 surface. Each transport now appends its **own** action step, socket-scoped (PR #445 review, finding 4):
 
 ```text
-AgentMon: Monitored changes are pending. Run `agentmonitors events list --session <id> --socket <path> --unread` to see them, then `agentmonitors events ack --session <id> --socket <path>` once handled.
+AgentMon: Monitored changes are pending. Run `agentmonitors events list --session <id> --socket <path> --unread` to see them, then acknowledge only the ones you handled, using their comma-separated ids from that list: `agentmonitors events ack --session <id> --socket <path> --event-ids <ids>`.
 ```
 
 for the hook transport (`hook-deliver-render.ts`'s `buildHookReminderActionStep`), and
@@ -904,15 +910,18 @@ corrected wording sequences the two steps: list this session's unread events **f
 `agentmon_ack` naming exactly the `event_id` values of the ones actually handled — never the bare,
 no-argument form.
 
-Neither reminder action step scopes `--event-ids`/`event_ids` to a specific list in its own advertised
-recovery command: this claim only ever fires when EVERY unread event of its own urgency band is
-unclaimed (the guard in [002 §9.2](./002-runtime-delivery.md#92-normal-urgency)), so — unlike the
-per-batch instruction above — there is no narrower id list within the band the _runtime_ can supply
-up front; the channel step's corrected wording instead defers that scoping decision to the recipient,
-instructing it to inspect first and then ack only what it actually handled.
+**Both reminder action steps scope the acknowledgement to ids the recipient has listed (issue #910).**
+A reminder shows no events, so — unlike the per-batch instruction above — it has no rendered ids to
+name. It **MUST** instead tell the recipient to list first and then acknowledge only the ids it
+handled, and **MUST NOT** suggest a bare `events ack` or a no-argument `agentmon_ack`: either one also
+acknowledges events of other urgency bands and events that arrived after the listing. The hook step
+carries an unquoted `<ids>` placeholder as the command's last argument. Pasted unedited it is a shell
+syntax error, so the mistake acknowledges nothing.
 
 Verified by `apps/cli/src/delivery-text.integration.test.ts` (one runtime claim, both transports) and
-the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`.
+the renderer cases in `apps/cli/src/hook-deliver-render.test.ts`. The list-then-ack sequence is run
+through the built CLI, with an event arriving in between, by
+`apps/cli/src/commands/delivery-state.integration.test.ts`.
 
 ### 5.2 Behavior
 
@@ -1869,7 +1878,7 @@ normal-urgency event at UserPromptSubmit:
 [verified: live acceptance #hook-driven-run](../work-records/2026-11-29-codex-live-acceptance.md#hook-driven-run).
 In `--remote` mode the app-server daemon runs the hook commands with its own `PATH` (#700).
 `init --host codex` MUST print the exact setup step: accept the folder-trust prompt in the Codex
-TUI for the workspace so its project hooks can load, and tell the user to approve the individual hooks. `doctor` MUST detect missing trust for
+TUI for the workspace so its project hooks can load, and tell the user to approve the individual hooks with `/hooks` (the numbered next steps, [005 §2](./005-cli-reference.md#2-init--bootstrap-the-project-or-scaffold-a-monitor)). `doctor` MUST detect missing trust for
 installed workspace hooks. For each Codex session, `doctor` reports the current route separately from
 the target attachment mode: push is active-turn-only, verified idle threads need a fresh hook route,
 and without a usable hook the route is nothing delivering. For a shared-daemon session with a failed

@@ -16,6 +16,7 @@ import {
   waitForDetachedDaemonReady,
   waitForDetachIdentityProof,
 } from './daemon.js';
+import { tickGraceMs } from '../workspace-host.js';
 import { callDaemon, daemonAvailable } from '../daemon-ipc.js';
 import * as daemonIpc from '../daemon-ipc.js';
 import { daemonCommand } from './daemon.js';
@@ -167,6 +168,53 @@ it('logs the config diagnostic for an otherwise silent continuous tick', async (
     await callDaemon('stop', {}, { socketPath });
     await loop;
   }
+});
+
+/** One monitor that waits for its timeout keeps only its own tick open (002 §10.2, #884). */
+it('starts the next tick while an earlier one still waits for a slow source', async () => {
+  const root = tempDir();
+  const socketPath = path.join(root, 'daemon.sock');
+  const slow = Promise.withResolvers<undefined>();
+  const clean = {
+    evaluatedMonitors: [],
+    emittedEventIds: [],
+    erroredObservations: [],
+    skippedMonitors: [],
+  };
+  let ended = false;
+  const tick = vi
+    .spyOn(AgentMonitorRuntime.prototype, 'tick')
+    .mockResolvedValue(clean)
+    .mockImplementationOnce(async () => {
+      await slow.promise;
+      return clean;
+    });
+  vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const loop = runLoop(root, root, 20, socketPath, 0, ':memory:').then(() => {
+    ended = true;
+  });
+  try {
+    await vi.waitFor(
+      () => {
+        expect(tick.mock.calls.length).toBeGreaterThan(2);
+      },
+      { timeout: 4_000 },
+    );
+    await callDaemon('stop', {}, { socketPath });
+    // Shutdown still waits for the open tick, so nothing it commits is lost.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(ended).toBe(false);
+  } finally {
+    slow.resolve(undefined);
+    if (!ended) await callDaemon('stop', {}, { socketPath }).catch(() => null);
+    await loop;
+  }
+});
+
+it('waits longer than a healthy tick but less than a cron minute', () => {
+  expect(tickGraceMs(20)).toBe(1_000);
+  expect(tickGraceMs(3_000)).toBe(3_000);
+  expect(tickGraceMs(30_000)).toBe(5_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -321,6 +369,63 @@ describe('runLoop — exit reasons are logged (issue #808)', () => {
   });
 });
 
+describe('runLoop — closes its database last (002 §10.2)', () => {
+  it('lets a request outlive its connection before closing the database', async () => {
+    const dir = tempDir();
+    const socketPath = path.join(dir, 'agentmon.sock');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(CodexDelivery.prototype, 'poll').mockResolvedValue(undefined);
+    const close = vi.spyOn(AgentMonitorRuntime.prototype, 'close');
+    let finish = (): void => undefined;
+    const explain = vi
+      .spyOn(AgentMonitorRuntime.prototype, 'explainMonitor')
+      .mockImplementation(
+        () =>
+          new Promise((_resolve, reject) => {
+            finish = () => {
+              reject(new Error('finished late'));
+            };
+          }),
+      );
+    const loop = runLoop(dir, dir, 20, socketPath, 0, ':memory:');
+    await vi.waitFor(
+      async () => expect(await daemonAvailable(socketPath)).toBe(true),
+      { timeout: 5_000 },
+    );
+    // The daemon drops this connection once the shutdown reply grace ends.
+    const request = callDaemon(
+      'monitor.explain',
+      { monitorId: 'any', monitorsDir: dir },
+      { socketPath, timeoutMs: 10_000 },
+    ).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(explain).toHaveBeenCalled());
+    await callDaemon('stop', {}, { socketPath });
+    expect(await request).toBeInstanceOf(daemonIpc.DaemonConnectionError);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(close).not.toHaveBeenCalled();
+
+    finish();
+    await loop;
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes the database when the socket cannot be bound', async () => {
+    const dir = tempDir();
+    const socketPath = path.join(dir, 'agentmon.sock');
+    const close = vi.spyOn(AgentMonitorRuntime.prototype, 'close');
+    // A live process holding the startup lock refuses the bind.
+    expect(daemonIpc.acquireStartupLock(socketPath)).toBe(true);
+    try {
+      await expect(
+        runLoop(dir, dir, 20, socketPath, 0, ':memory:'),
+      ).rejects.toThrow('startup lock held by peer');
+    } finally {
+      daemonIpc.releaseStartupLock(socketPath);
+    }
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('runLoop — a polled headless session keeps the daemon up (issue #808)', () => {
   const MINUTE = 60_000;
 
@@ -447,6 +552,7 @@ describe('runLoop — reap registry scan runs only when the lease could matter',
           });
         },
         close: () => Promise.resolve(),
+        settled: () => Promise.resolve(),
       }),
     );
 
@@ -533,6 +639,7 @@ describe('runLoop — channel lease deadlines', () => {
             };
           });
         },
+        settled: () => Promise.resolve(),
         close: async () => {
           stoppedAt = performance.now();
         },

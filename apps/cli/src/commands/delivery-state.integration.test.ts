@@ -149,6 +149,41 @@ function unread(sessionId: string): Promise<string> {
   ]).then((result) => result.stdout);
 }
 
+/** Run a command exactly as a delivery displayed it, through a real shell. */
+function runDisplayed(
+  command: string,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const bin = path.join(root, 'test-bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    path.join(bin, 'agentmonitors'),
+    `#!/bin/sh\nexec '${process.execPath}' '${cli}' "$@"\n`,
+    { mode: 0o755 },
+  );
+  return new Promise((resolve, reject) => {
+    const child = spawn('/bin/sh', ['-c', command], {
+      cwd: root,
+      env: {
+        ...env,
+        PATH: `${bin}${path.delimiter}${process.env['PATH'] ?? ''}`,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      resolve({ code, stdout: stdout.trim(), stderr });
+    });
+  });
+}
+
 describe('delivery state (issue #856)', () => {
   it('diagnoses the emitting run consistently and acknowledges every unread row', async () => {
     monitor('val', 'normal');
@@ -177,6 +212,50 @@ describe('delivery state (issue #856)', () => {
     expect(ack.stdout).toBe('Acknowledged 2 events.');
     expect(await unread(sessionId)).toBe('No events found.');
   });
+
+  // 006 §5.1.1: following the reminder must not acknowledge an event that
+  // arrived after the recipient listed its work (issue #910).
+  it('leaves an event that arrived after the listing unread when the reminder is followed', async () => {
+    monitor('val', 'normal');
+    await openSession();
+    await tick();
+    writeFileSync(path.join(root, 'val.txt'), 'bravo\n');
+    await tick();
+    await startDaemon();
+
+    const wire = JSON.parse((await deliver()).stdout) as {
+      hookSpecificOutput: { additionalContext: string };
+    };
+    const context = wire.hookSpecificOutput.additionalContext;
+    const list = /`(agentmonitors events list [^`]+)`/.exec(context)?.[1];
+    const ack = /`(agentmonitors events ack [^`]+)`/.exec(context)?.[1];
+    if (!list || !ack) throw new Error(`Commands missing from: ${context}`);
+
+    const listIds = async (): Promise<string[]> => {
+      const listed = await runDisplayed(`${list} --format id`);
+      expect(listed.code, listed.stderr).toBe(0);
+      return listed.stdout.split('\n').filter(Boolean);
+    };
+    const seen = await listIds();
+    expect(seen).toHaveLength(1);
+
+    writeFileSync(path.join(root, 'val.txt'), 'charlie\n');
+    let current = seen;
+    for (let attempt = 0; attempt < 100 && current.length < 2; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      current = await listIds();
+    }
+    expect(current).toHaveLength(2);
+
+    // Pasted without filling in the ids, the command acknowledges nothing.
+    expect((await runDisplayed(ack)).code).not.toBe(0);
+    expect(await listIds()).toEqual(current);
+
+    const acked = await runDisplayed(ack.replace('<ids>', seen.join(',')));
+    expect(acked.code, acked.stderr).toBe(0);
+    expect(acked.stdout).toBe('Acknowledged 1 event.');
+    expect(await listIds()).toEqual(current.filter((id) => !seen.includes(id)));
+  }, 60_000);
 
   it('shows the new value on a high delivery that has no diff yet', async () => {
     monitor('status', 'high');

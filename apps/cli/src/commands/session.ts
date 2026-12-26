@@ -44,6 +44,7 @@ import {
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
+import { waitForBaselines } from '../baseline-wait.js';
 import { hookWorkspacePath } from '../hook-workspace.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
@@ -62,6 +63,7 @@ import {
   resolveManualDaemonSocketPath,
 } from '../manual-daemon.js';
 import { withInProcessStoreFallback } from '../manual-store-fallback.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
 
 /**
  * The workspace whose daemon -- or, with none running, whose persisted store
@@ -70,7 +72,7 @@ import { withInProcessStoreFallback } from '../manual-store-fallback.js';
  */
 function resolveManualWorkspace(workspace?: string): string {
   return path.resolve(
-    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot(),
   );
 }
 
@@ -238,7 +240,7 @@ sessionCommand
   )
   .option(
     '--workspace <path>',
-    'Workspace path for the session (defaults to the current working directory; resolved to an absolute path, same as `doctor`)',
+    'Workspace path for the session (defaults to the enclosing project of the current directory; resolved to an absolute path, same as `doctor`)',
   )
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option('--agent-identity <id>', 'Explicit AgentMon identity')
@@ -273,7 +275,9 @@ sessionCommand
         // verbatim on the session record and silently fail the exact-string
         // workspace match `doctor`'s lead-session check performs, even though
         // it is the same directory.
-        const workspace = path.resolve(options.workspace ?? process.cwd());
+        const workspace = path.resolve(
+          options.workspace ?? findWorkspaceRoot(),
+        );
         const socket = resolveManualDaemonSocketPath(options.socket, workspace);
         const input = {
           ...claudeCodeAdapter.createSessionInput({
@@ -346,7 +350,7 @@ sessionCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
+    'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the enclosing project of the current directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -393,7 +397,7 @@ sessionCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace whose daemon or persisted store to read (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
+    'Workspace whose daemon or persisted store to read (defaults to $CLAUDE_PROJECT_DIR, else the enclosing project of the current directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -799,6 +803,17 @@ export async function runSessionStartAction(
     await deliverSessionStartRecap(opened.id, socket, (toWrite) =>
       writeStreamChunk(process.stdout, serializeHookOutput(toWrite, host)),
     );
+
+    // A change made before a monitor's first observation becomes its baseline
+    // and is never delivered, so return only once the baselines are recorded,
+    // within a bound (002 §2.10). Codex's foreground deadline cannot cover it.
+    if (host === 'claude') {
+      const notice = await waitForBaselines(
+        path.resolve(workspacePath),
+        socket,
+      );
+      if (notice) diagnostic(notice);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (host === 'codex') writeCodexDiagnostic(`Error: ${message}\n`);

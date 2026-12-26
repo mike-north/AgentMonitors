@@ -45,7 +45,8 @@ it.skipIf(process.platform === 'win32')(
     const db = path.join(root, 'state', 'workspace.db');
     const result = path.join(root, 'result.json');
     const peer = path.join(root, 'peer.cjs');
-    // Runs inside the tick, after the first monitor read the database.
+    // Runs inside the tick. The two monitors run together (002 §2.1), so it waits
+    // on one connection until the first has read the database, then closes it.
     writeFileSync(
       peer,
       `
@@ -53,9 +54,16 @@ it.skipIf(process.platform === 'win32')(
       const Database = require(${JSON.stringify(sqliteModule)});
       const [, , db, result] = process.argv;
       const client = new Database(db);
-      const observed = client
+      const count = client
         .prepare("SELECT count(*) FROM observation_history WHERE monitor_id = 'a-files'")
-        .pluck().get();
+        .pluck();
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      const deadline = Date.now() + 10_000;
+      let observed = count.get();
+      while (observed === 0 && Date.now() < deadline) {
+        Atomics.wait(pause, 0, 0, 50);
+        observed = count.get();
+      }
       client.close();
       fs.writeFileSync(result, JSON.stringify({ observed, wal: fs.existsSync(db + '-wal') }));
     `,

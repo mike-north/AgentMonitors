@@ -25,6 +25,7 @@ export class AgentMonitorRuntime {
     adapter(name: string): AgentRuntimeAdapter;
     cancelEphemeralMonitor(sessionId: string, ephemeralId: string): EphemeralMonitorRecord;
     claimDelivery(sessionId: string, lifecycle: DeliveryLifecycle, maxEvents?: number): DeliveryClaim | null;
+    close(): void;
     closeSession(sessionId: string, now?: Date, endedAt?: Date): AgentSessionRecord;
     commitDelivery(reservationId: string, presentedEventIds?: readonly string[]): DeliveryClaim | null;
     declareEphemeralMonitor(input: DeclareEphemeralMonitorInput): EphemeralMonitorRecord;
@@ -41,6 +42,10 @@ export class AgentMonitorRuntime {
     listVerifyArtifacts(workspacePath?: string): VerifyArtifactRecord[];
     // (undocumented)
     openSession(input: OpenSessionInput): AgentSessionRecord;
+    pendingBaselines(monitorsDir: string, workspacePath?: string): Promise<{
+        pending: string[];
+        failed: string[];
+    }>;
     postMessage(input: PostMessageInput): {
         eventId: string;
         hookStateRefreshError?: string;
@@ -331,6 +336,7 @@ export interface DeliveryEventSummary {
     eventId: string;
     // (undocumented)
     monitorId: string;
+    newerEvent?: DeliveryNewerEvent;
     objectDetail?: string;
     summary: string;
     // (undocumented)
@@ -346,6 +352,13 @@ export type DeliveryLifecycle = 'turn-interruptible' | 'turn-idle' | 'post-compa
 
 // @public (undocumented)
 export type DeliveryMode = 'delivery' | 'recap';
+
+// @public
+export interface DeliveryNewerEvent {
+    // (undocumented)
+    eventId: string;
+    summary: string;
+}
 
 // @public
 export interface DeliveryReservation {
@@ -1854,6 +1867,8 @@ export class RuntimeStore {
     getSessionById(id: string): AgentSessionRecord;
     getSessionObjectCursor(sessionId: string, monitorId: string, objectKey: string, workspacePath?: string | null): SessionObjectCursorRecord | null;
     getVerifyArtifact(runId: string): VerifyArtifactRecord | null;
+    // @internal
+    hasUsableObservation(monitorId: string, workspacePath: string): boolean;
     insertEphemeralMonitor(input: {
         id: string;
         sessionId: string;
@@ -1906,6 +1921,11 @@ export class RuntimeStore {
     };
     materializationRetryMonitorIds(workspacePath: string | null): string[];
     materializationRetrySummary(monitorId: string, workspacePath: string | null): MaterializationRetrySummary;
+    // @internal
+    newerObjectEvents(sessionId: string, eventIds: readonly string[]): Map<string, {
+        eventId: string;
+        text: string;
+    }>;
     // @internal
     oldestMaterializationRetry(monitorId: string, workspacePath: string | null): MaterializationRetryRecord | undefined;
     // (undocumented)

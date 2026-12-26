@@ -350,9 +350,29 @@ Interpret → Deliver → [React]`:
   per workspace instead of per process ([002 §10.8](./002-runtime-delivery.md)).
 - **Governs:** [002](./002-runtime-delivery.md) §10.2, §10.3, §10.8; [005](./005-cli-reference.md)
   `daemon`, `doctor`; [006 §12](./006-agent-integration.md) channel leases;
-  [008 §4.2, §8](./008-reliability-process-hygiene.md). Lands after G22's host-process liveness.
-- **Files (anticipated):** `apps/cli/src/commands/daemon.ts`, `apps/cli/src/daemon-ipc.ts`,
-  `apps/cli/src/detached-spawn.ts`, `apps/cli/src/workspace-paths.ts`, `apps/cli/src/local-state.ts`,
+  [008 §4.2, §8](./008-reliability-process-hygiene.md). It builds on G22's liveness mechanics but does
+  not wait for a verified host surface (#831, [002 §10.8](./002-runtime-delivery.md)).
+- **Build order:** each step ships on its own; `daemon run` behaves as today until step 6.
+  1. _Done._ One workspace's monitoring is one unit, and one process can run several
+     (`apps/cli/src/workspace-host.ts`).
+  2. Take the environment as an input of that unit, not from `process.env`: the variables that
+     `command-poll` commands inherit, `api-poll` token variables, `CODEX_HOME`, and the working
+     directory defaults of `incoming-changes` and hook-state paths.
+  3. Host many workspaces behind one socket: attach and detach requests, a workspace on every
+     workspace- and session-scoped request, and the workspace named in each log line.
+  4. Guard the upgrade in both directions: refuse a workspace whose legacy daemon is live, and hold
+     its legacy bind lock while attached.
+  5. Report the CLI and protocol versions in `daemon status`, and drain and restart for a newer client.
+  6. Switch the default: start or join the per-user socket, detach idle workspaces and never exit for
+     being idle. Isolated daemons (`--socket`, `AGENTMONITORS_SOCKET`, `AGENTMONITORS_DB`) stay.
+  7. Show the start-attempt record, its backoff and the daemon log tail in `doctor` and
+     `daemon status`. Independent of the other steps.
+- **Risks to settle on the way:** SQLite calls are synchronous, so a workspace waiting for a lock on
+  its database stalls every hosted workspace for up to the busy timeout (step 3). Closing any
+  descriptor of a database file drops the process's POSIX locks on it, so attach must not open and
+  close files of a database that is already open in the process (#778, step 3).
+- **Files (anticipated):** `apps/cli/src/workspace-host.ts`, `apps/cli/src/commands/daemon.ts`,
+  `apps/cli/src/daemon-ipc.ts`, `apps/cli/src/detached-spawn.ts`, `apps/cli/src/workspace-paths.ts`, `apps/cli/src/local-state.ts`,
   `apps/cli/src/commands/{session,doctor}.ts`.
 - **Proof:** the required tests listed in [002 §10.8](./002-runtime-delivery.md).
 

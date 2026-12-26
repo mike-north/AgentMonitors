@@ -26,6 +26,7 @@ import {
 } from '../manual-daemon.js';
 import { appendErrorHints } from '../command-hints.js';
 import { withInProcessStoreFallback } from '../manual-store-fallback.js';
+import { findWorkspaceRoot } from '../workspace-resolution.js';
 
 /**
  * The workspace whose daemon -- or, with none running, whose persisted store
@@ -33,11 +34,11 @@ import { withInProcessStoreFallback } from '../manual-store-fallback.js';
  * does, so both paths reach the same workspace.
  */
 const WORKSPACE_OPTION_DESCRIPTION =
-  'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)';
+  'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the enclosing project of the current directory)';
 
 function resolveCommandWorkspace(workspace?: string): string {
   return path.resolve(
-    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+    workspace ?? process.env['CLAUDE_PROJECT_DIR'] ?? findWorkspaceRoot(),
   );
 }
 
@@ -227,7 +228,7 @@ eventsCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace to list, or whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
+    'Workspace to list, or whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the enclosing project of the current directory)',
   )
   .option('--monitor <id>', 'Filter by monitor id')
   .addOption(

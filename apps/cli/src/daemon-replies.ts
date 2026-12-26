@@ -214,6 +214,9 @@ export const deliveryEventReply: z.ZodType<DeliveryEventSummary> =
     diffText: z.string().exactOptional(),
     currentValue: z.string().exactOptional(),
     currentValueTruncated: z.boolean().exactOptional(),
+    newerEvent: z
+      .looseObject({ eventId: z.string(), summary: z.string() })
+      .exactOptional(),
     wakeOnDelivery: z.boolean().exactOptional(),
   });
 /** @internal */
@@ -433,6 +436,8 @@ export type CliDoctorReport = MonitorDoctorReport & {
   daemonBinary?: string;
   /** Startup database locator for the connection that produced this report. */
   daemonDbPath?: string;
+  /** Workspace the serving daemon observes for, absent on older daemons. */
+  daemonWorkspacePath?: string;
 };
 
 /** A reply can predate scope confirmation, which the client checks before use. @internal */
@@ -520,6 +525,7 @@ export const doctorReply: z.ZodType<DoctorWireReport> = z.looseObject({
   daemonDataRoot: z.string().exactOptional(),
   daemonBinary: z.string().exactOptional(),
   daemonDbPath: z.string().exactOptional(),
+  daemonWorkspacePath: z.string().exactOptional(),
   monitorsDir: z.string(),
   workspacePath: z.string().exactOptional(),
   monitorsDirExists: z.boolean(),

@@ -13,6 +13,7 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { _monitorCommandLine, shellArg } from '@agentmonitors/core';
+import { findWorkspaceRoot } from './workspace-resolution.js';
 
 export { _monitorCommandLine, shellSingleQuote } from '@agentmonitors/core';
 
@@ -46,29 +47,32 @@ function samePath(a: string, b: string): boolean {
 }
 
 /**
- * Raw `--workspace <path>` arguments when the workspace is not the current
- * directory, which every workspace-scoped command defaults to. Quoting belongs
+ * Raw `--workspace <path>` arguments unless the workspace is the current
+ * directory and also what a workspace-scoped command defaults to here (005 §1). Quoting belongs
  * to the command builder so every value is escaped exactly once.
  *
- * Workspace keys are the `path.resolve()` spelling and commands default to
+ * Workspace keys are the `path.resolve()` spelling and commands default from
  * `process.cwd()` (already a real path), so a symlinked spelling is a
  * different workspace and must be carried.
  */
 export function workspaceFlags(workspacePath: string): string[] {
-  return path.resolve(workspacePath) === path.resolve(process.cwd())
+  const cwd = path.resolve(process.cwd());
+  // Omit only when the cwd is both the workspace and what a command run here
+  // would find; an unmarked cwd below a project defaults to that project.
+  return path.resolve(workspacePath) === cwd && findWorkspaceRoot() === cwd
     ? []
     : ['--workspace', workspacePath];
 }
 
 /**
  * `--workspace` as {@link workspaceFlags}, plus `--dir <path>` when the
- * definitions are not at the `.claude/monitors` a command reads by default
- * (relative to the cwd). `--dir` is only read as files, so realpath equality
- * is enough.
+ * definitions are not the workspace's own ({@link workspaceMonitorsDir}),
+ * which a command reads by default. `--dir` is only read as files, so realpath
+ * equality is enough.
  */
 function scopeFlags(scope: SuggestionScope): string[] {
   const flags = workspaceFlags(scope.workspacePath);
-  if (!samePath(scope.monitorsDir, '.claude/monitors')) {
+  if (!samePath(scope.monitorsDir, workspaceMonitorsDir(scope.workspacePath))) {
     flags.push('--dir', scope.monitorsDir);
   }
   return flags;
@@ -92,18 +96,11 @@ export function historyCommand(
   ]);
 }
 
-/**
- * `doctor` reading the same workspace and definitions. Unlike `monitor
- * explain`, doctor defaults `--dir` to the workspace's own definitions
- * ({@link workspaceMonitorsDir}), so `--dir` is carried only when the
- * definitions are elsewhere.
- */
+/** `doctor` reading the same workspace and definitions. */
 export function doctorCommandLine(scope: SuggestionScope): string {
-  const flags = workspaceFlags(scope.workspacePath);
-  if (!samePath(scope.monitorsDir, workspaceMonitorsDir(scope.workspacePath))) {
-    flags.push('--dir', scope.monitorsDir);
-  }
-  return ['agentmonitors', 'doctor', ...flags].map(shellArg).join(' ');
+  return ['agentmonitors', 'doctor', ...scopeFlags(scope)]
+    .map(shellArg)
+    .join(' ');
 }
 
 /**

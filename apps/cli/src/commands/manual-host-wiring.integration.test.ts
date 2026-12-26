@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -143,6 +144,22 @@ describe('manual host wiring', () => {
       expect(localState()).toBe(unrecorded);
     } finally {
       await agentmonitors(['daemon', 'stop', '--socket', other]);
+    }
+  });
+
+  it('a TCP port given as --socket is not recorded', async () => {
+    const before = localState();
+    const server = createServer();
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const port = String((server.address() as AddressInfo).port);
+    await new Promise((resolve) => server.close(resolve));
+    try {
+      await succeed(['daemon', 'run', '--detach', '--socket', port]);
+      expect(localState()).toBe(before);
+    } finally {
+      await agentmonitors(['daemon', 'stop', '--socket', port]);
     }
   });
 

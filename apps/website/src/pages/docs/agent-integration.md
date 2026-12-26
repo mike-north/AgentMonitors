@@ -52,7 +52,7 @@ decides which lifecycle a monitor's events surface at, and how much detail is in
 | Urgency   | Surfaces at            | Timing                                                              | What's included                                             |
 | --------- | ----------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------ |
 | `high`    | `turn-interruptible`   | After a **15 s settle window** — not instant                          | The concrete events: titles, summaries, and full body text  |
-| `normal`  | `turn-interruptible`   | **Coalesced**: one reminder per batch of new events | A reminder only — no per-event detail — naming the exact action to take next: on the hook transport, the `agentmonitors events list`/`events ack` commands; on the channel transport, listing the unread events and then calling the `agentmon_ack` tool with their ids |
+| `normal`  | `turn-interruptible`   | **Coalesced**: one reminder per batch of new events | A reminder only — no per-event detail — naming the exact action to take next: on the hook transport, running `agentmonitors events list` and then `events ack` with the ids you handled; on the channel transport, listing the unread events and then calling the `agentmon_ack` tool with their ids |
 | `low`     | `turn-idle`            | **Coalesced**: one reminder per batch of new events | The same reminder as `normal` — no per-event detail |
 
 Regardless of urgency, **every unread event is recapped at `post-compact`** (session start, after
@@ -187,8 +187,8 @@ serves both. You don't need Claude Code installed, and there is no `.codex/monit
 ### Should you commit `.codex/hooks.json`?
 
 No, not the AgentMon entries. `init --host codex` writes the absolute paths of your `node` binary
-and CLI install, which differ between machines. Add `.codex/hooks.json` to `.gitignore` (`init`
-does not) and have each developer run `agentmonitors init --host codex`. If your team already
+and CLI install, which differ between machines. When `init` creates `.codex/hooks.json`, it also adds the file to `.gitignore`; if the file already existed, add it yourself. Have
+each developer run `agentmonitors init --host codex`. If your team already
 commits that file for its own hooks, leave the AgentMon entries out of the commit. Bare
 `agentmonitors …` commands are not a portable substitute: `doctor` reports them as failed.
 

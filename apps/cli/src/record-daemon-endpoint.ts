@@ -1,5 +1,6 @@
 /** Persists a hand-started daemon's endpoint where the hook commands look for it. */
 import path from 'node:path';
+import { isTcpPort } from './daemon-ipc.js';
 import { readLocalState, writeLocalState } from './local-state.js';
 import { workspacePaths } from './workspace-paths.js';
 
@@ -24,6 +25,9 @@ export function recordDetachedDaemonEndpoint(
   const state = readLocalState(workspacePath);
   if (!state.enabled || state.socket) return false;
   if (process.env['AGENTMONITORS_SOCKET']) return false;
+  // A TCP port is not a path and has no file permissions guarding it, so it is
+  // never made the workspace's lasting endpoint.
+  if (isTcpPort(socket)) return false;
   // The restart command a hook prints sets AGENTMONITORS_DB to the workspace's
   // own database, which overrides nothing.
   const envDb = process.env['AGENTMONITORS_DB'];
