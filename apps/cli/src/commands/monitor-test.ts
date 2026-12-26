@@ -32,6 +32,8 @@ import {
   parseIntegerOptions,
 } from '../integer-option.js';
 import { resolveMonitorFile } from '../validation.js';
+import { watchTargetWarning } from '../monitor-check.js';
+import { workspaceForMonitorsPath } from '../enable-notice.js';
 import { appendErrorHints } from '../command-hints.js';
 import { monitorRetryCommand } from './monitor-retry.js';
 import { renderToon, resolveFormat } from '../toon-format.js';
@@ -297,6 +299,7 @@ function reportExecutionFailure(
   result: ObservationResult,
   execution: ObservationExecution,
   json: boolean,
+  targetWarnings: string[],
 ): void {
   const reason =
     execution.exitCode === undefined
@@ -309,7 +312,7 @@ function reportExecutionFailure(
       sourceName,
       false,
       result.observations,
-      result.warnings ?? [],
+      [...targetWarnings, ...(result.warnings ?? [])],
       execution,
       message,
     );
@@ -417,6 +420,7 @@ function reportNoFilesMatched(
   workspacePath: string,
   json: boolean,
   globsDescription: string | undefined,
+  targetWarnings: string[],
 ): void {
   const globsPart =
     globsDescription !== undefined ? ` (globs: ${globsDescription})` : '';
@@ -430,6 +434,7 @@ function reportNoFilesMatched(
           baseline: false,
           outcome: 'no-files-matched' satisfies ObservationResult['outcome'],
           observations: [],
+          ...(targetWarnings.length > 0 ? { warnings: targetWarnings } : {}),
           error: message,
         },
         null,
@@ -485,6 +490,7 @@ async function handleStatefulSource(
   json: boolean,
   context: ObservationContext,
   baselineExecution?: ObservationExecution,
+  targetWarnings: string[] = [],
 ): Promise<void> {
   if (!json) {
     if (baselineExecution) printExecution(baselineExecution);
@@ -517,6 +523,7 @@ async function handleStatefulSource(
       secondResult,
       secondResult.execution,
       json,
+      targetWarnings,
     );
     return;
   }
@@ -527,7 +534,7 @@ async function handleStatefulSource(
       source.name,
       true,
       secondObservations,
-      secondResult.warnings ?? [],
+      [...targetWarnings, ...(secondResult.warnings ?? [])],
       baselineExecution,
     );
     return;
@@ -634,6 +641,8 @@ monitorTestCommand
         );
       }
 
+      // Outside the `try` so a failed observation still reports them in JSON.
+      let targetWarnings: string[] = [];
       try {
         const schedule = scheduleReport(result.monitor.frontmatter, source);
         if (schedule) {
@@ -666,6 +675,18 @@ monitorTestCommand
 
         const workspacePath = configRootForMonitorFile(filePath);
         let context: ObservationContext = { now: new Date(), workspacePath };
+        // incoming-changes only: a file-fingerprint dry-run already fails on a
+        // zero-match scope. Printed first so a later failure cannot hide it.
+        const pathsWarning =
+          source.name === 'incoming-changes'
+            ? await watchTargetWarning(
+                result.monitor.frontmatter.watch,
+                // As `validate`: user-level monitors have no project to match in.
+                workspaceForMonitorsPath(filePath),
+              )
+            : undefined;
+        targetWarnings = pathsWarning === undefined ? [] : [pathsWarning];
+        if (!json) printWarnings(targetWarnings);
         const firstResult = await source.observe(monitorWatchConfig, context);
         const observations = firstResult.observations;
         context = {
@@ -683,6 +704,7 @@ monitorTestCommand
             workspacePath,
             json,
             formatGlobsForMessage(monitorWatchConfig),
+            targetWarnings,
           );
         } else if (firstResult.execution?.failed) {
           reportExecutionFailure(
@@ -691,6 +713,7 @@ monitorTestCommand
             firstResult,
             firstResult.execution,
             json,
+            targetWarnings,
           );
         } else if (observations.length === 0 && source.stateful) {
           // State is source-owned and may be a primitive. Only nullish absence
@@ -710,6 +733,7 @@ monitorTestCommand
             json,
             context,
             firstResult.execution,
+            targetWarnings,
           );
         } else if (json) {
           printJsonResult(
@@ -717,7 +741,7 @@ monitorTestCommand
             source.name,
             false,
             observations,
-            firstResult.warnings ?? [],
+            [...targetWarnings, ...(firstResult.warnings ?? [])],
             undefined,
             undefined,
             schedule,
@@ -731,7 +755,12 @@ monitorTestCommand
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        reportError(`Observation failed: ${message}`, json);
+        // Text output already printed them.
+        reportError(
+          `Observation failed: ${message}`,
+          json,
+          json && targetWarnings.length > 0 ? targetWarnings : undefined,
+        );
       }
     },
   );

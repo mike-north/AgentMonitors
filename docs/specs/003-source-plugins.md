@@ -1257,6 +1257,20 @@ watch:
 
 Required field: `paths` (array of strings — path prefixes or globs passed to `git diff -- <paths>`). Optional fields: `branch` (string, git ref to resolve; defaults to `HEAD`), `cwd` (string, repository working directory for all git calls).
 
+- **`paths` base** (_current_): each entry is a [Git pathspec](https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-pathspec),
+  relative to `cwd`; `:/` starts one at the repository root. Event paths are reported relative to
+  the repository root.
+- **`branch` forms** (_current_): any Git revision that resolves to one commit (§6.5): a local
+  branch, a remote-tracking branch such as `origin/main` (which moves only when something fetches),
+  a tag, a commit SHA, or `HEAD`.
+- **`cwd`** (_current_): when omitted, the working directory of the process that observes (the
+  daemon, or `monitor test`); a daemon inherits the directory it was started from. A relative value
+  resolves against that directory.
+- **Authoring check** (_current_, issue #909): `hasIncomingChangesMatches(config, workspacePath)`
+  reports whether `paths` match a file in the index or in the commit `branch` resolves to, resolving
+  an omitted or relative `cwd` against `workspacePath`. It returns `undefined` when the scope is
+  invalid or Git cannot answer. The CLI warnings built on it are in [005 §3](./005-cli-reference.md#3-validate--validate-monitor-files).
+
 `incoming-changes` defaults to a 30-second observation interval (001 §3.1).
 
 ### 6.2 Behavior

@@ -75,7 +75,8 @@ import {
 } from '../transport-health.js';
 import {
   checkMonitors,
-  findZeroMatchGlobMonitors,
+  findWatchTargetWarnings,
+  PLACEHOLDER_PATHS_WARNING,
   ZERO_MATCH_GLOB_WARNING,
 } from '../monitor-check.js';
 import { commandPollArgvWarning } from './command-argv-warning.js';
@@ -259,8 +260,8 @@ const LEGEND =
   'Legend: ✓ passed  ✗ failed  ◇ idle or pending (not a failure)  ○ skipped  ! warning or delivery problem';
 
 /**
- * Monitors the verdict names because they may never fire: globs that match no
- * files, a command that looks like shell syntax, or a latest run that errored or
+ * Monitors the verdict names because they may never fire: globs or paths that
+ * match no files, a command that looks like shell syntax, or a latest run that errored or
  * in which the source (such as a failing command) reported a problem.
  */
 function monitorsThatMayNeverFire(
@@ -392,8 +393,16 @@ async function collectStaticWarnings(
   const add = (id: string, warning: StaticWarning): void => {
     warnings.set(id, [...(warnings.get(id) ?? []), warning]);
   };
-  for (const id of await findZeroMatchGlobMonitors(monitors, workspace)) {
-    add(id, { reason: 'globs match no files', text: ZERO_MATCH_GLOB_WARNING });
+  for (const [id, text] of await findWatchTargetWarnings(monitors, workspace)) {
+    add(id, {
+      reason:
+        text === ZERO_MATCH_GLOB_WARNING
+          ? 'globs match no files'
+          : text === PLACEHOLDER_PATHS_WARNING
+            ? 'paths are still the scaffold placeholder'
+            : 'paths match no tracked file',
+      text,
+    });
   }
   for (const { monitor } of monitors) {
     if (monitor.frontmatter.watch.type !== 'command-poll') continue;

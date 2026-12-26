@@ -1876,7 +1876,7 @@ normal-urgency event at UserPromptSubmit:
 [verified: live acceptance #hook-driven-run](../work-records/2026-11-29-codex-live-acceptance.md#hook-driven-run).
 In `--remote` mode the app-server daemon runs the hook commands with its own `PATH` (#700).
 `init --host codex` MUST print the exact setup step: accept the folder-trust prompt in the Codex
-TUI for the workspace so its project hooks can load, and tell the user to approve the individual hooks. `doctor` MUST detect missing trust for
+TUI for the workspace so its project hooks can load, and tell the user to approve the individual hooks with `/hooks` (the numbered next steps, [005 §2](./005-cli-reference.md#2-init--bootstrap-the-project-or-scaffold-a-monitor)). `doctor` MUST detect missing trust for
 installed workspace hooks. For each Codex session, `doctor` reports the current route separately from
 the target attachment mode: push is active-turn-only, verified idle threads need a fresh hook route,
 and without a usable hook the route is nothing delivering. For a shared-daemon session with a failed
