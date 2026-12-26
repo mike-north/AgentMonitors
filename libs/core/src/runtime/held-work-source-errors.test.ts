@@ -455,7 +455,7 @@ describe('held notify work despite source observation failures (#558)', () => {
       const f = fixture({ a: [{ id: 'held', notify }] });
       const held = await holdThenFail(f);
       f.exec(
-        "CREATE TRIGGER flush_fault BEFORE UPDATE ON monitor_state WHEN NEW.monitor_id = 'held' AND NEW.notify_state IS NOT OLD.notify_state BEGIN SELECT RAISE(ABORT, 'flush state fault'); END",
+        "CREATE TRIGGER flush_fault BEFORE DELETE ON events_queue WHEN OLD.key LIKE '%held%' BEGIN SELECT RAISE(ABORT, 'flush state fault'); END",
       );
       f.at(deadline);
       const failed = await f.tick('a');
@@ -492,7 +492,7 @@ describe('held notify work despite source observation failures (#558)', () => {
     });
     await holdThenFail(f);
     f.exec(
-      "CREATE TRIGGER flush_fault BEFORE UPDATE ON monitor_state WHEN NEW.monitor_id = 'held' AND NEW.notify_state IS NOT OLD.notify_state BEGIN SELECT RAISE(ABORT, 'flush state fault'); END",
+      "CREATE TRIGGER flush_fault BEFORE DELETE ON events_queue WHEN OLD.key LIKE '%held%' BEGIN SELECT RAISE(ABORT, 'flush state fault'); END",
     );
     f.set('a', 'sibling', 'change');
     f.at('2026-03-20T08:00:11.000Z');

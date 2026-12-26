@@ -138,7 +138,7 @@ describe('upgrading a database with waiting retries', () => {
     old.close();
 
     const { client, store } = open();
-    expect(recordedMigrationVersions(client).at(-1)).toBe(11);
+    expect(recordedMigrationVersions(client).at(-1)).toBe(12);
     expect(
       client.prepare('SELECT * FROM materialization_retry_outbox').all(),
     ).toEqual([]);
@@ -192,7 +192,7 @@ describe('upgrading a database with waiting retries', () => {
     expect(store.listMaterializationRetries()).toHaveLength(2);
   });
 
-  it('moves them once, and leaves held batches alone', () => {
+  it('moves them once, and leaves state it cannot read alone', () => {
     const old = connect();
     queue(old, { id: 'a', admission: 1 });
     const held = JSON.stringify({ pendingDebounce: { observations: ['x'] } });

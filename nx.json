@@ -50,6 +50,11 @@
       "cache": true,
       "inputs": ["default", "^production", "testIsolation", "testEnvironment"]
     },
+    "test:kill-fault": {
+      "dependsOn": ["^build"],
+      "cache": true,
+      "inputs": ["default", "^production", "testIsolation", "testEnvironment"]
+    },
     "clean": {
       "cache": false
     },

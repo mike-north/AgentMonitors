@@ -46,7 +46,7 @@ pnpm clean          # run each project's clean target (dist/, API Extractor temp
 
 Use `pnpm verify` before pushing from macOS/Linux (POSIX shell), after `pnpm install --frozen-lockfile` with Node 24 and
 the pinned pnpm. It sequentially runs build, check, API-report validation, fast tests,
-serial daemon tests, Docker suites, script tests, standalone-consumer tests, fresh-install hook E2E,
+serial daemon tests, crash recovery tests, Docker suites, script tests, standalone-consumer tests, fresh-install hook E2E,
 and publish dry-run. The packaging tests require registry network access; the dry-run
 does not publish. Nx caching still applies; `NX_SKIP_NX_CACHE=true pnpm verify` requests
 fresh execution evidence. Sequential execution keeps daemon suites isolated and prevents
@@ -90,9 +90,9 @@ pnpm affected                             # affected: build/check, test, then ch
 Nx caches these targets locally (`.nx/cache`), so an unchanged rerun replays in about a second. The cache
 contract (which root configs, cross-project files and host facilities each target hashes) is in
 [`004`](docs/specs/004-validation-testing.md) §2.14 and guarded by `scripts/nx-cache-contract.test.ts`.
-`pnpm affected` does not run `test:serial`, `test:docker-smoke`, `test:scripts`, lint/format or packaging checks. Run
+`pnpm affected` does not run `test:serial`, `test:kill-fault`, `test:docker-smoke`, `test:scripts`, lint/format or packaging checks. Run
 `pnpm test:serial` too when you touch daemon, process, IPC, preset or command-lifetime code (see the
-include list in `apps/cli/vitest.serial.config.ts`), and `pnpm test:scripts` (after `pnpm build`) when you touch `scripts/`.
+include list in `apps/cli/vitest.serial.config.ts`), `pnpm test:kill-fault` when you change what the daemon stores, and `pnpm test:scripts` (after `pnpm build`) when you touch `scripts/`.
 The Nx daemon is disabled (`nx.json`) so host-facility fingerprints are re-checked on every run. Escalate to `pnpm verify` when you change shared compiler, test, lint, dependency, generator or
 package-export configuration (`tsconfig.base.json`, `api-extractor.*.json`, `nx.json`, `project.json`,
 `vitest*.config.ts`, `scripts/test-isolation/`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`),
@@ -134,9 +134,9 @@ the build prerequisites automatically.
   changes get integration coverage; `apps/cli/src/commands/cli.integration.test.ts` shows the
   pattern, including making sure no daemon is left running.
 - Before pushing, run the full `pnpm verify` gate described under [Commands](#commands) (it
-  includes the serial daemon and script tests that `pnpm affected` leaves out, and `pnpm check:aipm`
+  includes the serial daemon, crash recovery and script tests that `pnpm affected` leaves out, and `pnpm check:aipm`
   through `pnpm check`). CI's required **Check And Test** check passes only when the
-  workspace, serial daemon and script-test jobs all pass.
+  workspace, serial daemon, crash recovery and script-test jobs all pass.
 - Answer every review comment before merge, with what you changed or why you didn't, and reply on a
   thread before resolving it.
 - Never flip repo visibility, publish packages locally, or change repo secrets. Releases happen only

@@ -1,8 +1,11 @@
 import type { Database } from 'better-sqlite3';
 
-/** Undo the move of waiting retries to the events package (002 §3.2). @internal */
+/** Undo the moves of waiting retries and held batches to the events package (002 §3.2). @internal */
 export function restoreVersionTenDatabase(client: Database): void {
   client.exec(`
+    DROP TRIGGER fence_monitor_state_held_insert_12;
+    DROP TRIGGER fence_monitor_state_held_update_12;
+    DROP TRIGGER fence_ephemeral_monitors_held_update_12;
     DROP TRIGGER fence_materialization_retry_outbox_insert_11;
     DROP TABLE events_log;
     DROP TABLE events_reactions;

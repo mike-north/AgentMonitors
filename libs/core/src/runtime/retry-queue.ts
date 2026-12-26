@@ -61,7 +61,8 @@ interface Listed extends MaterializationRetryDiagnostic {
   behind: boolean;
 }
 
-function routeKey({ workspacePath, monitorId }: RetryRoute): string {
+/** A route as an event key. @internal */
+export function routeKey({ workspacePath, monitorId }: RetryRoute): string {
   return JSON.stringify([workspacePath, monitorId]);
 }
 

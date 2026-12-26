@@ -152,7 +152,7 @@ Interpret → Deliver → [React]`:
 > `libs/core/src/schema/monitor-schema.ts`). The runtime's `rollupWindowOpens()`
 > (`libs/core/src/runtime/service.ts`) accumulates every observation into a durable
 > `notifyState.pendingRollup` batch (`PendingRollupState`, `libs/core/src/runtime/types.ts`,
-> persisted in `monitor_state.notify_state`), evaluates the `window` cron each tick via
+> persisted durably), evaluates the `window` cron each tick via
 > `cronMatchesDate`, and on a non-empty window flushes the whole batch (one `monitor_events` row
 > per accumulated observation) and clears accumulation; an empty window produces no delivery. The
 > batch survives a daemon restart and reuses the issue-#109 `effectiveUrgency` hydration backfill
@@ -392,17 +392,15 @@ Interpret → Deliver → [React]`:
 
 ### G25 — Core on the events package (P1)
 
-- **Current:** core decides pacing with `@agentmonitors/events` and keeps retained observations in it. It
-  keeps other pending work in two places: held batches in `monitor_state.notify_state`, and
-  `external_event_receipts`.
-- **Target:** one durable mechanism ([009 §8](./009-events-package.md)), in this order: held batches,
-  with a migration, then external events.
+- **Current:** core decides pacing with `@agentmonitors/events` and keeps held and retained observations
+  in it. `external_event_receipts` is still separate.
+- **Target:** one durable mechanism ([009 §8](./009-events-package.md)), with external events next.
 - **Governs:** [009](./009-events-package.md) §8; [002](./002-runtime-delivery.md) §2.6, §2.7, §4, §15.
   Refs #481.
 - **Files (anticipated):** `libs/core/src/runtime/`, `libs/core/src/storage/`,
   `libs/core/src/external-ingress/`.
-- **Proof:** the existing pacing, retry and restart suites pass with the same outcomes, plus a migration
-  test from a database holding held batches.
+- **Proof:** the existing pacing, retry and restart suites pass with the same outcomes, plus the
+  external event tests of M2.
 
 ## Test gaps
 

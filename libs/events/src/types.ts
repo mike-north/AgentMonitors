@@ -261,6 +261,12 @@ export interface Events {
    */
   skip(reaction: string, key: string): boolean;
   /**
+   * Mark every event a step has pending for a key as handled, without running
+   * the step. For a caller that did the work itself, in the same transaction.
+   * The key's saved state and wake time are kept. Returns how many.
+   */
+  settle(reaction: string, key: string): number;
+  /**
    * Remove a reaction for good, with its state and unhandled deliveries. Not
    * allowed inside a transaction.
    */

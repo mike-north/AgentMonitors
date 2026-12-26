@@ -222,7 +222,8 @@ it('fences every row operation on every table a lock-unsafe release writes', () 
         client
           .prepare(
             `SELECT name FROM sqlite_schema
-             WHERE type = 'trigger' AND tbl_name = ? ORDER BY name`,
+             WHERE type = 'trigger' AND tbl_name = ?
+               AND name NOT LIKE '%_12' ORDER BY name`,
           )
           .pluck()
           .all(table),

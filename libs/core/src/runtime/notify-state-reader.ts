@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { HeldBatches } from './held-batches.js';
 import {
   heldObservationSchema,
   type PolicyNotifyState,
@@ -44,11 +45,16 @@ export class InvalidNotifyStateError extends Error {
   }
 }
 
-/** Read timing state without transforming accepted envelopes or their payloads. @internal */
+/**
+ * Read timing state and the held batches that belong to it, without transforming
+ * accepted envelopes or their payloads.
+ * @internal
+ */
 export function readNotifyState(
   raw: string,
   monitorId: string,
   workspacePath: string | null,
+  readHeld: () => HeldBatches = () => ({}),
 ): PolicyNotifyState {
   let value: unknown;
   try {
@@ -59,6 +65,19 @@ export function readNotifyState(
       workspacePath,
       'malformed JSON',
     );
+  }
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    try {
+      value = { ...value, ...readHeld() };
+    } catch (error) {
+      // Anything else is a failure of the database, not of this monitor's data.
+      if (!(error instanceof SyntaxError)) throw error;
+      throw new InvalidNotifyStateError(
+        monitorId,
+        workspacePath,
+        'a held observation is malformed JSON',
+      );
+    }
   }
   const result = notifyStateSchema.safeParse(value);
   if (!result.success) {

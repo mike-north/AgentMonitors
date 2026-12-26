@@ -46,6 +46,7 @@ pnpm nx test @agentmonitors/core          # focused: the package you are editing
 pnpm --filter @agentmonitors/core exec vitest run src/runtime/service.test.ts   # one file (run pnpm build first)
 pnpm affected           # build/check, test, check:api-report for projects changed since origin/main and their dependents
 pnpm test:serial        # also run for daemon, process, IPC, preset or command-lifetime changes
+pnpm test:kill-fault    # also run for changes to what the daemon stores (crash recovery, about 10 minutes)
 pnpm test:scripts       # also run for scripts/ changes (run pnpm build first)
 pnpm check:workspace    # root lint, format, test-extension and spec-changelog checks (pnpm affected skips them)
 pnpm verify             # pre-push gate; required for shared config changes or unclear impact

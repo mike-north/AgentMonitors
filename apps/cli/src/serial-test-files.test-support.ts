@@ -1,4 +1,14 @@
 /**
+ * Suites that kill or fault a real daemon at every durable write. They run
+ * alone, like the serial suite, through `vitest.kill-fault.config.ts`.
+ * @internal
+ */
+export const killFaultTestFiles = [
+  'src/commands/daemon-ingress-kill-fault.integration.test.ts',
+  'src/commands/daemon-retry-kill-fault.integration.test.ts',
+];
+
+/**
  * Package-relative paths shared by the parallel and serial Vitest configs.
  * @internal
  */
@@ -12,8 +22,6 @@ export const serialTestFiles = [
   'src/commands/daemon-lifecycle.integration.test.ts',
   'src/commands/daemon-crash-recovery.integration.test.ts',
   'src/commands/daemon-restart-sweep.integration.test.ts',
-  'src/commands/daemon-ingress-kill-fault.integration.test.ts',
-  'src/commands/daemon-retry-kill-fault.integration.test.ts',
   'src/commands/verify.integration.test.ts',
   // Waits for a real channel subprocess to exit on its own.
   'src/channel-shutdown.integration.test.ts',

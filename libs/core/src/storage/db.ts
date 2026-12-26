@@ -23,6 +23,11 @@ import {
   RetryQueue,
   type OutboxRow,
 } from '../runtime/retry-queue.js';
+import { HeldObservations, heldBy } from '../runtime/held-batches.js';
+import {
+  InvalidNotifyStateError,
+  readNotifyState,
+} from '../runtime/notify-state-reader.js';
 import * as schema from './schema.js';
 
 type InternalRuntimeDb = BetterSQLite3Database<typeof schema> & {
@@ -261,9 +266,9 @@ function fenceLockUnsafeReleases(sqlite: BetterSQLiteClient): void {
  */
 function moveRetriesToEvents(
   sqlite: BetterSQLiteClient,
-  retries: RetryQueue | undefined,
+  queues: EventQueues | undefined,
 ): void {
-  if (!retries) throw new Error('The retry queue was not created.');
+  if (!queues) throw new Error('The event queues were not created.');
   const rows = sqlite
     .prepare<[], OutboxRow>(
       `SELECT workspace_path, monitor_id, envelope, last_error, created_at,
@@ -273,7 +278,7 @@ function moveRetriesToEvents(
                  created_at, id`,
     )
     .all();
-  moveRetryOutbox(retries, rows);
+  moveRetryOutbox(queues.retries, rows);
   sqlite.exec(`
     DELETE FROM materialization_retry_outbox;
     CREATE TRIGGER fence_materialization_retry_outbox_insert_11
@@ -284,7 +289,85 @@ function moveRetriesToEvents(
   `);
 }
 
+/**
+ * Move held batches to the events package (002 §3.2). State that cannot be read
+ * is left as it is, to be reported for its own monitor. An older process that is
+ * still running sees no batch. It may not save a new one where nothing would read
+ * it, or retire a declaration whose batch it would leave behind.
+ */
+function moveHeldBatchesToEvents(
+  sqlite: BetterSQLiteClient,
+  queues: EventQueues | undefined,
+): void {
+  if (!queues) throw new Error('The event queues were not created.');
+  const rows = sqlite
+    .prepare<
+      [],
+      {
+        id: string;
+        monitor_id: string;
+        workspace_path: string | null;
+        notify_state: string;
+      }
+    >('SELECT id, monitor_id, workspace_path, notify_state FROM monitor_state')
+    .all();
+  const save = sqlite.prepare(
+    'UPDATE monitor_state SET notify_state = ? WHERE id = ?',
+  );
+  for (const row of rows) {
+    const route = {
+      monitorId: row.monitor_id,
+      workspacePath: row.workspace_path,
+    };
+    let state;
+    try {
+      state = readNotifyState(
+        row.notify_state,
+        route.monitorId,
+        route.workspacePath,
+      );
+    } catch (error) {
+      if (!(error instanceof InvalidNotifyStateError)) throw error;
+      continue;
+    }
+    const { pendingDebounce, pendingRollup, ...timing } = state;
+    if (!pendingDebounce && !pendingRollup) continue;
+    queues.held.write(route, state);
+    save.run(JSON.stringify(timing), row.id);
+  }
+  const fence = (name: string, event: string, condition: string) => {
+    sqlite.exec(`
+      CREATE TRIGGER ${name} BEFORE ${event} WHEN ${condition}
+      BEGIN
+        SELECT RAISE(ABORT, 'This database was upgraded by a newer Agent Monitors release. Stop this older process and start it again with the newer release.');
+      END
+    `);
+  };
+  const holds = `CASE WHEN json_valid(NEW.notify_state)
+    THEN COALESCE(json_type(NEW.notify_state, '$.pendingDebounce'),
+                  json_type(NEW.notify_state, '$.pendingRollup'))
+    END IS NOT NULL`;
+  fence('fence_monitor_state_held_insert_12', 'INSERT ON monitor_state', holds);
+  fence(
+    'fence_monitor_state_held_update_12',
+    'UPDATE OF notify_state ON monitor_state',
+    holds,
+  );
+  // Current code discards the batch first, with a receipt (002 §6.4).
+  fence(
+    'fence_ephemeral_monitors_held_update_12',
+    'UPDATE OF status ON ephemeral_monitors',
+    `NEW.status = 'reaped' AND ${heldBy('NEW.id')}`,
+  );
+}
+
+/** The first migration that needs the events package's tables. */
 const retriesToEventsVersion = 11;
+
+interface EventQueues {
+  retries: RetryQueue;
+  held: HeldObservations;
+}
 
 /** Append one migration for each schema version (002 §3.2). */
 const migrations = [
@@ -432,6 +515,10 @@ const migrations = [
     version: retriesToEventsVersion,
     apply: moveRetriesToEvents,
   },
+  {
+    version: 12,
+    apply: moveHeldBatchesToEvents,
+  },
 ];
 
 const migrationLedger = 'agentmonitors_migrations';
@@ -549,7 +636,7 @@ function migrateSchema(sqlite: BetterSQLiteClient): void {
     simple: true,
   }) as number;
   sqlite.pragma('synchronous = FULL');
-  let retries: RetryQueue | undefined;
+  let queues: EventQueues | undefined;
   // Check under the writer lock after connection setup and between steps
   // so this opener also refuses a concurrently committed newer version (002 §3.2).
   const advance = sqlite.transaction(() => {
@@ -563,9 +650,9 @@ function migrateSchema(sqlite: BetterSQLiteClient): void {
         `Missing database migration for schema version ${String(current + 1)}.`,
       );
     }
-    if (next.version === retriesToEventsVersion && !retries) return 'retries';
+    if (next.version >= retriesToEventsVersion && !queues) return 'queues';
     if (version === undefined) sqlite.exec(createMigrationLedger);
-    next.apply(sqlite, retries);
+    next.apply(sqlite, queues);
     sqlite
       .prepare(`INSERT INTO ${migrationLedger} (version) VALUES (?)`)
       .run(next.version);
@@ -575,9 +662,14 @@ function migrateSchema(sqlite: BetterSQLiteClient): void {
   for (;;) {
     const outcome = advance.immediate();
     if (outcome === 'done') break;
-    // The queue cannot be created inside a migration's transaction. Waiting
-    // until it is needed keeps its tables out of a database refused earlier.
-    if (outcome === 'retries') retries = new RetryQueue(sqlite);
+    // They cannot be created inside a migration's transaction. Waiting until
+    // they are needed keeps their tables out of a database refused earlier.
+    if (outcome === 'queues') {
+      queues = {
+        retries: new RetryQueue(sqlite),
+        held: new HeldObservations(sqlite),
+      };
+    }
   }
   sqlite.pragma(`synchronous = ${String(defaultSynchronous)}`);
 }

@@ -291,8 +291,8 @@ export const sessionEventState = sqliteTable('session_event_state', {
 
 /**
  * Per-monitor runtime state: the source plugin's change-detection baseline
- * (`source_state`), notify/debounce/rollup timing (`notify_state`), and the last
- * completed-tick timestamp. Keyed by `(monitor_id, workspace_path)` — NOT
+ * (`source_state`), notify timing (`notify_state`; held observations are in the
+ * events package's tables), and the last completed-tick timestamp. Keyed by `(monitor_id, workspace_path)` — NOT
  * `monitor_id` alone — because the same monitor id can exist in unrelated
  * workspaces sharing one global DB (issue #345 / #307): keying by id alone let
  * one workspace's file-fingerprint baseline leak into another, so a second

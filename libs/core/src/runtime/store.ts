@@ -92,6 +92,7 @@ import type {
   MonitorDeliveryProjection,
   MonitorDeliveryState,
   MonitorRuntimeState,
+  NotifyRuntimeState,
   MaterializationRetryQuery,
   MaterializationRetryRecord,
   MaterializationRetrySummary,
@@ -124,7 +125,7 @@ import {
   POST_MONITOR_ID,
   messageStateForProjection,
 } from './message-policy.js';
-import { registerStoreWriter } from './store-writer.js';
+import { heldBatches, registerStoreWriter } from './store-writer.js';
 import { isVerifyScratchObjectKey } from './verify-scratch-key.js';
 import { readNotifyState } from './notify-state-reader.js';
 import { eventTagsError, readEventTags } from './event-tags.js';
@@ -1401,23 +1402,32 @@ export class RuntimeStore {
     monitorId: string,
     workspacePath: string | null,
   ): MonitorRuntimeState {
-    const row = asInternalDb(this.db)
-      .select()
-      .from(monitorState)
-      .where(monitorStateKey(monitorId, workspacePath))
-      .get();
-    if (!row) {
+    const db = asInternalDb(this.db);
+    // One snapshot, so a batch is never seen without the timing that holds it.
+    return db.$client.transaction(() => {
+      const row = db
+        .select()
+        .from(monitorState)
+        .where(monitorStateKey(monitorId, workspacePath))
+        .get();
+      if (!row) {
+        return {
+          notifyState: {},
+        };
+      }
       return {
-        notifyState: {},
+        ...(row.lastObservationAt
+          ? { lastObservationAt: row.lastObservationAt }
+          : {}),
+        sourceState: parseJson(row.sourceState, {}),
+        notifyState: readNotifyState(
+          row.notifyState,
+          monitorId,
+          workspacePath,
+          () => heldBatches(this).read({ monitorId, workspacePath }),
+        ),
       };
-    }
-    return {
-      ...(row.lastObservationAt
-        ? { lastObservationAt: row.lastObservationAt }
-        : {}),
-      sourceState: parseJson(row.sourceState, {}),
-      notifyState: readNotifyState(row.notifyState, monitorId, workspacePath),
-    };
+    })();
   }
 
   setMonitorState(
@@ -1431,38 +1441,37 @@ export class RuntimeStore {
   ): void {
     const now = new Date();
     const db = asInternalDb(this.db);
-    const existing = db
-      .select()
-      .from(monitorState)
-      .where(monitorStateKey(monitorId, workspacePath))
-      .get();
-
-    if (existing) {
-      db.update(monitorState)
-        .set({
-          lastObservationAt: state.lastObservationAt ?? null,
-          lastFingerprint: null,
-          sourceState: JSON.stringify(state.sourceState ?? {}),
-          notifyState: JSON.stringify(state.notifyState ?? {}),
-          updatedAt: now,
-        })
-        .where(eq(monitorState.id, existing.id))
-        .run();
-      return;
-    }
-
-    db.insert(monitorState)
-      .values({
-        id: ulid(),
-        monitorId,
-        workspacePath,
-        lastObservationAt: state.lastObservationAt ?? null,
-        lastFingerprint: null,
-        sourceState: JSON.stringify(state.sourceState ?? {}),
-        notifyState: JSON.stringify(state.notifyState ?? {}),
-        updatedAt: now,
+    // The events package keeps the held observations; the row keeps the rest.
+    const { pendingDebounce, pendingRollup, ...timing } = (state.notifyState ??
+      {}) as NotifyRuntimeState;
+    const values = {
+      lastObservationAt: state.lastObservationAt ?? null,
+      lastFingerprint: null,
+      sourceState: JSON.stringify(state.sourceState ?? {}),
+      notifyState: JSON.stringify(timing),
+      updatedAt: now,
+    };
+    db.$client
+      .transaction(() => {
+        const { changes } = db
+          .update(monitorState)
+          .set(values)
+          .where(monitorStateKey(monitorId, workspacePath))
+          .run();
+        if (changes === 0) {
+          db.insert(monitorState)
+            .values({ id: ulid(), monitorId, workspacePath, ...values })
+            .run();
+        }
+        heldBatches(this).write(
+          { monitorId, workspacePath },
+          {
+            ...(pendingDebounce ? { pendingDebounce } : {}),
+            ...(pendingRollup ? { pendingRollup } : {}),
+          },
+        );
       })
-      .run();
+      .immediate();
   }
 
   /**

@@ -1,6 +1,9 @@
 import { testIsolation } from '../../scripts/test-isolation/config.mjs';
 import { configDefaults, defineConfig } from 'vitest/config';
-import { serialTestFiles } from './src/serial-test-files.test-support.js';
+import {
+  killFaultTestFiles,
+  serialTestFiles,
+} from './src/serial-test-files.test-support.js';
 
 export default defineConfig({
   test: {
@@ -12,6 +15,7 @@ export default defineConfig({
     exclude: [
       ...configDefaults.exclude,
       ...serialTestFiles,
+      ...killFaultTestFiles,
       'src/commands/cli.docker.test.ts',
     ],
   },

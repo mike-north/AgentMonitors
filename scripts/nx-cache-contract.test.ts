@@ -140,7 +140,7 @@ describe('test inputs outside the owning project', () => {
   });
 
   it('CLI tests hash the agent plugin and owned-process helpers they load', () => {
-    for (const target of ['test', 'test:serial']) {
+    for (const target of ['test', 'test:serial', 'test:kill-fault']) {
       expect(plan('@agentmonitors/cli', target)).toEqual(
         expect.arrayContaining([
           'file:agent-plugins/agentmonitors/hooks/hooks.json',
@@ -189,7 +189,7 @@ it.each(['@agentmonitors/cli', '@agentmonitors/source-command-poll'])(
   30_000,
 );
 
-it('keeps the CLI serial suite cacheable', () => {
+it('keeps the CLI serial and kill-fault suites cacheable', () => {
   expect(
     JSON.parse(
       execFileSync(
@@ -198,7 +198,12 @@ it('keeps the CLI serial suite cacheable', () => {
         { cwd: REPO_ROOT, encoding: 'utf8' },
       ),
     ),
-  ).toMatchObject({ targets: { 'test:serial': { cache: true } } });
+  ).toMatchObject({
+    targets: {
+      'test:serial': { cache: true },
+      'test:kill-fault': { cache: true },
+    },
+  });
 }, 30_000);
 
 describe('host facilities that change what a suite exercises', () => {

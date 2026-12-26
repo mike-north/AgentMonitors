@@ -39,7 +39,7 @@ function trackedTestSources(): string[] {
 describe('CLI build ownership', () => {
   // Pre-fix, these targets inherited only `^build`, so nothing but the
   // self-building test below ensured the CLI bundle existed for its own suite.
-  it.each(['test', 'test:serial'])(
+  it.each(['test', 'test:serial', 'test:kill-fault'])(
     'builds the CLI before its %s target',
     (target) => {
       const project = JSON.parse(
