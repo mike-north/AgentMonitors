@@ -11,7 +11,7 @@ import { workspacePaths } from './workspace-paths.js';
  * An already recorded socket is never replaced: a second daemon on another
  * `--socket` must not redirect the workspace's hooks. `AGENTMONITORS_SOCKET`
  * and `AGENTMONITORS_DB` are per-process overrides: under either, nothing is
- * recorded, so the recorded socket and database always belong together.
+ * recorded, so an override is never pinned for later sessions.
  *
  * @returns whether the file now newly records the socket.
  * @internal

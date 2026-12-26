@@ -3,7 +3,7 @@
 `daemon run --detach` now records its socket in `.claude/agentmonitors.local.md`, so `hook deliver`
 reaches a daemon started by hand; a socket already recorded is kept, nothing is recorded under an
 `AGENTMONITORS_SOCKET` or `AGENTMONITORS_DB` override, and `session start` no longer overwrites what
-was written to the file while its daemon booted. `hook claim` with an unknown
+was written to the file while its daemon booted, nor turns monitoring back on if it was turned off meanwhile. `hook claim` with an unknown
 session id exits 1 with `Session not found` instead of printing `null`, and a host session id is
 answered with the AgentMon id to use. `session start` and `session end` report a missing or unreadable
 stdin payload on stderr (stdout empty, exit 0) and document the payload in `--help`. `Session not

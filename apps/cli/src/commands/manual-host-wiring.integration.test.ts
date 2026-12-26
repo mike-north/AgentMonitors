@@ -129,6 +129,23 @@ describe('manual host wiring', () => {
     expect((await deliver()).stderr).not.toContain('no per-workspace socket');
   });
 
+  it('a daemon on another --socket is not recorded beside one on the derived socket', async () => {
+    await succeed(['daemon', 'run', '--detach']);
+    // As a foreground `daemon run` leaves it: serving, but nothing recorded.
+    const unrecorded = '---\nenabled: true\n---\n';
+    writeFileSync(
+      path.join(root, '.claude', 'agentmonitors.local.md'),
+      unrecorded,
+    );
+    const other = path.join(root, 'other.sock');
+    try {
+      await succeed(['daemon', 'run', '--detach', '--socket', other]);
+      expect(localState()).toBe(unrecorded);
+    } finally {
+      await agentmonitors(['daemon', 'stop', '--socket', other]);
+    }
+  });
+
   it('a daemon on another --socket does not replace the recorded one', async () => {
     await succeed(['daemon', 'run', '--detach']);
     const recorded = localState();

@@ -25,6 +25,7 @@ vi.mock('../runtime-client.js', () => ({
 import { startOrJoinDaemon } from '../daemon-start.js';
 import { readHookPayload } from '../hook-payload.js';
 import { readLocalState, writeLocalState } from '../local-state.js';
+import { openSessionClient } from '../runtime-client.js';
 import { runSessionStartAction } from './session.js';
 
 let workspace: string;
@@ -84,4 +85,23 @@ describe('session start writing local state after a slow boot', () => {
     await runSessionStartAction('claude');
     expect(readLocalState(workspace).reapAfterMs).toBe(0);
   });
+
+  it.each(['ready', 'failed'] as const)(
+    'leaves monitoring off when it was turned off during a %s boot',
+    async (status) => {
+      vi.mocked(startOrJoinDaemon).mockImplementationOnce(() => {
+        writeLocalState(workspace, { enabled: false, reapAfterMs: 0 });
+        return Promise.resolve({ status, message: 'no daemon' } as Awaited<
+          ReturnType<typeof startOrJoinDaemon>
+        >);
+      });
+      vi.mocked(openSessionClient).mockClear();
+      await runSessionStartAction('claude');
+      expect(readLocalState(workspace)).toEqual({
+        enabled: false,
+        reapAfterMs: 0,
+      });
+      expect(openSessionClient).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -136,15 +136,12 @@ Example:
 
 /**
  * The coordination file as it is now, for a write that follows a slow boot:
- * another command may have written to it since `snapshot` was read. Falls back
- * to the snapshot when the file no longer reads as enabled.
+ * another command may have written to it since it was first read. `undefined`
+ * when monitoring was turned off meanwhile, which a write must not undo.
  */
-function latestLocalState(
-  workspacePath: string,
-  snapshot: LocalState,
-): LocalState {
+function latestEnabledState(workspacePath: string): LocalState | undefined {
   const latest = readLocalState(workspacePath);
-  return latest.enabled ? latest : snapshot;
+  return latest.enabled ? latest : undefined;
 }
 
 /**
@@ -671,10 +668,12 @@ export async function runSessionStartAction(
       // `describeBootFailedNoSocketWarning` in `hook-deliver-warnings.ts`).
       // `socket`/`db` are NOT persisted here — only a successful boot earns
       // that (see the success path below).
-      persistState({
-        ...latestLocalState(workspacePath, state),
-        lastBootFailureAt: new Date().toISOString(),
-      });
+      const latest = latestEnabledState(workspacePath);
+      if (latest)
+        persistState({
+          ...latest,
+          lastBootFailureAt: new Date().toISOString(),
+        });
       diagnostic(`AgentMon: ${result.message}`);
       return;
     }
@@ -684,8 +683,14 @@ export async function runSessionStartAction(
   // spreading a stale `state.lastBootFailureAt` forward) so the NEXT `hook
   // deliver` sees a clean, fully-booted workspace, not a leftover "the last
   // boot failed" note from a prior session (issue #389 review finding 6).
-  const { lastBootFailureAt: _staleBootFailure, ...clearedState } =
-    latestLocalState(workspacePath, state);
+  const latest = latestEnabledState(workspacePath);
+  if (!latest) {
+    diagnostic(
+      'AgentMon: monitoring was turned off while the daemon started; no session was registered.',
+    );
+    return;
+  }
+  const { lastBootFailureAt: _staleBootFailure, ...clearedState } = latest;
   persistState({ ...clearedState, socket, db });
 
   try {

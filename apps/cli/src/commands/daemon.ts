@@ -1104,11 +1104,15 @@ Foreground vs background:
           reportError(`${identityMessage}${cleanupNote}`, false);
           return;
         }
-        const recorded = recordDetachedDaemonEndpoint(
-          workspace,
-          socketPath,
-          dbPath,
+        // With a daemon already on the derived socket, which the hook and manual
+        // commands use, recording another would redirect them (005 §9.2).
+        const derivedSocket = resolveSocketPath(
+          workspacePaths(workspace).socket,
         );
+        const recorded =
+          (socketPath === derivedSocket ||
+            !(await daemonAvailable(derivedSocket))) &&
+          recordDetachedDaemonEndpoint(workspace, socketPath, dbPath);
         console.log('AgentMon daemon started in the background.');
         if (pid !== undefined) console.log(`  pid:    ${String(pid)}`);
         console.log(`  socket: ${socketPath}`);
