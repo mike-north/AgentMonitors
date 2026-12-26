@@ -379,3 +379,20 @@ describe('doctor channel-workspace check (issue #824)', () => {
     );
   }, 30_000);
 });
+
+describe('channel serve workspace spelling (issue #877)', () => {
+  it('registers its session under the normalized path', async () => {
+    await startDaemon();
+    await channelServe(`${repo}/`, 'lead');
+
+    const workspaces = (): (string | undefined)[] => {
+      const listed = cli(['session', 'list', '--format', 'json']);
+      return (JSON.parse(listed.stdout) as { workspacePath?: string }[]).map(
+        (session) => session.workspacePath,
+      );
+    };
+    await until(() => workspaces().length > 0);
+
+    expect(workspaces()).toEqual([repo]);
+  }, 30_000);
+});

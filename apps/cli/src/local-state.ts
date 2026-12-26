@@ -1,15 +1,35 @@
 /** Workspace coordination shared by daemon startup, hooks and offline CLI readers. */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  chownSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import {
   PRIVATE_FILE_MODE,
   restrictExistingPathMode,
 } from '@agentmonitors/core';
+import { resolveSocketPath } from './daemon-ipc.js';
+import { workspaceHash, workspacePaths } from './workspace-paths.js';
 
 export interface LocalState {
   enabled: boolean;
   socket?: string;
   db?: string;
+  /**
+   * The workspace a derived `socket` or `db` was derived for, recorded only when
+   * one of them is derived. A copy of the file in another directory reads
+   * without the paths derived for that workspace.
+   */
+  workspace?: string;
   reapAfterMs?: number;
   /** Complete unapplied claim-ttl-ms field line, including whitespace; only runtime construction interprets it. */
   claimTtlMs?: string;
@@ -72,6 +92,53 @@ function parseFrontmatter(raw: string): Record<string, unknown> | null {
   return data;
 }
 
+/** Whether two spellings name one directory, symlinked spellings included. */
+function isSameDirectory(recorded: string, workspacePath: string): boolean {
+  if (path.resolve(recorded) === path.resolve(workspacePath)) return true;
+  try {
+    const a = statSync(recorded);
+    const b = statSync(workspacePath);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `file` is this workspace's `name`, whatever data root it is under. */
+function isWorkspaceData(
+  workspacePath: string,
+  file: string,
+  name: string,
+): boolean {
+  return path
+    .resolve(file)
+    .endsWith(
+      path.join(
+        path.sep,
+        'agentmonitors',
+        'workspaces',
+        workspaceHash(workspacePath),
+        name,
+      ),
+    );
+}
+
+/** Whether `db` is the default derived from this workspace's path. */
+function isDerivedDb(workspacePath: string, db: string): boolean {
+  return isWorkspaceData(workspacePath, db, 'inbox.db');
+}
+
+/**
+ * Whether `socket` is the default derived from this workspace's path, either as
+ * spelled or as the shorter path that replaces one over the socket limit.
+ */
+function isDerivedSocket(workspacePath: string, socket: string): boolean {
+  return (
+    isWorkspaceData(workspacePath, socket, 'agentmonitors.sock') ||
+    socket === resolveSocketPath(workspacePaths(workspacePath).socket)
+  );
+}
+
 /** Read coordination only. Absent/unparseable → disabled; claim policy remains unapplied raw text. */
 export function readLocalState(workspacePath: string): LocalState {
   let raw: string;
@@ -88,18 +155,134 @@ export function readLocalState(workspacePath: string): LocalState {
   }
   if (data === null) return { enabled: false };
   const reap = data['reap-after-ms'];
+  const recorded = data['workspace'];
+  const owner = typeof recorded === 'string' ? recorded : undefined;
+  // A record for another directory came with a copy of this file. Each path
+  // derived for that directory is dropped; a hand-written one stays.
+  const copiedFrom =
+    owner !== undefined && !isSameDirectory(owner, workspacePath)
+      ? owner
+      : undefined;
+  const saved = (
+    key: 'socket' | 'db',
+    isDerived: (workspace: string, value: string) => boolean,
+  ): string | undefined => {
+    const value = data[key];
+    if (typeof value !== 'string') return undefined;
+    return copiedFrom !== undefined && isDerived(copiedFrom, value)
+      ? undefined
+      : value;
+  };
+  const socket = saved('socket', isDerivedSocket);
+  const db = saved('db', isDerivedDb);
+  const endpoint = {
+    ...(socket !== undefined ? { socket } : {}),
+    ...(db !== undefined ? { db } : {}),
+    ...(owner !== undefined && copiedFrom === undefined
+      ? { workspace: owner }
+      : {}),
+  };
   return {
     enabled: data['enabled'] === true,
     ...(typeof data['claim-ttl-ms'] === 'string'
       ? { claimTtlMs: data['claim-ttl-ms'] }
       : {}),
-    ...(typeof data['socket'] === 'string' ? { socket: data['socket'] } : {}),
-    ...(typeof data['db'] === 'string' ? { db: data['db'] } : {}),
+    ...endpoint,
     reapAfterMs: typeof reap === 'number' ? reap : DEFAULT_REAP_AFTER_MS,
     ...(typeof data['last-boot-failure-at'] === 'string'
       ? { lastBootFailureAt: data['last-boot-failure-at'] }
       : {}),
   };
+}
+
+/**
+ * The file a write must replace: the end of the symlink chain, so a symlinked
+ * state file stays a symlink.
+ */
+function writeTarget(file: string): string {
+  let current = file;
+  // The bound matches the kernel's usual symlink-loop limit.
+  for (let hop = 0; hop < 40; hop++) {
+    try {
+      if (!lstatSync(current).isSymbolicLink()) return current;
+      const link = readlinkSync(current);
+      // A relative link starts at the directory that really holds it, which a
+      // symlinked `.claude/` makes differ from the spelled one. It is joined
+      // unnormalized so `..` is followed as the kernel follows it.
+      current = path.isAbsolute(link)
+        ? link
+        : `${realpathSync.native(path.dirname(current))}/${link}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return current;
+      throw error;
+    }
+  }
+  throw new Error(`Too many symbolic links: ${file}`);
+}
+
+/** Rename failures after which writing the existing file can still work. */
+const IN_PLACE_ERROR_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'EBUSY']);
+
+/** Rewrite `target` itself. Not atomic, but keeps its owner and group. */
+function writeInPlace(target: string, content: string): void {
+  writeFileSync(target, content, {
+    encoding: 'utf-8',
+    mode: PRIVATE_FILE_MODE,
+  });
+  restrictExistingPathMode(target, PRIVATE_FILE_MODE);
+}
+
+/** Give `file` the owner of `target`; false when that is not permitted. */
+function takeOwner(file: string, target: string): boolean {
+  const wanted = statSync(target);
+  const actual = statSync(file);
+  if (wanted.uid === actual.uid && wanted.gid === actual.gid) return true;
+  try {
+    chownSync(file, wanted.uid, wanted.gid);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Replace `target` by renaming a complete owner-only file over it, so a
+ * concurrent reader sees the old content or the new, never a partial file. The
+ * new file keeps the old one's owner and group. Where the directory or the
+ * owner does not allow that, the file is rewritten in place. An unchanged file
+ * is not rewritten.
+ */
+function replaceFile(target: string, content: string): void {
+  let current: string | undefined;
+  try {
+    current = readFileSync(target, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (current === content) {
+    // A looser file left by an earlier version is still tightened.
+    restrictExistingPathMode(target, PRIVATE_FILE_MODE);
+    return;
+  }
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, content, {
+      encoding: 'utf-8',
+      mode: PRIVATE_FILE_MODE,
+      flag: 'wx',
+    });
+    // The creation mode is subject to the umask.
+    restrictExistingPathMode(temporary, PRIVATE_FILE_MODE);
+    if (current !== undefined && !takeOwner(temporary, target))
+      writeInPlace(target, content);
+    else renameSync(temporary, target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (!IN_PLACE_ERROR_CODES.has(code)) throw error;
+    writeInPlace(target, content);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
 /** Write the coordination file (creates `.claude/`). Frontmatter only. */
@@ -114,12 +297,21 @@ export function writeLocalState(
   // per-workspace socket/db paths — not a secret, but part of the local trust
   // boundary.
   mkdirSync(path.dirname(target), { recursive: true });
+  // Only derived paths belong to one directory; hand-written ones stay valid
+  // wherever the file is.
+  const owner =
+    state.workspace ??
+    ((state.db && isDerivedDb(workspacePath, state.db)) ||
+    (state.socket && isDerivedSocket(workspacePath, state.socket))
+      ? path.resolve(workspacePath)
+      : undefined);
   const lines = [
     '---',
     `enabled: ${String(state.enabled)}`,
     ...(claimTtlMs !== undefined ? [claimTtlMs] : []),
     ...(state.socket ? [`socket: ${state.socket}`] : []),
     ...(state.db ? [`db: ${state.db}`] : []),
+    ...(owner !== undefined ? [`workspace: ${owner}`] : []),
     `reap-after-ms: ${String(state.reapAfterMs ?? DEFAULT_REAP_AFTER_MS)}`,
     ...(state.lastBootFailureAt
       ? [`last-boot-failure-at: ${state.lastBootFailureAt}`]
@@ -129,12 +321,5 @@ export function writeLocalState(
     '> Local AgentMon coordination state. Gitignored; safe to delete (it is regenerated).',
     '',
   ];
-  writeFileSync(target, lines.join('\n'), {
-    encoding: 'utf-8',
-    mode: PRIVATE_FILE_MODE,
-  });
-  // `.claude/` belongs to the host tool, so only tighten the file we own; a
-  // stale looser file left by an earlier version is re-tightened here (the
-  // `writeFileSync` mode above only applies when it *creates* the file).
-  restrictExistingPathMode(target, PRIVATE_FILE_MODE);
+  replaceFile(writeTarget(target), lines.join('\n'));
 }

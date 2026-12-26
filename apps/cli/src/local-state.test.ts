@@ -1,14 +1,36 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
+  chmodSync,
+  chownSync,
+  closeSync,
+  lstatSync,
   mkdtempSync,
   mkdirSync,
+  openSync,
+  readdirSync,
+  renameSync,
+  cpSync,
   rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
   readFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readLocalState, writeLocalState } from './local-state.js';
+import { workspacePaths } from './workspace-paths.js';
+import { resolveSocketPath } from './daemon-ipc.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    chownSync: vi.fn(actual.chownSync),
+    renameSync: vi.fn(actual.renameSync),
+  };
+});
 
 // DEFAULT_REAP_AFTER_MS is 5 * 60 * 1000 = 300_000 — keep in sync with the module.
 const DEFAULT_REAP_AFTER_MS = 5 * 60 * 1_000;
@@ -247,3 +269,269 @@ it.each(['claim-ttl-ms: 0 \t', '\tclaim-ttl-ms \t:\t60000  \t'])(
     }
   },
 );
+
+/** Concurrent hooks read this file while `session start` rewrites it. */
+describe('state file replacement', () => {
+  const withWorkspace = (run: (ws: string, file: string) => void): void => {
+    const ws = mkdtempSync(path.join(tmpdir(), 'agentmon-ls-'));
+    try {
+      run(ws, path.join(ws, '.claude', 'agentmonitors.local.md'));
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  };
+
+  it('never changes the content a reader already has open', () => {
+    withWorkspace((ws, file) => {
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      const before = readFileSync(file, 'utf8');
+      const reader = openSync(file, 'r');
+      try {
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+        expect(readFileSync(reader, 'utf8')).toBe(before);
+      } finally {
+        closeSync(reader);
+      }
+      expect(readLocalState(ws).socket).toBe('/x/b.sock');
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+    });
+  });
+
+  it('skips an unchanged write but still tightens the mode', () => {
+    withWorkspace((ws, file) => {
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      chmodSync(file, 0o644);
+      utimesSync(file, new Date(1000), new Date(1000));
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      expect(statSync(file).mtimeMs).toBe(1000);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  it.each([
+    ['an existing', true],
+    ['a dangling', false],
+  ])('writes through %s symlink and keeps the link', (_name, exists) => {
+    withWorkspace((ws, file) => {
+      const real = path.join(ws, 'shared', 'state.md');
+      mkdirSync(path.dirname(real));
+      if (exists) writeFileSync(real, '---\nenabled: true\n---\n');
+      mkdirSync(path.dirname(file));
+      symlinkSync(path.join('..', 'shared', 'state.md'), file);
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      expect(lstatSync(file).isSymbolicLink()).toBe(true);
+      expect(readFileSync(real, 'utf8')).toContain('socket: /x/a.sock');
+      expect(readdirSync(path.dirname(real))).toEqual(['state.md']);
+    });
+  });
+
+  const fail = (code: string) => () => {
+    throw Object.assign(new Error(code), { code });
+  };
+
+  it.each(['EACCES', 'EPERM', 'EROFS', 'EBUSY'])(
+    'writes in place when the rename fails with %s',
+    (code) => {
+      withWorkspace((ws, file) => {
+        writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+        const inode = statSync(file).ino;
+        vi.mocked(renameSync).mockImplementationOnce(fail(code));
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+        expect(readLocalState(ws).socket).toBe('/x/b.sock');
+        expect(statSync(file).ino).toBe(inode);
+        expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+      });
+    },
+  );
+
+  // Only root can give a file to another owner.
+  describe.runIf(process.getuid?.() === 0)('another user’s file', () => {
+    const writeAsOther = (ws: string, file: string): void => {
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      chownSync(file, 999, 998);
+    };
+
+    it('keeps the owner and group', () => {
+      withWorkspace((ws, file) => {
+        writeAsOther(ws, file);
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+        expect(statSync(file)).toMatchObject({ uid: 999, gid: 998 });
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      });
+    });
+
+    it('writes in place when the owner cannot be kept', () => {
+      withWorkspace((ws, file) => {
+        writeAsOther(ws, file);
+        const inode = statSync(file).ino;
+        vi.mocked(chownSync).mockImplementationOnce(fail('EPERM'));
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+        expect(statSync(file)).toMatchObject({ ino: inode, uid: 999 });
+        expect(readLocalState(ws).socket).toBe('/x/b.sock');
+        expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+      });
+    });
+  });
+
+  it('resolves a relative link from the directory that really holds it', () => {
+    withWorkspace((root, _file) => {
+      const ws = path.join(root, 'ws');
+      const dot = path.join(root, 'dot', 'claude');
+      mkdirSync(ws);
+      mkdirSync(dot, { recursive: true });
+      symlinkSync(dot, path.join(ws, '.claude'));
+      const real = path.join(root, 'dot', 'state.md');
+      writeFileSync(real, '---\nenabled: true\n---\n');
+      symlinkSync('../state.md', path.join(dot, 'agentmonitors.local.md'));
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      expect(readFileSync(real, 'utf8')).toContain('socket: /x/a.sock');
+      expect(readdirSync(ws)).toEqual(['.claude']);
+    });
+  });
+
+  it('keeps the old file and no temporary file when the rename fails', () => {
+    withWorkspace((ws, file) => {
+      writeLocalState(ws, { enabled: true, socket: '/x/a.sock' });
+      vi.mocked(renameSync).mockImplementationOnce(() => {
+        throw new Error('rename failed');
+      });
+      expect(() => {
+        writeLocalState(ws, { enabled: true, socket: '/x/b.sock' });
+      }).toThrow('rename failed');
+      expect(readLocalState(ws).socket).toBe('/x/a.sock');
+      expect(readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
+    });
+  });
+});
+
+/** A copied directory must not reach the original's daemon (002 §10.2). */
+describe('copied state file', () => {
+  const withCopy = (
+    write: (original: string) => void,
+    run: (original: string, copy: string, root: string) => void,
+  ): void => {
+    const root = mkdtempSync(path.join(tmpdir(), 'agentmon-ls-'));
+    try {
+      const original = path.join(root, 'a');
+      const copy = path.join(root, 'b');
+      mkdirSync(original);
+      write(original);
+      cpSync(original, copy, { recursive: true });
+      run(original, copy, root);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const writeDerived = (ws: string): void => {
+    const { socket, db } = workspacePaths(ws);
+    writeLocalState(ws, { enabled: true, socket, db });
+  };
+
+  it('ignores derived paths recorded for another directory', () => {
+    withCopy(writeDerived, (original, copy) => {
+      expect(readLocalState(original).db).toBe(workspacePaths(original).db);
+      const copied = readLocalState(copy);
+      expect(copied.enabled).toBe(true);
+      expect(copied.socket).toBeUndefined();
+      expect(copied.db).toBeUndefined();
+      writeDerived(copy);
+      expect(readLocalState(copy).db).toBe(workspacePaths(copy).db);
+    });
+  });
+
+  it('keeps them when the same directory is reached through a symlink', () => {
+    withCopy(writeDerived, (original, _copy, root) => {
+      const link = path.join(root, 'link');
+      symlinkSync(original, link);
+      const state = readLocalState(link);
+      expect(state.db).toBe(workspacePaths(original).db);
+      writeLocalState(link, state);
+      expect(readLocalState(original)).toEqual(state);
+    });
+  });
+
+  it.each([
+    ['socket', 'db'],
+    ['db', 'socket'],
+  ] as const)(
+    'keeps a hand-written %s in a copy and drops the derived %s',
+    (custom, derived) => {
+      withCopy(
+        (ws) => {
+          writeLocalState(ws, {
+            enabled: true,
+            ...workspacePaths(ws),
+            [custom]: '/x/custom',
+          });
+        },
+        (original, copy) => {
+          expect(readLocalState(original)[derived]).toBe(
+            workspacePaths(original)[derived],
+          );
+          expect(readLocalState(copy)[custom]).toBe('/x/custom');
+          expect(readLocalState(copy)[derived]).toBeUndefined();
+        },
+      );
+    },
+  );
+
+  it('drops a derived socket that was shortened to fit the limit', () => {
+    vi.stubEnv('XDG_DATA_HOME', path.join(tmpdir(), 'x'.repeat(100)));
+    try {
+      withCopy(
+        (ws) => {
+          writeLocalState(ws, {
+            enabled: true,
+            socket: resolveSocketPath(workspacePaths(ws).socket),
+            db: '/x/i.db',
+          });
+        },
+        (original, copy) => {
+          expect(readLocalState(original).socket).toBeDefined();
+          expect(readLocalState(copy).socket).toBeUndefined();
+          expect(readLocalState(copy).db).toBe('/x/i.db');
+        },
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps hand-written paths, in a copy too', () => {
+    const custom = { socket: '/x/a.sock', db: '/x/i.db' };
+    withCopy(
+      (ws) => {
+        writeLocalState(ws, { enabled: true, ...custom });
+      },
+      (original, copy) => {
+        expect(readLocalState(original)).toMatchObject(custom);
+        expect(readLocalState(copy)).toMatchObject(custom);
+      },
+    );
+  });
+
+  it('trusts a file without the marker and adds it on the next write', () => {
+    withCopy(
+      (ws) => {
+        const { socket, db } = workspacePaths(ws);
+        const file = path.join(ws, '.claude', 'agentmonitors.local.md');
+        mkdirSync(path.dirname(file));
+        writeFileSync(
+          file,
+          `---\nenabled: true\nsocket: ${socket}\ndb: ${db}\n---\n`,
+        );
+      },
+      (original, copy) => {
+        const state = readLocalState(original);
+        expect(state.db).toBe(workspacePaths(original).db);
+        writeLocalState(original, state);
+        expect(readLocalState(original).workspace).toBe(original);
+        // A copy taken before the marker existed cannot be told apart, and a
+        // write from it must not claim the original's paths as its own.
+        writeLocalState(copy, readLocalState(copy));
+        expect(readLocalState(copy).workspace).toBeUndefined();
+      },
+    );
+  });
+});

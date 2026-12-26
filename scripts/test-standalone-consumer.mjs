@@ -475,11 +475,12 @@ Tell the agent an incoming change landed.
   assert.ok(incomingEvent);
   // spec 002 §5.4: the event title is the monitor's authored name
   assert.equal(incomingEvent.title, 'Watch incoming');
-  // spec 003 §6.2: the source's own text — "Incoming change: <path>
-  // (<changeKind>)" — is carried by summary
-  assert.equal(
-    incomingEvent.summary,
-    'Incoming change: tracked/file.txt (modified)',
+  // spec 003 §6.2: the source's own text — "Git ref change: <path>
+  // (<changeKind>)" plus the latest step's commits — is carried by summary
+  assert.ok(
+    incomingEvent.summary.startsWith(
+      'Git ref change: tracked/file.txt (modified) in latest step ',
+    ),
   );
   // spec 003 §2.3 + §6.2: runtime copies changeKind into queryScope.changeKind
   assert.equal(incomingEvent.queryScope.changeKind, 'modified');

@@ -114,6 +114,16 @@ export interface Observation {
    * @see docs/specs/002-runtime-delivery.md §4.1
    */
   salience?: Urgency;
+  /**
+   * Set when this observation reports the source's own health instead of the
+   * watched content: it started `failing`, or it `recovered`. The runtime
+   * delivers it as it stands, without the monitor's `shape` or `payload`
+   * transform, which are written for the content.
+   *
+   * @see docs/specs/002-runtime-delivery.md §1.1.6
+   * @see docs/specs/003-source-plugins.md §11.5
+   */
+  health?: 'failing' | 'recovered';
   /** Point-in-time snapshot metadata captured at fire time */
   snapshot?: unknown;
 }
@@ -180,6 +190,13 @@ export interface ObservationResult {
    * a dry-run instead of getting quietly wrong diffing in production.
    */
   warnings?: string[];
+  /**
+   * Set when the run behind this result produced nothing usable although the source still
+   * returns a result (a health observation, a new state). The runtime admits
+   * the result as usual and records the run as `errored` with this message, so
+   * it MUST NOT contain `env` values or command output (003 §2.9).
+   */
+  failure?: string;
   /**
    * Optional report of the one-shot execution behind this result, for sources
    * that run something (`command-poll`). `agentmonitors monitor test` shows it.

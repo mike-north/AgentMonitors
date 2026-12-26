@@ -17,10 +17,11 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ObservationContext,
   ObservationResult,
@@ -39,6 +40,22 @@ function ctx(previousState?: unknown): ObservationContext {
 /** argv that runs an inline Node program — a real subprocess, no shell. */
 function nodeArgv(program: string): string[] {
   return [process.execPath, '-e', program];
+}
+
+const scriptDir = mkdtempSync(join(tmpdir(), 'am-command-poll-'));
+afterAll(() => {
+  rmSync(scriptDir, { recursive: true, force: true });
+});
+
+/**
+ * argv that stays the same while what it prints changes, as when the watched
+ * thing changes. A different argv is a different target, which baselines anew
+ * (003 §11.4). Call it immediately before the observation that runs it.
+ */
+function changingArgv(program: string, ...args: string[]): string[] {
+  const script = join(scriptDir, 'program.cjs');
+  writeFileSync(script, program);
+  return [process.execPath, script, ...args];
 }
 
 describe('source-command-poll', () => {
@@ -94,13 +111,15 @@ describe('source-command-poll', () => {
     it('accepts an explicit sh -c argv form (the supported pipeline idiom)', async () => {
       // ["sh","-c","<pipeline>"] is a valid argv array — shell features are opt-in
       // by spawning a shell explicitly, not by the source word-splitting a string.
+      // `env` varies the output without changing the command being watched.
+      const command = ['sh', '-c', 'printf "$OUT"'];
       const baseline = await source.observe(
-        { command: ['sh', '-c', 'printf one'] },
+        { command, env: { OUT: 'one' } },
         ctx(),
       );
       expect(baseline.observations).toHaveLength(0);
       const changed = await source.observe(
-        { command: ['sh', '-c', 'printf two'] },
+        { command, env: { OUT: 'two' } },
         ctx(baseline.nextState),
       );
       expect(changed.observations).toHaveLength(1);
@@ -250,11 +269,11 @@ describe('source-command-poll', () => {
 
     it('text-diff (default): detects a stdout change', async () => {
       const baseline = await source.observe(
-        { command: nodeArgv('process.stdout.write("v1")') },
+        { command: changingArgv('process.stdout.write("v1")') },
         ctx(),
       );
       const changed = await source.observe(
-        { command: nodeArgv('process.stdout.write("v2")') },
+        { command: changingArgv('process.stdout.write("v2")') },
         ctx(baseline.nextState),
       );
       expect(changed.observations).toHaveLength(1);
@@ -277,7 +296,7 @@ describe('source-command-poll', () => {
 
     it('exit-code: ignores stdout-only changes, fires on exit-code change', async () => {
       const config = {
-        command: nodeArgv('process.stdout.write("v1")'),
+        command: changingArgv('process.stdout.write("v1")'),
         'change-detection': { strategy: 'exit-code' },
       };
       const baseline = await source.observe(config, ctx());
@@ -285,7 +304,7 @@ describe('source-command-poll', () => {
       // Different stdout, same exit code 0 — must NOT fire under exit-code.
       const stdoutOnly = await source.observe(
         {
-          command: nodeArgv('process.stdout.write("v2-different")'),
+          command: changingArgv('process.stdout.write("v2-different")'),
           'change-detection': { strategy: 'exit-code' },
         },
         ctx(baseline.nextState),
@@ -295,7 +314,7 @@ describe('source-command-poll', () => {
       // Same stdout, different exit code — must fire.
       const exitChanged = await source.observe(
         {
-          command: nodeArgv(
+          command: changingArgv(
             'process.stdout.write("v2-different");process.exit(3)',
           ),
           'change-detection': { strategy: 'exit-code' },
@@ -307,7 +326,9 @@ describe('source-command-poll', () => {
 
     it('json-diff: ignores key reordering and whitespace', async () => {
       const config = {
-        command: nodeArgv('process.stdout.write(JSON.stringify({a:1,b:2}))'),
+        command: changingArgv(
+          'process.stdout.write(JSON.stringify({a:1,b:2}))',
+        ),
         'change-detection': { strategy: 'json-diff' },
       };
       const baseline = await source.observe(config, ctx());
@@ -315,7 +336,7 @@ describe('source-command-poll', () => {
       // Same JSON, keys reordered + whitespace — must NOT fire.
       const reordered = await source.observe(
         {
-          command: nodeArgv(
+          command: changingArgv(
             'process.stdout.write("{ \\"b\\": 2,  \\"a\\": 1 }")',
           ),
           'change-detection': { strategy: 'json-diff' },
@@ -327,7 +348,9 @@ describe('source-command-poll', () => {
       // Different value — must fire.
       const valueChanged = await source.observe(
         {
-          command: nodeArgv('process.stdout.write(JSON.stringify({a:1,b:99}))'),
+          command: changingArgv(
+            'process.stdout.write(JSON.stringify({a:1,b:99}))',
+          ),
           'change-detection': { strategy: 'json-diff' },
         },
         ctx(reordered.nextState),
@@ -337,7 +360,7 @@ describe('source-command-poll', () => {
 
     it('json-diff: top-level ignore-paths removes noisy fields before comparison', async () => {
       const config = {
-        command: nodeArgv(
+        command: changingArgv(
           'process.stdout.write(JSON.stringify({stable:"same",duration:"1m"}))',
         ),
         'change-detection': {
@@ -349,7 +372,7 @@ describe('source-command-poll', () => {
 
       const noisyOnly = await source.observe(
         {
-          command: nodeArgv(
+          command: changingArgv(
             'process.stdout.write(JSON.stringify({stable:"same",duration:"2m"}))',
           ),
           'change-detection': {
@@ -363,7 +386,7 @@ describe('source-command-poll', () => {
 
       const stableChanged = await source.observe(
         {
-          command: nodeArgv(
+          command: changingArgv(
             'process.stdout.write(JSON.stringify({stable:"changed",duration:"3m"}))',
           ),
           'change-detection': {
@@ -380,9 +403,9 @@ describe('source-command-poll', () => {
   // Keyed-collection change detection (003 §12) wired through command-poll. The
   // shared diff lives in @agentmonitors/core; these verify command-poll consumes it.
   describe('keyed-collection (003 §12)', () => {
-    /** argv that prints a fixed JSON document. */
+    /** A constant argv that prints `doc`. */
     function jsonArgv(doc: unknown): string[] {
-      return nodeArgv(
+      return changingArgv(
         `process.stdout.write(${JSON.stringify(JSON.stringify(doc))})`,
       );
     }
@@ -601,7 +624,11 @@ describe('source-command-poll', () => {
   describe('AC3: nonzero-exit result is diffed, not swallowed (003 §11.2/§11.7)', () => {
     it('reports a changed nonzero-exit output as an observation', async () => {
       const baseline = await source.observe(
-        { command: nodeArgv('process.stdout.write("first");process.exit(2)') },
+        {
+          command: changingArgv(
+            'process.stdout.write("first");process.exit(2)',
+          ),
+        },
         ctx(),
       );
       // Baseline establishes state even though exit code is nonzero (a result).
@@ -613,7 +640,11 @@ describe('source-command-poll', () => {
       });
 
       const changed = await source.observe(
-        { command: nodeArgv('process.stdout.write("second");process.exit(2)') },
+        {
+          command: changingArgv(
+            'process.stdout.write("second");process.exit(2)',
+          ),
+        },
         ctx(baseline.nextState),
       );
       expect(changed.observations).toHaveLength(1);
@@ -632,7 +663,7 @@ describe('source-command-poll', () => {
         command: ['this-binary-does-not-exist-agentmonitors-xyz'],
       };
       const goodWith = (out: string) => ({
-        command: nodeArgv(`process.stdout.write(${JSON.stringify(out)})`),
+        command: changingArgv(`process.stdout.write(${JSON.stringify(out)})`),
       });
 
       // Establish a real baseline first.
@@ -643,6 +674,7 @@ describe('source-command-poll', () => {
       const fail1 = await source.observe(badBinary, ctx(baseline.nextState));
       expect(fail1.observations).toHaveLength(1);
       expect(fail1.observations[0]?.title).toContain('Command failing');
+      expect(fail1.observations[0]?.health).toBe('failing');
       // Prior baseline is kept untouched (no state loss).
       expect(fail1.nextState).toMatchObject({
         stdout: 'output-A',
@@ -682,6 +714,7 @@ describe('source-command-poll', () => {
       const recovered = await source.observe(good, ctx(failing.nextState));
       expect(recovered.observations).toHaveLength(1);
       expect(recovered.observations[0]?.title).toContain('Command recovered');
+      expect(recovered.observations[0]?.health).toBe('recovered');
     });
 
     it('timeout: a hung child fails with one ok→failing observation', async () => {
@@ -725,6 +758,7 @@ describe('source-command-poll', () => {
       );
       expect(recovered.observations).toHaveLength(1);
       expect(recovered.observations[0]?.title).toContain('Command recovered');
+      expect(recovered.observations[0]?.health).toBe('recovered');
       expect(recovered.nextState).toMatchObject({
         stdout: 'hello',
         health: 'ok',
@@ -1061,27 +1095,27 @@ describe('source-command-poll', () => {
   describe('observation identity (003 §11.4)', () => {
     it('defaults objectKey to the joined argv and honors a key override', async () => {
       const baseline = await source.observe(
-        { command: nodeArgv('process.stdout.write("x")') },
+        { command: changingArgv('process.stdout.write("x")') },
         ctx(),
       );
       const changed = await source.observe(
-        { command: nodeArgv('process.stdout.write("y")') },
+        { command: changingArgv('process.stdout.write("y")') },
         ctx(baseline.nextState),
       );
       const obs = changed.observations[0];
       expect(obs?.objectKey).toBe(
-        nodeArgv('process.stdout.write("y")').join(' '),
+        changingArgv('process.stdout.write("y")').join(' '),
       );
       expect(obs?.changeKind).toBe('modified');
       expect(obs?.queryScope).toEqual({ command: obs?.objectKey });
 
       // `key` override.
       const baseKeyed = await source.observe(
-        { command: nodeArgv('process.stdout.write("a")'), key: 'my-key' },
+        { command: changingArgv('process.stdout.write("a")'), key: 'my-key' },
         ctx(),
       );
       const keyed = await source.observe(
-        { command: nodeArgv('process.stdout.write("b")'), key: 'my-key' },
+        { command: changingArgv('process.stdout.write("b")'), key: 'my-key' },
         ctx(baseKeyed.nextState),
       );
       expect(keyed.observations[0]?.objectKey).toBe('my-key');
@@ -1097,9 +1131,9 @@ describe('source-command-poll', () => {
       // A long trailing argument stands in for the reported jq program: the
       // program ignores it, but it lands in the joined-argv objectKey.
       const jqTail = 'jq:'.concat('[.[] | {number, state}]'.repeat(12));
-      const argv = [...nodeArgv('process.stdout.write("a")'), jqTail];
+      const argv = changingArgv('process.stdout.write("a")', jqTail);
       const baseline = await source.observe({ command: argv }, ctx());
-      const changedArgv = [...nodeArgv('process.stdout.write("b")'), jqTail];
+      const changedArgv = changingArgv('process.stdout.write("b")', jqTail);
       const changed = await source.observe(
         { command: changedArgv },
         ctx(baseline.nextState),
@@ -1118,10 +1152,10 @@ describe('source-command-poll', () => {
 
     // 003 §11.4: snapshot.command is the argv array, not the objectKey string.
     it('snapshot.command is the argv array, not objectKey (003 §11.4)', async () => {
-      const argv = nodeArgv('process.stdout.write("snap-test")');
+      const argv = changingArgv('process.stdout.write("snap-test")');
       const baseline = await source.observe({ command: argv }, ctx());
       const changed = await source.observe(
-        { command: nodeArgv('process.stdout.write("snap-test-2")') },
+        { command: changingArgv('process.stdout.write("snap-test-2")') },
         ctx(baseline.nextState),
       );
       const obs = changed.observations[0];
@@ -1133,7 +1167,7 @@ describe('source-command-poll', () => {
       };
       // snapshot.command must be the argv array, not the objectKey string.
       expect(snapshot.command).toEqual(
-        nodeArgv('process.stdout.write("snap-test-2")'),
+        changingArgv('process.stdout.write("snap-test-2")'),
       );
       expect(Array.isArray(snapshot.command)).toBe(true);
       // snapshot.command and payload.command refer to the same data.
@@ -1403,12 +1437,14 @@ describe.skipIf(process.platform === 'win32')(
       // wall-clock timeout and the close-fallback window, but must never cause
       // the already-successful exit to be reported as a timeout.
       const fast = {
-        command: ['sh', '-c', 'echo hi; sleep 5 & exit 0'],
+        command: ['sh', '-c', 'echo "$OUT"; sleep 5 & exit 0'],
+        env: { OUT: 'hi' },
         timeout: '1s',
       };
 
+      // The same command with other output, so `fast` reads as a change.
       const baseline = await source.observe(
-        { command: nodeArgv('process.stdout.write("seed")') },
+        { ...fast, env: { OUT: 'seed' } },
         ctx(),
       );
 
@@ -1538,6 +1574,24 @@ describe('execution reports and source health (003 §2.9)', () => {
     },
   );
 
+  it.each([
+    ['text-diff', ['sh', '-c', 'echo out; exit 3'], undefined],
+    ['json-diff', ['sh', '-c', 'exit 1'], undefined],
+    ['exit-code', ['sh', '-c', 'exit 3'], undefined],
+    ['text-diff', ['true'], undefined],
+    ['exit-code', ['no such program'], 'ENOENT'],
+    ['text-diff', ['sh', '-c', 'kill -TERM $$'], 'terminated by signal'],
+  ])('sets failure under %s for %j', async (strategy, command, expected) => {
+    const run = () =>
+      source.observe({
+        command,
+        'change-detection': { strategy },
+      });
+    const { failure } = await run();
+    if (expected === undefined) expect(failure).toBeUndefined();
+    else expect(failure).toContain(expected);
+  });
+
   it('says nothing for a nonzero exit under exit-code', () => {
     expect(describeHealth(config('exit-code'), state(3, 'ok'))).toBeUndefined();
   });
@@ -1592,4 +1646,89 @@ describe('execution reports and source health (003 §2.9)', () => {
       ),
     ).rejects.toThrow('Command exited with status 2 and stdout is not JSON');
   });
+});
+
+describe('source-command-poll: editing what is watched (003 §11.4, issue #890)', () => {
+  const echo = (text: string): string[] => [
+    process.execPath,
+    '-e',
+    `process.stdout.write(${JSON.stringify(text)})`,
+  ];
+
+  it('baselines silently when the command changes', async () => {
+    const first = await source.observe({ command: echo('one') }, ctx());
+
+    const edited = await source.observe(
+      { command: echo('two') },
+      ctx(first.nextState),
+    );
+    const settled = await source.observe(
+      { command: echo('two') },
+      ctx(edited.nextState),
+    );
+
+    expect(edited.observations).toEqual([]);
+    expect(settled.observations).toEqual([]);
+  });
+
+  it('baselines a keyed collection silently when its path changes', async () => {
+    const command = echo('{"open":[{"id":1}],"done":[{"id":2}]}');
+    const config = (at: string) => ({
+      command,
+      'change-detection': {
+        strategy: 'json-diff',
+        collection: { path: at, key: 'id' },
+      },
+    });
+    const first = await source.observe(config('open'), ctx());
+
+    const edited = await source.observe(config('done'), ctx(first.nextState));
+
+    expect(edited.observations).toEqual([]);
+  });
+
+  it('keeps the old baseline tied to its command across a failing run', async () => {
+    const first = await source.observe({ command: echo('one') }, ctx());
+    const failing = await source.observe(
+      { command: [process.execPath, '-e', 'process.exit(1)'], timeout: '1s' },
+      ctx(first.nextState),
+    );
+    const broken = await source.observe(
+      { command: ['/nonexistent-command'] },
+      ctx(failing.nextState),
+    );
+
+    const recovered = await source.observe(
+      { command: echo('two') },
+      ctx(broken.nextState),
+    );
+
+    expect(recovered.observations.map((o) => o.title)).toEqual([
+      expect.stringContaining('Command recovered'),
+    ]);
+  });
+
+  it.each([
+    ['unchanged output', 'one', 0],
+    ['changed output', 'two', 1],
+  ])(
+    'compares state saved without a target as before: %s',
+    async (_label, next, expected) => {
+      const released = {
+        stdout: 'one',
+        exitCode: 0,
+        truncated: false,
+        health: 'ok',
+        baselined: true,
+      };
+
+      const result = await source.observe(
+        { command: echo(next) },
+        ctx(released),
+      );
+
+      expect(result.observations).toHaveLength(expected);
+      expect(result.nextState).toHaveProperty('target', expect.any(String));
+    },
+  );
 });

@@ -1,6 +1,6 @@
 import type { DeliveryClaim, DeliveryEventSummary } from '@agentmonitors/core';
 import {
-  appendMarkerWithinCap as appendSharedMarkerWithinCap,
+  appendMarkerWithinCap,
   buildEventBlock as buildSharedEventBlock,
   escapeShellPath,
   packWholeBlocks as packSharedWholeBlocks,
@@ -109,8 +109,8 @@ export function renderHookReminderFooter(
  * rendered by one marker, falsely implying the mid-truncated event's own
  * omitted tail would also redeliver).
  *
- * `agentmonitors events list` **requires** `--session <id>` (issue #420 P2,
- * `apps/cli/src/commands/events.ts`) — a bare `agentmonitors events list
+ * `events list --unread` is per session and needs `--session <id>` (issue #420
+ * P2, `apps/cli/src/commands/events.ts`) — a bare `agentmonitors events list
  * --unread` exits 1, so the marker renders the exact, directly executable
  * command for the session that received THIS delivery, taking `sessionId`
  * from the claim itself and sanitizing it the same way every other
@@ -119,7 +119,7 @@ export function renderHookReminderFooter(
  * would otherwise corrupt the rendered command.
  *
  * The caller passes this marker's own length to {@link packEventsUnderCap}
- * and {@link truncateForCap} — so the varying length of a longer or shorter
+ * and {@link truncateWithMarker} — so the varying length of a longer or shorter
  * session id (and, now, socket path) is already accounted for in cap sizing;
  * no separate adjustment is needed at each call site.
  */
@@ -233,33 +233,6 @@ export interface HookDeliveryOutput {
 }
 
 /**
- * Truncate `value` so the returned string is at most `cap` UTF-16 code units,
- * cutting only at a Unicode CODE-POINT boundary (never splitting a surrogate
- * pair) and, when truncation occurs, appending `marker` so the final string —
- * marker included — is still ≤ `cap`. Delegates to the shared
- * {@link truncateWithMarker} (`delivery-event-render.ts`) so this transport and
- * the channel's per-event diff bound share one code-point-safe implementation.
- */
-function truncateForCap(value: string, cap: number, marker: string): string {
-  return truncateWithMarker(value, cap, marker);
-}
-
-/**
- * Append `marker` to `body`, trimming `body` at a Unicode code-point boundary
- * only if the marker would push it past `cap`, so the result (marker
- * included) is always ≤ `cap`. Used for the single pathological case where
- * one event's own block already exceeds the cap and must be shown partially
- * (see {@link renderHookDelivery}).
- */
-function appendMarkerWithinCap(
-  body: string,
-  cap: number,
-  marker: string,
-): string {
-  return appendSharedMarkerWithinCap(body, cap, marker);
-}
-
-/**
  * The one-line acknowledge instruction appended to the body-injection header
  * (issue #434). A body-injection delivery (settled high-urgency events, or the
  * `post-compact` recap) CLAIMS the events it renders — but claiming is not
@@ -368,48 +341,42 @@ interface HeaderPacked {
 /**
  * Pack `events`' whole blocks under `cap` with a {@link buildHeader} whose
  * per-batch ack instruction names EXACTLY the ids of the events the packing
- * actually includes (PR #445 review, finding 1) — a fixed point, since the
- * header's own length depends on how many ids it lists, which depends on how
- * much room is left for blocks, which depends on the header's length.
+ * actually includes (PR #445 review, finding 1). The header's own length
+ * depends on how many ids it lists, so the answer is the largest `k` for which
+ * the header naming `events.slice(0, k)` plus those `k` blocks fits.
  *
- * **Tests each candidate `k` directly rather than iterating a fixed-point
- * guess (PR #445 review, round-6 finding — the prior iterative-narrowing
- * approach could oscillate: `guess=2` packs 1, the shorter 1-id header then
- * packs 2, `guess` bounces 2→1→2→1… without ever landing on a `k` where the
- * header's named ids equal what's included, falling through to a header that
- * names FEWER ids than the blocks actually rendered — an under-scoped
- * `--event-ids` that lets a compliant ack silently drop unrendered rows).**
- * Descends `k` from `events.length` to `0` and, for each, builds the header
- * naming exactly `events.slice(0, k)` and packs ONLY `blocks.slice(0, k)` — so
- * `packed.includedCount` can never exceed `k` (the input array itself holds no
- * more), and the candidate is self-consistent exactly when all `k` of those
- * blocks fit (`packed.includedCount === k`). `k = 0` (empty header, zero
- * blocks) is always self-consistent, so the descent is guaranteed to return
- * before exhausting the loop — no fixed-point search, no oscillation, no
- * under-scoped header.
+ * **Grows `k` from `0` and stops at the first that does not fit.** Fit is
+ * monotonic in `k`: each further event adds its block and, to the header, its
+ * id and a separator, so the assembled length strictly increases. The work is
+ * therefore bounded by what fits under `cap`, not by how many events are
+ * pending: the Codex hook has a fixed deadline, and sizing every candidate down
+ * from a large backlog exceeded it before anything was claimed (issue #878).
+ * `k = 0` (no ids named, no blocks) is always self-consistent.
  */
 function resolveHookHeaderPacking(
   events: DeliveryEventSummary[],
-  blocks: string[],
   sessionId: string,
   cap: number,
   socketPath: string | undefined,
 ): HeaderPacked {
-  for (let k = events.length; k >= 0; k--) {
-    const eventIds = events.slice(0, k).map((event) => event.eventId);
-    const header = buildHeader(sessionId, eventIds, socketPath);
-    const packed = packWholeBlocks(header, blocks.slice(0, k), cap);
-    if (packed.includedCount === k) {
-      return { text: packed.text, includedCount: k, header };
-    }
+  const header = buildHeader(sessionId, [], socketPath);
+  let best: HeaderPacked = { text: header, includedCount: 0, header };
+  const eventIds: string[] = [];
+  const blocks: string[] = [];
+  for (const event of events) {
+    eventIds.push(event.eventId);
+    // Built on demand: an event past the first misfit is never rendered.
+    blocks.push(buildEventBlock(event));
+    const candidateHeader = buildHeader(sessionId, eventIds, socketPath);
+    const packed = packWholeBlocks(candidateHeader, blocks, cap);
+    if (packed.includedCount !== blocks.length) break;
+    best = {
+      text: packed.text,
+      includedCount: blocks.length,
+      header: candidateHeader,
+    };
   }
-  /* c8 ignore start -- k=0 (no ids named, no blocks attempted) always matches
-   * `packed.includedCount === k`, so the loop above always returns by then;
-   * this is unreachable and exists only to satisfy the return-type checker. */
-  throw new Error(
-    'unreachable: resolveHookHeaderPacking did not converge at k=0',
-  );
-  /* c8 ignore stop */
+  return best;
 }
 
 /**
@@ -442,19 +409,11 @@ export function packEventsUnderCap(
   socketPath?: string,
 ): number {
   if (events.length === 0) return 0;
-  const blocks = events.map(buildEventBlock);
-  const whole = resolveHookHeaderPacking(
-    events,
-    blocks,
-    sessionId,
-    cap,
-    socketPath,
-  );
-  if (whole.includedCount === blocks.length) return blocks.length;
+  const whole = resolveHookHeaderPacking(events, sessionId, cap, socketPath);
+  if (whole.includedCount === events.length) return events.length;
   const markerLength = buildHookDeferredMarker(sessionId, socketPath).length;
   const reserved = resolveHookHeaderPacking(
     events,
-    blocks,
     sessionId,
     cap - markerLength,
     socketPath,
@@ -532,27 +491,19 @@ export function resolveHookClaimFit(
   cap: number = MAX_ADDITIONAL_CONTEXT,
   deferredMarker: string = buildHookDeferredMarker(sessionId, socketPath),
 ): HookClaimFit {
-  const blocks = events.map(buildEventBlock);
-  const whole = resolveHookHeaderPacking(
-    events,
-    blocks,
-    sessionId,
-    cap,
-    socketPath,
-  );
-  if (whole.includedCount === blocks.length && !moreDeferred) {
-    return { fits: true, includedCount: blocks.length, whole, reserved: whole };
+  const whole = resolveHookHeaderPacking(events, sessionId, cap, socketPath);
+  if (whole.includedCount === events.length && !moreDeferred) {
+    return { fits: true, includedCount: events.length, whole, reserved: whole };
   }
   const reserved = resolveHookHeaderPacking(
     events,
-    blocks,
     sessionId,
     cap - deferredMarker.length,
     socketPath,
   );
   const includedCount = Math.max(1, reserved.includedCount);
   return {
-    fits: includedCount === blocks.length,
+    fits: includedCount === events.length,
     includedCount,
     whole,
     reserved,
@@ -719,7 +670,7 @@ export function renderHookDeliveryWithCoverage(
       hookSpecificOutput: {
         hookEventName,
         additionalContext:
-          truncateForCap(
+          truncateWithMarker(
             `${HOOK_ATTRIBUTION_PREFIX}${reminder}${actionStep}`,
             MAX_ADDITIONAL_CONTEXT - pendingSuffix.length,
             claimedUnreadMarker,

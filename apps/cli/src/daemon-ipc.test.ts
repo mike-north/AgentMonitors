@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -927,6 +928,68 @@ describe('resolveSocketPath — explicit substitution warning (issue #337)', () 
     expect(writeSpy).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+describe.skipIf(process.platform === 'win32')(
+  'createDaemonServer close() — socket ownership',
+  () => {
+    it('leaves a file that replaced its socket', async () => {
+      const socketPath = tempSocketPath('replaced');
+      const server = createDaemonServer({
+        runtime: createRuntime(':memory:'),
+        socketPath,
+      });
+      await server.listen();
+      rmSync(socketPath);
+      writeFileSync(socketPath, 'successor');
+
+      await server.close();
+
+      expect(existsSync(socketPath)).toBe(true);
+    });
+
+    it('removes its own socket and leaves no staging file', async () => {
+      const socketPath = tempSocketPath('owned');
+      const server = createDaemonServer({
+        runtime: createRuntime(':memory:'),
+        socketPath,
+      });
+      await server.listen();
+      expect(readdirSync(path.dirname(socketPath))).toEqual(['owned.sock']);
+
+      await server.close();
+
+      expect(readdirSync(path.dirname(socketPath))).toEqual([]);
+    });
+  },
+);
+
+describe.skipIf(process.platform === 'win32')(
+  'resolveSocketPath — the limit is in bytes (issue #872)',
+  () => {
+    /** A socket path of exactly `bytes` bytes and two fewer characters. */
+    function multibyteSocketPath(bytes: number): string {
+      const root = mkdtempSync('/tmp/am-mb-');
+      tempRoots.push(root);
+      const padding = bytes - Buffer.byteLength(`${root}/éé.sock`);
+      return `${root}/éé${'s'.repeat(padding)}.sock`;
+    }
+
+    it('keeps a path of 100 bytes', () => {
+      const candidate = multibyteSocketPath(100);
+      expect(resolveSocketPath(candidate)).toBe(candidate);
+    });
+
+    it('substitutes a path within 100 characters but over 100 bytes', () => {
+      const candidate = multibyteSocketPath(102);
+      expect(candidate.length).toBe(100);
+
+      expect(path.dirname(resolveSocketPath(candidate))).toBe(
+        expectedFallbackDir(),
+      );
+    });
+  },
+);
 
 // ---------------------------------------------------------------------------
 // createDaemonServer: startup lock (stale-lock recovery, live-lock rejection) (#68)
