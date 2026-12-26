@@ -667,6 +667,11 @@ export function createDaemonServer({
 }: DaemonServerOptions): {
   listen(): Promise<void>;
   close(): Promise<void>;
+  /**
+   * Resolves once every admitted request has finished, answered or not. After
+   * {@link close}, wait for this before closing the database they write to.
+   */
+  settled(): Promise<void>;
 } {
   ensureSocketDir(socketPath);
   const dataRoot = resolvePathIdentity(resolveDataRoot());
@@ -814,8 +819,7 @@ export function createDaemonServer({
    * successor may bind `socketPath` as soon as this starts, so the path is
    * unlinked only here, and only while it still names this server's file.
    * Replies in flight get a short grace; a silent client cannot hold shutdown.
-   * Requests still running then lose only their reply: this settles after they
-   * do, so the owner may close the database they write to.
+   * Requests still running then lose only their reply; see `settled`.
    */
   function shutdown(): Promise<void> {
     closing ??= new Promise<void>((resolve, reject) => {
@@ -838,10 +842,8 @@ export function createDaemonServer({
       server.close((error) => {
         clearTimeout(grace);
         const failure = error ?? unlinkError;
-        void Promise.allSettled(dispatches).then(() => {
-          if (failure) reject(failure);
-          else resolve();
-        });
+        if (failure) reject(failure);
+        else resolve();
       });
     });
     return closing;
@@ -939,6 +941,9 @@ export function createDaemonServer({
       }
     },
     close: shutdown,
+    async settled() {
+      await Promise.allSettled(dispatches);
+    },
   };
 }
 

@@ -369,6 +369,7 @@ export async function runLoop(
     } finally {
       try {
         await server.close();
+        await server.settled();
         console.log(
           `AgentMon daemon stopped at ${new Date().toISOString()}: ${stopReason ?? 'run loop ended'}.`,
         );

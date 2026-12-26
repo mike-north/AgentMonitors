@@ -504,6 +504,7 @@ describe('runLoop — reap registry scan runs only when the lease could matter',
           });
         },
         close: () => Promise.resolve(),
+        settled: () => Promise.resolve(),
       }),
     );
 
@@ -590,6 +591,7 @@ describe('runLoop — channel lease deadlines', () => {
             };
           });
         },
+        settled: () => Promise.resolve(),
         close: async () => {
           stoppedAt = performance.now();
         },
