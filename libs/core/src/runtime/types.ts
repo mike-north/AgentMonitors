@@ -900,7 +900,7 @@ export interface PendingDebounceState {
  * since the last window flush is appended to `observations`; unlike
  * `PendingDebounceState` there is **no** `dueAt` reset on each new observation —
  * the flush time is schedule-driven (the author's `window` cron), not
- * settle-driven. The batch is persisted in `monitor_state.notify_state` and
+ * settle-driven. The batch is stored durably (002 §4.7) and
  * **MUST** survive a daemon restart (002 §4.4 step 1, BP1); it is hydrated and
  * flushed on the first tick where the window cron fires with a non-empty batch.
  *

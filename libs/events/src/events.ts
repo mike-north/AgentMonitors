@@ -436,6 +436,26 @@ class SqliteEvents implements Events {
     });
   }
 
+  settle(reaction: string, key: string): number {
+    const { registered } = this.registeredStep(reaction);
+    return inTransaction(this.db, () => {
+      this.queueNewEvents(registered);
+      this.prepare(
+        `UPDATE events_log SET settled_at = :now
+           WHERE sequence IN (SELECT sequence FROM events_queue
+               WHERE reaction = :reaction AND key = :key)
+             AND NOT EXISTS (SELECT 1 FROM events_queue AS q
+               WHERE q.sequence = events_log.sequence AND q.reaction <> :reaction)`,
+      ).run({ now: this.nowMs(), reaction, key });
+      const { changes } = this.prepare(
+        'DELETE FROM events_queue WHERE reaction = ? AND key = ?',
+      ).run(reaction, key);
+      const row = this.keyRow(reaction, key);
+      if (row) this.settleKey(reaction, key, row.state, row.wake_at);
+      return Number(changes);
+    });
+  }
+
   forget(reaction: string): void {
     if (this.db.inTransaction) {
       throw new Error('forget() cannot be called inside a transaction.');

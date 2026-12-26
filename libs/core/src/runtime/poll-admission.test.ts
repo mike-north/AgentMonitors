@@ -711,12 +711,18 @@ describe('SQLite admission fault boundaries', () => {
         'monitor_snapshots',
         'session_event_state',
         'session_object_cursor',
-        'events_log',
       ]) {
         expect
           .soft(f.observer.client.prepare(`SELECT * FROM ${table}`).all())
           .toEqual([]);
       }
+      expect
+        .soft(
+          f.observer.client
+            .prepare("SELECT * FROM events_log WHERE topic = 'monitor-event'")
+            .all(),
+        )
+        .toEqual([]);
       expect.soft(f.store.projectedSessionIdsForLastEvent()).toEqual(cache);
       const failureHistory = f.reader
         .listObservationHistory({ monitorId: 'span' })

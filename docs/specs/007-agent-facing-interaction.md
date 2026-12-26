@@ -381,14 +381,14 @@ delivery is being **held** by one of the runtime's already-recorded hold mechani
 observability surface **MUST** derive the armed set from that existing substrate — it introduces **no
 new watching** (PP9) — namely:
 
-| Hold mechanism                         | Where recorded (already durable)                | Spec ref                                  |
-| -------------------------------------- | ----------------------------------------------- | ----------------------------------------- |
-| High-urgency 15 s settle window        | event age vs `DEFAULT_HIGH_URGENCY_SETTLE_MS`   | [002 §9.1](./002-runtime-delivery.md)     |
-| Debounce `settle-for` batch            | `monitor_state.notify_state` pending debounce   | [002 §3, §4.3](./002-runtime-delivery.md) |
-| Throttle `suppress-for` window         | `monitor_state.notify_state` suppression window | [002 §4.2](./002-runtime-delivery.md)     |
-| Scheduled-rollup `window` not yet open | `notify_state.pendingRollup` batch              | [002 §4.4](./002-runtime-delivery.md)     |
-| `net` intermediate collapse            | `session_event_state.net_suppressed_at`         | [002 §1.1.7](./002-runtime-delivery.md)   |
-| Interpret significance suppression     | `session_event_state.interpret_*`               | [002 §1.1.8](./002-runtime-delivery.md)   |
+| Hold mechanism                         | Where recorded (already durable)                | Spec ref                                    |
+| -------------------------------------- | ----------------------------------------------- | ------------------------------------------- |
+| High-urgency 15 s settle window        | event age vs `DEFAULT_HIGH_URGENCY_SETTLE_MS`   | [002 §9.1](./002-runtime-delivery.md)       |
+| Debounce `settle-for` batch            | held batch and its deadline                     | [002 §4.3, §4.7](./002-runtime-delivery.md) |
+| Throttle `suppress-for` window         | `monitor_state.notify_state` suppression window | [002 §4.2](./002-runtime-delivery.md)       |
+| Scheduled-rollup `window` not yet open | held batch                                      | [002 §4.4, §4.7](./002-runtime-delivery.md) |
+| `net` intermediate collapse            | `session_event_state.net_suppressed_at`         | [002 §1.1.7](./002-runtime-delivery.md)     |
+| Interpret significance suppression     | `session_event_state.interpret_*`               | [002 §1.1.8](./002-runtime-delivery.md)     |
 
 Because every hold is already recorded durably and already surfaced (per-monitor) by
 `monitor explain` ([002 §10.7](./002-runtime-delivery.md)), the armed bucket is a **read** across

@@ -16,6 +16,7 @@ import {
   type SynchronousWriterCallback,
   type WriterCallbackResult,
 } from './runtime-transaction.js';
+import { HeldObservations } from './held-batches.js';
 import type { PolicyNotifyState } from './notify-policy.js';
 import {
   InvalidNotifyStateError,
@@ -24,12 +25,24 @@ import {
 
 /** Store lifetime owns the binding; transaction support never retains a dead store. */
 const connections = new WeakMap<object, Database>();
+const heldObservations = new WeakMap<object, HeldObservations>();
 
 /** Bind a store to its existing driver; never open a second descriptor. @internal */
 export function registerStoreWriter(store: object, db: RuntimeDb): void {
   // RuntimeDb erases the Drizzle driver from its public API; this is the same
   // concrete connection owned by RuntimeStore, not a separately opened handle.
-  connections.set(store, (db as unknown as { $client: Database }).$client);
+  const client = (db as unknown as { $client: Database }).$client;
+  connections.set(store, client);
+  heldObservations.set(store, new HeldObservations(client));
+}
+
+/** The observations a registered store's monitors hold. @internal */
+export function heldBatches(store: object): HeldObservations {
+  const held = heldObservations.get(store);
+  if (!held) {
+    throw new Error('Runtime store has no registered writer.');
+  }
+  return held;
 }
 
 /** Resolve only a registered store's owned connection. @internal */
@@ -189,41 +202,52 @@ export function recordMonitorAcquisition(
  * query makes every write on this connection fail until it finishes.
  * @internal
  */
-export function* workspaceNotifyStates(
+export function workspaceNotifyStates(
   store: object,
   workspacePath: string,
-): IterableIterator<{
+): {
   monitorId: string;
   state: PolicyNotifyState | InvalidNotifyStateError;
   lastObservationAt?: Date;
-}> {
-  const rows = storeWriter(store)
-    .prepare(
-      'SELECT monitor_id, notify_state, last_observation_at FROM monitor_state WHERE workspace_path = ? ORDER BY monitor_id',
-    )
-    .all(workspacePath) as {
-    monitor_id: string;
-    notify_state: string;
-    last_observation_at: number | null;
-  }[];
-  for (const row of rows) {
-    let state: PolicyNotifyState | InvalidNotifyStateError;
-    try {
-      state = readNotifyState(row.notify_state, row.monitor_id, workspacePath);
-    } catch (error) {
-      if (!(error instanceof InvalidNotifyStateError)) throw error;
-      state = error;
-    }
-    yield {
-      monitorId: row.monitor_id,
-      state,
-      ...(row.last_observation_at === null
-        ? {}
-        : {
-            lastObservationAt: new Date(row.last_observation_at * 1000),
-          }),
-    };
-  }
+}[] {
+  const client = storeWriter(store);
+  // One snapshot: a batch another process releases must be seen either held or
+  // with the timing and receipt of its release.
+  return client.transaction(() => {
+    const rows = client
+      .prepare(
+        'SELECT monitor_id, notify_state, last_observation_at FROM monitor_state WHERE workspace_path = ? ORDER BY monitor_id',
+      )
+      .all(workspacePath) as {
+      monitor_id: string;
+      notify_state: string;
+      last_observation_at: number | null;
+    }[];
+    return rows.map((row) => {
+      const monitorId = row.monitor_id;
+      let state: PolicyNotifyState | InvalidNotifyStateError;
+      try {
+        state = readNotifyState(
+          row.notify_state,
+          monitorId,
+          workspacePath,
+          () => heldBatches(store).read({ monitorId, workspacePath }),
+        );
+      } catch (error) {
+        if (!(error instanceof InvalidNotifyStateError)) throw error;
+        state = error;
+      }
+      return {
+        monitorId,
+        state,
+        ...(row.last_observation_at === null
+          ? {}
+          : {
+              lastObservationAt: new Date(row.last_observation_at * 1000),
+            }),
+      };
+    });
+  })();
 }
 
 /** Read timestamps and tag diagnostics using the session-less event scope. @internal */
@@ -355,14 +379,20 @@ export function commitNotifyPolicyEdit(
   store: object,
   monitorId: string,
   workspacePath: string,
-  notifyState: unknown,
+  notifyState: PolicyNotifyState,
 ): void {
+  const {
+    pendingDebounce: _debounce,
+    pendingRollup: _rollup,
+    ...timing
+  } = notifyState;
   const result = storeWriter(store)
     .prepare(
       'UPDATE monitor_state SET notify_state = ? WHERE monitor_id = ? AND workspace_path = ?',
     )
-    .run(JSON.stringify(notifyState), monitorId, workspacePath);
+    .run(JSON.stringify(timing), monitorId, workspacePath);
   if (result.changes !== 1) {
     throw new Error('Notify edit requires one existing scoped state row.');
   }
+  heldBatches(store).write({ monitorId, workspacePath }, notifyState);
 }

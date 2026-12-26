@@ -24,6 +24,7 @@ import {
   heldNotifyStage,
 } from './held-notify-diagnosis.js';
 import { failMaterializationRetry } from './retry-fixture.test-support.js';
+import { editHeldObservations } from './held-fixture.test-support.js';
 
 // Compare database images with `Buffer#equals`, not `toEqual`: Vitest walks a
 // Buffer element by element, about 0.5 s per comparison of these ~220 KB images
@@ -715,12 +716,12 @@ async function ephemeralHold(global: boolean, databasePath = ':memory:') {
 it.each([
   [
     'damaged observation time',
-    "json_set(notify_state, '$.pendingDebounce.observations[0].observedAt', json('{}'))",
+    "json_set(data, '$.observedAt', json('{}'))",
     'observedAt',
   ],
   [
     'incomplete monitor capture',
-    "json_remove(notify_state, '$.pendingDebounce.observations[0].monitor.instructions')",
+    "json_remove(data, '$.monitor.instructions')",
     'captured semantics',
   ],
 ])(
@@ -732,15 +733,16 @@ it.each([
     mkdirSync(dir, { recursive: true });
     const dbPath = path.join(dir, 'state.db');
     const f = await ephemeralHold(false, dbPath);
-    const sql = 'SELECT * FROM monitor_state WHERE monitor_id = ?';
+    const rows = (client: typeof f.db.$client) => ({
+      state: client
+        .prepare('SELECT * FROM monitor_state WHERE monitor_id = ?')
+        .get(f.monitor.id),
+      held: client.prepare('SELECT * FROM events_log').all(),
+    });
     let before: unknown;
     try {
-      f.db.$client
-        .prepare(
-          `UPDATE monitor_state SET notify_state = ${patch} WHERE monitor_id = ?`,
-        )
-        .run(f.monitor.id);
-      before = f.db.$client.prepare(sql).get(f.monitor.id);
+      editHeldObservations(f.db.$client, patch);
+      before = rows(f.db.$client);
     } finally {
       f.db.$client.close();
     }
@@ -752,7 +754,7 @@ it.each([
       expireSuspension(store, f.session.id);
       const tick = await runtime.tick(f.dir, f.workspace);
 
-      expect(db.$client.prepare(sql).get(f.monitor.id)).toEqual(before);
+      expect(rows(db.$client)).toEqual(before);
       expect(store.getSessionById(f.session.id).status).toBe('suspended');
       expect(store.getEphemeralMonitorById(f.monitor.id).status).toBe('active');
       expect(tick.erroredObservations).toEqual([
@@ -773,14 +775,10 @@ it.each([
 it('retires a legacy hold without optional range urgency metadata', async () => {
   const f = await ephemeralHold(false);
   try {
-    f.db.$client
-      .prepare(
-        `UPDATE monitor_state SET notify_state = json_remove(notify_state,
-      '$.pendingDebounce.observations[0].effectiveUrgency',
-      '$.pendingDebounce.observations[0].monitor.frontmatter.urgencyMax')
-      WHERE monitor_id = ?`,
-      )
-      .run(f.monitor.id);
+    editHeldObservations(
+      f.db.$client,
+      "json_remove(data, '$.effectiveUrgency', '$.monitor.frontmatter.urgencyMax')",
+    );
 
     expect(f.runtime.closeSession(f.session.id).status).toBe('dormant');
     expect(

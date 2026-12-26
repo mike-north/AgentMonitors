@@ -99,6 +99,7 @@ export interface Events {
     retry(reaction: string, key: string): boolean;
     run(): Promise<RunResult>;
     runKey(reaction: string, key: string): KeyResult | undefined;
+    settle(reaction: string, key: string): number;
     skip(reaction: string, key: string): boolean;
 }
 

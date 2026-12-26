@@ -839,7 +839,7 @@ use the same text rendering apart from the existing no-daemon banner.
 
 Diagnoses where a single monitor's signal currently stops. The command asks the daemon for a
 read-only staged report (`monitor.explain`) built from the monitor definition, scheduling state,
-recent `observation_history`, `monitor_state.notify_state`, `monitor_events`, and
+recent `observation_history`, notify state and held batches, `monitor_events`, and
 `session_event_state` projection rows. Auto-discovers the **same per-workspace socket**
 `doctor`/`daemon status`/`session open` use (issue #374, `resolveManualDaemonSocketPath()` — see
 "Socket path resolution" in §1) — no `--socket` flag is required to reach a daemon already running

@@ -98,8 +98,7 @@ same decision without storage. Core uses it (§8).
 - A batch and a quiet time are the step's state, so they survive a restart.
 - When the clock has moved back, a quiet time keeps its remaining length.
 - _Target:_ a batch does not yet do the same. It waits for its saved time, late but not lost. Core
-  caps its own deadlines ([002 §2.1](./002-runtime-delivery.md)). The step needs the same before core's
-  held batches move onto it.
+  caps its own deadlines ([002 §2.1](./002-runtime-delivery.md)) and does not use this step.
 
 ## 5. Failures
 
@@ -113,6 +112,8 @@ same decision without storage. Core uses it (§8).
 - `pending` lists the events a reaction has not handled, with the attempts and last error of each key's
   first one, and `get` reads one event.
 - `defer` holds a step's key back until a given time, with a reason and without counting an attempt.
+- `settle` marks all of a step's events for one key as handled without running the step, for a caller that
+  did the work itself in the same transaction. It keeps the key's state.
 - If a failed attempt cannot be recorded, the call **MUST** throw both errors. The event stays unhandled.
 - A stored retry time further ahead than it could have been set means the clock moved back, and is ignored.
   A lease is ignored only once the clock has moved back by more than the lease's own length, so that a
@@ -149,23 +150,21 @@ step and a handoff, restarts it, and checks that each change is recorded once an
 
 ## 8. Core adoption (_partly current_)
 
-_Current:_ core decides debounce, throttle and rollup timing with `advancePace` (§4.3). It still keeps held
-batches in `monitor_state.notify_state`, in the same format, and runs the decision in its own admission
-transaction. Core's clock correction, cron windows and policy edits stay in core.
+_Current:_ core decides debounce, throttle and rollup timing with `advancePace` (§4.3). It runs
+the decision in its own admission transaction, and keeps each observation that has to wait as an event for
+the step `release` until its batch goes out ([002 §4.7](./002-runtime-delivery.md)). Core's clock correction, cron windows and policy edits stay in core.
 
 _Current:_ an observation that could not be saved is an event, and the step `materialize` saves it later
 ([002 §2.7](./002-runtime-delivery.md)). Core runs that step itself with `runKey`, before each monitor's
-newer input, so nothing needs `run()` yet. An upgrade carried waiting retries over
+newer input, so nothing needs `run()` yet. An upgrade carries waiting retries and held batches over
 ([002 §3.2](./002-runtime-delivery.md)). The rest is _target_:
 
 Core will record each observation as an event in the transaction that saves its source's state. Pacing
 ([002 §4](./002-runtime-delivery.md)) and materialization with session projection
-([002 §5–§6](./002-runtime-delivery.md)) become steps. This replaces the held batches in
-`monitor_state.notify_state` and the external receipts ([002 §2.6.1](./002-runtime-delivery.md)).
+([002 §5–§6](./002-runtime-delivery.md)) become steps. This replaces the external receipts ([002 §2.6.1](./002-runtime-delivery.md)).
 
 - `MONITOR.md`, `notify` settings, urgency, session delivery and acknowledgement keep their meaning.
 - Urgency stays in core. Core chooses the pacing for each event.
 - Throttle keeps discarding changes made during its cooldown. Whether it should send one trailing event
   stays open (#907).
-- An upgrade **MUST** carry held batches over.
 - The daemon runs no model (PP10). Work with a model behind a handoff runs in another process.

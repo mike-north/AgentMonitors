@@ -2166,6 +2166,16 @@ the trigger it would queue retries that nothing reads. The events package's tabl
 before this migration, so a database refused by an earlier one gains none of them. Verified by
 `libs/core/src/storage/retry-migration.test.ts`.
 
+Migration 12 (_current_) moves the held batches in `monitor_state.notify_state` to the events package
+([§4.7](#47-held-work-serializability-current)). An upgrade **MUST NOT** lose or reorder held
+observations, or change a batch's deadline or the monitor's other timing. State that cannot be read stays
+where it is, so that its monitor still reports it (§3). A trigger refuses every write that puts a batch
+into `notify_state`. An older process that is still running therefore sees no batch, and rolls back an
+observation it would hold, so its source reports the change again. Without the trigger it would save a
+batch that nothing reads. Another trigger refuses to retire an ephemeral declaration while the package
+holds its observations, because an older process would leave them there without a receipt (§6.4). Verified
+by `libs/core/src/storage/held-migration.test.ts`.
+
 ```sql
 SELECT * FROM legacy_inbox_items;
 ```
@@ -2342,7 +2352,7 @@ Verified: `libs/core/src/runtime/types.ts` — `PendingDebounceState` (lines 137
 > (accumulate into `notifyState.pendingRollup`; evaluate the `window` cron via `cronMatchesDate`
 > in the configured `timezone`; flush the whole batch and clear state on a non-empty window; no
 > delivery on an empty window; one materialized event per accumulated observation). The
-> accumulation batch is persisted in `monitor_state.notify_state` (`PendingRollupState`,
+> accumulation batch is stored as [§4.7](#47-held-work-serializability-current) says (`PendingRollupState`,
 > `libs/core/src/runtime/types.ts`) and hydrated with the §3 `effectiveUrgency` backfill on
 > restart. Proven by `libs/core/src/runtime/service.test.ts` ("rollup Pace mode": durable
 > accumulation across ticks without between-window delivery; window flush+clear; empty-window
@@ -2647,8 +2657,13 @@ read reconciliation. Child probes load the same TypeScript source without invoki
 
 > **Status: current.** Refs #570, #575.
 
-Debounce (§4.3) and rollup (§4.4) holds persist their observation envelopes as JSON in
-`monitor_state.notify_state`. An envelope that JSON cannot encode, such as a payload holding a
+Debounce (§4.3) and rollup (§4.4) holds keep each observation envelope as one event of the events
+package ([009 §8](./009-events-package.md)), in arrival order, until its batch goes out or is discarded.
+A debounce batch's deadline is kept with them. Every change to a batch **MUST** commit in the transaction
+that changes the monitor's state and saves what went out. `monitor_state.notify_state` keeps the other
+timing. Verified by `libs/core/src/runtime/held-batches.test.ts`.
+
+Envelopes are stored as JSON. An envelope that JSON cannot encode, such as a payload holding a
 BigInt or a cyclic reference, would make every later state write for that monitor fail. The source
 baseline would then never advance, the same batch would be observed again on every tick, and the
 monitor would stop.
@@ -3296,7 +3311,7 @@ being evaluated.
 
 Each scoped disposition contains `monitorId`, `disposition`, `recordedAt` (an ISO timestamp)
 and `observations` (the number of accepted observations discarded, summed across both hold kinds).
-It replaces the held envelopes in `monitor_state.notify_state` in the same SQLite transaction
+It replaces the held envelopes in the same SQLite transaction
 as declaration retirement; session end also commits owner dormancy in that transaction. A failed
 write preserves the active declaration and its accepted work. Every stored workspace route is
 accounted for, including routes observed for a global owner. Already materialized events remain.
@@ -4206,8 +4221,7 @@ monitor through the persisted pipeline state and returns stages for:
 2. Scheduling: persisted `monitor_state.last_observation_at`, due state, and next due time
 3. Observation: the newest `observation_history` row that describes a source call, or the pause
    while retained work remains (005 §6, "Which history rows each stage reads")
-4. Notify state: accepted debounce/rollup batches and active throttle suppression in
-   `monitor_state.notify_state`, including accepted batches beside definition failures, plus the
+4. Notify state: accepted debounce/rollup batches (§4.7) and active throttle suppression, including accepted batches beside definition failures, plus the
    throttle discard count derived from `observation_history` (§4.2). With a nonzero count, a quiet (`no-change`) Observation stage reports the
    discards instead of saying the target has not changed
 5. Materialization: an outstanding dropped observation (§2), then retained retries, then recent
@@ -5047,16 +5061,16 @@ surrogate `id` PK plus a UNIQUE index on `(monitor_id, COALESCE(workspace_path, 
 keeps each scope single-rowed, including the global (`NULL`-workspace) scope — the
 same NULL-safe pattern as `session_object_cursor`.
 
-| Column                | Type             | Notes                                          |
-| --------------------- | ---------------- | ---------------------------------------------- |
-| `id`                  | TEXT PK          | ULID surrogate key                             |
-| `monitor_id`          | TEXT NOT NULL    | Unique with `workspace_path`                   |
-| `workspace_path`      | TEXT nullable    | `NULL` = global scope                          |
-| `last_observation_at` | INTEGER nullable | Used for due-interval computation              |
-| `last_fingerprint`    | TEXT nullable    | Reserved; not currently written by the runtime |
-| `source_state`        | TEXT NOT NULL    | JSON; owned by the source plugin               |
-| `notify_state`        | TEXT NOT NULL    | JSON; `NotifyRuntimeState` shape               |
-| `updated_at`          | INTEGER NOT NULL |                                                |
+| Column                | Type             | Notes                                           |
+| --------------------- | ---------------- | ----------------------------------------------- |
+| `id`                  | TEXT PK          | ULID surrogate key                              |
+| `monitor_id`          | TEXT NOT NULL    | Unique with `workspace_path`                    |
+| `workspace_path`      | TEXT nullable    | `NULL` = global scope                           |
+| `last_observation_at` | INTEGER nullable | Used for due-interval computation               |
+| `last_fingerprint`    | TEXT nullable    | Reserved; not currently written by the runtime  |
+| `source_state`        | TEXT NOT NULL    | JSON; owned by the source plugin                |
+| `notify_state`        | TEXT NOT NULL    | JSON; `NotifyRuntimeState` without held batches |
+| `updated_at`          | INTEGER NOT NULL |                                                 |
 
 **Migration — one-time re-baseline (issue #345 / #307).** A `monitor_state` table
 created before workspace namespacing keyed rows by `monitor_id` alone (it was the

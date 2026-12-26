@@ -283,6 +283,8 @@ it.each(['{', 'null', '{"pendingDebounce":{"observations":"alpha"}}'])(
     const db = createDb(':memory:');
     const store = new RuntimeStore(db);
     try {
+      // An upgrade leaves a batch it cannot read where it was (002 §3.2).
+      db.$client.exec('DROP TRIGGER fence_monitor_state_held_insert_12');
       db.$client
         .prepare(
           `
@@ -329,34 +331,30 @@ Inspect the change.
   const rowsSql = 'SELECT * FROM monitor_state ORDER BY monitor_id';
   let seeded: unknown[];
   try {
-    const insert = before.$client.prepare(`
+    before.$client
+      .prepare(
+        `
       INSERT INTO monitor_state (id, monitor_id, workspace_path, source_state, notify_state, updated_at)
       VALUES (?, ?, ?, ?, ?, 1)
-    `);
-    insert.run('broken-row', 'broken', workspacePath, '"checkpoint"', ' {');
-    insert.run(
-      'held-row',
-      'held',
-      workspacePath,
-      '["cursor",4]',
-      JSON.stringify(
-        {
-          pendingDebounce: {
-            dueAt,
-            observations: [
-              {
-                monitor: parsed.monitor,
-                observation: { title: 'Accepted change' },
-                observedAt: now,
-                effectiveUrgency: 'normal',
-              },
-            ],
-          },
+    `,
+      )
+      .run('broken-row', 'broken', workspacePath, '"checkpoint"', ' {');
+    new RuntimeStore(before).setMonitorState('held', workspacePath, {
+      sourceState: ['cursor', 4],
+      notifyState: {
+        pendingDebounce: {
+          dueAt,
+          observations: [
+            {
+              monitor: parsed.monitor,
+              observation: { title: 'Accepted change' },
+              observedAt: now,
+              effectiveUrgency: 'normal',
+            },
+          ],
         },
-        null,
-        2,
-      ),
-    );
+      },
+    });
     seeded = before.$client.prepare(rowsSql).all();
   } finally {
     before.$client.close();

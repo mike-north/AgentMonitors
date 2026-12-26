@@ -248,3 +248,65 @@ describe('delaysMs', () => {
     expect(() => open({ delaysMs })).toThrow(RangeError);
   });
 });
+
+describe('settle', () => {
+  it("handles all of one key's events without running the step", () => {
+    const events = open();
+    append(events, 1);
+    append(events, 2);
+    append(events, 9, 'b');
+    events.defer('save', 'a', { until: new Date(now + 5_000), reason: 'wait' });
+    append(events, 3);
+    expect(events.settle('save', 'a')).toBe(3);
+    expect(events.settle('save', 'a')).toBe(0);
+    expect(seen()).toEqual([]);
+    expect(events.pending('save').map(({ key }) => key)).toEqual(['b']);
+    // The next event does not inherit the old delay.
+    append(events, 4);
+    expect(events.runKey('save', 'a')).toEqual({ handled: true });
+    expect(seen()).toEqual([4]);
+  });
+
+  it('releases a failed key, and rolls back with its caller', () => {
+    const events = open({ maxAttempts: 1 });
+    append(events, 1);
+    failing = true;
+    events.runKey('save', 'a');
+    const before = events.pending('save');
+    expect(before).toMatchObject([{ status: 'failed' }]);
+    expect(() =>
+      db.transaction(() => {
+        events.settle('save', 'a');
+        throw new Error('undo');
+      })(),
+    ).toThrow('undo');
+    expect(events.pending('save')).toEqual(before);
+    expect(events.settle('save', 'a')).toBe(1);
+    expect(events.blocked()).toEqual([]);
+  });
+
+  it("keeps the key's state, and events another reaction still needs", () => {
+    const events = open();
+    events.react({
+      name: 'count',
+      on: 'change',
+      step: ({ state }) => ({ state: Number(state ?? 0) + 1 }),
+    });
+    append(events, 1);
+    events.runKey('count', 'a');
+    append(events, 2);
+    events.settle('count', 'a');
+    const settledBefore = new Date(now + 1);
+    expect(events.prune({ topic: 'change', settledBefore })).toBe(0);
+    append(events, 3);
+    events.runKey('count', 'a');
+    expect(
+      db
+        .prepare("SELECT state FROM events_keys WHERE reaction = 'count'")
+        .pluck()
+        .get(),
+    ).toBe('2');
+    events.settle('save', 'a');
+    expect(events.prune({ topic: 'change', settledBefore })).toBe(3);
+  });
+});

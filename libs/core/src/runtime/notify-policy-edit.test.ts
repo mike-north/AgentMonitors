@@ -12,6 +12,7 @@ import { runRuntimeTransaction } from './runtime-transaction.js';
 import { AgentMonitorRuntime } from './service.js';
 import { RuntimeStore } from './store.js';
 import { withStoreWriter } from './store-writer.js';
+import { editHeldObservations } from './held-fixture.test-support.js';
 
 /** Fixed observation instant; edit reconciliation occurs before either hold clock. */
 const START = new Date('2026-03-20T08:00:00Z');
@@ -259,16 +260,12 @@ for (const fault of [
       projection: 'session_event_state',
       cursor: 'session_object_cursor',
       snapshot: 'monitor_snapshots',
-      hold: 'monitor_state',
+      hold: 'events_queue',
       audit: 'observation_history',
     }[fault];
-    const operation = fault === 'hold' ? 'UPDATE' : 'INSERT';
+    const operation = fault === 'hold' ? 'DELETE' : 'INSERT';
     const when =
-      fault === 'event'
-        ? 'WHEN (SELECT COUNT(*) FROM monitor_events) = 1'
-        : fault === 'hold'
-          ? "WHEN json_extract(NEW.notify_state, '$.pendingRollup') IS NULL"
-          : '';
+      fault === 'event' ? 'WHEN (SELECT COUNT(*) FROM monitor_events) = 1' : '';
     f.current.client.exec(
       `CREATE TRIGGER edit_fault BEFORE ${operation} ON ${table} ${when} BEGIN SELECT RAISE(ABORT, 'edit write fault'); END`,
     );
@@ -540,8 +537,9 @@ it('new work uses new pacing and guards while materialized old rows remain immut
 it('hydrates legacy urgency from captured semantics while the old source is unavailable', async () => {
   const f = fixture(policies.rollup);
   await f.accept();
-  f.current.client.exec(
-    "UPDATE monitor_state SET notify_state = json_remove(notify_state, '$.pendingRollup.observations[0].effectiveUrgency', '$.pendingRollup.observations[1].effectiveUrgency')",
+  editHeldObservations(
+    f.current.client,
+    "json_remove(data, '$.effectiveUrgency')",
   );
   f.edit('', 'high', 'new body');
   writeFileSync(
@@ -565,8 +563,10 @@ it('hydrates legacy urgency from captured semantics while the old source is unav
 it('incomplete captured semantics retain the full hold instead of using the new body', async () => {
   const f = fixture(policies.rollup);
   await f.accept();
-  f.current.client.exec(
-    "UPDATE monitor_state SET notify_state = json_remove(notify_state, '$.pendingRollup.observations[1].monitor.instructions')",
+  editHeldObservations(
+    f.current.client,
+    "json_remove(data, '$.monitor.instructions')",
+    1,
   );
   const before = f.state();
   f.edit('');
@@ -693,8 +693,10 @@ it('independent processes reread holds under the writer after a stale pre-lock r
 it('rejects invalid captured urgency without substituting the edited band', async () => {
   const f = fixture(policies.rollup);
   await f.accept();
-  f.current.client.exec(
-    "UPDATE monitor_state SET notify_state = json_set(notify_state, '$.pendingRollup.observations[0].effectiveUrgency', 'invalid')",
+  editHeldObservations(
+    f.current.client,
+    "json_set(data, '$.effectiveUrgency', 'invalid')",
+    0,
   );
   const before = f.state();
   f.edit('');
