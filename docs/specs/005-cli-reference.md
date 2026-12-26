@@ -1763,6 +1763,11 @@ resolved.
    including a post shown with a truncated body. Posts omitted by the 4,000-character cap keep
    their current offer, including a final needs-attention offer. Later recaps can show unread
    monitor events and posts eligible under the retry policy in 002 §7.2.
+7. **Waits for first baselines.** Returns once the daemon has observed each monitor at least once,
+   so a change made afterwards is delivered. The wait is bounded at 5 seconds; a monitor still
+   without a baseline, or whose first observation failed, is named on stderr, and stderr also says
+   when the baselines could not be checked
+   ([002 §2.10](./002-runtime-delivery.md#210-first-baseline-at-session-start-current)).
 
 **Output:**
 
@@ -2189,7 +2194,7 @@ wire JSON. The example below is pretty-printed for readability; the command emit
   "continue": true,
   "hookSpecificOutput": {
     "hookEventName": "UserPromptSubmit",
-    "additionalContext": "AgentMon: Monitored changes are pending. Run `agentmonitors events list --session <id> --socket <path> --unread` to see them, then `agentmonitors events ack --session <id> --socket <path>` once handled."
+    "additionalContext": "AgentMon: Monitored changes are pending. Run `agentmonitors events list --session <id> --socket <path> --unread` to see them, then acknowledge only the ones you handled, using their comma-separated ids from that list: `agentmonitors events ack --session <id> --socket <path> --event-ids <ids>`."
   }
 }
 ```
@@ -2660,7 +2665,7 @@ or a failed refresh connection revokes the earlier reachability result.
 ### Checks
 
 `doctor` runs this ordered sequence, printing one line per check with a `pass` (`✓`), `fail` (`✗`),
-`skip` (`○`), or `idle` (`◇`) status and, on `fail`/`idle`, an actionable remediation:
+`skip` (`○`), `idle` (`◇`) or `warn` (`!`) status and, where there is a next step, a remediation:
 
 | Check                | Passes when                                                                                           | Remediation on failure                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | -------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -2682,11 +2687,24 @@ daemon cannot answer, those declarations are read from the persisted store. For 
 the definitions are those under its `.claude/monitors`. The check names the bound workspace, and says
 when it is the home directory. It is **`fail`** when the channel is bound to the diagnosed workspace
 and monitoring is not enabled there, or when it belongs to one of that workspace's active Claude lead
-sessions but is bound elsewhere. Otherwise it is `idle` with a `Warning:` detail and exit 0: either
+sessions but is bound elsewhere. Otherwise it is `warn` with a `Warning:` detail and exit 0: either
 the diagnosed workspace is enabled and has no monitors yet, or the server may belong to an unrelated
 project. Every flagged channel is reported, whatever the status. A heartbeat whose lease has lapsed
 or whose writer process is gone is ignored. The check follows the transport and delivery checks and
 does not change `deliverable` or the transport rows.
+
+When no AgentMon hooks are installed and no active Codex lead or installed hook requires them, the
+check is `warn` if the workspace shows Codex use (a `.codex/` directory, or a Codex session recorded
+for this workspace) and `skip` otherwise. Both name `agentmonitors init --host codex`.
+
+**Projects that are not enabled.** While `project-enabled` fails, `session start` registers nothing,
+so no hint promises that a daemon starts automatically, and the daemon, session, pending-monitor and
+delivery remediations say to enable monitoring first.
+
+**Errored runs.** When the newest observation run errored after the last completed observation,
+`last-observed` (and the source-health hint) use that run's time. The `errored` history rows that
+report lost or retained work (§6, "Which history rows each stage reads") are not runs and do not
+move it.
 
 After the monitor checks, `codex-workspace-hooks` checks installation and trust for the hook source. A failed `codex-workspace-hooks` check yields a non-zero exit even when a delivery route is usable. Transport and delivery checks follow it.
 
@@ -2707,19 +2725,24 @@ Each `monitor:<id>` line embeds the per-monitor rollup (below).
 
 A valid monitor with no observation history and no other finding is `idle` when no daemon is
 running and no lead session is active: the detail starts `pending first observation (no daemon is running)` and the remediation
-says nothing is wrong yet and how to get the first observation. A pending `file-fingerprint` monitor
-whose globs match no files keeps that state, with its detail prefixed by the `Warning:` zero-match note. With a daemon running it is `fail`
+says nothing is wrong yet and how to get the first observation. A pending monitor
+with zero-match globs or a shell-syntax argv is `warn` instead, with its detail prefixed by that
+`Warning:` note. With a daemon running it is `fail`
 (`never observed`), and likewise with an active lead session and no daemon. A pending monitor alone never makes `doctor` exit 1.
 
 **Verdict and legend (text output, issue #841).** The report ends with three lines: a legend
-explaining `✓` passed, `✗` failed, `◇` idle or pending, `○` skipped and `!` delivery problem; the
+explaining `✓` passed, `✗` failed, `◇` idle or pending, `○` skipped and `!` warning or delivery problem; the
 `Summary:` counts; and one `Verdict:` line, which is the last line. `Verdict: ✗ Problems found: …`
 names the failed checks and agrees with exit 1. Otherwise it starts `Verdict: ✓` and says, in this
 order of precedence: nothing is being monitored because no daemon is running; nothing is being
 delivered because no agent session is open; delivery is not active yet; or `Healthy: no checks
-failed.` It adds `Review the warnings above.` when there is an environment finding, a delivery
-problem or a `Warning:` check. The delivery transports block labels its own summary `status:`, so
-the report has one verdict. JSON output is unchanged.
+failed.` It adds `Review the warnings above.` only when a check has `warn` status; an environment
+finding or a delivery problem line does not add it. JSON output has no verdict line.
+
+Both forms of the line name, with a reason each, every valid monitor that may never fire (issue
+#906): its `file-fingerprint` globs match no files, its `command-poll` argv looks like shell syntax
+(the same check as `validate`), or its source reports a problem with its latest run (such as a
+failing command).
 
 With an active lead, a later diagnosis connection failure makes `daemon-reachable` fail. With no
 active lead, the delivery verdict is `idle` unless registry inspection or the final recipient
@@ -2744,7 +2767,7 @@ Ephemeral monitors get no source health yet, so a failing ephemeral `command-pol
 show here.
 
 **Exit-code contract (issue #373, refined by #382).** `doctor` exits **0** when every check is `pass`,
-`skip`, or `idle`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
+`skip`, `idle`, or `warn`, and **non-zero** when any check is `fail`. `idle` is distinct from `fail`: it names
 a check that legitimately does not apply right now, not a genuine problem, so an idle-only report
 never forces a non-zero exit. `lead-session` is `idle` (never `fail`) whenever no agent session is
 currently open for the workspace (e.g. right after the `setup-monitors` skill's manual-test recipe
@@ -2752,11 +2775,14 @@ tears down its throwaway daemon and session, §"Verify It Fires"); its `detail` 
 explicitly — "expected when no agent session is currently open" — and its remediation is still shown,
 since opening a session is still a useful next step for a user who wants one.
 
-A `monitor:<id>` that would otherwise pass is `idle` with a `Warning:` detail when it is a
+A `monitor:<id>` that would otherwise pass is `warn` with a `Warning:` detail when it is a
 `file-fingerprint` monitor whose globs currently match no files (issue #837, the same check as
-`validate`, resolved against the diagnosed workspace).
+`validate`, resolved against the diagnosed workspace), or a `command-poll` monitor whose argv looks
+like shell syntax. When such a monitor's line reports something else (a retry, a lost observation, a
+source problem, `never observed`), the `Warning:` note still leads its detail and the status is that
+finding's.
 
-`idle` also carries advisory warnings, whose `detail` starts with `Warning:`. They name something
+Advisory warnings have status `warn` and a `detail` that starts with `Warning:`. They name something
 that may need attention but does not prove the diagnosed workspace's setup broken, so they never
 force a non-zero exit: `suspended-session-activity` (a suspended session that has since been active),
 and the warning forms of `channel-workspace`.

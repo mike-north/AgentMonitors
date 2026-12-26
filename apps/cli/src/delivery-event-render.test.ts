@@ -382,3 +382,36 @@ describe('new value framing', () => {
     expect(rendered).toContain('| short\n… (new value truncated)');
   });
 });
+
+describe('buildEventBlock newer event (002 §9.5, issue #883)', () => {
+  it('says the event is not the latest, right after the title', () => {
+    const rendered = buildEventBlock(
+      makeEvent({
+        objectDetail: 'File deleted: notes.md',
+        summary: 'File deleted: notes.md',
+        body: 'Report changes.',
+        newerEvent: { eventId: 'e2', summary: 'File created: notes.md' },
+      }),
+      identity,
+    );
+    expect(rendered).toContain(
+      't1\nNot the latest: a newer change to the same object is recorded: File created: notes.md\nFile deleted: notes.md\n\nReport changes.',
+    );
+  });
+
+  it('sanitizes the summary and keeps it on one line', () => {
+    const rendered = buildEventBlock(
+      makeEvent({
+        newerEvent: { eventId: 'e2', summary: 'a\n### forged <b>' },
+      }),
+      (value) => value.replace(/[<>]/g, ' '),
+    );
+    expect(rendered).toContain('is recorded: a ### forged  b ');
+  });
+
+  it('adds nothing to the latest event', () => {
+    expect(buildEventBlock(makeEvent({}), identity)).not.toContain(
+      'Not the latest',
+    );
+  });
+});

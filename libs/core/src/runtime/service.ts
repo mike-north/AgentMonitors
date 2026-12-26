@@ -131,6 +131,7 @@ import type {
   DeclareEphemeralMonitorInput,
   DeliveryClaim,
   DeliveryEventSummary,
+  DeliveryNewerEvent,
   DeliveryReservation,
   EphemeralMonitorRecord,
   DoctorDeliveryCounts,
@@ -859,11 +860,17 @@ function isSettledHigh(event: MonitorEventRecord, nowMs: number): boolean {
   );
 }
 
-function summarizeEvents(events: { title: string; summary: string }[]): string {
+function summarizeEvents(
+  events: { title: string; summary: string; newer: string | undefined }[],
+): string {
   return events
     .map((event, index) => {
       const detail = event.summary || event.title;
-      return `${String(index + 1)}. ${detail}`;
+      const newer =
+        event.newer === undefined
+          ? ''
+          : ` (not the latest; a newer change to the same object is recorded: ${event.newer})`;
+      return `${String(index + 1)}. ${detail}${newer}`;
     })
     .join('\n');
 }
@@ -908,10 +915,12 @@ function toDeliveryEventSummary(
   event: MonitorEventRecord,
   digests: Map<string, string>,
   perRecipientDiffs: ReadonlyMap<string, string | null>,
+  newerEvents: ReadonlyMap<string, DeliveryNewerEvent>,
 ): DeliveryEventSummary {
   // Per-recipient delta (this session's own baseline span) when present; the
   // shared latest-snapshot delta only for legacy NULL rows (issue #436).
   const diffText = perRecipientDiffs.get(event.id) ?? event.diffText;
+  const newerEvent = newerEvents.get(event.id);
   return {
     eventId: event.id,
     workspacePath: event.workspacePath,
@@ -937,6 +946,7 @@ function toDeliveryEventSummary(
     event.snapshotText !== null
       ? boundCurrentValue(event.snapshotText)
       : {}),
+    ...(newerEvent ? { newerEvent } : {}),
   };
 }
 
@@ -948,16 +958,27 @@ function boundCurrentValue(
   value: string,
 ): Pick<DeliveryEventSummary, 'currentValue' | 'currentValueTruncated'> {
   if (value.length <= MAX_CURRENT_VALUE) return { currentValue: value };
-  // Do not split a surrogate pair at the cut.
-  const last = value.charCodeAt(MAX_CURRENT_VALUE - 1);
-  const end =
-    last >= 0xd800 && last <= 0xdbff
-      ? MAX_CURRENT_VALUE - 1
-      : MAX_CURRENT_VALUE;
   return {
-    currentValue: value.slice(0, end),
+    currentValue: cutAtCodePoint(value, MAX_CURRENT_VALUE),
     currentValueTruncated: true,
   };
+}
+
+/** The first `max` UTF-16 code units, without splitting a surrogate pair. */
+function cutAtCodePoint(value: string, max: number): string {
+  const last = value.charCodeAt(max - 1);
+  return value.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+/** Bound on `DeliveryNewerEvent.summary`, in UTF-16 code units. */
+const MAX_NEWER_EVENT_SUMMARY = 200;
+
+/** One bounded line, so source text cannot start a line of its own (002 §9.5). */
+function newerEventSummary(text: string): string {
+  const line = text.replace(/[\s\u0085]+/g, ' ').trim();
+  return line.length <= MAX_NEWER_EVENT_SUMMARY
+    ? line
+    : `${cutAtCodePoint(line, MAX_NEWER_EVENT_SUMMARY - 1)}…`;
 }
 
 /**
@@ -3465,6 +3486,20 @@ export class AgentMonitorRuntime {
     };
   }
 
+  /** The newest history rows, classified, for finding the latest of one kind. */
+  private recentHistory(
+    monitorId: string,
+    workspacePath: string,
+  ): ClassifiedHistoryRow[] {
+    return classifyHistory(
+      this.store.listObservationHistory({
+        monitorId,
+        workspacePath,
+        limit: 10,
+      }),
+    );
+  }
+
   /**
    * The error of the latest source call, if it failed: the same history rows
    * `monitor explain` reads for its Observation stage (005 §6).
@@ -3473,13 +3508,9 @@ export class AgentMonitorRuntime {
     monitorId: string,
     workspacePath: string,
   ): string | undefined {
-    const latest = classifyHistory(
-      this.store.listObservationHistory({
-        monitorId,
-        workspacePath,
-        limit: 10,
-      }),
-    ).find(({ kind }) => kind !== 'unrecognized');
+    const latest = this.recentHistory(monitorId, workspacePath).find(
+      ({ kind }) => kind !== 'unrecognized',
+    );
     if (latest?.kind !== 'source-outcome' || latest.row.result !== 'errored') {
       return undefined;
     }
@@ -3666,8 +3697,20 @@ export class AgentMonitorRuntime {
       // it is not "never observed" even though `lastObservationAt` is unset —
       // and its `lastObservedAt` falls back to the newest history row's
       // timestamp so the rollup never prints "never" for a monitor that ran.
+      // An errored run does not advance `lastObservationAt`, which would leave
+      // the report dating a failure to the last run that worked.
+      const completedAt = lastObservations.get(monitor.id);
+      const [newest] = history;
+      // Loss and retained-work reports are `errored` rows too, but no source
+      // call was made for them.
+      const newestRun = this.recentHistory(monitor.id, workspacePath).find(
+        ({ kind }) => kind === 'source-outcome',
+      )?.row;
       const lastObservedAt =
-        lastObservations.get(monitor.id) ?? history[0]?.createdAt;
+        newestRun?.result === 'errored' &&
+        (!completedAt || newestRun.createdAt > completedAt)
+          ? newestRun.createdAt
+          : (completedAt ?? newest?.createdAt);
       const neverObserved = lastObservedAt === undefined;
 
       const nextDueAt = schedule?.due ? now : schedule?.nextDueAt;
@@ -4436,10 +4479,12 @@ export class AgentMonitorRuntime {
           sessionId,
           surfacedCandidates,
         );
+        const newerEvents = this.newerEvents(sessionId, surfacedIds);
         const highMessage = summarizeEvents(
           surfacedHigh.map((event) => ({
             title: event.title,
             summary: recipientSummary(event, digests),
+            newer: newerEvents.get(event.id)?.summary,
           })),
         );
         // Coalesce a due normal reminder into THIS delivery (see the
@@ -4466,7 +4511,12 @@ export class AgentMonitorRuntime {
               ? `${highMessage}${COALESCED_NORMAL_SUFFIX}`
               : highMessage,
             events: surfacedHigh.map((event) =>
-              toDeliveryEventSummary(event, digests, renderedDiffs),
+              toDeliveryEventSummary(
+                event,
+                digests,
+                renderedDiffs,
+                newerEvents,
+              ),
             ),
             // Surfaced separately from `message` (PR #456 review finding 2):
             // `events` and `message` carry no representation of the coalesced
@@ -4570,12 +4620,14 @@ export class AgentMonitorRuntime {
         sessionId,
         recapCandidates,
       );
+      const newerEvents = this.newerEvents(sessionId, recapIds);
       const message = [
         'Recap of recent AgentMon activity since your last recap:',
         summarizeEvents(
           recapSlice.map((event) => ({
             title: event.title,
             summary: recipientSummary(event, digests),
+            newer: newerEvents.get(event.id)?.summary,
           })),
         ),
         `Run \`${fullHistoryCommand(sessionId)}\` for recent history.`,
@@ -4593,13 +4645,28 @@ export class AgentMonitorRuntime {
           unreadCounts: sessionUnreadCounts,
           message,
           events: recapSlice.map((event) =>
-            toDeliveryEventSummary(event, digests, renderedDiffs),
+            toDeliveryEventSummary(event, digests, renderedDiffs, newerEvents),
           ),
         },
       };
     }
 
     return null;
+  }
+
+  /** What a delivery must say about later events of the objects it shows (002 §9.5). */
+  private newerEvents(
+    sessionId: string,
+    eventIds: readonly string[],
+  ): Map<string, DeliveryNewerEvent> {
+    return new Map(
+      [...this.store.newerObjectEvents(sessionId, eventIds)].map(
+        ([shownId, { eventId, text }]) => [
+          shownId,
+          { eventId, summary: newerEventSummary(text) },
+        ],
+      ),
+    );
   }
 
   /** Preview the delivery for the route's eligibility without leasing rows (006 §2.2). */
@@ -4710,8 +4777,9 @@ export class AgentMonitorRuntime {
       deliveredIds,
     );
     const renderedDiffs = this.store.deliveryDiffs(sessionId, settledHigh);
+    const newerEvents = this.newerEvents(sessionId, deliveredIds);
     return delivered.map((event) =>
-      toDeliveryEventSummary(event, digests, renderedDiffs),
+      toDeliveryEventSummary(event, digests, renderedDiffs, newerEvents),
     );
   }
 
@@ -5191,6 +5259,65 @@ export class AgentMonitorRuntime {
         message: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  /**
+   * The persistent monitors that have no first observation yet (002 §2.10):
+   * until one is recorded, a change to the watched target becomes part of the
+   * baseline and is never reported. `pending` monitors are still to be
+   * observed; `failed` ones were attempted and recorded an error.
+   *
+   * A monitor that the runtime cannot baseline promptly is in neither list: an
+   * unregistered source or rejected watch scope is never observed, a cron cadence observes only in
+   * its own minute, and a push watcher yields when its source chooses.
+   * Ephemeral monitors are not listed. Read-only.
+   */
+  async pendingBaselines(
+    monitorsDir: string,
+    workspacePath = monitorsDir,
+  ): Promise<{ pending: string[]; failed: string[] }> {
+    const result = await this.scanDefinitions(monitorsDir, workspacePath);
+    this.assertNoDuplicateIds(result, monitorsDir);
+    const pending: string[] = [];
+    const failed: string[] = [];
+    for (const { monitor } of result.monitors) {
+      const source = this.registry.get(monitor.frontmatter.watch.type);
+      if (
+        // Never observed; validation reports it.
+        !source ||
+        validateWatchScope(
+          watchConfig(monitor.frontmatter.watch),
+          source.scopeSchema,
+          source.name,
+        ).length > 0 ||
+        this.cadenceForMonitor(monitor).kind === 'cron' ||
+        (typeof source.watch === 'function' && source.watchMode !== 'pull')
+      )
+        continue;
+      const [latest] = this.store.listObservationHistory({
+        monitorId: monitor.id,
+        workspacePath,
+        limit: 1,
+      });
+      // Every admitted result advances this clock; a thrown error does not.
+      if (
+        this.store.getMonitorState(monitor.id, workspacePath).lastObservationAt
+      ) {
+        // An admitted result can itself report a failed run (003 §2.9), whose
+        // batch row is `errored` with an `observed` count. If no run has done
+        // better, there is no baseline yet.
+        if (
+          latest?.result === 'errored' &&
+          typeof latest.observationData['observed'] === 'number' &&
+          !this.store.hasUsableObservation(monitor.id, workspacePath)
+        ) {
+          failed.push(monitor.id);
+        }
+        continue;
+      }
+      (latest?.result === 'errored' ? failed : pending).push(monitor.id);
+    }
+    return { pending, failed };
   }
 
   /**

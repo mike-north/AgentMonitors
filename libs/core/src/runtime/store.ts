@@ -3274,6 +3274,29 @@ export class RuntimeStore {
   }
 
   /**
+   * Whether any recorded outcome of the monitor in this workspace is something
+   * other than `errored`.
+   *
+   * @internal
+   */
+  hasUsableObservation(monitorId: string, workspacePath: string): boolean {
+    return (
+      asInternalDb(this.db)
+        .select({ id: observationHistory.id })
+        .from(observationHistory)
+        .where(
+          and(
+            eq(observationHistory.monitorId, monitorId),
+            eq(observationHistory.workspacePath, workspacePath),
+            ne(observationHistory.result, 'errored'),
+          ),
+        )
+        .limit(1)
+        .get() !== undefined
+    );
+  }
+
+  /**
    * List observation-history rows, newest first. When `query.workspacePath` is
    * provided the result is scoped to that exact workspace (issue #345 / #307) —
    * an observation tick always runs for one concrete workspace, so (unlike
@@ -4587,6 +4610,71 @@ export class RuntimeStore {
           unseen: row.unseen === 1,
         },
       ]),
+    );
+  }
+
+  /**
+   * For each event in `eventIds` that is not its object's latest in this
+   * session, the newest event of that object, in the stable event order
+   * (002 §9.5). The newest event counts whatever its urgency or delivery state,
+   * except one the recipient's Interpret gate suppressed. An event whose source
+   * gave no object key is stored under its monitor's id; such events may be
+   * unrelated, so they are left out. One statement reads them all, and `text` is
+   * cut to 1,000 characters: a preview covers the whole pending backlog (002 §9).
+   * @internal
+   */
+  newerObjectEvents(
+    sessionId: string,
+    eventIds: readonly string[],
+  ): Map<string, { eventId: string; text: string }> {
+    if (eventIds.length === 0) return new Map();
+    const rows = asInternalDb(this.db)
+      .$client.prepare<
+        [string, string],
+        { shownId: string; eventId: string; text: string }
+      >(
+        `WITH shown AS MATERIALIZED (
+           SELECT event.id, event.monitor_id, event.object_key, event.workspace_path
+           FROM json_each(?) AS ids
+           CROSS JOIN monitor_events AS event ON event.id = ids.value
+           WHERE event.object_key IS NOT NULL
+             AND event.object_key <> event.monitor_id
+         ),
+         objects AS MATERIALIZED (
+           SELECT DISTINCT monitor_id, object_key, workspace_path FROM shown
+         ),
+         latest AS MATERIALIZED (
+           SELECT objects.*, (
+             SELECT event.id
+             FROM monitor_events AS event
+             CROSS JOIN session_event_state AS state
+               ON state.event_id = event.id AND state.session_id = ?
+             WHERE event.monitor_id = objects.monitor_id
+               AND event.workspace_path IS objects.workspace_path
+               AND event.object_key = objects.object_key
+               AND (state.interpret_decision IS NULL
+                    OR state.interpret_decision <> 'suppress')
+             ORDER BY event.created_at DESC, event.sequence DESC
+             LIMIT 1
+           ) AS latest_id
+           FROM objects
+         )
+         SELECT shown.id AS shownId, newest.id AS eventId,
+                substr(coalesce(nullif(newest.summary, ''), newest.title), 1, 1000)
+                  AS text
+         FROM shown
+         JOIN latest
+           ON latest.monitor_id = shown.monitor_id
+           AND latest.object_key = shown.object_key
+           AND latest.workspace_path IS shown.workspace_path
+         JOIN monitor_events AS newest ON newest.id = latest.latest_id
+         JOIN monitor_events AS event ON event.id = shown.id
+         WHERE (newest.created_at, newest.sequence) >
+               (event.created_at, event.sequence)`,
+      )
+      .all(JSON.stringify(eventIds), sessionId);
+    return new Map(
+      rows.map(({ shownId, eventId, text }) => [shownId, { eventId, text }]),
     );
   }
 

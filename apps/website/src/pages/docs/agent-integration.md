@@ -52,7 +52,7 @@ decides which lifecycle a monitor's events surface at, and how much detail is in
 | Urgency   | Surfaces at            | Timing                                                              | What's included                                             |
 | --------- | ----------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------ |
 | `high`    | `turn-interruptible`   | After a **15 s settle window** — not instant                          | The concrete events: titles, summaries, and full body text  |
-| `normal`  | `turn-interruptible`   | **Coalesced**: one reminder per batch of new events | A reminder only — no per-event detail — naming the exact action to take next: on the hook transport, the `agentmonitors events list`/`events ack` commands; on the channel transport, listing the unread events and then calling the `agentmon_ack` tool with their ids |
+| `normal`  | `turn-interruptible`   | **Coalesced**: one reminder per batch of new events | A reminder only — no per-event detail — naming the exact action to take next: on the hook transport, running `agentmonitors events list` and then `events ack` with the ids you handled; on the channel transport, listing the unread events and then calling the `agentmon_ack` tool with their ids |
 | `low`     | `turn-idle`            | **Coalesced**: one reminder per batch of new events | The same reminder as `normal` — no per-event detail |
 
 Regardless of urgency, **every unread event is recapped at `post-compact`** (session start, after

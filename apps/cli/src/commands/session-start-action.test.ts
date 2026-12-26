@@ -58,6 +58,10 @@ vi.mock('../daemon-start.js', async (importOriginal) => ({
 vi.mock('../detached-spawn.js', () => ({
   spawnDetachedDaemon: vi.fn(),
 }));
+// The bounded baseline wait (002 §2.10) has its own real-daemon tests.
+vi.mock('../baseline-wait.js', () => ({
+  waitForBaselines: vi.fn(() => Promise.resolve(undefined)),
+}));
 vi.mock('../runtime-client.js', () => ({
   claimDeliveryClient: vi.fn(),
   closeSessionClient: vi.fn(),
