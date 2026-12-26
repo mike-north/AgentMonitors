@@ -399,7 +399,7 @@ export async function fixture(
 }
 
 /** How many scenarios run at once: each owns its database, socket and daemon. */
-const SCENARIO_CONCURRENCY = 3;
+const SCENARIO_CONCURRENCY = 5;
 
 /**
  * Run `scenario` with a kill and with a fault at each write point, a few at a
