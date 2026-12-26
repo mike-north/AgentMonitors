@@ -372,7 +372,8 @@ function buildChecks(
       ? {
           name: 'monitors-directory',
           status: 'pass',
-          detail: `Found ${String(report.monitors.length)} monitor(s) in ${report.monitorsDir}.`,
+          // Files that fail to parse have no rollup, but were still found.
+          detail: `Found ${String(report.monitors.length + report.parseErrors.length)} monitor(s) in ${report.monitorsDir}.`,
         }
       : {
           name: 'monitors-directory',
@@ -415,17 +416,22 @@ function buildChecks(
         (duplicate) => `${duplicate.id}: duplicate monitor id`,
       ),
     ];
+    const warnings = report.monitors.flatMap((monitor) =>
+      (monitor.warnings ?? []).map((warning) => `${monitor.id}: ${warning}`),
+    );
+    const warningDetail =
+      warnings.length > 0 ? ` Warnings: ${warnings.join('; ')}` : '';
     checks.push(
       problemIds.length === 0
         ? {
             name: 'monitors-valid',
             status: 'pass',
-            detail: `All ${String(report.monitors.length)} monitor(s) validate.`,
+            detail: `All ${String(report.monitors.length)} monitor(s) validate.${warningDetail}`,
           }
         : {
             name: 'monitors-valid',
             status: 'fail',
-            detail: `${String(problemIds.length)} monitor(s) failed validation: ${problemIds.join(', ')}. ${problemDetails.join('; ')}`,
+            detail: `${String(problemIds.length)} monitor(s) failed validation: ${problemIds.join(', ')}. ${problemDetails.join('; ')}${warningDetail}`,
             remediation: `Run \`agentmonitors validate ${report.monitorsDir}\` and fix the reported errors.`,
           },
     );
@@ -579,6 +585,13 @@ function buildChecks(
         status: 'fail',
         detail: `materialization retry pending  ${rollup}`,
         remediation: `Inspect this monitor with \`${explainCommand(report, monitor.id)}\` and investigate the retained work before advancing source state. This command diagnoses retained work; it does not retry it.`,
+      });
+    } else if (monitor.observationError !== undefined) {
+      checks.push({
+        name,
+        status: 'fail',
+        detail: `latest observation errored: ${monitor.observationError}  ${rollup}`,
+        remediation: sourceHealthRemediation(report, monitor),
       });
     } else if (monitor.sourceHealth) {
       // Ahead of the pending state: a run that reported a problem is a finding
@@ -1302,6 +1315,7 @@ function toJson(
       urgency: monitor.urgency,
       valid: monitor.valid,
       validationError: monitor.validationError ?? null,
+      warnings: monitor.warnings ?? [],
       lastObservedAt: monitor.lastObservedAt
         ? monitor.lastObservedAt.toISOString()
         : null,

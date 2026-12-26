@@ -11,6 +11,10 @@ import { readLocalState } from '../local-state.js';
 import { installCodexHooks } from './codex-install.js';
 import { COMMAND_POLL_SCAFFOLD_DEFAULT_COMMAND } from './scaffold-defaults.js';
 import { validateCommand } from './validate.js';
+import {
+  describePreEnableDaemon,
+  findPreEnableDaemon,
+} from '../pre-enable-daemon.js';
 
 const yaml = String.raw;
 const md = String.raw;
@@ -837,17 +841,17 @@ This monitor fires on a schedule. Review and take appropriate action.
 
   'incoming-changes': yaml`
 ---
-name: Spec changes from upstream
+name: Committed file changes
 watch:
   type: incoming-changes
   paths:
-    - 'docs/specs/**'
-  branch: main
+    - 'path/to/watch/**' # replace with the paths you depend on
+  # branch: <name>  # optional; omit to follow whatever is checked out (HEAD)
 urgency: normal
 ---
 
-The spec documents changed in the latest pull. Summarize what changed and
-whether it affects what I'm currently working on.
+Watched files changed in git (a pull, merge, commit, reset or checkout).
+Summarize what changed and whether it affects what I'm currently working on.
 `.trimStart(),
 };
 
@@ -1431,6 +1435,11 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     }
   }
 
+  // Enabling moves this workspace's commands to a per-workspace socket, so a
+  // daemon already running for it would otherwise be left behind.
+  const stray = await findPreEnableDaemon(cwd);
+  if (stray) console.log(describePreEnableDaemon(stray));
+
   const nothingChanged =
     enableStatus === 'already-enabled' &&
     gitignoreStatus === 'present' &&
@@ -1512,6 +1521,11 @@ async function runBootstrap(options: BootstrapOptions): Promise<void> {
     console.log(
       `  • Dry-run its source:  agentmonitors monitor test ${monitor.monitorDir}/MONITOR.md`,
     );
+    if (!readLocalState(process.cwd()).enabled) {
+      console.log(
+        '  • First enable this workspace:  agentmonitors init --enable-only',
+      );
+    }
     console.log(
       `  • Prove it delivers end-to-end:  agentmonitors verify ${monitor.name} --dir ${options.dir}${manualFlag}`,
     );
@@ -1650,6 +1664,10 @@ export const initCommand = new Command('init')
       if (name !== undefined) {
         if (options.host)
           throw new Error('--host is only supported for project bootstrap');
+        if (options.enableOnly)
+          throw new Error(
+            '--enable-only is only supported for project bootstrap',
+          );
         // `urgency`/`globs`/`name` are all built conditionally (not `field:
         // value ?? undefined`) because `exactOptionalPropertyTypes` treats an
         // explicit `undefined` value differently from an absent key.
@@ -1705,8 +1723,13 @@ export const initCommand = new Command('init')
         // needs `--manual`.
         const manualFlag =
           options.type === 'file-fingerprint' ? '' : ' --manual';
+        // `verify` checks the current directory's workspace, and fails there
+        // until it is enabled.
+        const enableFirst = readLocalState(process.cwd()).enabled
+          ? ''
+          : 'Enable this workspace first:   agentmonitors init --enable-only\n';
         console.log(
-          `\nProve it delivers end-to-end:  agentmonitors verify ${name} --dir ${options.dir}${manualFlag}`,
+          `\n${enableFirst}Prove it delivers end-to-end:  agentmonitors verify ${name} --dir ${options.dir}${manualFlag}`,
         );
         noteIfMonitoringDisabled(workspaceForMonitorsPath(options.dir));
         return;

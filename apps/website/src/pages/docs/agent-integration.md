@@ -33,6 +33,10 @@ event materialized ──▶ projected into lead session(s) ──▶ delivery l
 | `turn-idle`            | After the current agent turn finishes             |
 | `post-compact`         | Session start, as a recap of unread events        |
 
+The plugin's hooks and the Codex hooks don't call `turn-idle`, so through hooks `low` events reach
+the agent only in a recap. A host of your own can call it: see
+[Build a host integration](/docs/build-a-host-integration).
+
 Claiming a delivery marks the underlying events **claimed** — it does not **acknowledge** them.
 Acknowledgement (`agentmonitors events ack --session <id>`, or the MCP `agentmon_ack` tool) is
 always a separate, explicit step, so a claimed-but-unhandled event stays discoverable.
@@ -99,23 +103,32 @@ the workspace and approve the hooks so Codex can load them. Run `agentmonitors d
 installation and trust. The `hooks` feature is enabled by default in Codex 0.172.0; if disabled in
 configuration, enable it.
 
-For a linked worktree, run `agentmonitors init --host codex` in the main checkout first. In the worktree, create `.codex`, then run `agentmonitors init --enable-only` there. Accept folder trust and approve the hooks in Codex for the worktree. For manual wiring, place the hooks in the main checkout and complete the same worktree steps.
+For a linked worktree, run `agentmonitors init --host codex` in the main checkout first. In the worktree, create `.codex`, then run `agentmonitors init --enable-only` there. Accept folder trust and approve the hooks in Codex for the worktree.
 
-For manual wiring in an ordinary checkout, run `agentmonitors init --enable-only` there, then merge the following into `.codex/hooks.json`, preserving any existing groups:
+Use `init --host codex` rather than writing the hooks by hand, where you can.
+For manual wiring in an ordinary checkout, run `agentmonitors init --enable-only` there, then merge
+the following into `.codex/hooks.json`, preserving any existing groups. This is the form `init`
+writes: replace both paths with the absolute paths of your `node` binary and the CLI's
+`dist/index.cjs`, and keep the trailing comment, which marks the hook as AgentMon's. For a linked
+worktree, put the hooks in the main checkout and follow the worktree steps above.
 
 ```json
 {
   "hooks": {
-    "SessionStart": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook session-start --host codex" }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook deliver --host codex" }] }],
-    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook deliver --host codex" }] }],
-    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook deliver --host codex" }] }],
-    "PreCompact": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook pre-compact --host codex" }] }],
-    "PostCompact": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook post-compact --host codex" }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "agentmonitors hook session-end --host codex" }] }]
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "'/abs/path/to/node' '/abs/path/to/@agentmonitors/cli/dist/index.cjs' hook session-start --host codex # agentmonitors:codex-hook:v1" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "'/abs/path/to/node' '/abs/path/to/@agentmonitors/cli/dist/index.cjs' hook deliver --host codex # agentmonitors:codex-hook:v1" }] }],
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "'/abs/path/to/node' '/abs/path/to/@agentmonitors/cli/dist/index.cjs' hook deliver --host codex # agentmonitors:codex-hook:v1" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "'/abs/path/to/node' '/abs/path/to/@agentmonitors/cli/dist/index.cjs' hook deliver --host codex # agentmonitors:codex-hook:v1" }] }],
+    "PreCompact": [{ "hooks": [{ "type": "command", "command": "'/abs/path/to/node' '/abs/path/to/@agentmonitors/cli/dist/index.cjs' hook pre-compact --host codex # agentmonitors:codex-hook:v1" }] }],
+    "PostCompact": [{ "hooks": [{ "type": "command", "command": "'/abs/path/to/node' '/abs/path/to/@agentmonitors/cli/dist/index.cjs' hook post-compact --host codex # agentmonitors:codex-hook:v1" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "'/abs/path/to/node' '/abs/path/to/@agentmonitors/cli/dist/index.cjs' hook session-end --host codex # agentmonitors:codex-hook:v1" }] }]
   }
 }
 ```
+
+Bare `agentmonitors hook … --host codex` commands are a legacy form. They depend on the host's
+`PATH`, and `agentmonitors doctor` reports them as failed. Run `agentmonitors init --host codex` to
+replace them.
 
 A `codex --remote unix://<shared socket>` TUI can use the shared app-server when its binding is
 verified. The CLI TUI also receives hook delivery. Idle delivery uses hooks, and
@@ -124,6 +137,63 @@ verified. The CLI TUI also receives hook delivery. Idle delivery uses hooks, and
 If Daybreak is enabled and a remote TUI cannot confirm support from the connected server, use
 `codex --remote unix://<codex-control-socket> -c daybreak=false`, where the socket is the Codex
 app-server control socket. In the observed run, this override did not select an embedded server.
+
+### Check your setup without Codex
+
+You can check most of the setup from a terminal. In the workspace:
+
+```bash
+agentmonitors init --host codex
+agentmonitors init codex-check --glob codex-check.txt --urgency high
+echo one > codex-check.txt
+
+payload() { printf '{"session_id":"codex-check","cwd":"%s","hook_event_name":"%s"}' "$PWD" "$1"; }
+
+payload SessionStart | agentmonitors hook session-start --host codex
+sleep 10   # the daemon starts and records the baseline
+agentmonitors session list
+echo two >> codex-check.txt
+sleep 60   # 30 s check interval, then the 15 s settle for high urgency
+payload UserPromptSubmit | agentmonitors hook deliver --host codex
+payload SessionEnd | agentmonitors hook session-end --host codex
+```
+
+Success is one line of JSON from `hook deliver`, naming the file:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"AgentMon: monitored changes are pending — …"}}
+```
+
+If it prints nothing, add `--debug` to the `hook deliver` command. `session-start` can return
+before the daemon is up, so `session list` may take a few seconds to show the session. Delete the
+`codex-check` monitor and file when you are done.
+
+| Checked from the CLI | Needs the Codex TUI |
+| -------------------- | ------------------- |
+| The hook commands register a session, deliver and end it, given a payload like the one above | Codex actually running the hooks and sending that payload |
+| `agentmonitors doctor` reads the installed hooks, and the folder trust and hook approvals recorded in Codex's `config.toml` | Accepting folder trust and approving each hook |
+| `agentmonitors verify <monitor>` proves the monitor detects a change and delivers it | That the delivered context reaches the model |
+
+`verify` does not exercise Codex: it registers a Claude Code session of its own and never runs
+`.codex/hooks.json`. Until you accept folder trust, `doctor` reports `codex-workspace-hooks` as
+failed.
+
+### Why monitors live under `.claude/`
+
+`.claude/monitors/` and `.claude/agentmonitors.local.md` are AgentMon's project paths for every
+host. The Codex hooks read the same enable file and monitors as Claude Code, so one set of monitors
+serves both. You don't need Claude Code installed, and there is no `.codex/monitors/`.
+
+### Should you commit `.codex/hooks.json`?
+
+No, not the AgentMon entries. `init --host codex` writes the absolute paths of your `node` binary
+and CLI install, which differ between machines. When `init` creates `.codex/hooks.json` in a Git
+repository, it also adds the file to `.gitignore`; if the file already existed, add it yourself. Have
+each developer run `agentmonitors init --host codex`. If your team already
+commits that file for its own hooks, leave the AgentMon entries out of the commit. Bare
+`agentmonitors …` commands are not a portable substitute: `doctor` reports them as failed.
+
+Do commit `.claude/monitors/`.
 
 ## What the optional MCP channel adds
 
@@ -219,6 +289,8 @@ every future host adapter must satisfy)._
 
 ## Learn more
 
+- [Build a host integration](/docs/build-a-host-integration) — payload fields, output shapes and
+  timings for connecting your own host
 - [Notify your agent when a file changes](/docs/notify-when-a-file-changes) — the end-to-end
   walkthrough that registers a session and drives the exact hook payloads described above
 - [Authoring monitors](/docs/authoring-monitors) — the `urgency` field and everything else in

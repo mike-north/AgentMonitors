@@ -279,12 +279,13 @@ Set cadence in a top-level block alongside `watch`. Use `cadence.interval` for a
 `cadence.cron` for a five-field schedule with optional `cadence.timezone` (default `UTC`). This is
 the one documented placement for `cron` and `timezone`.
 When the monitor omits cadence, the source supplies the default interval. `file-fingerprint`,
-`command-poll`, and `incoming-changes` check every 30 seconds. `api-poll` and bare `schedule`
-monitors run every five minutes. Existing `watch.interval` settings and legacy `schedule`
-definitions still work: `watch.cron` and `watch.timezone` on a `schedule` monitor are still
-accepted, and if a monitor also has a `cadence` block, `cadence` wins. When you move a legacy
-`watch.cron` into `cadence`, check any stepped range: `cadence` counts steps from the start of the
-range, so `10-50/15` fires at minutes 10, 25 and 40 instead of 15, 30 and 45.
+`command-poll`, and `incoming-changes` check every 30 seconds, and `api-poll` every five minutes.
+A `schedule` monitor needs a cron (in `cadence.cron` or `watch.cron`) or an explicit interval; a
+bare one is rejected. Existing `watch.interval` settings and legacy `schedule` definitions still
+work: `watch.cron` and `watch.timezone` on a `schedule` monitor are still accepted, and if a monitor
+also has a `cadence` block, `cadence` wins. When you move a legacy `watch.cron` into `cadence`,
+check any stepped range: `cadence` counts steps from the start of the range, so `10-50/15` fires at
+minutes 10, 25 and 40 instead of 15, 30 and 45.
 
 ### `schedule`
 
@@ -301,16 +302,18 @@ cadence:
 
 ### `incoming-changes`
 
-Fires when a `git pull` or merge advances the commit graph and touches the specified paths.
-Unlike `file-fingerprint`, this keys off **commit provenance** — you know the change came
-from someone else's push, not your own edit.
+Fires when the tracked git ref moves and the content under the specified paths differs: a pull,
+merge or fast-forward, your own commit, a `git reset`, or (when `branch` is omitted) a checkout.
+Unlike `file-fingerprint`, uncommitted edits do not fire it. It does not filter out your own
+changes; each event lists the latest observed commit range, with subjects and the author names
+recorded in the commits.
 
 ```yaml
 watch:
   type: incoming-changes
   paths:
     - 'docs/specs/**'
-  branch: main                  # optional — defaults to current branch
+  branch: main                  # optional — defaults to HEAD (whatever is checked out)
 ```
 
 - `paths` are Git pathspecs relative to `cwd`; start one with `:/` for the repository root.
