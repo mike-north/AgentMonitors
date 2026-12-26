@@ -11,6 +11,12 @@ import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import Database from 'better-sqlite3';
+import {
+  advancePace,
+  type PaceArrival,
+  type PaceOptions,
+  type Pacing,
+} from '@agentmonitors/events';
 import { ulid } from 'ulid';
 import { _monitorCommandLine } from '../commands/shell-arguments.js';
 import {
@@ -32,7 +38,11 @@ import {
   monitorIdFromPath,
   type ParseOutcome,
 } from '../parser/parse-monitor.js';
-import type { MonitorDefinition, Urgency } from '../schema/types.js';
+import type {
+  MonitorDefinition,
+  NotifyConfig,
+  Urgency,
+} from '../schema/types.js';
 import {
   monitorFrontmatterSchema,
   storedFrontmatterSchema,
@@ -814,6 +824,23 @@ const CLOCK_STEP_TOLERANCE_MS = 1_000;
 /** Whether the clock stepped back since `recordedMs` was recorded (issue #885). */
 function clockSteppedBackSince(recordedMs: number, nowMs: number): boolean {
   return recordedMs - nowMs > CLOCK_STEP_TOLERANCE_MS;
+}
+
+/** The latest valid date: held rollup work waits for a window, not a deadline. */
+const NO_DEADLINE = new Date(8.64e15);
+
+/** Translate the effective policy of one observation into shared pacing terms. */
+function notifyPacing(notify: NotifyConfig | undefined): Pacing {
+  switch (notify?.strategy) {
+    case undefined:
+      return { kind: 'immediate' };
+    case 'debounce':
+      return { kind: 'debounce', ms: parseDuration(notify['settle-for']) };
+    case 'throttle':
+      return { kind: 'throttle', ms: parseDuration(notify['suppress-for']) };
+    case 'rollup':
+      return { kind: 'rollup', until: NO_DEADLINE };
+  }
 }
 
 /**
@@ -8448,273 +8475,192 @@ export class AgentMonitorRuntime {
     acquiredAtMs?: number,
     releaseHeldDebounce = false,
   ): NotifyDispatchResult {
-    const emitted: StoredObservationEnvelope[] = [];
-    const notHeld: NotHeldObservation[] = [];
-    let throttleDiscarded = 0;
-    // Refusals made while a debounce batch was held, each with how many held
-    // observations preceded it. Those held observations are older than the
-    // refusal, so if an escalation later in this dispatch flushes the batch,
-    // the refusal's place moves to just after them (002 §2).
-    let refusedBehindHeld: { refusal: NotHeldObservation; held: number }[] = [];
     const nextState: NotifyRuntimeState = {
       ...capNotifyDeadlines(monitor, stored, Date.now()),
     };
+    const { notify: authored } = monitor.frontmatter;
 
-    // Scheduled-rollup Pace mode (002 §4.4). A `rollup` monitor accumulates
-    // every observation in durable `notifyState.pendingRollup` and delivers
-    // nothing until the author's `window` cron fires (no per-change interrupts,
-    // §4.4 step 6). It never uses the debounce/throttle/immediate paths below,
-    // so it short-circuits the rest of dispatchNotify.
-    //
     // Effective edits drain captured holds atomically before this dispatcher
     // runs. Dispatch never owns cancellation of a different strategy's work.
-    if (monitor.frontmatter.notify?.strategy === 'rollup') {
-      return this.dispatchRollup(monitor, arrived, observedAt, nextState);
+    if (authored?.strategy === 'rollup') {
+      // A `rollup` monitor delivers nothing until its window opens (002 §4.4),
+      // so held work has no deadline of its own. Observations that arrive as
+      // the window opens go straight to materialization and are never held.
+      const opens = this.rollupWindowOpens(authored, observedAt, nextState);
+      const { emitted, notHeld, held } = this.pace(
+        nextState.pendingRollup && {
+          observations: nextState.pendingRollup.observations,
+          dueAt: NO_DEADLINE,
+        },
+        undefined,
+        arrived.map((item) => ({
+          item,
+          pacing: opens
+            ? { kind: 'immediate' }
+            : { kind: 'rollup', until: NO_DEADLINE },
+        })),
+        { now: observedAt, release: opens },
+      );
+      if (held && held.observations.length > 0) {
+        nextState.pendingRollup = { observations: held.observations };
+      } else {
+        delete nextState.pendingRollup;
+      }
+      return { emitted, nextState, notHeld };
     }
 
-    if (nextState.pendingDebounce) {
-      const dueAt = new Date(nextState.pendingDebounce.dueAt);
-      if (releaseHeldDebounce || dueAt.getTime() <= observedAt.getTime()) {
-        emitted.push(
-          ...nextState.pendingDebounce.observations.map(
-            hydrateStoredObservationEnvelope,
-          ),
-        );
-        delete nextState.pendingDebounce;
-      }
-    }
-
-    // Release the whole held batch ahead of its deadline, so nothing newer is
-    // emitted before it (002 §4.1). The batch keeps arrival order, so a refusal
-    // made while `held` observations were waiting belongs right after those
-    // `held` envelopes and before the newer ones held after it.
-    const releaseBatch = () => {
-      if (!nextState.pendingDebounce) return;
-      for (const { refusal, held } of refusedBehindHeld) {
-        refusal.emittedBefore = emitted.length + held;
-      }
-      refusedBehindHeld = [];
-      emitted.push(
-        ...nextState.pendingDebounce.observations.map(
-          hydrateStoredObservationEnvelope,
+    const { emitted, notHeld, held, quietUntil, throttleDiscarded } = this.pace(
+      nextState.pendingDebounce && {
+        observations: nextState.pendingDebounce.observations,
+        dueAt: new Date(nextState.pendingDebounce.dueAt),
+      },
+      nextState.suppressedUntil,
+      arrived.map((item) => ({
+        item,
+        // Timing follows the observation's *effective* urgency (salience
+        // clamped into the monitor's band), not the monitor's base urgency, so
+        // a source can move one observation onto the high-urgency path without
+        // changing the monitor's default.
+        pacing: notifyPacing(
+          defaultNotifyConfigForUrgency(item.effectiveUrgency, authored),
         ),
-      );
-      delete nextState.pendingDebounce;
-    };
-
-    for (const envelope of arrived) {
-      // Notify timing is evaluated against the observation's *effective*
-      // urgency (salience clamped into the monitor's band), not the monitor's
-      // base urgency — so a source can escalate a single observation onto the
-      // high-urgency debounce path (within the authored band) without changing
-      // the monitor's default.
-      const notify = defaultNotifyConfigForUrgency(
-        envelope.effectiveUrgency,
-        monitor.frontmatter.notify,
-      );
-      // An observation is "escalated" when source salience pushed its effective
-      // urgency above the monitor's authored base (band low bound). A degenerate
-      // band (bare scalar urgency) can never be escalated.
-      const isEscalated =
-        URGENCY_RANK[envelope.effectiveUrgency] >
-        URGENCY_RANK[monitor.frontmatter.urgency];
-
-      // Whole-batch early flush (002 §4.1): an escalated observation landing in
-      // a held debounce batch flushes the ENTIRE batch — the already-held
-      // observations plus this one — immediately, rather than splitting the
-      // batch (splitting risks ordering confusion).
-      if (isEscalated && nextState.pendingDebounce) {
-        releaseBatch();
-        emitted.push(envelope);
-        continue;
-      }
-
-      // An immediate observation cannot overtake older held work (002 §4.1,
-      // issue #883): the held batch would materialize later with older state.
-      if (!notify) {
-        releaseBatch();
-        emitted.push(envelope);
-        continue;
-      }
-
-      if (notify.strategy === 'throttle') {
-        const suppressedUntil = nextState.suppressedUntil
-          ? new Date(nextState.suppressedUntil)
-          : null;
-        if (
-          suppressedUntil &&
-          suppressedUntil.getTime() > observedAt.getTime()
-        ) {
-          // Discarded for good (002 §4.2); only counted, for explain.
-          throttleDiscarded += 1;
-          continue;
-        }
-        emitted.push(envelope);
-        nextState.suppressedUntil = new Date(
-          observedAt.getTime() + parseDuration(notify['suppress-for']),
-        ).toISOString();
-        continue;
-      }
-
-      // `rollup` monitors are dispatched entirely by `dispatchRollup` and never
-      // reach this loop, so the only remaining strategy here is `debounce`.
-      // This narrows the union (excluding `rollup`) so `settle-for` is typed.
-      if (notify.strategy !== 'debounce') {
-        continue;
-      }
-
-      // Hold acceptance (002 §4.7): an envelope that cannot be serialized never
-      // joins the batch, so the state write below cannot fail on it and the
-      // batch's other observations are unaffected.
-      const notHeldMessage = notHeldReason(envelope, 'debounce');
-      if (notHeldMessage !== undefined) {
-        const refusal: NotHeldObservation = {
-          observation: envelope.observation,
-          message: notHeldMessage,
-          emittedBefore: emitted.length,
-        };
-        notHeld.push(refusal);
-        const held = nextState.pendingDebounce?.observations.length ?? 0;
-        if (held > 0) refusedBehindHeld.push({ refusal, held });
-        continue;
-      }
-
-      if (nextState.pendingDebounce) {
-        nextState.pendingDebounce = {
-          observations: [
-            ...nextState.pendingDebounce.observations.map(
-              hydrateStoredObservationEnvelope,
-            ),
-            envelope,
-          ],
-          dueAt: new Date(
-            Math.max(
-              new Date(nextState.pendingDebounce.dueAt).getTime(),
-              (acquiredAtMs ?? observedAt.getTime()) +
-                parseDuration(notify['settle-for']),
-            ),
-          ).toISOString(),
-        };
-        continue;
-      }
-
+        // Whole-batch early flush (002 §4.1). A bare scalar urgency can never
+        // be escalated.
+        flush:
+          URGENCY_RANK[item.effectiveUrgency] >
+          URGENCY_RANK[monitor.frontmatter.urgency],
+      })),
+      {
+        now: observedAt,
+        ...(acquiredAtMs === undefined
+          ? {}
+          : { receivedAt: new Date(acquiredAtMs) }),
+        // Forced release (issue #801): the batch this dispatch built or
+        // extended materializes now rather than at `dueAt`.
+        release: releaseHeldDebounce,
+      },
+    );
+    if (held) {
       nextState.pendingDebounce = {
-        observations: [envelope],
-        dueAt: new Date(
-          (acquiredAtMs ?? observedAt.getTime()) +
-            parseDuration(notify['settle-for']),
-        ).toISOString(),
+        observations: held.observations,
+        dueAt: held.dueAt.toISOString(),
       };
+    } else {
+      delete nextState.pendingDebounce;
     }
-
-    // Forced release (issue #801): the batch this dispatch built or extended
-    // materializes now rather than at `dueAt`, exactly as the escalation flush
-    // above would release it.
-    if (releaseHeldDebounce) releaseBatch();
-
+    if (quietUntil !== undefined) {
+      nextState.suppressedUntil = new Date(quietUntil).toISOString();
+    }
     return { emitted, nextState, notHeld, throttleDiscarded };
   }
 
   /**
-   * Scheduled-rollup Pace mode dispatch (002 §4.4). On each tick:
-   *
-   * 1. **Accumulate** every new observation into the durable
-   *    `notifyState.pendingRollup` batch (no `dueAt` reset — the flush time is
-   *    schedule-driven, not settle-driven). Persisted across restarts (§4.4
-   *    step 1, BP1) because `notifyState` is serialized into
-   *    `monitor_state.notify_state`.
-   * 2. **Evaluate** the author's `window` cron against `observedAt` in the
-   *    configured `timezone` (default UTC). The window fires at most once per
-   *    minute (002 §4.4 step 2), guarded by `rollupLastFiredMinute` — an
-   *    epoch-minute integer persisted independently of `pendingRollup` so the
-   *    guard survives a flush.
-   * 3. **Flush** the whole batch as the emitted set and clear accumulation iff
-   *    the window matches AND the batch is non-empty. An empty window produces
-   *    no delivery (§4.4 step 3 — no empty pings).
-   *
-   * Observations that arrive on the same tick the window fires are included in
-   * that window's delivery (they were produced at-or-before this opening).
-   * Each accumulated observation becomes its own `monitor_events` row downstream
-   * (§4.4 step 4), so the full event history is queryable.
+   * Run the shared pacing rules (009 §4.3) over stored envelopes. A held envelope
+   * is hydrated once it is used, so a batch that survived a restart has a valid
+   * urgency (002 §3, issue #109).
    */
-  private dispatchRollup(
-    monitor: MonitorDefinition,
-    arrived: StoredObservationEnvelope[],
-    observedAt: Date,
-    nextState: NotifyRuntimeState,
-  ): NotifyDispatchResult {
-    const notify = monitor.frontmatter.notify;
-    // Defensive: this method is only reached for rollup monitors, but narrow
-    // the discriminated union so `window`/`timezone` are accessible.
-    if (notify?.strategy !== 'rollup') {
-      return { emitted: [], nextState, notHeld: [] };
-    }
-
-    // 1. Accumulate. Hydrate any restart-persisted envelopes (backfilling
-    // `effectiveUrgency` per 002 §3 / issue #109) so a batch that survived a
-    // daemon restart materializes with a valid urgency, then append this tick's
-    // new observations.
-    const held = (nextState.pendingRollup?.observations ?? []).map(
-      hydrateStoredObservationEnvelope,
+  private pace(
+    held:
+      | { observations: StoredObservationEnvelope[]; dueAt: Date }
+      | undefined,
+    suppressedUntil: string | undefined,
+    arrivals: PaceArrival<StoredObservationEnvelope>[],
+    options: Omit<PaceOptions<StoredObservationEnvelope>, 'canHold'>,
+  ) {
+    // Hold acceptance (002 §4.7): an envelope that cannot be serialized never
+    // joins a batch, so the state write cannot fail on it and the batch's other
+    // observations are unaffected.
+    const refusals = new Map<StoredObservationEnvelope, string>();
+    const strategies = new Map(
+      arrivals.map(({ item, pacing }) => [item, pacing.kind]),
     );
-
-    // 2. Evaluate the delivery window with a once-per-minute deduplication
-    // guard (002 §4.4 step 2): `cronMatchesDate` returns true for every
-    // timestamp within the matching minute, so we compare the current
-    // epoch-minute to `rollupLastFiredMinute` to prevent a second flush
-    // within the same minute when ticks are sub-minute.
-    const currentMinute = epochMinute(observedAt.getTime());
-    const windowFires =
-      cronMatchesDate(notify.window, observedAt, notify.timezone ?? 'UTC') &&
-      nextState.rollupLastFiredMinute !== currentMinute;
-
-    if (windowFires) {
-      // Record the minute we fired so a same-minute tick does not re-flush. A
-      // slow poll can return after a later minute fired; keep that marker, or
-      // the later minute fires twice. A marker ahead of the clock itself is a
-      // step back instead, and is replaced (002 §2.1).
-      const lastFired = nextState.rollupLastFiredMinute;
-      if (
-        lastFired === undefined ||
-        lastFired < currentMinute ||
-        lastFired > epochMinute(Date.now())
-      )
-        nextState.rollupLastFiredMinute = currentMinute;
-    }
-
-    // 3. Flush iff the window fires AND the batch is non-empty; an empty window
-    // produces no delivery (§4.4 step 3). Observations arriving on the firing
-    // tick go straight to materialization and are never held.
-    if (windowFires && held.length + arrived.length > 0) {
-      delete nextState.pendingRollup;
-      return { emitted: [...held, ...arrived], nextState, notHeld: [] };
-    }
-
-    // Otherwise keep accumulating silently — no per-change interrupts (§4.4
-    // step 6). Hold acceptance (002 §4.7): an arriving envelope that cannot be
-    // serialized never joins the batch; its serializable siblings keep their
-    // order. Persist the batch (durable accumulation, §4.4 step 1) only when
-    // there is something to hold; an empty window with nothing accumulated
-    // leaves `pendingRollup` absent.
+    const { state, settled, dropped } = advancePace(
+      {
+        ...(held
+          ? {
+              held: {
+                items: held.observations,
+                dueAt: held.dueAt.getTime(),
+              },
+            }
+          : {}),
+        ...(suppressedUntil ? { quietUntil: Date.parse(suppressedUntil) } : {}),
+      },
+      arrivals,
+      {
+        ...options,
+        canHold: (envelope) => {
+          const message = notHeldReason(
+            envelope,
+            strategies.get(envelope) === 'rollup' ? 'rollup' : 'debounce',
+          );
+          if (message !== undefined) refusals.set(envelope, message);
+          return message === undefined;
+        },
+      },
+    );
+    const hydrate = (envelope: StoredObservationEnvelope) =>
+      strategies.has(envelope)
+        ? envelope
+        : hydrateStoredObservationEnvelope(envelope);
+    const emitted: StoredObservationEnvelope[] = [];
     const notHeld: NotHeldObservation[] = [];
-    const accumulated = [...held];
-    for (const envelope of arrived) {
-      const message = notHeldReason(envelope, 'rollup');
-      if (message === undefined) accumulated.push(envelope);
-      // A window that does not fire emits nothing, so nothing precedes it.
+    for (const { item, outcome } of settled) {
+      if (outcome === 'sent') emitted.push(hydrate(item));
       else
         notHeld.push({
-          observation: envelope.observation,
-          message,
-          emittedBefore: 0,
+          observation: item.observation,
+          message: refusals.get(item) ?? '',
+          // Where the refusal belongs among the emitted ones (002 §2).
+          emittedBefore: emitted.length,
         });
     }
-    if (accumulated.length > 0) {
-      nextState.pendingRollup = { observations: accumulated };
-    } else {
-      delete nextState.pendingRollup;
-    }
-    return { emitted: [], nextState, notHeld };
+    return {
+      emitted,
+      notHeld,
+      held: state.held && {
+        // A check with nothing new leaves the stored batch exactly as it was.
+        observations:
+          arrivals.length > 0
+            ? state.held.items.map(hydrate)
+            : state.held.items,
+        dueAt: new Date(state.held.dueAt),
+      },
+      quietUntil: state.quietUntil,
+      // Discarded for good (002 §4.2); only counted, for explain.
+      throttleDiscarded: dropped.length,
+    };
+  }
+
+  /**
+   * Evaluate the author's `window` cron against `observedAt` in the configured
+   * `timezone` (default UTC). It opens at most once per minute (002 §4.4 step
+   * 2), guarded by `rollupLastFiredMinute`: `cronMatchesDate` is true for every
+   * timestamp within the matching minute, and ticks can be shorter than that.
+   * The guard is stored apart from the batch, so it survives a flush.
+   */
+  private rollupWindowOpens(
+    notify: { window: string; timezone?: string | undefined },
+    observedAt: Date,
+    nextState: NotifyRuntimeState,
+  ): boolean {
+    const currentMinute = epochMinute(observedAt.getTime());
+    const lastFired = nextState.rollupLastFiredMinute;
+    if (
+      !cronMatchesDate(notify.window, observedAt, notify.timezone ?? 'UTC') ||
+      lastFired === currentMinute
+    )
+      return false;
+    // A slow poll can return after a later minute fired; keep that marker, or
+    // the later minute fires twice. A marker ahead of the clock itself is a
+    // step back instead, and is replaced (002 §2.1).
+    if (
+      lastFired === undefined ||
+      lastFired < currentMinute ||
+      lastFired > epochMinute(Date.now())
+    )
+      nextState.rollupLastFiredMinute = currentMinute;
+    return true;
   }
 
   /**

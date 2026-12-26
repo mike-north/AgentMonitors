@@ -265,7 +265,7 @@ If present, `tags` **MUST** be an array of strings. Tags have no runtime semanti
 > `strategy: 'rollup'` + a five-field cron `window`; optional `timezone`, validated against
 > `isValidIanaTimeZone()` from `libs/core/src/schema/validate-scope.ts` — the same helper the
 > `schedule` source's `scope.timezone` check uses, issue #297) is the third arm of
-> `notifySchema`. `libs/core/src/runtime/service.ts` — `dispatchRollup()` (accumulate →
+> `notifySchema`. `libs/core/src/runtime/service.ts` — `dispatchNotify()` (accumulate →
 > `cronMatchesDate(window)` window eval → flush+clear on a non-empty window). Proven by
 > `libs/core/src/schema/monitor-schema.test.ts` ("rollup notify" — accept with `window`, reject
 > missing `window`/malformed cron, reject an invalid IANA `timezone`), `apps/cli/src/commands/cli.integration.test.ts` (`validate`

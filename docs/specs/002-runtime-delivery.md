@@ -2308,13 +2308,13 @@ counted. Verified: `libs/core/src/runtime/throttle-discard.test.ts`.
 _Open:_ whether a cooldown should end with one trailing event carrying the latest state is
 undecided (issue #907).
 
-Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` throttle branch (lines 523–536).
+Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()`; the rule itself is `advancePace()` in `libs/events/src/pace.ts` ([009 §4.3](./009-events-package.md)).
 
 ### 4.3 Debounce semantics
 
 For `debounce`: incoming observations are accumulated in a pending batch. For a poll, the incoming deadline is source-return time plus `settle-for`; the runtime records that instant at millisecond precision independently of the tick's observation timestamp. When joining a held batch under the same policy, its deadline is the later of the existing and incoming deadlines, including when an older deferred result arrives after a newer observation. Other producers retain their existing timing rules. A later runtime tick at or after the deadline flushes the full pending batch, including a tick whose `observe()` fails (§2.6), once any retained work ahead of it has drained (§2.7). Pending debounce state written before acquisition timestamps existed retains its stored deadline, since the source's elapsed time cannot be recovered. Escalation and a newer immediate observation (§4.1), and policy edits (§4.6), may flush earlier. After the system clock steps back, the stored deadline is capped (§2.1). An observation that cannot be serialized is not accepted into the batch and does not reset `dueAt` (§4.7). This means natural debounce delivery is bounded by both the configured settle interval and the daemon's tick cadence.
 
-Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` debounce flush path (lines 499–508) and accumulation paths (lines 540–561).
+Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()`; the rule itself is `advancePace()` in `libs/events/src/pace.ts` ([009 §4.3](./009-events-package.md)).
 
 For example, a source returning at 12:00:05.123 with a 15-second debounce has a natural deadline of 12:00:20.123, regardless of when its tick began. `poll-admission.test.ts` checks delayed acquisition, the deadline, and reopening the store.
 
@@ -2328,7 +2328,7 @@ Verified: `libs/core/src/runtime/types.ts` — `PendingDebounceState` (lines 137
 > [`docs/product/monitoring-capability-exercises.md`](../product/monitoring-capability-exercises.md)
 > §S5.2). The authoring surface lives in [001 §3.6](./001-monitor-definition.md).
 >
-> Verified: `libs/core/src/runtime/service.ts` — `dispatchRollup()` implements steps 1–6 below
+> Verified: `libs/core/src/runtime/service.ts` — `dispatchNotify()` and `rollupWindowOpens()` implement steps 1–6 below
 > (accumulate into `notifyState.pendingRollup`; evaluate the `window` cron via `cronMatchesDate`
 > in the configured `timezone`; flush the whole batch and clear state on a non-empty window; no
 > delivery on an empty window; one materialized event per accumulated observation). The

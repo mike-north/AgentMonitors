@@ -149,7 +149,7 @@ Interpret → Deliver → [React]`:
 > G12 (Scheduled-rollup Pace mode) **shipped** — `notify.strategy: rollup` is now current. The
 > schema accepts a `rollup` monitor with a required five-field cron `window` (optional `timezone`,
 > default UTC) and rejects `strategy: rollup` missing `window` (`rollupNotifySchema`,
-> `libs/core/src/schema/monitor-schema.ts`). The runtime's `dispatchRollup()`
+> `libs/core/src/schema/monitor-schema.ts`). The runtime's `rollupWindowOpens()`
 > (`libs/core/src/runtime/service.ts`) accumulates every observation into a durable
 > `notifyState.pendingRollup` batch (`PendingRollupState`, `libs/core/src/runtime/types.ts`,
 > persisted in `monitor_state.notify_state`), evaluates the `window` cron each tick via
@@ -392,11 +392,11 @@ Interpret → Deliver → [React]`:
 
 ### G25 — Core on the events package (P1)
 
-- **Current:** `@agentmonitors/events` exists and core does not use it. Core keeps pending work in three
-  places: held batches in `monitor_state.notify_state`, `materialization_retry_outbox`, and
+- **Current:** core decides pacing with `@agentmonitors/events`, but does not store anything in it. Core
+  keeps pending work in three places: held batches in `monitor_state.notify_state`, `materialization_retry_outbox`, and
   `external_event_receipts`.
-- **Target:** one durable mechanism ([009 §8](./009-events-package.md)), in this order: pacing, the retry
-  outbox, then external events.
+- **Target:** one durable mechanism ([009 §8](./009-events-package.md)), in this order: held batches
+  and the retry outbox, with a migration, then external events.
 - **Governs:** [009](./009-events-package.md) §8; [002](./002-runtime-delivery.md) §2.6, §2.7, §4, §15.
   Refs #481.
 - **Files (anticipated):** `libs/core/src/runtime/`, `libs/core/src/storage/`,

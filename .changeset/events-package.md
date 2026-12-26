@@ -2,4 +2,4 @@
 '@agentmonitors/events': minor
 ---
 
-First release. Record events durably in a SQLite database you already have open, and hand each one to a named reaction until it is handled. A step decides or records something in the same transaction. A handoff starts something outside the database, at least once, with a stable delivery id.
+First release. Record events durably in a SQLite database you already have open, and hand each one to a named reaction until it is handled. A step decides or records something in the same transaction. A handoff starts something outside the database, at least once, with a stable delivery id. `pace` is a ready-made step that debounces, throttles or rolls up events.

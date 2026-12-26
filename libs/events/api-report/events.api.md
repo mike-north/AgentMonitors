@@ -4,6 +4,9 @@
 
 ```ts
 
+// @public
+export function advancePace<T>(state: PaceState<T>, arrivals: PaceArrival<T>[], input: PaceOptions<T>): PaceResult<T>;
+
 // @public (undocumented)
 export interface AppendResult {
     duplicate: boolean;
@@ -128,6 +131,67 @@ export interface HandoffReaction {
 
 // @public
 export function openEvents(db: EventDatabase, options?: EventsOptions): Events;
+
+// @public
+export function pace(input: PaceStepOptions): (input: StepInput) => StepResult;
+
+// @public (undocumented)
+export interface PaceArrival<T> {
+    flush?: boolean;
+    // (undocumented)
+    item: T;
+    // (undocumented)
+    pacing: Pacing;
+}
+
+// @public (undocumented)
+export interface PaceOptions<T> {
+    canHold?: (item: T) => boolean;
+    // (undocumented)
+    now: Date;
+    receivedAt?: Date;
+    release?: boolean;
+}
+
+// @public (undocumented)
+export interface PaceResult<T> {
+    dropped: T[];
+    settled: {
+        item: T;
+        outcome: 'sent' | 'refused';
+    }[];
+    // (undocumented)
+    state: PaceState<T>;
+}
+
+// @public
+export interface PaceState<T> {
+    held?: {
+        items: T[];
+        dueAt: number;
+    };
+    quietUntil?: number;
+}
+
+// @public (undocumented)
+export interface PaceStepOptions {
+    pacing: (event: EventRecord) => Pacing | Omit<PaceArrival<unknown>, 'item'>;
+    to: string;
+}
+
+// @public
+export type Pacing = {
+    kind: 'immediate';
+} | {
+    kind: 'debounce';
+    ms: number;
+} | {
+    kind: 'throttle';
+    ms: number;
+} | {
+    kind: 'rollup';
+    until: Date;
+};
 
 // @public (undocumented)
 export interface PruneOptions {

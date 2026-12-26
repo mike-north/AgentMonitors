@@ -188,6 +188,9 @@ importers:
 
   libs/core:
     dependencies:
+      '@agentmonitors/events':
+        specifier: workspace:*
+        version: link:../events
       '@cfworker/json-schema':
         specifier: ^4.1.1
         version: 4.1.1
