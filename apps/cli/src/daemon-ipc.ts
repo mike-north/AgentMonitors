@@ -680,6 +680,11 @@ export function createDaemonServer({
 }: DaemonServerOptions): {
   listen(): Promise<void>;
   close(): Promise<void>;
+  /**
+   * Resolves once every admitted request has finished, answered or not. After
+   * {@link close}, wait for this before closing the database they write to.
+   */
+  settled(): Promise<void>;
 } {
   ensureSocketDir(socketPath);
   const dataRoot = resolvePathIdentity(resolveDataRoot());
@@ -691,6 +696,7 @@ export function createDaemonServer({
   let publishedIdentity: string | undefined;
   let closing: Promise<void> | undefined;
   const connections = new Set<net.Socket>();
+  const dispatches = new Set<Promise<void>>();
   const server = net.createServer((socket) => {
     connections.add(socket);
     socket.once('close', () => {
@@ -793,7 +799,7 @@ export function createDaemonServer({
       // it would propagate out of this socket 'data' handler and kill the whole
       // daemon process (issue #292 review). One bad request must never take the
       // daemon down.
-      void Promise.resolve()
+      const dispatch = Promise.resolve()
         .then(() =>
           daemonMethods[request.method].dispatch(request.params, {
             runtime,
@@ -814,7 +820,11 @@ export function createDaemonServer({
           const message =
             error instanceof Error ? error.message : String(error);
           respond({ id: request.id, error: message });
+        })
+        .finally(() => {
+          dispatches.delete(dispatch);
         });
+      dispatches.add(dispatch);
     });
   });
 
@@ -823,9 +833,10 @@ export function createDaemonServer({
    * successor may bind `socketPath` as soon as this starts, so the path is
    * unlinked only here, and only while it still names this server's file.
    * Replies in flight get a short grace; a silent client cannot hold shutdown.
+   * Requests still running then lose only their reply; see `settled`.
    */
   function shutdown(): Promise<void> {
-    closing ??= new Promise((resolve, reject) => {
+    closing ??= new Promise<void>((resolve, reject) => {
       let unlinkError: Error | undefined;
       try {
         // The bound server still holds its inode, so no other file can have
@@ -950,6 +961,9 @@ export function createDaemonServer({
       }
     },
     close: shutdown,
+    async settled() {
+      await Promise.allSettled(dispatches);
+    },
   };
 }
 
