@@ -45,6 +45,9 @@ import { doctorTestEnv } from './doctor-environment.test-support.js';
 /** Nx completes the package build before this suite consumes the shared bundle. */
 const cli = path.resolve(import.meta.dirname, '../dist/index.cjs');
 const execute = promisify(execFile);
+// Most cases start several CLI processes, each bounded at 30 s. The test budget
+// stays above that bound, so a slow process fails with its own output (004 §2.9).
+vi.setConfig({ testTimeout: 60_000 });
 const MONITOR = 'watcher';
 
 let root: string;
@@ -1085,12 +1088,6 @@ describe('monitor retry on a retired verify artifact', () => {
   async function expectNoLossAndResume(baseline: string[]): Promise<void> {
     const doctor = await doctorJson();
     expect(doctor.monitors[0]?.unretainedObservationLoss).toBeNull();
-    expect(doctor.checks).toContainEqual(
-      expect.objectContaining({ name: `monitor:${MONITOR}` }),
-    );
-    expect(
-      doctor.checks.find(({ name }) => name === `monitor:${MONITOR}`)?.status,
-    ).not.toBe('fail');
     replaceWatched('v3');
     await vi.waitFor(
       () => expect(eventContents()).toEqual([...baseline, 'v3']),
@@ -1098,6 +1095,14 @@ describe('monitor retry on a retired verify artifact', () => {
     );
     const resumed = await doctorJson();
     expect(resumed.monitors[0]?.unretainedObservationLoss).toBeNull();
+    // Checked only now: until a later observation succeeds, the latest one is
+    // still the seeded fault, which doctor reports as a failure.
+    expect(resumed.checks).toContainEqual(
+      expect.objectContaining({ name: `monitor:${MONITOR}` }),
+    );
+    expect(
+      resumed.checks.find(({ name }) => name === `monitor:${MONITOR}`)?.status,
+    ).not.toBe('fail');
   }
 
   it.each(['skip', 'rearm'] as const)(

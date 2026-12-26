@@ -32,6 +32,7 @@ for (const failure of [
   'nextState',
   'outcome',
   'ingest',
+  'source failure',
   'none',
 ] as const) {
   for (const watcher of [false, true]) {
@@ -168,6 +169,9 @@ for (const failure of [
             throw new Error('owned nextState argument fault');
           return { cursor: 2 };
         },
+        get failure() {
+          return failure === 'source failure' ? 'owned failure' : undefined;
+        },
         get outcome() {
           if (failure === 'outcome')
             throw new Error('owned outcome argument fault');
@@ -193,6 +197,9 @@ for (const failure of [
       });
       const errors = recovery.erroredObservations.map((e) => e.message);
       if (failure === 'none') expect(errors).toEqual([]);
+      // The resumed poll reports the errored row it writes (002 §10).
+      else if (failure === 'source failure')
+        expect(errors).toEqual(['owned failure']);
       else {
         expect(errors).toHaveLength(1);
         expect(errors[0]).toContain(

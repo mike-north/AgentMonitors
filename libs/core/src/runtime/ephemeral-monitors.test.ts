@@ -1051,3 +1051,35 @@ describe('ephemeral monitors — projection isolation (007 §4.6, criterion 4)',
     expect(runtime.listEvents({ sessionId: b.id })).toHaveLength(1);
   });
 });
+
+it('keeps running a stored bare schedule that can no longer be declared (007 §4.6)', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'am-eph-bare-'));
+  tempDirs.push(root);
+  const { runtime, store, registry, monitorsDir } = makeHarness(
+    path.join(root, 'agentmon.db'),
+    root,
+  );
+  registry.register({ ...ephemeralSource, name: 'schedule', scopeSchema: {} });
+  const session = openLead(runtime, root, 'host-bare');
+  expect(() =>
+    runtime.declareEphemeralMonitor({
+      sessionId: session.id,
+      source: 'schedule',
+      scope: {},
+    }),
+  ).toThrow('needs cadence.cron/watch.cron or an explicit interval');
+
+  const record = store.insertEphemeralMonitor({
+    id: `ephemeral/${session.id}/stored`,
+    sessionId: session.id,
+    workspacePath: root,
+    sourceName: 'schedule',
+    scope: {},
+    urgency: 'normal',
+    urgencyMax: 'normal',
+    instruction: '',
+  });
+  const result = await runtime.tick(monitorsDir, root);
+  expect(result.evaluatedMonitors).toContain(record.id);
+  expect(result.erroredObservations ?? []).toEqual([]);
+});

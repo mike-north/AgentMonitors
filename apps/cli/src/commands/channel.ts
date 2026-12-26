@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
 import { Command } from 'commander';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -418,7 +419,10 @@ async function runChannelServe(options: ChannelServeOptions): Promise<void> {
 
   const hostSessionId =
     options.hostSessionId ?? process.env['CLAUDE_CODE_SESSION_ID'];
-  const workspace = options.workspace ?? process.env['CLAUDE_PROJECT_DIR'];
+  // Normalized because reopening a session replaces its stored workspace path,
+  // and events are projected by exact path match.
+  const named = options.workspace ?? process.env['CLAUDE_PROJECT_DIR'];
+  const workspace = named ? path.resolve(named) : undefined;
   const socketPath = resolveChannelSocketPath(options.socket, workspace);
 
   // The low-level Server is the correct API for a channel: it exposes the custom

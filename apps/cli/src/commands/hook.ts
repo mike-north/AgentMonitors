@@ -1,5 +1,4 @@
 /** Hook commands resolve host sessions and surface reserved work through host wire formats. */
-import path from 'node:path';
 import { Command, Option } from 'commander';
 import {
   guardCodexStderr,
@@ -50,6 +49,7 @@ import {
 } from '../reserve-sized-delivery.js';
 import { readHookPayload } from '../hook-payload.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
+import { hookWorkspacePath } from '../hook-workspace.js';
 import { writeTransportHeartbeat } from '../transport-heartbeat.js';
 import {
   reportManualDaemonError,
@@ -63,6 +63,7 @@ import {
   describeDaemonUnreachable,
   describeDiagnosisFailure,
   describeHolds,
+  holdsAfterEmission,
   describeInternalError,
   describeLifecycle,
   describeNoSessionId,
@@ -833,15 +834,7 @@ Diagnosis:
           );
 
           // Resolve the socket: explicit flag → .local.md socket → give up.
-          // The workspace comes from the payload's cwd, then CLAUDE_PROJECT_DIR,
-          // then the process cwd.
-          const workspacePath = path.resolve(
-            payload.cwd ??
-              (options.host === 'claude'
-                ? process.env['CLAUDE_PROJECT_DIR']
-                : undefined) ??
-              process.cwd(),
-          );
+          const workspacePath = hookWorkspacePath(options.host, payload);
           const state = readLocalState(workspacePath);
           debug(describeWorkspace(workspacePath, state.enabled, state.socket));
           if (!state.enabled) {
@@ -1003,7 +996,9 @@ Diagnosis:
 
           // Read current workspace holds only after the delivery attempt so a
           // slow diagnosis cannot spend time needed to write or commit work.
-          const debugDiagnosis = async (): Promise<void> => {
+          const debugDiagnosis = async (
+            emitted?: DeliveryClaim,
+          ): Promise<void> => {
             try {
               const diagnosis = await deadlineWait(
                 diagnoseHookDeliveryClient(
@@ -1014,7 +1009,10 @@ Diagnosis:
                 ),
               );
               debug(describeUnreadCounts(diagnosis));
-              for (const holdLine of describeHolds(diagnosis)) debug(holdLine);
+              for (const holdLine of describeHolds(
+                holdsAfterEmission(diagnosis, emitted),
+              ))
+                debug(holdLine);
             } catch (diagnosisError) {
               debug(describeDiagnosisFailure(diagnosisError));
             }
@@ -1120,7 +1118,7 @@ Diagnosis:
               ...(output !== null ? { lastDeliveryAt: new Date() } : {}),
             });
             if (debugEnabled) {
-              await debugDiagnosis();
+              await debugDiagnosis(output !== null ? reservedClaim : undefined);
               // Claim and cap evidence comes from the delivery replies. An
               // omitted workspace on an older reply cannot establish scope.
               const inScope = (eventWorkspace: string | null | undefined) =>

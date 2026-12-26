@@ -93,19 +93,26 @@ With no `[name]`, `init` runs the **bootstrap** form: enables the project, fixes
 optionally scaffolds a first monitor, validates it, and prints next steps. With `[name]`, it runs
 the **scaffold** form: creates one `MONITOR.md`.
 
-| Flag             | Default            | Description                                                              |
-| ----------------- | ------------------ | ------------------------------------------------------------------------ |
-| `[name]`          | —                   | Monitor name (kebab-case). Omit to bootstrap the whole project instead.  |
-| `--dir <dir>`     | `.claude/monitors` | Base directory for monitors                                              |
-| `--type <type>`   | `file-fingerprint` | `file-fingerprint`, `api-poll`, `command-poll`, `schedule`, `incoming-changes` |
-| `--enable-only`   | —                   | Bootstrap only: enable the project and fix `.gitignore`, then stop       |
-| `--yes`           | —                   | Bootstrap non-interactively: accept defaults, scaffold a starter monitor |
+| Flag                | Default            | Description                                                              |
+| ------------------- | ------------------ | ------------------------------------------------------------------------ |
+| `[name]`            | —                  | Monitor name (kebab-case). Omit to bootstrap the whole project instead.  |
+| `--dir <dir>`       | `.claude/monitors` | Base directory for monitors                                              |
+| `--host <host>`     | —                  | Install workspace hooks for this host: `codex`                           |
+| `--type <type>`     | `file-fingerprint` | `file-fingerprint`, `api-poll`, `command-poll`, `schedule`, `incoming-changes`, or the presets `pr-review` (PRs awaiting your review) and `my-prs` (changes on your own PRs) |
+| `--enable-only`     | —                  | Bootstrap only: enable the project and fix `.gitignore`, then stop       |
+| `--yes`             | —                  | Bootstrap non-interactively: accept defaults, scaffold a starter monitor |
+| `--name <name>`     | from `[name]`      | Scaffold only: the frontmatter `name:`                                   |
+| `--urgency <level>` | the type's default | Scaffold only: `low`, `normal`, `high`                                   |
+| `--glob <pattern>`  | —                  | Scaffold only, repeatable: `watch.globs` (`file-fingerprint`) or `watch.paths` (`incoming-changes`) |
+| `--command <token>` | —                  | Scaffold only, repeatable: `watch.command` for `command-poll`, one argv token per flag |
 
 No `--format` flag — output is always human-readable text.
 
 ```bash
 agentmonitors init --yes           # one-shot project bootstrap, no prompts
 agentmonitors init my-monitor      # scaffold a single file-fingerprint monitor
+agentmonitors init src --glob 'src/**/*.ts' --urgency high --name 'Source files'
+agentmonitors init status --type command-poll --command git --command status
 ```
 
 ## `validate` — validate `MONITOR.md` files
@@ -141,8 +148,10 @@ agentmonitors scan [dir] [options]
 agentmonitors scan .claude/monitors
 ```
 
-Discovery only — never validates. Exits `0` on any scan result (including zero monitors);
-argument errors (missing directory, path is a file) exit non-zero.
+Lists the monitors and applies the same definition checks as `validate`, including the source name
+and the `watch` schema. Exits `1` when a file fails those checks or two monitors share an id, and
+when the directory is missing or is not a directory. Otherwise exits `0`, including with zero
+monitors.
 
 ---
 
@@ -280,6 +289,7 @@ agentmonitors daemon once [monitorsDir] [options]
 | `[monitorsDir]`          | `.claude/monitors`  | Directory containing `MONITOR.md` files  |
 | `--workspace <path>`    | `process.cwd()`      | Workspace path for session projection    |
 | `--format <format>`    | `text`               | `text`, `json`                           |
+| `--force`               | off                  | Check every monitor even if not due, and release held debounce batches (for testing) |
 
 ```bash
 agentmonitors daemon once .claude/monitors
@@ -301,9 +311,12 @@ agentmonitors daemon run [monitorsDir] [options]
 | `--poll-ms <ms>`          | `30000`              | Loop-wake cadence; per-monitor observation is still gated by its own schedule |
 | `--socket <path>`         | resolved default     | Unix domain socket path                                                       |
 | `--reap-after-ms <ms>`    | `300000`             | Idle interval in whole milliseconds from `0` to `2,147,483,647` inclusive. `0` disables idle reaping. |
+| `--detach`                | off                 | Run in the background and return, printing pid, socket and log path        |
+| `--log <path>`            | `daemon.log` in the workspace data directory | With `--detach`, append daemon output here |
 
 ```bash
 agentmonitors daemon run --poll-ms 5000
+agentmonitors daemon run --detach --reap-after-ms 0   # stays up with no session open
 ```
 
 Starts a Unix socket server and polls `runtime.tick()`. Refuses to start if another daemon is
@@ -486,30 +499,48 @@ printf '{"session_id":"claude-abc123","cwd":"%s"}' "$PWD" | agentmonitors sessio
 
 ## `events` — query or acknowledge runtime events
 
-With the daemon running, use `events list --session <id> --unread` and `events ack --session <id>`
-to review and acknowledge pending deliveries. Get the session ID from `agentmonitors session list`.
+Use `events list` to read what the workspace's monitors found. Use
+`events list --session <id> --unread` and `events ack --session <id>` to review and acknowledge a
+session's pending deliveries. Get the session ID from `agentmonitors session list`.
 After upgrading, rows from the retired `InboxService` API are available in SQLite with
 `SELECT * FROM legacy_inbox_items;`.
 
 ### `events list`
 
 ```bash
-agentmonitors events list --session <id> [options]
+agentmonitors events list [--session <id>] [options]
 ```
 
-| Flag                    | Default      | Description                                    |
-| -------------------------- | -------------- | -------------------------------------------------- |
-| `--session <id>`          | required        | AgentMon session id                              |
-| `--socket <path>`         | resolved default | Unix domain socket path                          |
-| `--monitor <id>`          | —               | Filter by monitor id                             |
-| `--urgency <urgency>`     | —               | `low`, `normal`, `high`                          |
-| `--tag <tag>`             | `[]`             | Repeatable — `--tag foo --tag bar`                |
-| `--scope <pairs>`         | —               | `key=value,key2=value2`                          |
-| `--unread`                | —               | Only unread events                               |
-| `--since-baseline`        | —               | Only events since the session baseline           |
-| `--format <format>`       | auto-detect      | `toon`, `json`, `text`                           |
+Without `--session`, lists every event the workspace's monitors have produced, newest first. This is
+read-only and needs no agent session, so a cron job, shell user or CI step can see what
+`daemon once` found. It shows and changes no delivery state (unread, claimed, acknowledged), because
+that is per session.
+
+With `--session <id>`, lists the events projected into that session, with its delivery state.
+
+Both work with or without a running daemon.
+
+| Flag                  | Default            | Description                                              |
+| --------------------- | ------------------ | -------------------------------------------------------- |
+| `--session <id>`      | —                  | AgentMon session id; lists that session's events         |
+| `--workspace <path>`  | current directory  | Workspace to read (`$CLAUDE_PROJECT_DIR` wins if set)    |
+| `--socket <path>`     | resolved default   | Unix domain socket path                                  |
+| `--monitor <id>`      | —                  | Filter by monitor id                                     |
+| `--urgency <urgency>` | —                  | `low`, `normal`, `high`                                  |
+| `--tag <tag>`         | `[]`               | Repeatable — `--tag foo --tag bar`                       |
+| `--scope <pairs>`     | —                  | `key=value,key2=value2`                                  |
+| `--since <iso>`       | —                  | Only events created after this ISO-8601 date or time     |
+| `--limit <n>`         | —                  | Only the newest `n` events                               |
+| `--unread`            | —                  | Only unread events (needs `--session`)                   |
+| `--since-baseline`    | —                  | Only events since the session baseline (needs `--session`) |
+| `--format <format>`   | auto-detect        | `toon`, `json`, `text`, `id`                             |
 
 ```bash
+# What did my monitors find?
+agentmonitors daemon once
+agentmonitors events list --since 2026-01-01 --limit 20
+
+# What does this session still have to handle?
 agentmonitors events list --session 01hz3k9x2pabcdefg --unread
 ```
 
@@ -523,6 +554,7 @@ agentmonitors events ack --session <id> [options]
 | ----------------------- | ----------------- | ---------------------------------------------------- |
 | `--session <id>`       | required            | AgentMon session id                                |
 | `--socket <path>`      | resolved default     | Unix domain socket path                             |
+| `--workspace <path>`   | `$CLAUDE_PROJECT_DIR`, else current dir | Workspace whose daemon or persisted store holds the session |
 | `--event-ids <ids>`    | —                    | Comma-separated event ids; omit to ack all unread   |
 
 ```bash
@@ -565,6 +597,7 @@ agentmonitors hook deliver [--lifecycle <lifecycle>] [--format <format>] [--sock
 
 | Flag                       | Default            | Description                                                                |
 | ------------------------------ | -------------------- | -------------------------------------------------------------------------------- |
+| `--host <host>`               | `claude`               | `claude` or `codex`                                                                 |
 | `--lifecycle <lifecycle>`     | derived from payload   | Optional override: `turn-interruptible`, `turn-idle`, `post-compact`            |
 | `--format <format>`           | hook wire JSON         | `json` emits compact Claude Code hook JSON; `text` emits only `additionalContext` |
 | `--socket <path>`             | from `.local.md`       | Override daemon socket path                                                     |
@@ -590,6 +623,18 @@ pending-event counts by urgency, and *why* anything isn't deliverable yet: `sett
 printf '{"session_id":"claude-abc123","cwd":"%s","hook_event_name":"UserPromptSubmit"}' "$PWD" \
   | agentmonitors hook deliver --debug
 ```
+
+---
+
+### `hook session-start` / `session-end` / `pre-compact` / `post-compact`
+
+```bash
+agentmonitors hook session-start [--host <claude|codex>]
+```
+
+The other commands the Codex hooks run. `session-start` and `session-end` take the same stdin
+payload as `session start` and `session end`; `pre-compact` and `post-compact` print nothing. See
+[Build a host integration](/docs/build-a-host-integration) for payloads and output shapes.
 
 ---
 

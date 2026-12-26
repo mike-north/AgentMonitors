@@ -338,7 +338,12 @@ still `active` and its declaring session is still `active`; if either has been r
 event is retained (§4.4) but projected to **nobody**. A materialization retry is not in-flight
 work in this sense: its observation was already accepted, and it follows §4.4.
 
-### 4.7 Composition with dependent chains and per-binding fan-out
+A `schedule` declaration needs a cron or an explicit interval
+([001 §3.1](./001-monitor-definition.md#31-watch)). That is checked only when declaring
+(_current_): a stored record with neither cannot be edited, so rebuilding **MUST** accept it, and it
+keeps running on the source's default interval.
+
+### 4.7 Composition with dependent chains and user-level monitors
 
 - **Dependent chains (#124).** A declarative dependent/sequential monitor chain ("when monitor A
   fires, arm monitor B") is expected to be built **on top of** the ephemeral-monitor mechanic: each
@@ -346,13 +351,10 @@ work in this sense: its observation was already accepted, and it follows §4.4.
   fixes the ephemeral primitive; the chain-authoring surface is out of scope here and tracked by
   #124. The primitive **MUST** be sufficient for a chain step (session-scoped, daemon-armed,
   reaped when satisfied or when the session ends).
-- **Per-binding fan-out (#258).** Ephemeral monitors and project-relative user-level fan-out (#258)
-  share the same underlying need: **per-binding, session-or-workspace-scoped durable state** (a
-  distinct baseline/cursor/unread stream per binding). These primitives **MUST** be designed to
-  **compose** — one durable per-binding-state model serving both — rather than diverge into two
-  parallel state models. Concretely, an ephemeral monitor's per-recipient cursor
-  (`session_object_cursor`, [002 §1.1.2](./002-runtime-delivery.md)) is the same primitive a
-  fanned-out binding uses.
+- **User-level monitors (#258).** A user-level monitor ([001 §6.1](./001-monitor-definition.md)) and an
+  ephemeral monitor **MUST** use the one durable state model keyed by monitor and workspace
+  ([002 §2.9](./002-runtime-delivery.md)), rather than two parallel ones. Per-recipient cursors stay
+  keyed by session.
 
 ## 5. Observability Surface (_target_)
 

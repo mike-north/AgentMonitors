@@ -1,5 +1,5 @@
 import { displayObjectKey } from './display.js';
-import { sortKeys } from './json-comparison.js';
+import { sortKeys, unmarkExactIntegers } from './json-comparison.js';
 import type { ChangeKind, Observation } from './types.js';
 
 /**
@@ -260,7 +260,7 @@ function keyValueOf(element: unknown, keyField: string): string {
     );
   }
   const raw = (element as Record<string, unknown>)[keyField];
-  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'string') return unmarkExactIntegers(raw);
   if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw);
   throw new Error(
     `collection element is missing a scalar key field "${keyField}"`,

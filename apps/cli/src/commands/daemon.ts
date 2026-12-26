@@ -30,17 +30,28 @@ import {
 import {
   callDaemon,
   createDaemonServer,
+  DaemonConnectionError,
   daemonAvailable,
   resolveSocketPath,
   waitForDaemonAvailable,
   type DaemonStatusResult,
 } from '../daemon-ipc.js';
-import { daemonStatusClient, daemonTickClient } from '../runtime-client.js';
+import {
+  daemonStatusClient,
+  daemonTickClient,
+  doctorReportClient,
+} from '../runtime-client.js';
 import {
   shouldReap,
   BOOT_GRACE_MS,
   describeIdleReap,
 } from '../reap-decision.js';
+import { describePollLimits } from '../effective-cadence.js';
+import {
+  describePreEnableDaemon,
+  findPreEnableDaemon,
+  sharesDatabase,
+} from '../pre-enable-daemon.js';
 import { ChannelReapLease } from '../channel-reap-lease.js';
 import {
   initializeTransportRegistry,
@@ -652,9 +663,24 @@ async function runOwnedLoop(
       console.error(`AgentMon watch setup failed: ${message}`);
     }
 
+    let cadenceChecked = false;
     while (!isStoppingRequested()) {
       try {
         const result = await runtime.tick(monitorsDir, workspacePath);
+        // Say once, with the start output, which intervals the poll limits.
+        if (
+          !cadenceChecked &&
+          result.evaluatedMonitors.length + result.skippedMonitors.length > 0
+        ) {
+          cadenceChecked = true;
+          const report = await runtime.doctorReport({
+            monitorsDir,
+            workspacePath,
+            pollMs,
+          });
+          for (const warning of describePollLimits(report, reapAfterMs))
+            console.log(warning);
+        }
         // Log events, observation failures, and validation skips: a silent
         // `emitted 0` must not hide a broken source or rejected config
         // (issue #117). A clean no-change tick still logs nothing.
@@ -723,6 +749,15 @@ async function runOwnedLoop(
       }
     }
   }
+}
+
+/** Nothing listens: the socket is absent, or left over from a dead daemon. */
+function isNoDaemon(error: unknown): boolean {
+  return (
+    error instanceof DaemonConnectionError &&
+    !error.requestSent &&
+    /\b(ENOENT|ECONNREFUSED)\b/.test(error.message)
+  );
 }
 
 export const daemonCommand = new Command('daemon').description(
@@ -922,6 +957,16 @@ Foreground vs background:
         );
         return;
       }
+      const stray = await findPreEnableDaemon(workspace, socketPath);
+      if (stray && sharesDatabase(stray, dbPath)) {
+        // Two daemons ticking one database is split-brain (002 §10.3).
+        reportError(
+          `${describePreEnableDaemon(stray)}\nNot starting: that daemon already has this database open (${dbPath}).`,
+          false,
+        );
+        return;
+      }
+      if (stray) console.error(describePreEnableDaemon(stray));
       // Background mode (issue #389 P1): `init` tells manual users to "start
       // the daemon yourself: agentmonitors daemon run", which then occupies
       // their terminal — leaving them to discover `& disown` plus their own
@@ -1077,6 +1122,17 @@ Foreground vs background:
             ? '  reaping disabled — it runs until `agentmonitors daemon stop`.'
             : `  stops after ${String(Math.round(reapAfterMs / 1000))}s with no active session; use --reap-after-ms 0 to keep it up.`,
         );
+        // The child logs these too; the person starting it reads this terminal.
+        try {
+          const report = await doctorReportClient(
+            { monitorsDir, workspacePath: workspace },
+            socketPath,
+          );
+          for (const warning of describePollLimits(report, reapAfterMs))
+            console.log(warning);
+        } catch {
+          // The daemon is up; `doctor` reports the same limits.
+        }
         return;
       }
       if (options.log !== undefined) {
@@ -1146,10 +1202,15 @@ daemonCommand
             undefined,
             process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
           ).status();
+      const stray = await findPreEnableDaemon(
+        process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+        socketPath,
+      );
       const payload = {
         running,
         socketPath,
         ...status,
+        ...(stray ? { preEnableDaemon: stray } : {}),
       };
       if (options.format === 'json') {
         console.log(JSON.stringify(payload, null, 2));
@@ -1179,6 +1240,7 @@ daemonCommand
         console.log(`Dormant sessions: ${String(status.dormantSessions)}`);
         console.log(`Events: ${String(status.events)}`);
       }
+      if (stray) console.log(describePreEnableDaemon(stray));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       reportError(message, options.format === 'json');
@@ -1196,9 +1258,32 @@ daemonCommand
       // An explicit over-limit `--socket` still warns exactly once (issue
       // #337), via `resolveManualDaemonSocketPath`'s own `explicitSocket`
       // branch.
-      const socketPath = resolveManualDaemonSocketPath(options.socket);
-      await callDaemon('stop', {}, socketPath ? { socketPath } : {});
-      console.log('AgentMon daemon stopping.');
+      const socketPath = resolveSocketPath(
+        resolveManualDaemonSocketPath(options.socket),
+      );
+      let stopped = true;
+      try {
+        await callDaemon('stop', {}, { socketPath });
+      } catch (error) {
+        if (!isNoDaemon(error)) throw error;
+        stopped = false;
+      }
+      // An explicit `--socket` names one daemon; say nothing about others.
+      const stray =
+        options.socket === undefined
+          ? await findPreEnableDaemon(
+              process.env['CLAUDE_PROJECT_DIR'] ?? process.cwd(),
+              socketPath,
+            )
+          : undefined;
+      if (stopped) console.log('AgentMon daemon stopping.');
+      // Another daemon is still up, so say which socket had none.
+      else if (stray) console.log(`No daemon running at ${socketPath}.`);
+      else console.log('No daemon running.');
+      if (!stray) return;
+      console.log(describePreEnableDaemon(stray));
+      // A daemon for this workspace is still up, so "stopped" is not true.
+      if (!stopped) process.exitCode = 1;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       reportError(message, false);

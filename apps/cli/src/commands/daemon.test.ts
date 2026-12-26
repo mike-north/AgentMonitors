@@ -154,10 +154,14 @@ it('logs the config diagnostic for an otherwise silent continuous tick', async (
   const loop = runLoop(monitorsDir, root, 20, socketPath, 0, ':memory:');
   try {
     // Real IPC owns loop shutdown; poll only because server startup is asynchronous.
-    await vi.waitFor(() =>
-      expect(log).toHaveBeenCalledWith(
-        `Emitted 0 event(s) from 0 monitor(s).\n  invalid: skipped — ${diagnostic}`,
-      ),
+    // Watch setup runs for real before the first tick and can take over the
+    // default second on a loaded runner.
+    await vi.waitFor(
+      () =>
+        expect(log).toHaveBeenCalledWith(
+          `Emitted 0 event(s) from 0 monitor(s).\n  invalid: skipped — ${diagnostic}`,
+        ),
+      { timeout: 4_000 },
     );
   } finally {
     await callDaemon('stop', {}, { socketPath });

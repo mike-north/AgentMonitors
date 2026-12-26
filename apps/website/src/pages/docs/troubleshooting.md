@@ -13,7 +13,7 @@ so you never have to guess:
 agentmonitors monitor explain watch-file --dir .claude/monitors --format text
 ```
 
-The five symptoms below cover the situations `explain` alone doesn't fully resolve.
+The six symptoms below cover the situations `explain` alone doesn't fully resolve.
 
 ## My monitor never fires
 
@@ -181,6 +181,23 @@ detects it.
 (idle reaping, lazy boot) and [002 §4.1](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/002-runtime-delivery.md#41-default-notify-behavior)
 (default notify/settle behavior); the `command-poll` baseline-then-detect recipe in the
 [`setup-monitors` skill's Verify It Fires section](https://github.com/mike-north/AgentMonitors/blob/main/agent-plugins/agentmonitors/skills/setup-monitors/SKILL.md#verify-it-fires).
+
+## A git monitor (`incoming-changes`) errors or surprises you
+
+**`could not resolve the configured ref`.** The message names the ref and repository it tried. Check
+that `watch.cwd` is inside a git repository and that `watch.branch` exists there
+(`git -C <repo> branch --list`). A repository may use `master` rather than `main`. Omit `branch` to
+follow whatever is checked out.
+
+**It never fires.** The first observation only records a baseline. After that it sees committed
+changes under `watch.paths` once the local ref moves; uncommitted edits and upstream commits you
+have not fetched and merged do not count. `monitor test` only establishes the baseline.
+
+**It fires for your own work.** Your commits, resets and (without `branch`) checkouts move the ref
+too. The event lists commit subjects and the author names recorded in the commits, for the latest
+observed step only.
+
+**Traces to:** [003 §6](https://github.com/mike-north/AgentMonitors/blob/main/docs/specs/003-source-plugins.md#6-bundled-source-incoming-changes).
 
 ## Project not enabled
 
