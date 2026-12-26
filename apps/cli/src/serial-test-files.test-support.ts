@@ -40,4 +40,6 @@ export const serialTestFiles = [
   'src/commands/headless-liveness.integration.test.ts',
   // Detached daemons driven from several directories.
   'src/commands/workspace-resolution.integration.test.ts',
+  // A lazy-booted daemon must observe within session start's bounded wait.
+  'src/commands/session-start-baseline.integration.test.ts',
 ];

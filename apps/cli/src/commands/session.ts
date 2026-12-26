@@ -44,6 +44,7 @@ import {
 import { workspacePaths } from '../workspace-paths.js';
 import { cliEntry } from '../detached-spawn.js';
 import { readHookPayload } from '../hook-payload.js';
+import { waitForBaselines } from '../baseline-wait.js';
 import { hookWorkspacePath } from '../hook-workspace.js';
 import { recordHostTranscriptPath } from '../host-evidence-record.js';
 import {
@@ -316,7 +317,7 @@ sessionCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
+    'Workspace whose daemon or persisted store holds the session (defaults to $CLAUDE_PROJECT_DIR, else the enclosing project of the current directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -363,7 +364,7 @@ sessionCommand
   .option('--socket <path>', 'Unix domain socket path for the daemon')
   .option(
     '--workspace <path>',
-    'Workspace whose daemon or persisted store to read (defaults to $CLAUDE_PROJECT_DIR, else the current working directory)',
+    'Workspace whose daemon or persisted store to read (defaults to $CLAUDE_PROJECT_DIR, else the enclosing project of the current directory)',
   )
   .addOption(
     new Option('--format <format>', 'Output format')
@@ -754,6 +755,17 @@ export async function runSessionStartAction(
     await deliverSessionStartRecap(opened.id, socket, (toWrite) =>
       writeStreamChunk(process.stdout, serializeHookOutput(toWrite, host)),
     );
+
+    // A change made before a monitor's first observation becomes its baseline
+    // and is never delivered, so return only once the baselines are recorded,
+    // within a bound (002 §2.10). Codex's foreground deadline cannot cover it.
+    if (host === 'claude') {
+      const notice = await waitForBaselines(
+        path.resolve(workspacePath),
+        socket,
+      );
+      if (notice) diagnostic(notice);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (host === 'codex') writeCodexDiagnostic(`Error: ${message}\n`);

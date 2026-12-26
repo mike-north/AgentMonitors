@@ -1727,6 +1727,48 @@ This holds with one daemon per workspace and with one per user
   on the next tick while its project monitors are unaffected.
 - A user-level monitor that becomes invalid while holding a debounced change delivers it once repaired.
 
+### 2.10 First baseline at session start (_current_)
+
+A monitor's first observation records its **baseline**: what later observations are compared with.
+A change made before that observation is part of the baseline and is never reported. A change made
+after `session start` returns **MUST NOT** be lost this way, including when the same command booted
+the daemon.
+
+For Claude Code, after registering the session (and writing any recap), `session start` asks the
+daemon which persistent monitors of its workspace still have no baseline (`baselines.pending`,
+§10.5) and returns when none remain. The wait is bounded at **5 seconds**, in addition to any
+daemon-start wait (§10.2), and never changes the command's stdout or exit status.
+
+- A baseline is recorded once any usable result has been admitted for the monitor in this workspace,
+  even one that returned no observations. A result that reports a failed run
+  ([003 §2.9](./003-source-plugins.md#29-execution-reports-and-source-health-current)) is not usable,
+  but a failure after a usable result keeps the earlier baseline. A baseline stored by an earlier daemon counts: it
+  predates this session, so the command does not wait.
+- A monitor without a baseline whose latest recorded attempt is `errored` is not waited for. Stderr names it and says
+  that its first observation failed. A monitor whose source is not registered is never observed and
+  is not named; validation reports it.
+- When the bound is hit, stderr names the monitors whose baselines are still being taken. A daemon
+  that does not answer within the bound is reported the same way, without names.
+- Only a timed-out request is asked again. A daemon that is unreachable, or answers with an error,
+  ends the wait at once, and stderr says which.
+- A daemon that does not observe this workspace ends the wait, and stderr says so. Workspace paths
+  are compared by filesystem identity, so a symlinked spelling matches.
+- Every such notice says not to edit watched files yet.
+
+The guarantee does **not** cover:
+
+- a `cron` cadence, which observes only in a matching minute;
+- a watch source that pushes batches (`watchMode` other than `pull`), which yields when it chooses;
+- a monitor whose definition changed after its baseline was taken, where the source may
+  re-baseline on its next observation;
+- a monitor or ephemeral monitor added after the session started;
+- a daemon that does not observe this workspace, or predates `baselines.pending`;
+- Codex registration (`hook session-start --host codex`), whose host deadline cannot cover the wait.
+
+Verified: `libs/core/src/runtime/service.ts` (`pendingBaselines`) and
+`apps/cli/src/baseline-wait.ts`; proven by `libs/core/src/runtime/pending-baselines.test.ts` and
+`apps/cli/src/commands/session-start-baseline.integration.test.ts`.
+
 ### 2.6 Source-neutral external event contract
 
 > **Status: current envelope contract, store receipt operation and queries, target ingestion.**
@@ -3785,7 +3827,8 @@ The session stays active until the inactivity reap (§6.2) makes it dormant. Rec
 later compatible daemon would need a version-safe pending-end store; that is not built.
 
 `session start` starts the workspace's configured endpoint, as before, then opens the session with
-its registration time (§6.1). A delivery hook (`hook deliver`) restarts a daemon **only** for a
+its registration time (§6.1), and for Claude Code then waits, within a bound, for first baselines
+(§2.10). A delivery hook (`hook deliver`) restarts a daemon **only** for a
 workspace on its derived default socket and database with no `--socket`, `AGENTMONITORS_SOCKET` or
 `AGENTMONITORS_DB` override; the replacement reuses the database, so unread events and source state
 survive. If the session row is missing after a restart (its SessionStart could not register), the
@@ -3977,6 +4020,7 @@ The daemon socket exposes the following commands from the method table:
 | `hook.claim`                     | Claims a delivery payload for a session at a lifecycle point; returns `DeliveryClaim \| null`                      |
 | `history.list`                   | Lists recent observation-history rows, optionally filtered by monitor id                                           |
 | `monitor.explain`                | Returns a read-only staged diagnosis for one monitor's current pipeline state                                      |
+| `baselines.pending`              | Monitors still without a first baseline (§2.10): `{ pending, failed }`, or `null` for another workspace            |
 | `verify.timing`                  | Returns the serving daemon's effective monitor interval and configured wake interval for workspace verification    |
 | `daemon.tick`                    | Runs one tick on the specified monitors directory                                                                  |
 | `verifyArtifacts.register`       | Registers exact ownership of a verify scratch artifact before it is created (§2.8); returns `VerifyArtifactRecord` |

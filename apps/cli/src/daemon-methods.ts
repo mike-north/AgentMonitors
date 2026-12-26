@@ -213,6 +213,12 @@ const retryRearmParamsSchema = z.object({
 const retrySkipParamsSchema = retryRearmParamsSchema.extend({
   reason: z.string().optional(),
 });
+const baselinesPendingParamsSchema = z.object({
+  workspacePath: z.string().min(1),
+});
+const baselinesPendingReply = z
+  .object({ pending: z.array(z.string()), failed: z.array(z.string()) })
+  .nullable();
 const daemonTickParamsSchema = z.object({
   monitorsDir: z.string(),
   workspacePath: z.string().optional(),
@@ -692,6 +698,22 @@ export const daemonMethods = {
       });
       return timing.success ? timing.data : null;
     },
+  ),
+  // Null when this daemon does not observe the workspace (002 §2.10). Paths are
+  // compared by identity, so a symlinked spelling still matches; monitor state
+  // is keyed by the daemon's own spelling.
+  'baselines.pending': method(
+    baselinesPendingParamsSchema,
+    baselinesPendingReply,
+    ({ workspacePath }, { runtime, observationLoop }) =>
+      observationLoop?.workspacePath !== undefined &&
+      resolvePathIdentity(observationLoop.workspacePath) ===
+        resolvePathIdentity(workspacePath)
+        ? runtime.pendingBaselines(
+            observationLoop.monitorsDir,
+            observationLoop.workspacePath,
+          )
+        : null,
   ),
   'retry.rearm': method(
     retryRearmParamsSchema,
