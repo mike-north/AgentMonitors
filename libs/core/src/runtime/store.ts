@@ -3328,8 +3328,9 @@ export class RuntimeStore {
   /**
    * Observations a throttle cooldown under `suppressFor` has discarded since
    * the monitor last emitted (002 §4.2), summed from its batch rows. A
-   * `triggered` row that saw observations, a notify-policy-edit drain, or a
-   * discard under another `suppress-for` ends the count. `truncated` means the
+   * `triggered` row that saw observations, a failed run's row that emitted, a
+   * notify-policy-edit drain, or a discard under another `suppress-for` ends
+   * the count. `truncated` means the
    * scan limit was reached first, so `count` is a lower bound.
    *
    * @internal
@@ -3340,7 +3341,8 @@ export class RuntimeStore {
     suppressFor: string,
     limit = THROTTLE_DISCARD_SCAN_LIMIT,
   ): { count: number; truncated: boolean } {
-    // Quiet and errored rows carry no discards, so they do not use the limit.
+    // Quiet rows carry no discards, nor do errored rows other than a failed
+    // run's batch row that saw observations, so they do not use the limit.
     const rows = asInternalDb(this.db)
       .select({
         result: observationHistory.result,
@@ -3351,7 +3353,13 @@ export class RuntimeStore {
         and(
           eq(observationHistory.monitorId, monitorId),
           eq(observationHistory.workspacePath, workspacePath),
-          inArray(observationHistory.result, ['suppressed', 'triggered']),
+          or(
+            inArray(observationHistory.result, ['suppressed', 'triggered']),
+            and(
+              eq(observationHistory.result, 'errored'),
+              sql`CASE WHEN json_valid(${observationHistory.observationData}) THEN json_extract(${observationHistory.observationData}, '$.observed') > 0 ELSE 0 END`,
+            ),
+          ),
         ),
       )
       .orderBy(desc(observationHistory.createdAt), desc(observationHistory.id))
@@ -3368,8 +3376,10 @@ export class RuntimeStore {
         count += discarded;
       }
       if (
-        row.result === 'triggered' &&
-        (data['observed'] !== 0 || data['reason'] === 'notify-policy-edit')
+        (row.result === 'triggered' &&
+          (data['observed'] !== 0 ||
+            data['reason'] === 'notify-policy-edit')) ||
+        (row.result === 'errored' && data['emitted'] !== 0)
       ) {
         return { count, truncated: false };
       }

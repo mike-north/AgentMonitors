@@ -7106,6 +7106,12 @@ export class AgentMonitorRuntime {
     // envelope failed, nor a `suppressed` row for a span whose only
     // observations a hold refused. Individual rows are the truthful outcome.
     const { sourceFailure } = options;
+    const throttleData = options.throttle
+      ? {
+          throttleDiscarded: options.throttle.discarded,
+          throttleSuppressFor: options.throttle.suppressFor,
+        }
+      : {};
     if (
       sourceFailure === undefined &&
       (emittedCount > 0 ||
@@ -7130,12 +7136,7 @@ export class AgentMonitorRuntime {
             emitted: emittedCount,
             ...(notRetainedCount > 0 ? { notRetainedCount } : {}),
             ...(notHeld > 0 ? { notHeld } : {}),
-            ...(options.throttle
-              ? {
-                  throttleDiscarded: options.throttle.discarded,
-                  throttleSuppressFor: options.throttle.suppressFor,
-                }
-              : {}),
+            ...throttleData,
             ...(options.sourceExitCode !== undefined
               ? { exitCode: options.sourceExitCode }
               : {}),
@@ -7181,6 +7182,7 @@ export class AgentMonitorRuntime {
             emitted: emittedCount,
             ...(notRetainedCount > 0 ? { notRetainedCount } : {}),
             ...(notHeld > 0 ? { notHeld } : {}),
+            ...throttleData,
           },
         });
       } catch {

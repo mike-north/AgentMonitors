@@ -171,6 +171,7 @@ describe('agentmonitors verify', () => {
     const init = run(['init', 'tick', '--type', 'schedule'], ws);
     const printed = /agentmonitors (verify tick .*)$/m.exec(init.stdout)?.[1];
     expect(printed, init.stdout).toBeDefined();
+    expect(run(['init', '--enable-only'], ws).exitCode).toBe(0);
 
     // Follow the printed advice: a minute cron for the test.
     const file = path.join(ws, '.claude/monitors/tick/MONITOR.md');

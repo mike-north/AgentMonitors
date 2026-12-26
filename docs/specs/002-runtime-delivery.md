@@ -2219,9 +2219,11 @@ delivery diff against what each already saw or delivered, without the intermedia
 No discard count is persisted in notify state, whose stored format is unchanged. The batch history
 row (§15) of a tick that discards records `throttleDiscarded` and `throttleSuppressFor`, and
 `monitor explain` (§10.7) sums them, newest first, back to the latest `triggered` row that saw
-observations (whose own discards count) or that records a `notify-policy-edit` drain. A discard
+observations (whose own discards count) or that records a `notify-policy-edit` drain. A failed run's
+`errored` batch row (§15) counts the same way: its discards are summed, and it ends the sum if it saw
+observations and emitted. A discard
 under a different `suppress-for` also ends the sum, and a monitor that is no longer `throttle`
-reports none. The sum reads at most 10,000 `triggered`/`suppressed` rows and reports `at least N`
+reports none. The sum reads at most 10,000 such rows and reports `at least N`
 when that limit is reached. The row is best-effort audit: a span that writes no batch row is not
 counted. Verified: `libs/core/src/runtime/throttle-discard.test.ts`.
 
@@ -4928,7 +4930,7 @@ This is a documented one-time transition, not a per-tick behavior.
 
 An audit trail of each due monitor's outcome per tick. For every evaluated monitor the runtime writes a row with `monitorId`, `sourceName`, `observationData`, and `result`.
 
-A result carrying `failure` (003 §2.9) is admitted like any other, but its batch row is `errored`, with `observationData` `{ error, observed, emitted }` (plus `notRetainedCount` and `notHeld` as below), whatever the span emitted. `emitted` includes the events of retries the same tick drained (§2.7), which get no row of their own. It is written after the rows for the span's materialization failures, so it stays the newest. A batch row for a usable result from a nonzero exit (003 §11.5) also carries `exitCode`. A run cancelled by shutdown (003 §2.9) writes no outcome row. Where a rule reads a later `triggered` row as superseding a drop (§2), an `errored` row with `emitted` above zero counts too.
+A result carrying `failure` (003 §2.9) is admitted like any other, but its batch row is `errored`, with `observationData` `{ error, observed, emitted }` (plus `notRetainedCount`, `notHeld` and the throttle fields as below), whatever the span emitted. `emitted` includes the events of retries the same tick drained (§2.7), which get no row of their own. It is written after the rows for the span's materialization failures, so it stays the newest. A batch row for a usable result from a nonzero exit (003 §11.5) also carries `exitCode`. A run cancelled by shutdown (003 §2.9) writes no outcome row. Where a rule reads a later `triggered` row as superseding a drop (§2), an `errored` row with `emitted` above zero counts too.
 
 The `result` values are:
 

@@ -41,6 +41,7 @@ function setup() {
   };
   edit('1m');
   const queue: Observation[] = [];
+  const failure: { next?: string } = {};
   const source: ObservationSource = {
     name: 'counter',
     stateful: true,
@@ -48,8 +49,15 @@ function setup() {
       type: 'object',
       properties: { interval: { type: 'string' } },
     },
-    observe: () =>
-      Promise.resolve({ observations: queue.splice(0), nextState: {} }),
+    observe: () => {
+      const failed = failure.next;
+      delete failure.next;
+      return Promise.resolve({
+        observations: queue.splice(0),
+        nextState: {},
+        ...(failed === undefined ? {} : { failure: failed }),
+      });
+    },
   };
   const open = () => {
     const db = createDb(path.join(root, 'state.sqlite'));
@@ -88,6 +96,7 @@ function setup() {
       current = open();
     },
     queue,
+    failure,
     notifyState: () => current.store.getMonitorState('count', root).notifyState,
     discards: (limit?: number) =>
       current.store.throttleDiscards('count', root, '1m', limit),
@@ -177,4 +186,23 @@ it('counts discards from the emitting tick and leaves notify state as released r
   });
   // A scan that stops before the emitting row only knows a lower bound.
   expect(t.discards(1)).toEqual({ count: 1, truncated: true });
+});
+
+it('counts what a failed run discarded, and restarts after one that emitted', async () => {
+  const t = setup();
+  await t.at(0, 2);
+  t.failure.next = 'timed out';
+  await t.at(10, 3);
+  expect(t.discards().count).toBe(1);
+
+  // A failed run without observations changes nothing.
+  t.failure.next = 'timed out';
+  await t.at(20);
+  expect(t.discards().count).toBe(1);
+
+  // The cooldown is over, so this failed run emits its observation.
+  t.failure.next = 'timed out';
+  await t.at(70, 4);
+  expect(t.titles()).toEqual(['count 2', 'count 4']);
+  expect(t.discards().count).toBe(0);
 });
