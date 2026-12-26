@@ -3779,7 +3779,7 @@ In `text` format the command prints `Evaluated N monitor(s), emitted M event(s).
 
 _Current:_ `daemon once --force` passes `{ force: true }` to `runtime.tick()` (`RuntimeTickOptions`, issue #801). A forced tick treats every monitor's cadence (§2.1) as due — an interval that has not elapsed and a cron window that has not opened are both ignored — and releases each evaluated monitor's held debounce batch (§4.1), including observations the same tick adds or a retained poll result it resumes, instead of holding it until `dueAt`; a watched monitor's held batch is released by the same tick's deadline check. It changes nothing else: the acquisition is still reserved and recorded, so the next unforced tick waits a full interval from the forced one (for cron cadence, the current minute's window counts as consumed); a source dispatch still in flight in another process is not overlapped, and that monitor is reported as skipped with its held batch left to its own deadline; rollup windows (§4.4) and throttle suppression keep their own timing; and held work is not released for a monitor whose config is rejected or whose observe() fails. `daemon run` never forces.
 
-Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs a `createRuntime()` directly and calls `runtime.tick()`; `apps/cli/src/commands/daemon.ts` — `once` subcommand and the `appendErroredLines()` helper; `apps/cli/src/commands/cli.integration.test.ts` — `describe('daemon once error visibility (issue #117)')`.
+Verified: `apps/cli/src/runtime-client.ts` — `daemonTickClient()`: constructs a `createRuntime()` directly and calls `runtime.tick()`; `apps/cli/src/commands/daemon.ts` — `once` subcommand; `apps/cli/src/tick-summary.ts` — `appendErroredLines()`; `apps/cli/src/commands/cli.integration.test.ts` — `describe('daemon once error visibility (issue #117)')`.
 
 ### 10.2 `daemon run` — continuous loop + Unix socket server
 
@@ -3805,10 +3805,12 @@ closes, whatever is there by then, the daemon binds a short temporary name in th
 and renames it to the socket path, under the startup lock. An IPC `stop` closes the server at once; a
 signal closes it when the run loop ends. From that step, connections have 1 second to receive
 replies in flight (the reply to `stop` included) and are then destroyed, so a silent client cannot
-keep the process alive. A request still unanswered at that point ends without a reply. Verified by
+keep the process alive. A request still unanswered at that point ends without a reply, but it runs to
+completion: the daemon closes its database only after every admitted request has settled. Verified by
 `apps/cli/src/commands/daemon-socket-ownership.integration.test.ts` and the socket-ownership cases
 in `apps/cli/src/daemon-ipc.test.ts`. A socket value that reads as a non-negative number is a TCP
-port to Node, not a file: the daemon listens on the port and creates, renames and removes no file
+port to Node, not a file: the daemon listens on the port, on loopback (127.0.0.1) only because a port has
+no owner-only mode and the IPC has no authentication, and creates, renames and removes no file
 of that name.
 
 **Tick logging:** after each tick the loop logs a line when the tick emitted events **or** had one or more errored observations (§2.5); a clean no-change tick logs nothing. The line is `Emitted M event(s) from N monitor(s).`, and when errored it becomes `Emitted M event(s) from N monitor(s), K errored:` followed by one indented `  <monitorId>: <message>` line per errored monitor — the same surfacing as `daemon once` so a broken source is never hidden behind a silent loop.
@@ -3965,7 +3967,7 @@ If the persisted `reap-after-ms` is outside the CLI's accepted integer range, la
 
 **Quick-exit when not enabled:** if `.claude/agentmonitors.local.md` is absent or has `enabled` unset/`false`, `session start` returns without opening a session or spawning a daemon — except it is not silent when the project already has monitor definitions sitting unwatched: see the "Monitors-found-but-disabled advisory" bullet in [006 §5.6](./006-agent-integration.md) for the one-line `additionalContext` advisory that case emits (issue #269). A project with no monitor definitions at all stays fully silent, unchanged.
 
-Verified: `apps/cli/src/commands/daemon.ts` — `runLoop()`; `run`/`once` subcommands (both now resolve db/socket via the shared per-workspace helpers, issue #335); `apps/cli/src/detached-spawn.ts` — `spawnDetachedDaemon()`; `apps/cli/src/workspace-paths.ts` — `workspacePaths()`; `apps/cli/src/workspace-db-path.ts` — `resolveWorkspaceDbPath()`; `apps/cli/src/manual-daemon.ts` — `resolveManualDaemonSocketPath()`; `apps/cli/src/local-state.ts` — `readLocalState()`/`writeLocalState()`.
+Verified: `apps/cli/src/commands/daemon.ts` — `runLoop()` (socket, signals and exit reason) over `apps/cli/src/workspace-host.ts` — `WorkspaceHost` (watchers, ticks and idle check); `run`/`once` subcommands (both now resolve db/socket via the shared per-workspace helpers, issue #335); `apps/cli/src/detached-spawn.ts` — `spawnDetachedDaemon()`; `apps/cli/src/workspace-paths.ts` — `workspacePaths()`; `apps/cli/src/workspace-db-path.ts` — `resolveWorkspaceDbPath()`; `apps/cli/src/manual-daemon.ts` — `resolveManualDaemonSocketPath()`; `apps/cli/src/local-state.ts` — `readLocalState()`/`writeLocalState()`.
 
 ### 10.3 Socket path resolution
 
@@ -4356,8 +4358,18 @@ with the daemon connection error.
 > and every worktree a host opens gets its own daemon, and idle reaping is the only thing that stops
 > them piling up. Reaping then stops monitoring that a person still relies on (issue #808).
 >
-> **Depends on** [§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget) (Refs #396):
-> workspace detach below needs host-process liveness, so this lands after it.
+> **Built in steps.** The order is in the [roadmap](./roadmap.md) under G23. _Current:_ everything one
+> workspace owns in a daemon (database, command journal, watchers, tick loop, Codex delivery and idle
+> clock) is one unit, `WorkspaceHost` (`apps/cli/src/workspace-host.ts`), and several can run in one
+> process: a stuck observation in one does not delay another's tick, and one can close its database
+> and later reopen it while the others run. Verified by
+> `apps/cli/src/workspace-host.integration.test.ts`. `daemon run` still hosts exactly one.
+>
+> **Does not wait for a verified host surface** (#831). Detach counts the sessions the idle reaper
+> counts today: until a surface is verified ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)),
+> inactivity retirement ([§6.2](#62-inactivity-retirement-for-unverifiable-sessions-current)) is what
+> ends an unverifiable session, and with it the workspace's attachment. A verified surface later
+> makes detach more exact without changing its rule.
 
 **Property.** At most one daemon runs for each user and data root ([§10.2](#102-daemon-run--continuous-loop--unix-socket-server))
 at any time, however many repositories, worktrees and sessions are open. Daemons never accumulate.
@@ -4447,7 +4459,8 @@ previous minor release.
   [§10.2](#102-daemon-run--continuous-loop--unix-socket-server).
 - Idle handling moves down to the workspace. A workspace stays attached and ticking while it has a
   live session ([§6.3](#63-session-liveness-by-host-process-and-suspension-currenttarget)), a session whose
-  liveness is unknown, such as a headless `session open`, or a live channel lease. It detaches,
+  liveness is unknown, such as a headless `session open`, until inactivity retires it
+  ([§6.2](#62-inactivity-retirement-for-unverifiable-sessions-current)), or a live channel lease. It detaches,
   stopping its ticks and closing its database, `reapAfterMs` after the last of those ends. Detaching
   logs the workspace, the time and the reason. A later request reattaches it, and each source resumes
   from its own durable state. A workspace's command journal is swept when it attaches
