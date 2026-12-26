@@ -357,12 +357,12 @@ for (const invalid of ['frontmatter', 'unknown-source'] as const) {
       if (invalid === 'frontmatter')
         writeFileSync(f.file, '---\nwatch: invalid\n---');
       else f.edit(undefined, undefined, 'absent-source');
-      const failure = await f.tick().then(
-        () => undefined,
-        (error: unknown) => error,
-      );
+      const result = await f.tick();
+      expect(result.skippedMonitors).toHaveLength(1);
       if (invalid === 'unknown-source')
-        expect(String(failure)).toContain('unknown source');
+        expect(result.skippedMonitors[0]?.validationError).toContain(
+          'unknown source',
+        );
       expect(f.state()).toEqual(legacy);
       expect(f.calls).toBe(1);
       f.edit();

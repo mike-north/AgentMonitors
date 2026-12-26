@@ -27,6 +27,7 @@ import {
 } from '@agentmonitors/core';
 import type { AgentMonitorRuntime } from '@agentmonitors/core';
 import { z } from 'zod';
+import type { LastTickReport } from './daemon-replies.js';
 import { hookDeadlineSignal } from './codex-hook-deadline.js';
 import { writeCodexDiagnostic } from './codex-hook-diagnostics.js';
 import {
@@ -47,7 +48,7 @@ import {
 } from './daemon-methods.js';
 import { resolveDataRoot, resolvePathIdentity } from './workspace-paths.js';
 
-export type { DaemonStatusResult } from './daemon-replies.js';
+export type { DaemonStatusResult, LastTickReport } from './daemon-replies.js';
 
 /** How long a stopping daemon lets replies in flight reach their clients. */
 const SHUTDOWN_REPLY_GRACE_MS = 1_000;
@@ -105,6 +106,8 @@ export interface DaemonServerOptions {
    * concept of a reap window.
    */
   reapAfterMs?: number;
+  /** Read the report of the loop's last finished tick, echoed on `status`. */
+  lastTick?: () => LastTickReport | undefined;
 }
 
 /**
@@ -669,6 +672,7 @@ export function createDaemonServer({
   socketPath,
   onStop,
   reapAfterMs,
+  lastTick,
   observationLoop,
   codexDeliveryStatus,
 }: DaemonServerOptions): {
@@ -796,6 +800,7 @@ export function createDaemonServer({
             startupCliPathForTest: testStartupEntry,
             stop,
             reapAfterMs: reapAfterMs ?? 0,
+            lastTick: lastTick?.(),
             observationLoop,
             codexDeliveryStatus,
           }),

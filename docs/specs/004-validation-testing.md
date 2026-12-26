@@ -302,7 +302,7 @@ scope isolation, writer-lock, killed-process and successor-admission controls re
 `runtime/notify-live-definition.test.ts` MUST create the first actual watcher hold **after** an
 older tick/startup captured held membership, then edit its source to an unknown name. The
 watcher's next batch must stay unadmitted without cursor/baseline advancement, the error remains scoped and a
-healthy sibling progresses. No-held unknown-source errors remain fatal but close existing admission.
+healthy sibling progresses. An unknown source without held work is also scoped, and closes existing admission.
 Exercise flat→folder and folder→flat same-ID moves with old/new tick and startup discovery; actual
 baseline batches must use the newer admitted path without a third scan, while established handling stays
 pinned. Captured-route missing diagnostics share that protection. Reread invalid/deleted/current
