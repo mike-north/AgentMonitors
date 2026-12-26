@@ -1,5 +1,22 @@
 # @agentmonitors/source-schedule
 
+## 0.4.1
+
+### Patch Changes
+
+- Updated dependencies [e920a19]
+- Updated dependencies [8187478]
+- Updated dependencies [9bf299b]
+- Updated dependencies [03fe288]
+- Updated dependencies [54c89c7]
+- Updated dependencies [26c3d4a]
+- Updated dependencies [61a26a9]
+- Updated dependencies [ff6ff18]
+- Updated dependencies [f579589]
+- Updated dependencies [5cc4354]
+- Updated dependencies [27bc752]
+  - @agentmonitors/core@0.18.0
+
 ## 0.4.0
 
 ### Minor Changes

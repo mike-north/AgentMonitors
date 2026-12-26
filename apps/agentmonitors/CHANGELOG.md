@@ -1,5 +1,27 @@
 # agentmonitors
 
+## 0.11.6
+
+### Patch Changes
+
+- Updated dependencies [86b9db2]
+- Updated dependencies [e920a19]
+- Updated dependencies [8187478]
+- Updated dependencies [7bcf781]
+- Updated dependencies [9bf299b]
+- Updated dependencies [03fe288]
+- Updated dependencies [54c89c7]
+- Updated dependencies [26c3d4a]
+- Updated dependencies [61a26a9]
+- Updated dependencies [ff6ff18]
+- Updated dependencies [f579589]
+- Updated dependencies [befc566]
+- Updated dependencies [5cc4354]
+- Updated dependencies [3a033ca]
+- Updated dependencies [2afdd5f]
+- Updated dependencies [27bc752]
+  - @agentmonitors/cli@0.15.0
+
 ## 0.11.5
 
 ### Patch Changes
