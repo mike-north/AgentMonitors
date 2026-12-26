@@ -63,7 +63,7 @@ function socketClause(socketPath: string | undefined): string {
  * (`channel-render.ts`'s reminder branch).
  *
  * **The ack takes ids from the listing (issue #910).** A bare `events ack`
- * covers every unread event of every band, including one that arrived after
+ * covers unread events of every band, including one that arrived after
  * the recipient ran `events list`. A reminder shows no events, so it has no
  * ids to name (unlike {@link buildHookAckInstruction}); it leaves an `<ids>`
  * placeholder for the recipient to fill. The placeholder is unquoted and last

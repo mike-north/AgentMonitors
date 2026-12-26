@@ -95,7 +95,7 @@ function buildMessage(
   }
   return (
     `${head} all ${String(unreadCount)} unread ${urgency} event(s) are already claimed. ` +
-    `They remain unread until explicitly acknowledged (\`${ackCmd}\`). ` +
+    `They remain unread until explicitly acknowledged (\`${ackCmd}\`, with ids from \`agentmonitors events list --session ${sessionId} --unread\`). ` +
     `A fresh unclaimed ${urgency} event will trigger a new reminder; previously claimed events are not repeated.`
   );
 }

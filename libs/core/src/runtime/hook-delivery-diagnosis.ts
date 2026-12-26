@@ -121,7 +121,8 @@ export function classifyReminderHold(
 
   const lifecycle = REMINDER_LIFECYCLE[urgency];
   const label = reminderLabel(urgency);
-  const ackHint = 'agentmonitors events ack';
+  // Scoped, never a bare ack-all (006 §5.1.1, issue #910).
+  const ackHint = 'agentmonitors events ack --event-ids <ids>';
 
   if (leasedCount > 0) {
     // The live lease is the blocker even if older claimed rows coexist.
@@ -137,7 +138,7 @@ export function classifyReminderHold(
   }
 
   const reason: HookDeliveryHoldReason = 'no-new-work';
-  const message = `${label}-urgency reminder at ${lifecycle} is suppressed: all ${String(unreadCount)} unread ${urgency} event(s) are already claimed. They remain unread until explicitly acknowledged (\`${ackHint}\`). A fresh unclaimed ${urgency} event will trigger a new reminder; previously claimed events are not repeated.`;
+  const message = `${label}-urgency reminder at ${lifecycle} is suppressed: all ${String(unreadCount)} unread ${urgency} event(s) are already claimed. They remain unread until explicitly acknowledged (\`${ackHint}\`, with ids from \`agentmonitors events list --unread\`). A fresh unclaimed ${urgency} event will trigger a new reminder; previously claimed events are not repeated.`;
 
   return {
     urgency,

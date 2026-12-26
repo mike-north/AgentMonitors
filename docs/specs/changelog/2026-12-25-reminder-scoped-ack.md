@@ -4,8 +4,8 @@ The hook's `normal`/`low` reminder suggested `events ack` without `--event-ids`,
 acknowledged events of other urgency bands and events that arrived after the agent listed its work.
 Both transports' reminders must now tell the recipient to list first and acknowledge only the ids it
 handled. The hook command ends in an unquoted `<ids>` placeholder, so pasting it unedited is a shell
-syntax error and acknowledges nothing. The `no-new-work` explanation in `monitor explain` suggests
-the same scoped command.
+syntax error and acknowledges nothing. The `no-new-work` explanations in `monitor explain` and
+`hook deliver --debug` suggest `--event-ids` too.
 
 Validated by `apps/cli/src/commands/delivery-state.integration.test.ts`,
 `apps/cli/src/hook-deliver-render.test.ts` and `libs/core/src/runtime/reminder-diagnosis.test.ts`.
