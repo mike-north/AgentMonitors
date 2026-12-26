@@ -348,8 +348,9 @@ export async function runLoop(
   const onSigterm = () => {
     stop('received SIGTERM');
   };
+  let server: ReturnType<typeof createDaemonServer> | undefined;
   try {
-    const server = createDaemonServer({
+    server = createDaemonServer({
       runtime: host.runtime,
       dbPath: host.dbPath,
       socketPath,
@@ -369,7 +370,6 @@ export async function runLoop(
     } finally {
       try {
         await server.close();
-        await server.settled();
         console.log(
           `AgentMon daemon stopped at ${new Date().toISOString()}: ${stopReason ?? 'run loop ended'}.`,
         );
@@ -379,6 +379,9 @@ export async function runLoop(
       }
     }
   } finally {
+    // The signal handlers are gone by now, so a second signal still ends a
+    // daemon that waits here on a stuck request.
+    await server?.settled();
     await host.close();
   }
 }
